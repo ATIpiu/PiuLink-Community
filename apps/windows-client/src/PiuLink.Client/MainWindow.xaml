@@ -34,12 +34,12 @@
         <Grid VerticalAlignment="Top">
           <StackPanel>
             <RadioButton x:Name="HomeNav" Content="远程控制" GroupName="Destination" IsChecked="True"
-                         Tag="{x:Static art:HostSymbol.Overview}" Style="{StaticResource HostNavigation}" Click="HomeNav_Click"/>
+                         Tag="{x:Static art:HostSymbol.Overview}" Style="{StaticResource HostNavigation}" Checked="HomeNav_Checked"/>
             <TextBlock Text="设置" FontSize="12" Foreground="{StaticResource SubtleBrush}" Margin="13,23,0,6"/>
-            <RadioButton x:Name="AccessTab" Tag="{x:Static art:HostSymbol.Shield}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="谁能连接我" Click="SelectSettingsTab_Click"/>
-<RadioButton x:Name="PictureTab" Tag="{x:Static art:HostSymbol.Displays}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="画面和声音" Click="SelectSettingsTab_Click"/>
-<RadioButton x:Name="InputTab" Tag="{x:Static art:HostSymbol.Device}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="键盘鼠标与手柄" Click="SelectSettingsTab_Click"/>
-<RadioButton x:Name="SupportTab" Tag="{x:Static art:HostSymbol.Diagnostics}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="帮助与更新" Click="SelectSettingsTab_Click"/>
+            <RadioButton x:Name="AccessTab" Tag="{x:Static art:HostSymbol.Shield}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="谁能连接我" Checked="SettingsTab_Checked"/>
+<RadioButton x:Name="PictureTab" Tag="{x:Static art:HostSymbol.Displays}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="画面和声音" Checked="SettingsTab_Checked"/>
+<RadioButton x:Name="InputTab" Tag="{x:Static art:HostSymbol.Device}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="键盘鼠标与手柄" Checked="SettingsTab_Checked"/>
+<RadioButton x:Name="SupportTab" Tag="{x:Static art:HostSymbol.Diagnostics}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="帮助与更新" Checked="SettingsTab_Checked"/>
 
           </StackPanel>
           <art:NavigationMarker x:Name="SectionMarker" Width="3" Height="16" CornerRadius="2" HorizontalAlignment="Left"

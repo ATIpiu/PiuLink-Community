@@ -1121,7 +1121,10 @@ public partial class MainWindow : Window
     private Guid? _needsPairing;
     private Task _selectionRefresh = Task.CompletedTask;
 
-    private void HomeNav_Click(object sender, RoutedEventArgs e) => ShowSection(HomePage);
+    private void HomeNav_Checked(object sender, RoutedEventArgs e)
+    {
+        if (IsLoaded) ShowSection(HomePage);
+    }
     private void ShowDevices_Click(object sender, RoutedEventArgs e) => ShowSection(DevicesPage);
     private void ShowSection(FrameworkElement target)
     {
@@ -1135,9 +1138,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private void SelectSettingsTab_Click(object sender, RoutedEventArgs e)
+    private void SettingsTab_Checked(object sender, RoutedEventArgs e)
     {
-        if (sender is RadioButton button) SelectSettingsTab(button.Name[..^3]);
+        if (IsLoaded && sender is RadioButton button) SelectSettingsTab(button.Name[..^3]);
     }
 
     private void SelectSettingsTab(string tab)
