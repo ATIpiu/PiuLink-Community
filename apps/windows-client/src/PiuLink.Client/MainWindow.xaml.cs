@@ -352,7 +352,7 @@ public partial class MainWindow : Window
         var endpoint = HostEndpoint.Parse(host.Address);
         SettingsSaveStatus.SetResourceReference(ForegroundProperty, "SuccessBrush");
         _saveFailed = false;
-        SettingsSaveStatus.Text = "已保存，下次连接时生效。";
+        SettingsSaveStatus.Text = "已保存";
         SelectedHostName.Text = host.Name;
         SelectedHostAddress.Text = host.Address;
         ConnectionKindText.Text = host.InviteLink != null ? "直连邀请" : endpoint.IsTailscaleAddress ? "TAILSCALE" : "LAN / 手动地址";
@@ -1014,7 +1014,7 @@ public partial class MainWindow : Window
         await SaveDraftsAsync();
         var process = _activeStream; var host = _activeHost; var app = _activeApp;
         if (process is null || host is null || app is null || host.Id != SelectedHost?.Id) {
-            SettingsSaveStatus.Text = "已保存，下次连接时生效。"; return;
+            SettingsSaveStatus.Text = "已保存"; return;
         }
             process.Stop();
             // The existing launch task owns/disposes the process. Wait on its registration instead.
@@ -1064,7 +1064,7 @@ public partial class MainWindow : Window
                 SettingsSaveStatus.SetResourceReference(ForegroundProperty, "SuccessBrush");
                 SettingsSaveStatus.Text = _activeHost?.Id == host.Id && _activeStream is not null
                     ? "已保存；点击“应用并重连”让当前串流使用新参数。"
-                    : "已保存，下次连接时生效。";
+                    : "已保存";
             }
         } catch (Exception error) { if (!_closed && SelectedHost?.Id == host.Id) SetSaveError("未保存：" + error.Message); }
     }
@@ -1109,9 +1109,7 @@ public partial class MainWindow : Window
         ResizeDesktopButton.Visibility = canApplyToCurrentStream && _liveDesktop != null ? Visibility.Visible : Visibility.Collapsed;
         if (!_saveFailed && !SettingsSaveStatus.Text.StartsWith("正在保存", StringComparison.Ordinal))
         {
-            SettingsSaveStatus.Text = canApplyToCurrentStream
-                ? "已保存；当前串流正在使用已应用的参数。"
-                : "已保存，下次连接时生效。";
+            SettingsSaveStatus.Text = "已保存";
         }
         CancelPreparationButton.IsEnabled = true;
     }
@@ -1250,8 +1248,8 @@ public partial class MainWindow : Window
         var rates = virtualScreen ? (selectedDisplay!.Modes ?? []).Where(mode => mode.Resolution == resolution).Select(mode => mode.Fps.ToString()).Distinct().ToArray()
             : new[] { "30", "60", "90", "120" };
         ResolutionCombo.Items.Clear(); FpsCombo.Items.Clear();
-        foreach (var mode in modes) ResolutionCombo.Items.Add(new ComboBoxItem { Content = mode.Replace("x", " × "), Tag = mode });
-        foreach (var fps in rates) FpsCombo.Items.Add(new ComboBoxItem { Content = fps + " fps", Tag = fps });
+        foreach (var mode in modes) ResolutionCombo.Items.Add(new ComboBoxItem { Content = mode switch { "1280x720" => "720p", "1920x1080" => "1080p", "2560x1440" => "1440p", "3840x2160" => "4K · 2160p", _ => mode.Replace("x", " × ") }, Tag = mode });
+        foreach (var fps in rates) FpsCombo.Items.Add(new ComboBoxItem { Content = fps + " 帧/秒", Tag = fps });
         if (!virtualScreen) { SelectTag(ResolutionCombo, resolution); SelectTag(FpsCombo, rate); }
         else {
             ResolutionCombo.SelectedItem = ResolutionCombo.Items.OfType<ComboBoxItem>().FirstOrDefault(item => (string?)item.Tag == resolution)
