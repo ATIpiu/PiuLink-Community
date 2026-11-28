@@ -136,6 +136,10 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
         bool local = _localSettings != null;
+        GuideReceive.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
+        RefreshGuideLanguage();
+        HomePage.IsVisibleChanged += (_, _) => { if (HomePage.IsVisible) RefreshGuideLanguage(); };
+        SupportGroup.IsVisibleChanged += (_, _) => { if (SupportGroup.IsVisible) RefreshGuideLanguage(); };
         InviteLocal.IsEnabled = local;
         if (!local) InviteHint.Text = "本机保留现有远控服务。你可以在首页连接其他电脑。";
         LocalSettingsHint.Text = local ? "分享邀请，或输入对方的四位连接码，允许一台新设备连接。" : InviteHint.Text;
@@ -183,6 +187,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             }
 
             _hostsLoaded = true;
+            if (hosts.Count == 0 && !_guideUsed && !GuideWasDismissed())
+                FirstConnectionGuide.IsExpanded = true;
             if (Hosts.Count > 0)
             {
                 HostsList.SelectedIndex = 0;

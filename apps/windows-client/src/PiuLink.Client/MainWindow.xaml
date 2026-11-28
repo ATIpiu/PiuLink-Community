@@ -178,6 +178,18 @@
               </ItemsControl>
             </StackPanel>
           </Border>
+          <Expander x:Name="FirstConnectionGuide" Style="{StaticResource HostSection}" Margin="0,14,0,0"
+                    Tag="{x:Static art:HostSymbol.Invitation}" Collapsed="Guide_Collapsed">
+            <StackPanel>
+              <TextBlock x:Name="GuideConnectText" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"/>
+              <Button x:Name="GuideEnterAddress" HorizontalAlignment="Left" Margin="0,8,0,0" Click="GuideEnterAddress_Click"/>
+              <StackPanel x:Name="GuideReceive">
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,14,0,12"/>
+                <TextBlock x:Name="GuideReceiveText" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"/>
+                <Button x:Name="GuideOpenAccess" HorizontalAlignment="Left" Margin="0,8,0,0" Click="OpenLocalAccess_Click"/>
+              </StackPanel>
+            </StackPanel>
+          </Expander>
           <TextBlock Text="我的设备" FontSize="18" FontWeight="SemiBold" Margin="2,25,0,8"/>
           <TextBlock x:Name="NoDevicesHint" Text="连接过的电脑会出现在这里。" Foreground="{DynamicResource MutedBrush}"/>
           <ItemsControl ItemsSource="{Binding Hosts}" Margin="0,4,0,0">
@@ -391,7 +403,9 @@
   </HeaderedContentControl>
   <TextBlock x:Name="AppearanceError" TextWrapping="Wrap" Foreground="{DynamicResource ErrorBrush}"/>
 </StackPanel>
-<StackPanel x:Name="SupportGroup"><ContentControl x:Name="ClientLogBody"/>
+<StackPanel x:Name="SupportGroup">
+<Button x:Name="ShowFirstConnectionGuide" HorizontalAlignment="Left" Margin="0,8,0,14" Click="ShowGuide_Click"/>
+<ContentControl x:Name="ClientLogBody"/>
 <Border Style="{StaticResource CardStyle}"><StackPanel><TextBlock Text="PiuLink Windows" FontSize="18" FontWeight="SemiBold"/><WrapPanel Margin="0,12,0,0"><Button x:Name="UpdateButton" Content="检查更新" Click="CheckForUpdate_Click" Margin="0,0,8,0"/><Button Content="查看运行记录" Click="ViewLogs_Click"/><Button Content="卸载与清理" Margin="8,0,0,0" Click="Cleanup_Click"/></WrapPanel><TextBlock x:Name="UpdateMessage" TextWrapping="Wrap" Margin="0,6,0,0"/></StackPanel></Border>
 <Expander Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Diagnostics}" Header="连接遇到问题？" Margin="0,14"><StackPanel Margin="10">
 <TextBlock Text="连接详情" Style="{StaticResource SettingsSectionTitle}" Margin="0,18,0,0" />
