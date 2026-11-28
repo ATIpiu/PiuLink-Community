@@ -1,0 +1,108 @@
+using System.Windows;
+using System.Windows.Threading;
+using PiuLink.Desktop;
+using PiuLink.Host.Core.Sunshine;
+using PiuLink.Host.Services;
+using PiuLink.Rendezvous;
+
+namespace PiuLink.Host;
+
+public partial class AccessWindow : Window
+{
+    private readonly MainWindow _local;
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly CancellationTokenSource _closed = new();
+
+    internal AccessWindow(MainWindow local)
+    {
+        _local = local;
+        InitializeComponent();
+        Refresh();
+        _timer.Tick += (_, _) => Refresh();
+        _timer.Start();
+        Closed += (_, _) => { _timer.Stop(); _closed.Cancel(); _closed.Dispose(); };
+    }
+
+    private void Refresh()
+    {
+        var (enabled, link, request) = _local.InvitationState;
+        Share.Content = link != null ? "复制邀请链接" : enabled ? "正在准备邀请…" : "开启邀请";
+        Share.IsEnabled = link != null || !enabled;
+        Stop.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+        NetworkRequest.Visibility = request != null ? Visibility.Visible : Visibility.Collapsed;
+        NetworkRequest.Content = request;
+        NetworkRequest.Tag = _local.PendingNetworkRequest;
+    }
+
+    private async void Share_Click(object sender, RoutedEventArgs e)
+    {
+        try {
+            var link = _local.InvitationState.Link;
+            if (link == null) { _local.EnableInvitation(); InviteFeedback.Text = "等待连接服务就绪后，点「复制邀请链接」。"; }
+            else {
+                var result = await DesktopClipboard.CopyAsync(this, link, _closed.Token);
+                InviteFeedback.Text = result == CopyResult.Copied ? "已复制。将链接发给对方即可。" : "未能复制，请重试。";
+            }
+        } catch (Exception) { InviteFeedback.Text = "邀请暂时无法使用，请检查网络后再试。"; }
+        Refresh();
+    }
+
+    private void Stop_Click(object sender, RoutedEventArgs e)
+    {
+        try { _local.DisableInvitation(); InviteFeedback.Text = "已关闭邀请，旧链接将在约 90 秒内失效。已确认的设备仍可连接。"; }
+        catch (Exception) { InviteFeedback.Text = "没有成功关闭邀请，请重试。"; }
+        Refresh();
+    }
+
+    private async void Allow_Click(object sender, RoutedEventArgs e)
+    {
+        if (!SunshineApiClient.IsValidPairingPin(Digits.Text.Trim()) || string.IsNullOrWhiteSpace(DeviceName.Text)) {
+            PairFeedback.Text = "请填写设备名称和四位数字。"; return;
+        }
+        Allow.IsEnabled = false;
+        try { await _local.AllowNewDeviceAsync(Digits.Text.Trim(), DeviceName.Text.Trim()); Digits.Clear(); PairFeedback.Text = "已允许这台设备连接。"; }
+        catch (Exception) { PairFeedback.Text = "确认失败。请让对方重新发起连接，并输入新显示的数字。"; }
+        finally { Allow.IsEnabled = true; }
+    }
+
+    private void NetworkRequest_Click(object sender, RoutedEventArgs e)
+    {
+        if (NetworkRequest.Tag is TaskCompletionSource<bool> request && ReferenceEquals(request, _local.PendingNetworkRequest))
+            request.TrySetResult(true);
+    }
+}
+
+public partial class MainWindow
+{
+    private AccessWindow? _accessCenter;
+    internal (bool Enabled, string? Link, string? Request) InvitationState =>
+        (_inviteSession != null, _publishedInvite?.Link, _punchApproval != null ? PunchApproval.Content as string : null);
+    internal void ShowAccessCenter()
+    {
+        if (_accessCenter == null) {
+            _accessCenter = new AccessWindow(this);
+            _accessCenter.Closed += (_, _) => _accessCenter = null;
+        }
+        _accessCenter.Show();
+        _accessCenter.Activate();
+    }
+    internal TaskCompletionSource<bool>? PendingNetworkRequest => _punchApproval;
+    internal void EnableInvitation()
+    {
+        if (_inviteSession != null) return;
+        var service = InvitePreferences.Service;
+        var owner = InvitePublisher.NewOwner();
+        new WindowsCredentialStore().Write(InviteCredential, new(service == HostInvite.Base ? "enabled" : service, owner));
+        _ = MaintainInviteAsync(owner, service);
+    }
+    internal void DisableInvitation()
+    {
+        StopInvite_Click(this, new RoutedEventArgs());
+        if (_inviteSession != null) throw new InvalidOperationException();
+    }
+    internal async Task AllowNewDeviceAsync(string pin, string name)
+    {
+        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead() ?? throw new InvalidOperationException();
+        await _sunshineApi.SubmitPinAsync(pin, name, credential.Username, credential.Secret);
+    }
+}

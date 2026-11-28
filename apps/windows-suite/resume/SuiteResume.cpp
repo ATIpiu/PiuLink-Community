@@ -25,6 +25,35 @@ struct Role {
 Role roles[] = {{L"Host", L"PiuLink.Host.exe", L"--silent"}, {L"Client", L"PiuLink.Client.exe", L""}};
 ComPtr<IBootstrapperEngine> engine;
 
+HRESULT DetectLocalHost(const std::wstring& programFiles) {
+    constexpr auto key = L"SYSTEM\\CurrentControlSet\\Services\\SunshineService";
+    HKEY service = nullptr;
+    auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_QUERY_VALUE, &service);
+    if (status == ERROR_FILE_NOT_FOUND)
+        return engine->SetVariableNumeric(L"PiuLinkInstallHost", 1);
+    if (status != ERROR_SUCCESS) return HRESULT_FROM_WIN32(status);
+    wchar_t path[32768]{};
+    DWORD bytes = sizeof(path);
+    status = RegGetValueW(service, nullptr, L"ImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, path, &bytes);
+    RegCloseKey(service);
+    if (status != ERROR_SUCCESS) return HRESULT_FROM_WIN32(status);
+
+    std::wstring image(path);
+    if (image.size() >= 2 && image.front() == L'"' && image.back() == L'"')
+        image = image.substr(1, image.size() - 2);
+    const auto tools = programFiles + L"\\ATIPiu Labs\\PiuLink Host\\engine\\tools\\";
+    const bool ours = !_wcsicmp(image.c_str(), (tools + L"PiuLink.Engine.Service.exe").c_str()) ||
+                      !_wcsicmp(image.c_str(), (tools + L"sunshinesvc.exe").c_str());
+    if (!ours) {
+        engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"Independent streaming service detected; preserving it and installing the remote controller.");
+        // An older Host MSI has service removal actions. Do not plan its removal
+        // if another product has since taken over its service registration.
+        if (GetFileAttributesW(roles[0].path.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return HRESULT_FROM_WIN32(ERROR_SERVICE_EXISTS);
+    }
+    return engine->SetVariableNumeric(L"PiuLinkInstallHost", ours ? 1 : 0);
+}
+
 DWORD RunningInThisSession(const Role& role) {
     DWORD session = 0;
     if (role.path.empty() || !ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session) return 0;
@@ -143,6 +172,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI BAFunctionsCreate(const BA_FUNCT
     try {
         for (auto& role : roles)
             role.path = std::wstring(folder) + L"\\ATIPiu Labs\\PiuLink " + role.package + L"\\" + role.executable;
+        hr = DetectLocalHost(folder);
     } catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
     CoTaskMemFree(folder);
     result->pfnBAFunctionsProc = OnMessage;

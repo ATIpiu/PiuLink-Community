@@ -1,6 +1,8 @@
 # Windows 整合版
 
-整合版在 Windows x64 上一次安装 PiuLink Host 和 PiuLink Client。首次安装、升级和本机安装验收统一使用整合版 EXE。Host 和 Client 的 MSI 仅用于构建和校验整合包。
+Windows x64 使用同一个整合版 EXE 安装、升级和修复。开始菜单中只有 PiuLink。打开后可以直接连接其他电脑或邀请对方连接本机。画面、声音、键盘鼠标和更新都在设置里。
+
+普通安装会同时配置发起连接和接收连接所需的组件。如果安装时检测到独立 Sunshine 已占用本机串流服务，整合版只配置发起连接的组件，接收连接继续由已有 Sunshine 负责。以后移除独立 Sunshine，可卸载并重新安装整合版以补齐本机服务。Host 和 Client MSI 是整合包的内部构建输入。
 
 先构建公开预览版 Host MSI 和 x64 Client MSI，再从仓库根目录运行以下命令。
 

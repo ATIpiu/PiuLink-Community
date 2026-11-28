@@ -9,12 +9,13 @@
           LicenseUrl="https://github.com/ATIpiu/PiuLink-Community/blob/main/LICENSE.md"
           SuppressOptionsUI="yes" />
     </BootstrapperApplication>
+    <Variable Name="PiuLinkInstallHost" Type="numeric" Value="0" />
     <Chain>
       <?ifdef HostCacheId?>
-      <MsiPackage Id="Host" Name="Host\PiuLink-Host.msi" SourceFile="$(var.HostMsi)" CacheId="$(var.HostCacheId)" Compressed="yes" Vital="yes" />
+      <MsiPackage Id="Host" InstallCondition="PiuLinkInstallHost" Name="Host\PiuLink-Host.msi" SourceFile="$(var.HostMsi)" CacheId="$(var.HostCacheId)" Compressed="yes" Vital="yes" />
       <MsiPackage Id="Client" Name="Client\PiuLink-Client.msi" SourceFile="$(var.ClientMsi)" CacheId="$(var.ClientCacheId)" Compressed="yes" Vital="yes" />
       <?else?>
-      <MsiPackage Id="Host" SourceFile="$(var.HostMsi)" Compressed="yes" Vital="yes" />
+      <MsiPackage Id="Host" InstallCondition="PiuLinkInstallHost" SourceFile="$(var.HostMsi)" Compressed="yes" Vital="yes" />
       <MsiPackage Id="Client" SourceFile="$(var.ClientMsi)" Compressed="yes" Vital="yes" />
       <?endif?>
     </Chain>

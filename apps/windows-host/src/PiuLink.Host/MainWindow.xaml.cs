@@ -695,7 +695,7 @@ public partial class MainWindow : Window
             Padding = new Forms.Padding(8),
             Renderer = new Forms.ToolStripProfessionalRenderer(new PiuLinkTrayColors())
         };
-        var openItem = new Forms.ToolStripMenuItem("Open PiuLink Host") { Font = new Drawing.Font("Segoe UI Semibold", 10F) };
+        var openItem = new Forms.ToolStripMenuItem("PiuLink") { Font = new Drawing.Font("Segoe UI Semibold", 10F) };
         var networkItem = new Forms.ToolStripMenuItem("Private network · Checking") { Enabled = false };
         var sunshineItem = new Forms.ToolStripMenuItem("Streaming host · Checking") { Enabled = false };
         var refreshItem = new Forms.ToolStripMenuItem("Refresh status");
@@ -707,7 +707,7 @@ public partial class MainWindow : Window
         var silentItem = new Forms.ToolStripMenuItem("Start silently in tray") { CheckOnClick = true, Checked = HostPreferences.StartSilently };
         var exitItem = new Forms.ToolStripMenuItem("Exit PiuLink");
 
-        openItem.Click += (_, _) => Dispatcher.Invoke(ShowFromTray);
+        openItem.Click += (_, _) => Dispatcher.Invoke(OpenSuiteHome);
         refreshItem.Click += (_, _) => Dispatcher.Invoke(async () => await RefreshAsync());
         recoverItem.Click += (_, _) => Dispatcher.Invoke(() => RecoverWindows_Click(this, new RoutedEventArgs()));
         logsItem.Click += (_, _) => Dispatcher.Invoke(() => ViewLogs_Click(this, new RoutedEventArgs()));
@@ -736,10 +736,10 @@ public partial class MainWindow : Window
         {
             ContextMenuStrip = menu,
             Icon = CreatePiuLinkIcon(),
-            Text = "PiuLink Host",
+            Text = "PiuLink",
             Visible = true
         };
-        icon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowFromTray);
+        icon.DoubleClick += (_, _) => Dispatcher.Invoke(OpenSuiteHome);
         return (icon, networkItem, sunshineItem, autoStartItem, silentItem);
     }
 
@@ -964,6 +964,15 @@ public partial class MainWindow : Window
             InstallMicrophoneDeviceButton.IsEnabled = true;
             _microphoneSetupBusy = false;
         }
+    }
+
+    private void OpenSuiteHome()
+    {
+        var client = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "ATIPiu Labs", "PiuLink Client", "PiuLink.Client.exe");
+        if (!File.Exists(client)) { ShowFromTray(); return; }
+        try { Process.Start(new ProcessStartInfo(client) { UseShellExecute = false }); }
+        catch (Win32Exception) { ShowFromTray(); }
     }
 
     internal void ShowFromTray()

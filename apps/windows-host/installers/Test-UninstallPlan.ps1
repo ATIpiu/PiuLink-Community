@@ -14,6 +14,5 @@ try { Get-SunshineUninstallPlan @([pscustomobject]@{DisplayName='Sunshine';PSChi
 if (!$rejected) { throw 'Untrusted uninstall command accepted' }
 [xml]$xml=Get-Content (Join-Path $PSScriptRoot 'PiuLink.Host.Setup\Package.wxs') -Raw
 $ns=[Xml.XmlNamespaceManager]::new($xml.NameTable);$ns.AddNamespace('w','http://wixtoolset.org/schemas/v4/wxs')
-$action=$xml.SelectSingleNode('//w:Custom[@Action="RemoveStandaloneSunshineOnUninstall"]',$ns)
-if ($action.Condition -ne 'Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE') { throw 'Upgrade/repair uninstall guard changed' }
-'PASS exact Sunshine MSI selection, Tailscale preservation, absent engine, unsafe command rejection, upgrade/repair guards'
+if ($xml.SelectSingleNode('//w:CustomAction[@Id="RemoveStandaloneSunshineOnUninstall"]',$ns)) { throw 'PiuLink must never uninstall a separate Sunshine installation' }
+'PASS legacy cleanup plan and separation from PiuLink MSI uninstall'

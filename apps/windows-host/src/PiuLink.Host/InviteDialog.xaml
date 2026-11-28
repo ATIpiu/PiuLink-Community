@@ -1,5 +1,6 @@
 <Window x:Class="PiuLink.Host.InviteDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:art="clr-namespace:PiuLink.Host;assembly=PiuLink.Desktop.Artwork"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:PiuLink.Host"
         Width="540" MinWidth="360" SizeToContent="Height" ResizeMode="CanResize"
@@ -21,7 +22,7 @@
         <DockPanel Margin="0,0,0,16">
           <Border x:Name="HeaderIconPanel" Width="40" Height="40" CornerRadius="11"
                   Background="{Binding PlateBrush, ElementName=HeaderIcon}" Margin="0,0,12,0">
-            <local:HostArtwork x:Name="HeaderIcon" Symbol="Invitation" Width="25" Height="25"/>
+            <art:HostArtwork x:Name="HeaderIcon" Symbol="Invitation" Width="25" Height="25"/>
           </Border>
           <TextBlock x:Name="HeadingText" FontFamily="{StaticResource DisplayFont}" FontSize="22"
                      FontWeight="SemiBold" TextWrapping="Wrap" VerticalAlignment="Center"/>

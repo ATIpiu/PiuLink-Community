@@ -72,18 +72,19 @@ public partial class App : System.Windows.Application
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
         var sending = e.Args.Length > 1 && e.Args[0] == "--send";
         if (sending) FileSendEntry.Enqueue(e.Args.Skip(1).ToArray());
-        byte launchCommand = sending ? (byte)3 : (byte)1;
+        byte launchCommand = sending ? (byte)3 : e.Args.Contains("--access") ? (byte)4 : (byte)1;
         try
         {
             _instance = new SingleInstanceService();
             if (!_instance.IsPrimary)
             {
-                if (!await _instance.ActivateExistingAsync(launchCommand, 0))
+                if (!e.Args.Contains("--silent") && !await _instance.ActivateExistingAsync(launchCommand, 0))
                     System.Windows.MessageBox.Show("PiuLink 已在运行，但暂时无法唤回窗口。请从系统托盘打开；如果它运行在其他 Windows 会话，请切回该会话。", "PiuLink");
                 Shutdown();
                 return;
             }
             _instance.Listen((command, appId) => Dispatcher.BeginInvoke(new Action(() => {
+                if (command == 4 && MainWindow is PiuLink.Host.MainWindow access) { access.ShowAccessCenter(); return; }
                 ActivateExistingWindow();
                 if (command == 3 && MainWindow is PiuLink.Host.MainWindow senderWindow)
                 {
@@ -111,6 +112,7 @@ public partial class App : System.Windows.Application
         if (sending) { var files = FileSendEntry.Drain(); if (files.Length > 0) window.SendFilesToPhone(files); }
         if (e.Args.Any(argument => string.Equals(argument, "--silent", StringComparison.OrdinalIgnoreCase)))
             window.HideOnStartup();
+        else if (launchCommand == 4) { window.HideOnStartup(); window.ShowAccessCenter(); }
     }
 
     private void ActivateExistingWindow()

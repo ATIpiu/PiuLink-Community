@@ -26,8 +26,9 @@ public partial class MainWindow
         if (_punchApproval != null) return false;
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _punchApproval = pending;
-        PunchApproval.Content = $"允许新设备打洞 · {fingerprint[..12]}";
+        PunchApproval.Content = $"允许这台设备尝试连接 · {fingerprint[..12]}";
         PunchApproval.Visibility = Visibility.Visible;
+        if (!IsVisible) ShowAccessCenter();
         try { return await pending.Task.WaitAsync(TimeSpan.FromSeconds(20),token); }
         catch (TimeoutException) { return false; }
         finally { PunchApproval.Visibility = Visibility.Collapsed; _punchApproval = null; }
@@ -73,9 +74,7 @@ public partial class MainWindow
                 var service = InvitePreferences.Service;
                 var warning = new InviteDialog(true, service, false, null) { Owner = this };
                 if (warning.ShowDialog() != true) return;
-                var owner = InvitePublisher.NewOwner();
-                new WindowsCredentialStore().Write(InviteCredential, new(service == HostInvite.Base ? "enabled" : service, owner));
-                _ = MaintainInviteAsync(owner, service);
+                EnableInvitation();
             }
         }
         catch (Exception error) { InviteStatus.Text = error.Message; }

@@ -68,6 +68,7 @@ public partial class MainWindow : Window
     {
         _repository = repository;
         InitializeComponent();
+        BrandTile.MouseEnter += (_, _) => BrandIcon.Replay();
         StreamSurface.MousePosition += (x,y,w,h) => _activeStream?.MousePosition(x,y,w,h);
         StreamSurface.MouseDelta += (x,y) => _activeStream?.MouseMove(x,y);
         StreamSurface.MouseButton += (action,button) => _activeStream?.MouseButton(action,button);
@@ -94,6 +95,13 @@ public partial class MainWindow : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
+        bool local = File.Exists(LocalHostPath);
+        InviteLocal.IsEnabled = ThisPcSettings.IsEnabled = ExpertTools.IsEnabled = local;
+        if (!local) InviteHint.Text = "本机保留现有远控服务。你可以在首页连接其他电脑。";
+        LocalSettingsHint.Text = local ? "分享邀请，或输入对方的四位连接码，允许一台新设备连接。" : InviteHint.Text;
+        SectionMarker.Track(HomeNav);
+        Hosts.CollectionChanged += (_, _) => NoDevicesHint.Visibility = Hosts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        StartLocalHost("--silent");
         await ClientLog.WriteAsync("Client started");
         _engineLocation = _engineLocator.Locate();
         _qtEngineLocation = _qtEngineLocator.Locate();
@@ -242,19 +250,30 @@ public partial class MainWindow : Window
             }
         }
         finally { _hostMutation.Release(); }
-        ScreenStatusText.Text = discovered.Count == 0 ? "局域网内未发现 PiuLink Host / Sunshine。" :
+        ScreenStatusText.Text = discovered.Count == 0 ? "附近没有找到可连接的电脑。" :
             additions.Length == 0 ? $"发现 {discovered.Count} 台电脑，均已在列表中。" : $"已发现并添加 {additions.Length} 台电脑。";
     }
 
     private async void SaveHost_Click(object sender, RoutedEventArgs e)
     {
+        try
+        {
+            var profile = await SaveAddressAsync(HostAddressInput.Text.Trim(), HostNameInput.Text, false);
+            if (profile == null || _closed) return;
+            AddHostPanel.Visibility = Visibility.Collapsed;
+            HostsList.SelectedItem = profile;
+        }
+        catch (Exception error) { AddHostError.Text = error.Message; AddHostError.Visibility = Visibility.Visible; }
+    }
+
+    private async Task<HostProfile?> SaveAddressAsync(string input, string name, bool allowExisting)
+    {
         await _hostMutation.WaitAsync();
         try
         {
-            if (_closed) return;
+            if (_closed) return null;
             if (!_hostsLoaded)
                 throw new InvalidOperationException("主机列表尚未成功读取，暂时不能保存，以免覆盖原记录。请修复读取错误后重新打开客户端。");
-            var input = HostAddressInput.Text.Trim();
             var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
             HostEndpoint endpoint;
             try { endpoint = await HostEndpoint.ResolveAsync(input); }
@@ -264,12 +283,13 @@ public partial class MainWindow : Window
                 ?? Hosts.FirstOrDefault(h => string.Equals(h.Address, address, StringComparison.OrdinalIgnoreCase) && (invite == null || h.InviteLink == null));
             if (existing != null && invite == null)
             {
-                throw new InvalidOperationException("这台电脑已经在列表中。 ");
+                if (allowExisting) return existing;
+                throw new InvalidOperationException("这台电脑已经在列表中。");
             }
 
-            var displayName = string.IsNullOrWhiteSpace(HostNameInput.Text)
+            var displayName = string.IsNullOrWhiteSpace(name)
                 ? endpoint.Host
-                : HostNameInput.Text.Trim();
+                : name.Trim();
             if (displayName.Length > 80)
             {
                 throw new InvalidOperationException("显示名称不能超过 80 个字符。 ");
@@ -279,17 +299,10 @@ public partial class MainWindow : Window
                 ? new HostProfile(Guid.NewGuid(), displayName, address, DateTimeOffset.UtcNow, InviteLink: invite?.Link)
                 : existing with { Address = address, InviteLink = invite?.Link };
             await _repository.SaveAsync(WithDrafts(existing == null ? Hosts.Append(profile) : Hosts.Select(h => h.Id == profile.Id ? profile : h)));
-            if (_closed) return;
+            if (_closed) return null;
             if (existing == null) Hosts.Add(profile);
             else Hosts[Hosts.IndexOf(existing)] = profile;
-            AddHostPanel.Visibility = Visibility.Collapsed;
-            HostsList.SelectedItem = profile;
-        }
-        catch (Exception exception)
-        {
-            if (_closed) return;
-            AddHostError.Text = exception.Message.Trim();
-            AddHostError.Visibility = Visibility.Visible;
+            return profile;
         }
         finally { _hostMutation.Release(); }
     }
@@ -310,7 +323,7 @@ public partial class MainWindow : Window
         UpdateStreamAction();
         UpdateSelectionState();
         BeginDisplayInventoryLoad();
-        if (SelectedHost is not null) await RefreshSelectedHostAsync();
+        if (SelectedHost is not null) await (_selectionRefresh = RefreshSelectedHostAsync());
     }
 
     private void BeginDisplayInventoryLoad()
@@ -320,8 +333,8 @@ public partial class MainWindow : Window
         // imply that window gathering is available during this short gap.
         HostDisplayCombo.IsEnabled = false;
         GatherWindowsCheckBox.IsEnabled = false;
-        GatherWindowsCheckBox.ToolTip = "正在读取当前 Host 的显示器能力…";
-        DisplayCapabilityHint.Text = "正在读取当前 Host 的显示器和窗口集中能力…";
+        GatherWindowsCheckBox.ToolTip = "正在读取对方的屏幕信息…";
+        DisplayCapabilityHint.Text = "正在查找对方的屏幕…";
     }
 
     private void UpdateSelectionState()
@@ -339,7 +352,7 @@ public partial class MainWindow : Window
         var endpoint = HostEndpoint.Parse(host.Address);
         SettingsSaveStatus.SetResourceReference(ForegroundProperty, "SuccessBrush");
         _saveFailed = false;
-        SettingsSaveStatus.Text = "已保存；下次启动时使用这些参数。";
+        SettingsSaveStatus.Text = "已保存，下次连接时生效。";
         SelectedHostName.Text = host.Name;
         SelectedHostAddress.Text = host.Address;
         ConnectionKindText.Text = host.InviteLink != null ? "直连邀请" : endpoint.IsTailscaleAddress ? "TAILSCALE" : "LAN / 手动地址";
@@ -368,6 +381,7 @@ public partial class MainWindow : Window
         _refreshCancellation = new CancellationTokenSource();
         var cancellationToken = _refreshCancellation.Token;
         SetRefreshBusy(true);
+        _needsPairing = null;
         Applications.Clear();
 
         try
@@ -376,7 +390,7 @@ public partial class MainWindow : Window
             cancellationToken.ThrowIfCancellationRequested();
             SelectedHostAddress.Text = endpoint.MoonlightTarget;
             await ClientLog.WriteAsync($"Refreshing host {host.Name} at {endpoint.MoonlightTarget}");
-            ReachabilityText.Text = "正在连接 Sunshine…";
+            ReachabilityText.Text = "正在联系对方…";
             ReachabilityDot.Fill = (Brush)FindResource("SubtleBrush");
             var probe = await _probeService.ProbeAsync(endpoint, TimeSpan.FromSeconds(3), cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
@@ -385,7 +399,7 @@ public partial class MainWindow : Window
                 await ClientLog.WriteAsync($"Host probe failed for {host.Name}: {probe.Detail}");
                 ReachabilityDot.Fill = (Brush)FindResource("ErrorBrush");
                 ReachabilityText.Text = "无法连接";
-                AppsHintText.Text = "请确认主机在线、Sunshine 已启动，并检查地址或 Tailscale 状态。";
+                AppsHintText.Text = "请确认对方电脑已开机、已打开远控，再检查地址。";
                 return;
             }
 
@@ -430,8 +444,9 @@ public partial class MainWindow : Window
             {
                 var detail = FriendlyMoonlightError(result.StandardError, result.StandardOutput);
                 await ClientLog.WriteAsync($"Application list failed for {host.Name}: {detail}");
+                if (detail.Contains("not been paired", StringComparison.OrdinalIgnoreCase) || detail.Contains("not paired", StringComparison.OrdinalIgnoreCase)) _needsPairing = host.Id;
                 AppsHintText.Text = detail.Contains("not been paired", StringComparison.OrdinalIgnoreCase)
-                    ? "主机在线但尚未配对。点击右上角“配对”。"
+                    ? "需要对方确认首次连接。"
                     : $"无法读取应用：{detail}";
                 return;
             }
@@ -452,12 +467,12 @@ public partial class MainWindow : Window
             catch (Exception error) {
                 HostDisplayCombo.IsEnabled = false;
                 GatherWindowsCheckBox.IsEnabled = false;
-                GatherWindowsCheckBox.ToolTip = "无法读取当前 Host 的显示器能力。";
-                DisplayCapabilityHint.Text = "无法读取当前 Host 的显示器能力；请检查 Host 连接后重试。";
+                GatherWindowsCheckBox.ToolTip = "无法读取对方的屏幕信息。";
+                DisplayCapabilityHint.Text = "无法读取对方的屏幕信息；请检查对方是否在线。";
                 ScreenStatusText.Text = "屏幕接口不可用：" + error.Message;
             }
             AppsHintText.Text = Applications.Count == 0
-                ? "Sunshine 没有返回可用应用。"
+                ? "对方还没有可打开的桌面或应用。"
                 : $"已读取 {Applications.Count} 个应用。";
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -482,7 +497,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void PairHost_Click(object sender, RoutedEventArgs e)
+    private async void PairHost_Click(object sender, RoutedEventArgs e) => await PairSelectedAsync();
+
+    private async Task PairSelectedAsync()
     {
         var host = SelectedHost;
         if (host is null || _qtMoonlight is null)
@@ -508,7 +525,7 @@ public partial class MainWindow : Window
                 PairingPanel.Visibility = Visibility.Collapsed;
                 PairingPinText.Text = "";
                 if (result.ExitCode == 0) await RefreshSelectedHostAsync();
-                else AppsHintText.Text = "配对未完成，请重新配对并在 Host 确认新的 PIN。";
+                else AppsHintText.Text = "对方尚未确认。请重新连接，让对方输入新的四位数字。";
             }
         }
         catch (Exception exception)
@@ -664,7 +681,7 @@ public partial class MainWindow : Window
             var inventory = await _companion.GetInventoryAsync(endpoint, token);
             token.ThrowIfCancellationRequested();
             var display = HostCompanionClient.ResolveStreamDisplay(inventory, selectedDisplayId, profile);
-            ScreenStatusText.Text = "正在准备 Host 屏幕…";
+            ScreenStatusText.Text = "正在打开对方的桌面…";
             string sessionId;
             try { sessionId = await _companion.PrepareAsync(endpoint, display, profile, token); }
             catch (RetainedDisplayRouteException) when (manualSettingsChange && !token.IsCancellationRequested)
@@ -695,7 +712,7 @@ public partial class MainWindow : Window
             finally { _launchingQt = false; }
             if (_closed) { launched.Stop(); await launched.WaitForExitAsync(); return; }
             await ClientLog.WriteAsync($"PiuLink stream process started for {host.Name}, app {appName}");
-            PerformanceText.Text = "Qt 引擎性能通道已连接，正在收集首个样本…";
+            PerformanceText.Text = "正在收集连接信息…";
             if (launched is MoonlightQtStreamSession qtSession)
             {
                 _activeEngineChannel = qtSession.Channel;
@@ -708,7 +725,7 @@ public partial class MainWindow : Window
             ToggleVirtualGamepadButton.IsEnabled = _activeEngineChannel?.IsConnected == true;
             UpdateVirtualGamepadOverlay();
             CancelPreparationButton.Visibility = Visibility.Collapsed;
-            ScreenStatusText.Text = _liveDesktop == null ? "已打开 PiuLink 串流窗口。"
+            ScreenStatusText.Text = _liveDesktop == null ? "已打开 远程桌面窗口。"
                 : "串流中可在这里实时调整虚拟桌面的分辨率。";
             UpdateStreamAction();
             await _hostMutation.WaitAsync();
@@ -745,7 +762,7 @@ public partial class MainWindow : Window
             scheduleReconnect = StreamReconnectPolicy.ShouldReconnect(
                 launched.ExitCode, _closed || _restarting || _userRequestedDisconnect || token.IsCancellationRequested, reconnectAttempt);
             if (!_closed && SelectedHost?.Id == host.Id)
-                ScreenStatusText.Text = launched.ExitCode == 0 || _userRequestedDisconnect ? "串流已结束，可以重新连接。" : scheduleReconnect
+                ScreenStatusText.Text = launched.ExitCode == 0 || _userRequestedDisconnect ? "远控已结束，可以重新连接。" : scheduleReconnect
                     ? "检测到串流异常中断，正在等待网络恢复…"
                     : $"串流异常退出（{launched.ExitCode}）。请检查 Host 和网络后重试。";
             if (!_closed && SelectedHost?.Id == host.Id && _lastEngineTelemetry is { } finalSample && !scheduleReconnect)
@@ -997,7 +1014,7 @@ public partial class MainWindow : Window
         await SaveDraftsAsync();
         var process = _activeStream; var host = _activeHost; var app = _activeApp;
         if (process is null || host is null || app is null || host.Id != SelectedHost?.Id) {
-            SettingsSaveStatus.Text = "已保存；下次启动时使用这些参数。"; return;
+            SettingsSaveStatus.Text = "已保存，下次连接时生效。"; return;
         }
             process.Stop();
             // The existing launch task owns/disposes the process. Wait on its registration instead.
@@ -1047,7 +1064,7 @@ public partial class MainWindow : Window
                 SettingsSaveStatus.SetResourceReference(ForegroundProperty, "SuccessBrush");
                 SettingsSaveStatus.Text = _activeHost?.Id == host.Id && _activeStream is not null
                     ? "已保存；点击“应用并重连”让当前串流使用新参数。"
-                    : "已保存；下次启动时使用这些参数。";
+                    : "已保存，下次连接时生效。";
             }
         } catch (Exception error) { if (!_closed && SelectedHost?.Id == host.Id) SetSaveError("未保存：" + error.Message); }
     }
@@ -1094,19 +1111,127 @@ public partial class MainWindow : Window
         {
             SettingsSaveStatus.Text = canApplyToCurrentStream
                 ? "已保存；当前串流正在使用已应用的参数。"
-                : "已保存；下次启动时使用这些参数。";
+                : "已保存，下次连接时生效。";
         }
         CancelPreparationButton.IsEnabled = true;
     }
-    private void ContentColumns_SizeChanged(object sender, SizeChangedEventArgs e) {
-        if (SettingsCard is null) return;
-        bool compact = e.NewSize.Width < 740;
-        ApplicationsColumn.Width = new GridLength(compact ? 1 : 2, GridUnitType.Star);
-        ColumnGap.Width = new GridLength(compact ? 0 : 14);
-        SettingsColumn.Width = compact ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
-        Grid.SetColumn(SettingsCard, compact ? 0 : 2);
-        Grid.SetRow(SettingsCard, compact ? 1 : 0);
-        SettingsCard.Margin = compact ? new Thickness(0, 14, 0, 0) : new Thickness(0);
+    private static string LocalHostPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        "ATIPiu Labs", "PiuLink Host", "PiuLink.Host.exe");
+    private bool _homeConnecting;
+    private Guid? _needsPairing;
+    private Task _selectionRefresh = Task.CompletedTask;
+
+    private void HomeNav_Click(object sender, RoutedEventArgs e) => ShowSection(HomePage);
+    private void ShowDevices_Click(object sender, RoutedEventArgs e) => ShowSection(DevicesPage);
+    private void ShowSection(FrameworkElement target)
+    {
+        foreach (var page in new FrameworkElement[] { HomePage, SettingsPage, DevicesPage })
+            page.Visibility = page == target ? Visibility.Visible : Visibility.Collapsed;
+        HomeNav.IsChecked = target == HomePage;
+        if (target == HomePage)
+        {
+            SectionMarker.Track(HomeNav);
+            HomeArt.Replay();
+        }
+    }
+
+    private void SelectSettingsTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is RadioButton button) SelectSettingsTab(button.Name[..^3]);
+    }
+
+    private void SelectSettingsTab(string tab)
+    {
+        ShowSection(SettingsPage);
+        foreach (var item in new[] { (AccessTab, AccessGroup), (PictureTab, PictureGroup), (InputTab, InputGroup), (SupportTab, SupportGroup) })
+        {
+            bool selected = item.Item1.Name == tab + "Tab";
+            item.Item1.IsChecked = selected;
+            item.Item2.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+            if (selected) {
+                SectionHeading.Text = item.Item1.Content.ToString();
+                SectionMarker.Track(item.Item1);
+                SectionArt.Symbol = (PiuLink.Host.HostSymbol)item.Item1.Tag;
+                SectionArt.Replay();
+            }
+        }
+        DeviceSettings.Visibility = tab is "Picture" or "Input" ? Visibility.Visible : Visibility.Collapsed;
+        SettingsCard.Visibility = SelectedHost == null ? Visibility.Collapsed : Visibility.Visible;
+        SelectDeviceHint.Visibility = SelectedHost == null ? Visibility.Visible : Visibility.Collapsed;
+        SettingsScroll.ScrollToTop();
+    }
+
+    private void OpenLocalSettings_Click(object sender, RoutedEventArgs e) => StartLocalHost("--settings");
+    private void OpenLocalAccess_Click(object sender, RoutedEventArgs e) => StartLocalHost("--access");
+    private static void StartLocalHost(string action)
+    {
+        if (!File.Exists(LocalHostPath)) return;
+        try { Process.Start(new ProcessStartInfo(LocalHostPath, action) { UseShellExecute = false }); }
+        catch (Exception ex) when (ex is Win32Exception or IOException)
+        {
+            ClientLog.ErrorSync("local.start", "app", "Could not open local remote access settings", ex);
+            if (action != "--silent") MessageBox.Show("无法打开本机设置，请修复 PiuLink 整合版。", "PiuLink");
+        }
+    }
+
+    private async void Address_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        e.Handled = true;
+        await ConnectHomeAsync(null);
+    }
+
+    private async void ConnectHome_Click(object sender, RoutedEventArgs e) => await ConnectHomeAsync(null);
+    private async void ConnectRecent_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: HostProfile host }) await ConnectHomeAsync(host);
+    }
+
+    private async Task ConnectHomeAsync(HostProfile? target)
+    {
+        if (_homeConnecting) return;
+        var input = ConnectAddress.Text.Trim();
+        if (target == null && input.Length == 0)
+        {
+            HomeFeedback.Text = "请输入对方的地址，或在下方选择一台电脑。";
+            ConnectAddress.Focus(); return;
+        }
+        _homeConnecting = true;
+        RemoteButton.IsEnabled = false;
+        HomeApps.Visibility = Visibility.Collapsed;
+        HomeFeedback.Text = "正在联系对方…";
+        try
+        {
+            target ??= Hosts.FirstOrDefault(h => string.Equals(h.Address, input, StringComparison.OrdinalIgnoreCase) ||
+                                                  string.Equals(h.InviteLink, input, StringComparison.Ordinal));
+            target ??= await SaveAddressAsync(input, "", allowExisting: true);
+            if (_closed || target == null) return;
+            if (SelectedHost?.Id == target.Id) await RefreshSelectedHostAsync();
+            else { HostsList.SelectedItem = target; await _selectionRefresh; }
+            if (_closed || SelectedHost?.Id != target.Id) return;
+            if (_needsPairing == target.Id)
+            {
+                HomeFeedback.Text = "首次连接，请对方在「发出邀请」里输入下面的四位数字。";
+                await PairSelectedAsync();
+            }
+            if (_closed || SelectedHost?.Id != target.Id) return;
+            var desktop = Applications.FirstOrDefault(a => a.Equals("Desktop", StringComparison.OrdinalIgnoreCase) || a == "桌面");
+            if (desktop == null)
+            {
+                HomeFeedback.Text = Applications.Count == 0 ? AppsHintText.Text : "选择要打开的桌面或应用。";
+                HomeApps.Visibility = Applications.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+                return;
+            }
+            CancelAutomaticReconnect();
+            HomeFeedback.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("Text") { Source = ScreenStatusText });
+            await StartAppAsync(SelectedHost, desktop);
+        }
+        catch (Exception error)
+        {
+            if (!_closed) HomeFeedback.Text = "连接未完成。请核对邀请链接或电脑地址，并确认对方已打开远控。";
+            await ClientLog.WriteAsync("Connection from home failed: " + error.GetType().Name);
+        }
+        finally { _homeConnecting = false; RemoteButton.IsEnabled = true; }
     }
 
     private void RebuildVideoModes() {
