@@ -56,9 +56,43 @@ function Remove-UserFolders {
         if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse }
     }
 }
+# Also runs in the administrator process. Its inputs are fixed program paths and
+# Windows rule metadata. No paths, commands or rule names come from the caller.
+$receiverFirewallRules = {
+    param([switch]$Remove)
+    $ErrorActionPreference = 'Stop'
+    $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ATIPiu Labs\PiuLink Client'
+    $programs = @('moonlight-qt\PiuLink-Stream.exe','moonlight-qt\PiuLink-Moonlight.exe',
+                  'third_party\moonlight\PiuLink-Moonlight.exe') | ForEach-Object { Join-Path $root $_ }
+    foreach ($rule in Get-NetFirewallRule -PolicyStore PersistentStore) {
+        if ($rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow' -or
+            $rule.Name -notmatch '^(TCP|UDP) Query User\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}(?<exe>.+)$') { continue }
+        $exe = $Matches.exe
+        if ($exe -notin $programs) { continue }
+        $application = $rule | Get-NetFirewallApplicationFilter
+        if ($application.Program -ne $exe) { continue }
+        if ($Remove) { $rule | Remove-NetFirewallRule -Confirm:$false }
+        else { $rule.Name }
+    }
+}
+function Remove-ReceiverFirewallRules {
+    if (!@(& $receiverFirewallRules).Count) { return }
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        & $receiverFirewallRules -Remove
+    } else {
+        # Elevate only the self-contained rule operation. The uninstaller may already
+        # have removed this script, and user-data cleanup must run as the original user.
+        $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+        $command = '& {' + $receiverFirewallRules.ToString() + '} -Remove'
+        $process = Start-Process -FilePath $shell -ArgumentList '-NoProfile','-NonInteractive','-Command',('"'+$command+'"') -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+        if ($process.ExitCode) { throw 'Windows 未能清除 PiuLink 的防火墙放行记录。请重试卸载与清理。' }
+    }
+}
 function Get-Inventory {
     [pscustomobject]@{ Suite = @(Get-Suite).Count; Processes = @(Get-OwnedProcesses).Count
         Service = [bool](Get-OwnedService); Startup = [bool](Get-Startup)
+        ReceiverFirewallRules = @(& $receiverFirewallRules).Count
         EngineProgram = Test-Path -LiteralPath "$hostRoot\engine\PiuLink.Engine.exe"
         HostProgram = Test-Path -LiteralPath "$hostRoot\PiuLink.Host.exe"
         ClientProgram = Test-Path -LiteralPath "$clientRoot\PiuLink.Client.exe" }
@@ -111,7 +145,9 @@ function Remove-Product {
         if ($process -and $process.Path -eq $record.ExecutablePath) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
     }
     if (Get-Startup) { Remove-ItemProperty -LiteralPath $runKey -Name 'PiuLink Host' }
+    Remove-ReceiverFirewallRules
     $after = Get-Inventory
+    if ($after.ReceiverFirewallRules) { throw '仍有 PiuLink 接收端防火墙放行记录，请重试卸载与清理。' }
     if ($after.Service -or $after.Processes -or $after.Startup -or $after.Suite -or $after.EngineProgram -or $after.HostProgram -or $after.ClientProgram) {
         throw '仍有 PiuLink 注册项或程序文件。若第三方卸载工具已删除安装记录，请用整合版安装包修复，然后再卸载。'
     }
@@ -121,13 +157,10 @@ function Remove-Product {
 if ($Inspect) { Get-Inventory; return }
 if ($Uninstall) { Remove-Product; return }
 Add-Type -AssemblyName System.Windows.Forms
-$ask = [Windows.Forms.MessageBox]::Show("将卸载 PiuLink 并检查后台服务、进程和开机启动项。正在进行的远控会断开。继续吗？",'卸载与清理','OKCancel','Question','Button2')
+$ask = [Windows.Forms.MessageBox]::Show("将卸载 PiuLink 并检查后台服务、进程、开机启动项和防火墙放行记录。正在进行的远控会断开。继续吗？",'卸载与清理','OKCancel','Question','Button2')
 if ($ask -ne 'OK') { return }
 $data = [Windows.Forms.MessageBox]::Show("同时删除当前 Windows 用户的 PiuLink 设置、保存的电脑、客户端身份和下载缓存？选择「否」可在重装后继续使用。主机配对、备份和显示恢复记录会保留。",'清理个人数据','YesNoCancel','Question','Button2')
 if ($data -eq 'Cancel') { return }
 $ClearUserData = $data -eq 'Yes'
-try { $null = Remove-Product; [void][Windows.Forms.MessageBox]::Show('已卸载。已检查 PiuLink 后台进程、服务和当前用户开机启动项。','PiuLink') }
+try { $null = Remove-Product; [void][Windows.Forms.MessageBox]::Show('已卸载。已检查 PiuLink 后台进程、服务、当前用户开机启动项及接收端防火墙放行记录。','PiuLink') }
 catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'清理未完成','OK','Warning'); exit 1 }
-
-
-

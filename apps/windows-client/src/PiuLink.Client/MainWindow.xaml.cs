@@ -130,6 +130,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
     public ObservableCollection<string> Applications { get; } = [];
 
+    private readonly List<HostProfile> _localHistory = [];
     private HostProfile? SelectedHost => HostsList.SelectedItem as HostProfile;
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -177,7 +178,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             foreach (var host in hosts.OrderByDescending(item => item.LastConnectedAt)
                          .ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase))
             {
-                Hosts.Add(host);
+                if (RemoteComputer.IsSelf(host)) _localHistory.Add(host);
+                else Hosts.Add(host);
             }
 
             _hostsLoaded = true;
@@ -322,7 +324,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 throw new InvalidOperationException("主机列表尚未成功读取，暂时不能保存，以免覆盖原记录。请修复读取错误后重新打开客户端。");
             var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
             HostEndpoint endpoint;
-            try { endpoint = await HostEndpoint.ResolveAsync(input); }
+            try { endpoint = await RemoteComputer.ResolveAsync(input); }
             catch (Exception error) { PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("resolve", error); throw; }
             var address = endpoint.MoonlightTarget;
             var existing = Hosts.FirstOrDefault(h => string.Equals(h.InviteLink, invite?.Link, StringComparison.Ordinal) && invite != null)
@@ -432,7 +434,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
         try
         {
-            var endpoint = await HostEndpoint.ResolveAsync(host.InviteLink ?? host.Address, host.Address, cancellationToken);
+            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             SelectedHostAddress.Text = endpoint.MoonlightTarget;
             await ClientLog.WriteAsync($"Refreshing host {host.Name} at {endpoint.MoonlightTarget}");
@@ -558,7 +560,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
         try
         {
-            var endpoint = await HostEndpoint.ResolveAsync(host.InviteLink ?? host.Address, host.Address);
+            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address);
             var pin = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4", System.Globalization.CultureInfo.InvariantCulture);
             PairingPinText.Text = pin;
             PairingPanel.Visibility = Visibility.Visible;
@@ -612,7 +614,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         if (host is null) return;
         SshHostButton.IsEnabled = false;
         try {
-            var endpoint = await HostEndpoint.ResolveAsync(host.InviteLink ?? host.Address, host.Address);
+            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address);
             var info = await new HostSshInfoClient().GetAsync(endpoint);
             var ssh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "OpenSSH", "ssh.exe");
             if (!File.Exists(ssh)) throw new FileNotFoundException("Windows OpenSSH Client 尚未安装。请在“可选功能”中安装 OpenSSH 客户端。", ssh);
@@ -719,7 +721,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 await ClientLog.WriteAsync("Diagnostic low-latency profile active: 1920x1080@60, H.264, 20000 Kbps.");
             }
 
-            var endpoint = await HostEndpoint.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token);
+            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token);
             sessionEndpoint = endpoint;
             await ClientLog.WriteAsync($"Stream preparation started for {host.Name}, app {appName}");
             var selectedDisplayId = HostDisplayCombo.SelectedItem is ComboBoxItem choice ? choice.Tag as string : host.DisplayId;
@@ -921,7 +923,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (!_closed && SelectedHost?.Id == host.Id)
                 ScreenStatusText.Text = $"网络连接已中断，{delay.TotalSeconds:0} 秒后检查并重连（{attempt + 1}/3）…";
             await Task.Delay(delay, cancellation.Token);
-            var endpoint = await HostEndpoint.ResolveAsync(host.InviteLink ?? host.Address, host.Address, cancellation.Token);
+            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, cancellation.Token);
             var probe = await _probeService.ProbeAsync(endpoint, TimeSpan.FromSeconds(2), cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             if (probe.IsReachable)
@@ -1135,7 +1137,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             : _drafts.TryGetValue(host.Id, out var previous) ? previous.Display : host.DisplayId);
     }
     private HostProfile[] WithDrafts(IEnumerable<HostProfile> hosts) => hosts.Select(host =>
-        _drafts.TryGetValue(host.Id, out var draft) ? host with { StreamSettings = draft.Profile, DisplayId = draft.Display } : host).ToArray();
+        _drafts.TryGetValue(host.Id, out var draft) ? host with { StreamSettings = draft.Profile, DisplayId = draft.Display } : host).Concat(_localHistory).ToArray();
     private void CancelPreparation_Click(object sender, RoutedEventArgs e) {
         _launchCancellation?.Cancel();
         CancelPreparationButton.IsEnabled = false;
@@ -1286,7 +1288,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
         catch (Exception error)
         {
-            if (!_closed) HomeFeedback.Text = "连接未完成。请核对邀请链接或电脑地址，并确认对方已打开远控。";
+            if (!_closed) HomeFeedback.Text = error.Message == RemoteComputer.SelfMessage ? RemoteComputer.SelfMessage : "连接未完成。请核对邀请链接或电脑地址，并确认对方已打开远控。";
             await ClientLog.WriteAsync("Connection from home failed: " + error.GetType().Name);
         }
         finally { _homeConnecting = false; RemoteButton.IsEnabled = true; }
