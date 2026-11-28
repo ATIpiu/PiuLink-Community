@@ -10,13 +10,13 @@
         Width="1120"
         MinHeight="460"
         MinWidth="800"
-        Background="{StaticResource BackgroundBrush}"
-        Foreground="{StaticResource TextBrush}" WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource BackgroundBrush}"
+        Foreground="{DynamicResource TextBrush}" WindowStartupLocation="CenterScreen"
         UseLayoutRounding="True">
   <Window.Resources>
     <ResourceDictionary Source="/PiuLink.Desktop.Artwork;component/Navigation.xaml"/>
   </Window.Resources>
-  <Grid Background="{StaticResource BackgroundBrush}">
+  <Grid Background="{DynamicResource BackgroundBrush}">
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="204" />
       <ColumnDefinition Width="*" />
@@ -24,8 +24,8 @@
 
     <!-- Calm, material sidebar: structural chrome stays visually behind the content. -->
     <Border Grid.Column="0"
-            Background="{StaticResource SidebarBrush}"
-            BorderBrush="{StaticResource DividerBrush}"
+            Background="{DynamicResource SidebarBrush}"
+            BorderBrush="{DynamicResource DividerBrush}"
             BorderThickness="0,0,1,0">
       <Grid>
         <Grid.RowDefinitions>
@@ -44,7 +44,7 @@
           </Border>
           <StackPanel Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
             <TextBlock Text="PiuLink" FontFamily="{StaticResource DisplayFont}" FontSize="17" FontWeight="SemiBold" />
-            <TextBlock Text="{i18n:Loc Common.Host}" Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="0,1,0,0" />
+            <TextBlock Text="{i18n:Loc Common.Host}" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,1,0,0" />
           </StackPanel>
         </Grid>
 
@@ -87,7 +87,7 @@
         </StackPanel>
         <art:NavigationMarker x:Name="NavMarker" Width="3" Height="16" Margin="3,0,0,0" CornerRadius="2"
                                 HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False"
-                                Background="{StaticResource PrimaryBrush}"/>
+                                Background="{DynamicResource PrimaryBrush}"/>
         </Grid>
         </ScrollViewer>
         <StackPanel Grid.Row="2" Margin="14,12,14,16">
@@ -95,14 +95,14 @@
           <ComboBox x:Name="LanguageSelector"
                     MinHeight="36"
                     Padding="9,6"
-                    Background="{StaticResource PanelBrush}"
-                    BorderBrush="{StaticResource DividerBrush}"
+                    Background="{DynamicResource PanelBrush}"
+                    BorderBrush="{DynamicResource DividerBrush}"
                     DisplayMemberPath="DisplayName"
                     SelectedValuePath="Code"
                     SelectionChanged="LanguageSelector_SelectionChanged"
                     AutomationProperties.Name="{i18n:Loc Language.Label}" />
           <Button Content="检查更新" Click="CheckForUpdate_Click" Margin="0,6,0,0" />
-          <TextBlock x:Name="VersionText" Text="ATIPiu Labs" Foreground="{StaticResource SubtleBrush}" FontSize="11" Margin="4,3,0,0" />
+          <TextBlock x:Name="VersionText" Text="ATIPiu Labs" Foreground="{DynamicResource SubtleBrush}" FontSize="11" Margin="4,3,0,0" />
         </StackPanel>
       </Grid>
     </Border>
@@ -133,7 +133,7 @@
         <art:HostArtwork x:Name="PageArtwork" Grid.Column="2" Illustrated="True" Width="176" Height="68"
                            Symbol="Overview" Margin="4,0,12,0" />
         <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
-          <Border Background="{StaticResource RaisedPanelBrush}" CornerRadius="18" Padding="13,8" Margin="0,0,10,0">
+          <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="18" Padding="13,8" Margin="0,0,10,0">
             <Border.Style>
               <Style TargetType="Border"><Style.Triggers>
                 <DataTrigger Binding="{Binding IsChecked, ElementName=OverviewNavButton}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
@@ -143,7 +143,7 @@
               <Border x:Name="OverallStatusDot"
                       Width="8" Height="8"
                       CornerRadius="4"
-                      Background="{StaticResource SubtleBrush}"
+                      Background="{DynamicResource SubtleBrush}"
                       Margin="0,0,8,0"
                       VerticalAlignment="Center" />
               <TextBlock x:Name="OverallStatus"
@@ -173,7 +173,7 @@
           <StackPanel Margin="0,0,0,8">
             <Border Style="{StaticResource CardStyle}" Padding="18,14" Margin="0,0,0,18">
               <DockPanel>
-                <Border x:Name="HeroStatusGlyphSurface" DockPanel.Dock="Left" Width="40" Height="40" CornerRadius="12" VerticalAlignment="Center" Margin="0,0,14,0" Background="{StaticResource ControlBrush}">
+                <Border x:Name="HeroStatusGlyphSurface" DockPanel.Dock="Left" Width="40" Height="40" CornerRadius="12" VerticalAlignment="Center" Margin="0,0,14,0" Background="{DynamicResource ControlBrush}">
                   <TextBlock x:Name="HeroStatusGlyph" Text="…" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Border>
                 <StackPanel VerticalAlignment="Center">
@@ -193,8 +193,8 @@
                   </StackPanel>
                   <Button Grid.Column="2" x:Name="CopyButton" Content="Copy connection info" VerticalAlignment="Center" Click="Copy_Click" IsEnabled="False"/>
                 </Grid>
-                <Border Height="1" Background="{StaticResource DividerBrush}"/>
-                <Grid Margin="0,14">
+                <Border Height="1" Background="{DynamicResource DividerBrush}"/>
+                <Grid x:Name="InviteRow" Margin="0,14">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="38"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                   <Border Width="30" Height="30" Margin="0,0,7,0" HorizontalAlignment="Left" VerticalAlignment="Top" CornerRadius="9" Background="{Binding PlateBrush, ElementName=InvitationIcon}"><art:HostArtwork x:Name="InvitationIcon" Symbol="Invitation" Width="20" Height="20"/></Border>
@@ -212,8 +212,8 @@
                     <TextBox x:Name="InviteLinkFallback" AutomationProperties.Name="直连邀请链接" Visibility="Collapsed" IsReadOnly="True" IsUndoEnabled="False" TextWrapping="Wrap" Margin="0,8,0,0"/>
                   </StackPanel>
                 </Grid>
-                <Border Height="1" Background="{StaticResource DividerBrush}"/>
-                <Grid Margin="0,14">
+                <Border Height="1" Background="{DynamicResource DividerBrush}"/>
+                <Grid x:Name="BrowserRow" Margin="0,14">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="38"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <Border Width="30" Height="30" Margin="0,0,7,0" HorizontalAlignment="Left" VerticalAlignment="Top" CornerRadius="9" Background="{Binding PlateBrush, ElementName=BrowserIcon}"><art:HostArtwork x:Name="BrowserIcon" Symbol="Browser" Width="20" Height="20"/></Border>
                   <StackPanel Grid.Column="1" Margin="0,0,12,0">
@@ -239,7 +239,7 @@
                           <Border x:Name="TailscaleDot"
                                   Width="9" Height="9"
                                   CornerRadius="5"
-                                  Background="{StaticResource SubtleBrush}"
+                                  Background="{DynamicResource SubtleBrush}"
                                   Margin="0,0,8,0"
                                   VerticalAlignment="Center" />
                           <TextBlock Text="TAILSCALE" Style="{StaticResource EyebrowStyle}" VerticalAlignment="Center" />
@@ -272,7 +272,7 @@
                           <Border x:Name="SunshineDot"
                                   Width="9" Height="9"
                                   CornerRadius="5"
-                                  Background="{StaticResource SubtleBrush}"
+                                  Background="{DynamicResource SubtleBrush}"
                                   Margin="0,0,8,0"
                                   VerticalAlignment="Center" />
                           <TextBlock Text="{i18n:Loc Engine.Control}" Style="{StaticResource EyebrowStyle}" VerticalAlignment="Center" />
@@ -327,7 +327,7 @@
                         <ColumnDefinition Width="48" />
                         <ColumnDefinition Width="*" />
                       </Grid.ColumnDefinitions>
-                      <Border Width="42" Height="42" CornerRadius="13" Background="{StaticResource RaisedPanelBrush}" VerticalAlignment="Top">
+                      <Border Width="42" Height="42" CornerRadius="13" Background="{DynamicResource RaisedPanelBrush}" VerticalAlignment="Top">
                         <art:HostArtwork Symbol="Device" Width="23" Height="23" VerticalAlignment="Center" HorizontalAlignment="Center"/>
                       </Border>
                       <StackPanel Grid.Column="1">
@@ -368,8 +368,8 @@
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
           <StackPanel Margin="0,0,0,8">
-            <Border Background="{StaticResource RaisedPanelBrush}"
-                    BorderBrush="{StaticResource BorderBrush}"
+            <Border Background="{DynamicResource RaisedPanelBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
                     CornerRadius="14"
                     Padding="18"
@@ -387,16 +387,16 @@
                   <TextBlock Text="Private network setup" FontSize="16" FontWeight="SemiBold" />
                   <TextBlock x:Name="TailscaleGuideStatusDetail"
                              Text="Checking whether Tailscale is installed…"
-                             Foreground="{StaticResource MutedBrush}"
+                             Foreground="{DynamicResource MutedBrush}"
                              FontSize="12"
                              TextWrapping="Wrap"
                              Margin="0,3,0,0" />
                 </StackPanel>
-                <Border Grid.Column="2" Background="{StaticResource ControlBrush}" CornerRadius="15" Padding="12,7" VerticalAlignment="Center">
+                <Border Grid.Column="2" Background="{DynamicResource ControlBrush}" CornerRadius="15" Padding="12,7" VerticalAlignment="Center">
                   <StackPanel Orientation="Horizontal">
                     <Border x:Name="TailscaleGuideStatusDot"
                             Width="8" Height="8" CornerRadius="4"
-                            Background="{StaticResource SubtleBrush}"
+                            Background="{DynamicResource SubtleBrush}"
                             Margin="0,0,7,0"
                             VerticalAlignment="Center" />
                     <TextBlock x:Name="TailscaleGuideStatusText"
@@ -435,7 +435,7 @@
                                Margin="0,5,0,0" />
                     <TextBlock x:Name="TailscaleInstallStepStatus"
                                Text="Waiting for installation."
-                               Foreground="{StaticResource MutedBrush}"
+                               Foreground="{DynamicResource MutedBrush}"
                                FontSize="12"
                                FontWeight="SemiBold"
                                Margin="0,12,0,0" />
@@ -496,7 +496,7 @@
                               Margin="0,0,18,0" />
                     <CheckBox x:Name="TailscaleShieldsUpCheckBox"
                               Content="Block all incoming Tailscale connections"
-                              Foreground="{StaticResource WarningBrush}" />
+                              Foreground="{DynamicResource WarningBrush}" />
                   </UniformGrid>
                   <WrapPanel Margin="0,18,0,0">
                     <Button x:Name="LoadTailscaleSettingsButton"
@@ -533,8 +533,8 @@
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
           <StackPanel Margin="0,0,0,8">
-            <Border Background="{StaticResource RaisedPanelBrush}"
-                    BorderBrush="{StaticResource BorderBrush}"
+            <Border Background="{DynamicResource RaisedPanelBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
                     CornerRadius="14"
                     Padding="18"
@@ -552,16 +552,16 @@
                   <TextBlock Text="{i18n:Loc Engine.Control}" FontSize="16" FontWeight="SemiBold" />
                   <TextBlock x:Name="SunshineNativeStatusDetail"
                              Text="{i18n:Loc Status.Checking}"
-                             Foreground="{StaticResource MutedBrush}"
+                             Foreground="{DynamicResource MutedBrush}"
                              FontSize="12"
                              TextWrapping="Wrap"
                              Margin="0,3,0,0" />
                 </StackPanel>
-                <Border Grid.Column="2" Background="{StaticResource ControlBrush}" CornerRadius="15" Padding="12,7" VerticalAlignment="Center">
+                <Border Grid.Column="2" Background="{DynamicResource ControlBrush}" CornerRadius="15" Padding="12,7" VerticalAlignment="Center">
                   <StackPanel Orientation="Horizontal">
                     <Border x:Name="SunshineNativeStatusDot"
                             Width="8" Height="8" CornerRadius="4"
-                            Background="{StaticResource SubtleBrush}"
+                            Background="{DynamicResource SubtleBrush}"
                             Margin="0,0,7,0"
                             VerticalAlignment="Center" />
                     <TextBlock x:Name="SunshineNativeStatusText"
@@ -584,7 +584,7 @@
                   <ColumnDefinition Width="*" />
                   <ColumnDefinition Width="270" />
                 </Grid.ColumnDefinitions>
-                <Border Width="42" Height="42" CornerRadius="13" Background="{StaticResource RaisedPanelBrush}" VerticalAlignment="Top">
+                <Border Width="42" Height="42" CornerRadius="13" Background="{DynamicResource RaisedPanelBrush}" VerticalAlignment="Top">
                   <art:HostArtwork Symbol="Download" Width="23" Height="23" VerticalAlignment="Center" HorizontalAlignment="Center"/>
                 </Border>
                 <StackPanel Grid.Column="1" Margin="4,0,28,0">
@@ -606,7 +606,7 @@
                              FontSize="14"
                              FontWeight="SemiBold" />
                   <TextBlock Text="Publisher · LizardByte&#x0A;Verified signer · David Lane"
-                             Foreground="{StaticResource MutedBrush}"
+                             Foreground="{DynamicResource MutedBrush}"
                              FontSize="11"
                              LineHeight="17"
                              Margin="0,3,0,0" />
@@ -616,12 +616,12 @@
                              TextWrapping="Wrap"
                              Margin="0,7,0,12" />
                   <CheckBox x:Name="SunshineInstallConsentCheckBox"
-                            Foreground="{StaticResource MutedBrush}"
+                            Foreground="{DynamicResource MutedBrush}"
                             FontSize="12"
                             Checked="SunshineInstallConsent_Changed"
                             Unchecked="SunshineInstallConsent_Changed">
                     <TextBlock Text="I understand Sunshine is a separate GPLv3 component."
-                               Foreground="{StaticResource MutedBrush}"
+                               Foreground="{DynamicResource MutedBrush}"
                                FontSize="12"
                                TextWrapping="Wrap" />
                   </CheckBox>
@@ -635,7 +635,7 @@
               </Grid>
             </Border>
 
-            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,18">
+            <Border x:Name="PinRow" Style="{StaticResource CardStyle}" Margin="0,0,0,18">
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*" />
@@ -714,33 +714,33 @@
                 <StackPanel>
                   <TextBlock Text="{i18n:Loc Engine.Control}" Style="{StaticResource EyebrowStyle}" />
                   <TextBlock Text="Host summary" Style="{StaticResource SectionTitleStyle}" Margin="0,6,0,18" />
-                  <Border Background="{StaticResource RaisedPanelBrush}" CornerRadius="14" Padding="16" Margin="0,0,0,10">
+                  <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="14" Padding="16" Margin="0,0,0,10">
                     <Grid>
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                       </Grid.ColumnDefinitions>
-                      <TextBlock Text="Streamable apps" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+                      <TextBlock Text="Streamable apps" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
                       <TextBlock x:Name="SunshineAppsCountText" Grid.Column="1" Text="—" FontSize="21" FontWeight="SemiBold" />
                     </Grid>
                   </Border>
-                  <Border Background="{StaticResource RaisedPanelBrush}" CornerRadius="14" Padding="16">
+                  <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="14" Padding="16">
                     <Grid>
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                       </Grid.ColumnDefinitions>
-                      <TextBlock Text="Paired clients" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+                      <TextBlock Text="Paired clients" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
                       <TextBlock x:Name="SunshineClientsCountText" Grid.Column="1" Text="—" FontSize="21" FontWeight="SemiBold" />
                     </Grid>
                   </Border>
-                  <Border Background="{StaticResource RaisedPanelBrush}" CornerRadius="14" Padding="16" Margin="0,10,0,0">
+                  <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="14" Padding="16" Margin="0,10,0,0">
                     <Grid>
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                       </Grid.ColumnDefinitions>
-                      <TextBlock Text="Current session" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+                      <TextBlock Text="Current session" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
                       <TextBlock x:Name="SunshineSessionStateText" Grid.Column="1" Text="—" FontSize="15" FontWeight="SemiBold" />
                     </Grid>
                   </Border>
@@ -749,7 +749,7 @@
                              Style="{StaticResource BodyMutedStyle}"
                              TextWrapping="Wrap"
                              Margin="0,15,0,0" />
-                  <Border Height="1" Background="{StaticResource DividerBrush}" Margin="0,15,0,13" />
+                  <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,15,0,13" />
                   <CheckBox x:Name="SessionGuardianCheckBox"
                             Content="Automatically repair retained sessions"
                             FontWeight="SemiBold"
@@ -865,8 +865,8 @@
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
           <StackPanel Margin="0,0,0,8">
-            <Border Background="{StaticResource RaisedPanelBrush}"
-                    BorderBrush="{StaticResource BorderBrush}"
+            <Border Background="{DynamicResource RaisedPanelBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
                     CornerRadius="14"
                     Padding="18"
@@ -884,16 +884,16 @@
                   <TextBlock Text="Streaming display" FontSize="16" FontWeight="SemiBold" />
                   <TextBlock x:Name="DisplayInventoryStatusDetail"
                              Text="Connect to Sunshine to detect this PC's displays."
-                             Foreground="{StaticResource MutedBrush}"
+                             Foreground="{DynamicResource MutedBrush}"
                              FontSize="12"
                              TextWrapping="Wrap"
                              Margin="0,3,0,0" />
                 </StackPanel>
-                <Border Grid.Column="2" Background="{StaticResource ControlBrush}" CornerRadius="15" Padding="12,7" VerticalAlignment="Center">
+                <Border Grid.Column="2" Background="{DynamicResource ControlBrush}" CornerRadius="15" Padding="12,7" VerticalAlignment="Center">
                   <StackPanel Orientation="Horizontal">
                     <Border x:Name="DisplayInventoryStatusDot"
                             Width="8" Height="8" CornerRadius="4"
-                            Background="{StaticResource SubtleBrush}"
+                            Background="{DynamicResource SubtleBrush}"
                             Margin="0,0,7,0"
                             VerticalAlignment="Center" />
                     <TextBlock x:Name="DisplayInventoryStatusText"
@@ -913,13 +913,13 @@
                   <ItemsControl x:Name="InventoryDisplayList" Margin="0,8,0,0">
                     <ItemsControl.ItemTemplate>
                       <DataTemplate>
-                        <Border Padding="0,8" BorderThickness="0,0,0,1" BorderBrush="{StaticResource DividerBrush}">
+                        <Border Padding="0,8" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource DividerBrush}">
                           <TextBlock Text="{Binding}" TextWrapping="Wrap" />
                         </Border>
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
-                  <Border Visibility="Collapsed" Background="{StaticResource RaisedPanelBrush}" CornerRadius="14" Padding="15" Margin="0,17,0,0">
+                  <Border Visibility="Collapsed" Background="{DynamicResource RaisedPanelBrush}" CornerRadius="14" Padding="15" Margin="0,17,0,0">
                     <StackPanel>
                       <CheckBox x:Name="ExclusiveDisplayCheckBox"
                                 Content="Use only this display while streaming"
@@ -933,7 +933,7 @@
                                  Margin="22,6,0,0" />
                     </StackPanel>
                   </Border>
-                  <Border Visibility="Collapsed" Background="{StaticResource RaisedPanelBrush}" CornerRadius="14" Padding="15" Margin="0,12,0,0">
+                  <Border Visibility="Collapsed" Background="{DynamicResource RaisedPanelBrush}" CornerRadius="14" Padding="15" Margin="0,12,0,0">
                     <StackPanel>
                       <CheckBox x:Name="SmartDisplayCheckBox"
                                 Content="Match the virtual display to each client"
@@ -981,7 +981,7 @@
                              Style="{StaticResource BodyMutedStyle}"
                              TextWrapping="Wrap"
                              Margin="1,9,0,0" />
-                  <TextBlock x:Name="GatherWindowsStatus" TextWrapping="Wrap" Margin="0,10,0,0" Foreground="{StaticResource WarningBrush}" />
+                  <TextBlock x:Name="GatherWindowsStatus" TextWrapping="Wrap" Margin="0,10,0,0" Foreground="{DynamicResource WarningBrush}" />
                   <Button x:Name="RetryGatherWindowsButton" Content="重试移动未集中的窗口" Visibility="Collapsed" Click="RetryGatherWindows_Click" Margin="0,8,0,0" />
                   <WrapPanel Margin="0,16,0,0">
                     <Button x:Name="ApplyDisplaySettingsButton"
@@ -1013,7 +1013,7 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                   </Grid.ColumnDefinitions>
-                  <Border Width="42" Height="42" CornerRadius="13" Background="{StaticResource RaisedPanelBrush}" VerticalAlignment="Top">
+                  <Border Width="42" Height="42" CornerRadius="13" Background="{DynamicResource RaisedPanelBrush}" VerticalAlignment="Top">
                     <art:HostArtwork Symbol="VirtualDisplay" Width="23" Height="23" VerticalAlignment="Center" HorizontalAlignment="Center"/>
                   </Border>
                   <StackPanel Grid.Column="1" Margin="4,0,28,0">
@@ -1043,8 +1043,8 @@
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
           <StackPanel Margin="0,0,0,8">
-            <Border Background="{StaticResource RaisedPanelBrush}"
-                    BorderBrush="{StaticResource BorderBrush}"
+            <Border Background="{DynamicResource RaisedPanelBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
                     CornerRadius="14"
                     Padding="18"
@@ -1065,16 +1065,16 @@
                              FontWeight="SemiBold" />
                   <TextBlock x:Name="VirtualDisplayManagerStatusDetail"
                              Text="PiuLink is checking the supported driver on this PC."
-                             Foreground="{StaticResource MutedBrush}"
+                             Foreground="{DynamicResource MutedBrush}"
                              FontSize="12"
                              TextWrapping="Wrap"
                              Margin="0,3,0,0" />
                 </StackPanel>
-                <Border Grid.Column="2" Background="{StaticResource ControlBrush}" CornerRadius="15" Padding="12,7" VerticalAlignment="Center">
+                <Border Grid.Column="2" Background="{DynamicResource ControlBrush}" CornerRadius="15" Padding="12,7" VerticalAlignment="Center">
                   <StackPanel Orientation="Horizontal">
                     <Border x:Name="VirtualDisplayManagerStatusDot"
                             Width="8" Height="8" CornerRadius="4"
-                            Background="{StaticResource SubtleBrush}"
+                            Background="{DynamicResource SubtleBrush}"
                             Margin="0,0,7,0"
                             VerticalAlignment="Center" />
                     <TextBlock x:Name="VirtualDisplayManagerStateLabel"
@@ -1137,7 +1137,7 @@
                       <ColumnDefinition Width="42" />
                       <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <Border Width="32" Height="32" CornerRadius="16" Background="{StaticResource RaisedPanelBrush}" VerticalAlignment="Top">
+                    <Border Width="32" Height="32" CornerRadius="16" Background="{DynamicResource RaisedPanelBrush}" VerticalAlignment="Top">
                       <TextBlock Text="1" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="SemiBold" />
                     </Border>
                     <StackPanel Grid.Column="1">
@@ -1153,7 +1153,7 @@
                       <ColumnDefinition Width="42" />
                       <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <Border Width="32" Height="32" CornerRadius="16" Background="{StaticResource RaisedPanelBrush}" VerticalAlignment="Top">
+                    <Border Width="32" Height="32" CornerRadius="16" Background="{DynamicResource RaisedPanelBrush}" VerticalAlignment="Top">
                       <TextBlock Text="2" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="SemiBold" />
                     </Border>
                     <StackPanel Grid.Column="1">
@@ -1169,7 +1169,7 @@
                       <ColumnDefinition Width="42" />
                       <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <Border Width="32" Height="32" CornerRadius="16" Background="{StaticResource RaisedPanelBrush}" VerticalAlignment="Top">
+                    <Border Width="32" Height="32" CornerRadius="16" Background="{DynamicResource RaisedPanelBrush}" VerticalAlignment="Top">
                       <TextBlock Text="3" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="SemiBold" />
                     </Border>
                     <StackPanel Grid.Column="1">
@@ -1223,8 +1223,8 @@
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
           <StackPanel Margin="0,0,0,8">
-            <Border Background="{StaticResource RaisedPanelBrush}"
-                    BorderBrush="{StaticResource BorderBrush}"
+            <Border Background="{DynamicResource RaisedPanelBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
                     CornerRadius="14"
                     Padding="18"
@@ -1245,7 +1245,7 @@
                              FontWeight="SemiBold" />
                   <TextBlock x:Name="WakeOnLanStatusDetail"
                              Text="{i18n:Loc Wake.Inspect}"
-                             Foreground="{StaticResource MutedBrush}"
+                             Foreground="{DynamicResource MutedBrush}"
                              FontSize="12"
                              TextWrapping="Wrap"
                              Margin="0,3,0,0" />
@@ -1316,8 +1316,8 @@
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
           <StackPanel Margin="0,0,0,8">
-            <Border Background="{StaticResource RaisedPanelBrush}"
-                    BorderBrush="{StaticResource BorderBrush}"
+            <Border Background="{DynamicResource RaisedPanelBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
                     CornerRadius="14"
                     Padding="18"
@@ -1337,14 +1337,14 @@
                              FontSize="16"
                              FontWeight="SemiBold" />
                   <TextBlock Text="No system changes are made by diagnostics."
-                             Foreground="{StaticResource MutedBrush}"
+                             Foreground="{DynamicResource MutedBrush}"
                              FontSize="12"
                              Margin="0,3,0,0" />
                 </StackPanel>
                 <TextBlock x:Name="DiagnosticsCheckedAt"
                            Grid.Column="2"
                            Text="Checking now"
-                           Foreground="{StaticResource MutedBrush}"
+                           Foreground="{DynamicResource MutedBrush}"
                            FontSize="12"
                            VerticalAlignment="Center" />
               </Grid>
@@ -1381,14 +1381,14 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                   </Grid.ColumnDefinitions>
-                  <Border x:Name="DiagnosticsTailscaleDot" Width="10" Height="10" CornerRadius="5" Background="{StaticResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
+                  <Border x:Name="DiagnosticsTailscaleDot" Width="10" Height="10" CornerRadius="5" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
                   <StackPanel Grid.Column="1">
                     <TextBlock Text="Private network" FontSize="15" FontWeight="SemiBold" />
                     <TextBlock x:Name="DiagnosticsTailscaleDetail" Text="Checking Tailscale…" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,3,20,0" />
                   </StackPanel>
-                  <TextBlock x:Name="DiagnosticsTailscaleStatus" Grid.Column="2" Text="Checking" Foreground="{StaticResource MutedBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="10,2,0,0" />
+                  <TextBlock x:Name="DiagnosticsTailscaleStatus" Grid.Column="2" Text="Checking" Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="10,2,0,0" />
                 </Grid>
-                <Border Height="1" Background="{StaticResource DividerBrush}" Margin="24,0" />
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="24,0" />
 
                 <Grid Margin="24,21">
                   <Grid.ColumnDefinitions>
@@ -1396,14 +1396,14 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                   </Grid.ColumnDefinitions>
-                  <Border x:Name="DiagnosticsSunshineDot" Width="10" Height="10" CornerRadius="5" Background="{StaticResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
+                  <Border x:Name="DiagnosticsSunshineDot" Width="10" Height="10" CornerRadius="5" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
                   <StackPanel Grid.Column="1">
                     <TextBlock Text="Streaming host" FontSize="15" FontWeight="SemiBold" />
                     <TextBlock x:Name="DiagnosticsSunshineDetail" Text="Checking Sunshine…" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,3,20,0" />
                   </StackPanel>
-                  <TextBlock x:Name="DiagnosticsSunshineStatus" Grid.Column="2" Text="Checking" Foreground="{StaticResource MutedBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="10,2,0,0" />
+                  <TextBlock x:Name="DiagnosticsSunshineStatus" Grid.Column="2" Text="Checking" Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="10,2,0,0" />
                 </Grid>
-                <Border Height="1" Background="{StaticResource DividerBrush}" Margin="24,0" />
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="24,0" />
 
                 <Grid Margin="24,21">
                   <Grid.ColumnDefinitions>
@@ -1411,14 +1411,14 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                   </Grid.ColumnDefinitions>
-                  <Border x:Name="DiagnosticsEndpointDot" Width="10" Height="10" CornerRadius="5" Background="{StaticResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
+                  <Border x:Name="DiagnosticsEndpointDot" Width="10" Height="10" CornerRadius="5" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
                   <StackPanel Grid.Column="1">
                     <TextBlock Text="Sunshine endpoint" FontSize="15" FontWeight="SemiBold" />
                     <TextBlock x:Name="DiagnosticsEndpointDetail" Text="Checking the local web endpoint…" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,3,20,0" />
                   </StackPanel>
-                  <TextBlock x:Name="DiagnosticsEndpointStatus" Grid.Column="2" Text="Checking" Foreground="{StaticResource MutedBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="10,2,0,0" />
+                  <TextBlock x:Name="DiagnosticsEndpointStatus" Grid.Column="2" Text="Checking" Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="10,2,0,0" />
                 </Grid>
-                <Border Height="1" Background="{StaticResource DividerBrush}" Margin="24,0" />
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="24,0" />
 
                 <Grid Margin="24,21">
                   <Grid.ColumnDefinitions>
@@ -1426,14 +1426,14 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                   </Grid.ColumnDefinitions>
-                  <Border x:Name="DiagnosticsFirewallDot" Width="10" Height="10" CornerRadius="5" Background="{StaticResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
+                  <Border x:Name="DiagnosticsFirewallDot" Width="10" Height="10" CornerRadius="5" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
                   <StackPanel Grid.Column="1">
                     <TextBlock Text="Windows Firewall" FontSize="15" FontWeight="SemiBold" />
                     <TextBlock x:Name="DiagnosticsFirewallDetail" Text="Checking firewall rules…" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,3,20,0" />
                   </StackPanel>
-                  <TextBlock x:Name="DiagnosticsFirewallStatus" Grid.Column="2" Text="Checking" Foreground="{StaticResource MutedBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="10,2,0,0" />
+                  <TextBlock x:Name="DiagnosticsFirewallStatus" Grid.Column="2" Text="Checking" Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="10,2,0,0" />
                 </Grid>
-                <Border Height="1" Background="{StaticResource DividerBrush}" Margin="24,0" />
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="24,0" />
 
                 <Grid Margin="24,21">
                   <Grid.ColumnDefinitions>
@@ -1441,12 +1441,12 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                   </Grid.ColumnDefinitions>
-                  <Border x:Name="DiagnosticsGpuDot" Width="10" Height="10" CornerRadius="5" Background="{StaticResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
+                  <Border x:Name="DiagnosticsGpuDot" Width="10" Height="10" CornerRadius="5" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
                   <StackPanel Grid.Column="1">
                     <TextBlock Text="Display adapters" FontSize="15" FontWeight="SemiBold" />
                     <TextBlock x:Name="DiagnosticsGpuDetail" Text="Detecting graphics hardware…" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,3,20,0" />
                   </StackPanel>
-                  <TextBlock x:Name="DiagnosticsGpuStatus" Grid.Column="2" Text="Checking" Foreground="{StaticResource MutedBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="10,2,0,0" />
+                  <TextBlock x:Name="DiagnosticsGpuStatus" Grid.Column="2" Text="Checking" Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="10,2,0,0" />
                 </Grid>
               </StackPanel>
             </Border>

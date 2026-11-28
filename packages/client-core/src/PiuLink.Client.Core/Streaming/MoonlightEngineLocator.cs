@@ -24,6 +24,6 @@ public sealed class MoonlightEngineLocator
     private static IEnumerable<string?> GetCandidates()
     {
         yield return Environment.GetEnvironmentVariable("PIULINK_NATIVE_LIBRARY_PATH");
-        yield return Path.Combine(AppContext.BaseDirectory, "native", "PiuLink.Native.dll");
+        yield return Path.Combine(Path.GetDirectoryName(typeof(MoonlightEngineLocator).Assembly.Location) ?? AppContext.BaseDirectory, "native", "PiuLink.Native.dll");
     }
 }

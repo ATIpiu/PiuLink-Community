@@ -14,10 +14,34 @@ using PiuLink.Client.Core.Streaming;
 
 namespace PiuLink.Client;
 
-public partial class MainWindow : Window
+public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 {
-    private async void CheckForUpdate_Click(object sender, RoutedEventArgs e) =>
-        await PiuLink.Updates.WindowsUpdateDialog.ShowAsync(this, (System.Windows.Controls.Button)sender, false);
+    private PiuLink.Updates.UpdateInfo? _availableUpdate;
+    private string? _installer;
+    private async void CheckForUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateButton.IsEnabled = false;
+        try {
+            var channel = PiuLink.Updates.ReleaseDownload.Channel(false);
+            if (_installer != null) {
+                Process.Start(new ProcessStartInfo(_installer) { UseShellExecute = true });
+            } else if (_availableUpdate != null) {
+                UpdateMessage.Text = "正在下载安装包…";
+                var file = await PiuLink.Updates.ReleaseDownload.PrepareAsync(channel, _availableUpdate);
+                _installer = file.Path;
+                UpdateMessage.Text = "安装包已校验。";
+                UpdateButton.Content = "打开安装程序";
+            } else {
+                UpdateMessage.Text = "正在检查更新…";
+                _availableUpdate = await PiuLink.Updates.ReleaseDownload.CheckAsync(channel);
+                UpdateMessage.Text = _availableUpdate == null ? "当前已是最新版本。" :
+                    $"可更新至 {_availableUpdate.Version}，完整安装包 {_availableUpdate.Bytes / 1048576.0:F1} MiB。";
+                if (_availableUpdate != null) UpdateButton.Content = "下载更新";
+            }
+        }
+        catch (Exception ex) { UpdateMessage.Text = ex.Message; }
+        finally { UpdateButton.IsEnabled = true; }
+    }
 
     private readonly JsonHostRepository _repository;
     private readonly HostCompanionClient _companion = new();
@@ -96,13 +120,14 @@ public partial class MainWindow : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        bool local = File.Exists(LocalHostPath);
-        InviteLocal.IsEnabled = ThisPcSettings.IsEnabled = ExpertTools.IsEnabled = local;
+        bool local = _localSettings != null;
+        InviteLocal.IsEnabled = local;
         if (!local) InviteHint.Text = "本机保留现有远控服务。你可以在首页连接其他电脑。";
         LocalSettingsHint.Text = local ? "分享邀请，或输入对方的四位连接码，允许一台新设备连接。" : InviteHint.Text;
+        ApplyAppearance();
         SectionMarker.Track(HomeNav);
         Hosts.CollectionChanged += (_, _) => NoDevicesHint.Visibility = Hosts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        StartLocalHost("--silent");
+
         await ClientLog.WriteAsync("Client started");
         _engineLocation = _engineLocator.Locate();
         _qtEngineLocation = _qtEngineLocator.Locate();
@@ -117,7 +142,7 @@ public partial class MainWindow : Window
 
         if (_moonlight is not null && _qtMoonlight is not null)
         {
-            EngineStatusText.Text = "串流组件已就绪";
+            EngineStatusBorder.Visibility = Visibility.Collapsed;
             EngineStatusBorder.Background = (Brush)FindResource("SuccessFillBrush");
         }
         else if (_moonlight is not null)
@@ -172,7 +197,13 @@ public partial class MainWindow : Window
 
     private void ViewLogs_Click(object sender, RoutedEventArgs e)
     {
-        new LogViewerWindow { Owner = this }.ShowDialog();
+        if (ClientLogBody.Content != null) { ClientLogBody.Content = null; return; }
+        var logs = new LogViewerWindow();
+        var body = (FrameworkElement)logs.Content;
+        logs.Content = null;
+        ClientLogBody.Content = body;
+        _ = logs.RefreshAsync();
+        logs.Close();
     }
 
     private async void Window_Closing(object? sender, CancelEventArgs e)
@@ -359,7 +390,7 @@ public partial class MainWindow : Window
         ConnectionKindText.Text = host.InviteLink != null ? "直连邀请" : endpoint.IsTailscaleAddress ? "TAILSCALE" : "LAN / 手动地址";
         ReachabilityDot.Fill = (Brush)FindResource("SubtleBrush");
         ReachabilityText.Text = "尚未检测";
-        AppsHintText.Text = "点击刷新以读取 Sunshine 应用列表。";
+        AppsHintText.Text = "点刷新查看这台设备能打开的桌面和应用。";
         PairHostButton.IsEnabled = _qtMoonlight is not null;
         WakeHostButton.IsEnabled = !string.IsNullOrWhiteSpace(host.MacAddress);
         RestoreProfile(_drafts.TryGetValue(host.Id, out var draft) ? draft.Profile : host.StreamSettings ?? StreamProfile.Default);
@@ -1114,8 +1145,6 @@ public partial class MainWindow : Window
         }
         CancelPreparationButton.IsEnabled = true;
     }
-    private static string LocalHostPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-        "ATIPiu Labs", "PiuLink Host", "PiuLink.Host.exe");
     private bool _homeConnecting;
     private Guid? _needsPairing;
     private Task _selectionRefresh = Task.CompletedTask;
@@ -1124,10 +1153,10 @@ public partial class MainWindow : Window
     {
         if (IsLoaded) ShowSection(HomePage);
     }
-    private void ShowDevices_Click(object sender, RoutedEventArgs e) => ShowSection(DevicesPage);
+
     private void ShowSection(FrameworkElement target)
     {
-        foreach (var page in new FrameworkElement[] { HomePage, SettingsPage, DevicesPage })
+        foreach (var page in new FrameworkElement[] { HomePage, SettingsPage })
             page.Visibility = page == target ? Visibility.Visible : Visibility.Collapsed;
         HomeNav.IsChecked = target == HomePage;
         if (target == HomePage)
@@ -1145,11 +1174,17 @@ public partial class MainWindow : Window
     private void SelectSettingsTab(string tab)
     {
         ShowSection(SettingsPage);
-        foreach (var item in new[] { (AccessTab, AccessGroup), (PictureTab, PictureGroup), (InputTab, InputGroup), (SupportTab, SupportGroup), (AppearanceTab, AppearanceGroup) })
+        var localSection = tab is "Access" or "Screen" or "Network" or "Service";
+        LocalSettingsBody.Visibility = localSection ? Visibility.Visible : Visibility.Collapsed;
+        LocalSettingsHint.Visibility = localSection && _localSettings == null ? Visibility.Visible : Visibility.Collapsed;
+        if (localSection && _localSettings != null)
+            LocalSettingsBody.Content = _localSettings.GetSection(tab);
+        (tab switch { "Devices" or "Input" or "Picture" => ControlCategory, "Appearance" or "Support" => GeneralCategory, _ => ReceiverCategory }).IsExpanded = true;
+        foreach (var item in new (RadioButton, FrameworkElement?)[] { (DevicesTab, DevicesPage), (AccessTab, null), (ScreenTab,null), (NetworkTab,null), (ServiceTab,null), (PictureTab, PictureGroup), (InputTab, InputGroup), (SupportTab, SupportGroup), (AppearanceTab, AppearanceGroup) })
         {
             bool selected = item.Item1.Name == tab + "Tab";
             item.Item1.IsChecked = selected;
-            item.Item2.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+            if (item.Item2 != null) item.Item2.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
             if (selected) {
                 SectionHeading.Text = item.Item1.Content.ToString();
                 SectionMarker.Track(item.Item1);
@@ -1163,18 +1198,25 @@ public partial class MainWindow : Window
         SettingsScroll.ScrollToTop();
     }
 
-    private void OpenLocalSettings_Click(object sender, RoutedEventArgs e) => StartLocalHost("--settings");
-    private void OpenLocalAccess_Click(object sender, RoutedEventArgs e) => StartLocalHost("--access");
-    private static void StartLocalHost(string action)
+    private readonly PiuLink.Desktop.ILocalSettings? _localSettings;
+    public MainWindow(PiuLink.Desktop.ILocalSettings local) : this(new JsonHostRepository())
     {
-        if (!File.Exists(LocalHostPath)) return;
-        try { Process.Start(new ProcessStartInfo(LocalHostPath, action) { UseShellExecute = false }); }
-        catch (Exception ex) when (ex is Win32Exception or IOException)
-        {
-            ClientLog.ErrorSync("local.start", "app", "Could not open local remote access settings", ex);
-            if (action != "--silent") MessageBox.Show("无法打开本机设置，请修复 PiuLink 整合版。", "PiuLink");
-        }
+        App.EnsureDiagnostics();
+        _localSettings = local;
+        LanguageRow.Visibility = Visibility.Visible;
+        LocalLanguageBody.Content = local.GetSection("Language");
+        Closed += (_, _) => {
+            LocalLanguageBody.Content = null;
+            LocalSettingsBody.Content = null;
+            if (_palette != null) Application.Current.Resources.MergedDictionaries.Remove(_palette);
+        };
     }
+    public void OpenSection(string section) {
+        if (section == "Home") ShowSection(HomePage);
+        else if (FindName(section + "Tab") is RadioButton tab && tab.IsChecked != true && IsLoaded) tab.IsChecked = true;
+        else SelectSettingsTab(section);
+    }
+    private void OpenLocalAccess_Click(object sender, RoutedEventArgs e) => OpenSection("Access");
 
     private async void Address_KeyDown(object sender, KeyEventArgs e)
     {

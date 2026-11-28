@@ -49,7 +49,7 @@ public partial class WebAccessWindow : Window
                         _request=value; Code.Text=value[..6].ToUpperInvariant(); Code.Visibility=Visibility.Visible;
                         CopyButton.Visibility=Visibility.Collapsed; AllowButton.Visibility=DenyButton.Visibility=Visibility.Visible;
                         StateText.Text="浏览器请求控制桌面"; Detail.Text="请与对方核对下方确认码。允许后，对方可以操作此电脑。";
-                        Fallback.Clear();Fallback.Visibility=Visibility.Collapsed;Activate();DenyButton.Focus();break;
+                        Fallback.Clear();Fallback.Visibility=Visibility.Collapsed;Window.GetWindow(Code)?.Activate();DenyButton.Focus();break;
                     case "connected":
                         WebIcon.Symbol=HostSymbol.PrivateNetwork;
                         _link=null; StateText.Text="浏览器已连接 · P2P 直连";Detail.Text="对方可以查看主显示器并操作键鼠。关闭网页访问可立即结束控制。";break;
@@ -85,8 +85,8 @@ public partial class WebAccessWindow : Window
     {
         var link=_link;
         if (link==null || _lifetime==null) return;
-        var result=await DesktopClipboard.CopyAsync(this,link,_lifetime.Token);
-        if (_link!=link || !IsVisible || result==CopyResult.Canceled) return;
+        var result=await DesktopClipboard.CopyAsync(Window.GetWindow(CopyButton) ?? this,link,_lifetime.Token);
+        if (_link!=link || !CopyButton.IsVisible || result==CopyResult.Canceled) return;
         if (result==CopyResult.Copied) {Detail.Text="网页链接已复制。请只分享给信任的人。";Fallback.Clear();Fallback.Visibility=Visibility.Collapsed;}
         else {Fallback.Text=link;Fallback.Visibility=Visibility.Visible;Fallback.Focus();Fallback.SelectAll();Detail.Text="剪贴板正被占用，可稍后按 Ctrl+C 复制。";}
     }

@@ -14,6 +14,37 @@
   <Window.Resources>
     <ResourceDictionary>
       <ResourceDictionary.MergedDictionaries><ResourceDictionary Source="/PiuLink.Desktop.Artwork;component/Navigation.xaml"/></ResourceDictionary.MergedDictionaries>
+      <Style x:Key="NavigationGroup" TargetType="Expander">
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="Expander">
+              <StackPanel>
+                <ToggleButton x:Name="GroupHeader" HorizontalContentAlignment="Stretch"
+                              IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}"
+                              Content="{TemplateBinding Header}" AutomationProperties.Name="{Binding Header, RelativeSource={RelativeSource TemplatedParent}}">
+                  <ToggleButton.Template>
+                    <ControlTemplate TargetType="ToggleButton">
+                      <Border Padding="10,6" Background="Transparent">
+                        <DockPanel>
+                          <TextBlock x:Name="Arrow" DockPanel.Dock="Right" Text="›" Foreground="{DynamicResource MutedBrush}"/>
+                          <TextBlock Text="{TemplateBinding Content}" Foreground="{DynamicResource MutedBrush}" FontSize="12"/>
+                        </DockPanel>
+                      </Border>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True"><Setter TargetName="Arrow" Property="Text" Value="⌄"/></Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </ToggleButton.Template>
+                </ToggleButton>
+                <ContentPresenter x:Name="Items" Visibility="Collapsed"/>
+              </StackPanel>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsExpanded" Value="True"><Setter TargetName="Items" Property="Visibility" Value="Visible"/></Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
       <Style x:Key="SegmentItem" TargetType="ListBoxItem">
         <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
         <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
@@ -67,7 +98,7 @@
     </ResourceDictionary>
   </Window.Resources>
   <DockPanel Background="{DynamicResource BackgroundBrush}">
-    <Border DockPanel.Dock="Left" Width="186" Background="{DynamicResource SidebarBrush}"
+    <Border DockPanel.Dock="Left" Width="216" Background="{DynamicResource SidebarBrush}"
             BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,1,0">
       <Border.Style>
         <Style TargetType="Border"><Style.Triggers>
@@ -83,22 +114,19 @@
           </Border>
           <TextBlock Text="PiuLink" Margin="10,0,0,0" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </StackPanel>
-        <Grid VerticalAlignment="Top">
-          <StackPanel>
-            <RadioButton x:Name="HomeNav" Content="远程控制" GroupName="Destination" IsChecked="True"
-                         Tag="{x:Static art:HostSymbol.Overview}" Style="{StaticResource HostNavigation}" Checked="HomeNav_Checked"/>
-            <TextBlock Text="设置" FontSize="12" Foreground="{DynamicResource SubtleBrush}" Margin="13,23,0,6"/>
-            <RadioButton x:Name="AccessTab" Tag="{x:Static art:HostSymbol.Shield}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="谁能连接我" Checked="SettingsTab_Checked"/>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><Grid VerticalAlignment="Top"><StackPanel>
+<RadioButton x:Name="HomeNav" Content="远程控制" GroupName="Destination" IsChecked="True" Tag="{x:Static art:HostSymbol.Overview}" Style="{StaticResource HostNavigation}" Checked="HomeNav_Checked"/>
+<Expander Style="{StaticResource NavigationGroup}" x:Name="ControlCategory" Header="控制设置" IsExpanded="True" Margin="0,8,0,0" Foreground="{DynamicResource MutedBrush}"><StackPanel><RadioButton x:Name="DevicesTab" Tag="{x:Static art:HostSymbol.Overview}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="我的设备" Checked="SettingsTab_Checked"/>
 <RadioButton x:Name="PictureTab" Tag="{x:Static art:HostSymbol.Displays}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="画面和声音" Checked="SettingsTab_Checked"/>
-<RadioButton x:Name="InputTab" Tag="{x:Static art:HostSymbol.Device}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="键盘鼠标与手柄" Checked="SettingsTab_Checked"/>
-<RadioButton x:Name="AppearanceTab" Tag="{x:Static art:HostSymbol.Configuration}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="外观" Checked="SettingsTab_Checked"/>
-            <RadioButton x:Name="SupportTab" Tag="{x:Static art:HostSymbol.Diagnostics}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="帮助与更新" Checked="SettingsTab_Checked"/>
-
-          </StackPanel>
-          <art:NavigationMarker x:Name="SectionMarker" Width="3" Height="16" CornerRadius="2" HorizontalAlignment="Left"
-                                VerticalAlignment="Top" Background="{DynamicResource PrimaryBrush}" IsHitTestVisible="False"/>
-        </Grid>
-      </DockPanel>
+<RadioButton x:Name="InputTab" Tag="{x:Static art:HostSymbol.Device}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="键盘鼠标与手柄" Checked="SettingsTab_Checked"/></StackPanel></Expander>
+<Expander Style="{StaticResource NavigationGroup}" x:Name="ReceiverCategory" Header="被控设置" IsExpanded="True" Margin="0,8,0,0" Foreground="{DynamicResource MutedBrush}"><StackPanel><RadioButton x:Name="AccessTab" Tag="{x:Static art:HostSymbol.Shield}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="允许连接与配对" Checked="SettingsTab_Checked"/>
+<RadioButton x:Name="ScreenTab" Tag="{x:Static art:HostSymbol.VirtualDisplay}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="本机屏幕与虚拟屏" Checked="SettingsTab_Checked"/>
+<RadioButton x:Name="NetworkTab" Tag="{x:Static art:HostSymbol.PrivateNetwork}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="网络与远程唤醒" Checked="SettingsTab_Checked"/>
+<RadioButton x:Name="ServiceTab" Tag="{x:Static art:HostSymbol.Diagnostics}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="本机服务与诊断" Checked="SettingsTab_Checked"/></StackPanel></Expander>
+<Expander Style="{StaticResource NavigationGroup}" x:Name="GeneralCategory" Header="通用" IsExpanded="True" Margin="0,8,0,0" Foreground="{DynamicResource MutedBrush}"><StackPanel><RadioButton x:Name="AppearanceTab" Tag="{x:Static art:HostSymbol.Configuration}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="外观与语言" Checked="SettingsTab_Checked"/>
+<RadioButton x:Name="SupportTab" Tag="{x:Static art:HostSymbol.Download}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="帮助与更新" Checked="SettingsTab_Checked"/></StackPanel></Expander>
+</StackPanel><art:NavigationMarker x:Name="SectionMarker" Width="3" Height="16" CornerRadius="2" HorizontalAlignment="Left" VerticalAlignment="Top" Background="{DynamicResource PrimaryBrush}" IsHitTestVisible="False"/></Grid></ScrollViewer>
+</DockPanel>
     </Border>
     <Grid>
       <ScrollViewer x:Name="HomePage" VerticalScrollBarVisibility="Auto">
@@ -179,13 +207,8 @@
           <art:HostArtwork x:Name="SectionArt" DockPanel.Dock="Right" Illustrated="True" Symbol="Shield" Width="112" Height="53"/>
           <TextBlock x:Name="SectionHeading" FontSize="26" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
-<StackPanel x:Name="AccessGroup">
-<Border Style="{StaticResource CardStyle}"><StackPanel>
-<TextBlock Text="连接这台电脑" FontWeight="SemiBold" FontSize="18"/>
-<TextBlock x:Name="LocalSettingsHint" TextWrapping="Wrap" Margin="0,6,0,14" Foreground="{DynamicResource MutedBrush}"/>
-<Button x:Name="ThisPcSettings" Content="管理邀请与新设备" Click="OpenLocalAccess_Click" HorizontalAlignment="Left"/>
-</StackPanel></Border>
-</StackPanel>
+<ContentControl x:Name="LocalSettingsBody" HorizontalContentAlignment="Stretch" Visibility="Collapsed"/>
+<TextBlock x:Name="LocalSettingsHint" TextWrapping="Wrap" Visibility="Collapsed"/>
 <StackPanel x:Name="DeviceSettings">
   <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="当前设备">
     <ComboBox x:Name="SettingsDevice" ItemsSource="{Binding Hosts}" DisplayMemberPath="Name" SelectedItem="{Binding SelectedItem, ElementName=HostsList, Mode=TwoWay}" MinHeight="32" Width="150" AutomationProperties.Name="当前设备"/>
@@ -355,14 +378,14 @@
       <ComboBoxItem Tag="A" Content="分组列表（A）"/><ComboBoxItem Tag="B" Content="直接选档（B）"/>
     </ComboBox>
   </HeaderedContentControl>
+  <HeaderedContentControl x:Name="LanguageRow" Style="{StaticResource PreferenceRow}" Header="本机服务语言" Visibility="Collapsed">
+    <ContentControl x:Name="LocalLanguageBody" Width="150"/>
+  </HeaderedContentControl>
   <TextBlock x:Name="AppearanceError" TextWrapping="Wrap" Foreground="{DynamicResource ErrorBrush}"/>
 </StackPanel>
-<StackPanel x:Name="SupportGroup">
-<Border Style="{StaticResource CardStyle}"><StackPanel><TextBlock Text="PiuLink Windows" FontSize="18" FontWeight="SemiBold"/><WrapPanel Margin="0,12,0,0"><Button Content="检查更新" Click="CheckForUpdate_Click" Margin="0,0,8,0"/><Button Content="查看运行记录" Click="ViewLogs_Click"/></WrapPanel></StackPanel></Border>
+<StackPanel x:Name="SupportGroup"><ContentControl x:Name="ClientLogBody"/>
+<Border Style="{StaticResource CardStyle}"><StackPanel><TextBlock Text="PiuLink Windows" FontSize="18" FontWeight="SemiBold"/><WrapPanel Margin="0,12,0,0"><Button x:Name="UpdateButton" Content="检查更新" Click="CheckForUpdate_Click" Margin="0,0,8,0"/><Button Content="查看运行记录" Click="ViewLogs_Click"/></WrapPanel><TextBlock x:Name="UpdateMessage" TextWrapping="Wrap" Margin="0,6,0,0"/></StackPanel></Border>
 <Expander Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Diagnostics}" Header="连接遇到问题？" Margin="0,14"><StackPanel Margin="10">
-<Button Content="查找和管理设备" Click="ShowDevices_Click" Margin="0,4"/>
-<Button Content="打开本机网络工具" Click="OpenTailscale_Click" Margin="0,4"/>
-<Button x:Name="ExpertTools" Content="更多本机工具" Click="OpenLocalSettings_Click" Margin="0,4"/>
 <TextBlock Text="连接详情" Style="{StaticResource SettingsSectionTitle}" Margin="0,18,0,0" />
                   <CheckBox x:Name="PerformanceOverlayCheckBox" Content="在串流画面显示性能数据（调试）" IsChecked="True" Margin="0,10,0,0" FontSize="12" />
                   <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="11" Padding="11" Margin="0,10,0,0">
@@ -372,94 +395,13 @@
                     </StackPanel>
                   </Border>
 </StackPanel></Expander></StackPanel>
-</StackPanel></ScrollViewer></Grid>      <Grid x:Name="DevicesPage" Visibility="Collapsed" Background="{DynamicResource BackgroundBrush}">
-    <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="288" />
-      <ColumnDefinition Width="*" />
-    </Grid.ColumnDefinitions>
-
-    <Border Grid.Column="0" Background="{DynamicResource SidebarBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,1,0">
-      <Grid Margin="20,22,18,18">
-        <Grid.RowDefinitions>
-          <RowDefinition Height="Auto" />
-          <RowDefinition Height="Auto" />
-          <RowDefinition Height="*" />
-          <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
-
-        <StackPanel Orientation="Horizontal">
-          <Image Source="Assets/PiuLink-256.png" Width="42" Height="42" Margin="0,0,12,0" />
-          <StackPanel VerticalAlignment="Center">
-            <TextBlock Text="PiuLink" FontFamily="{DynamicResource DisplayFont}" FontSize="22" FontWeight="SemiBold" />
-            <TextBlock Text="远程设备" Foreground="{DynamicResource MutedBrush}" FontSize="12" />
-          </StackPanel>
-        </StackPanel>
-
-        <Grid Grid.Row="1" Margin="0,26,0,10">
-          <TextBlock Text="我的电脑" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button x:Name="DiscoverHostsButton" Content="发现" Padding="10,6" MinHeight="32" Click="DiscoverHosts_Click" Margin="0,0,6,0" />
-            <Button Content="＋ 添加" Padding="11,6" MinHeight="32" Click="ShowAddHost_Click" />
-          </StackPanel>
-        </Grid>
-
-        <ListBox x:Name="HostsList"
-                 Grid.Row="2"
-                 ItemsSource="{Binding Hosts}"
-                 SelectionChanged="HostsList_SelectionChanged"
-                 BorderThickness="0"
-                 Background="Transparent"
-                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-          <ListBox.ItemContainerStyle>
-            <Style TargetType="ListBoxItem">
-              <Setter Property="Padding" Value="0" />
-              <Setter Property="Margin" Value="0,2" />
-              <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-              <Setter Property="Background" Value="Transparent" />
-              <Setter Property="BorderThickness" Value="0" />
-              <Setter Property="Template">
-                <Setter.Value>
-                  <ControlTemplate TargetType="ListBoxItem">
-                    <Border x:Name="ItemSurface" Padding="13,11" CornerRadius="12" Background="{TemplateBinding Background}">
-                      <ContentPresenter />
-                    </Border>
-                    <ControlTemplate.Triggers>
-                      <Trigger Property="IsMouseOver" Value="True">
-                        <Setter TargetName="ItemSurface" Property="Background" Value="{DynamicResource RaisedPanelBrush}" />
-                      </Trigger>
-                      <Trigger Property="IsSelected" Value="True">
-                        <Setter TargetName="ItemSurface" Property="Background" Value="{DynamicResource ControlHoverBrush}" />
-                        <Setter TargetName="ItemSurface" Property="Effect">
-                          <Setter.Value><DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.05" /></Setter.Value>
-                        </Setter>
-                      </Trigger>
-                    </ControlTemplate.Triggers>
-                  </ControlTemplate>
-                </Setter.Value>
-              </Setter>
-            </Style>
-          </ListBox.ItemContainerStyle>
-          <ListBox.ItemTemplate>
-            <DataTemplate>
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="32" />
-                  <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <Border Width="28" Height="28" CornerRadius="8" Background="{DynamicResource ControlBrush}" VerticalAlignment="Center">
-                  <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons" Foreground="{DynamicResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                </Border>
-                <StackPanel Grid.Column="1" Margin="9,0,0,0">
-                  <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                  <TextBlock Text="{Binding Address}" Foreground="{DynamicResource MutedBrush}" FontSize="11" TextTrimming="CharacterEllipsis" />
-                </StackPanel>
-              </Grid>
-            </DataTemplate>
-          </ListBox.ItemTemplate>
-        </ListBox>
-
-        <StackPanel Grid.Row="3">
-          <Border x:Name="AddHostPanel" Visibility="Collapsed" Background="{DynamicResource PanelBrush}" CornerRadius="14" Padding="14" Margin="0,10,0,12" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
+<StackPanel x:Name="DevicesPage" Visibility="Collapsed">
+<ListBox x:Name="HostsList" ItemsSource="{Binding Hosts}" SelectionChanged="HostsList_SelectionChanged" Visibility="Collapsed"/>
+<Grid Margin="0,4,0,12"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+<ComboBox ItemsSource="{Binding Hosts}" DisplayMemberPath="Name" x:Name="ManagedDevice" SelectedItem="{Binding SelectedItem, ElementName=HostsList, Mode=TwoWay}" AutomationProperties.Name="选择远程设备" MinHeight="34"/>
+<Button Grid.Column="1" x:Name="DiscoverHostsButton" Content="发现设备" Click="DiscoverHosts_Click" Margin="8,0,0,0"/>
+<Button Grid.Column="2" Content="添加设备" Click="ShowAddHost_Click" Margin="8,0,0,0"/></Grid>
+<Border x:Name="AddHostPanel" Visibility="Collapsed" Background="{DynamicResource PanelBrush}" CornerRadius="14" Padding="14" Margin="0,10,0,12" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
             <StackPanel>
               <TextBlock Text="添加电脑" FontWeight="SemiBold" FontSize="15" />
               <TextBlock Text="仅保存在这台电脑上" Foreground="{DynamicResource MutedBrush}" FontSize="11" Margin="0,2,0,10" />
@@ -474,25 +416,12 @@
               </StackPanel>
             </StackPanel>
           </Border>
-
-        </StackPanel>
-      </Grid>
-    </Border>
-
-    <Grid Grid.Column="1" Margin="32,26,32,26">
+<Grid Margin="0">
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto" />
         <RowDefinition Height="Auto" />
         <RowDefinition Height="*" />
       </Grid.RowDefinitions>
-
-      <Grid>
-        <StackPanel>
-          <TextBlock Text="设备管理" FontFamily="{DynamicResource DisplayFont}" FontSize="30" FontWeight="SemiBold" />
-          <TextBlock Text="选择电脑，打开桌面或应用。" Foreground="{DynamicResource MutedBrush}" Margin="0,3,0,0" />
-        </StackPanel>
-
-      </Grid>
 
       <Border x:Name="EngineStatusBorder" Grid.Row="1" CornerRadius="11" Padding="12,9" Margin="0,18,0,16" Background="{DynamicResource RaisedPanelBrush}">
         <Grid>
@@ -612,7 +541,7 @@
         </ScrollViewer>
       </Grid>
     </Grid>
-      </Grid>
+</StackPanel></StackPanel></ScrollViewer></Grid>
     <Border x:Name="StreamOverlay" Grid.ColumnSpan="2" Background="#FF050505" Visibility="Collapsed" Panel.ZIndex="100">
       <Grid>
         <Grid.RowDefinitions>

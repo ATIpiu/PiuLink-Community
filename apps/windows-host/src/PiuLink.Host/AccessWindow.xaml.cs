@@ -79,6 +79,7 @@ public partial class MainWindow
         (_inviteSession != null, _publishedInvite?.Link, _punchApproval != null ? PunchApproval.Content as string : null);
     internal void ShowAccessCenter()
     {
+        if (OpenIntegrated("Access")) return;
         if (_accessCenter == null) {
             _accessCenter = new AccessWindow(this);
             _accessCenter.Closed += (_, _) => _accessCenter = null;

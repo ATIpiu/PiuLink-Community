@@ -72,7 +72,7 @@ public partial class App : System.Windows.Application
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
         var sending = e.Args.Length > 1 && e.Args[0] == "--send";
         if (sending) FileSendEntry.Enqueue(e.Args.Skip(1).ToArray());
-        byte launchCommand = sending ? (byte)3 : e.Args.Contains("--access") ? (byte)4 : (byte)1;
+        byte launchCommand = sending ? (byte)3 : e.Args.Contains("--access") ? (byte)4 : e.Args.Contains("--settings") ? (byte)5 : (byte)1;
         try
         {
             _instance = new SingleInstanceService();
@@ -84,6 +84,7 @@ public partial class App : System.Windows.Application
                 return;
             }
             _instance.Listen((command, appId) => Dispatcher.BeginInvoke(new Action(() => {
+                if (command == 5 && MainWindow is PiuLink.Host.MainWindow settings && settings.OpenIntegrated("Service")) return;
                 if (command == 4 && MainWindow is PiuLink.Host.MainWindow access) { access.ShowAccessCenter(); return; }
                 ActivateExistingWindow();
                 if (command == 3 && MainWindow is PiuLink.Host.MainWindow senderWindow)
@@ -113,6 +114,7 @@ public partial class App : System.Windows.Application
         if (e.Args.Any(argument => string.Equals(argument, "--silent", StringComparison.OrdinalIgnoreCase)))
             window.HideOnStartup();
         else if (launchCommand == 4) { window.HideOnStartup(); window.ShowAccessCenter(); }
+        else if (!sending && window.OpenIntegrated(launchCommand == 5 ? "Service" : "Home")) window.HideOnStartup();
     }
 
     private void ActivateExistingWindow()

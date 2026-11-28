@@ -15,7 +15,7 @@ public partial class LogViewerWindow : Window
     private void Refresh_Click(object sender, RoutedEventArgs e) => Refresh();
     private async void Copy_Click(object sender, RoutedEventArgs e)
     {
-        var result = await DesktopClipboard.CopyAsync(this, LogText.Text);
+        var result = await DesktopClipboard.CopyAsync(Window.GetWindow(LogText) ?? this, LogText.Text);
         if (result != CopyResult.Canceled)
             ((System.Windows.Controls.Button)sender).Content = LocalizationService.Instance.TranslateLiteral(
                 result == CopyResult.Copied ? "Copied" : "Copy failed. Retry");
@@ -23,11 +23,11 @@ public partial class LogViewerWindow : Window
     private async void Upload_Click(object sender, RoutedEventArgs e)
     {
         var button = (System.Windows.Controls.Button)sender;
-        if (System.Windows.MessageBox.Show(this, "发送连接失败阶段、错误类别和崩溃调用位置到 PiuLink 诊断服务？单次最多 16 KiB。",
+        if (System.Windows.MessageBox.Show(Window.GetWindow(LogText) ?? this, "发送连接失败阶段、错误类别和崩溃调用位置到 PiuLink 诊断服务？单次最多 16 KiB。",
                 "上传诊断日志", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
         button.IsEnabled = false;
-        try { System.Windows.MessageBox.Show(this, "报告编号  " + await PiuLink.Diagnostics.DiagnosticUpload.SendAsync(), "上传成功"); }
-        catch (Exception error) { System.Windows.MessageBox.Show(this, error.Message, "上传失败"); }
+        try { System.Windows.MessageBox.Show(Window.GetWindow(LogText) ?? this, "报告编号  " + await PiuLink.Diagnostics.DiagnosticUpload.SendAsync(), "上传成功"); }
+        catch (Exception error) { System.Windows.MessageBox.Show(Window.GetWindow(LogText) ?? this, error.Message, "上传失败"); }
         finally { button.IsEnabled = true; }
     }
 

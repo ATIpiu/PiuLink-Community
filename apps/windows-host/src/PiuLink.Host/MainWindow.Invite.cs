@@ -15,8 +15,17 @@ public partial class MainWindow
 
     private void OpenWebAccess(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) {
+            if (_webAccess == null) {
+                _webAccess = new WebAccessWindow();
+                _webAccess.Closed += (_, _) => _webAccess = null;
+                _browserOptions.Content = TakeBody(_webAccess);
+            }
+            Reveal(_browserOptions);
+            return;
+        }
         if (_webAccess is { } existing) { existing.Activate(); return; }
-        _webAccess = new WebAccessWindow { Owner = this };
+        _webAccess = new WebAccessWindow { Owner = InteractionWindow };
         _webAccess.Closed += (_, _) => _webAccess = null;
         _webAccess.Show();
     }
@@ -53,7 +62,7 @@ public partial class MainWindow
         {
             if (_publishedInvite is { } invite && _inviteSession is { } session)
             {
-                var result = await DesktopClipboard.CopyAsync(this, invite.Link, session.Token);
+                var result = await DesktopClipboard.CopyAsync(InteractionWindow, invite.Link, session.Token);
                 if (result == CopyResult.Canceled || session != _inviteSession || invite != _publishedInvite) return;
                 if (result == CopyResult.Copied)
                 {
@@ -72,7 +81,8 @@ public partial class MainWindow
             else if (_inviteSession == null)
             {
                 var service = InvitePreferences.Service;
-                var warning = new InviteDialog(true, service, false, null) { Owner = this };
+                var warning = new InviteDialog(true, service, false, null) { Owner = InteractionWindow };
+                if (_desktop != null) { ShowInlineInvite(warning, ok => { if (ok) EnableInvitation(); }); return; }
                 if (warning.ShowDialog() != true) return;
                 EnableInvitation();
             }
@@ -110,7 +120,7 @@ public partial class MainWindow
                         try { InvitePreferences.Remember(invite.Link); }
                         catch (Exception ex) { await _log.WriteAsync("Invite history unavailable: " + ex.GetType().Name); }
                         HideInviteLink();
-                        InviteStatus.Text = "邀请已开启。首次连接仍需在 Host 确认配对。";
+                        InviteStatus.Text = "邀请已开启。首次连接仍需在本机确认配对。";
                     }
                     _publishedInvite = invite;
                     InviteButton.Content = "复制直连邀请链接";
@@ -122,7 +132,7 @@ public partial class MainWindow
                     _publishedInvite = null;
                     HideInviteLink();
                     InviteButton.IsEnabled = false;
-                    InviteStatus.Text = "登记失败，请检查 Sunshine 和网络。30 秒后自动重试。";
+                    InviteStatus.Text = "登记失败，请检查本机服务和网络。30 秒后自动重试。";
                 }
                 await Task.Delay(TimeSpan.FromSeconds(30), token);
             }
@@ -157,8 +167,9 @@ public partial class MainWindow
         try
         {
             var service = _publishedInvite?.ServiceBase ?? InvitePreferences.Service;
-            var window = new InviteDialog(false, service, _inviteSession != null, _publishedInvite?.Link) { Owner = this };
-            window.ShowDialog();
+            var window = new InviteDialog(false, service, _inviteSession != null, _publishedInvite?.Link) { Owner = InteractionWindow };
+            if (_desktop != null) ShowInlineInvite(window);
+            else window.ShowDialog();
         }
         catch (Exception ex) { InviteStatus.Text = ex.Message; }
     }

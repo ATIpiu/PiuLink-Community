@@ -7,6 +7,15 @@ public partial class App : System.Windows.Application
     {
         base.OnStartup(e);
         ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown;
+        var host = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "PiuLink Host", "PiuLink.Host.exe"));
+        if (System.IO.File.Exists(host) &&
+            Version.TryParse(System.Diagnostics.FileVersionInfo.GetVersionInfo(host).FileVersion, out var version) &&
+            version >= new Version(0, 2, 153))
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(host, "--desktop") { UseShellExecute = false });
+            Shutdown();
+            return;
+        }
         var user = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
         _instance = new PiuLink.Host.Services.SingleInstanceService($"ATIPiuLabs.PiuLink.Desktop.{user}.{System.Diagnostics.Process.GetCurrentProcess().SessionId}");
         if (!_instance.IsPrimary) { await _instance.ActivateExistingAsync(); Shutdown(); return; }
@@ -20,9 +29,16 @@ public partial class App : System.Windows.Application
         window.Show();
     }
 
+    private static readonly Lazy<bool> Diagnostics = new(() => {
+        PiuLink.Diagnostics.DiagnosticUpload.Initialize(ClientLog.DirectoryPath, "windows-client");
+        return true;
+    });
+
+    internal static void EnsureDiagnostics() => _ = Diagnostics.Value;
+
     public App()
     {
-        PiuLink.Diagnostics.DiagnosticUpload.Initialize(ClientLog.DirectoryPath, "windows-client");
+        EnsureDiagnostics();
         PiuLink.Desktop.UpdateRestart.Register("--restarted-after-update");
         PiuLink.Desktop.WindowChrome.Register();
         DispatcherUnhandledException += (_, args) =>

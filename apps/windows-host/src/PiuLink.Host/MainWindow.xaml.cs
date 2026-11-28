@@ -173,7 +173,7 @@ public partial class MainWindow : Window
         if (!_fileTransferServer.Start())
         {
             _ = _log.WriteAsync("File transfer listener could not bind TCP 48012.");
-            Loaded += (_, _) => System.Windows.MessageBox.Show(this,
+            Loaded += (_, _) => System.Windows.MessageBox.Show(InteractionWindow,
                 "文件接收服务无法监听 TCP 48012。请检查端口占用后重启 Host；串流功能可继续使用。",
                 "PiuLink 文件传输", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
@@ -278,7 +278,7 @@ public partial class MainWindow : Window
         var approved = await Dispatcher.InvokeAsync(() =>
         {
             ShowFromTray();
-            var result = System.Windows.MessageBox.Show(this,
+            var result = System.Windows.MessageBox.Show(InteractionWindow,
                 $"手机“{request.DeviceName}”正在请求 SSH 终端连接。\n\n来源：{request.RemoteAddress}\n设备指纹：{fingerprint}\n\n允许后，这部手机可连接当前 Windows 账户的终端。仅在这是你的设备时允许。",
                 "PiuLink 终端连接", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
             return result == MessageBoxResult.Yes;
@@ -301,7 +301,7 @@ public partial class MainWindow : Window
             var approved = await Dispatcher.InvokeAsync(() =>
             {
                 ShowFromTray();
-                return System.Windows.MessageBox.Show(this,
+                return System.Windows.MessageBox.Show(InteractionWindow,
                     $"旧文件授权需要重新绑定。允许手机“{request.DeviceName}”使用这台电脑互传文件？\n\n设备证书：{request.CertificateFingerprint}",
                     "PiuLink 文件传输", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
             });
@@ -346,6 +346,7 @@ public partial class MainWindow : Window
     private void ApplyLiteralLocalization()
     {
         LocalizeDependencyObject(this);
+        foreach (var section in _sections.Values) LocalizeDependencyObject(section);
         if (_trayIcon.ContextMenuStrip is not null)
         {
             LocalizeTrayItems(_trayIcon.ContextMenuStrip.Items);
@@ -749,7 +750,7 @@ public partial class MainWindow : Window
         if (paths is null)
         {
             var picker = new Microsoft.Win32.OpenFileDialog { Title = "选择发送到手机的文件", Multiselect = true };
-            if (picker.ShowDialog(this) != true) return;
+            if (picker.ShowDialog(InteractionWindow) != true) return;
             paths = picker.FileNames;
         }
         var allPeers = _fileTransferPairings.Peers();
@@ -759,7 +760,7 @@ public partial class MainWindow : Window
             : allPeers;
         if (peers.Count == 0)
         {
-            System.Windows.MessageBox.Show(this, "请先在手机分享一个文件到这台电脑，确认一次后即可双向传输。", "PiuLink 文件传输");
+            System.Windows.MessageBox.Show(InteractionWindow, "请先在手机分享一个文件到这台电脑，确认一次后即可双向传输。", "PiuLink 文件传输");
             return;
         }
         var dialog = new Window { Title = "发送到哪台手机？", Width = 440, Height = 320, Owner = this,
@@ -966,17 +967,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OpenSuiteHome()
-    {
-        var client = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            "ATIPiu Labs", "PiuLink Client", "PiuLink.Client.exe");
-        if (!File.Exists(client)) { ShowFromTray(); return; }
-        try { Process.Start(new ProcessStartInfo(client) { UseShellExecute = false }); }
-        catch (Win32Exception) { ShowFromTray(); }
-    }
+    private void OpenSuiteHome() => ShowFromTray();
 
     internal void ShowFromTray()
     {
+        if (OpenIntegrated()) return;
         bool wasHidden = !IsVisible;
         ShowInTaskbar = true;
         Show();
@@ -1092,6 +1087,7 @@ public partial class MainWindow : Window
 
     private void OpenDiagnostics_Click(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) { OpenIntegrated("Service"); Reveal(DiagnosticsSunshineDetail); return; }
         DiagnosticsNavButton.IsChecked = true;
     }
 
@@ -1287,7 +1283,7 @@ public partial class MainWindow : Window
     {
         if (sender is System.Windows.Controls.Button { Tag: string macAddress } && macAddress != "Unavailable")
         {
-            var result = await DesktopClipboard.CopyAsync(this, macAddress);
+            var result = await DesktopClipboard.CopyAsync(InteractionWindow, macAddress);
             if (result != CopyResult.Canceled)
                 BindMessage((System.Windows.Controls.Button)sender, ContentControl.ContentProperty,
                     result == CopyResult.Copied ? "Wake.Copied" : "Wake.CopyFailed");
@@ -1338,7 +1334,7 @@ public partial class MainWindow : Window
         _copyFeedbackCancellation = feedback;
         try
         {
-            var result = await DesktopClipboard.CopyAsync(this, _snapshot.ConnectionSummary, feedback.Token);
+            var result = await DesktopClipboard.CopyAsync(InteractionWindow, _snapshot.ConnectionSummary, feedback.Token);
             if (result == CopyResult.Canceled) return;
             CopyButton.Content = LocalizationService.Instance.TranslateLiteral(
                 result == CopyResult.Copied ? "Copied" : "Copy failed. Retry");
@@ -1366,7 +1362,7 @@ public partial class MainWindow : Window
             AddExtension = true
         };
 
-        if (dialog.ShowDialog(this) != true)
+        if (dialog.ShowDialog(InteractionWindow) != true)
         {
             return;
         }
@@ -1389,6 +1385,13 @@ public partial class MainWindow : Window
 
     private void ViewLogs_Click(object sender, RoutedEventArgs e)
     {
+        if (OpenIntegrated("Service")) {
+            var logs = new LogViewerWindow(_log);
+            _serviceLogs.Content = TakeBody(logs);
+            logs.Close();
+            Reveal(_serviceLogs);
+            return;
+        }
         new LogViewerWindow(_log) { Owner = this }.ShowDialog();
     }
 
@@ -3096,11 +3099,13 @@ public partial class MainWindow : Window
 
     private void OpenVirtualDisplaySetup_Click(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) { OpenIntegrated("Screen"); Reveal(VirtualDisplayActionStatusText); return; }
         VirtualDisplayNavButton.IsChecked = true;
     }
 
     private void OpenDisplaysPage_Click(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) { OpenIntegrated("Screen"); Reveal(VddStatusText); return; }
         DisplaysNavButton.IsChecked = true;
     }
 
@@ -3853,6 +3858,7 @@ public partial class MainWindow : Window
 
     private void OpenTailscale_Click(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) { OpenIntegrated("Network"); Reveal(NetworkSetupSection); return; }
         NetworkNavButton.IsChecked = true;
     }
 
@@ -3923,6 +3929,7 @@ public partial class MainWindow : Window
 
     private void OpenSunshine_Click(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) { OpenIntegrated("Service"); Reveal(SunshineConnectButton); return; }
         StreamingNavButton.IsChecked = true;
         SunshineConnectButton.Focus();
     }

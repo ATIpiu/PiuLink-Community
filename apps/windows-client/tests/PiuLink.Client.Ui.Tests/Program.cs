@@ -204,6 +204,35 @@ internal static class Program
         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
         using (var file = File.Create(Path.Combine(directory, "client-980.png"))) encoder.Save(file);
         Set("_closed", true); Set("_closingAfterSave", true); window.Close();
+        var local = new LocalSections();
+        var shell = new MainWindow(local);
+        var windows = Application.Current.Windows.Count;
+        foreach (var route in new[] { "Access", "Screen", "Network", "Service", "Access" }) {
+            shell.OpenSection(route);
+            var presenter = (ContentControl)shell.FindName("LocalSettingsBody");
+            Check(ReferenceEquals(local.GetSection(route), presenter.Content) &&
+                  ((RadioButton)shell.FindName(route + "Tab")).IsChecked == true &&
+                  Application.Current.Windows.Count == windows, route + " presents the live settings inside the shell");
+        }
+        foreach (var route in new[] { "Devices", "Input", "Picture", "Appearance", "Support" }) {
+            shell.OpenSection(route);
+            Check(((UIElement)shell.FindName("LocalSettingsBody")).Visibility == Visibility.Collapsed &&
+                  ((RadioButton)shell.FindName(route + "Tab")).IsChecked == true,
+                  route + " selects the matching navigation item and hides local controls");
+        }
+        shell.OpenSection("Home");
+        Check(((UIElement)shell.FindName("HomePage")).Visibility == Visibility.Visible, "home shortcut returns to remote control");
+        shell.Close();
         Console.WriteLine("UI evidence: " + directory);
+    }
+    private sealed class LocalSections : PiuLink.Desktop.ILocalSettings
+    {
+        private readonly Dictionary<string, FrameworkElement> _sections = new();
+        public FrameworkElement GetSection(string section)
+        {
+            if (!_sections.TryGetValue(section, out var body))
+                _sections[section] = body = new TextBox();
+            return body;
+        }
     }
 }
