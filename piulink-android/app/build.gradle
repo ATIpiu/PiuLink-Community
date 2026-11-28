@@ -34,8 +34,8 @@ android {
         minSdk 26
         targetSdk 36
 
-        versionName "0.3.269"
-        versionCode = 289
+        versionName "0.3.270"
+        versionCode = 290
         buildConfigField "String", "UPDATE_CHANNEL", project.hasProperty("piulinkAbi") ? '"android-arm64"' : '"android-client"'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 

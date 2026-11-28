@@ -128,6 +128,8 @@ public partial class MainWindow
     {
         bool segmented = GetSelectedTag(LayoutChoice) == "B";
         bool stacked = segmented || SettingsScroll.ActualWidth is > 0 and < 520;
+        LocalSettingsBody.Resources["LocalGroupDock"] = stacked ? Dock.Top : Dock.Left;
+        LocalSettingsBody.Resources["LocalGroupWidth"] = stacked ? double.NaN : 108d;
         foreach (var (column, title, rows) in new[]
         {
             (VideoColumn, VideoTitle, VideoRows), (AudioColumn, AudioTitle, AudioRows)

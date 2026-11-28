@@ -98,21 +98,16 @@ public final class StreamKeysPreference extends Preference {
         title.setText("Ctrl / Alt / Shift / Win");
         header.addView(title);
         form.addView(header);
-        addHelp(form, message, header);
+        addHelp(header, title.getText(), message);
     }
-    private void addHelp(LinearLayout form, int message, LinearLayout header) {
+    private void addHelp(LinearLayout header, CharSequence title, int message) {
         Button button = new Button(getContext(), null, android.R.attr.borderlessButtonStyle);
         button.setText("?");
         button.setMinWidth(0);
         button.setMinimumWidth(0);
         button.setContentDescription(getContext().getString(R.string.setting_help_label));
         header.addView(button);
-        TextView text = new TextView(getContext());
-        text.setText(message);
-        text.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        text.setVisibility(View.GONE);
-        form.addView(text);
-        button.setOnClickListener(v -> text.setVisibility(text.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
+        button.setOnClickListener(v -> SettingHelpButton.show(v, title, message));
     }
 
     private Spinner select(LinearLayout form,int title,List<String> entries) {
@@ -122,7 +117,7 @@ public final class StreamKeysPreference extends Preference {
         header.setGravity(android.view.Gravity.CENTER_VERTICAL);
         header.addView(label);
         form.addView(header);
-        addHelp(form, title == R.string.edit_remote_key ? R.string.why_editor_target : R.string.why_editor_source, header);
+        addHelp(header, label.getText(), title == R.string.edit_remote_key ? R.string.why_editor_target : R.string.why_editor_source);
         Spinner spinner=new Spinner(getContext(),Spinner.MODE_DROPDOWN);
         spinner.setContentDescription(getContext().getString(title));
         ArrayAdapter<String> options=new ArrayAdapter<>(getContext(),android.R.layout.simple_spinner_item,entries);

@@ -602,7 +602,7 @@ public partial class MainWindow : Window
         var stateBrush = StateBrush(snapshot.Tailscale.State);
 
         TailscaleGuideStatusDot.Background = stateBrush;
-        TailscaleGuideStatusText.Foreground = stateBrush;
+        TailscaleGuideStatusText.SetResourceReference(TextBlock.ForegroundProperty, StateBrushKey(snapshot.Tailscale.State));
         TailscaleGuideStatusText.Text = UiText(connected
             ? "Connected"
             : installed
@@ -616,9 +616,7 @@ public partial class MainWindow : Window
         TailscaleInstallStepStatus.Text = UiText(installed
             ? "Installed on this PC."
             : "Waiting for installation.");
-        TailscaleInstallStepStatus.Foreground = installed
-            ? ResourceBrush("SuccessBrush")
-            : ResourceBrush("MutedBrush");
+        TailscaleInstallStepStatus.SetResourceReference(TextBlock.ForegroundProperty, installed ? "SuccessBrush" : "MutedBrush");
         TailscaleSignInButton.IsEnabled = installed && !connected && !_tailscaleSignInInProgress;
         TailscaleSignInButton.Content = UiText(connected
             ? "Connected"
@@ -632,14 +630,10 @@ public partial class MainWindow : Window
                 : installed
                     ? "Ready to start Tailscale's secure authentication flow."
                     : "Install Tailscale first.");
-            TailscaleSignInStatusText.Foreground = connected
-                ? ResourceBrush("SuccessBrush")
-                : ResourceBrush("MutedBrush");
+            TailscaleSignInStatusText.SetResourceReference(TextBlock.ForegroundProperty, connected ? "SuccessBrush" : "MutedBrush");
         }
         TailscaleGuideAddressText.Text = UiText(snapshot.TailscaleIp ?? "No private IP");
-        TailscaleGuideAddressText.Foreground = connected
-            ? ResourceBrush("PrimaryBrush")
-            : ResourceBrush("MutedBrush");
+        TailscaleGuideAddressText.SetResourceReference(TextBlock.ForegroundProperty, connected ? "PrimaryBrush" : "MutedBrush");
         SetTailscaleSettingsControlsBusy(_tailscaleSettingsBusy);
     }
 
@@ -1026,13 +1020,15 @@ public partial class MainWindow : Window
         public override Drawing.Color ToolStripBorder => TrayColor("BorderBrush");
     }
 
-    private System.Windows.Media.Brush StateBrush(ComponentState state) => state switch
+    private System.Windows.Media.Brush StateBrush(ComponentState state) => ResourceBrush(StateBrushKey(state));
+
+    private static string StateBrushKey(ComponentState state) => state switch
     {
-        ComponentState.Ready => ResourceBrush("SuccessBrush"),
-        ComponentState.Installed => ResourceBrush("PrimaryBrush"),
-        ComponentState.NeedsAttention => ResourceBrush("WarningBrush"),
-        ComponentState.Missing => ResourceBrush("ErrorBrush"),
-        _ => ResourceBrush("SubtleBrush")
+        ComponentState.Ready => "SuccessBrush",
+        ComponentState.Installed => "PrimaryBrush",
+        ComponentState.NeedsAttention => "WarningBrush",
+        ComponentState.Missing => "ErrorBrush",
+        _ => "SubtleBrush"
     };
 
     private System.Windows.Media.Brush ResourceBrush(string key) =>
@@ -1178,10 +1174,12 @@ public partial class MainWindow : Window
     }
 
     private int _wakeInspection;
+    private bool _otherAdaptersExpanded;
 
     private async Task LoadWakeOnLanStatusAsync()
     {
         var inspection = ++_wakeInspection;
+        WakeOnLanStatusDetail.Visibility = Visibility.Visible;
         BindMessage(WakeOnLanStatusTitle, TextBlock.TextProperty, "Wake.Check");
         BindMessage(WakeOnLanStatusDetail, TextBlock.TextProperty, "Wake.Inspect");
         WakeOnLanAdapterList.Children.Clear();
@@ -1213,40 +1211,41 @@ public partial class MainWindow : Window
         BindMessage(WakeOnLanStatusDetail, TextBlock.TextProperty,
             status.HasArmedAdapter ? "Wake.ReadyHint" : status.PowerQuerySucceeded ? "Wake.SetupHint" : errorKey);
 
-        foreach (var adapter in status.Adapters)
+        if (status.HasArmedAdapter) WakeOnLanStatusDetail.Visibility = Visibility.Collapsed;
+        var others = new StackPanel();
+        foreach (var adapter in status.Adapters.OrderByDescending(item => item.IsWakeArmed))
         {
-            AddWakeOnLanAdapter(adapter);
+            var target = adapter.IsWakeArmed || WakeOnLanAdapterList.Children.Count == 0 ? WakeOnLanAdapterList : others;
+            target.Children.Add(BuildWakeAdapterRow(adapter));
+        }
+        if (others.Children.Count > 0)
+        {
+            var more = Disclosure(HostSymbol.Device, others);
+            BindMessage(more, HeaderedContentControl.HeaderProperty, "Wake.OtherAdapters");
+            more.IsExpanded = _otherAdaptersExpanded;
+            more.Expanded += (_, _) => _otherAdaptersExpanded = true;
+            more.Collapsed += (_, _) => _otherAdaptersExpanded = false;
+            WakeOnLanAdapterList.Children.Add(more);
         }
     }
 
-    private void AddWakeOnLanAdapter(WakeOnLanAdapter adapter)
+    private Border BuildWakeAdapterRow(WakeOnLanAdapter adapter)
     {
-        var border = new Border
-        {
-            BorderBrush = ResourceBrush("DividerBrush"),
-            BorderThickness = new Thickness(0, 0, 0, 1),
-            CornerRadius = new CornerRadius(0),
-            Padding = new Thickness(0, 6, 0, 6),
-            Margin = new Thickness(0, 0, 0, 8)
-        };
+        var border = new Border { Padding = new Thickness(12, 12, 0, 8) };
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition());
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
         var details = new StackPanel();
-        details.Children.Add(new TextBlock
-        {
-            Text = adapter.Name,
-            FontSize = 14,
-            FontWeight = FontWeights.SemiBold
-        });
+        var name = new System.Windows.Controls.WrapPanel();
+        name.Children.Add(new TextBlock { Text = adapter.Name, FontSize = 13, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap });
+        details.Children.Add(name);
         var addresses = new TextBlock
         {
             FontFamily = new System.Windows.Media.FontFamily("Cascadia Mono, Consolas"),
-            Foreground = ResourceBrush("MutedBrush"),
             FontSize = 12,
             Margin = new Thickness(0, 4, 0, 0)
         };
+        addresses.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
         if (adapter.Ipv4Addresses.Count == 0)
             BindMessage(addresses, TextBlock.TextProperty, "Wake.NoIP", adapter.MacAddress + "  ·  {0}");
         else
@@ -1254,19 +1253,22 @@ public partial class MainWindow : Window
         details.Children.Add(addresses);
         var permission = new TextBlock
         {
-            Foreground = adapter.IsWakeArmed
-                ? ResourceBrush("SuccessBrush")
-                : ResourceBrush("WarningBrush"),
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(0, 4, 0, 0)
         };
+        permission.SetResourceReference(TextBlock.ForegroundProperty, adapter.IsWakeArmed ? "SuccessBrush" : "MutedBrush");
         BindMessage(permission, TextBlock.TextProperty, adapter.IsWakeArmed ? "Wake.Armed" : "Wake.Unarmed");
-        details.Children.Add(permission);
+        permission.Margin = new Thickness(10, 0, 0, 0);
+        permission.FontWeight = FontWeights.Normal;
+        name.Children.Add(permission);
 
         var copyButton = new System.Windows.Controls.Button
         {
             Tag = adapter.MacAddress,
+            Padding = new Thickness(10, 4, 10, 4),
+            MinHeight = 28,
+            FontSize = 12,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(16, 0, 0, 0)
         };
@@ -1276,7 +1278,7 @@ public partial class MainWindow : Window
         grid.Children.Add(details);
         grid.Children.Add(copyButton);
         border.Child = grid;
-        WakeOnLanAdapterList.Children.Add(border);
+        return border;
     }
 
     private async void CopyWakeMac_Click(object sender, RoutedEventArgs e)
@@ -2090,9 +2092,14 @@ public partial class MainWindow : Window
             _displayState = state;
 
             InventoryDisplayList.ItemsSource = state.Displays
-                .OrderBy(display => display.Bounds?.X ?? int.MaxValue)
-                .ThenBy(display => display.Bounds?.Y ?? int.MaxValue)
-                .Select(FormatDisplayChoice).ToArray();
+                .OrderByDescending(display => display.IsPrimary)
+                .ThenBy(display => display.IsVirtual)
+                .ThenBy(display => display.FriendlyName, StringComparer.OrdinalIgnoreCase)
+                .Select(display => new {
+                    Name = string.IsNullOrWhiteSpace(display.FriendlyName) ? display.DisplayName : display.FriendlyName,
+                    Role = DisplayRole(display),
+                    Mode = DisplayModeText(display)
+                }).ToArray();
             var choices = new List<DisplayChoice>
             {
                 new("Automatic · Sunshine chooses", null, null)
@@ -2180,7 +2187,7 @@ public partial class MainWindow : Window
                 VddStatusDetail.Text = "Select a virtual display above to use it as the Sunshine streaming target.";
             }
 
-            if (_pendingDisplaySettings is null) DisplayApplyStatusText.Text = "Select a screen in the client's screen panel to switch during a stream.";
+            if (_pendingDisplaySettings is null) DisplayApplyStatusText.Text = string.Empty;
             await _log.WriteAsync(
                 $"Display inventory loaded. Total={state.Displays.Count}; Physical={physicalCount}; Virtual={virtualDisplays.Length}; Exclusive={state.ExclusiveDisplay}");
         }
@@ -3067,7 +3074,7 @@ public partial class MainWindow : Window
         if (hasActiveStream)
         {
             DisplayApplyStatusText.Text = _pendingDisplaySettings is null
-                ? "Select a screen in the client's screen panel to switch during a stream."
+                ? string.Empty
                 : "Saved for next connection. The current stream will continue unchanged.";
             DisplayApplyStatusText.Foreground = _pendingDisplaySettings is null
                 ? ResourceBrush("WarningBrush")
@@ -3077,16 +3084,17 @@ public partial class MainWindow : Window
 
     private static string FormatDisplayChoice(SunshineDisplay display)
     {
-        var role = display.IsVirtual
-            ? "Virtual display"
-            : display.IsPrimary
-                ? "Windows primary"
-                : "Physical display";
-        var refresh = display.RefreshRate.HasValue
-            ? $" · {display.RefreshRate.Value:0.##} Hz"
-            : string.Empty;
         var name = string.IsNullOrWhiteSpace(display.FriendlyName) ? display.DisplayName : display.FriendlyName;
-        return $"{name} · {LocalizationService.Instance.TranslateLiteral(role)} · {LocalizationService.Instance.TranslateLiteral(display.ResolutionText)}{refresh}";
+        return $"{name} · {DisplayRole(display)} · {DisplayModeText(display)}";
+    }
+
+    private static string DisplayRole(SunshineDisplay display) =>
+        LocalizationService.Instance.TranslateLiteral(display.IsVirtual ? "Virtual display" : display.IsPrimary ? "Windows primary" : "Physical display");
+
+    private static string DisplayModeText(SunshineDisplay display)
+    {
+        var resolution = LocalizationService.Instance.TranslateLiteral(display.ResolutionText);
+        return display.RefreshRate.HasValue ? $"{resolution} · {display.RefreshRate.Value:0.##} Hz" : resolution;
     }
 
     private static string FormatDisplayDetail(SunshineDisplay display)

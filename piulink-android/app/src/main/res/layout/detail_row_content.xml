@@ -1,6 +1,6 @@
 <merge xmlns:android="http://schemas.android.com/apk/res/android">
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="64dp" android:gravity="center_vertical"
-        android:paddingStart="16dp" android:paddingEnd="14dp" android:paddingVertical="12dp" android:orientation="horizontal">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="76dp" android:gravity="center_vertical"
+        android:paddingStart="16dp" android:paddingEnd="14dp" android:paddingVertical="16dp" android:orientation="horizontal">
         <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
             android:orientation="vertical" android:paddingEnd="10dp">
             <TextView android:id="@android:id/title" android:layout_width="wrap_content" android:layout_height="wrap_content"
@@ -8,9 +8,8 @@
             <TextView android:id="@android:id/summary" android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:layout_marginTop="4dp" android:lineSpacingExtra="1dp" android:textColor="@color/detail_row_summary" android:textSize="13sp" />
         </LinearLayout>
-        <com.limelight.piulink.SettingHelpButton android:id="@+id/settingHelp" android:layout_width="40dp" android:layout_height="44dp" />
+        <com.limelight.piulink.SettingHelpButton android:id="@+id/settingHelp" android:layout_width="48dp" android:layout_height="48dp" />
         <LinearLayout android:id="@android:id/widget_frame" android:layout_width="wrap_content" android:layout_height="wrap_content"
             android:gravity="center" android:orientation="horizontal" />
     </LinearLayout>
-    <TextView android:id="@+id/settingHelpText" android:visibility="gone" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingHorizontal="16dp" android:paddingBottom="10dp" android:textSize="14sp" android:textColor="@color/detail_row_title" android:accessibilityLiveRegion="polite" />
 </merge>

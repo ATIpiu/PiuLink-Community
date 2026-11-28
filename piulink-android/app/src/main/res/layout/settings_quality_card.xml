@@ -29,8 +29,4 @@
             android:focusable="true" android:contentDescription="@string/setting_help_label"
             android:background="?android:attr/selectableItemBackgroundBorderless" />
     </LinearLayout>
-    <TextView android:id="@+id/settingsPresetExplanation" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:visibility="gone" android:accessibilityLiveRegion="polite"
-        android:paddingHorizontal="16dp" android:paddingVertical="8dp" android:textSize="14sp"
-        android:textColor="#FAF8F4" android:text="@string/why_list_auto_bitrate_mode" />
 </LinearLayout>

@@ -42,12 +42,16 @@ public partial class MainWindow
 
     private static FrameworkElement Row(string title, FrameworkElement value, params FrameworkElement[] details)
     {
-        var grid = new Grid { MinHeight = 42, Margin = new Thickness(0, 3, 0, 3) };
+        var grid = new Grid { MinHeight = 40, Margin = new Thickness(0, 4, 0, 4) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
         var labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 2, 14, 2) };
         labels.Children.Add(new SettingLabel { Title = title, Explanation = HelpFor(value is CheckBox box ? box.Name : title) });
-        foreach (var detail in details) labels.Children.Add(Inline(detail));
+        foreach (var detail in details) {
+            Inline(detail);
+            detail.Margin = new Thickness(0, 3, 0, 0);
+            labels.Children.Add(detail);
+        }
         grid.Children.Add(labels);
         Inline(value);
         value.HorizontalAlignment = System.Windows.HorizontalAlignment.Right;
@@ -59,17 +63,15 @@ public partial class MainWindow
         if (value is TextBox or System.Windows.Controls.ComboBox) AutomationProperties.SetName(value, title);
         Grid.SetColumn(value, 1);
         grid.Children.Add(value);
-        var line = new Border { BorderThickness = new Thickness(0, 0, 0, 1), Child = grid };
-        line.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
-        return line;
+        return grid;
     }
 
     private static FrameworkElement ToggleRow(CheckBox check)
     {
         string label = check.Content?.ToString() ?? "";
         check.ContentTemplate = new DataTemplate();
-        var row = (Border)Row(label, check);
-        var left = (StackPanel)((Grid)row.Child).Children[0];
+        var row = (Grid)Row(label, check);
+        var left = (StackPanel)row.Children[0];
         ((SettingLabel)left.Children[0]).SetBinding(SettingLabel.TitleProperty, new System.Windows.Data.Binding("Content") { Source = check });
         return row;
     }
@@ -136,7 +138,7 @@ public partial class MainWindow
 
     private static FrameworkElement Heading(string text)
     {
-        var heading = new TextBlock { Text = text, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 19, 0, 4) };
+        var heading = new TextBlock { Text = text, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 28, 0, 8) };
         heading.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
         return heading;
     }
@@ -151,6 +153,30 @@ public partial class MainWindow
         return panel;
     }
 
+    private static Expander Disclosure(HostSymbol icon, StackPanel body)
+    {
+        var expander = new Expander { Content = body, Tag = icon, Margin = new Thickness(0, 8, 0, 0),
+            Background = System.Windows.Media.Brushes.Transparent, BorderBrush = System.Windows.Media.Brushes.Transparent };
+        expander.SetResourceReference(StyleProperty, "HostSection");
+        return expander;
+    }
+
+    private static Border Group(string title, params FrameworkElement[] rows)
+    {
+        var heading = new TextBlock { Text = title, FontSize = 15, FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 8, 10, 4), VerticalAlignment = VerticalAlignment.Top, TextWrapping = TextWrapping.Wrap };
+        heading.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        heading.SetResourceReference(DockPanel.DockProperty, "LocalGroupDock");
+        heading.SetResourceReference(WidthProperty, "LocalGroupWidth");
+        var panel = new DockPanel();
+        panel.Children.Add(heading);
+        panel.Children.Add(Stack(rows));
+        var group = new Border { Child = panel, BorderThickness = new Thickness(0, 1, 0, 0),
+            Margin = new Thickness(0, 12, 0, 0), Padding = new Thickness(0, 8, 0, 2) };
+        group.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
+        return group;
+    }
+
     private void BuildSections()
     {
         _sections["Language"] = Inline(LanguageSelector);
@@ -161,31 +187,36 @@ public partial class MainWindow
             Heading("允许新设备"), Row("设备名称", PairingNameBox), Row("对方显示的四位连接码", PairingPinBox),
             Row("确认配对", SubmitPairingPinButton, PairingStatusText),
             Row("网页访问", BrowserAccessButton), _browserOptions, PairedDevicesSection());
-        _sections["Screen"] = Stack(
-            Row("本机显示器", RefreshDisplaysButton, DisplayInventoryStatusDetail),
-            Row("已连接的屏幕", InventoryDisplayList),
-            Row("远端正在使用的屏幕", SelectedDisplayDetailText),
-            Inline(DisplayApplyStatusText), Inline(GatherWindowsStatus), Inline(RetryGatherWindowsButton),
-            Heading("桌面与窗口"),
-            Row("恢复桌面布局", ActionButton("修复", RepairDesktop_Click), VddStatusText),
+        var recovery = Disclosure(HostSymbol.Recovery, Stack(
+            Row("恢复桌面布局", ActionButton("修复", RepairDesktop_Click)),
             Row("找回屏幕外的窗口", ActionButton("找回", RecoverWindows_Click)),
-            Heading("虚拟显示器"),
+            Inline(GatherWindowsStatus), Inline(RetryGatherWindowsButton)));
+        recovery.Header = "桌面与窗口";
+        var virtualScreen = Disclosure(HostSymbol.VirtualDisplay, Stack(
             Row("驱动状态", ActionButton("重新检测", CheckVirtualDisplay_Click), VirtualDisplayManagerStatusText),
             Row("虚拟屏幕", Buttons(CreateVirtualDisplayButton, DisableVirtualDisplayButton), VirtualDisplayActionStatusText),
-            Row("获取显示驱动", ActionButton("打开下载页", OpenVddReleases_Click)));
-        _sections["Network"] = Stack(
-            Row("远程唤醒", ActionButton("刷新", RefreshWakeOnLan_Click), WakeOnLanStatusTitle, WakeOnLanStatusDetail),
-            Inline(WakeOnLanAdapterList),
-            Row("网卡唤醒权限", ActionButton("设备管理器", OpenWakeDeviceManager_Click)),
-            Row("系统电源设置", ActionButton("电源选项", OpenWakePowerOptions_Click)),
-            Heading("专用网络"), Row("网络状态", TailscaleGuideStatusText, TailscaleGuideStatusDetail),
-            Row("本机网络地址", TailscaleGuideAddressText),
-            Row("连接账号", TailscaleSignInButton, TailscaleSignInStatusText),
+            Row("获取显示驱动", ActionButton("打开下载页", OpenVddReleases_Click)), Inline(VddStatusText)));
+        virtualScreen.Header = "虚拟显示器";
+        _sections["Screen"] = Stack(
+            Row("本机显示器", RefreshDisplaysButton, DisplayInventoryStatusDetail),
+            Group("屏幕", Inline(InventoryDisplayList)),
+            Group("远程连接", Row("远端正在使用的屏幕", SelectedDisplayDetailText), Inline(DisplayApplyStatusText)),
+            recovery, virtualScreen);
+        var networkOptions = Disclosure(HostSymbol.Configuration, Stack(
             Row("安装网络组件", Buttons(TailscaleDownloadButton, TailscaleCheckInstallButton), TailscaleInstallStepStatus),
             ToggleRow(TailscaleAcceptDnsCheckBox), ToggleRow(TailscaleAcceptRoutesCheckBox), ToggleRow(TailscaleAutoUpdateCheckBox),
             ToggleRow(TailscaleSshCheckBox), ToggleRow(TailscaleWebClientCheckBox), ToggleRow(TailscaleShieldsUpCheckBox),
             Row("网络选项", Buttons(LoadTailscaleSettingsButton, SaveTailscaleSettingsButton), TailscaleSettingsStatusText),
-            Row("断开或退出账号", Buttons(DisconnectTailscaleButton, LogoutTailscaleButton)));
+            Row("断开或退出账号", Buttons(DisconnectTailscaleButton, LogoutTailscaleButton))));
+        BindMessage(networkOptions, HeaderedContentControl.HeaderProperty, "Wake.MoreNetworkSettings");
+        _sections["Network"] = Stack(
+            Row("远程唤醒", ActionButton("刷新", RefreshWakeOnLan_Click), WakeOnLanStatusTitle, WakeOnLanStatusDetail),
+            Inline(WakeOnLanAdapterList),
+            Group("唤醒设置", Row("网卡唤醒权限", ActionButton("设备管理器", OpenWakeDeviceManager_Click)),
+                Row("系统电源设置", ActionButton("电源选项", OpenWakePowerOptions_Click))),
+            Group("专用网络", Row("网络状态", TailscaleGuideStatusText, TailscaleGuideStatusDetail),
+                Row("本机网络地址", TailscaleGuideAddressText), Row("连接账号", TailscaleSignInButton, TailscaleSignInStatusText)),
+            networkOptions);
         var editor = Inline(SunshineConfigurationEditor);
         editor.MaxHeight = 180;
         var guardian = ToggleRow(SessionGuardianCheckBox);

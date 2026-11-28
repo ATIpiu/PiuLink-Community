@@ -913,9 +913,14 @@
                   <ItemsControl x:Name="InventoryDisplayList" Margin="0,8,0,0">
                     <ItemsControl.ItemTemplate>
                       <DataTemplate>
-                        <Border Padding="0,8" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource DividerBrush}">
-                          <TextBlock Text="{Binding}" TextWrapping="Wrap" />
-                        </Border>
+                        <Grid MinHeight="44" Margin="0,3">
+                          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                          <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                            <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="Medium" TextWrapping="Wrap" Foreground="{DynamicResource TextBrush}"/>
+                            <TextBlock Text="{Binding Role}" FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="0,2,0,0"/>
+                          </StackPanel>
+                          <TextBlock Grid.Column="1" Text="{Binding Mode}" FontSize="13" VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}"/>
+                        </Grid>
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
