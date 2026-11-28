@@ -123,7 +123,7 @@ public partial class MainWindow
                         InviteStatus.Text = "邀请已开启。首次连接仍需在本机确认配对。";
                     }
                     _publishedInvite = invite;
-                    InviteButton.Content = "复制直连邀请链接";
+                    InviteButton.Content = "复制邀请链接";
                     InviteButton.IsEnabled = true;
                 }
                 catch (Exception error) when (!token.IsCancellationRequested)
@@ -155,7 +155,7 @@ public partial class MainWindow
             _publishedInvite = null;
             HideInviteLink();
             StopInviteButton.Visibility = Visibility.Collapsed;
-            InviteButton.Content = "开启直连邀请";
+            InviteButton.Content = "开启邀请";
             InviteButton.IsEnabled = true;
             InviteStatus.Text = "已停止登记，旧链接将在 90 秒内过期。再次开启会生成新链接。";
         }

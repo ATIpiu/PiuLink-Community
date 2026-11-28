@@ -202,7 +202,7 @@
                     <TextBlock Text="{i18n:Loc Section.Native}" FontSize="16" FontWeight="SemiBold"/>
                     <TextBlock x:Name="InviteStatus" Text="邀请链接可供多台客户端添加这台电脑。" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite"/>
                   </StackPanel>
-                  <Button Grid.Column="2" x:Name="InviteButton" Content="开启直连邀请" Click="Invite_Click" Style="{StaticResource PrimaryButtonStyle}" VerticalAlignment="Top"/>
+                  <Button Grid.Column="2" x:Name="InviteButton" Content="开启邀请" Click="Invite_Click" Style="{StaticResource PrimaryButtonStyle}" VerticalAlignment="Top"/>
                   <StackPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2">
                     <WrapPanel Margin="0,8,0,0">
                       <Button x:Name="InviteSettingsButton" Click="InviteSettings_Click" Content="邀请设置" ToolTip="打洞服务与邀请历史" Padding="10,4" Margin="0,0,8,0"/>
@@ -661,7 +661,7 @@
                 <StackPanel Grid.Column="1">
                   <TextBlock Text="Client name" FontSize="12" FontWeight="SemiBold" Margin="1,0,0,6" />
                   <TextBox x:Name="PairingNameBox"
-                           Text="PiuLink client"
+                           Text="PiuLink"
                            Style="{StaticResource FormTextBoxStyle}"
                            AutomationProperties.Name="Pairing client name" />
                   <TextBlock Text="4-digit PIN" FontSize="12" FontWeight="SemiBold" Margin="1,12,0,6" />
@@ -671,9 +671,9 @@
                            FontFamily="Cascadia Mono, Consolas"
                            FontSize="18"
                            CharacterCasing="Upper"
-                           AutomationProperties.Name="Moonlight pairing PIN" />
+                           AutomationProperties.Name="PiuLink pairing PIN" />
                   <Button x:Name="SubmitPairingPinButton"
-                          Content="Pair client"
+                          Content="{i18n:Loc Pair.Action}"
                           Style="{StaticResource PrimaryButtonStyle}"
                           Margin="0,12,0,0"
                           IsEnabled="False"

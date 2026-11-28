@@ -1584,7 +1584,7 @@ public partial class MainWindow : Window
             _sunshineAuthenticated = false;
             BindMessage(SunshineControlStatusText, TextBlock.TextProperty, "Engine.Credentials");
             SunshineControlStatusText.Foreground = ResourceBrush("WarningBrush");
-            PairingStatusText.Text = "Set up PiuLink control first.";
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Engine.RequireConnection");
             SetSunshineControlsBusy(isBusy: false);
             return;
         }
@@ -1608,8 +1608,8 @@ public partial class MainWindow : Window
             }
             BindMessage(SunshineControlStatusText, TextBlock.TextProperty, "Engine.Connected");
             SunshineControlStatusText.Foreground = ResourceBrush("SuccessBrush");
-            PairingStatusText.Text = "Ready for a four-digit PIN from a PiuLink client.";
-            PairingStatusText.Foreground = ResourceBrush("MutedBrush");
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Ready");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             await _log.WriteAsync("Connected to the local Sunshine API from the native host page.");
         }
         catch (Exception exception)
@@ -1624,8 +1624,8 @@ public partial class MainWindow : Window
             EndSunshineSessionButton.Visibility = Visibility.Collapsed;
             ShowEngineFailure(SunshineControlStatusText, exception);
             SunshineControlStatusText.Foreground = ResourceBrush("ErrorBrush");
-            PairingStatusText.Text = "Repair PiuLink secure control first.";
-            PairingStatusText.Foreground = ResourceBrush("MutedBrush");
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Engine.RequireConnection");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             await _log.WriteAsync($"Local Sunshine API connection failed: {DescribeExceptionForLog(exception)}");
 
             // The engine and Credential Manager are separate stores.  If an engine
@@ -3329,22 +3329,22 @@ public partial class MainWindow : Window
         var clientName = PairingNameBox.Text.Trim();
         if (!SunshineApiClient.IsValidPairingPin(pin))
         {
-            PairingStatusText.Text = "Enter the four digits shown by the PiuLink client.";
-            PairingStatusText.Foreground = ResourceBrush("WarningBrush");
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Invalid");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "WarningBrush");
             return;
         }
 
         if (string.IsNullOrWhiteSpace(clientName))
         {
-            PairingStatusText.Text = "Enter a name for this client.";
-            PairingStatusText.Foreground = ResourceBrush("WarningBrush");
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Name");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "WarningBrush");
             return;
         }
 
         SetSunshineControlsBusy(isBusy: true);
         PageArtwork.PlayPairing();
-        PairingStatusText.Text = "Sending the PIN to Sunshine…";
-        PairingStatusText.Foreground = ResourceBrush("MutedBrush");
+        BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Sending");
+        PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
 
         try
         {
@@ -3361,8 +3361,8 @@ public partial class MainWindow : Window
                 credential.Username,
                 credential.Secret);
             PairingPinBox.Clear();
-            PairingStatusText.Text = $"{clientName} was paired successfully.";
-            PairingStatusText.Foreground = ResourceBrush("SuccessBrush");
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Done");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "SuccessBrush");
             var overview = await _sunshineApi.GetOverviewAsync(
                 credential.Username,
                 credential.Secret);
@@ -3372,7 +3372,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             ShowEngineFailure(PairingStatusText, exception);
-            PairingStatusText.Foreground = ResourceBrush("ErrorBrush");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush");
             await _log.WriteAsync($"Sunshine pairing failed: {exception.GetType().Name}");
         }
         finally

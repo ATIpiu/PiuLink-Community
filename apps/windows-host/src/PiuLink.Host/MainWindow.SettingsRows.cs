@@ -80,7 +80,7 @@ public partial class MainWindow
         "连接邀请" => "把邀请链接发给需要连接的人。第一次连接仍需你在这台电脑上确认配对。",
         "邀请设置与历史" => "可以查看以前的邀请，也可以选择用哪台服务器发送邀请。",
         "设备名称" => "给这次配对的手机或电脑起个容易认的名字，以后可以在已配对设备里找到它。",
-        "对方显示的四位连接码" => "填写发起连接的设备上显示的数字，帮助确认你允许的是哪台设备。",
+        "四位连接码" => "填写发起连接的设备上显示的数字，帮助确认你允许的是哪台设备。",
         "确认配对" => "确认后，这台设备以后可以用保存的配对重新连接。先核对两边显示的信息。",
         "网页访问" => "让对方用浏览器临时操作桌面。生成链接后，仍要由你核对请求并同意。",
         "设备" => "选择已经配对过的设备，查看或管理它的连接资格。",
@@ -180,13 +180,32 @@ public partial class MainWindow
     private void BuildSections()
     {
         _sections["Language"] = Inline(LanguageSelector);
+        var connectionOptions = Disclosure(HostSymbol.Configuration, Stack(
+            Row("邀请设置与历史", Buttons(InviteSettingsButton, StopInviteButton)), _inviteOptions,
+            Row("网页访问", BrowserAccessButton), _browserOptions));
+        connectionOptions.Header = "更多连接选项";
+
+        var pinActions = new WrapPanel { Orientation = Orientation.Horizontal };
+        pinActions.Children.Add(Inline(PairingPinBox));
+        pinActions.Children.Add(Inline(SubmitPairingPinButton));
+        SubmitPairingPinButton.Margin = new Thickness(6, 0, 0, 0);
+        var deviceName = Row("设备名称", PairingNameBox);
+        PairingNameBox.Width = 150;
+        PairingPinBox.Width = 76;
+        foreach (var input in new[] { PairingNameBox, PairingPinBox }) {
+            input.Height = 32;
+            input.MinHeight = 32;
+            input.Padding = new Thickness(6, 2, 6, 2);
+            input.FontSize = 14;
+            input.VerticalContentAlignment = VerticalAlignment.Center;
+        }
+        PairingPinBox.HorizontalContentAlignment = System.Windows.HorizontalAlignment.Center;
+        AutomationProperties.SetName(PairingPinBox, "四位连接码");
         _sections["Access"] = Stack(
-            Row("连接邀请", Buttons(InviteButton, StopInviteButton), InviteStatus),
-            Row("邀请设置与历史", InviteSettingsButton), _inviteOptions,
+            Row("连接邀请", InviteButton, InviteStatus),
             Inline(PunchApproval), Inline(InviteLinkFallback),
-            Heading("允许新设备"), Row("设备名称", PairingNameBox), Row("对方显示的四位连接码", PairingPinBox),
-            Row("确认配对", SubmitPairingPinButton, PairingStatusText),
-            Row("网页访问", BrowserAccessButton), _browserOptions, PairedDevicesSection());
+            Group("配对新设备", deviceName, Row("四位连接码", pinActions), Inline(PairingStatusText)),
+            PairedDevicesSection(), connectionOptions);
         var recovery = Disclosure(HostSymbol.Recovery, Stack(
             Row("恢复桌面布局", ActionButton("修复", RepairDesktop_Click)),
             Row("找回屏幕外的窗口", ActionButton("找回", RecoverWindows_Click)),

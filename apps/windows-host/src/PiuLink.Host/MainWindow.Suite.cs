@@ -81,18 +81,21 @@ public partial class MainWindow : ILocalSettings
         var refresh = new Button { Content = "刷新", Margin = new Thickness(8, 0, 0, 0) };
 
         var status = new TextBlock { Margin = new Thickness(0, 6, 0, 0) };
-        var section = Stack(Heading("已配对设备"), Row("设备", devices, status), Row("管理配对", Buttons(refresh, remove)));
+        var body = Stack(Row("设备", devices, status), Row("管理配对", Buttons(refresh, remove)));
+        var section = Disclosure(HostSymbol.Device, body);
+        section.Header = "已配对设备";
         async Task Load()
         {
-            section.IsEnabled = false;
+            body.IsEnabled = false;
             try {
                 if (_sunshineCredential is not { } auth) { status.Text = "本机服务尚未就绪。"; return; }
                 var paired = await _sunshineApi.GetPairedDevicesAsync(auth.Username, auth.Secret);
                 devices.ItemsSource = paired;
                 status.Text = $"已配对 {paired.Count} 台设备";
+                section.Header = $"已配对设备 · {paired.Count}";
             }
             catch (Exception ex) { status.Text = ex.Message; }
-            finally { section.IsEnabled = true; }
+            finally { body.IsEnabled = true; }
         }
         section.IsVisibleChanged +=  async (_, _) => { if (section.IsVisible) await Load(); };
         refresh.Click += async (_, _) => { if (section.IsVisible) await Load(); };
@@ -101,10 +104,10 @@ public partial class MainWindow : ILocalSettings
             if (devices.SelectedItem is not SunshineApiClient.PairedDevice selected || _sunshineCredential is not { } auth) return;
             if (System.Windows.MessageBox.Show(InteractionWindow, $"移除“{selected.Name}”后，需要重新配对才能连接。",
                 "移除配对", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
-            section.IsEnabled = false;
+            body.IsEnabled = false;
             try { await _sunshineApi.RevokePairingAsync(selected.Id, auth.Username, auth.Secret); await Load(); }
             catch (Exception ex) { status.Text = ex.Message; }
-            finally { section.IsEnabled = true; }
+            finally { body.IsEnabled = true; }
         };
         return section;
     }
