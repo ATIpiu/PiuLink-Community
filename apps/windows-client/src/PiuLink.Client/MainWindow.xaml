@@ -384,7 +384,7 @@
   <TextBlock x:Name="AppearanceError" TextWrapping="Wrap" Foreground="{DynamicResource ErrorBrush}"/>
 </StackPanel>
 <StackPanel x:Name="SupportGroup"><ContentControl x:Name="ClientLogBody"/>
-<Border Style="{StaticResource CardStyle}"><StackPanel><TextBlock Text="PiuLink Windows" FontSize="18" FontWeight="SemiBold"/><WrapPanel Margin="0,12,0,0"><Button x:Name="UpdateButton" Content="检查更新" Click="CheckForUpdate_Click" Margin="0,0,8,0"/><Button Content="查看运行记录" Click="ViewLogs_Click"/></WrapPanel><TextBlock x:Name="UpdateMessage" TextWrapping="Wrap" Margin="0,6,0,0"/></StackPanel></Border>
+<Border Style="{StaticResource CardStyle}"><StackPanel><TextBlock Text="PiuLink Windows" FontSize="18" FontWeight="SemiBold"/><WrapPanel Margin="0,12,0,0"><Button x:Name="UpdateButton" Content="检查更新" Click="CheckForUpdate_Click" Margin="0,0,8,0"/><Button Content="查看运行记录" Click="ViewLogs_Click"/><Button Content="卸载与清理" Margin="8,0,0,0" Click="Cleanup_Click"/></WrapPanel><TextBlock x:Name="UpdateMessage" TextWrapping="Wrap" Margin="0,6,0,0"/></StackPanel></Border>
 <Expander Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Diagnostics}" Header="连接遇到问题？" Margin="0,14"><StackPanel Margin="10">
 <TextBlock Text="连接详情" Style="{StaticResource SettingsSectionTitle}" Margin="0,18,0,0" />
                   <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="显示实时性能" Tag="在远程画面上显示帧率和网络数据。感觉卡顿时可以打开，用完可以关闭。"><CheckBox x:Name="PerformanceOverlayCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="显示实时性能" IsChecked="True"/></HeaderedContentControl>

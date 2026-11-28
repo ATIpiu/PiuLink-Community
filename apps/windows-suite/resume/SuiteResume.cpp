@@ -24,6 +24,21 @@ struct Role {
 
 Role roles[] = {{L"Host", L"PiuLink.Host.exe", L"--silent"}, {L"Client", L"PiuLink.Client.exe", L""}};
 ComPtr<IBootstrapperEngine> engine;
+bool removingHost = false;
+
+void RemoveOwnedStartup() {
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+    wchar_t command[32768]{};
+    DWORD bytes = sizeof(command);
+    if (RegGetValueW(key, nullptr, L"PiuLink Host", RRF_RT_REG_SZ, nullptr, command, &bytes) == ERROR_SUCCESS) {
+        const auto quoted = L"\"" + roles[0].path + L"\"";
+        if (!_wcsicmp(command, quoted.c_str()) || !_wcsicmp(command, (quoted + L" --silent").c_str()))
+            RegDeleteValueW(key, L"PiuLink Host");
+    }
+    RegCloseKey(key);
+}
 
 HRESULT DetectLocalHost(const std::wstring& programFiles) {
     constexpr auto key = L"SYSTEM\\CurrentControlSet\\Services\\SunshineService";
@@ -133,6 +148,8 @@ void Log(const Role& role, const wchar_t* action, unsigned long value) {
 HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID, LPVOID) {
     if (message == BA_FUNCTIONS_MESSAGE_ONEXECUTEPACKAGEBEGIN) {
         const auto& pkg = *static_cast<const BA_ONEXECUTEPACKAGEBEGIN_ARGS*>(args);
+        if (pkg.fExecute && !wcscmp(pkg.wzPackageId, L"Host"))
+            removingHost = pkg.action == BOOTSTRAPPER_ACTION_STATE_UNINSTALL;
         if (!pkg.fExecute || (pkg.action != BOOTSTRAPPER_ACTION_STATE_INSTALL &&
             pkg.action != BOOTSTRAPPER_ACTION_STATE_REPAIR && pkg.action != BOOTSTRAPPER_ACTION_STATE_MINOR_UPGRADE))
             return S_OK;
@@ -144,6 +161,11 @@ HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID
         }
     } else if (message == BA_FUNCTIONS_MESSAGE_ONAPPLYCOMPLETE) {
         const auto& apply = *static_cast<const BA_ONAPPLYCOMPLETE_ARGS*>(args);
+        if (FAILED(apply.hrStatus)) return S_OK;
+        if (removingHost && GetFileAttributesW(roles[0].path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            const auto error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) RemoveOwnedStartup();
+        }
         const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         for (auto& role : roles) {
             if (!role.resume) continue;

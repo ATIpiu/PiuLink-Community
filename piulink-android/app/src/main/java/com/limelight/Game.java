@@ -209,6 +209,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     };
     private boolean pinching, pendingPinch;
     private float pinchSpan, pinchMidX, pinchMidY;
+    private double pinchWheelRemainder;
     private boolean softwareKeyboardVisible;
     private com.limelight.piulink.SessionInputHints inputHints;
     private boolean hostUsingMicrophone, demandMuted, demandCapture;
@@ -2734,6 +2735,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         mx += view.getX() - streamView.getLeft();
         my += view.getY() - streamView.getTop();
         if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            pinchWheelRemainder = 0;
             pendingPinch = true; pinchSpan = span; pinchMidX = mx; pinchMidY = my;
         } else if (action == MotionEvent.ACTION_MOVE && (pendingPinch || pinching)) {
             if (pendingPinch) {
@@ -2749,9 +2751,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     ctx.cancelTouch(); ctx.setPointerCount(0);
                 }
             }
-            if (pinchSpan > 0 && span > 0) viewport.pinch(span / pinchSpan, mx, my);
+            if (pinchSpan > 0 && span > 0) {
+                if (prefConfig.remotePinchScroll) {
+                    // Six wheel detents per doubling. Retain small moves between touch events.
+                    pinchWheelRemainder += 6 * Math.log(span / pinchSpan) / Math.log(2);
+                    int whole = (int) pinchWheelRemainder;
+                    if (whole != 0) {
+                        conn.sendMouseScroll((byte) Math.max(-3, Math.min(3, whole)));
+                        pinchWheelRemainder -= whole;
+                    }
+                } else {
+                    viewport.pinch(span / pinchSpan, mx, my);
+                    applyViewport();
+                }
+            }
             pinchSpan = span;
-            applyViewport();
         }
         return pinching;
     }

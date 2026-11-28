@@ -583,5 +583,8 @@
     <string name="update_installing">Opening the system installer…</string>
     <string name="update_done">Update complete.</string>
     <string name="update_incomplete">The system did not complete installation.</string>
+    <string name="remote_pinch_title">Pinch to scroll on the computer</string>
+    <string name="remote_pinch_summary">Send mouse wheel input at the remote pointer.</string>
+    <string name="remote_pinch_help">Place the pointer over a chart, then spread or pinch two fingers. Apps that zoom with the wheel will zoom. Turn this off to magnify the picture on this device.</string>
 </resources>
 

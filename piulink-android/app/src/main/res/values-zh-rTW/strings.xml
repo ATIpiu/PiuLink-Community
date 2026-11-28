@@ -279,4 +279,7 @@
     <string name="title_checkbox_gamepad_motion_fallback">模擬手把動態感測器支援</string>
     <string name="touchpad_pointer_speed">觸控板滑鼠速度</string>
     <string name="touchpad_pointer_speed_summary">調整手指滑動相同距離時，遠端游標移動的距離。</string>
+    <string name="remote_pinch_title">雙指控制電腦滾輪</string>
+    <string name="remote_pinch_summary">在遠端滑鼠所在位置捲動。</string>
+    <string name="remote_pinch_help">將滑鼠移到圖表上，再用兩指張開或捏合。支援滾輪縮放的圖表會放大或縮小。關閉後，雙指只縮放這台裝置上的畫面。</string>
 </resources>

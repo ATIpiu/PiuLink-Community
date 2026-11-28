@@ -18,6 +18,20 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 {
     private PiuLink.Updates.UpdateInfo? _availableUpdate;
     private string? _installer;
+    private void Cleanup_Click(object sender, RoutedEventArgs e)
+    {
+        try {
+            var tool = Path.Combine(Path.GetDirectoryName(typeof(MainWindow).Assembly.Location)!, "PiuLink-Cleanup.ps1");
+            if (!File.Exists(tool)) throw new FileNotFoundException("未找到清理工具，请使用完整安装包修复。");
+            var shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            var start = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true };
+            foreach (var arg in new[] { "-NoProfile", "-STA", "-ExecutionPolicy", "RemoteSigned", "-File", tool })
+                start.ArgumentList.Add(arg);
+            Process.Start(start);
+        }
+        catch (Exception ex) { UpdateMessage.Text = ex.Message; }
+    }
+
     private async void CheckForUpdate_Click(object sender, RoutedEventArgs e)
     {
         UpdateButton.IsEnabled = false;

@@ -10,7 +10,7 @@
     <RootNamespace>PiuLink.Client</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\..\..\windows-host\src\PiuLink.Host\Assets\PiuLink.ico</ApplicationIcon>
-    <Version>0.2.53</Version>
+    <Version>0.2.54</Version>
     <Authors>Ryan</Authors>
     <Company>ATIPiu Labs</Company>
     <Product>PiuLink Client</Product>
@@ -34,6 +34,8 @@
               Link="Assets\PiuLink-256.png" />
   </ItemGroup>
   <ItemGroup>
+    <Content Include="../../../windows-suite/PiuLink-Cleanup.ps1" Link="PiuLink-Cleanup.ps1"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(PiuLinkNativeEngineDirectory)\*.dll;$(PiuLinkNativeEngineDirectory)\*.md;$(PiuLinkNativeEngineDirectory)\*.txt"
              Condition="Exists('$(PiuLinkNativeEngineDirectory)\PiuLink.Native.dll')"
              Link="native\%(Filename)%(Extension)"

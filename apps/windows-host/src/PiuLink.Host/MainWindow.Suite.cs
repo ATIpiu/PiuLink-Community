@@ -90,7 +90,9 @@ public partial class MainWindow : ILocalSettings
             try {
                 if (_sunshineCredential is not { } auth) { status.Text = "本机服务尚未就绪。"; return; }
                 var paired = await _sunshineApi.GetPairedDevicesAsync(auth.Username, auth.Secret);
+                var previous = (devices.SelectedItem as SunshineApiClient.PairedDevice)?.Id;
                 devices.ItemsSource = paired;
+                devices.SelectedItem = paired.FirstOrDefault(item => item.Id == previous);
                 status.Text = $"已配对 {paired.Count} 台设备";
                 section.Header = $"已配对设备 · {paired.Count}";
             }
