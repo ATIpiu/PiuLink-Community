@@ -68,6 +68,7 @@ public partial class MainWindow : Window
     {
         _repository = repository;
         InitializeComponent();
+        InitializeAppearance();
         BrandTile.MouseEnter += (_, _) => BrandIcon.Replay();
         StreamSurface.MousePosition += (x,y,w,h) => _activeStream?.MousePosition(x,y,w,h);
         StreamSurface.MouseDelta += (x,y) => _activeStream?.MouseMove(x,y);
@@ -1144,7 +1145,7 @@ public partial class MainWindow : Window
     private void SelectSettingsTab(string tab)
     {
         ShowSection(SettingsPage);
-        foreach (var item in new[] { (AccessTab, AccessGroup), (PictureTab, PictureGroup), (InputTab, InputGroup), (SupportTab, SupportGroup) })
+        foreach (var item in new[] { (AccessTab, AccessGroup), (PictureTab, PictureGroup), (InputTab, InputGroup), (SupportTab, SupportGroup), (AppearanceTab, AppearanceGroup) })
         {
             bool selected = item.Item1.Name == tab + "Tab";
             item.Item1.IsChecked = selected;

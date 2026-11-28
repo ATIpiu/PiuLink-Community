@@ -6,19 +6,28 @@ namespace PiuLink.Desktop;
 
 internal static class WindowChrome
 {
+    private static bool _useDark = true;
+
     internal static void Register()
     {
         EventManager.RegisterClassHandler(typeof(Window), FrameworkElement.LoadedEvent,
             new RoutedEventHandler(Apply));
     }
 
-    private static void Apply(object sender, RoutedEventArgs args)
+    private static void Apply(object sender, RoutedEventArgs args) => ApplyToWindow((Window)sender);
+    internal static void SetDark(Window window, bool dark)
+    {
+        _useDark = dark;
+        ApplyToWindow(window);
+    }
+
+    private static void ApplyToWindow(Window window)
     {
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) || SystemParameters.HighContrast) return;
-        var handle = new WindowInteropHelper((Window)sender).Handle;
+        var handle = new WindowInteropHelper(window).Handle;
         if (handle == IntPtr.Zero) return;
         const int useImmersiveDarkMode = 20;
-        int enabled = 1;
+        int enabled = _useDark ? 1 : 0;
         _ = DwmSetWindowAttribute(handle, useImmersiveDarkMode, ref enabled, sizeof(int));
     }
 

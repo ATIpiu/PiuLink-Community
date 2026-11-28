@@ -7,16 +7,37 @@
         Icon="Assets/PiuLink.ico"
         Width="1180" Height="760"
         MinWidth="760" MinHeight="540"
-        Foreground="{StaticResource TextBrush}" WindowStartupLocation="CenterScreen"
-        Background="{StaticResource BackgroundBrush}"
+        Foreground="{DynamicResource TextBrush}" WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource BackgroundBrush}"
         Loaded="Window_Loaded"
         Closing="Window_Closing">
   <Window.Resources>
     <ResourceDictionary>
       <ResourceDictionary.MergedDictionaries><ResourceDictionary Source="/PiuLink.Desktop.Artwork;component/Navigation.xaml"/></ResourceDictionary.MergedDictionaries>
+      <Style x:Key="SegmentItem" TargetType="ListBoxItem">
+        <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
+          <Border x:Name="Plate" CornerRadius="5" BorderBrush="Transparent" BorderThickness="1" Padding="9,4" Background="Transparent">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Plate" Property="Background" Value="{DynamicResource ControlHoverBrush}"/></Trigger>
+            <Trigger Property="IsSelected" Value="True"><Setter TargetName="Plate" Property="Background" Value="{DynamicResource NavigationActiveBrush}"/><Setter Property="Foreground" Value="{DynamicResource TextBrush}"/><Setter Property="FontWeight" Value="SemiBold"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Plate" Property="BorderBrush" Value="{DynamicResource PrimaryBrush}"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <Style x:Key="SegmentBar" TargetType="ListBox">
+        <Setter Property="Visibility" Value="Collapsed"/>
+        <Setter Property="Background" Value="{DynamicResource RaisedPanelBrush}"/>
+        <Setter Property="ItemContainerStyle" Value="{StaticResource SegmentItem}"/>
+        <Setter Property="ItemsPanel"><Setter.Value><ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate></Setter.Value></Setter>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBox"><Border CornerRadius="7" Padding="2" BorderThickness="1" BorderBrush="{DynamicResource BorderBrush}" Background="{TemplateBinding Background}"><ItemsPresenter/></Border></ControlTemplate></Setter.Value></Setter>
+      </Style>
       <Style x:Key="PreferenceRow" TargetType="HeaderedContentControl">
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="HeaderedContentControl">
-          <Border BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,0,0,1" Padding="1,6" MinHeight="44">
+          <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0" Padding="1,4" MinHeight="39">
             <Grid>
               <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <TextBlock Text="{TemplateBinding Header}" FontSize="14" Margin="0,0,12,0" VerticalAlignment="Center" TextWrapping="Wrap"/>
@@ -29,25 +50,25 @@
         <Setter Property="Width" Value="42"/><Setter Property="Height" Value="28"/><Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
           <Grid Background="Transparent">
-            <Border x:Name="Track" Height="19" Width="36" CornerRadius="10" Background="{StaticResource RaisedPanelBrush}" BorderBrush="{StaticResource SubtleBrush}" BorderThickness="1"/>
-            <Ellipse x:Name="Knob" Width="11" Height="11" Margin="8,0" Fill="{StaticResource MutedBrush}" HorizontalAlignment="Left"/>
+            <Border x:Name="Track" Height="19" Width="36" CornerRadius="10" Background="{DynamicResource RaisedPanelBrush}" BorderBrush="{DynamicResource SubtleBrush}" BorderThickness="1"/>
+            <Ellipse x:Name="Knob" Width="11" Height="11" Margin="8,0" Fill="{DynamicResource MutedBrush}" HorizontalAlignment="Left"/>
           </Grid>
           <ControlTemplate.Triggers>
             <Trigger Property="IsChecked" Value="True">
-              <Setter TargetName="Track" Property="Background" Value="{StaticResource SuccessBrush}"/>
+              <Setter TargetName="Track" Property="Background" Value="{DynamicResource SuccessBrush}"/>
               <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right"/>
-              <Setter TargetName="Knob" Property="Fill" Value="{StaticResource OnAccentBrush}"/>
+              <Setter TargetName="Knob" Property="Fill" Value="{DynamicResource OnAccentBrush}"/>
             </Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Track" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/><Setter TargetName="Track" Property="BorderThickness" Value="2"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Track" Property="BorderBrush" Value="{DynamicResource PrimaryBrush}"/><Setter TargetName="Track" Property="BorderThickness" Value="2"/></Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.55"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
     </ResourceDictionary>
   </Window.Resources>
-  <DockPanel Background="{StaticResource BackgroundBrush}">
-    <Border DockPanel.Dock="Left" Width="186" Background="{StaticResource SidebarBrush}"
-            BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,0,1,0">
+  <DockPanel Background="{DynamicResource BackgroundBrush}">
+    <Border DockPanel.Dock="Left" Width="186" Background="{DynamicResource SidebarBrush}"
+            BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,1,0">
       <Border.Style>
         <Style TargetType="Border"><Style.Triggers>
           <DataTrigger Binding="{Binding Visibility, ElementName=StreamOverlay}" Value="Visible">
@@ -66,28 +87,29 @@
           <StackPanel>
             <RadioButton x:Name="HomeNav" Content="远程控制" GroupName="Destination" IsChecked="True"
                          Tag="{x:Static art:HostSymbol.Overview}" Style="{StaticResource HostNavigation}" Checked="HomeNav_Checked"/>
-            <TextBlock Text="设置" FontSize="12" Foreground="{StaticResource SubtleBrush}" Margin="13,23,0,6"/>
+            <TextBlock Text="设置" FontSize="12" Foreground="{DynamicResource SubtleBrush}" Margin="13,23,0,6"/>
             <RadioButton x:Name="AccessTab" Tag="{x:Static art:HostSymbol.Shield}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="谁能连接我" Checked="SettingsTab_Checked"/>
 <RadioButton x:Name="PictureTab" Tag="{x:Static art:HostSymbol.Displays}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="画面和声音" Checked="SettingsTab_Checked"/>
 <RadioButton x:Name="InputTab" Tag="{x:Static art:HostSymbol.Device}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="键盘鼠标与手柄" Checked="SettingsTab_Checked"/>
-<RadioButton x:Name="SupportTab" Tag="{x:Static art:HostSymbol.Diagnostics}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="帮助与更新" Checked="SettingsTab_Checked"/>
+<RadioButton x:Name="AppearanceTab" Tag="{x:Static art:HostSymbol.Configuration}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="外观" Checked="SettingsTab_Checked"/>
+            <RadioButton x:Name="SupportTab" Tag="{x:Static art:HostSymbol.Diagnostics}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="帮助与更新" Checked="SettingsTab_Checked"/>
 
           </StackPanel>
           <art:NavigationMarker x:Name="SectionMarker" Width="3" Height="16" CornerRadius="2" HorizontalAlignment="Left"
-                                VerticalAlignment="Top" Background="{StaticResource PrimaryBrush}" IsHitTestVisible="False"/>
+                                VerticalAlignment="Top" Background="{DynamicResource PrimaryBrush}" IsHitTestVisible="False"/>
         </Grid>
       </DockPanel>
     </Border>
     <Grid>
       <ScrollViewer x:Name="HomePage" VerticalScrollBarVisibility="Auto">
         <StackPanel MaxWidth="920" Margin="30,30,30,24">
-          <Border Background="{Binding PlateBrush, ElementName=HomeArt}" CornerRadius="19" Padding="24,12,24,23">
+          <Border Background="{DynamicResource NavigationActiveBrush}" CornerRadius="19" Padding="24,12,24,23">
             <StackPanel>
               <Grid MinHeight="100">
                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                 <StackPanel VerticalAlignment="Center">
                   <TextBlock Text="连接其他电脑" FontSize="30" FontWeight="SemiBold"/>
-                  <TextBlock Text="粘贴对方的邀请链接，或输入电脑地址。" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="1,4,8,0"/>
+                  <TextBlock Text="粘贴对方的邀请链接，或输入电脑地址。" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="1,4,8,0"/>
                 </StackPanel>
                 <art:HostArtwork x:Name="HomeArt" Grid.Column="1" Symbol="Overview" Illustrated="True" Width="176" Height="84"/>
               </Grid>
@@ -95,7 +117,7 @@
                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                 <TextBox x:Name="ConnectAddress" Height="44" VerticalContentAlignment="Center" Padding="13,4"
                          AutomationProperties.Name="对方的邀请链接或电脑地址" KeyDown="Address_KeyDown"/>
-                <TextBlock Text="邀请链接或电脑地址" Margin="14,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{StaticResource SubtleBrush}">
+                <TextBlock Text="邀请链接或电脑地址" Margin="14,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource SubtleBrush}">
                   <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers>
                     <DataTrigger Binding="{Binding Text, ElementName=ConnectAddress}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger>
                   </Style.Triggers></Style></TextBlock.Style>
@@ -103,7 +125,7 @@
                 <Button x:Name="RemoteButton" Grid.Column="1" Content="连接" MinWidth="90" Margin="10,0,0,0"
                         Style="{StaticResource PrimaryButtonStyle}" Click="ConnectHome_Click"/>
               </Grid>
-              <TextBlock x:Name="HomeFeedback" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap">
+              <TextBlock x:Name="HomeFeedback" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap">
                 <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Margin" Value="0,10,0,0"/><Style.Triggers>
                   <Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger>
                 </Style.Triggers></Style></TextBlock.Style>
@@ -117,24 +139,24 @@
             </StackPanel>
           </Border>
           <TextBlock Text="我的设备" FontSize="18" FontWeight="SemiBold" Margin="2,25,0,8"/>
-          <TextBlock x:Name="NoDevicesHint" Text="连接过的电脑会出现在这里。" Foreground="{StaticResource MutedBrush}"/>
+          <TextBlock x:Name="NoDevicesHint" Text="连接过的电脑会出现在这里。" Foreground="{DynamicResource MutedBrush}"/>
           <ItemsControl ItemsSource="{Binding Hosts}">
             <ItemsControl.ItemTemplate><DataTemplate>
               <Button Tag="{Binding}" Click="ConnectRecent_Click" HorizontalContentAlignment="Stretch" Cursor="Hand"
                       AutomationProperties.Name="{Binding Name, StringFormat=连接 {0}}">
                 <Button.Template><ControlTemplate TargetType="Button">
-                  <Border x:Name="Row" BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,0,0,1" Padding="4,8,10,8" Background="Transparent">
+                  <Border x:Name="Row" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1" Padding="4,8,10,8" Background="Transparent">
                     <DockPanel>
-                      <Border DockPanel.Dock="Left" CornerRadius="8" Background="{StaticResource RaisedPanelBrush}" Width="35" Height="33" Margin="0,0,13,0">
+                      <Border DockPanel.Dock="Left" CornerRadius="8" Background="{DynamicResource RaisedPanelBrush}" Width="35" Height="33" Margin="0,0,13,0">
                         <art:HostArtwork Symbol="Displays" Width="25" Height="25"/>
                       </Border>
-                      <Path DockPanel.Dock="Right" Data="M0,0 L5,5 L0,10" Stroke="{StaticResource SubtleBrush}" StrokeThickness="1.4" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                      <Path DockPanel.Dock="Right" Data="M0,0 L5,5 L0,10" Stroke="{DynamicResource SubtleBrush}" StrokeThickness="1.4" VerticalAlignment="Center" Margin="12,0,0,0"/>
                       <TextBlock Text="{Binding Name}" FontSize="14" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                     </DockPanel>
                   </Border>
                   <ControlTemplate.Triggers>
-                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="{StaticResource RaisedPanelBrush}"/></Trigger>
-                    <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Row" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/></Trigger>
+                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource RaisedPanelBrush}"/></Trigger>
+                    <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource PrimaryBrush}"/></Trigger>
                   </ControlTemplate.Triggers>
                 </ControlTemplate></Button.Template>
               </Button>
@@ -145,77 +167,80 @@
             <art:HostArtwork Symbol="Invitation" Width="27" Height="27" VerticalAlignment="Center" Margin="0,0,12,0"/>
             <StackPanel Grid.Column="1" VerticalAlignment="Center">
               <TextBlock Text="让别人连接我" FontSize="15" FontWeight="SemiBold"/>
-              <TextBlock x:Name="InviteHint" Text="邀请对方访问这台电脑。" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" Margin="0,3,8,0"/>
+              <TextBlock x:Name="InviteHint" Text="邀请对方访问这台电脑。" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}" Margin="0,3,8,0"/>
             </StackPanel>
             <Button x:Name="InviteLocal" Grid.Column="2" Content="发出邀请" VerticalAlignment="Center" Click="OpenLocalAccess_Click"/>
           </Grid>
         </StackPanel>
       </ScrollViewer>
       <Grid x:Name="SettingsPage" Visibility="Collapsed" Margin="22,24,18,0">
-        <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto"><StackPanel MaxWidth="780" Margin="10,2,18,24">
+        <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto"><StackPanel MaxWidth="650" Margin="12,2,18,24">
 <DockPanel Margin="0,0,0,3" MinHeight="52">
           <art:HostArtwork x:Name="SectionArt" DockPanel.Dock="Right" Illustrated="True" Symbol="Shield" Width="112" Height="53"/>
-          <TextBlock x:Name="SectionHeading" FontSize="27" FontWeight="SemiBold" VerticalAlignment="Center"/>
+          <TextBlock x:Name="SectionHeading" FontSize="26" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
 <StackPanel x:Name="AccessGroup">
 <Border Style="{StaticResource CardStyle}"><StackPanel>
 <TextBlock Text="连接这台电脑" FontWeight="SemiBold" FontSize="18"/>
-<TextBlock x:Name="LocalSettingsHint" TextWrapping="Wrap" Margin="0,6,0,14" Foreground="{StaticResource MutedBrush}"/>
+<TextBlock x:Name="LocalSettingsHint" TextWrapping="Wrap" Margin="0,6,0,14" Foreground="{DynamicResource MutedBrush}"/>
 <Button x:Name="ThisPcSettings" Content="管理邀请与新设备" Click="OpenLocalAccess_Click" HorizontalAlignment="Left"/>
 </StackPanel></Border>
 </StackPanel>
 <StackPanel x:Name="DeviceSettings">
   <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="当前设备">
-    <ComboBox x:Name="SettingsDevice" ItemsSource="{Binding Hosts}" DisplayMemberPath="Name" SelectedItem="{Binding SelectedItem, ElementName=HostsList, Mode=TwoWay}" MinHeight="32" Width="175" AutomationProperties.Name="当前设备"/>
+    <ComboBox x:Name="SettingsDevice" ItemsSource="{Binding Hosts}" DisplayMemberPath="Name" SelectedItem="{Binding SelectedItem, ElementName=HostsList, Mode=TwoWay}" MinHeight="32" Width="150" AutomationProperties.Name="当前设备"/>
   </HeaderedContentControl>
   <TextBlock x:Name="SelectDeviceHint" Text="先在远程控制页添加一台电脑。" Margin="0,8"/>
   <StackPanel x:Name="SettingsCard">
     <StackPanel x:Name="PictureGroup">
-      <StackPanel>
-        <StackPanel>
-          <TextBlock Text="画面" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="清晰度">
-            <ComboBox Width="175" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="清晰度" x:Name="ResolutionCombo" SelectedIndex="0">
+<Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Margin="0,9,0,0" Padding="0,8,0,0">
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition x:Name="VideoColumn" Width="115"/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <TextBlock x:Name="VideoTitle" Text="画面" FontSize="16" FontWeight="SemiBold" Margin="0,8,12,3" VerticalAlignment="Top"/>
+        <StackPanel x:Name="VideoRows" Grid.Column="1"><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="清晰度">
+            <Grid><ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="清晰度" x:Name="ResolutionCombo" SelectedIndex="0">
               <ComboBoxItem Content="省流量 · 720p" Tag="1280x720"/>
               <ComboBoxItem Content="清晰 · 1080p" Tag="1920x1080"/>
               <ComboBoxItem Content="更清晰 · 1440p" Tag="2560x1440"/>
               <ComboBoxItem Content="超清 · 4K" Tag="3840x2160"/>
             </ComboBox>
-          </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="流畅度">
-            <ComboBox Width="175" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="流畅度" x:Name="FpsCombo" SelectedIndex="1">
+          <ListBox x:Name="ResolutionSegments" Style="{StaticResource SegmentBar}" IsEnabled="{Binding IsEnabled, ElementName=ResolutionCombo}" SelectionChanged="ModeSegment_Changed" AutomationProperties.Name="清晰度档位"/></Grid>
+          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="流畅度">
+            <Grid><ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="流畅度" x:Name="FpsCombo" SelectedIndex="1">
               <ComboBoxItem Content="30 张" Tag="30"/>
               <ComboBoxItem Content="60 张" Tag="60"/>
               <ComboBoxItem Content="90 张" Tag="90"/>
               <ComboBoxItem Content="120 张" Tag="120"/>
             </ComboBox>
-          </HeaderedContentControl>
-        </StackPanel>
-        <StackPanel>
-          <TextBlock Text="声音" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="声音效果">
-            <ComboBox Width="175" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="声音效果" x:Name="AudioConfigCombo" SelectedIndex="0">
+          <ListBox x:Name="FpsSegments" Style="{StaticResource SegmentBar}" IsEnabled="{Binding IsEnabled, ElementName=FpsCombo}" SelectionChanged="ModeSegment_Changed" AutomationProperties.Name="流畅度档位"/></Grid>
+          </HeaderedContentControl></StackPanel>
+      </Grid></Border>
+<Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Margin="0,9,0,0" Padding="0,8,0,0">
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition x:Name="AudioColumn" Width="115"/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <TextBlock x:Name="AudioTitle" Text="声音" FontSize="16" FontWeight="SemiBold" Margin="0,8,12,3" VerticalAlignment="Top"/>
+        <StackPanel x:Name="AudioRows" Grid.Column="1"><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="声音效果">
+            <ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="声音效果" x:Name="AudioConfigCombo" SelectedIndex="0">
               <ComboBoxItem Content="立体声" Tag="stereo"/>
               <ComboBoxItem Content="5.1 环绕声" Tag="5.1-surround"/>
               <ComboBoxItem Content="7.1 环绕声" Tag="7.1-surround"/>
             </ComboBox>
-          </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="对方电脑也播放声音">
+          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="对方电脑也播放声音">
             <CheckBox x:Name="PlayAudioOnHostCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="对方电脑也播放声音" ToolTip="对方电脑也播放声音"/>
-          </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="切到其他窗口时静音">
+          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="切到其他窗口时静音">
             <CheckBox x:Name="MuteOnFocusLossCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="切到其他窗口时静音" ToolTip="切到其他窗口时静音"/>
-          </HeaderedContentControl>
-        </StackPanel>
-      </StackPanel>
-      <Button x:Name="ApplySettingsButton" Content="应用并重连" Style="{StaticResource PrimaryButtonStyle}" Click="ApplyAndReconnect_Click" Visibility="Collapsed"/>
-      <Expander x:Name="DisplayOptions" Header="显示器与桌面" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Displays}" Margin="0,12,0,0">
+          </HeaderedContentControl></StackPanel>
+      </Grid></Border>
+<Button x:Name="ApplySettingsButton" Content="应用并重连" Style="{StaticResource PrimaryButtonStyle}" Click="ApplyAndReconnect_Click" Visibility="Collapsed"/>
+      <Expander x:Name="DisplayOptions" Background="Transparent" BorderBrush="Transparent" Header="显示器与桌面" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Displays}" Margin="0,12,0,0">
         <StackPanel Margin="15,3,15,9">
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="使用哪块屏幕">
-            <ComboBox Width="175" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="使用哪块屏幕" x:Name="HostDisplayCombo"/>
+            <ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="使用哪块屏幕" x:Name="HostDisplayCombo"/>
           </HeaderedContentControl>
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="文字与图标大小">
-            <ComboBox Width="175" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="文字与图标大小" x:Name="DisplayScaleCombo" SelectedIndex="0">
+            <ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="文字与图标大小" x:Name="DisplayScaleCombo" SelectedIndex="0">
               <ComboBoxItem Content="保持 Windows 当前设置" Tag="0"/>
             </ComboBox>
           </HeaderedContentControl>
@@ -224,20 +249,20 @@
           </HeaderedContentControl>
           <TextBlock x:Name="DisplayCapabilityHint" Text="连接对方电脑后会显示可用屏幕和限制。" Style="{StaticResource SettingsHint}"/>
           <Button x:Name="ResizeDesktopButton" Content="调整正在使用的远程屏幕" Click="ResizeDesktop_Click" Visibility="Collapsed"/>
-          <TextBlock x:Name="ScreenStatusText" Text="连接后可选择对方的屏幕。" TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource MutedBrush}"/>
+          <TextBlock x:Name="ScreenStatusText" Text="连接后可选择对方的屏幕。" TextWrapping="Wrap" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
         </StackPanel>
       </Expander>
-      <Expander x:Name="MorePictureOptions" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Configuration}" Header="网络与更多画面选项" Margin="0,8,0,0">
+      <Expander x:Name="MorePictureOptions" Background="Transparent" BorderBrush="Transparent" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Configuration}" Header="网络与更多画面选项" Margin="0,8,0,0">
         <StackPanel Margin="15,3,15,9">
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="窗口模式">
-            <ComboBox Width="175" MinHeight="32" AutomationProperties.Name="窗口模式" x:Name="DisplayModeCombo" SelectedIndex="0">
+            <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="窗口模式" x:Name="DisplayModeCombo" SelectedIndex="0">
               <ComboBoxItem Content="全屏" Tag="fullscreen"/>
               <ComboBoxItem Content="无边框窗口" Tag="borderless"/>
               <ComboBoxItem Content="窗口" Tag="windowed"/>
             </ComboBox>
           </HeaderedContentControl>
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="画面传输方式">
-            <ComboBox Width="175" MinHeight="32" AutomationProperties.Name="画面传输方式" x:Name="CodecCombo" SelectedIndex="0">
+            <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="画面传输方式" x:Name="CodecCombo" SelectedIndex="0">
               <ComboBoxItem Content="自动（推荐）" Tag="auto"/>
               <ComboBoxItem Content="兼容较旧的设备" Tag="H.264"/>
               <ComboBoxItem Content="高清画面，更省流量" Tag="HEVC"/>
@@ -248,9 +273,9 @@
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="自动选择网络用量">
             <CheckBox x:Name="AutoBitrateCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="自动选择网络用量"/>
           </HeaderedContentControl>
-          <TextBlock x:Name="AutoBitrateHintText" Text="按当前画质和网络选择，连接后保持不变。" Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" Margin="18,3,0,0"/>
+          <TextBlock x:Name="AutoBitrateHintText" Text="按当前画质和网络选择，连接后保持不变。" Foreground="{DynamicResource MutedBrush}" FontSize="11" TextWrapping="Wrap" Margin="18,3,0,0"/>
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="网络用量">
-            <ComboBox Width="175" MinHeight="32" AutomationProperties.Name="网络用量" x:Name="BitrateCombo" SelectedIndex="1">
+            <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="网络用量" x:Name="BitrateCombo" SelectedIndex="1">
               <ComboBoxItem Content="10 Mbps" Tag="10000"/>
               <ComboBoxItem Content="20 Mbps" Tag="20000"/>
               <ComboBoxItem Content="40 Mbps" Tag="40000"/>
@@ -265,7 +290,7 @@
             <CheckBox x:Name="Yuv444CheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="让彩色文字更清晰"/>
           </HeaderedContentControl>
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="色彩范围">
-            <ComboBox Width="175" MinHeight="32" AutomationProperties.Name="色彩范围" x:Name="ColorRangeCombo" SelectedIndex="0">
+            <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="色彩范围" x:Name="ColorRangeCombo" SelectedIndex="0">
               <ComboBoxItem Content="自动（推荐）" Tag="auto"/>
               <ComboBoxItem Content="视频常用范围" Tag="limited"/>
               <ComboBoxItem Content="黑色偏灰时试用" Tag="full"/>
@@ -283,7 +308,7 @@
     <StackPanel x:Name="InputGroup">
       <TextBlock Text="键盘与鼠标" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
       <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="系统快捷键">
-        <ComboBox Width="175" MinHeight="32" AutomationProperties.Name="系统快捷键" x:Name="CaptureSystemKeysCombo" SelectedIndex="1">
+        <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="系统快捷键" x:Name="CaptureSystemKeysCombo" SelectedIndex="1">
           <ComboBoxItem Content="留在这台电脑" Tag="never"/>
           <ComboBoxItem Content="全屏时发送给对方" Tag="fullscreen"/>
           <ComboBoxItem Content="总是发送给对方" Tag="always"/>
@@ -306,7 +331,7 @@
         <CheckBox x:Name="VirtualGamepadEnabledCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="在画面上显示手柄"/>
       </HeaderedContentControl>
       <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="忽略摇杆的轻微偏移">
-        <ComboBox Width="175" MinHeight="32" AutomationProperties.Name="忽略摇杆的轻微偏移" x:Name="GamepadDeadzoneCombo" SelectedIndex="2">
+        <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="忽略摇杆的轻微偏移" x:Name="GamepadDeadzoneCombo" SelectedIndex="2">
           <ComboBoxItem Content="0%（关闭）" Tag="0"/>
           <ComboBoxItem Content="3%（轻微）" Tag="3"/>
           <ComboBoxItem Content="7%（推荐）" Tag="7"/>
@@ -316,8 +341,21 @@
         </ComboBox>
       </HeaderedContentControl>
     </StackPanel>
-    <TextBlock x:Name="SettingsSaveStatus" Visibility="{Binding Visibility, ElementName=SettingsCard}" ToolTip="设置会在下次连接时使用。" HorizontalAlignment="Right" MaxWidth="420" Margin="0,5,0,0" VerticalAlignment="Center" TextAlignment="Right" TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource MutedBrush}"/>
+    <TextBlock x:Name="SettingsSaveStatus" Visibility="{Binding Visibility, ElementName=SettingsCard}" ToolTip="设置会在下次连接时使用。" HorizontalAlignment="Right" MaxWidth="420" Margin="0,5,0,0" VerticalAlignment="Center" TextAlignment="Right" TextWrapping="Wrap" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
   </StackPanel>
+</StackPanel>
+<StackPanel x:Name="AppearanceGroup" Visibility="Collapsed">
+  <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="颜色模式">
+    <ComboBox x:Name="ThemeChoice" Width="150" MinHeight="32" AutomationProperties.Name="颜色模式" SelectionChanged="AppearanceChoice_Changed">
+      <ComboBoxItem Tag="System" Content="跟随系统"/><ComboBoxItem Tag="Day" Content="日间"/><ComboBoxItem Tag="Night" Content="夜间"/>
+    </ComboBox>
+  </HeaderedContentControl>
+  <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="设置页布局">
+    <ComboBox x:Name="LayoutChoice" Width="150" MinHeight="32" AutomationProperties.Name="设置页布局" SelectionChanged="AppearanceChoice_Changed">
+      <ComboBoxItem Tag="A" Content="分组列表（A）"/><ComboBoxItem Tag="B" Content="直接选档（B）"/>
+    </ComboBox>
+  </HeaderedContentControl>
+  <TextBlock x:Name="AppearanceError" TextWrapping="Wrap" Foreground="{DynamicResource ErrorBrush}"/>
 </StackPanel>
 <StackPanel x:Name="SupportGroup">
 <Border Style="{StaticResource CardStyle}"><StackPanel><TextBlock Text="PiuLink Windows" FontSize="18" FontWeight="SemiBold"/><WrapPanel Margin="0,12,0,0"><Button Content="检查更新" Click="CheckForUpdate_Click" Margin="0,0,8,0"/><Button Content="查看运行记录" Click="ViewLogs_Click"/></WrapPanel></StackPanel></Border>
@@ -327,20 +365,20 @@
 <Button x:Name="ExpertTools" Content="更多本机工具" Click="OpenLocalSettings_Click" Margin="0,4"/>
 <TextBlock Text="连接详情" Style="{StaticResource SettingsSectionTitle}" Margin="0,18,0,0" />
                   <CheckBox x:Name="PerformanceOverlayCheckBox" Content="在串流画面显示性能数据（调试）" IsChecked="True" Margin="0,10,0,0" FontSize="12" />
-                  <Border Background="{StaticResource RaisedPanelBrush}" CornerRadius="11" Padding="11" Margin="0,10,0,0">
+                  <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="11" Padding="11" Margin="0,10,0,0">
                     <StackPanel>
                       <TextBlock Text="实时性能" FontWeight="SemiBold" FontSize="12" />
-                      <TextBlock x:Name="PerformanceText" Text="连接后可在这里查看画面和网络的运行情况。" Foreground="{StaticResource MutedBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="10.5" TextWrapping="Wrap" Margin="0,6,0,0" />
+                      <TextBlock x:Name="PerformanceText" Text="连接后可在这里查看画面和网络的运行情况。" Foreground="{DynamicResource MutedBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="10.5" TextWrapping="Wrap" Margin="0,6,0,0" />
                     </StackPanel>
                   </Border>
 </StackPanel></Expander></StackPanel>
-</StackPanel></ScrollViewer></Grid>      <Grid x:Name="DevicesPage" Visibility="Collapsed" Background="{StaticResource BackgroundBrush}">
+</StackPanel></ScrollViewer></Grid>      <Grid x:Name="DevicesPage" Visibility="Collapsed" Background="{DynamicResource BackgroundBrush}">
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="288" />
       <ColumnDefinition Width="*" />
     </Grid.ColumnDefinitions>
 
-    <Border Grid.Column="0" Background="{StaticResource SidebarBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,1,0">
+    <Border Grid.Column="0" Background="{DynamicResource SidebarBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,1,0">
       <Grid Margin="20,22,18,18">
         <Grid.RowDefinitions>
           <RowDefinition Height="Auto" />
@@ -352,13 +390,13 @@
         <StackPanel Orientation="Horizontal">
           <Image Source="Assets/PiuLink-256.png" Width="42" Height="42" Margin="0,0,12,0" />
           <StackPanel VerticalAlignment="Center">
-            <TextBlock Text="PiuLink" FontFamily="{StaticResource DisplayFont}" FontSize="22" FontWeight="SemiBold" />
-            <TextBlock Text="远程设备" Foreground="{StaticResource MutedBrush}" FontSize="12" />
+            <TextBlock Text="PiuLink" FontFamily="{DynamicResource DisplayFont}" FontSize="22" FontWeight="SemiBold" />
+            <TextBlock Text="远程设备" Foreground="{DynamicResource MutedBrush}" FontSize="12" />
           </StackPanel>
         </StackPanel>
 
         <Grid Grid.Row="1" Margin="0,26,0,10">
-          <TextBlock Text="我的电脑" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+          <TextBlock Text="我的电脑" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
             <Button x:Name="DiscoverHostsButton" Content="发现" Padding="10,6" MinHeight="32" Click="DiscoverHosts_Click" Margin="0,0,6,0" />
             <Button Content="＋ 添加" Padding="11,6" MinHeight="32" Click="ShowAddHost_Click" />
@@ -387,10 +425,10 @@
                     </Border>
                     <ControlTemplate.Triggers>
                       <Trigger Property="IsMouseOver" Value="True">
-                        <Setter TargetName="ItemSurface" Property="Background" Value="{StaticResource RaisedPanelBrush}" />
+                        <Setter TargetName="ItemSurface" Property="Background" Value="{DynamicResource RaisedPanelBrush}" />
                       </Trigger>
                       <Trigger Property="IsSelected" Value="True">
-                        <Setter TargetName="ItemSurface" Property="Background" Value="{StaticResource ControlHoverBrush}" />
+                        <Setter TargetName="ItemSurface" Property="Background" Value="{DynamicResource ControlHoverBrush}" />
                         <Setter TargetName="ItemSurface" Property="Effect">
                           <Setter.Value><DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.05" /></Setter.Value>
                         </Setter>
@@ -408,12 +446,12 @@
                   <ColumnDefinition Width="32" />
                   <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
-                <Border Width="28" Height="28" CornerRadius="8" Background="{StaticResource ControlBrush}" VerticalAlignment="Center">
-                  <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons" Foreground="{StaticResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                <Border Width="28" Height="28" CornerRadius="8" Background="{DynamicResource ControlBrush}" VerticalAlignment="Center">
+                  <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons" Foreground="{DynamicResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                 </Border>
                 <StackPanel Grid.Column="1" Margin="9,0,0,0">
                   <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                  <TextBlock Text="{Binding Address}" Foreground="{StaticResource MutedBrush}" FontSize="11" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding Address}" Foreground="{DynamicResource MutedBrush}" FontSize="11" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
               </Grid>
             </DataTemplate>
@@ -421,15 +459,15 @@
         </ListBox>
 
         <StackPanel Grid.Row="3">
-          <Border x:Name="AddHostPanel" Visibility="Collapsed" Background="{StaticResource PanelBrush}" CornerRadius="14" Padding="14" Margin="0,10,0,12" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1">
+          <Border x:Name="AddHostPanel" Visibility="Collapsed" Background="{DynamicResource PanelBrush}" CornerRadius="14" Padding="14" Margin="0,10,0,12" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
             <StackPanel>
               <TextBlock Text="添加电脑" FontWeight="SemiBold" FontSize="15" />
-              <TextBlock Text="仅保存在这台电脑上" Foreground="{StaticResource MutedBrush}" FontSize="11" Margin="0,2,0,10" />
-              <TextBlock Text="显示名称" Foreground="{StaticResource MutedBrush}" FontSize="10" FontWeight="SemiBold" Margin="1,0,0,4" />
+              <TextBlock Text="仅保存在这台电脑上" Foreground="{DynamicResource MutedBrush}" FontSize="11" Margin="0,2,0,10" />
+              <TextBlock Text="显示名称" Foreground="{DynamicResource MutedBrush}" FontSize="10" FontWeight="SemiBold" Margin="1,0,0,4" />
               <TextBox x:Name="HostNameInput" ToolTip="显示名称" Margin="0,0,0,8" />
-              <TextBlock Text="邀请链接、IP 或主机名" Foreground="{StaticResource MutedBrush}" FontSize="10" FontWeight="SemiBold" Margin="1,0,0,4" />
+              <TextBlock Text="邀请链接、IP 或主机名" Foreground="{DynamicResource MutedBrush}" FontSize="10" FontWeight="SemiBold" Margin="1,0,0,4" />
               <TextBox x:Name="HostAddressInput" ToolTip="粘贴邀请链接，或输入对方电脑的地址" />
-              <TextBlock x:Name="AddHostError" Foreground="{StaticResource ErrorBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,7,0,0" Visibility="Collapsed" />
+              <TextBlock x:Name="AddHostError" Foreground="{DynamicResource ErrorBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,7,0,0" Visibility="Collapsed" />
               <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
                 <Button Content="取消" Padding="12,6" MinHeight="32" Click="CancelAddHost_Click" Margin="0,0,6,0" />
                 <Button Content="保存" Style="{StaticResource PrimaryButtonStyle}" Padding="12,6" MinHeight="32" Click="SaveHost_Click" />
@@ -450,13 +488,13 @@
 
       <Grid>
         <StackPanel>
-          <TextBlock Text="设备管理" FontFamily="{StaticResource DisplayFont}" FontSize="30" FontWeight="SemiBold" />
-          <TextBlock Text="选择电脑，打开桌面或应用。" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+          <TextBlock Text="设备管理" FontFamily="{DynamicResource DisplayFont}" FontSize="30" FontWeight="SemiBold" />
+          <TextBlock Text="选择电脑，打开桌面或应用。" Foreground="{DynamicResource MutedBrush}" Margin="0,3,0,0" />
         </StackPanel>
 
       </Grid>
 
-      <Border x:Name="EngineStatusBorder" Grid.Row="1" CornerRadius="11" Padding="12,9" Margin="0,18,0,16" Background="{StaticResource RaisedPanelBrush}">
+      <Border x:Name="EngineStatusBorder" Grid.Row="1" CornerRadius="11" Padding="12,9" Margin="0,18,0,16" Background="{DynamicResource RaisedPanelBrush}">
         <Grid>
           <TextBlock x:Name="EngineStatusText" Text="正在检查串流内核…" FontSize="12" />
         </Grid>
@@ -465,11 +503,11 @@
       <Grid Grid.Row="2">
         <Border x:Name="EmptyStatePanel" Style="{StaticResource CardStyle}">
           <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="420">
-            <Border Width="74" Height="74" CornerRadius="24" Background="{StaticResource ControlBrush}" HorizontalAlignment="Center">
-              <TextBlock Text="&#xE8B7;" FontFamily="Segoe Fluent Icons" FontSize="31" Foreground="{StaticResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <Border Width="74" Height="74" CornerRadius="24" Background="{DynamicResource ControlBrush}" HorizontalAlignment="Center">
+              <TextBlock Text="&#xE8B7;" FontFamily="Segoe Fluent Icons" FontSize="31" Foreground="{DynamicResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
             </Border>
-            <TextBlock Text="添加你的第一台电脑" FontFamily="{StaticResource DisplayFont}" FontSize="22" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,20,0,7" />
-            <TextBlock Text="输入局域网 IP、Tailscale 地址或主机名。PiuLink 不会上传或同步这些信息。" Foreground="{StaticResource MutedBrush}" TextAlignment="Center" TextWrapping="Wrap" />
+            <TextBlock Text="添加你的第一台电脑" FontFamily="{DynamicResource DisplayFont}" FontSize="22" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,20,0,7" />
+            <TextBlock Text="输入局域网 IP、Tailscale 地址或主机名。PiuLink 不会上传或同步这些信息。" Foreground="{DynamicResource MutedBrush}" TextAlignment="Center" TextWrapping="Wrap" />
             <Button Content="添加电脑" Style="{StaticResource PrimaryButtonStyle}" HorizontalAlignment="Center" Margin="0,20,0,0" Click="ShowAddHost_Click" />
           </StackPanel>
         </Border>
@@ -481,15 +519,15 @@
                 <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                 <StackPanel>
                   <StackPanel>
-                    <TextBlock x:Name="SelectedHostName" FontFamily="{StaticResource DisplayFont}" FontSize="23" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                    <Border x:Name="ConnectionKindBadge" HorizontalAlignment="Left" Background="{StaticResource ControlBrush}" CornerRadius="9" Padding="8,3" Margin="0,6,0,0">
-                      <TextBlock x:Name="ConnectionKindText" Foreground="{StaticResource PrimaryBrush}" FontSize="10" FontWeight="SemiBold" />
+                    <TextBlock x:Name="SelectedHostName" FontFamily="{DynamicResource DisplayFont}" FontSize="23" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                    <Border x:Name="ConnectionKindBadge" HorizontalAlignment="Left" Background="{DynamicResource ControlBrush}" CornerRadius="9" Padding="8,3" Margin="0,6,0,0">
+                      <TextBlock x:Name="ConnectionKindText" Foreground="{DynamicResource PrimaryBrush}" FontSize="10" FontWeight="SemiBold" />
                     </Border>
                   </StackPanel>
-                  <TextBlock x:Name="SelectedHostAddress" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0" />
+                  <TextBlock x:Name="SelectedHostAddress" Foreground="{DynamicResource MutedBrush}" Margin="0,4,0,0" />
                   <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                    <Ellipse x:Name="ReachabilityDot" Width="8" Height="8" Fill="{StaticResource SubtleBrush}" Margin="0,0,7,0" />
-                    <TextBlock x:Name="ReachabilityText" Text="尚未检测" Foreground="{StaticResource MutedBrush}" FontSize="12" />
+                    <Ellipse x:Name="ReachabilityDot" Width="8" Height="8" Fill="{DynamicResource SubtleBrush}" Margin="0,0,7,0" />
+                    <TextBlock x:Name="ReachabilityText" Text="尚未检测" Foreground="{DynamicResource MutedBrush}" FontSize="12" />
                   </StackPanel>
                 </StackPanel>
                 <WrapPanel Grid.Row="1" Margin="0,12,0,0">
@@ -516,17 +554,17 @@
               </Grid>
             </Border>
 
-            <Border x:Name="PairingPanel" Visibility="Collapsed" Background="{StaticResource WarningFillBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="14" Padding="16" Margin="0,0,0,14">
+            <Border x:Name="PairingPanel" Visibility="Collapsed" Background="{DynamicResource WarningFillBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="14" Padding="16" Margin="0,0,0,14">
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*" />
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel>
-                  <TextBlock Text="在主机端输入这个 PIN" FontWeight="SemiBold" Foreground="{StaticResource WarningBrush}" />
-                  <TextBlock Text="请在主机的 PiuLink 配对窗口中输入此 PIN。" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="0,4,0,0" />
+                  <TextBlock Text="在主机端输入这个 PIN" FontWeight="SemiBold" Foreground="{DynamicResource WarningBrush}" />
+                  <TextBlock Text="请在主机的 PiuLink 配对窗口中输入此 PIN。" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,4,0,0" />
                 </StackPanel>
-                <TextBlock x:Name="PairingPinText" Grid.Column="1" FontFamily="Cascadia Mono, Consolas" FontSize="27" FontWeight="Bold" Foreground="{StaticResource WarningBrush}" VerticalAlignment="Center" Margin="22,0,4,0" />
+                <TextBlock x:Name="PairingPinText" Grid.Column="1" FontFamily="Cascadia Mono, Consolas" FontSize="27" FontWeight="Bold" Foreground="{DynamicResource WarningBrush}" VerticalAlignment="Center" Margin="22,0,4,0" />
               </Grid>
             </Border>
 
@@ -539,7 +577,7 @@
                   <Grid>
                     <StackPanel>
                       <TextBlock Text="可用应用" FontSize="18" FontWeight="SemiBold" />
-                      <TextBlock x:Name="AppsHintText" TextWrapping="Wrap" Text="刷新主机后读取 Sunshine 应用列表。" Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="0,3,0,0" />
+                      <TextBlock x:Name="AppsHintText" TextWrapping="Wrap" Text="刷新主机后读取 Sunshine 应用列表。" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,3,0,0" />
                     </StackPanel>
                     <ProgressBar x:Name="RefreshProgress" IsIndeterminate="True" Width="90" Height="3" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed" />
                   </Grid>
@@ -555,12 +593,12 @@
                               <ColumnDefinition Width="42" />
                               <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
-                            <Border Width="38" Height="38" CornerRadius="11" Background="{StaticResource ControlBrush}" VerticalAlignment="Center">
-                              <TextBlock Text="&#xE768;" FontFamily="Segoe Fluent Icons" Foreground="{StaticResource PrimaryBrush}" FontSize="17" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            <Border Width="38" Height="38" CornerRadius="11" Background="{DynamicResource ControlBrush}" VerticalAlignment="Center">
+                              <TextBlock Text="&#xE768;" FontFamily="Segoe Fluent Icons" Foreground="{DynamicResource PrimaryBrush}" FontSize="17" HorizontalAlignment="Center" VerticalAlignment="Center" />
                             </Border>
                             <StackPanel Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
                               <TextBlock Text="{Binding}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                              <TextBlock Text="开始远控  ›" Foreground="{StaticResource PrimaryBrush}" FontSize="11" Margin="0,4,0,0" />
+                              <TextBlock Text="开始远控  ›" Foreground="{DynamicResource PrimaryBrush}" FontSize="11" Margin="0,4,0,0" />
                             </StackPanel>
                           </Grid>
                         </Button>
@@ -581,12 +619,12 @@
           <RowDefinition Height="Auto" />
           <RowDefinition Height="*" />
         </Grid.RowDefinitions>
-        <Border Grid.Row="0" Background="{StaticResource PanelBrush}" Padding="14,9">
+        <Border Grid.Row="0" Background="{DynamicResource PanelBrush}" Padding="14,9">
           <Grid>
             <StackPanel Orientation="Horizontal">
-              <Ellipse Width="8" Height="8" Fill="{StaticResource SuccessBrush}" Margin="0,0,8,0" />
-              <TextBlock x:Name="StreamTitleText" Text="PiuLink Desktop" Foreground="{StaticResource TextBrush}" FontWeight="SemiBold" />
-              <TextBlock x:Name="StreamFrameText" Text=" · 正在连接" Foreground="{StaticResource MutedBrush}" Margin="8,0,0,0" />
+              <Ellipse Width="8" Height="8" Fill="{DynamicResource SuccessBrush}" Margin="0,0,8,0" />
+              <TextBlock x:Name="StreamTitleText" Text="PiuLink Desktop" Foreground="{DynamicResource TextBrush}" FontWeight="SemiBold" />
+              <TextBlock x:Name="StreamFrameText" Text=" · 正在连接" Foreground="{DynamicResource MutedBrush}" Margin="8,0,0,0" />
             </StackPanel>
             <Button Content="断开" HorizontalAlignment="Right" Click="DisconnectStream_Click" Padding="16,5" />
           </Grid>
@@ -599,7 +637,7 @@
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
           <Grid>
-            <TextBlock Text="虚拟手柄 · 输入将发送到当前 Host" Foreground="{StaticResource TextBrush}" FontWeight="SemiBold" />
+            <TextBlock Text="虚拟手柄 · 输入将发送到当前 Host" Foreground="{DynamicResource TextBrush}" FontWeight="SemiBold" />
             <Button Content="隐藏" Click="HideVirtualGamepad_Click" HorizontalAlignment="Right" Padding="10,3" />
           </Grid>
           <Grid Grid.Row="1" Margin="0,10,0,0">
@@ -615,8 +653,8 @@
                 <Button Grid.Row="1" Grid.Column="2" Content="▶" Tag="8" PreviewMouseLeftButtonDown="GamepadButton_Down" PreviewMouseLeftButtonUp="GamepadButton_Up" LostMouseCapture="GamepadButton_Up" />
                 <Button Grid.Row="2" Grid.Column="1" Content="▼" Tag="2" PreviewMouseLeftButtonDown="GamepadButton_Down" PreviewMouseLeftButtonUp="GamepadButton_Up" LostMouseCapture="GamepadButton_Up" />
               </Grid>
-              <Border x:Name="LeftStickPad" Width="112" Height="112" Margin="19,13,0,0" Background="{StaticResource ControlBrush}" BorderBrush="#99FFFFFF" BorderThickness="1" CornerRadius="56" MouseLeftButtonDown="Stick_MouseLeftButtonDown" MouseMove="LeftStick_MouseMove" MouseLeftButtonUp="Stick_MouseLeftButtonUp" LostMouseCapture="LeftStick_LostMouseCapture">
-                <Ellipse x:Name="LeftStickKnob" Width="34" Height="34" Fill="{StaticResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <Border x:Name="LeftStickPad" Width="112" Height="112" Margin="19,13,0,0" Background="{DynamicResource ControlBrush}" BorderBrush="#99FFFFFF" BorderThickness="1" CornerRadius="56" MouseLeftButtonDown="Stick_MouseLeftButtonDown" MouseMove="LeftStick_MouseMove" MouseLeftButtonUp="Stick_MouseLeftButtonUp" LostMouseCapture="LeftStick_LostMouseCapture">
+                <Ellipse x:Name="LeftStickKnob" Width="34" Height="34" Fill="{DynamicResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
               </Border>
               <Button Content="L3" Tag="64" PreviewMouseLeftButtonDown="GamepadButton_Down" PreviewMouseLeftButtonUp="GamepadButton_Up" LostMouseCapture="GamepadButton_Up" Margin="30,8,30,0" />
             </StackPanel>
@@ -625,9 +663,9 @@
                 <Button Content="Back" Tag="32" PreviewMouseLeftButtonDown="GamepadButton_Down" PreviewMouseLeftButtonUp="GamepadButton_Up" LostMouseCapture="GamepadButton_Up" Margin="0,0,8,0" />
                 <Button Content="Start" Tag="16" PreviewMouseLeftButtonDown="GamepadButton_Down" PreviewMouseLeftButtonUp="GamepadButton_Up" LostMouseCapture="GamepadButton_Up" />
               </StackPanel>
-              <TextBlock Text="LT" Foreground="{StaticResource TextBrush}" Margin="0,15,0,2" HorizontalAlignment="Center" />
+              <TextBlock Text="LT" Foreground="{DynamicResource TextBrush}" Margin="0,15,0,2" HorizontalAlignment="Center" />
               <Slider x:Name="LeftTriggerSlider" Minimum="0" Maximum="255" ValueChanged="Trigger_ValueChanged" />
-              <TextBlock Text="RT" Foreground="{StaticResource TextBrush}" Margin="0,12,0,2" HorizontalAlignment="Center" />
+              <TextBlock Text="RT" Foreground="{DynamicResource TextBrush}" Margin="0,12,0,2" HorizontalAlignment="Center" />
               <Slider x:Name="RightTriggerSlider" Minimum="0" Maximum="255" ValueChanged="Trigger_ValueChanged" />
               <Button Content="松开扳机" Click="ResetTriggers_Click" Margin="0,12,0,0" />
             </StackPanel>
@@ -642,8 +680,8 @@
                 <Button Grid.Row="1" Grid.Column="2" Content="B" Tag="8192" PreviewMouseLeftButtonDown="GamepadButton_Down" PreviewMouseLeftButtonUp="GamepadButton_Up" LostMouseCapture="GamepadButton_Up" />
                 <Button Grid.Row="2" Grid.Column="1" Content="A" Tag="4096" PreviewMouseLeftButtonDown="GamepadButton_Down" PreviewMouseLeftButtonUp="GamepadButton_Up" LostMouseCapture="GamepadButton_Up" />
               </Grid>
-              <Border x:Name="RightStickPad" Width="112" Height="112" Margin="19,13,0,0" Background="{StaticResource ControlBrush}" BorderBrush="#99FFFFFF" BorderThickness="1" CornerRadius="56" MouseLeftButtonDown="Stick_MouseLeftButtonDown" MouseMove="RightStick_MouseMove" MouseLeftButtonUp="Stick_MouseLeftButtonUp" LostMouseCapture="RightStick_LostMouseCapture">
-                <Ellipse x:Name="RightStickKnob" Width="34" Height="34" Fill="{StaticResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <Border x:Name="RightStickPad" Width="112" Height="112" Margin="19,13,0,0" Background="{DynamicResource ControlBrush}" BorderBrush="#99FFFFFF" BorderThickness="1" CornerRadius="56" MouseLeftButtonDown="Stick_MouseLeftButtonDown" MouseMove="RightStick_MouseMove" MouseLeftButtonUp="Stick_MouseLeftButtonUp" LostMouseCapture="RightStick_LostMouseCapture">
+                <Ellipse x:Name="RightStickKnob" Width="34" Height="34" Fill="{DynamicResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
               </Border>
               <Button Content="R3" Tag="128" PreviewMouseLeftButtonDown="GamepadButton_Down" PreviewMouseLeftButtonUp="GamepadButton_Up" LostMouseCapture="GamepadButton_Up" Margin="30,8,30,0" />
             </StackPanel>

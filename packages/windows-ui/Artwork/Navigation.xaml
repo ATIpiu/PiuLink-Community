@@ -1,6 +1,6 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:art="clr-namespace:PiuLink.Host">
     <Style x:Key="HostNavigation" TargetType="RadioButton">
-      <Setter Property="Foreground" Value="{StaticResource MutedBrush}"/>
+      <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Margin" Value="0,2"/>
       <Setter Property="ToolTip" Value="{Binding Content, RelativeSource={RelativeSource Self}}"/>
@@ -17,26 +17,28 @@
               </Grid>
             </Border>
             <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="{StaticResource RaisedPanelBrush}"/></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="{DynamicResource RaisedPanelBrush}"/></Trigger>
               <Trigger Property="IsChecked" Value="True">
-                <Setter TargetName="Surface" Property="Background" Value="{Binding PlateBrush, ElementName=NavArt}"/>
+                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource NavigationActiveBrush}"/>
                 <Setter TargetName="NavArt" Property="Opacity" Value="1"/>
-                <Setter Property="Foreground" Value="{StaticResource TextBrush}"/>
+                <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
               </Trigger>
-              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource SubtleBrush}"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource SubtleBrush}"/></Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
     <Style x:Key="HostSection" TargetType="Expander">
+      <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource DividerBrush}"/>
       <Setter Property="Margin" Value="0,0,0,12"/>
-      <Setter Property="Foreground" Value="{StaticResource TextBrush}"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
       <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Expander">
-            <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource DividerBrush}"
+            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
                     BorderThickness="1" CornerRadius="12">
               <StackPanel>
                 <Grid>
@@ -52,14 +54,14 @@
                           </DockPanel>
                         </Border>
                         <ControlTemplate.Triggers>
-                          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="{StaticResource RaisedPanelBrush}"/></Trigger>
-                          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/></Trigger>
+                          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="{DynamicResource RaisedPanelBrush}"/></Trigger>
+                          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource PrimaryBrush}"/></Trigger>
                         </ControlTemplate.Triggers>
                       </ControlTemplate>
                     </ToggleButton.Template>
                   </ToggleButton>
                   <TextBlock x:Name="Chevron" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,18,0"
-                             FontFamily="Segoe MDL2 Assets" FontSize="12" Text="&#xE70D;" Foreground="{StaticResource MutedBrush}"
+                             FontFamily="Segoe MDL2 Assets" FontSize="12" Text="&#xE70D;" Foreground="{DynamicResource MutedBrush}"
                              IsHitTestVisible="False" RenderTransformOrigin=".5,.5">
                     <TextBlock.RenderTransform><RotateTransform Angle="{Binding RevealAngle, ElementName=SectionReveal}"/></TextBlock.RenderTransform>
                   </TextBlock>
