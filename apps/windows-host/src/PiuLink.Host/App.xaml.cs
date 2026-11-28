@@ -108,13 +108,24 @@ public partial class App : System.Windows.Application
         var window = new MainWindow();
         MainWindow = window;
         ShutdownMode = ShutdownMode.OnMainWindowClose;
+        // Run the existing Loaded handlers without exposing the background control window.
+        window.ShowActivated = false;
+        window.ShowInTaskbar = false;
+        window.Opacity = 0;
         window.Show();
+        window.HideOnStartup();
+        window.Opacity = 1;
+        window.ShowActivated = true;
         FileSendEntry.Register();
-        if (sending) { var files = FileSendEntry.Drain(); if (files.Length > 0) window.SendFilesToPhone(files); }
-        if (e.Args.Any(argument => string.Equals(argument, "--silent", StringComparison.OrdinalIgnoreCase)))
-            window.HideOnStartup();
-        else if (launchCommand == 4) { window.HideOnStartup(); window.ShowAccessCenter(); }
-        else if (!sending && window.OpenIntegrated(launchCommand == 5 ? "Service" : "Home")) window.HideOnStartup();
+
+        if (sending) {
+            window.ShowFromTray();
+            var files = FileSendEntry.Drain();
+            if (files.Length > 0) window.SendFilesToPhone(files);
+        } else if (!e.Args.Contains("--silent", StringComparer.OrdinalIgnoreCase)) {
+            if (launchCommand == 4) window.ShowAccessCenter();
+            else if (!window.OpenIntegrated(launchCommand == 5 ? "Service" : "Home")) window.ShowFromTray();
+        }
     }
 
     private void ActivateExistingWindow()

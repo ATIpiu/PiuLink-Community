@@ -73,8 +73,8 @@ public partial class MainWindow : ILocalSettings
         return element;
     }
 
-    private static Expander Fold(string title, FrameworkElement body) =>
-        new() { Header = title, Content = body, Margin = new Thickness(0, 6, 0, 8) };
+    private Expander Fold(string title, HostSymbol symbol, FrameworkElement body) =>
+        new() { Header = title, Tag = symbol, Content = body, Style = (Style)FindResource("HostSection") };
 
     private static StackPanel Stack(params FrameworkElement[] controls)
     {
@@ -88,10 +88,10 @@ public partial class MainWindow : ILocalSettings
         _sections["Language"] = TakeFromPanel(LanguageSelector);
         _sections["Access"] = Stack(TakeFromPanel(InviteRow), _inviteOptions, TakeFromPanel(PinRow),
             TakeFromPanel(BrowserRow), _browserOptions, PairedDevicesSection());
-        _sections["Screen"] = Stack(TakeBody(DisplaysPage), Fold("虚拟显示器", TakeBody(VirtualDisplayPage)));
-        _sections["Network"] = Stack(TakeBody(WakeOnLanPage), Fold("专用网络", TakeBody(NetworkPage)));
-        _sections["Service"] = Stack(TakeBody(DiagnosticsPage), _serviceLogs, Fold("本机连接状态", TakeBody(OverviewPage)),
-            Fold("远程服务", TakeBody(SunshinePage)), Fold("其他本机设置", TakeBody(AdvancedSettingsPage)));
+        _sections["Screen"] = Stack(TakeBody(DisplaysPage), Fold("虚拟显示器", HostSymbol.VirtualDisplay, TakeBody(VirtualDisplayPage)));
+        _sections["Network"] = Stack(TakeBody(WakeOnLanPage), Fold("专用网络", HostSymbol.PrivateNetwork, TakeBody(NetworkPage)));
+        _sections["Service"] = Stack(TakeBody(DiagnosticsPage), _serviceLogs, Fold("本机连接状态", HostSymbol.Overview, TakeBody(OverviewPage)),
+            Fold("远程服务", HostSymbol.Services, TakeBody(SunshinePage)), Fold("其他本机设置", HostSymbol.Configuration, TakeBody(AdvancedSettingsPage)));
     }
 
     private Expander PairedDevicesSection()
@@ -104,7 +104,7 @@ public partial class MainWindow : ILocalSettings
         row.Children.Add(refresh);
         row.Children.Add(remove);
         var status = new TextBlock { Margin = new Thickness(0, 6, 0, 0) };
-        var section = Fold("已配对设备", Stack(row, status));
+        var section = Fold("已配对设备", HostSymbol.Shield, Stack(row, status));
         async Task Load()
         {
             row.IsEnabled = false;
