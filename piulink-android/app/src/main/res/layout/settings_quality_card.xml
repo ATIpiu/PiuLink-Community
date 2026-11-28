@@ -19,8 +19,18 @@
             android:background="@drawable/bg_settings_mode_track" android:padding="4dp"
             android:tint="#F4F1EC" android:src="@drawable/ic_section_next" />
     </FrameLayout>
-    <com.limelight.piulink.QualityModeBar android:id="@+id/settingsModes" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:layout_marginHorizontal="10dp"
-        android:layout_marginTop="4dp" android:layout_marginBottom="10dp" android:padding="3dp"
-        android:background="@drawable/bg_settings_mode_track" android:orientation="horizontal" />
+    <LinearLayout android:id="@+id/settingsPresetRow" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:gravity="center_vertical" android:paddingHorizontal="10dp">
+        <com.limelight.piulink.QualityModeBar android:id="@+id/settingsModes" android:layout_width="0dp"
+            android:layout_weight="1" android:layout_height="wrap_content" android:padding="3dp"
+            android:background="@drawable/bg_settings_mode_track" android:orientation="horizontal" />
+        <TextView android:id="@+id/settingsPresetHelp" android:layout_width="48dp" android:layout_height="48dp"
+            android:gravity="center" android:text="?" android:textSize="18sp" android:textColor="#FAF8F4"
+            android:focusable="true" android:contentDescription="@string/setting_help_label"
+            android:background="?android:attr/selectableItemBackgroundBorderless" />
+    </LinearLayout>
+    <TextView android:id="@+id/settingsPresetExplanation" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:visibility="gone" android:accessibilityLiveRegion="polite"
+        android:paddingHorizontal="16dp" android:paddingVertical="8dp" android:textSize="14sp"
+        android:textColor="#FAF8F4" android:text="@string/why_list_auto_bitrate_mode" />
 </LinearLayout>

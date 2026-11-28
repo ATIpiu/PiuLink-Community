@@ -49,12 +49,12 @@ void destroyVideoStream(void) {
 
 // UDP Ping proc
 static bool pingInterrupted(void) { return PltIsThreadInterrupted(&udpPingThread); }
-static void sleepForNextPing(void) { PltSleepMsInterruptible(&udpPingThread, 500); }
+static void sleepForNextPing(uint32_t ms) { PltSleepMsInterruptible(&udpPingThread, (int)ms); }
 static void VideoPingThreadProc(void* context) {
     LC_SOCKADDR peer;
     memcpy(&peer, &RemoteAddr, sizeof(peer));
     SET_PORT(&peer, VideoPortNumber);
-    pl_media_ping(rtpSocket, &peer, AddrLen, (const uint8_t*)VideoPingPayload.payload, pingInterrupted, sleepForNextPing);
+    pl_media_ping_timed(rtpSocket, &peer, AddrLen, (const uint8_t*)VideoPingPayload.payload, true, pingInterrupted, sleepForNextPing);
 }
 
 // Receive thread proc

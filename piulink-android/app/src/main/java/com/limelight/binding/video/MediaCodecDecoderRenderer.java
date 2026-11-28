@@ -1357,6 +1357,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         if (lastFrameNumber == 0) {
             activeWindowVideoStats.measurementStartTimestamp = SystemClock.uptimeMillis();
+            LimeLog.info("PiuLink first decode unit receivedMs=" + receiveTimeMs +
+                    " enqueuedMs=" + enqueueTimeMs + " submitMs=" + System.nanoTime() / 1000000L);
         } else if (frameNumber != lastFrameNumber && frameNumber != lastFrameNumber + 1) {
             // We can receive the same "frame" multiple times if it's an IDR frame.
             // In that case, each frame start NALU is submitted independently.

@@ -134,6 +134,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private ControllerHandler controllerHandler;
     private KeyboardTranslator keyboardTranslator;
+    private com.limelight.piulink.KeyboardCustomization keySettings;
+    private final com.limelight.piulink.HeldRemoteKeys keyOwners = new com.limelight.piulink.HeldRemoteKeys();
+    private static final int BOTTOM_KEYS = Integer.MIN_VALUE, RAIL_KEYS = Integer.MIN_VALUE + 1;
     private VirtualController virtualController;
 
     private PreferenceConfiguration prefConfig;
@@ -411,6 +414,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        keySettings = new com.limelight.piulink.KeyboardCustomization(android.preference.PreferenceManager.getDefaultSharedPreferences(this));
         television = UiHelper.isTelevision(this);
 
         UiHelper.setLocale(this);
@@ -1781,24 +1785,29 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private byte getModifierState(KeyEvent event) {
         // Start with the global modifier state to ensure we cover the case
         // detailed in https://github.com/moonlight-stream/moonlight-android/issues/840
-        byte modifier = getModifierState();
-        if (event.isShiftPressed()) {
-            modifier |= KeyboardPacket.MODIFIER_SHIFT;
-        }
-        if (event.isCtrlPressed()) {
-            modifier |= KeyboardPacket.MODIFIER_CTRL;
-        }
-        if (event.isAltPressed()) {
-            modifier |= KeyboardPacket.MODIFIER_ALT;
-        }
-        if (event.isMetaPressed()) {
-            modifier |= KeyboardPacket.MODIFIER_META;
-        }
-        return modifier;
+        byte modifiers = keyOwners.modifiers();
+        int meta = event.getMetaState();
+        if (event.isCtrlPressed()) modifiers |= mappedMeta(meta, KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT, KeyEvent.META_CTRL_LEFT_ON, KeyEvent.META_CTRL_RIGHT_ON);
+        if (event.isShiftPressed()) modifiers |= mappedMeta(meta, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT, KeyEvent.META_SHIFT_LEFT_ON, KeyEvent.META_SHIFT_RIGHT_ON);
+        if (event.isAltPressed()) modifiers |= mappedMeta(meta, KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT, KeyEvent.META_ALT_LEFT_ON, KeyEvent.META_ALT_RIGHT_ON);
+        if (event.isMetaPressed()) modifiers |= mappedMeta(meta, KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT, KeyEvent.META_META_LEFT_ON, KeyEvent.META_META_RIGHT_ON);
+        return modifiers;
     }
 
-    private byte getModifierState() {
-        return (byte) modifierFlags;
+    private byte mappedMeta(int meta, int left, int right, int leftMask, int rightMask) {
+        byte mask = 0;
+        if ((meta & leftMask) != 0 || (meta & (leftMask | rightMask)) == 0)
+            mask |= com.limelight.piulink.KeyboardCustomization.modifier(keySettings.target(left));
+        if ((meta & rightMask) != 0)
+            mask |= com.limelight.piulink.KeyboardCustomization.modifier(keySettings.target(right));
+        return mask;
+    }
+
+    private synchronized void sendOwnedKey(int device, int source, int target, short wire, boolean down, byte flags, KeyEvent event) {
+        byte mod = com.limelight.piulink.KeyboardCustomization.modifier(target);
+        boolean send = down ? keyOwners.press(device, source, wire, mod) : keyOwners.release(device, source, wire);
+        if (send) sendTrackedKeyboardInput(wire, down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP,
+                event == null ? keyOwners.modifiers() : getModifierState(event), flags);
     }
 
     public boolean isInputGrabbed() {
@@ -1825,6 +1834,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             for (java.util.Map.Entry<Short, Byte> key : releases.entrySet())
                 conn.sendKeyboardInput(key.getKey(), KeyboardPacket.KEY_UP, (byte) 0, key.getValue());
         }
+        keyOwners.clear();
         modifierFlags = 0;
     }
 
@@ -2031,7 +2041,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
             // We'll send it as a raw key event if we have a key mapping, otherwise we'll send it
             // as UTF-8 text (if it's a printable character).
-            short translated = keyboardTranslator.translate(event.getKeyCode(), event.getDeviceId());
+            int source = event.getKeyCode();
+            int target = keySettings.target(source);
+            int layoutDevice = target == source ? event.getDeviceId() : -1;
+            short translated = keyboardTranslator.translate(target, layoutDevice);
+            byte flags = target != source || keyboardTranslator.hasNormalizedMapping(source, layoutDevice) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED;
             if (translated == 0) {
                 // Make sure it has a valid Unicode representation and it's not a dead character
                 // (which we don't support). If those are true, we can send it as UTF-8 text.
@@ -2055,20 +2069,19 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // while Alt remains down is what advances the Windows task switcher.
             if (event.getRepeatCount() > 0) {
                 byte modifiers = getModifierState(event);
-                if (event.getKeyCode() == KeyEvent.KEYCODE_TAB &&
+                if (target == KeyEvent.KEYCODE_TAB &&
                         (modifiers & KeyboardPacket.MODIFIER_ALT) != 0 &&
                         conn != null) {
                     sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_UP, modifiers,
-                            keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                            flags);
                     sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_DOWN, modifiers,
-                            keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                            flags);
                 }
                 return true;
             }
 
             if (conn != null) {
-                sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_DOWN, getModifierState(event),
-                        keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                sendOwnedKey(event.getDeviceId(), source, target, translated, true, flags, event);
             }
         }
 
@@ -2126,7 +2139,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 return false;
             }
 
-            short translated = keyboardTranslator.translate(event.getKeyCode(), event.getDeviceId());
+            int source = event.getKeyCode();
+            int target = keySettings.target(source);
+            int layoutDevice = target == source ? event.getDeviceId() : -1;
+            short translated = keyboardTranslator.translate(target, layoutDevice);
+            byte flags = target != source || keyboardTranslator.hasNormalizedMapping(source, layoutDevice) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED;
             if (translated == 0) {
                 // If we sent this event as UTF-8 on key down, also report that it was handled
                 // when we get the key up event for it.
@@ -2135,8 +2152,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
 
             if (conn != null) {
-                sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
-                        keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                sendOwnedKey(event.getDeviceId(), source, target, translated, false, flags, event);
             }
         }
 
@@ -2368,7 +2384,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private void addBottomShortcut(LinearLayout keys, String label, String action) {
         android.widget.Button key = new android.widget.Button(this);
         key.setAllCaps(false);
-        key.setText(label);
+        ShortcutChord configured = keySettings.chord(action);
+        ShortcutChord original = ShortcutChord.forAction(action);
+        boolean changed = configured.getKeyCode() != original.getKeyCode() || configured.getModifiers() != original.getModifiers();
+        key.setText(changed ? com.limelight.piulink.KeyboardCustomization.label(configured) : label);
         key.setTextSize(14);
         key.setTextColor(android.graphics.Color.WHITE);
         key.setSingleLine(true);
@@ -2379,16 +2398,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         key.setBackgroundResource(R.drawable.bg_shortcut_rail_button);
         key.setOnClickListener(v -> {
             if (!canSendRemoteText() || keyboardTranslator == null) return;
-            ShortcutChord chord = ShortcutChord.forAction(action);
+            ShortcutChord chord = keySettings.chord(action);
             short translated = keyboardTranslator.translate(chord.getKeyCode(), -1);
             if (translated == 0 || forwardedKeys.isPressed(translated)) return;
-            byte held = getModifierState();
-            byte extra = (byte)(chord.getModifiers() & ~held);
-            byte combined = (byte)(chord.getModifiers() | held);
-            sendShortcutModifiers(extra, true);
-            sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_DOWN, combined, (byte)0);
-            sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_UP, combined, (byte)0);
-            sendShortcutModifiers(extra, false);
+            sendShortcutModifiers(BOTTOM_KEYS, chord.getModifiers(), true);
+            sendTranslatedShortcutKey(BOTTOM_KEYS, chord.getKeyCode(), KeyboardPacket.KEY_DOWN);
+            sendTranslatedShortcutKey(BOTTOM_KEYS, chord.getKeyCode(), KeyboardPacket.KEY_UP);
+            sendShortcutModifiers(BOTTOM_KEYS, chord.getModifiers(), false);
         });
         LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-2, dpToPixels(48));
         size.setMargins(dpToPixels(2), 0, dpToPixels(2), 0);
@@ -2824,6 +2840,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                                     }
                             : null,
                     false);
+            ShortcutChord custom = keySettings.chord(action), original = ShortcutChord.forAction(action);
+            if (custom != null && (custom.getKeyCode() != original.getKeyCode() || custom.getModifiers() != original.getModifiers())) {
+                String label = com.limelight.piulink.KeyboardCustomization.label(custom);
+                button.setText(label);
+                button.setContentDescription(label);
+            }
             if (!ShortcutRailConfiguration.KEYBOARD.equals(action) &&
                     !ShortcutRailConfiguration.VOICE_INPUT.equals(action)) {
                 button.setOnClickListener(view -> {
@@ -3660,12 +3682,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private int getShortcutRailKeyCode(String action) {
-        ShortcutChord chord = ShortcutChord.forAction(action);
+        ShortcutChord chord = keySettings.chord(action);
         return chord == null ? KeyEvent.KEYCODE_UNKNOWN : chord.getKeyCode();
     }
 
     private byte getShortcutRailModifiers(String action) {
-        ShortcutChord chord = ShortcutChord.forAction(action);
+        ShortcutChord chord = keySettings.chord(action);
         return chord == null ? 0 : chord.getModifiers();
     }
 
@@ -3678,9 +3700,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         byte modifiers = getShortcutRailModifiers(action);
-        sendShortcutModifiers(modifiers, true);
-        if (!sendTranslatedShortcutKey(keyCode, KeyboardPacket.KEY_DOWN, modifiers)) {
-            sendShortcutModifiers(modifiers, false);
+        sendShortcutModifiers(RAIL_KEYS, modifiers, true);
+        if (!sendTranslatedShortcutKey(RAIL_KEYS, keyCode, KeyboardPacket.KEY_DOWN)) {
+            sendShortcutModifiers(RAIL_KEYS, modifiers, false);
             return;
         }
 
@@ -3701,17 +3723,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         if (conn != null && keyboardTranslator != null) {
-            sendTranslatedShortcutKey(activeShortcutRailKeyCode, KeyboardPacket.KEY_UP,
-                    activeShortcutRailModifiers);
-            sendShortcutModifiers(activeShortcutRailModifiers, false);
+            sendTranslatedShortcutKey(RAIL_KEYS, activeShortcutRailKeyCode, KeyboardPacket.KEY_UP);
+            sendShortcutModifiers(RAIL_KEYS, activeShortcutRailModifiers, false);
         }
         activeShortcutRailAction = null;
         activeShortcutRailKeyCode = KeyEvent.KEYCODE_UNKNOWN;
         activeShortcutRailModifiers = 0;
     }
 
-    private void sendShortcutModifiers(byte modifiers, boolean down) {
-        byte state = down ? 0 : modifiers;
+    private void sendShortcutModifiers(int owner, byte modifiers, boolean down) {
         int[] keyCodes = {
                 KeyEvent.KEYCODE_CTRL_LEFT,
                 KeyEvent.KEYCODE_SHIFT_LEFT,
@@ -3728,28 +3748,26 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (down) {
             for (int index = 0; index < keyCodes.length; index++) {
                 if ((modifiers & masks[index]) != 0) {
-                    state |= masks[index];
-                    sendTranslatedShortcutKey(keyCodes[index], KeyboardPacket.KEY_DOWN, state);
+                    sendTranslatedShortcutKey(owner, keyCodes[index], KeyboardPacket.KEY_DOWN);
                 }
             }
         }
         else {
             for (int index = keyCodes.length - 1; index >= 0; index--) {
                 if ((modifiers & masks[index]) != 0) {
-                    state &= ~masks[index];
-                    sendTranslatedShortcutKey(keyCodes[index], KeyboardPacket.KEY_UP, state);
+                    sendTranslatedShortcutKey(owner, keyCodes[index], KeyboardPacket.KEY_UP);
                 }
             }
         }
     }
 
-    private boolean sendTranslatedShortcutKey(int androidKeyCode, byte direction, byte modifiers) {
+    private boolean sendTranslatedShortcutKey(int owner, int androidKeyCode, byte direction) {
         short translated = keyboardTranslator.translate(androidKeyCode, -1);
         if (translated == 0) {
             LimeLog.warning("Unable to map shortcut key: " + androidKeyCode);
             return false;
         }
-        sendTrackedKeyboardInput(translated, direction, modifiers, (byte)0);
+        sendOwnedKey(owner, androidKeyCode, androidKeyCode, translated, direction == KeyboardPacket.KEY_DOWN, (byte)0, null);
         return true;
     }
 
@@ -5283,19 +5301,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void keyboardEvent(boolean buttonDown, short keyCode) {
-        short keyMap = keyboardTranslator.translate(keyCode, -1);
+        int target = keySettings.target(keyCode);
+        short keyMap = keyboardTranslator.translate(target, -1);
         if (keyMap != 0) {
             // handleSpecialKeys() takes the Android keycode
             if (handleSpecialKeys(keyCode, buttonDown)) {
                 return;
             }
 
-            if (buttonDown) {
-                sendTrackedKeyboardInput(keyMap, KeyboardPacket.KEY_DOWN, getModifierState(), (byte)0);
-            }
-            else {
-                sendTrackedKeyboardInput(keyMap, KeyboardPacket.KEY_UP, getModifierState(), (byte)0);
-            }
+            sendOwnedKey(-1, keyCode, target, keyMap, buttonDown, (byte)0, null);
         }
     }
 

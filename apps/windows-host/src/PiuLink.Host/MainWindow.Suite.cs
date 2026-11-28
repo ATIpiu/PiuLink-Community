@@ -67,15 +67,6 @@ public partial class MainWindow : ILocalSettings
         return body;
     }
 
-    private static FrameworkElement TakeFromPanel(FrameworkElement element)
-    {
-        ((Panel)element.Parent).Children.Remove(element);
-        return element;
-    }
-
-    private Expander Fold(string title, HostSymbol symbol, FrameworkElement body) =>
-        new() { Header = title, Tag = symbol, Content = body, Style = (Style)FindResource("HostSection") };
-
     private static StackPanel Stack(params FrameworkElement[] controls)
     {
         var stack = new StackPanel();
@@ -83,31 +74,17 @@ public partial class MainWindow : ILocalSettings
         return stack;
     }
 
-    private void BuildSections()
-    {
-        _sections["Language"] = TakeFromPanel(LanguageSelector);
-        _sections["Access"] = Stack(TakeFromPanel(InviteRow), _inviteOptions, TakeFromPanel(PinRow),
-            TakeFromPanel(BrowserRow), _browserOptions, PairedDevicesSection());
-        _sections["Screen"] = Stack(TakeBody(DisplaysPage), Fold("虚拟显示器", HostSymbol.VirtualDisplay, TakeBody(VirtualDisplayPage)));
-        _sections["Network"] = Stack(TakeBody(WakeOnLanPage), Fold("专用网络", HostSymbol.PrivateNetwork, TakeBody(NetworkPage)));
-        _sections["Service"] = Stack(TakeBody(DiagnosticsPage), _serviceLogs, Fold("本机连接状态", HostSymbol.Overview, TakeBody(OverviewPage)),
-            Fold("远程服务", HostSymbol.Services, TakeBody(SunshinePage)), Fold("其他本机设置", HostSymbol.Configuration, TakeBody(AdvancedSettingsPage)));
-    }
-
-    private Expander PairedDevicesSection()
+    private FrameworkElement PairedDevicesSection()
     {
         var devices = new System.Windows.Controls.ComboBox { MinWidth = 160, DisplayMemberPath = "Name" };
         var remove = new Button { Content = "移除配对", Margin = new Thickness(8, 0, 0, 0), IsEnabled = false };
         var refresh = new Button { Content = "刷新", Margin = new Thickness(8, 0, 0, 0) };
-        var row = new WrapPanel();
-        row.Children.Add(devices);
-        row.Children.Add(refresh);
-        row.Children.Add(remove);
+
         var status = new TextBlock { Margin = new Thickness(0, 6, 0, 0) };
-        var section = Fold("已配对设备", HostSymbol.Shield, Stack(row, status));
+        var section = Stack(Heading("已配对设备"), Row("设备", devices, status), Row("管理配对", Buttons(refresh, remove)));
         async Task Load()
         {
-            row.IsEnabled = false;
+            section.IsEnabled = false;
             try {
                 if (_sunshineCredential is not { } auth) { status.Text = "本机服务尚未就绪。"; return; }
                 var paired = await _sunshineApi.GetPairedDevicesAsync(auth.Username, auth.Secret);
@@ -115,19 +92,19 @@ public partial class MainWindow : ILocalSettings
                 status.Text = $"已配对 {paired.Count} 台设备";
             }
             catch (Exception ex) { status.Text = ex.Message; }
-            finally { row.IsEnabled = true; }
+            finally { section.IsEnabled = true; }
         }
-        section.Expanded += async (_, _) => await Load();
-        refresh.Click += async (_, _) => await Load();
+        section.IsVisibleChanged +=  async (_, _) => { if (section.IsVisible) await Load(); };
+        refresh.Click += async (_, _) => { if (section.IsVisible) await Load(); };
         devices.SelectionChanged += (_, _) => remove.IsEnabled = devices.SelectedItem != null;
         remove.Click += async (_, _) => {
             if (devices.SelectedItem is not SunshineApiClient.PairedDevice selected || _sunshineCredential is not { } auth) return;
             if (System.Windows.MessageBox.Show(InteractionWindow, $"移除“{selected.Name}”后，需要重新配对才能连接。",
                 "移除配对", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
-            row.IsEnabled = false;
+            section.IsEnabled = false;
             try { await _sunshineApi.RevokePairingAsync(selected.Id, auth.Username, auth.Secret); await Load(); }
             catch (Exception ex) { status.Text = ex.Message; }
-            finally { row.IsEnabled = true; }
+            finally { section.IsEnabled = true; }
         };
         return section;
     }

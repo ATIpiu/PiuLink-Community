@@ -71,7 +71,7 @@
           <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0" Padding="1,4" MinHeight="39">
             <Grid>
               <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-              <TextBlock Text="{TemplateBinding Header}" FontSize="14" Margin="0,0,12,0" VerticalAlignment="Center" TextWrapping="Wrap"/>
+              <art:SettingLabel Title="{TemplateBinding Header}" Explanation="{TemplateBinding Tag}" Margin="0,0,10,0" VerticalAlignment="Center"/>
               <ContentPresenter Grid.Column="1" ContentSource="Content" VerticalAlignment="Center"/>
             </Grid>
           </Border>
@@ -210,7 +210,7 @@
 <ContentControl x:Name="LocalSettingsBody" HorizontalContentAlignment="Stretch" Visibility="Collapsed"/>
 <TextBlock x:Name="LocalSettingsHint" TextWrapping="Wrap" Visibility="Collapsed"/>
 <StackPanel x:Name="DeviceSettings">
-  <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="当前设备">
+  <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="当前设备" Tag="这里只改所选电脑的连接偏好。家里的电脑和办公室的电脑可以用不同设置。">
     <ComboBox x:Name="SettingsDevice" ItemsSource="{Binding Hosts}" DisplayMemberPath="Name" SelectedItem="{Binding SelectedItem, ElementName=HostsList, Mode=TwoWay}" MinHeight="32" Width="150" AutomationProperties.Name="当前设备"/>
   </HeaderedContentControl>
   <TextBlock x:Name="SelectDeviceHint" Text="先在远程控制页添加一台电脑。" Margin="0,8"/>
@@ -221,7 +221,7 @@
         <Grid.ColumnDefinitions><ColumnDefinition x:Name="VideoColumn" Width="115"/><ColumnDefinition/></Grid.ColumnDefinitions>
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <TextBlock x:Name="VideoTitle" Text="画面" FontSize="16" FontWeight="SemiBold" Margin="0,8,12,3" VerticalAlignment="Top"/>
-        <StackPanel x:Name="VideoRows" Grid.Column="1"><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="清晰度">
+        <StackPanel x:Name="VideoRows" Grid.Column="1"><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="清晰度" Tag="分辨率越高，小字越清楚，也更占网络。画面经常卡住时可以先调低一档。">
             <Grid><ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="清晰度" x:Name="ResolutionCombo" SelectedIndex="0">
               <ComboBoxItem Content="省流量 · 720p" Tag="1280x720"/>
               <ComboBoxItem Content="清晰 · 1080p" Tag="1920x1080"/>
@@ -229,7 +229,7 @@
               <ComboBoxItem Content="超清 · 4K" Tag="3840x2160"/>
             </ComboBox>
           <ListBox x:Name="ResolutionSegments" Style="{StaticResource SegmentBar}" IsEnabled="{Binding IsEnabled, ElementName=ResolutionCombo}" SelectionChanged="ModeSegment_Changed" AutomationProperties.Name="清晰度档位"/></Grid>
-          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="流畅度">
+          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="流畅度" Tag="每秒显示的画面越多，移动鼠标和玩游戏越顺。网络或设备跟不上时，降低一档通常更稳。">
             <Grid><ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="流畅度" x:Name="FpsCombo" SelectedIndex="1">
               <ComboBoxItem Content="30 张" Tag="30"/>
               <ComboBoxItem Content="60 张" Tag="60"/>
@@ -244,30 +244,30 @@
         <Grid.ColumnDefinitions><ColumnDefinition x:Name="AudioColumn" Width="115"/><ColumnDefinition/></Grid.ColumnDefinitions>
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <TextBlock x:Name="AudioTitle" Text="声音" FontSize="16" FontWeight="SemiBold" Margin="0,8,12,3" VerticalAlignment="Top"/>
-        <StackPanel x:Name="AudioRows" Grid.Column="1"><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="声音效果">
+        <StackPanel x:Name="AudioRows" Grid.Column="1"><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="声音效果" Tag="按耳机或音箱选择声道。普通耳机选立体声即可，多声道还需要播放设备支持。">
             <ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="声音效果" x:Name="AudioConfigCombo" SelectedIndex="0">
               <ComboBoxItem Content="立体声" Tag="stereo"/>
               <ComboBoxItem Content="5.1 环绕声" Tag="5.1-surround"/>
               <ComboBoxItem Content="7.1 环绕声" Tag="7.1-surround"/>
             </ComboBox>
-          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="对方电脑也播放声音">
+          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="对方电脑也播放声音" Tag="打开后，对方电脑旁边的人也能听到声音。需要安静使用时可以关闭。">
             <CheckBox x:Name="PlayAudioOnHostCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="对方电脑也播放声音" ToolTip="对方电脑也播放声音"/>
-          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="切到其他窗口时静音">
+          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="切到其他窗口时静音" Tag="离开远控窗口时暂停在这台电脑上播放远端声音，切回来继续听。">
             <CheckBox x:Name="MuteOnFocusLossCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="切到其他窗口时静音" ToolTip="切到其他窗口时静音"/>
           </HeaderedContentControl></StackPanel>
       </Grid></Border>
 <Button x:Name="ApplySettingsButton" Content="应用并重连" Style="{StaticResource PrimaryButtonStyle}" Click="ApplyAndReconnect_Click" Visibility="Collapsed"/>
       <Expander x:Name="DisplayOptions" Background="Transparent" BorderBrush="Transparent" Header="显示器与桌面" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Displays}" Margin="0,12,0,0">
         <StackPanel Margin="15,3,15,9">
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="使用哪块屏幕">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="使用哪块屏幕" Tag="决定连上后看到哪个桌面。选虚拟屏可使用单独的远程工作区。">
             <ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="使用哪块屏幕" x:Name="HostDisplayCombo"/>
           </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="文字与图标大小">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="文字与图标大小" Tag="调整对方 Windows 桌面的缩放。字太小时可以调大，可用档位取决于所选屏幕。">
             <ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="文字与图标大小" x:Name="DisplayScaleCombo" SelectedIndex="0">
               <ComboBoxItem Content="保持 Windows 当前设置" Tag="0"/>
             </ComboBox>
           </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="将窗口集中到这块屏幕">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="将窗口集中到这块屏幕" Tag="把对方电脑上打开的窗口移到你正在看的屏幕，方便找回跑到另一块屏幕的应用。">
             <CheckBox x:Name="GatherWindowsCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="将窗口集中到这块屏幕" ToolTip="将窗口集中到这块屏幕"/>
           </HeaderedContentControl>
           <TextBlock x:Name="DisplayCapabilityHint" Text="连接对方电脑后会显示可用屏幕和限制。" Style="{StaticResource SettingsHint}"/>
@@ -277,14 +277,14 @@
       </Expander>
       <Expander x:Name="MorePictureOptions" Background="Transparent" BorderBrush="Transparent" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Configuration}" Header="网络与更多画面选项" Margin="0,8,0,0">
         <StackPanel Margin="15,3,15,9">
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="窗口模式">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="窗口模式" Tag="选择远程画面占满整个屏幕，还是显示在一个可以移动的窗口里。">
             <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="窗口模式" x:Name="DisplayModeCombo" SelectedIndex="0">
               <ComboBoxItem Content="全屏" Tag="fullscreen"/>
               <ComboBoxItem Content="无边框窗口" Tag="borderless"/>
               <ComboBoxItem Content="窗口" Tag="windowed"/>
             </ComboBox>
           </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="画面传输方式">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="画面传输方式" Tag="决定两台设备怎样压缩和还原画面。自动选择适合大多数设备；改手动选项需要双方支持。">
             <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="画面传输方式" x:Name="CodecCombo" SelectedIndex="0">
               <ComboBoxItem Content="自动（推荐）" Tag="auto"/>
               <ComboBoxItem Content="兼容较旧的设备" Tag="H.264"/>
@@ -293,11 +293,11 @@
             </ComboBox>
           </HeaderedContentControl>
           <TextBlock x:Name="CodecPolicyText" Text="自动选择会根据网络、分辨率和硬件能力决定。" Style="{StaticResource SettingsHint}" Margin="1,5,0,0"/>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="自动选择网络用量">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="自动选择网络用量" Tag="按当前画面设置自动决定用多少带宽。关闭后可以手动限制网速用量。">
             <CheckBox x:Name="AutoBitrateCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="自动选择网络用量"/>
           </HeaderedContentControl>
           <TextBlock x:Name="AutoBitrateHintText" Text="按当前画质和网络选择，连接后保持不变。" Foreground="{DynamicResource MutedBrush}" FontSize="11" TextWrapping="Wrap" Margin="18,3,0,0"/>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="网络用量">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="网络用量" Tag="调高能减少快速运动时的模糊，也更占带宽。卡顿或使用手机流量时可以调低。">
             <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="网络用量" x:Name="BitrateCombo" SelectedIndex="1">
               <ComboBoxItem Content="10 Mbps" Tag="10000"/>
               <ComboBoxItem Content="20 Mbps" Tag="20000"/>
@@ -306,23 +306,23 @@
             </ComboBox>
           </HeaderedContentControl>
           <CheckBox x:Name="ContentAdaptiveCheckBox" Content="内容自适应压缩" IsChecked="False" Visibility="Collapsed" Margin="0,9,0,0" FontSize="12"/>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="高动态范围画面（HDR）">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="高动态范围画面（HDR）" Tag="两端设备都支持时，明暗细节会更丰富。颜色异常或发灰时可关闭再连接。">
             <CheckBox x:Name="HdrCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="高动态范围画面（HDR）"/>
           </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="让彩色文字更清晰">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="让彩色文字更清晰" Tag="减少小字和细彩线周围的色边，适合看文档或代码，也可能增加带宽和解码负担。">
             <CheckBox x:Name="Yuv444CheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="让彩色文字更清晰"/>
           </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="色彩范围">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="色彩范围" Tag="让发送和播放画面时使用的明暗范围一致。黑色发灰或暗部看不清时可以检查这一项。">
             <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="色彩范围" x:Name="ColorRangeCombo" SelectedIndex="0">
               <ComboBoxItem Content="自动（推荐）" Tag="auto"/>
               <ComboBoxItem Content="视频常用范围" Tag="limited"/>
               <ComboBoxItem Content="黑色偏灰时试用" Tag="full"/>
             </ComboBox>
           </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="减少画面撕裂">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="减少画面撕裂" Tag="让画面跟屏幕刷新同步，快速移动时较少出现横向裂纹，操作反馈可能稍晚。">
             <CheckBox x:Name="VsyncCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="减少画面撕裂"/>
           </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="减少画面抖动">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="减少画面抖动" Tag="让画面以更均匀的节奏显示。拖动或转动视角忽快忽慢时可以试试。">
             <CheckBox x:Name="FramePacingCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="减少画面抖动"/>
           </HeaderedContentControl>
         </StackPanel>
@@ -330,30 +330,30 @@
     </StackPanel>
     <StackPanel x:Name="InputGroup">
       <TextBlock Text="键盘与鼠标" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
-      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="系统快捷键">
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="系统快捷键" Tag="决定 Alt+Tab 等组合键是切换本机窗口，还是操作远端电脑。">
         <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="系统快捷键" x:Name="CaptureSystemKeysCombo" SelectedIndex="1">
           <ComboBoxItem Content="留在这台电脑" Tag="never"/>
           <ComboBoxItem Content="全屏时发送给对方" Tag="fullscreen"/>
           <ComboBoxItem Content="总是发送给对方" Tag="always"/>
         </ComboBox>
       </HeaderedContentControl>
-      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="为桌面操作优化鼠标">
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="为桌面操作优化鼠标" Tag="让鼠标更适合点击窗口和文字。需要连续转动视角的游戏可切换回游戏用的鼠标方式。">
         <CheckBox x:Name="DesktopMouseCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="为桌面操作优化鼠标"/>
       </HeaderedContentControl>
       <TextBlock Text="手柄" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
-      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="允许多个手柄">
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="允许多个手柄" Tag="多人同玩时，把多个手柄分别交给远端游戏识别。">
         <CheckBox x:Name="MultiControllerCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="允许多个手柄"/>
       </HeaderedContentControl>
-      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="切到其他窗口时仍能使用手柄">
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="切到其他窗口时仍能使用手柄" Tag="离开远控窗口后，手柄仍能操作远端游戏。想避免误操作时关闭。">
         <CheckBox x:Name="BackgroundGamepadCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="切到其他窗口时仍能使用手柄"/>
       </HeaderedContentControl>
-      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="交换 A/B 与 X/Y 键">
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="交换 A/B 与 X/Y 键" Tag="对调手柄上两组面键的作用，方便按自己熟悉的布局玩。">
         <CheckBox x:Name="SwapGamepadFaceButtonsCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="交换 A/B 与 X/Y 键"/>
       </HeaderedContentControl>
-      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="在画面上显示手柄">
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="在画面上显示手柄" Tag="在远程画面上显示可以点击的虚拟手柄，适合没有实体手柄时使用。">
         <CheckBox x:Name="VirtualGamepadEnabledCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="在画面上显示手柄"/>
       </HeaderedContentControl>
-      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="忽略摇杆的轻微偏移">
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="忽略摇杆的轻微偏移" Tag="松手后角色仍然移动时可以调大；调得越大，摇杆需要推得越远才会响应。">
         <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="忽略摇杆的轻微偏移" x:Name="GamepadDeadzoneCombo" SelectedIndex="2">
           <ComboBoxItem Content="0%（关闭）" Tag="0"/>
           <ComboBoxItem Content="3%（轻微）" Tag="3"/>
@@ -368,17 +368,17 @@
   </StackPanel>
 </StackPanel>
 <StackPanel x:Name="AppearanceGroup" Visibility="Collapsed">
-  <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="颜色模式">
+  <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="颜色模式" Tag="选择白天或夜间配色，也可以跟随 Windows。远端桌面的颜色不受这个选项影响。">
     <ComboBox x:Name="ThemeChoice" Width="150" MinHeight="32" AutomationProperties.Name="颜色模式" SelectionChanged="AppearanceChoice_Changed">
       <ComboBoxItem Tag="System" Content="跟随系统"/><ComboBoxItem Tag="Day" Content="日间"/><ComboBoxItem Tag="Night" Content="夜间"/>
     </ComboBox>
   </HeaderedContentControl>
-  <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="设置页布局">
+  <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="设置页布局" Tag="选择通过下拉列表还是直接点选档位。连接参数仍按你选好的值使用。">
     <ComboBox x:Name="LayoutChoice" Width="150" MinHeight="32" AutomationProperties.Name="设置页布局" SelectionChanged="AppearanceChoice_Changed">
       <ComboBoxItem Tag="A" Content="分组列表（A）"/><ComboBoxItem Tag="B" Content="直接选档（B）"/>
     </ComboBox>
   </HeaderedContentControl>
-  <HeaderedContentControl x:Name="LanguageRow" Style="{StaticResource PreferenceRow}" Header="本机服务语言" Visibility="Collapsed">
+  <HeaderedContentControl x:Name="LanguageRow" Style="{StaticResource PreferenceRow}" Header="本机服务语言" Tag="切换这台电脑接收远程连接时显示的状态文字。对方电脑上的应用仍使用各自的语言。" Visibility="Collapsed">
     <ContentControl x:Name="LocalLanguageBody" Width="150"/>
   </HeaderedContentControl>
   <TextBlock x:Name="AppearanceError" TextWrapping="Wrap" Foreground="{DynamicResource ErrorBrush}"/>
@@ -387,7 +387,7 @@
 <Border Style="{StaticResource CardStyle}"><StackPanel><TextBlock Text="PiuLink Windows" FontSize="18" FontWeight="SemiBold"/><WrapPanel Margin="0,12,0,0"><Button x:Name="UpdateButton" Content="检查更新" Click="CheckForUpdate_Click" Margin="0,0,8,0"/><Button Content="查看运行记录" Click="ViewLogs_Click"/></WrapPanel><TextBlock x:Name="UpdateMessage" TextWrapping="Wrap" Margin="0,6,0,0"/></StackPanel></Border>
 <Expander Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Diagnostics}" Header="连接遇到问题？" Margin="0,14"><StackPanel Margin="10">
 <TextBlock Text="连接详情" Style="{StaticResource SettingsSectionTitle}" Margin="0,18,0,0" />
-                  <CheckBox x:Name="PerformanceOverlayCheckBox" Content="在串流画面显示性能数据（调试）" IsChecked="True" Margin="0,10,0,0" FontSize="12" />
+                  <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="显示实时性能" Tag="在远程画面上显示帧率和网络数据。感觉卡顿时可以打开，用完可以关闭。"><CheckBox x:Name="PerformanceOverlayCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="显示实时性能" IsChecked="True"/></HeaderedContentControl>
                   <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="11" Padding="11" Margin="0,10,0,0">
                     <StackPanel>
                       <TextBlock Text="实时性能" FontWeight="SemiBold" FontSize="12" />

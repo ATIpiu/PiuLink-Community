@@ -180,6 +180,10 @@
             android:title="@string/auto_input_title"
             android:summary="@string/auto_input_summary"
             android:defaultValue="true" />
+        <com.limelight.piulink.StreamKeysPreference android:key="edit_shortcut_rail_mapping"
+            android:title="@string/edit_key_mapping" android:summary="@string/edit_key_mapping_help"/>
+        <com.limelight.piulink.StreamKeysPreference android:key="edit_shortcut_rail_chords"
+            android:title="@string/edit_shortcuts" android:summary="@string/edit_shortcuts_help"/>
         <com.limelight.preferences.TvListPreference
             android:key="bottom_shortcut_mode"
             android:title="@string/bottom_shortcut_bar"

@@ -1224,9 +1224,9 @@ public partial class MainWindow : Window
         var border = new Border
         {
             BorderBrush = ResourceBrush("DividerBrush"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(14),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            CornerRadius = new CornerRadius(0),
+            Padding = new Thickness(0, 6, 0, 6),
             Margin = new Thickness(0, 0, 0, 8)
         };
         var grid = new Grid();
@@ -3858,7 +3858,7 @@ public partial class MainWindow : Window
 
     private void OpenTailscale_Click(object sender, RoutedEventArgs e)
     {
-        if (_desktop != null) { OpenIntegrated("Network"); Reveal(NetworkSetupSection); return; }
+        if (_desktop != null) { OpenIntegrated("Network"); Reveal(TailscaleGuideStatusText); return; }
         NetworkNavButton.IsChecked = true;
     }
 
