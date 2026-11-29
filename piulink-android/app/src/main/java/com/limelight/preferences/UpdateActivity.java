@@ -25,8 +25,10 @@ public class UpdateActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        com.limelight.utils.UiHelper.setLocale(this);
         setTitle(R.string.check_for_update);
         setContentView(R.layout.activity_update);
+        com.limelight.utils.UiHelper.notifyNewRootView(this);
         findViewById(R.id.addPcBackButton).setOnClickListener(v -> finish());
         ((TextView)findViewById(R.id.installedVersion)).setText(getString(R.string.update_installed_version, BuildConfig.VERSION_NAME));
         status = findViewById(R.id.updateStatus);
