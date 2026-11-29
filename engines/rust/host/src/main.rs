@@ -1,0 +1,198 @@
+mod enrollment;
+mod identity;
+#[path = "../../integration/sunshine/pairing.rs"]
+mod pairing;
+
+use anyhow::{ensure, Context, Result};
+use enrollment::{Enrollment, Query};
+use identity::Identity;
+use rustls::{ServerConnection, StreamOwned};
+use std::{
+    env,
+    io::{self, BufRead, Read, Write},
+    net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+struct Host {
+    identity: Identity,
+    enrollment: Enrollment,
+    name: String,
+    port: u16,
+    connections: AtomicUsize,
+}
+
+impl Host {
+    fn server_info(&self, paired: bool) -> String {
+        format!(
+            concat!(
+            "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
+            "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
+            "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
+            "<LocalIP>127.0.0.1</LocalIP><mac>00:00:00:00:00:00</mac>",
+            "<PairStatus>{}</PairStatus><currentgame>0</currentgame>",
+            "<state>SUNSHINE_SERVER_FREE</state><ServerCodecModeSupport>1</ServerCodecModeSupport>",
+            "<MaxLumaPixelsHEVC>0</MaxLumaPixelsHEVC>"
+        ),
+            escape(&self.name),
+            escape(&self.identity.id),
+            self.port - 5,
+            self.port,
+            u8::from(paired)
+        )
+    }
+
+    fn request(
+        &self,
+        stream: &mut (impl Read + Write),
+        ip: IpAddr,
+        authenticated: bool,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut header = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 2048];
+        while !header.windows(4).any(|s| s == b"\r\n\r\n") {
+            ensure!(
+                Instant::now() < deadline && header.len() < 16384,
+                "request header exceeded limit"
+            );
+            let n = stream.read(&mut chunk)?;
+            ensure!(n > 0, "connection closed");
+            header.extend_from_slice(&chunk[..n]);
+        }
+        let mut fields = [httparse::EMPTY_HEADER; 48];
+        let mut req = httparse::Request::new(&mut fields);
+        ensure!(
+            req.parse(&header)?.is_complete() && req.method == Some("GET"),
+            "expected GET"
+        );
+        let target = req.path.context("missing request target")?;
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let mut q = Query::new();
+        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+            ensure!(
+                q.insert(key.to_ascii_lowercase(), value.into_owned())
+                    .is_none(),
+                "duplicate parameter"
+            );
+        }
+        let (code, body) = match path {
+            "/serverinfo" => (200, self.server_info(authenticated && q.contains_key("uniqueid"))),
+            "/pair" if !authenticated => match self.enrollment.handle(&self.identity, ip, &q) {
+                Ok((tag,value)) => {
+                    let mut xml = String::from("<paired>1</paired>");
+                    if !tag.is_empty() { xml.push_str(&format!("<{tag}>{value}</{tag}>")); }
+                    (200,xml)
+                }
+                Err(_) => (400,String::from("<paired>0</paired>")),
+            },
+            "/pair" if authenticated && q.get("phrase").map(String::as_str)==Some("pairchallenge") => (200,"<paired>1</paired>".into()),
+            // Protocol ID of the standard Desktop entry with its default image.
+            "/applist" if authenticated => (200, "<App><AppTitle>Desktop</AppTitle><ID>958645192</ID><IsHdrSupported>0</IsHdrSupported></App>".into()),
+            "/applist"|"/launch"|"/resume"|"/cancel" if !authenticated => (403,String::new()),
+            "/launch"|"/resume" => (503,String::new()),
+            _ => (404,String::new()),
+        };
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"{code}\">{body}</root>"
+        );
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",xml.len(),xml)?;
+        stream.flush()?;
+        Ok(())
+    }
+
+    fn serve(&self, mut socket: TcpStream, secure: bool) -> Result<()> {
+        let ip = socket.peer_addr()?.ip();
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        if !secure {
+            return self.request(&mut socket, ip, false);
+        }
+        let (tls, paired) = self.identity.tls()?;
+        let mut conn = ServerConnection::new(tls)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while conn.is_handshaking() {
+            ensure!(Instant::now() < deadline, "TLS handshake timed out");
+            conn.complete_io(&mut socket)?;
+        }
+        let peer = conn
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .context("missing client certificate")?;
+        ensure!(paired.contains(peer), "client certificate is not paired");
+        let mut tls_stream = StreamOwned::new(conn, socket);
+        self.request(&mut tls_stream, ip, true)?;
+        tls_stream.conn.send_close_notify();
+        tls_stream.flush()?;
+        Ok(())
+    }
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()> {
+    for socket in listener.incoming() {
+        let socket = socket?;
+        if host.connections.fetch_add(1, Ordering::Relaxed) >= 32 {
+            host.connections.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
+        let host = host.clone();
+        thread::spawn(move || {
+            if let Err(error) = host.serve(socket, secure) {
+                eprintln!("Host connection closed: {error}");
+            }
+            host.connections.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().collect();
+    ensure!(
+        args.len() == 4,
+        "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME"
+    );
+    let port = args[2].parse::<u16>()?;
+    ensure!(port > 5, "invalid base port");
+    let host = Arc::new(Host {
+        identity: Identity::open(Path::new(&args[1]))?,
+        enrollment: Enrollment::default(),
+        name: args[3].clone(),
+        port,
+        connections: AtomicUsize::new(0),
+    });
+    let http = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let https = TcpListener::bind((Ipv4Addr::LOCALHOST, port - 5))?;
+    let admin = host.clone();
+    thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let mut line = Zeroizing::new(String::new());
+            if !matches!(input.read_line(&mut line),Ok(n) if n>0) {
+                break;
+            }
+            if let Some((nonce, pin)) = line.trim().split_once(' ') {
+                if admin.enrollment.approve(nonce, pin).is_err() {
+                    eprintln!("No matching pending PIN request");
+                }
+            }
+        }
+    });
+    let secure = host.clone();
+    thread::spawn(move || listen(secure, https, true));
+    println!("PiuLink Rust Host listening on loopback at {port}");
+    Ok(listen(host, http, false)?)
+}

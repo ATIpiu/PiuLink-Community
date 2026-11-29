@@ -1,0 +1,172 @@
+use anyhow::{bail, ensure, Context, Result};
+use fs2::FileExt;
+use rsa::pkcs1::DecodeRsaPrivateKey;
+use rsa::pkcs8::DecodePrivateKey;
+use rsa::RsaPrivateKey;
+use rustls::pki_types::CertificateDer;
+use rustls::{server::WebPkiClientVerifier, RootCertStore, ServerConfig};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+use x509_parser::parse_x509_certificate;
+use zeroize::Zeroizing;
+
+pub fn certificate(pem: &[u8]) -> Result<CertificateDer<'static>> {
+    let certs = rustls_pemfile::certs(&mut &pem[..]).collect::<std::io::Result<Vec<_>>>()?;
+    ensure!(certs.len() == 1, "expected one certificate");
+    Ok(certs.into_iter().next().unwrap())
+}
+
+pub struct Identity {
+    pub public_pem: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub signing_key: RsaPrivateKey,
+    key_pem: Zeroizing<Vec<u8>>,
+    path: PathBuf,
+    pub id: String,
+    _lock: fs::File,
+}
+
+impl Identity {
+    pub fn open(dir: &Path) -> Result<Self> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("stream-host.lock"))?;
+        lock.try_lock_exclusive()
+            .context("another Rust Host owns this profile")?;
+        let public_pem = fs::read(dir.join("host.pem"))?;
+        let cert = certificate(&public_pem)?;
+        let (_, x509) = parse_x509_certificate(cert.as_ref())
+            .map_err(|_| anyhow::anyhow!("invalid Host certificate"))?;
+        let key_pem = Zeroizing::new(fs::read(dir.join("host-key.pem"))?);
+        let key_text = std::str::from_utf8(&key_pem)?;
+        let signing_key = RsaPrivateKey::from_pkcs8_pem(key_text)
+            .or_else(|_| RsaPrivateKey::from_pkcs1_pem(key_text))?;
+        let tls_key =
+            rustls_pemfile::private_key(&mut &key_pem[..])?.context("missing private key")?;
+        rustls::sign::CertifiedKey::from_der(
+            vec![cert.clone()],
+            tls_key,
+            &rustls::crypto::ring::default_provider(),
+        )
+        .context("Host certificate and key must match")?;
+        let path = dir.join("state.json");
+        if !path.try_exists()? {
+            save(
+                &path,
+                &json!({"root":{"uniqueid":Uuid::new_v4().to_string(), "named_devices":[]}}),
+            )?;
+        }
+        let state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let id = state
+            .pointer("/root/uniqueid")
+            .and_then(Value::as_str)
+            .context("invalid Host identity")?
+            .to_owned();
+        Ok(Self {
+            public_pem,
+            signature: x509.signature_value.data.to_vec(),
+            signing_key,
+            key_pem,
+            path,
+            id,
+            _lock: lock,
+        })
+    }
+
+    pub fn authorize(&self, pem: &str) -> Result<()> {
+        let der = certificate(pem.as_bytes())?;
+        let mut state: Value = serde_json::from_slice(&fs::read(&self.path)?)?;
+        let devices = &mut state["root"]["named_devices"];
+        if devices.is_null() || devices.as_str() == Some("") {
+            *devices = json!([]);
+        }
+        let list = devices.as_array_mut().context("invalid device list")?;
+        for d in list.iter() {
+            if certificate(
+                d["cert"]
+                    .as_str()
+                    .context("invalid stored certificate")?
+                    .as_bytes(),
+            )? == der
+            {
+                ensure!(enabled(d), "device is disabled");
+                return Ok(());
+            }
+        }
+        list.push(json!({"uuid":Uuid::new_v4().to_string(),"name":"Paired client","cert":pem,"enabled":true}));
+        save(&self.path, &state)
+    }
+
+    pub fn tls(&self) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
+        let state: Value = serde_json::from_slice(&fs::read(&self.path)?)?;
+        let mut trusted = Vec::new();
+        let mut disabled = Vec::new();
+        for d in state["root"]["named_devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let der = certificate(
+                d["cert"]
+                    .as_str()
+                    .context("invalid stored certificate")?
+                    .as_bytes(),
+            )?;
+            if enabled(d) {
+                trusted.push(der);
+            } else {
+                disabled.push(der);
+            }
+        }
+        for d in state["root"]["devices"].as_array().into_iter().flatten() {
+            for pem in d["certs"].as_array().context("invalid legacy device")? {
+                trusted.push(certificate(
+                    pem.as_str()
+                        .context("invalid legacy certificate")?
+                        .as_bytes(),
+                )?);
+            }
+        }
+        trusted.retain(|d| !disabled.contains(d));
+        if trusted.is_empty() {
+            bail!("no authorized clients");
+        }
+        let mut roots = RootCertStore::empty();
+        for cert in &trusted {
+            roots.add(cert.clone())?;
+        }
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+        let key = rustls_pemfile::private_key(&mut &self.key_pem[..])?.context("missing key")?;
+        let tls = ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![certificate(&self.public_pem)?], key)?;
+        Ok((Arc::new(tls), trusted))
+    }
+}
+
+fn enabled(d: &Value) -> bool {
+    match d.get("enabled") {
+        None | Some(Value::Bool(true)) => true,
+        Some(Value::String(value)) => value == "true" || value == "1",
+        _ => false,
+    }
+}
+
+fn save(path: &Path, value: &Value) -> Result<()> {
+    let mut file = NamedTempFile::new_in(path.parent().context("missing profile directory")?)?;
+    serde_json::to_writer_pretty(&mut file, value)?;
+    file.flush()?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
