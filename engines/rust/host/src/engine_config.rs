@@ -69,3 +69,18 @@ pub fn stream_audio(config: &str) -> bool {
         matches!(value.as_str(), "true" | "yes" | "enable" | "enabled" | "on") || value.contains('1')
     })
 }
+
+#[derive(Clone, Default)]
+pub struct AudioSinks {
+    pub physical: Option<String>,
+    pub virtual_sink: Option<String>,
+}
+
+impl AudioSinks {
+    pub fn read(config: &str) -> Self {
+        Self {
+            physical: option(config, "audio_sink"),
+            virtual_sink: option(config, "virtual_sink"),
+        }
+    }
+}

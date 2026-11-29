@@ -2,6 +2,7 @@ use crate::{
     app_catalog::Application, app_lifecycle::ApplicationSession, enrollment::Query, media,
     rtsp_record,
 };
+use crate::{audio_route::Route, engine_config::AudioSinks};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
@@ -28,7 +29,7 @@ pub struct Sessions {
     rtsp: TcpListener,
     bind: IpAddr,
     base: u16,
-    stream_audio: bool,
+    audio_sinks: Option<AudioSinks>,
 }
 pub struct Launch(std::sync::mpsc::Receiver<Result<u16>>);
 impl Launch {
@@ -41,17 +42,28 @@ impl Launch {
 struct Registry {
     active: Option<Active>,
     application: Option<Arc<ApplicationSession>>,
+    local_playback: bool,
     used_keys: std::collections::HashSet<[u8; 32]>,
 }
 
+fn playback_mode(request: Option<&str>, retained: Option<bool>) -> Result<bool> {
+    match request {
+        Some(value) => Ok(value
+            .parse::<i32>()
+            .context("invalid local audio play mode")?
+            != 0),
+        None => Ok(retained.unwrap_or(false)),
+    }
+}
+
 impl Sessions {
-    pub fn new(bind: IpAddr, base: u16, stream_audio: bool) -> Result<Self> {
+    pub fn new(bind: IpAddr, base: u16, audio_sinks: Option<AudioSinks>) -> Result<Self> {
         Ok(Self {
             registry: Mutex::default(),
             rtsp: TcpListener::bind((bind, base.checked_add(21).context("invalid RTSP port")?))?,
             bind,
             base,
-            stream_audio,
+            audio_sinks,
         })
     }
 
@@ -124,7 +136,14 @@ impl Sessions {
         let port = listener.local_addr()?.port();
         let mut transport = Transport::new(self.bind, Some(self.base))?;
         transport.output = output;
-        transport.stream_audio = self.stream_audio;
+        let local_playback = playback_mode(
+            q.get("localaudioplaymode").map(String::as_str),
+            launch.is_none().then_some(registry.local_playback),
+        )?;
+        transport.audio_route = self.audio_sinks.clone().map(|sinks| Route {
+            sinks,
+            local_playback,
+        });
         transport.requested_mode = q.get("mode").cloned();
         transport.surround = q
             .get("surroundparams")
@@ -145,6 +164,7 @@ impl Sessions {
         } else if let Some(app) = &retained {
             app.attach(stop.clone())?;
         }
+        registry.local_playback = local_playback;
         registry.used_keys.insert(fingerprint);
         registry.active = Some(Active {
             app_id,
@@ -255,7 +275,7 @@ impl Sessions {
 }
 
 struct Transport {
-    stream_audio: bool,
+    audio_route: Option<Route>,
     surround: Option<crate::stream_budget::AudioLayout>,
     requested_mode: Option<String>,
     output: Option<String>,
@@ -270,7 +290,7 @@ impl Transport {
     fn new(bind: IpAddr, base: Option<u16>) -> Result<Self> {
         let bind = |offset| UdpSocket::bind((bind, base.map_or(0, |p| p + offset)));
         Ok(Self {
-            stream_audio: true,
+            audio_route: None,
             requested_mode: None,
             surround: None,
             output: None,
@@ -424,7 +444,7 @@ impl Transport {
                     peer,
                     local,
                     self.audio,
-                    self.stream_audio,
+                    self.audio_route,
                     key_id,
                     self.control,
                     self.video,
@@ -478,6 +498,17 @@ mod tests {
         }
         assert!(rtsp_record::open(key, true, &mut record));
         String::from_utf8(record.split_off(24)).ok()
+    }
+
+    #[test]
+    fn resume_preserves_or_overrides_the_retained_audio_preference() {
+        assert!(!playback_mode(None, None).unwrap());
+        assert!(playback_mode(Some("1"), None).unwrap());
+        assert!(playback_mode(None, Some(true)).unwrap());
+        assert!(!playback_mode(None, Some(false)).unwrap());
+        assert!(!playback_mode(Some("0"), Some(true)).unwrap());
+        assert!(playback_mode(Some("1"), Some(false)).unwrap());
+        assert!(playback_mode(Some("invalid"), Some(true)).is_err());
     }
 
     #[test]

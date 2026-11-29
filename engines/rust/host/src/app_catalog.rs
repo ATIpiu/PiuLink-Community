@@ -127,6 +127,7 @@ pub struct Catalog {
     engine: PathBuf,
     global: Vec<Preparation>,
     pub stream_audio: bool,
+    pub sinks: crate::engine_config::AudioSinks,
     cached: Mutex<(Vec<u8>, Arc<Vec<Application>>)>,
 }
 
@@ -169,6 +170,7 @@ impl Catalog {
             path,
             engine,
             global: global_preparation(&settings)?,
+            sinks: crate::engine_config::AudioSinks::read(&settings),
             stream_audio: crate::engine_config::stream_audio(&settings),
             cached: Mutex::default(),
         })

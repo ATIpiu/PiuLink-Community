@@ -13,6 +13,8 @@ mod annexb;
 mod app_id;
 mod audio;
 mod audio_capture;
+mod audio_format;
+mod audio_route;
 mod colorspace;
 mod codec;
 mod codec_support;
@@ -356,6 +358,9 @@ fn main() -> Result<()> {
         )
     };
     let identity = Identity::open(&profile)?;
+    if let Err(error) = audio_route::recover_on_start() {
+        eprintln!("Audio: pending output restoration: {error}");
+    }
     let catalog = app_catalog::Catalog::open(
         &profile,
         env::current_exe()?
@@ -366,7 +371,7 @@ fn main() -> Result<()> {
     )?;
     let host = Arc::new(Host {
         identity,
-        sessions: session::Sessions::new(bind, port, catalog.stream_audio)?,
+        sessions: session::Sessions::new(bind, port, catalog.stream_audio.then(|| catalog.sinks.clone()))?,
         catalog,
         enrollment: Enrollment::default(),
         name,

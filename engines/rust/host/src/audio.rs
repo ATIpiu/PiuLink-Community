@@ -37,6 +37,7 @@ impl Worker {
         ms: u32,
         bitrate: i32,
         layout: AudioLayout,
+        route: crate::audio_route::Route,
     ) -> Result<Self> {
         let cookie: [u8; 16] = ping.try_into()?;
         let secret = Zeroizing::new(*key);
@@ -72,6 +73,7 @@ impl Worker {
                     ms,
                     bitrate,
                     layout,
+                    route,
                     &worker_stop,
                 )
             })?;
@@ -194,6 +196,7 @@ fn transmit(
     ms: u32,
     bitrate: i32,
     layout: AudioLayout,
+    route: crate::audio_route::Route,
     stop: &AtomicBool,
 ) -> Result<()> {
     unsafe {
@@ -203,6 +206,7 @@ fn transmit(
     let channels = usize::from(layout.channels);
     let opus = unsafe { Opus::open(bitrate, layout, ms) }?;
     let samples = ms as usize * 48;
+    let _output = route.acquire(layout.channels)?;
     let mut capture = crate::audio_capture::Loopback::new(layout.channels, samples);
     let mut pcm = vec![0f32; samples * channels];
     let mut enc = [0u8; MAX_OPUS_BYTES];
