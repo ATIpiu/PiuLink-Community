@@ -166,7 +166,7 @@ public class AddComputerManually extends Activity {
         String expectedHostId = pendingHostId != null ? pendingHostId : getIntent().getStringExtra(EXTRA_EXPECTED_HOST);
         pendingAddress = null;
         String supplied = connectionPassword.getText().length() == 0 ? null : connectionPassword.getText().toString();
-        boolean askOwner = requestOwner;
+        boolean askOwner = requestOwner || com.limelight.computers.HostInvite.needsOwnerApproval(address, supplied);
         requestOwner = false;
         String pin = confirmedPin;
         ComputerManagerService.ComputerManagerBinder binder = managerBinder;

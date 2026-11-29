@@ -27,6 +27,11 @@ public class HostInviteTransportTest {
         String base = "https://self.example:9443/piulink/join#" + room +
                 ".12345678-1234-1234-1234-123456789abc." + pin + "." + secret + ".";
         HostInvite invite = HostInvite.parse(base + "192.168.1.8~fd7a:115c:a1e0::123");
+        java.net.URI qr = HostInvite.parseUri(base);
+        assertTrue(HostInvite.needsOwnerApproval(qr, null));
+        assertTrue(HostInvite.needsOwnerApproval(qr, ""));
+        assertFalse(HostInvite.needsOwnerApproval(qr, "my-password"));
+        assertFalse(HostInvite.needsOwnerApproval(HostInvite.parseUri(base.substring(0, base.indexOf("." + pin))), null));
         assertEquals(room, invite.room);
         assertEquals(pin, invite.hostKey);
         assertEquals(secret, invite.accessSecret);

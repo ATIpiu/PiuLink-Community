@@ -408,10 +408,12 @@ public class ComputerManagerService extends Service {
                 throws IOException, InterruptedException {
             try {
                 if (progress != null) progress.accept(com.limelight.R.string.invite_authorizing);
+                LimeLog.info(askOwner ? "PiuLink requesting Host approval" : "PiuLink checking device access");
                 com.limelight.piulink.access.DeviceAccessClient.Result access =
                         com.limelight.piulink.access.DeviceAccessFlow.authorize(ComputerManagerService.this,
                                 found.activeAddress.address, pin, password, secret, askOwner, link == null);
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                LimeLog.info("PiuLink device authorized; preparing desktop");
                 if (progress != null) progress.accept(com.limelight.R.string.invite_preparing);
                 ComputerDetails exact = new ComputerDetails();
                 exact.uuid = found.uuid;

@@ -92,6 +92,10 @@ public final class HostInvite {
         return secret;
     }
 
+    public static boolean needsOwnerApproval(URI invitation, String password) {
+        return requiresDeviceAccess(invitation) && (password == null || password.isEmpty());
+    }
+
     List<AddressTuple> localHints() {
         List<AddressTuple> result = new ArrayList<>();
         if (hints == null || hints.isEmpty()) return result;
