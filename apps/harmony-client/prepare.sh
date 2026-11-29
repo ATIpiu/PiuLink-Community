@@ -2,10 +2,14 @@
 set -euo pipefail
 port=$(cd -- "$(dirname -- "$0")" && pwd)
 git apply "$port/piulink.patch" "$port/update-ui.patch" "$port/audio-playout.patch"
+git apply "$port/peer-confirmation.patch"
 cp -- "$port/ReleaseUpdate.ets" entry/src/main/ets/service/
 cp -- "$port/UpdatePage.ets" entry/src/main/ets/pages/
 
 "${PYTHON:-python3}" "$port/../../packages/client-security/prepare.py" harmony "$PWD"
+git apply "$port/device-access.patch"
+cp -- "$port/DeviceAccess.ets" entry/src/main/ets/service/
+cp -- "$port/AccessPrompt.ets" entry/src/main/ets/components/
 core="$port/../../engines/rust/integration"
 native=nativelib/src/main/cpp
 "${PYTHON:-python3}" "$core/portable/client.py" harmony "$native/moonlight-common-c/src"

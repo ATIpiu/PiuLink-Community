@@ -1,5 +1,6 @@
 name: Build PiuLink native HarmonyOS client
 on:
+  workflow_dispatch:
   push:
     branches: [main, codex/harmony-native, codex/harmony-emulator-qa]
     paths: ['apps/harmony-client/**', '.github/workflows/harmony-native.yml']
@@ -17,7 +18,7 @@ env:
 
 jobs:
   build:
-    name: Build (${{ github.event.inputs.build_type || 'debug' }})
+    name: Build release
     runs-on: ubuntu-latest
     timeout-minutes: 90
     defaults:
@@ -37,6 +38,8 @@ jobs:
         submodules: recursive
         persist-credentials: false
         path: native
+    - name: Install Rust targets for HarmonyOS
+      run: rustup target add aarch64-unknown-linux-ohos x86_64-unknown-linux-ohos armv7-unknown-linux-ohos
     - name: Apply PiuLink port
       run: bash ../piulink/apps/harmony-client/prepare.sh
     - name: Setup Node.js 22
@@ -231,7 +234,7 @@ jobs:
     - name: Build Native HAR
       run: |
         set -o pipefail
-        BUILD_MODE="debug"
+        BUILD_MODE="release"
 
         export NODE_HOME="$(dirname "$(dirname "$(which node)")")"
         export JAVA_HOME="${JAVA_HOME_17_X64}"
@@ -249,7 +252,7 @@ jobs:
     - name: Build App
       run: |
         set -o pipefail
-        BUILD_MODE="debug"
+        BUILD_MODE="release"
 
         export NODE_HOME="$(dirname "$(dirname "$(which node)")")"
         export JAVA_HOME="${JAVA_HOME_17_X64}"
@@ -290,7 +293,7 @@ jobs:
       uses: actions/upload-artifact@v4
       if: success()
       with:
-        name: harmonyos-debug-${{ github.run_id }}
+        name: harmonyos-release-${{ github.run_id }}
         path: |
           native/entry/build/default/outputs/**/*.hap
 

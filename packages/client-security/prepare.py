@@ -159,10 +159,10 @@ def harden_native(src, platform):
 
 
 def prepare(platform, root):
-    patch = HERE / (platform + ".patch")
-    subprocess.run(["git", "apply", "--check", str(patch)], cwd=root, check=True)
+    patch = (HERE / (platform + ".patch")).read_bytes().replace(b"\r\n", b"\n")
+    subprocess.run(["git", "apply", "--check", "-"], input=patch, cwd=root, check=True)
     harden_native(root / NATIVE[platform], platform)
-    subprocess.run(["git", "apply", str(patch)], cwd=root, check=True)
+    subprocess.run(["git", "apply", "-"], input=patch, cwd=root, check=True)
 
 
 if __name__ == "__main__":

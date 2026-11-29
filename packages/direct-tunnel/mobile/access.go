@@ -194,8 +194,16 @@ func authorizeAt(address, pin string, certPEM, keyPEM []byte, signer DeviceSigne
 	if _, err = channel.Write(data); err != nil {
 		return nil, err
 	}
+	waitStart := time.Now()
+	if err = socket.SetReadDeadline(waitStart.Add(timeout)); err != nil {
+		return nil, err
+	}
 	var reply struct{ Status, Method, LaunchPermit string }
 	if err = readAccessMessage(channel, &reply); err != nil {
+		var netErr net.Error
+		if once && time.Since(waitStart) >= 27*time.Second && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || (errors.As(err, &netErr) && netErr.Timeout())) {
+			return &AccessGrant{Status: "ApprovalTimedOut"}, nil
+		}
 		return nil, err
 	}
 	grant := &AccessGrant{Status: reply.Status, Method: reply.Method}

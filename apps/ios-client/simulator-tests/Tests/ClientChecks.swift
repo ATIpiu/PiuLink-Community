@@ -116,6 +116,9 @@ final class ClientChecks: XCTestCase {
         let desktop = app.buttons["Desktop"].firstMatch
         XCTAssertTrue(desktop.waitForExistence(timeout: 30), app.debugDescription)
         desktop.tap()
+        let connect = app.buttons["Launch App"].firstMatch
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        connect.tap()
         sleep(6)
         var sample = URLRequest(url: URL(string: "http://127.0.0.1:18589/sample")!)
         sample.httpMethod = "POST"

@@ -29,18 +29,25 @@ def main():
         def git(*args):
             subprocess.run(["git", "-C", str(checkout), *args], check=True)
 
+        git("config", "core.autocrlf", "false")
         git("remote", "add", "origin", UPSTREAM)
         git("fetch", "--depth=1", "origin", REVISION)
         git("checkout", "--detach", REVISION)
         git("submodule", "update", "--init", "--recursive", "--depth", "1")
-        git("apply", str(sources / "piulink-ios.patch"))
-        git("apply", str(sources / "rendezvous.patch"))
-        git("apply", str(sources / "p2p.patch"))
-        git("apply", str(sources / "diagnostics.patch"))
-        git("apply", str(sources / "updates.patch"))
+        def apply_patch(name):
+            patch = Path(temp) / (name + ".patch")
+            patch.write_bytes((sources / patch.name).read_bytes().replace(b"\r\n", b"\n"))
+            git("apply", str(patch))
+
+        for name in ("piulink-ios", "rendezvous", "p2p", "diagnostics", "updates", "peer-confirmation"):
+            apply_patch(name)
         subprocess.run([sys.executable, sources.parents[1] / "packages/client-security/prepare.py", "ios", checkout], check=True)
-        for name in ("PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m"):
+        apply_patch("device-access")
+        for name in ("PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m", "PLDeviceAccess.h", "PLDeviceAccess.m"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
+        for ext in ("h", "m"):
+            key = "PLAppleDeviceKey." + ext
+            shutil.copyfile(sources.parents[1] / "packages/client-core/qt-access" / key, checkout / "Limelight" / key)
         core = sources.parents[1] / "engines/rust/integration"
         staged = checkout / "PiuLinkRust"
         shutil.copytree(core, staged, ignore=shutil.ignore_patterns("target", "__pycache__", "*.pyc"))
@@ -48,6 +55,20 @@ def main():
                         checkout / "moonlight-common/moonlight-common-c/src"], check=True)
         xcode = checkout / "Moonlight.xcodeproj/project.pbxproj"
         lines = xcode.read_text().splitlines(keepends=True)
+        # Mirror the iOS target membership of the existing update helper.
+        lines = [entry for line in lines for entry in
+                 ([line, line.replace("PLUpdate.m", "PLDeviceAccess.m").replace("504C55504454", "504C41434353"),
+                   line.replace("PLUpdate.m", "PLAppleDeviceKey.m").replace("504C55504454", "504C41504B59")]
+                  if "PLUpdate.m" in line else [line])]
+        # Set the iOS build number in the editable project as well as CI.
+        project_text = "".join(lines)
+        import re
+        project_text, count = re.subn(
+            r"(CURRENT_PROJECT_VERSION = )1(;(?:(?![{}]).)*?MARKETING_VERSION = 0\.1\.6;)",
+            r"\g<1>106\2", project_text, flags=re.DOTALL)
+        if count != 2:
+            raise ValueError("Unexpected iOS build version settings")
+        lines = project_text.splitlines(keepends=True)
         refs = [line for line in lines if "Mobile.xcframework" in line]
         if len(refs) != 4:
             raise ValueError("Unexpected iOS Frameworks build phase")

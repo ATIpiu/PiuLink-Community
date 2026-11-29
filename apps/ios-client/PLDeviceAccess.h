@@ -1,0 +1,9 @@
+#import <UIKit/UIKit.h>
+#import <Mobile/Mobile.h>
+@class TemporaryHost;
+
+@interface PLDeviceAccess : NSObject
++ (BOOL)requiredForHost:(TemporaryHost *)host;
++ (void)authorizeHost:(TemporaryHost *)host from:(UIViewController *)presenter
+           completion:(void (^)(MobileAccessGrant *grant))completion;
+@end
