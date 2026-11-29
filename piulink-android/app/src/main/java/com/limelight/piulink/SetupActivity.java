@@ -76,6 +76,7 @@ public final class SetupActivity extends Activity {
             button(body, R.string.setup_show_computers, v -> showComputers());
         }
         if (step > 0) button(body, R.string.setup_previous, v -> advance(step - 1));
+        button(body, R.string.beginner_guide, v -> startActivity(new Intent(this, BeginnerGuideActivity.class)));
         button(body, R.string.setup_later, v -> finish());
         setContentView(scroll);
         UiHelper.notifyNewRootView(this);

@@ -58,8 +58,7 @@ public partial class MainWindow
     private void GuideTablet_Click(object sender, RoutedEventArgs e)
     {
         if (_localSettings == null) return;
-        OpenSection("Access");
-        _localSettings.GetSection("TabletGuide");
+        OpenBeginnerGuide_Click(sender, e);
     }
 
     private void RefreshGuideLanguage()

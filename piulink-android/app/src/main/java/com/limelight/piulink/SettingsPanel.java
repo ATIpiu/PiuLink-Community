@@ -146,6 +146,8 @@ public final class SettingsPanel extends LinearLayout {
         hint.setTextColor(getResources().getColor(R.color.piulink_text_secondary));
         hint.setPaddingRelative(Math.round(16 * getResources().getDisplayMetrics().density), 0, 0, padding);
         rows.addView(hint);
+        row(rows, R.string.beginner_guide, () -> activity.startActivity(
+                new android.content.Intent(activity, BeginnerGuideActivity.class)));
         row(rows, R.string.setup_guide_title, () -> activity.startActivity(
                 new android.content.Intent(activity, SetupActivity.class)));
         row(rows, R.string.open_tailscale, () -> com.limelight.utils.TailscaleLauncher.openAppOrPlayStore(activity));

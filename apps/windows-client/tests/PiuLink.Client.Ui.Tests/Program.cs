@@ -244,6 +244,26 @@ internal static class Program
                   Math.Abs(buttonStart.X - inputStart.X - address.ActualWidth - 8) < 1,
                   $"address and connect share a row without overlap at {width}");
         }
+        var guideLink = (Button)shell.FindName("GuideFromHome");
+        guideLink.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        var guide = (Expander)shell.FindName("BeginnerGuide");
+        var topics = (StackPanel)shell.FindName("GuideTopics");
+        Check(((RadioButton)shell.FindName("SupportTab")).IsChecked == true && guide.IsExpanded,
+            "home opens the offline guide inside Help");
+        Check(topics.Children.OfType<Expander>().Count() == 7 &&
+              topics.Children.OfType<Expander>().All(topic => ((StackPanel)topic.Content).Children.Count >= 2),
+            "Help includes each complete topic from the shared publication");
+        foreach (int width in new[] { 760, 980, 1180 }) {
+            foreach (Expander topic in topics.Children) topic.IsExpanded = true;
+            var size = new Size(width, 720);
+            home.Measure(size);
+            home.Arrange(new Rect(size));
+            home.UpdateLayout();
+            var right = guide.TranslatePoint(new Point(guide.ActualWidth, 0), home).X;
+            Check(guide.ActualWidth > 200 && right <= width &&
+                  topics.Children.OfType<Expander>().All(topic => topic.ActualWidth <= guide.ActualWidth),
+                  $"expanded help topics fit the support column at {width}");
+        }
         shell.Close();
         Console.WriteLine("UI evidence: " + directory);
     }

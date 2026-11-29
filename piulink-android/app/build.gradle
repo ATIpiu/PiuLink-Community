@@ -23,6 +23,7 @@ def releaseSigningConfigured = !releaseStoreFilePath.isBlank() &&
         !releaseKeyPassword.isBlank()
 android {
     sourceSets.main.assets.srcDir('../../packages/direct-tunnel/licenses')
+    sourceSets.main.assets.srcDir('../../sites/downloads/static/help')
     ndkVersion "27.0.12077973"
     testBuildType "release"
 
@@ -34,8 +35,8 @@ android {
         minSdk 26
         targetSdk 36
 
-        versionName "0.3.301"
-        versionCode = 321
+        versionName "0.3.302"
+        versionCode = 322
         buildConfigField "String", "UPDATE_CHANNEL", project.hasProperty("piulinkAbi") ? '"android-arm64"' : '"android-client"'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 

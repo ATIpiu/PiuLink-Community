@@ -147,6 +147,8 @@ public class StreamSettings extends Activity {
         introduction.setPaddingRelative(dp(16), 0, dp(16), dp(20));
         sectionContainer.addView(introduction);
         addSectionRow(R.string.check_for_update, () -> startActivity(new Intent(this, UpdateActivity.class)));
+        addSectionRow(R.string.beginner_guide, () -> startActivity(
+                new Intent(this, com.limelight.piulink.BeginnerGuideActivity.class)));
         addSectionRow(R.string.setup_guide_title, () -> startActivity(
                 new Intent(this, com.limelight.piulink.SetupActivity.class)));
         addSectionRow(R.string.open_tailscale, () ->

@@ -161,7 +161,9 @@
                 <Label Target="{Binding ElementName=ConnectAddress}" Padding="0">
                   <TextBlock Text="连接其他电脑" Foreground="White" FontSize="26" FontWeight="SemiBold"/>
                 </Label>
-                <Grid Margin="0,20,0,16">
+                <TextBlock Text="同一局域网可输入对方的本机 IP；异地连接请对方分享邀请链接。" Foreground="White"
+                           TextWrapping="Wrap" Margin="0,6,0,0"/>
+                <Grid Margin="0,14,0,16">
                   <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <TextBox x:Name="ConnectAddress" MinWidth="0" MinHeight="40" Height="40" VerticalContentAlignment="Center" Padding="13,4"
                            AutomationProperties.Name="对方的邀请链接或电脑地址" KeyDown="Address_KeyDown"/>
@@ -232,7 +234,8 @@
                     Tag="{x:Static art:HostSymbol.Invitation}" Collapsed="Guide_Collapsed">
             <WrapPanel>
               <Button x:Name="GuideEnterAddress" Margin="0,4,10,0" Click="GuideEnterAddress_Click"/>
-              <Button x:Name="GuideOpenAccess" Margin="0,4,0,0" Click="GuideTablet_Click"/>
+              <Button x:Name="GuideOpenAccess" Margin="0,4,10,0" Click="GuideTablet_Click"/>
+              <Button x:Name="GuideFromHome" Margin="0,4,0,0" Click="OpenBeginnerGuide_Click"/>
             </WrapPanel>
           </Expander>
           <TextBlock Text="我的设备" FontSize="18" FontWeight="SemiBold" Margin="2,28,0,12"/>
@@ -450,6 +453,12 @@
   <TextBlock x:Name="AppearanceError" TextWrapping="Wrap" Foreground="{DynamicResource ErrorBrush}"/>
 </StackPanel>
 <StackPanel x:Name="SupportGroup">
+  <Expander x:Name="BeginnerGuide" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Invitation}" Margin="0,0,0,16">
+    <StackPanel Margin="12">
+      <TextBlock x:Name="GuideIntro" TextWrapping="Wrap" Margin="0,0,0,10"/>
+      <StackPanel x:Name="GuideTopics"/>
+    </StackPanel>
+  </Expander>
   <Border Style="{StaticResource CardStyle}" Padding="20">
     <StackPanel>
       <TextBlock Text="软件更新" FontSize="18" FontWeight="SemiBold"/>

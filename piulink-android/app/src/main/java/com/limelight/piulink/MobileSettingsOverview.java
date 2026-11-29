@@ -92,6 +92,8 @@ final class MobileSettingsOverview extends LinearLayout {
         group(R.string.settings_client_group);
         sections[6] = row(R.string.settings_appearance, () -> open.accept(6), null);
         sections[7] = row(R.string.settings_advanced_label, () -> open.accept(7), null);
+        group(R.string.beginner_help_group);
+        row(R.string.beginner_guide, () -> activity.startActivity(new Intent(activity, BeginnerGuideActivity.class)), null);
         row(R.string.settings_connection_guide, () -> activity.startActivity(new Intent(activity, SetupActivity.class)), null);
         row(R.string.open_tailscale, () -> TailscaleLauncher.openAppOrPlayStore(activity), null);
     }

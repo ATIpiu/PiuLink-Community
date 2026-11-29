@@ -687,6 +687,7 @@ export function Experience() {
             <a className="current-link" href="#downloads">
               所有平台
             </a>
+            <a href={base + "help/beginners.html"}>新手指南</a>
             <a className="repo-link" href={repository}>
               <Icon name="github" size={16} />
               GitHub <Icon name="external" size={12} />
