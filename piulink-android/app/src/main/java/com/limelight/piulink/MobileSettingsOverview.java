@@ -73,7 +73,7 @@ final class MobileSettingsOverview extends LinearLayout {
         }
 
         LinearLayout quick = new LinearLayout(activity);
-        quick.setGravity(Gravity.CENTER_VERTICAL);
+        quick.setGravity(Gravity.TOP);
         quick.setBaselineAligned(false);
         LayoutParams quickParams = new LayoutParams(-1, -2);
         quickParams.topMargin = dp(13);
@@ -81,7 +81,7 @@ final class MobileSettingsOverview extends LinearLayout {
         soundValue = quickEntry(quick, R.drawable.ic_settings_sound, R.string.settings_sound, 1, open, sections);
         View divider = new View(activity);
         divider.setBackgroundColor(activity.getColor(R.color.piulink_divider));
-        quick.addView(divider, new LayoutParams(dp(1), dp(43)));
+        quick.addView(divider, new LayoutParams(dp(1), LayoutParams.MATCH_PARENT));
         touchValue = quickEntry(quick, R.drawable.ic_settings_touch, R.string.settings_touch, 3, open, sections);
 
         group(R.string.settings_devices_group);
@@ -120,8 +120,8 @@ final class MobileSettingsOverview extends LinearLayout {
     private TextView quickEntry(LinearLayout parent, int icon, int title, int index, IntConsumer open, View[] sections) {
         LinearLayout entry = column();
         entry.setMinimumHeight(dp(100));
-        entry.setGravity(Gravity.CENTER_VERTICAL);
-        entry.setPaddingRelative(dp(12), dp(8), dp(8), dp(8));
+        entry.setGravity(Gravity.TOP | Gravity.START);
+        entry.setPaddingRelative(dp(16), dp(12), dp(16), dp(12));
         action(entry, () -> open.accept(index));
         ImageView glyph = new ImageView(activity);
         glyph.setImageResource(icon);
@@ -146,7 +146,7 @@ final class MobileSettingsOverview extends LinearLayout {
         if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         LayoutParams params = new LayoutParams(-1, -2);
         params.topMargin = categories.getChildCount() == 0 ? 0 : dp(20);
-        heading.setPaddingRelative(dp(2), dp(6), 0, dp(8));
+        heading.setPaddingRelative(dp(16), dp(6), dp(16), dp(8));
         categories.addView(heading, params);
         View rule = new View(activity);
         rule.setBackgroundColor(activity.getColor(R.color.piulink_divider));
@@ -157,7 +157,7 @@ final class MobileSettingsOverview extends LinearLayout {
         LinearLayout line = new LinearLayout(activity);
         line.setGravity(Gravity.CENTER_VERTICAL);
         line.setMinimumHeight(dp(50));
-        line.setPaddingRelative(dp(2), dp(6), dp(3), dp(6));
+        line.setPaddingRelative(dp(16), dp(6), dp(16), dp(6));
         action(line, onClick);
         TextView name = label(16, R.color.piulink_text_primary);
         name.setText(title);
@@ -201,7 +201,7 @@ final class MobileSettingsOverview extends LinearLayout {
         if (count != columns) {
             columns = count;
             setOrientation(wide ? HORIZONTAL : VERTICAL);
-            features.setLayoutParams(new LayoutParams(wide ? 0 : -1, -2, wide ? 1.05f : 0));
+            features.setLayoutParams(new LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0));
             LayoutParams right = new LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0);
             right.setMarginStart(wide ? dp(36) : 0);
             right.topMargin = wide ? 0 : dp(15);

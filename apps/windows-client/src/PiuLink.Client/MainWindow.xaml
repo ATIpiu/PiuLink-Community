@@ -5,6 +5,7 @@
         xmlns:local="clr-namespace:PiuLink.Client"
         Title="PiuLink"
         Icon="Assets/PiuLink.ico"
+        UseLayoutRounding="True"
         Width="1180" Height="760"
         MinWidth="760" MinHeight="540"
         Foreground="{DynamicResource TextBrush}" WindowStartupLocation="CenterScreen"
@@ -156,20 +157,20 @@
                 </LinearGradientBrush>
               </Border.Background>
               <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <StackPanel MinWidth="292">
+              <StackPanel>
                 <Label Target="{Binding ElementName=ConnectAddress}" Padding="0">
                   <TextBlock Text="连接其他电脑" Foreground="White" FontSize="26" FontWeight="SemiBold"/>
                 </Label>
                 <Grid Margin="0,18,0,14">
                   <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <TextBox x:Name="ConnectAddress" MinWidth="195" Height="44" VerticalContentAlignment="Center" Padding="13,4"
+                  <TextBox x:Name="ConnectAddress" MinWidth="0" Height="44" VerticalContentAlignment="Center" Padding="13,4"
                            AutomationProperties.Name="对方的邀请链接或电脑地址" KeyDown="Address_KeyDown"/>
                   <TextBlock Text="邀请链接或电脑地址" Margin="14,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource SubtleBrush}">
                     <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers>
                       <DataTrigger Binding="{Binding Text, ElementName=ConnectAddress}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger>
                     </Style.Triggers></Style></TextBlock.Style>
                   </TextBlock>
-                  <Button x:Name="RemoteButton" Grid.Column="1" Content="连接" MinWidth="80" Margin="8,0,0,0"
+                  <Button x:Name="RemoteButton" Grid.Column="1" Content="连接" MinWidth="80" Height="44" VerticalAlignment="Center" Margin="8,0,0,0"
                           Style="{StaticResource PrimaryButtonStyle}" Click="ConnectHome_Click"/>
                 </Grid>
                 <CheckBox x:Name="HomePrivacy" Content="本次使用隐私屏" Foreground="White"

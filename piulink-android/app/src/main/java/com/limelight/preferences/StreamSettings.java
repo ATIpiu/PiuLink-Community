@@ -138,19 +138,17 @@ public class StreamSettings extends Activity {
 
     private void populateSections() {
         sectionContainer.removeAllViews();
-        boolean vertical = true;
         boolean hasTouchscreen = getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
-        int gap = dp(8);
 
         TextView introduction = new TextView(this);
         introduction.setText(R.string.settings_overview_hint);
         introduction.setTextSize(14);
         introduction.setTextColor(getResources().getColor(R.color.piulink_text_secondary));
-        introduction.setPadding(dp(8), 0, dp(8), dp(20));
+        introduction.setPaddingRelative(dp(16), 0, dp(16), dp(20));
         sectionContainer.addView(introduction);
-        addUtility(R.string.setup_guide_title, () -> startActivity(
+        addSectionRow(R.string.setup_guide_title, () -> startActivity(
                 new Intent(this, com.limelight.piulink.SetupActivity.class)));
-        addUtility(R.string.open_tailscale, () ->
+        addSectionRow(R.string.open_tailscale, () ->
                 com.limelight.utils.TailscaleLauncher.openAppOrPlayStore(this));
 
         for (int i = 0; i < SECTION_KEYS.length; i++) {
@@ -159,34 +157,8 @@ public class StreamSettings extends Activity {
             }
 
             final int section = i;
-            TextView item = new TextView(this);
-            item.setText(getString(SECTION_TITLES[i]).trim() + "  ›");
-            item.setTextColor(getResources().getColorStateList(R.color.settings_section_text));
-            item.setTextSize(14);
-            item.setGravity(vertical ? android.view.Gravity.CENTER_VERTICAL : android.view.Gravity.CENTER);
-            item.setBackgroundResource(R.drawable.bg_settings_section);
-            item.setClickable(true);
-            item.setFocusable(true);
-            item.setMinHeight(dp(64));
-            item.setPadding(dp(16), dp(10), dp(16), dp(10));
-            item.setOnClickListener(view -> selectSection(section));
-
-            LinearLayout.LayoutParams params;
-            if (vertical) {
-                params = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT);
-                params.bottomMargin = gap;
-            }
-            else {
-                params = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT);
-                params.rightMargin = gap;
-            }
-            item.setLayoutParams(params);
+            TextView item = addSectionRow(SECTION_TITLES[i], () -> selectSection(section));
             item.setTag(section);
-            sectionContainer.addView(item);
         }
     }
 
@@ -199,18 +171,17 @@ public class StreamSettings extends Activity {
         reloadSettings();
     }
 
-    private void addUtility(int title, Runnable action) {
+    private TextView addSectionRow(int title, Runnable action) {
         TextView item = new TextView(this);
-        item.setText(getString(title) + "  ›");
-        item.setTextSize(16);
-        item.setTextColor(getResources().getColor(R.color.piulink_blue));
-        item.setPadding(dp(16), dp(18), dp(16), dp(18));
         item.setBackgroundResource(R.drawable.bg_settings_section);
+        com.limelight.piulink.SettingsPanel.styleNavigationRow(item, title);
+        item.setTextColor(getResources().getColorStateList(R.color.settings_section_text));
         item.setFocusable(true);
-        item.setOnClickListener(v -> action.run());
+        item.setOnClickListener(view -> action.run());
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.bottomMargin = dp(8);
         sectionContainer.addView(item, params);
+        return item;
     }
 
     private void updateSelectedSection() {

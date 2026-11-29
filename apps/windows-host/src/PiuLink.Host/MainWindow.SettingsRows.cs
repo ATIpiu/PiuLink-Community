@@ -54,10 +54,11 @@ public partial class MainWindow
         }
         grid.Children.Add(labels);
         Inline(value);
-        value.HorizontalAlignment = System.Windows.HorizontalAlignment.Right;
+        value.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
         value.VerticalAlignment = VerticalAlignment.Center;
         if (value is TextBox or System.Windows.Controls.ComboBox) {
-            value.Width = 150;
+            value.HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch;
+            value.Width = double.NaN;
             value.MinHeight = 28;
         }
         if (value is TextBox or System.Windows.Controls.ComboBox) AutomationProperties.SetName(value, title);
@@ -148,10 +149,10 @@ public partial class MainWindow
 
     private static FrameworkElement Buttons(params Button[] items)
     {
-        var panel = new WrapPanel { HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+        var panel = new WrapPanel { HorizontalAlignment = System.Windows.HorizontalAlignment.Left };
         foreach (var button in items) {
             panel.Children.Add(Inline(button));
-            button.Margin = new Thickness(4, 2, 0, 2);
+            button.Margin = new Thickness(0, 2, 6, 2);
         }
         return panel;
     }
@@ -233,7 +234,6 @@ public partial class MainWindow
         pinActions.Children.Add(Inline(SubmitPairingPinButton));
         SubmitPairingPinButton.Margin = new Thickness(6, 0, 0, 0);
         var deviceName = Row("设备名称", PairingNameBox);
-        PairingNameBox.Width = 150;
         PairingPinBox.Width = 76;
         foreach (var input in new[] { PairingNameBox, PairingPinBox }) {
             input.Height = 32;

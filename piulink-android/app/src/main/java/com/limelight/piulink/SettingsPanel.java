@@ -73,7 +73,7 @@ public final class SettingsPanel extends LinearLayout {
         title = new TextView(activity);
         title.setTextSize(28);
         title.setTextColor(getResources().getColor(R.color.piulink_text_primary));
-        title.setPadding(0, 0, 0, padding / 2);
+        title.setPadding(0, 0, 0, touch ? 0 : padding / 2);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         if (touch) {
             title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
@@ -132,7 +132,7 @@ public final class SettingsPanel extends LinearLayout {
         TextView hint = new TextView(activity);
         hint.setText(R.string.settings_overview_hint);
         hint.setTextColor(getResources().getColor(R.color.piulink_text_secondary));
-        hint.setPadding(0, 0, 0, padding);
+        hint.setPaddingRelative(Math.round(16 * getResources().getDisplayMetrics().density), 0, 0, padding);
         rows.addView(hint);
         row(rows, R.string.setup_guide_title, () -> activity.startActivity(
                 new android.content.Intent(activity, SetupActivity.class)));
@@ -145,16 +145,22 @@ public final class SettingsPanel extends LinearLayout {
         }
     }
 
+    public static void styleNavigationRow(TextView row, int label) {
+        float density = row.getResources().getDisplayMetrics().density;
+        int padding = Math.round(16 * density);
+        row.setText(row.getContext().getString(label).trim());
+        row.setTextSize(16);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL | android.view.Gravity.START);
+        row.setMinHeight(Math.round(56 * density));
+        row.setPaddingRelative(padding, padding / 2, padding, padding / 2);
+        row.setCompoundDrawablePadding(padding);
+        row.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.ic_section_next, 0);
+    }
+
     private TextView row(LinearLayout parent, int label, Runnable action) {
         TextView row = new TextView(activity);
-        row.setText(activity.getString(label).trim());
-        row.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.ic_section_next, 0);
-        row.setGravity(android.view.Gravity.CENTER_VERTICAL | android.view.Gravity.START);
-        row.setTextSize(16);
-        int pad = Math.round(14 * getResources().getDisplayMetrics().density);
-        row.setMinHeight(Math.round(56 * getResources().getDisplayMetrics().density));
-        row.setPadding(pad / 2, pad, pad / 2, pad);
         row.setBackgroundResource(R.drawable.bg_settings_section);
+        styleNavigationRow(row, label);
         row.setFocusable(true);
         row.setOnClickListener(v -> action.run());
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);

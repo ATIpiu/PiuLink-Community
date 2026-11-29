@@ -24,12 +24,13 @@ public partial class MainWindow
         var fingerprint = new TextBlock { FontFamily = new System.Windows.Media.FontFamily("Consolas"), TextWrapping = TextWrapping.Wrap };
         var remainingAddresses = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 4) };
         var addressOptions = new Expander { Header = "其他网络地址", Content = remainingAddresses, Margin = new Thickness(0, 8, 0, 0) };
+        const double labelColumnWidth = 88;
         static Grid Field(string caption, FrameworkElement content)
         {
             var row = new Grid { Margin = new Thickness(0, 5, 0, 5) };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(78) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(labelColumnWidth) });
             row.ColumnDefinitions.Add(new ColumnDefinition());
-            var label = new TextBlock { Text = caption, VerticalAlignment = VerticalAlignment.Center };
+            var label = new TextBlock { Text = caption, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0), TextWrapping = TextWrapping.Wrap };
             label.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             row.Children.Add(label);
             Grid.SetColumn(content, 1);
@@ -223,6 +224,7 @@ public partial class MainWindow
         var settings = Stack(Field("本机 IP", address), Field("主机标识", fingerprint), Field("连接密码", passwordControls), passwordStatus, addressOptions);
         System.Windows.Automation.AutomationProperties.SetName(password, "连接密码");
         System.Windows.Automation.AutomationProperties.SetName(plain, "连接密码（可见）");
+        passwordStatus.Margin = new Thickness(labelColumnWidth, 0, 0, 0);
         passwordStatus.TextWrapping = TextWrapping.Wrap;
         passwordStatus.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
         settings.IsVisibleChanged += (_, _) => { if (settings.IsVisible) Refresh(); else Mask(); };

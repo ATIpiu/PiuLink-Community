@@ -228,6 +228,22 @@ internal static class Program
         shell.OpenSection("Home");
         Check(((UIElement)shell.FindName("HomePage")).Visibility == Visibility.Visible, "home shortcut returns to remote control");
         Check(settingsOptions.Content == null && manageAccess.IsEnabled, "home restores the access settings action");
+        var home = (FrameworkElement)shell.Content;
+        var address = (TextBox)shell.FindName("ConnectAddress");
+        var connect = (Button)shell.FindName("RemoteButton");
+        foreach (int width in new[] { 760, 980, 1180 }) {
+            var size = new Size(width, 720);
+            home.Measure(size);
+            home.Arrange(new Rect(size));
+            home.UpdateLayout();
+            Point inputStart = address.TranslatePoint(new Point(), home);
+            Point buttonStart = connect.TranslatePoint(new Point(), home);
+            Check(Math.Abs(inputStart.Y - buttonStart.Y) < 1 &&
+                  Math.Abs(address.ActualHeight - connect.ActualHeight) < 1 &&
+                  address.ActualWidth > 0 && buttonStart.X + connect.ActualWidth <= width &&
+                  Math.Abs(buttonStart.X - inputStart.X - address.ActualWidth - 8) < 1,
+                  $"address and connect share a row without overlap at {width}");
+        }
         shell.Close();
         Console.WriteLine("UI evidence: " + directory);
     }
