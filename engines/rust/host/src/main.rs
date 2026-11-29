@@ -26,6 +26,7 @@ mod recovery;
 mod rtsp_record;
 mod session;
 mod video_control;
+mod video_fec;
 #[path = "../../integration/wire/video_cipher.rs"]
 mod video_cipher;
 #[path = "../../integration/wire/video_header.rs"]

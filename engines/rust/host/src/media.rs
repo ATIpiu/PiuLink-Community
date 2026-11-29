@@ -24,6 +24,7 @@ pub struct Mode {
     height: u32,
     fps: u32,
     packet: usize,
+    min_fec: u32,
     csc: u32,
     bitrate_kbps: u32,
     audio_ms: u32,
@@ -39,13 +40,15 @@ impl Mode {
         Ok(self)
     }
     pub fn from_sdp(s: &str) -> Result<Self> {
-        let field = |key: &str| -> Result<u32> {
+        let value = |key: &str| {
             s.lines()
                 .filter_map(|l| l.trim().strip_prefix("a=")?.split_once(':'))
                 .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.trim())
+        };
+        let field = |key: &str| -> Result<u32> {
+            value(key)
                 .context("missing announced parameter")?
-                .1
-                .trim()
                 .parse()
                 .context("invalid announced value")
         };
@@ -69,6 +72,10 @@ impl Mode {
             bitrate_kbps: field("x-nv-vqos[0].bw.maximumBitrateKbps")?,
             csc: field("x-nv-video[0].encoderCscMode")?,
             packet: field("x-nv-video[0].packetSize")? as usize,
+            min_fec: value("x-nv-vqos[0].fec.minRequiredFecPackets")
+                .unwrap_or("0")
+                .parse()
+                .context("invalid minimum FEC packet count")?,
         };
         ensure!(
             (64..=3840).contains(&m.width)
@@ -364,18 +371,15 @@ impl Sender {
         data.extend_from_slice(&header);
         data.extend_from_slice(au);
         let packets = data.len().div_ceil(capacity);
-        // GF(256) supports at most 255 data and repair shards per block.
-        let protected = packets <= 4 * 212;
-        let blocks = packets.div_ceil(if protected { 212 } else { 1023 });
-        ensure!(blocks <= 4, "encoded frame exceeds GameStream limit");
-        let per_block = packets.div_ceil(blocks);
+        let layout = crate::video_fec::FrameLayout::new(packets, 20)
+            .context("encoded frame exceeds GameStream limit")?;
+        let blocks = layout.blocks;
         let pts = ((self.frame as u64 - 1) * 90000 / u64::from(m.fps)) as u32;
         let start = Instant::now();
         let mut bytes_sent: u64 = 0;
-        for (b, part) in data.chunks(per_block * capacity).enumerate() {
+        for (b, part) in data.chunks(layout.source_per_block * capacity).enumerate() {
             let count = part.len().div_ceil(capacity) as u32;
-            let parity = if protected { count.div_ceil(5) } else { 0 };
-            let percent = if protected { 20 } else { 0 };
+            let (parity, percent) = layout.repair(count, m.min_fec);
             let mut shards = vec![vec![0u8; 64 + capacity]; (count + parity) as usize];
             for (i, chunk) in part.chunks(capacity).enumerate() {
                 let packet = &mut shards[i];
@@ -455,8 +459,10 @@ impl Sender {
         }
         if self.frame == 1 {
             eprintln!(
-                "Sent desktop frame 1: {}x{} AVC, {packets} data packets, protected={protected}",
-                m.width, m.height
+                "Sent desktop frame 1: {}x{} AVC, {packets} data packets, protected={}",
+                m.width,
+                m.height,
+                layout.percent != 0
             );
         }
         self.frame = self
@@ -612,6 +618,10 @@ mod tests {
     #[test]
     fn accepts_encrypted_avc_and_rejects_unsupported_offers() {
         let mode = Mode::from_sdp(SDP).unwrap();
+        assert_eq!(mode.min_fec, 0);
+        let negotiated = format!("{SDP}a=x-nv-vqos[0].fec.minRequiredFecPackets:2\r\n");
+        assert_eq!(Mode::from_sdp(&negotiated).unwrap().min_fec, 2);
+        assert!(Mode::from_sdp(&negotiated.replace("Packets:2", "Packets:-1")).is_err());
         assert!(mode.check_launch(Some("1280x720x30")).is_ok());
         assert!(mode.check_launch(Some("1280x720x60")).is_err());
         assert_eq!(
