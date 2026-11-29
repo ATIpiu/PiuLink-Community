@@ -51,6 +51,14 @@ A separate diagnostic sender dropped the first data shard of frame 1 before UDP 
 
 The Ubuntu 26.04 x86-64 suite now packages a source-built sender and its assets. In a test of the extracted DEB, the normal Host script launched the packaged binary (SHA-256 `db97a20403de1548c1272faf4b7f6bf0669d250136ea8fa9eecd170f70e184fe`) with a copy of the existing test pairing. On two separate Xvfb desktops, the native receiver negotiated AVC and HEVC from the X11 software sender. The first blocks contained 1 data + 2 parity shards for AVC and 4 + 2 for HEVC. For both codecs, source colors `e04030`, `3090e0`, `23bc57` yielded `df402e`, `2e90de`, `21bd56` on the receiving desktop. Both sessions disconnected. The test DEB was built privately with the existing suite version and X11 test configuration.
 
+On the physical Ubuntu 26.10 dual-V100 machine, the same packaged sender and receiver paired with a fresh PIN in an isolated loopback profile. They negotiated AVC and HEVC separately at 720p/30 and displayed the three colors as `e0412f`, `2f90de` and `22bc57` in both runs. The sender logged 2 data + 2 parity shards (AVC) and 1 + 2 (HEVC). These trials used Xvfb and software encoding and decoding. They establish operation on the physical machine and do not measure NVENC performance.
+
+### Distance to an independent Host
+
+The Windows candidate link response lists 44 Sunshine C/C++ translation units from its own `src` tree (24 top level, 15 Windows platform and 5 NVENC). Of those, 25 are rebuilt from the PiuLink overlay. The Linux candidate Ninja link rule also lists 44 application C/C++ units, counting the generated stream adapter. Neither build uses a standalone Rust Host entry point. Translation units vary in size and responsibility and may call substantial Rust code.
+
+An independent Host must own the process and authenticated host protocol, the path from capture and encoding to encrypted packet delivery, and session resources through disconnect, recovery and reconnect. It must also work through the installed Windows and Linux launchers with existing PiuLink pairing state and client features. Capture SDKs, codec libraries and native UI are external interfaces under this migration's scope.
+
 ## Remaining ownership
 
 - Windows Host uses the Sunshine runtime with Rust capture, NVENC input registration and live rate controls. Native session scheduling, remaining encoder orchestration, transport/control and platform paths require a call-site audit and migration.
