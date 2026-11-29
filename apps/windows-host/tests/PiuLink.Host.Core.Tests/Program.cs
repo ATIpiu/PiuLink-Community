@@ -688,6 +688,14 @@ static Task TestSessionGuardianActiveReset()
     AssertEqual(
         SunshineSessionGuardState.GracePeriod,
         guardian.Observe(retained, startedAt.AddSeconds(18)).State);
+    AssertEqual(SunshineSessionGuardState.Unknown,
+        guardian.Observe(retained with { ActiveStreamCount = -1 }, startedAt.AddSeconds(20)).State);
+    AssertEqual(SunshineSessionGuardState.GracePeriod,
+        guardian.Observe(retained, startedAt.AddSeconds(30)).State);
+    AssertEqual(SunshineSessionGuardState.ActiveStream,
+        guardian.Observe(active with { CurrentApplicationId = 0 }, startedAt.AddSeconds(31)).State);
+    AssertEqual(SunshineSessionGuardState.Ready,
+        guardian.Observe(retained with { CurrentApplicationId = 0 }, startedAt.AddSeconds(32)).State);
     return Task.CompletedTask;
 }
 

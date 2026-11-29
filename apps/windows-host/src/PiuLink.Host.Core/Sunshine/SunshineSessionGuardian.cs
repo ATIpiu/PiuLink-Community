@@ -5,7 +5,8 @@ public enum SunshineSessionGuardState
     Ready,
     ActiveStream,
     GracePeriod,
-    RecoveryRequired
+    RecoveryRequired,
+    Unknown
 }
 
 public sealed record SunshineSessionGuardObservation(
@@ -37,7 +38,13 @@ public sealed class SunshineSessionGuardian
         SunshineOverview overview,
         DateTimeOffset observedAt)
     {
-        if (!overview.HasCurrentApplication)
+        if (overview.ActiveStreamCount < 0)
+        {
+            Reset();
+            return new SunshineSessionGuardObservation(SunshineSessionGuardState.Unknown, 0, TimeSpan.Zero);
+        }
+
+        if (!overview.HasCurrentApplication && !overview.HasActiveStreams)
         {
             Reset();
             return new SunshineSessionGuardObservation(

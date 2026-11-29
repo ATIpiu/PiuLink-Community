@@ -1739,7 +1739,7 @@ public partial class MainWindow : Window
     {
         if (_sessionGuardianBusy || _remoteDisplaySettingsBusy || _displaySettingsBusy ||
             _sunshineConfigurationBusy ||
-            SessionGuardianCheckBox.IsChecked != true ||
+            (SessionGuardianCheckBox.IsChecked != true && !SunshineSessionStateText.IsVisible) ||
             !_sunshineAuthenticated)
         {
             return;
@@ -1759,9 +1759,15 @@ public partial class MainWindow : Window
                 credential.Secret);
             if (_remoteDisplaySettingsBusy || _sunshineConfigurationBusy) return;
             RenderSunshineOverview(overview);
+            if (SessionGuardianCheckBox.IsChecked != true) return;
             var observation = _sessionGuardian.Observe(overview, DateTimeOffset.UtcNow);
             switch (observation.State)
             {
+                case SunshineSessionGuardState.Unknown:
+                    SessionGuardianStatusText.Text = LocalizationService.Instance.TranslateLiteral("Waiting for the engine to report the session state.");
+                    SessionGuardianStatusText.Foreground = ResourceBrush("WarningBrush");
+                    break;
+
                 case SunshineSessionGuardState.Ready:
                     SessionGuardianStatusText.Text = "Ready. Session Guardian is watching for stale sessions.";
                     SessionGuardianStatusText.Foreground = ResourceBrush("SuccessBrush");
@@ -1788,8 +1794,14 @@ public partial class MainWindow : Window
         }
         catch (Exception exception)
         {
-            SessionGuardianStatusText.Text = "Session Guardian will retry when Sunshine becomes available.";
-            SessionGuardianStatusText.Foreground = ResourceBrush("WarningBrush");
+            _sessionGuardian.Reset();
+            _sunshineOverview = null;
+            ShowUnknownSessionState();
+            if (SessionGuardianCheckBox.IsChecked == true)
+            {
+                SessionGuardianStatusText.Text = "Session Guardian will retry when Sunshine becomes available.";
+                SessionGuardianStatusText.Foreground = ResourceBrush("WarningBrush");
+            }
             await _log.WriteAsync($"Session Guardian check failed: {DescribeExceptionForLog(exception)}");
         }
         finally
@@ -3414,7 +3426,11 @@ public partial class MainWindow : Window
         _sunshineOverview = overview;
         SunshineAppsCountText.Text = overview.ApplicationCount.ToString();
         SunshineClientsCountText.Text = overview.PairedClientCount.ToString();
-        if (!overview.HasCurrentApplication)
+        if (overview.ActiveStreamCount < 0)
+        {
+            ShowUnknownSessionState();
+        }
+        else if (!overview.HasCurrentApplication && !overview.HasActiveStreams)
         {
             SunshineSessionStateText.Text = "Ready";
             SunshineSessionStateText.Foreground = ResourceBrush("SuccessBrush");
@@ -3438,6 +3454,15 @@ public partial class MainWindow : Window
 
         EndSunshineSessionButton.IsEnabled = overview.HasRetainedApplication;
         UpdateDisplayControls();
+    }
+
+    private void ShowUnknownSessionState()
+    {
+        SunshineSessionStateText.Text = "—";
+        SunshineSessionStateText.Foreground = ResourceBrush("MutedBrush");
+        SunshineSessionStatusText.Text = LocalizationService.Instance.TranslateLiteral("Waiting for the engine to report the session state.");
+        EndSunshineSessionButton.IsEnabled = false;
+        EndSunshineSessionButton.Visibility = Visibility.Collapsed;
     }
 
     private async void EndSunshineSession_Click(object sender, RoutedEventArgs e)
