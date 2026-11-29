@@ -359,6 +359,18 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 整合版 0.2.191",
+    tag: "windows-0.2.191",
+    date: "2026-11-29",
+    changes: ["在「帮助与更新」加入七章节离线新手指南，首页可直接打开。", "对方地址框旁说明同网使用本机 IP、异地使用邀请链接。"],
+  },
+  {
+    title: "Android 0.3.302",
+    tag: "android-0.3.302",
+    date: "2026-11-29",
+    changes: ["在「设置 → 帮助」加入离线新手指南，涵盖扫码、IP 直连、主机审批和撤销信任。", "设备列表为空时会说明下一步，连接错误弹窗的帮助可跳到故障排查。"],
+  },
+  {
     title: "Windows 整合版 0.2.190",
     tag: "windows-0.2.190",
     date: "2026-11-29",
