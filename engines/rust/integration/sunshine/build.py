@@ -55,6 +55,23 @@ replace_once(anchor, """      BOOST_LOG(info) << "Rust NVENC decision target=" <
 """ + anchor + """
         BOOST_LOG(info) << "Rust NVENC committed target=" << *target
                         << " frame=" << frame_index << " average_bps=" << saved_config.rcParams.averageBitRate;""")
+# Manual requests, content-driven changes and ceiling restoration share one transaction.
+header = native.with_suffix(".h")
+signature = "bool apply_bitrate(uint32_t kbps)"
+declaration = header.read_text()
+if declaration.count(signature) != 1:
+    raise RuntimeError("Unsupported NVENC bitrate method")
+header.write_text(declaration.replace(signature, "bool apply_bitrate(uint32_t kbps, piulink::rate_change change = piulink::rate_change::adaptive)"))
+start = code.index("    if (!apply_bitrate(kbps))", code.index("bool nvenc_base::reconfigure_bitrate("))
+end = code.index("\n  }", start)
+code = code[:start] + "    return apply_bitrate(kbps, piulink::rate_change::manual);" + code[end:]
+start = code.index("    const auto restore_kbps", code.index("bool nvenc_base::set_content_adaptive_rate("))
+end = code.index("    content_adaptive_bitrate_update =", start)
+code = code[:start] + "    if (!apply_bitrate(0, enabled ? piulink::rate_change::enable : piulink::rate_change::disable)) return false;\n" + code[end:]
+replace_once("bool nvenc_base::apply_bitrate(uint32_t kbps) {", "bool nvenc_base::apply_bitrate(uint32_t kbps, piulink::rate_change change) {")
+start = code.index("\n", code.index("bool nvenc_base::apply_bitrate(")) + 1
+end = code.index("\n  }", start)
+code = code[:start] + (here / "live_rate.inc").read_text().rstrip() + code[end:]
 shutil.copy2(here / "encode.h", native.parent)
 start = code.index("    NV_ENC_MAP_INPUT_RESOURCE mapped_input_buffer", code.index("nvenc_encoded_frame nvenc_base::encode_frame("))
 end = code.index("    if (encoder_state.rfi_needs_confirmation)", start)

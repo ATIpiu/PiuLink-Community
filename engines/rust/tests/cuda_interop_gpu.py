@@ -10,14 +10,13 @@ import re
 import subprocess
 
 
-def run(source, toolchain, engine, result):
+def build_and_run(source, toolchain, engine, result, fixture):
     build = source / "build-piulink"
     result.mkdir(exist_ok=True, parents=True)
     env = dict(os.environ, PATH=os.pathsep.join((str(engine), str(toolchain), os.environ["PATH"])))
     db = json.loads(subprocess.check_output([toolchain / "ninja", "-C", build, "-t", "compdb", "-x"], env=env))
     # Use the production class definition and exactly the objects compiled into the candidate.
     entry, = (e for e in db if e["file"].endswith("/nvenc_d3d11_on_cuda.cpp"))
-    fixture = Path(__file__).with_name("cuda_interop_gpu.cpp").resolve()
     command = re.sub(r" -MD -MT .*? -o ", " -o ", entry["command"])
     command = command[:command.index(" -o ")] + f' -I"{engine.as_posix()}/overlay" -o "{result.as_posix()}/gpu.obj" -c "{fixture.as_posix()}"'
     command = command.replace("-I" + source.as_posix() + " ", '-I"' + engine.as_posix() + '/overlay" -I' + source.as_posix() + " ")
@@ -36,11 +35,15 @@ def run(source, toolchain, engine, result):
     output = f' -o "{(engine / "sunshine.exe").as_posix()}"'
     if link.count(output) != 1:
         raise ValueError("Unknown engine link output")
-    test = result / "cuda-interop-test.exe"
+    test = result / (fixture.stem + ".exe")
     rsp = result / "gpu.rsp"
     rsp.write_text(link.replace(output, f' -o "{test.as_posix()}"') + " -ld3d11")
     subprocess.run([toolchain / "c++.exe", "@" + rsp.as_posix()], cwd=build, env=env, check=True)
     subprocess.run([test], cwd=result, env=env, check=True)
+
+
+def run(source, toolchain, engine, result):
+    build_and_run(source, toolchain, engine, result, Path(__file__).with_suffix(".cpp").resolve())
     for name, w, h in (("first", 640, 360), ("resized", 854, 480), ("uhd", 3840, 2160), ("restored", 640, 360), ("fresh", 854, 480)):
         path = result / (name + ".hevc")
         stream, = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams",

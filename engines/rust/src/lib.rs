@@ -1,3 +1,6 @@
+mod live_rate;
+pub use live_rate::RateChange;
+
 /// Streaming encoder policy. The caller acknowledges only successful encoder changes.
 #[derive(Debug)]
 pub struct Controller {

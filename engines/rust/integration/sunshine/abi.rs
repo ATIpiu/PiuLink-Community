@@ -1,4 +1,5 @@
-use piulink_stream_rate::Controller;
+use piulink_stream_rate::{Controller, RateChange};
+use std::ffi::c_void;
 
 // The C++ owner creates one handle per encoder and calls it on its encoding thread.
 #[no_mangle]
@@ -24,6 +25,36 @@ pub unsafe extern "C" fn pl_rate_ceiling(handle: *mut Controller, rate: u32) {
 #[no_mangle]
 pub unsafe extern "C" fn pl_rate_applied(handle: *mut Controller, rate: u32) {
     (*handle).applied(rate);
+}
+#[no_mangle]
+pub unsafe extern "C" fn pl_rate_limit(handle: &Controller) -> u32 {
+    handle.ceiling_kbps()
+}
+#[no_mangle]
+pub unsafe extern "C" fn pl_rate_enabled(handle: &Controller) -> bool {
+    handle.enabled()
+}
+#[no_mangle]
+pub unsafe extern "C" fn pl_rate_change(
+    handle: &mut Controller,
+    kind: u32,
+    kbps: u32,
+    current_bps: u32,
+    vbv_bits: u32,
+    ready: bool,
+    ctx: *mut c_void,
+    submit: extern "C" fn(*mut c_void, u32, u32) -> bool,
+) -> bool {
+    let change = match kind {
+        0 => RateChange::Manual(kbps),
+        1 => RateChange::Adaptive(kbps),
+        2 => RateChange::Enable,
+        3 => RateChange::Disable,
+        _ => return false,
+    };
+    handle.change_rate(change, current_bps, vbv_bits, ready, |bps, bits| {
+        submit(ctx, bps, bits)
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn pl_rate_observe(handle: *mut Controller, bytes: u64, qp: u32, idr: u8) -> u32 {
