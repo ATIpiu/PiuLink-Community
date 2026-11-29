@@ -4,7 +4,12 @@
 @implementation PLAppleDeviceKey {
     SecKeyRef _key;
 }
-- (void)dealloc { if (_key) CFRelease(_key); }
+- (void)dealloc {
+    if (_key) CFRelease(_key);
+#if !__has_feature(objc_arc)
+    [super dealloc];
+#endif
+}
 
 - (BOOL)open:(NSError **)error {
     if (_key) return YES;

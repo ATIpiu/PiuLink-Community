@@ -37,8 +37,6 @@ def prepare(root):
     insert(app / "app.pro", anchor, """SOURCES += device-access/access.cpp
 macx {
     OBJECTIVE_SOURCES += device-access/mac-signer.mm device-access/PLAppleDeviceKey.m
-    QMAKE_OBJECTIVE_CFLAGS += -fobjc-arc
-    QMAKE_OBJECTIVE_CXXFLAGS += -fobjc-arc
     LIBS += -framework Security -framework Foundation
 } else {
     CONFIG += link_pkgconfig
