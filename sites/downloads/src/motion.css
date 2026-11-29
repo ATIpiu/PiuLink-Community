@@ -722,7 +722,7 @@ h3 {
 .platform-rail button:hover { color: white; background: #2a2c2f; }
 .platform-rail button[aria-selected="true"] { background: #eee7dd; color: #232120; font-weight: 600; }
 .platform-rail button:focus-visible { outline-offset: -2px; }
-.package-deck { margin-top: 14px; }
+.package-deck { margin-top: 22px; }
 .package-deck > [role="tabpanel"]:not([hidden]) { display: flow-root; }
 .package-deck ul {
   margin: 0; padding: 0; list-style: none; border: 1px solid #353639;
@@ -731,19 +731,19 @@ h3 {
 .package-row {
   display: grid; grid-template-columns: minmax(0, 1fr) 9rem;
   align-items: start; column-gap: clamp(18px, 4cqw, 38px);
-  padding: 24px clamp(16px, 3.2cqw, 28px);
+  padding: 30px clamp(20px, 3.8cqw, 34px);
 }
 .package-row + .package-row { border-top: 1px solid #343537; }
 .package-info { min-width: 0; }
 .package-title { display: flex; align-items: center; gap: 10px; min-height: 42px; }
 .package-icon { display: grid; place-items: center; width: 32px; height: 32px; flex: none; color: #dfcbb7; background: #33302f; border-radius: 8px; }
 .package-title h3 { margin: 0; font-size: 1.125rem; line-height: 1.4; font-weight: 620; letter-spacing: -.02em; }
-.package-info p { margin: 8px 0 10px; color: #d0cecb; font-size: 1rem; line-height: 1.65; }
+.package-info p { margin: 10px 0 14px; color: #d0cecb; font-size: 1rem; line-height: 1.65; }
 .package-meta { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 8px; font-size: .875rem; line-height: 1.6; }
 .package-meta span + span::before { content: "·"; margin-right: 8px; }
 .package-variant { display: inline-flex; align-items: center; gap: 9px; margin-top: 12px; color: #cac5c0; font-size: .875rem; }
 .package-variant select { color: var(--paper); background-color: #28282a; border: 1px solid #555252; padding: 6px 10px; border-radius: 6px; font: inherit; }
-.package-actions .download-route { display: grid; width: 100%; gap: 5px; text-align: center; }
+.package-actions .download-route { display: grid; width: 100%; gap: 9px; text-align: center; }
 .package-actions .download-origin { display: grid; place-items: center; min-height: 32px; color: #c2bdb7; font-size: .875rem; }
 .package-actions .download-origin:hover { color: white; text-decoration: underline; }
 .file-link {
@@ -758,7 +758,7 @@ h3 {
   .platform-rail { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @container (max-width: 470px) {
-  .package-row { grid-template-columns: 1fr; row-gap: 15px; padding: 18px; }
+  .package-row { grid-template-columns: 1fr; row-gap: 18px; padding: 22px 18px; }
   .package-actions .download-route { grid-template-columns: 1fr 1fr; align-items: center; column-gap: 10px; }
   .package-actions .download-status { grid-column: 1 / -1; text-align: left; }
   .package-actions .download-origin { min-height: 42px; }

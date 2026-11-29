@@ -359,6 +359,18 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 整合版 0.2.188",
+    tag: "windows-0.2.188",
+    date: "2026-11-29",
+    changes: ["首页保留两个连接入口，拉开本机信息、邀请和设置项的间距。", "Windows 主机使用基于 Sunshine 的串流引擎，安装包自带 x64 VC++ 运行库，修复部分电脑缺少 DLL 时无法接收连接的问题。"],
+  },
+  {
+    title: "Android 0.3.296",
+    tag: "android-0.3.296",
+    date: "2026-11-29",
+    changes: ["手机和平板首页两侧留出更多空间，设置分组和选项之间的间距增加。"],
+  },
+  {
     title: "Windows 整合版 0.2.183",
     tag: "windows-0.2.183",
     date: "2026-11-29",
