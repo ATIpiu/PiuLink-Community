@@ -25,11 +25,13 @@
         android:textColor="@color/home_desktop_text"
         android:fontFamily="sans-serif-medium"
         android:textSize="15sp" />
+    <com.limelight.piulink.DeviceActionRow
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="4dp" android:gravity="start|center_vertical">
     <Button
         android:id="@+id/pcSuperScreen"
-        android:layout_width="match_parent"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
         android:gravity="start|center_vertical"
         android:drawableStart="@drawable/ic_stream_pip"
         android:drawableTint="@color/home_ink"
@@ -38,7 +40,7 @@
         android:paddingEnd="12dp"
         android:minHeight="48dp"
         android:focusable="false"
-        android:background="@drawable/bg_home_add"
+        android:background="?android:attr/selectableItemBackground"
         android:stateListAnimator="@null"
         android:text="@string/pc_super_screen"
         android:textColor="@color/home_ink"
@@ -46,9 +48,8 @@
         android:textAllCaps="false" />
     <Button
         android:id="@+id/pcOpenLibrary"
-        android:layout_width="match_parent"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
         android:background="?android:attr/selectableItemBackground"
         android:gravity="start|center_vertical"
         android:drawableStart="@drawable/ic_computer"
@@ -64,4 +65,5 @@
         android:textAllCaps="false"
         android:textColor="@color/home_ink"
         android:textSize="14sp" />
+    </com.limelight.piulink.DeviceActionRow>
 </LinearLayout>

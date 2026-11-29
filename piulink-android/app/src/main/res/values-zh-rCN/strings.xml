@@ -563,4 +563,5 @@
     <string name="remote_pinch_title">双指控制电脑滚轮</string>
     <string name="remote_pinch_summary">在远程鼠标所在位置滚动。</string>
     <string name="remote_pinch_help">把鼠标移到图表上，再用两指张开或捏合。支持滚轮缩放的图表会放大或缩小。关闭后，双指只缩放这台设备上的画面。</string>
+    <string name="update_installed_version">当前安装版本 %1$s</string>
 </resources>

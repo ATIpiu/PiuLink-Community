@@ -64,6 +64,18 @@ public partial class MainWindow
         if (value is TextBox or System.Windows.Controls.ComboBox) AutomationProperties.SetName(value, title);
         Grid.SetColumn(value, 1);
         grid.Children.Add(value);
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.SizeChanged += (_, args) =>
+        {
+            if (!args.WidthChanged) return;
+            bool narrow = args.NewSize.Width < 460;
+            Grid.SetColumnSpan(labels, narrow ? 2 : 1);
+            Grid.SetColumn(value, narrow ? 0 : 1);
+            Grid.SetColumnSpan(value, narrow ? 2 : 1);
+            Grid.SetRow(value, narrow ? 1 : 0);
+            value.Margin = narrow ? new Thickness(0, 6, 0, 0) : new Thickness(0);
+        };
         return grid;
     }
 

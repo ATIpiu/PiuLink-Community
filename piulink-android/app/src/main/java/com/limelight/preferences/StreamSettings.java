@@ -146,6 +146,7 @@ public class StreamSettings extends Activity {
         introduction.setTextColor(getResources().getColor(R.color.piulink_text_secondary));
         introduction.setPaddingRelative(dp(16), 0, dp(16), dp(20));
         sectionContainer.addView(introduction);
+        addSectionRow(R.string.check_for_update, () -> startActivity(new Intent(this, UpdateActivity.class)));
         addSectionRow(R.string.setup_guide_title, () -> startActivity(
                 new Intent(this, com.limelight.piulink.SetupActivity.class)));
         addSectionRow(R.string.open_tailscale, () ->
@@ -476,6 +477,7 @@ public class StreamSettings extends Activity {
             }
 
             Preference updates = findPreference("check_updates");
+            if (updates != null) updates.setSummary(getString(R.string.update_installed_version, com.limelight.BuildConfig.VERSION_NAME));
             if (updates != null) updates.setOnPreferenceClickListener(pref -> {
                 startActivity(new Intent(getActivity(), UpdateActivity.class));
                 return true;

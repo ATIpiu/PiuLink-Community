@@ -8,7 +8,6 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.widget.Button;
-import android.widget.LinearLayout;
 import android.widget.TextView;
 import com.limelight.BuildConfig;
 import com.limelight.R;
@@ -27,18 +26,17 @@ public class UpdateActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         setTitle(R.string.check_for_update);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int)(24 * getResources().getDisplayMetrics().density);
-        root.setPadding(pad,pad,pad,pad);
-        status = new TextView(this);
-        action = new Button(this);
-        root.addView(status); root.addView(action); setContentView(root);
+        setContentView(R.layout.activity_update);
+        findViewById(R.id.addPcBackButton).setOnClickListener(v -> finish());
+        ((TextView)findViewById(R.id.installedVersion)).setText(getString(R.string.update_installed_version, BuildConfig.VERSION_NAME));
+        status = findViewById(R.id.updateStatus);
+        action = findViewById(R.id.updateAction);
         if (!installStatus(getIntent())) check();
     }
-    private void busy(String text) { status.setText(text); action.setVisibility(android.view.View.GONE); }
+    private void busy(String text) { status.setText(text); findViewById(R.id.updateBusy).setVisibility(android.view.View.VISIBLE); action.setVisibility(android.view.View.GONE); }
     private void offer(String text, String label, Runnable next) {
         if (isFinishing() || isDestroyed()) return;
+        findViewById(R.id.updateBusy).setVisibility(android.view.View.GONE);
         status.setText(text); action.setText(label); action.setVisibility(android.view.View.VISIBLE);
         action.setOnClickListener(v -> next.run());
     }

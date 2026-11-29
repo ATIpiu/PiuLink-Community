@@ -106,6 +106,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     {
         _repository = repository;
         InitializeComponent();
+        InstalledUpdateVersion.Text = $"当前安装版本 {PiuLink.Updates.ReleaseDownload.Channel(false).Installed}";
         InitializeAppearance();
         BrandTile.MouseEnter += (_, _) => BrandIcon.Replay();
         StreamSurface.MousePosition += (x,y,w,h) => _activeStream?.MousePosition(x,y,w,h);

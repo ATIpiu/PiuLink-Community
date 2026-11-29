@@ -111,7 +111,7 @@
     </ResourceDictionary>
   </Window.Resources>
   <DockPanel Background="{DynamicResource BackgroundBrush}">
-    <Border DockPanel.Dock="Left" Width="196" Background="{DynamicResource SidebarBrush}"
+    <Border DockPanel.Dock="Left" MinWidth="168" MaxWidth="224" Background="{DynamicResource SidebarBrush}"
             BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,1,0">
       <Border.Style>
         <Style TargetType="Border"><Style.Triggers>
@@ -267,8 +267,8 @@
         </StackPanel>
       </ScrollViewer>
       <Grid x:Name="SettingsPage" Visibility="Collapsed" Margin="22,24,18,0">
-        <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto"><StackPanel MaxWidth="650" Margin="12,2,18,24">
-<DockPanel Margin="0,0,0,3" MinHeight="52">
+        <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto"><StackPanel MaxWidth="840" Margin="12,2,18,24">
+<DockPanel Margin="0,0,0,15" MinHeight="52">
           <art:HostArtwork x:Name="SectionArt" DockPanel.Dock="Right" Illustrated="True" Symbol="Shield" Width="112" Height="53"/>
           <TextBlock x:Name="SectionHeading" FontSize="26" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
@@ -450,9 +450,20 @@
   <TextBlock x:Name="AppearanceError" TextWrapping="Wrap" Foreground="{DynamicResource ErrorBrush}"/>
 </StackPanel>
 <StackPanel x:Name="SupportGroup">
-<Button x:Name="ShowFirstConnectionGuide" HorizontalAlignment="Left" Margin="0,8,0,14" Click="ShowGuide_Click"/>
-<ContentControl x:Name="ClientLogBody"/>
-<Border Style="{StaticResource CardStyle}"><StackPanel><TextBlock Text="PiuLink Windows" FontSize="18" FontWeight="SemiBold"/><WrapPanel Margin="0,12,0,0"><Button x:Name="UpdateButton" Content="检查更新" Click="CheckForUpdate_Click" Margin="0,0,8,0"/><Button Content="查看运行记录" Click="ViewLogs_Click"/><Button Content="卸载与清理" Margin="8,0,0,0" Click="Cleanup_Click"/></WrapPanel><TextBlock x:Name="UpdateMessage" TextWrapping="Wrap" Margin="0,6,0,0"/></StackPanel></Border>
+  <Border Style="{StaticResource CardStyle}" Padding="20">
+    <StackPanel>
+      <TextBlock Text="软件更新" FontSize="18" FontWeight="SemiBold"/>
+      <TextBlock x:Name="InstalledUpdateVersion" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"/>
+      <TextBlock x:Name="UpdateMessage" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+      <Button x:Name="UpdateButton" HorizontalAlignment="Left" Content="检查更新" Click="CheckForUpdate_Click" MinHeight="34" Padding="14,4" Margin="0,14,0,0"/>
+    </StackPanel>
+  </Border>
+  <WrapPanel Margin="0,8,0,10">
+    <Button x:Name="ShowFirstConnectionGuide" Margin="0,4,8,4" Click="ShowGuide_Click"/>
+    <Button Content="查看运行记录" Margin="0,4,8,4" Click="ViewLogs_Click"/>
+    <Button Content="卸载与清理" Margin="0,4,8,4" Click="Cleanup_Click"/>
+  </WrapPanel>
+  <ContentControl x:Name="ClientLogBody"/>
 <Expander Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Diagnostics}" Header="连接遇到问题？" Margin="0,14"><StackPanel Margin="10">
 <TextBlock Text="连接详情" Style="{StaticResource SettingsSectionTitle}" Margin="0,18,0,0" />
                   <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="显示实时性能" Tag="在远程画面上显示帧率和网络数据。感觉卡顿时可以打开，用完可以关闭。"><CheckBox x:Name="PerformanceOverlayCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="显示实时性能" IsChecked="True"/></HeaderedContentControl>

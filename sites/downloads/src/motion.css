@@ -755,11 +755,11 @@ h3 {
 .package-note, .apple-preview-note { margin: 14px 0; color: #c6c1bd; font-size: .9375rem; line-height: 1.65; }
 .package-note a { color: var(--dusk); }
 @container (max-width: 610px) {
-  .platform-rail { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .platform-rail { grid-template-columns: repeat(auto-fit, minmax(min(6.75rem, 100%), 1fr)); gap: .35rem; }
 }
 @container (max-width: 470px) {
-  .package-row { grid-template-columns: 1fr; row-gap: 18px; padding: 22px 18px; }
-  .package-actions .download-route { grid-template-columns: 1fr 1fr; align-items: center; column-gap: 10px; }
+  .package-row { grid-template-columns: minmax(0, 1fr); row-gap: 1.25rem; padding: clamp(1.25rem, 5cqi, 1.75rem); }
+  .package-actions .download-route { grid-template-columns: repeat(auto-fit, minmax(min(8rem, 100%), 1fr)); align-items: center; gap: .625rem 1rem; }
   .package-actions .download-status { grid-column: 1 / -1; text-align: left; }
   .package-actions .download-origin { min-height: 42px; }
 }
