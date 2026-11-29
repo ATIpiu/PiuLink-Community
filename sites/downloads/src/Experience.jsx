@@ -382,7 +382,7 @@ const updates = [
     title: "Windows 整合版 0.2.182",
     tag: "windows-0.2.182",
     date: "2026-11-29",
-    changes: ["连接由主机主人审批。仅允许本次在断开后失效，长期信任需要 Windows Hello 身份验证。控制端会提示审批超时后重新连接。"],
+    changes: ["连接由主机主人审批。仅允许本次在断开后失效，长期信任需要 Windows Hello 身份验证。控制端会提示审批超时后重新连接。已用 Android 平板实测：仅本次放行、Windows Hello 信任、取消信任后重新审批，均已进入 Windows 桌面。"],
   },
   {
     title: "鸿蒙原生控制端 0.1.11",
