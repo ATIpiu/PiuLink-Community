@@ -31,6 +31,7 @@ pub struct Identity {
     path: PathBuf,
     pub id: String,
     _lock: fs::File,
+    writer: std::sync::Mutex<()>,
 }
 
 impl Identity {
@@ -80,10 +81,15 @@ impl Identity {
             path,
             id,
             _lock: lock,
+            writer: Default::default(),
         })
     }
 
     pub fn authorize(&self, pem: &str) -> Result<()> {
+        self.authorize_named(pem, "Paired client")
+    }
+    pub fn authorize_named(&self, pem: &str, name: &str) -> Result<()> {
+        let _writer = self.writer.lock().unwrap();
         let der = certificate(pem.as_bytes())?;
         let mut state: Value = serde_json::from_slice(&fs::read(&self.path)?)?;
         let devices = &mut state["root"]["named_devices"];
@@ -103,10 +109,22 @@ impl Identity {
                 return Ok(());
             }
         }
-        list.push(json!({"uuid":Uuid::new_v4().to_string(),"name":"Paired client","cert":pem,"enabled":true}));
+        list.push(json!({"uuid":Uuid::new_v4().to_string(),"name":name,"cert":pem,"enabled":true}));
         save(&self.path, &state)
     }
 
+    pub fn admin_tls(&self) -> Result<Arc<ServerConfig>> {
+        let key =
+            rustls_pemfile::private_key(&mut &self.key_pem[..])?.context("missing private key")?;
+        Ok(Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate(&self.public_pem)?], key)?,
+        ))
+    }
+    pub fn state(&self) -> Result<Value> {
+        Ok(serde_json::from_slice(&fs::read(&self.path)?)?)
+    }
     pub fn tls(&self) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
         let state: Value = serde_json::from_slice(&fs::read(&self.path)?)?;
         let mut trusted = Vec::new();
