@@ -311,3 +311,14 @@
      return [self createRequestFromString:urlString timeout:LONG_TIMEOUT_SEC];
  }
  
+diff --git a/Limelight/UIAppView.m b/Limelight/UIAppView.m
+--- a/Limelight/UIAppView.m
++++ b/Limelight/UIAppView.m
+@@ -23,6 +23,7 @@
+ - (id) initWithApp:(TemporaryApp*)app cache:(NSCache*)cache andCallback:(id<AppCallback>)callback {
+     self = [super init];
+     _app = app;
++    self.accessibilityLabel = app.name;
+     _callback = callback;
+     _artCache = cache;
+     
