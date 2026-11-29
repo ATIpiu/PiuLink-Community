@@ -14,16 +14,18 @@ PiuLink Rust 是完全全新的开发版本。自本次发布起，后续优化�
 
 ## 下载与连接
 
-| 设备 | Rust 主线安装包 |
-| --- | --- |
-| Windows 整合版 | [0.2.145 · 首次安装小包](https://github.com/ATIpiu/PiuLink-Community/releases/download/windows-0.2.145/PiuLink-Windows-0.2.145-win-x64-compact.exe) · [标准 EXE](https://github.com/ATIpiu/PiuLink-Community/releases/download/windows-0.2.145/PiuLink-Windows-0.2.145-win-x64.exe) |
-| Android | [0.3.264 · 通用 APK](https://github.com/ATIpiu/PiuLink-Community/releases/download/android-0.3.264/PiuLink-Android-0.3.264-nonRoot-universal-release.apk) · [ARM64 精简 APK](https://github.com/ATIpiu/PiuLink-Community/releases/download/android-0.3.264/PiuLink-Android-0.3.264-nonRoot-arm64-v8a-release.apk) |
-| Linux 整合版 | [0.1.1 · DEB](https://github.com/ATIpiu/PiuLink-Community/releases/download/rust-2026.11.28/piulink-suite_0.1.1-1_amd64.deb) |
-| 鸿蒙模拟器 | [0.1.7 · API 24 未签名 HAP](https://github.com/ATIpiu/PiuLink-Community/releases/download/rust-2026.11.28/PiuLink-Harmony-0.1.7-API24-emulator-unsigned.hap) |
+官网默认通过 CDN 镜像下载并校验安装包的 SHA-256。每个文件旁也提供 GitHub 原始下载。
 
-iOS 提供集成源码，macOS 本轮留空。各平台验证范围见版本说明。
+| 平台 | 官网下载 | GitHub 版本 |
+| --- | --- | --- |
+| Windows x64 | [整合版，小包或完整 EXE](https://atipiu.github.io/PiuLink-Community/?platform=windows#downloads) | [0.2.182](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.182) |
+| Android | [通用或 ARM64 APK](https://atipiu.github.io/PiuLink-Community/?platform=android#downloads) | [0.3.293](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.293) |
+| iPhone / iPad | [ARM64 未签名 IPA](https://atipiu.github.io/PiuLink-Community/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
+| 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://atipiu.github.io/PiuLink-Community/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
+| macOS | [Apple Silicon 或 Intel ZIP](https://atipiu.github.io/PiuLink-Community/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
+| Linux | [整合版、独立客户端和被控端](https://atipiu.github.io/PiuLink-Community/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
 
-1. Windows 默认安装整合版。想让其他设备连接这台电脑时，打开 PiuLink Host。想用这台电脑控制其他主机时，打开 PiuLink Client。Android 手机、平板和电视默认选择通用版。
+1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。
 3. 选择「桌面」或已配置的游戏、应用开始串流。Windows Host 与各客户端均可直接启动，局域网使用无需 PiuLink 账号。
 4. 异地使用可手动添加可达地址、使用自己配置的 Tailscale，或在支持的版本上使用 Host 生成的私有邀请。邀请服务用于发现地址和协商直连，目前属实验功能。PiuLink 不提供音视频中转。
@@ -40,9 +42,9 @@ iOS 提供集成源码，macOS 本轮留空。各平台验证范围见版本说�
 | Windows Client | 管理主机、启动桌面与游戏、设置串流画质，提供图形界面和命令行。 |
 | Android 手机、平板、电视 | 桌面和游戏串流、键鼠、触控、手柄。手机和平板另有桌面快捷栏、文件互传、麦克风回传和 SSH 终端。 |
 | Linux Host / Client | 控制端提供 amd64 和 arm64 的 DEB 及便携压缩包，需另装 Moonlight Qt。Ubuntu 26.04 amd64 被控端也提供 DEB 及压缩包。 |
-| macOS | 0.1.7 支持邀请链接 P2P 打洞。未在 Mac 真机上验证。当前提供未签名、未公证的预览包，依赖 Moonlight.app。 |
-| iOS / iPadOS | 0.1.4 提供 ARM64 未签名 IPA，支持 iOS / iPadOS 15 及以上。iPhone 模拟器完成桌面影音和输入验证；真机安装前需自行签名。 |
-| HarmonyOS NEXT | 原生客户端 0.1.2 提供 ARM64 / x86_64 未签名 HAP。支持局域网 PIN 配对，已在 DevEco Studio 手机模拟器验证桌面影音和输入。 |
+| macOS | 0.1.14 内置串流接收引擎和直连工具。应用未签名、未公证。macOS 构建机已验证解压后的接收器能启动，个人 Mac 的影音串流尚待实测。 |
+| iOS / iPadOS | 0.1.6 提供 ARM64 未签名 IPA，支持 iOS / iPadOS 15 及以上。iPhone 模拟器完成桌面影音和输入验证；真机安装前需自行签名。 |
+| HarmonyOS NEXT | 原生客户端 0.1.11 提供 ARM64 / x86_64 未签名 HAP。API 24 模拟器已安装并发现局域网主机。 |
 
 主播目前预算有限，手头没有用于实测的苹果设备。
 

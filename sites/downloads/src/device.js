@@ -60,6 +60,11 @@ export function recommendDevice(userAgent, touch = 0, hints = {}) {
     (bits === "32" && !hints.wow64 && !arm64 && !x64) ||
     (/i[3-6]86|armv[5-8]l/i.test(userAgent) && !x64 && !arm64);
   if (is32) return standIn(name, "当前仅提供 64 位安装包");
+  if (id === "macos") {
+    if (arm64) return choice(packages.find(item => item.id === "mac-arm64"));
+    if (x64) return choice(packages.find(item => item.id === "mac-x64"));
+    return standIn(name, "请选择 Apple Silicon 或 Intel 安装包");
+  }
   if (id === "windows") {
     if (arm64 || cpu === "arm")
       return standIn("Windows ARM", "当前提供 x64 安装包");

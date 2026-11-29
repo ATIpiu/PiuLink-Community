@@ -367,6 +367,18 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "macOS 控制端 0.1.14",
+    tag: "macos-0.1.14",
+    date: "2026-11-29",
+    changes: ["Apple Silicon 和 Intel 应用包均内置 PiuLink 串流接收器与直连工具。"],
+  },
+  {
+    title: "iPhone / iPad 控制端 0.1.6",
+    tag: "ios-0.1.6",
+    date: "2026-11-29",
+    changes: ["首次使用 IP 可核对目标主机标识并请求授权。VoiceOver 可读出桌面和应用卡片名称。"],
+  },
+  {
     title: "Windows 整合版 0.2.182",
     tag: "windows-0.2.182",
     date: "2026-11-29",

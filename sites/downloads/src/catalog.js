@@ -62,8 +62,22 @@ export const platforms = [
   {
     id: "macos",
     name: "macOS",
-    packages: [],
-    note: "macOS Rust 安装包暂未发布。",
+    packages: [
+      {
+        id: "mac-arm64", title: "Apple Silicon 控制端", role: "client",
+        description: "适用于 M 系列 Mac，内置串流接收引擎和直连工具。",
+        version: "0.1.14", arch: "ARM64", format: "ZIP", bytes: 104802753,
+        url: published("macos-0.1.14", "PiuLink-Mac-0.1.14-osx-arm64-unsigned.zip"),
+      },
+      {
+        id: "mac-x64", title: "Intel 控制端", role: "client",
+        description: "适用于 Intel Mac，内置串流接收引擎和直连工具。",
+        version: "0.1.14", arch: "x64", format: "ZIP", bytes: 106787334,
+        url: published("macos-0.1.14", "PiuLink-Mac-0.1.14-osx-x64-unsigned.zip"),
+      },
+    ],
+    note: "应用未签名、未公证。已在 macOS 构建机验证接收器可启动，个人 Mac 的桌面与音频尚待实测。",
+    source: repository + "/tree/macos-0.1.14/apps/macos-client",
   },
   {
     id: "ios",
@@ -75,16 +89,16 @@ export const platforms = [
         role: "mobile",
         description:
           "适用于 iOS / iPadOS 15 及以上。下载后须自行签名才能安装。",
-        version: "0.1.4",
+        version: "0.1.6",
         arch: "ARM64",
         format: "IPA",
-        bytes: 7044329,
-        url: published("mobile-preview-2026.11.27", "PiuLink-iOS-0.1.4-arm64-unsigned.ipa"),
+        bytes: 7330690,
+        url: published("ios-0.1.6", "PiuLink-iOS-0.1.6-arm64-unsigned.ipa"),
       },
     ],
     testNote: "iPhone 模拟器已验证桌面画面、声音和键鼠输入。实体 iPhone 和 iPad 尚未实测。",
-    note: "Rust 主线目前提供集成源码。下列旧版 IPA 由 Xcode 构建，未签名。也可以从源码构建并使用自己的开发团队签名。",
-    source: repository + "/tree/mobile-preview-2026.11.27/apps/ios-client",
+    note: "支持 IP 直连和主机授权。VoiceOver 可读出带封面的应用名称。",
+    source: repository + "/tree/ios-0.1.6/apps/ios-client",
   },
   {
     id: "harmony",
