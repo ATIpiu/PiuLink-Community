@@ -1,0 +1,27 @@
+# Windows Sunshine → Rust 功能核对
+
+范围包含 Windows Host、共用串流内核及 PiuLink 对 Sunshine 的修改。系统 SDK、编解码库和原生界面沿用。每条功能需要记录原入口、Rust 调用路径、正常行为、失败与断开时的行为，以及对应测试。通过首帧只覆盖一次会话的媒体路径。
+
+## 本次盘点
+
+对 Community 的 `apps/stream-engine/upstream.json` 固定的 Sunshine `14ffa6fdaa53f7b51512be2b3d24f3939695403c` 应用 18 个项目补丁，并在固定的 Simple-Web-Server 子模块上应用 2 个依赖补丁。该配方标记为 `2026.516.143833-piulink.20`。此前实际安装的套件 0.2.182 中的清单标记为 `piulink.21-device-access`，记录的 Rust 修订为 `f27fe66`。其额外二进制改动与该配方之间尚待逐项核对。
+
+| 核对项 | 已盘点 | 当前证据 |
+| --- | ---: | --- |
+| 固定主仓库文件、依赖引用及补丁新增文件 | 533 | 逐路径见 [source-files.csv](source-files.csv)。子模块引用不展开计入此数。 |
+| 共用和 Windows C/C++ 源码、头文件和工具 | 100 个文件 | 解析到 1,250 个函数定义，位置见 [native-functions.csv](native-functions.csv)。宏展开、声明、条件编译分支及依赖内部代码仍需人工核对。 |
+| Windows HLSL 着色器 | 34 个文件 | 与上述 100 个文件合计 39,050 个物理行，含空行和注释。着色器行为需单独验证。 |
+| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 6 个在 Rust 有入口，19 个没有对应处理器。已有入口仍需校验请求、响应、持久化和错误语义。 |
+
+## 已知功能差距
+
+| 功能 | 对应源码 | Rust 独立 Host 现状 |
+| --- | --- | --- |
+| 应用目录、进程生命周期和恢复会话 | `process.cpp`、`nvhttp.cpp` | 公开入口列出 Desktop，`/resume` 返回 503。现有桌面重新启动和恢复原应用需要分开测试。 |
+| HEVC、AV1、HDR、色度格式 | `video.cpp`、`video_colorspace.cpp`、Windows 着色器 | SDP 接受 AVC。需按显示设备、编码器和接收端分别验证格式及输出颜色。 |
+| 音频布局 | `audio.cpp`、`platform/windows/audio.cpp` | SDP 只接受双声道。环绕声、声道映射和端点切换待核对。 |
+| 输入回传 | `input.cpp`、`platform/windows/input.cpp` | 已有键盘、鼠标、滚轮和文字输入处理。原生触摸、笔、控制器及反馈仍需对应实现和设备验证。 |
+| 运行中调整 | `stream.cpp`、`video.cpp`、`live_capture.h` 及 PiuLink 补丁 | 当前单次启动配置不能覆盖原实现的换屏、改分辨率、改帧率、码率调整和重建编码器。 |
+| 网络和设备差异 | `network.cpp`、`upnp.cpp`、`src/nvenc`、`platform/windows` | 本机物理屏上通过的 IPv4、单显卡和单会话路径只覆盖原功能的一部分。其他网卡、GPU 和多用户场景仍需逐项核对。 |
+
+生成清单时，在安装了 `tree-sitter==0.25.2`、`tree-sitter-cpp==0.23.4` 和 `tree-sitter-c==0.24.1` 的 Python 环境运行 `python index.py <已应用补丁的源码目录> <新的输出目录>`。CSV 中的函数定义是人工审查的起点。单凭行数差、函数名或路径匹配无法得出剩余移植百分比。

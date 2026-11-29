@@ -1,0 +1,26 @@
+verb,original_path,rust_handler
+GET,/api/browse,absent
+GET,/api/apps,present; equivalence open
+POST,/api/apps,absent
+DELETE,/api/apps/([0-9]+),absent
+POST,/api/apps/close,absent
+GET,/api/clients/list,present; equivalence open
+POST,/api/clients/unpair,absent
+POST,/api/clients/unpair-all,absent
+POST,/api/clients/update,absent
+GET,/api/config,present; equivalence open
+POST,/api/config,absent
+GET,/api/configLocale,absent
+GET,/api/covers/([0-9]+),absent
+POST,/api/covers/upload,absent
+GET,/api/csrf-token,absent
+POST,/api/password,absent
+POST,/api/pin,absent
+GET,/api/logs,absent
+GET,/api/piulink/state,present; equivalence open
+POST,/api/piulink/prepared,present; equivalence open
+POST,/api/piulink/device-access,present; equivalence open
+POST,/api/reset-display-device-persistence,absent
+POST,/api/restart,absent
+GET,/api/vigembus/status,absent
+POST,/api/vigembus/install,absent
