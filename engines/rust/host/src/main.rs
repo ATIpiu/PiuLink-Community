@@ -20,6 +20,7 @@ mod codec_support;
 mod audio_sender;
 mod display;
 mod enrollment;
+mod engine_config;
 mod encoded_frame;
 mod frame_rate;
 #[path = "../../integration/wire/fec.rs"]
@@ -354,18 +355,19 @@ fn main() -> Result<()> {
             gated,
         )
     };
+    let catalog = app_catalog::Catalog::open(
+        &profile,
+        env::current_exe()?
+            .parent()
+            .context("missing engine directory")?
+            .into(),
+        installed,
+    )?;
     let host = Arc::new(Host {
         identity: Identity::open(&profile)?,
-        catalog: app_catalog::Catalog::open(
-            &profile,
-            env::current_exe()?
-                .parent()
-                .context("missing engine directory")?
-                .into(),
-            installed,
-        )?,
+        sessions: session::Sessions::new(bind, port, catalog.stream_audio)?,
+        catalog,
         enrollment: Enrollment::default(),
-        sessions: session::Sessions::new(bind, port)?,
         name,
         port,
         connections: AtomicUsize::new(0),

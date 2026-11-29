@@ -1,5 +1,6 @@
 mod app_catalog;
 mod app_id;
+mod engine_config;
 
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -20,7 +21,7 @@ fn main() -> Result<()> {
     })).collect();
     println!(
         "{}",
-        json!({"management": catalog.management().unwrap_or(json!("invalid")), "apps": rows})
+        json!({"stream_audio":catalog.stream_audio,"management": catalog.management().unwrap_or(json!("invalid")), "apps": rows})
     );
     Ok(())
 }

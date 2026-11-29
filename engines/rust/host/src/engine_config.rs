@@ -1,0 +1,71 @@
+// Sunshine options can span lines inside a list, including lists for other settings.
+// Treat # and brackets inside a JSON string as literal command characters.
+pub fn option(config: &str, name: &str) -> Option<String> {
+    let mut lines = config.trim_start_matches('\u{feff}').lines();
+    while let Some(line) = lines.next() {
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        if key.contains('#') {
+            continue;
+        }
+        let wanted = key.trim() == name;
+        let raw = raw.trim_start();
+        if !raw.starts_with('[') {
+            let value = raw.split('#').next().unwrap_or("").trim();
+            if wanted && !value.is_empty() {
+                return Some(value.to_owned());
+            }
+            continue;
+        }
+        let mut data = String::new();
+        let mut depth = 0usize;
+        let mut quoted = false;
+        let mut escaped = false;
+        'list: for part in std::iter::once(raw).chain(lines.by_ref()) {
+            for c in part.chars() {
+                if !quoted && c == '#' {
+                    break;
+                }
+                if wanted {
+                    data.push(c);
+                }
+                if quoted {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        quoted = false;
+                    }
+                } else {
+                    match c {
+                        '"' => quoted = true,
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break 'list;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if wanted {
+                data.push('\n');
+            }
+        }
+        if wanted {
+            return Some(data);
+        }
+    }
+    None
+}
+
+// Match bool_f for existing Sunshine profiles, including legacy values containing '1'.
+pub fn stream_audio(config: &str) -> bool {
+    option(config, "stream_audio").is_none_or(|value| {
+        matches!(value.as_str(), "true" | "yes" | "enable" | "enabled" | "on") || value.contains('1')
+    })
+}

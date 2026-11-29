@@ -577,6 +577,7 @@ pub fn stream(
     client_ip: std::net::IpAddr,
     local_ip: std::net::IpAddr,
     audio: UdpSocket,
+    stream_audio: bool,
     key_id: u32,
     control: UdpSocket,
     video: UdpSocket,
@@ -656,18 +657,22 @@ pub fn stream(
         if let (Some(_), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
                 capture = Some(Capture::start(mode, output)?);
-                sound = crate::audio::Worker::start(
-                    audio_socket.take().context("missing audio socket")?,
-                    addr.ip(),
-                    ping,
-                    key,
-                    key_id,
-                    mode.audio_ms,
-                    mode.audio_bps,
-                    mode.audio_layout,
-                )
-                .map_err(|e| eprintln!("Audio: worker could not start: {e}"))
-                .ok();
+                if stream_audio {
+                    sound = crate::audio::Worker::start(
+                        audio_socket.take().context("missing audio socket")?,
+                        addr.ip(),
+                        ping,
+                        key,
+                        key_id,
+                        mode.audio_ms,
+                        mode.audio_bps,
+                        mode.audio_layout,
+                    )
+                    .map_err(|e| eprintln!("Audio: worker could not start: {e}"))
+                    .ok();
+                } else {
+                    eprintln!("Audio: disabled by stream_audio");
+                }
                 received_frame = Instant::now();
             }
             if let Some(Err(error)) = sound.as_mut().map(crate::audio::Worker::check) {

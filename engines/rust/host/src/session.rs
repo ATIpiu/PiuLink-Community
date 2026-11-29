@@ -28,6 +28,7 @@ pub struct Sessions {
     rtsp: TcpListener,
     bind: IpAddr,
     base: u16,
+    stream_audio: bool,
 }
 pub struct Launch(std::sync::mpsc::Receiver<Result<u16>>);
 impl Launch {
@@ -44,12 +45,13 @@ struct Registry {
 }
 
 impl Sessions {
-    pub fn new(bind: IpAddr, base: u16) -> Result<Self> {
+    pub fn new(bind: IpAddr, base: u16, stream_audio: bool) -> Result<Self> {
         Ok(Self {
             registry: Mutex::default(),
             rtsp: TcpListener::bind((bind, base.checked_add(21).context("invalid RTSP port")?))?,
             bind,
             base,
+            stream_audio,
         })
     }
 
@@ -122,6 +124,7 @@ impl Sessions {
         let port = listener.local_addr()?.port();
         let mut transport = Transport::new(self.bind, Some(self.base))?;
         transport.output = output;
+        transport.stream_audio = self.stream_audio;
         transport.requested_mode = q.get("mode").cloned();
         transport.surround = q
             .get("surroundparams")
@@ -252,6 +255,7 @@ impl Sessions {
 }
 
 struct Transport {
+    stream_audio: bool,
     surround: Option<crate::stream_budget::AudioLayout>,
     requested_mode: Option<String>,
     output: Option<String>,
@@ -266,6 +270,7 @@ impl Transport {
     fn new(bind: IpAddr, base: Option<u16>) -> Result<Self> {
         let bind = |offset| UdpSocket::bind((bind, base.map_or(0, |p| p + offset)));
         Ok(Self {
+            stream_audio: true,
             requested_mode: None,
             surround: None,
             output: None,
@@ -419,6 +424,7 @@ impl Transport {
                     peer,
                     local,
                     self.audio,
+                    self.stream_audio,
                     key_id,
                     self.control,
                     self.video,

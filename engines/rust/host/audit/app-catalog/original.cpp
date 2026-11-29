@@ -39,17 +39,20 @@ struct { std::vector<prep_cmd_t> prep_cmds; } sunshine;
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     fs::current_path(fs::path(argv[1]).parent_path());
+    bool stream_audio = true;
     try {
         std::ifstream file("sunshine.conf", std::ios::binary);
         std::ostringstream buffer;
         buffer << file.rdbuf();
         auto vars = config::parse_config(buffer.str());
+        config::bool_f(vars,"stream_audio",stream_audio);
         config::list_prep_cmd_f(vars,"global_prep_cmd",config::sunshine.prep_cmds);
     } catch (const std::exception &) {
         std::cout << "\"invalid-config\"\n";
         return 0;
     }
     json result;
+    result["stream_audio"] = stream_audio;
     try {
         auto file_tree = json::parse(std::ifstream(argv[1]));
 #include "management.inc"

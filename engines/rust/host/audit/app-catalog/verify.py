@@ -26,6 +26,7 @@ src = (args.source / "src/process.cpp").read_text(encoding="utf8")
 web = (args.source / "src/confighttp.cpp").read_text(encoding="utf8")
 config = (args.source / "src/config.cpp").read_text(encoding="utf8")
 (work / "config.inc").write_text(between(config, "  bool endline(char ch)", "  template<typename T, typename F>") +
+                                 between(config, "  bool to_bool(", "  void double_f(") +
                                  between(config, "  void list_prep_cmd_f(", "  void list_int_f("))
 (work / "prep.inc").write_text(between(src, "std::vector<proc::cmd_t> prep_cmds;", "std::vector<std::string> detached;"))
 (work / "functions.inc").write_text(between(src, "std::string_view::iterator find_match(", "std::optional<proc::proc_t> parse("))
@@ -39,6 +40,7 @@ shutil.copy(host / "Cargo.lock", work)
 (work / "src").mkdir()
 shutil.copy(audit / "candidate.rs", work / "src/main.rs")
 shutil.copy(host / "src/app_catalog.rs", work / "src")
+shutil.copy(host / "src/engine_config.rs", work / "src")
 shutil.copy(host.parent / "integration/wire/app_id.rs", work / "src")
 shutil.copytree(host / "assets", work / "assets")
 build = run(args.cargo.resolve(), "build", "--locked", "--bin", "catalog-audit", "--message-format=json",
@@ -77,6 +79,12 @@ for name, options, conf in [
         {"name":"First", "prep-cmd":[{"do":"local","undo":"undo-local"}], **options},
         {"name":"Second", "exclude-global-prep-cmd":True}]}
     configs[name] = conf
+for i, value in enumerate(("true", "yes", "enable", "enabled", "on", "1", "01", "11", "setting1",
+                           "false", "no", "disable", "off", "0", "TRUE", "ON", "True", "garbage",
+                           "", "false  # silence", "true\nstream_audio=false", "false\nstream_audio=true")):
+    name = f"stream-audio-{i}"
+    cases[name] = cases["defaults"]
+    configs[name] = "stream_audio=" + value
 for name, document in cases.items():
     directory = work / name
     directory.mkdir()

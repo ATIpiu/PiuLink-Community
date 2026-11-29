@@ -126,71 +126,15 @@ pub struct Catalog {
     path: PathBuf,
     engine: PathBuf,
     global: Vec<Preparation>,
+    pub stream_audio: bool,
     cached: Mutex<(Vec<u8>, Arc<Vec<Application>>)>,
 }
 
-// Sunshine options can span lines inside a list, including lists for other settings.
-// Treat # and brackets inside a JSON string as literal command characters.
 fn global_preparation(config: &str) -> Result<Vec<Preparation>> {
-    let mut lines = config.trim_start_matches('\u{feff}').lines();
-    while let Some(line) = lines.next() {
-        let Some((key, raw)) = line.split_once('=') else {
-            continue;
-        };
-        if key.contains('#') {
-            continue;
-        }
-        let wanted = key.trim() == "global_prep_cmd";
-        let raw = raw.trim_start();
-        if !raw.starts_with('[') {
-            if wanted && !raw.split('#').next().unwrap_or("").trim().is_empty() {
-                bail!("global_prep_cmd must be a list");
-            }
-            continue;
-        }
-        let mut data = String::new();
-        let mut depth = 0usize;
-        let mut quoted = false;
-        let mut escaped = false;
-        'list: for part in std::iter::once(raw).chain(lines.by_ref()) {
-            for c in part.chars() {
-                if !quoted && c == '#' {
-                    break;
-                }
-                if wanted {
-                    data.push(c);
-                }
-                if quoted {
-                    if escaped {
-                        escaped = false;
-                    } else if c == '\\' {
-                        escaped = true;
-                    } else if c == '"' {
-                        quoted = false;
-                    }
-                } else {
-                    match c {
-                        '"' => quoted = true,
-                        '[' => depth += 1,
-                        ']' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break 'list;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if wanted {
-                data.push('\n');
-            }
-        }
-        if wanted {
-            return serde_json::from_str(&data).context("invalid global_prep_cmd");
-        }
+    match crate::engine_config::option(config, "global_prep_cmd") {
+        Some(data) => serde_json::from_str(&data).context("invalid global_prep_cmd"),
+        None => Ok(Vec::new()),
     }
-    Ok(Vec::new())
 }
 
 impl Catalog {
@@ -204,10 +148,10 @@ impl Catalog {
             file.as_file().sync_all()?;
             file.persist_noclobber(&config)?;
         }
-        let global = if config.try_exists()? {
-            global_preparation(&fs::read_to_string(&config)?)?
+        let settings = if config.try_exists()? {
+            fs::read_to_string(&config)?
         } else {
-            Vec::new()
+            String::new()
         };
         if !path.try_exists()? {
             let legacy = engine.join("config/apps.json");
@@ -224,7 +168,8 @@ impl Catalog {
         Ok(Self {
             path,
             engine,
-            global,
+            global: global_preparation(&settings)?,
+            stream_audio: crate::engine_config::stream_audio(&settings),
             cached: Mutex::default(),
         })
     }
