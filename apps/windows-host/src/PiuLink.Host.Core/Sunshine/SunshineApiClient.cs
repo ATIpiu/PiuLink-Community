@@ -67,7 +67,8 @@ public sealed record SunshineDisplayState(
 /// </summary>
 public sealed class SunshineApiClient : IDisposable
 {
-    public static readonly Uri DefaultEndpoint = new("https://localhost:47990/");
+    // The local engine binds its management listener to the IPv4 loopback address.
+    public static readonly Uri DefaultEndpoint = new("https://127.0.0.1:47990/");
     private static readonly Regex ActiveSessionsPattern = new(
         @"active sessions:\s*(\d+)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
