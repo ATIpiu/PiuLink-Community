@@ -26,6 +26,7 @@ pub struct Mode {
     width: u32,
     height: u32,
     fps: u32,
+    rate: crate::frame_rate::FrameRate,
     packet: usize,
     min_fec: u32,
     csc: u32,
@@ -46,6 +47,10 @@ impl Mode {
     }
     pub fn from_sdp(s: &str, host: Option<&str>) -> Result<Self> {
         let offer = crate::announce::parse(s.as_bytes()).context("invalid RTSP announcement")?;
+        ensure!(
+            (1..=120).contains(&offer.fps),
+            "unsupported video frame rate"
+        );
         let codec = match offer.codec {
             0 => Codec::Avc,
             1 if crate::codec::hevc_available() => Codec::Hevc,
@@ -66,6 +71,10 @@ impl Mode {
             width: offer.width.try_into()?,
             height: offer.height.try_into()?,
             fps: offer.fps.try_into()?,
+            rate: crate::frame_rate::FrameRate::negotiated(
+                offer.fps.try_into()?,
+                offer.refresh.try_into()?,
+            ),
             audio_ms: offer.packet_duration.try_into()?,
             bitrate_kbps: budget.video_kbps.try_into()?,
             link_kbps: if offer.configured > 0 {
@@ -86,7 +95,6 @@ impl Mode {
                 && m.csc <= 3
                 && m.width % 2 == 0
                 && m.height % 2 == 0
-                && (1..=120).contains(&m.fps)
                 && (256..=1472).contains(&m.packet),
             "unsupported video dimensions or packet size"
         );
@@ -115,6 +123,7 @@ struct Capture {
     source: String,
     hardware: bool,
     first: Option<EncodedFrame>,
+    clock: Option<(Duration, Instant)>,
     frames: mpsc::Receiver<EncodedFrame>,
 }
 impl Drop for Capture {
@@ -124,6 +133,13 @@ impl Drop for Capture {
     }
 }
 impl Capture {
+    fn presentation_time(&mut self, pts: Option<Duration>) -> Option<Instant> {
+        let pts = pts?;
+        let now = Instant::now();
+        let (first, origin) = *self.clock.get_or_insert((pts, now));
+        Some(origin.checked_add(pts.checked_sub(first)?)?.min(now))
+    }
+
     fn start(m: Mode, output: Option<&str>) -> Result<Self> {
         let index = output
             .map(crate::display::output_index)
@@ -140,7 +156,7 @@ impl Capture {
         };
         let source = format!(
             "gfxcapture=hmonitor={}:max_framerate={}:width={}:height={}:resize_mode=scale_aspect:output_fmt=bgra",
-            monitor.0 as usize, m.fps, m.width, m.height
+            monitor.0 as usize, m.rate, m.width, m.height
         );
         let executable = encoder_path()?;
         // WGC returns the SDR desktop before the monitor's HDR white boost.
@@ -148,7 +164,7 @@ impl Capture {
         // Other negotiated matrices and ranges use an explicit conversion.
         let legacy = format!(
             "ddagrab=output_idx={index}:framerate={}:output_fmt=bgra",
-            m.fps
+            m.rate
         );
         for (capture_source, hardware) in [(&source, true), (&source, false), (&legacy, false)] {
             if m.codec == Codec::Av1 && !hardware {
@@ -190,8 +206,10 @@ impl Capture {
             "-i",
             source,
             "-an",
-            "-r",
-            &m.fps.to_string(),
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "1:90000",
         ]);
         if !hardware || m.csc != 2 {
             command.args([
@@ -276,7 +294,7 @@ impl Capture {
                 "-stats_mux_pre",
                 "pipe:2",
                 "-stats_mux_pre_fmt",
-                "PLFRAME {size} {key}",
+                "PLFRAME {size} {key} {pts} {tb}",
                 "-flush_packets",
                 "1",
                 "-f",
@@ -323,6 +341,7 @@ impl Capture {
             hardware,
             frames,
             first: None,
+            clock: None,
         })
     }
 }
@@ -331,6 +350,8 @@ struct Sender {
     source: std::net::IpAddr,
     timer: crate::network_send::Timer,
     next_frame_start: Instant,
+    epoch: Instant,
+    last_presentation: Instant,
     seq: u32,
     frame: u32,
     cipher: VideoCipher,
@@ -389,6 +410,7 @@ impl Sender {
         sock: &UdpSocket,
         to: SocketAddr,
         frame: &EncodedFrame,
+        captured: Option<Instant>,
         m: Mode,
     ) -> Result<()> {
         let au = &frame.data;
@@ -400,7 +422,14 @@ impl Sender {
         let mut header = [0; 8];
         let idr = frame.key;
         ensure!(
-            pl_write_header(&mut header, au.len(), capacity as u32, idr, false, 0),
+            pl_write_header(
+                &mut header,
+                au.len(),
+                capacity as u32,
+                idr,
+                false,
+                captured.map_or(0, |t| t.elapsed().as_micros().min(i64::MAX as u128) as i64)
+            ),
             "invalid header"
         );
         let mut data = Vec::with_capacity(8 + au.len());
@@ -414,7 +443,12 @@ impl Sender {
         )
         .context("encoded frame exceeds GameStream limit")?;
         let blocks = layout.blocks;
-        let pts = ((self.frame as u64 - 1) * 90000 / u64::from(m.fps)) as u32;
+        let presented = captured
+            .unwrap_or(self.next_frame_start)
+            .max(self.last_presentation);
+        self.last_presentation = presented;
+        let elapsed = presented.duration_since(self.epoch).as_nanos();
+        let pts = ((elapsed * 90_000 + 500_000_000) / 1_000_000_000) as u32;
         let start = Instant::now().max(self.next_frame_start);
         let total_shards = data
             .chunks(layout.source_per_block * capacity)
@@ -565,10 +599,13 @@ pub fn stream(
     let mut dest = None;
     let mut last = Instant::now();
     let mut received_frame = Instant::now();
+    let epoch = Instant::now();
     let mut sender = Sender {
         source: local_ip,
         timer: crate::network_send::Timer::open()?,
-        next_frame_start: Instant::now(),
+        next_frame_start: epoch,
+        epoch,
+        last_presentation: epoch,
         seq: 0,
         frame: 1,
         cipher: VideoCipher::new(key).context("invalid video key")?,
@@ -635,7 +672,8 @@ pub fn stream(
                 .map_or_else(|| capture.frames.try_recv(), Ok)
             {
                 Ok(frame) => {
-                    sender.send(&video, addr, &frame, mode)?;
+                    let captured = capture.presentation_time(frame.pts);
+                    sender.send(&video, addr, &frame, captured, mode)?;
                     if refresh.pending.is_some() && frame.key {
                         refresh.pending.take();
                     }
@@ -643,10 +681,17 @@ pub fn stream(
                     continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("capture/encoder stopped"),
-                _ => ensure!(
-                    received_frame.elapsed() < Duration::from_secs(10),
-                    "desktop capture timed out"
-                ),
+                Err(mpsc::TryRecvError::Empty) => {
+                    // WGC may emit nothing on a completely stationary desktop.
+                    // Obtain a fresh keyframe before the client's video timeout.
+                    if received_frame.elapsed() >= Duration::from_secs(3) {
+                        refresh.request(mode, capture);
+                    }
+                    ensure!(
+                        received_frame.elapsed() < Duration::from_secs(10),
+                        "desktop capture timed out"
+                    );
+                }
             }
         }
         sender

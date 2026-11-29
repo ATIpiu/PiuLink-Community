@@ -39,7 +39,7 @@ for codec in ("h264", "hevc", "av1"):
         with (fixtures / (name + ".stats")).open("wb") as stats:
             run(ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30",
                 "-map", "0:v:0", "-frames:v", str(count), "-c:v", codec + "_nvenc", "-g", "4",
-                "-bf", "0", "-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "PLFRAME {size} {key}",
+                "-bf", "0", "-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "PLFRAME {size} {key} {pts} {tb}",
                 "-f", "tee", f"[f=nut]fixtures/{name}.nut|[f=data]fixtures/{name}.raw", stderr=stats)
         if (fixtures / (name + ".stats")).read_bytes().count(b"PLFRAME ") != count:
             raise RuntimeError("missing encoder packet descriptors")

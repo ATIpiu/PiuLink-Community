@@ -16,6 +16,7 @@ mod audio_sender;
 mod display;
 mod enrollment;
 mod encoded_frame;
+mod frame_rate;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;
 mod identity;
