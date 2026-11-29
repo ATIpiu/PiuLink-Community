@@ -15,10 +15,21 @@
 
 ## 已知功能差距
 
+2026-11-29 在 Windows 上使用 RustAnything 5.0.2 对原始 C++ 行为进行录制和回放。
+
+| 比较边界 | 回放结果 | 复现入口 |
+| --- | ---: | --- |
+| 颜色协商、编码标记和转换系数 | 96/96 | [colorspace](colorspace/README.md) |
+| 关键帧请求和参考帧失效事件 | 26/26 | [video-control](video-control/README.md) |
+| 分块和纠错包数量 | 108/108，覆盖 2,448 种帧布局 | [video-fec](video-fec/README.md) |
+| 编码能力通告和 RTSP 描述 | 25/25，覆盖 400 组能力组合 | [codec-support](codec-support/README.md) |
+
+本机开发套件 0.2.185.3（Host 0.2.182，Client 0.2.70）安装后保留 7 条配对，运行 Rust 服务。原配对 M367FC 经局域网两次连上，点卡片到客户端首帧分别为 15.284 和 13.799 秒，两次断开都回到空闲。4K 自然画面切换后约 0.55 秒的采样仍出现大面积不匹配，花屏、拖影和过曝未通过验收。此前套件的重启记录不能替代本版重启测试。
+
 | 功能 | 对应源码 | Rust 独立 Host 现状 |
 | --- | --- | --- |
 | 应用目录、进程生命周期和恢复会话 | `process.cpp`、`nvhttp.cpp` | 公开入口列出 Desktop，`/resume` 返回 503。现有桌面重新启动和恢复原应用需要分开测试。 |
-| HEVC、AV1、HDR、色度格式 | `video.cpp`、`video_colorspace.cpp`、Windows 着色器 | SDP 接受 AVC。需按显示设备、编码器和接收端分别验证格式及输出颜色。 |
+| HEVC、AV1、HDR、色度格式 | `video.cpp`、`video_colorspace.cpp`、Windows 着色器 | 候选 Host 已通过 Windows 客户端 AVC 和 HEVC SDR 实播，当前安装的 0.2.185.3 使用 AVC。AV1、HDR、4:4:4 及不同显示设备仍需验证。 |
 | 音频布局 | `audio.cpp`、`platform/windows/audio.cpp` | SDP 只接受双声道。环绕声、声道映射和端点切换待核对。 |
 | 输入回传 | `input.cpp`、`platform/windows/input.cpp` | 已有键盘、鼠标、滚轮和文字输入处理。原生触摸、笔、控制器及反馈仍需对应实现和设备验证。 |
 | 运行中调整 | `stream.cpp`、`video.cpp`、`live_capture.h` 及 PiuLink 补丁 | 当前单次启动配置不能覆盖原实现的换屏、改分辨率、改帧率、码率调整和重建编码器。 |

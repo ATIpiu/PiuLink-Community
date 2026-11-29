@@ -1,4 +1,5 @@
 use crate::{
+    codec::Codec,
     video_cipher::VideoCipher,
     video_header::pl_write_header,
     video_sender::{pl_video_shard, pl_video_source},
@@ -20,6 +21,7 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub struct Mode {
+    codec: Codec,
     width: u32,
     height: u32,
     fps: u32,
@@ -52,9 +54,24 @@ impl Mode {
                 .parse()
                 .context("invalid announced value")
         };
+        let codec = match field("x-nv-vqos[0].bitStreamFormat")? {
+            0 => Codec::Avc,
+            1 if crate::codec::hevc_available() => Codec::Hevc,
+            _ => anyhow::bail!("unsupported video codec"),
+        };
         ensure!(
-            field("x-nv-vqos[0].bitStreamFormat")? == 0,
-            "only AVC is available"
+            value("x-nv-video[0].dynamicRangeMode")
+                .unwrap_or("0")
+                .parse::<u32>()?
+                == 0,
+            "capture requires SDR"
+        );
+        ensure!(
+            value("x-ss-video[0].chromaSamplingType")
+                .unwrap_or("0")
+                .parse::<u32>()?
+                == 0,
+            "capture requires 4:2:0 chroma"
         );
         ensure!(
             field("x-ss-general.encryptionEnabled")? & 7 == 7,
@@ -65,6 +82,7 @@ impl Mode {
             "only stereo audio is available"
         );
         let m = Self {
+            codec,
             width: field("x-nv-video[0].clientViewportWd")?,
             height: field("x-nv-video[0].clientViewportHt")?,
             fps: field("x-nv-video[0].maxFPS")?,
@@ -159,11 +177,14 @@ impl Capture {
                 Err(_) => continue,
             }
         }
-        anyhow::bail!("Windows screen capture could not start H.264 encoding")
+        anyhow::bail!(
+            "Windows screen capture could not start {} encoding",
+            m.codec.format()
+        )
     }
 
     fn spawn(m: Mode, executable: &std::path::Path, source: &str, hardware: bool) -> Result<Self> {
-        // The current AVC capture path produces an 8-bit SDR surface.
+        // Both encoders currently consume an 8-bit SDR surface.
         let color = crate::colorspace::Colorspace::from_client(m.csc as i32, 0, false);
         let metadata = color.codec();
         let range = if color.full_range { "pc" } else { "tv" };
@@ -215,7 +236,7 @@ impl Capture {
         if hardware {
             command.args([
                 "-c:v",
-                "h264_nvenc",
+                m.codec.encoder(true),
                 "-preset",
                 "p2",
                 "-tune",
@@ -234,26 +255,34 @@ impl Capture {
                 // Some drivers still emit filler NALs in CBR mode. Exclude them
                 // before encrypting packets and computing their recovery shards.
                 "-bsf:v",
-                "filter_units=remove_types=12",
+                match m.codec {
+                    Codec::Avc => "filter_units=remove_types=12",
+                    Codec::Hevc => "filter_units=remove_types=38",
+                },
                 "-bufsize",
                 &format!("{}k", (m.bitrate_kbps / m.fps).max(1)),
             ]);
         } else {
             command.args([
                 "-c:v",
-                "libx264",
+                m.codec.encoder(false),
                 "-preset",
                 "ultrafast",
                 "-tune",
                 "zerolatency",
                 "-bufsize",
                 &format!("{}k", m.bitrate_kbps),
-                "-x264-params",
-                "aud=1:repeat-headers=1:scenecut=0",
             ]);
+            command.args(match m.codec {
+                Codec::Avc => ["-x264-params", "aud=1:repeat-headers=1:scenecut=0"],
+                Codec::Hevc => [
+                    "-x265-params",
+                    "aud=1:repeat-headers=1:scenecut=0:open-gop=0",
+                ],
+            });
         }
         command
-            .args(["-f", "h264", "pipe:1"])
+            .args(["-f", m.codec.format(), "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
         #[cfg(windows)]
@@ -275,7 +304,7 @@ impl Capture {
                 buf.extend_from_slice(&chunk[..n]);
                 while let Some(i) = buf[scan..]
                     .windows(5)
-                    .position(|p| p[..4] == [0, 0, 0, 1] && p[4] & 31 == 9)
+                    .position(|p| p[..4] == [0, 0, 0, 1] && m.codec.delimiter(p[4]))
                 {
                     let split = scan + i;
                     if split > 0 {
@@ -307,9 +336,6 @@ struct Sender {
     frame: u32,
     cipher: VideoCipher,
 }
-fn is_idr(au: &[u8]) -> bool {
-    au.windows(4).any(|p| p[..3] == [0, 0, 1] && p[3] & 31 == 5)
-}
 
 // The FFmpeg subprocess cannot invalidate references or force a picture type
 // on a queued frame. Race a fresh encoder's IDR against the active GOP. Keep
@@ -337,12 +363,12 @@ impl Refresh {
         }
     }
 
-    fn poll(&mut self, active: &mut Capture) {
+    fn poll(&mut self, active: &mut Capture, codec: Codec) {
         let Some(next) = self.pending.as_mut() else {
             return;
         };
         match next.frames.try_recv() {
-            Ok(au) if is_idr(&au) => {
+            Ok(au) if codec.random_access(&au) => {
                 next.first = Some(au);
                 std::mem::swap(active, next);
             }
@@ -362,7 +388,7 @@ impl Sender {
     fn send(&mut self, sock: &UdpSocket, to: SocketAddr, au: &[u8], m: Mode) -> Result<()> {
         let capacity = m.packet - 16;
         let mut header = [0; 8];
-        let idr = is_idr(au);
+        let idr = m.codec.random_access(au);
         ensure!(
             pl_write_header(&mut header, au.len(), capacity as u32, idr, false, 0),
             "invalid header"
@@ -459,9 +485,10 @@ impl Sender {
         }
         if self.frame == 1 {
             eprintln!(
-                "Sent desktop frame 1: {}x{} AVC, {packets} data packets, protected={}",
+                "Sent desktop frame 1: {}x{} {}, {packets} data packets, protected={}",
                 m.width,
                 m.height,
+                m.codec.format(),
                 layout.percent != 0
             );
         }
@@ -563,7 +590,7 @@ pub fn stream(
                 worker.check()?;
             }
             let capture = capture.as_mut().unwrap();
-            refresh.poll(capture);
+            refresh.poll(capture, mode.codec);
             match capture
                 .first
                 .take()
@@ -571,7 +598,7 @@ pub fn stream(
             {
                 Ok(frame) => {
                     sender.send(&video, addr, &frame, mode)?;
-                    if refresh.pending.is_some() && is_idr(&frame) {
+                    if refresh.pending.is_some() && mode.codec.random_access(&frame) {
                         refresh.pending.take();
                     }
                     received_frame = Instant::now();
@@ -597,7 +624,7 @@ mod tests {
     fn refresh_starts_a_decodable_gop_on_the_selected_desktop() {
         let mode = Mode::from_sdp(&SDP.replace("encoderCscMode:3", "encoderCscMode:2")).unwrap();
         let mut capture = Capture::start(mode, None).unwrap();
-        assert!(is_idr(&capture.first.take().unwrap()));
+        assert!(mode.codec.random_access(&capture.first.take().unwrap()));
         let old_pid = capture.child.id();
         let mut refresh = Refresh::default();
         refresh.request(mode, &capture);
@@ -606,19 +633,66 @@ mod tests {
         assert_eq!(refresh.pending.as_ref().unwrap().child.id(), pending);
         let deadline = Instant::now() + Duration::from_secs(3);
         while capture.child.id() == old_pid && Instant::now() < deadline {
-            refresh.poll(&mut capture);
+            refresh.poll(&mut capture, mode.codec);
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(capture.child.id(), pending);
-        assert!(is_idr(&capture.first.take().unwrap()));
+        assert!(mode.codec.random_access(&capture.first.take().unwrap()));
         let next = capture.frames.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(!is_idr(&next));
+        assert!(!mode.codec.random_access(&next));
+    }
+
+    #[test]
+    #[ignore = "requires the Windows desktop and packaged HEVC codecs"]
+    fn hevc_hardware_and_software_produce_decodable_access_units() {
+        use std::io::Write;
+        let mode = Mode::from_sdp(&SDP.replace("Format:0", "Format:1")).unwrap();
+        let exe = encoder_path().unwrap();
+        for hardware in [true, false] {
+            let capture = Capture::spawn(mode, &exe,
+                "gfxcapture=monitor_idx=0:width=1280:height=720:resize_mode=scale_aspect:output_fmt=bgra",
+                hardware).unwrap();
+            let mut bytes = capture.frames.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(mode.codec.random_access(&bytes));
+            bytes.extend(capture.frames.recv_timeout(Duration::from_secs(3)).unwrap());
+            let mut decoder = Command::new(&exe)
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "hevc",
+                    "-i",
+                    "pipe:0",
+                    "-frames:v",
+                    "2",
+                    "-f",
+                    "framemd5",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            decoder.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let result = decoder.wait_with_output().unwrap();
+            assert!(result.status.success());
+            let frames = String::from_utf8(result.stdout).unwrap();
+            assert!(frames.contains("1280x720"));
+            assert_eq!(frames.lines().filter(|s| s.starts_with("0,")).count(), 2);
+        }
     }
 
     #[test]
     fn accepts_encrypted_avc_and_rejects_unsupported_offers() {
         let mode = Mode::from_sdp(SDP).unwrap();
         assert_eq!(mode.min_fec, 0);
+        for field in [
+            "x-nv-video[0].dynamicRangeMode",
+            "x-ss-video[0].chromaSamplingType",
+        ] {
+            assert!(Mode::from_sdp(&format!("{SDP}a={field}:1\r\n")).is_err());
+        }
         let negotiated = format!("{SDP}a=x-nv-vqos[0].fec.minRequiredFecPackets:2\r\n");
         assert_eq!(Mode::from_sdp(&negotiated).unwrap().min_fec, 2);
         assert!(Mode::from_sdp(&negotiated.replace("Packets:2", "Packets:-1")).is_err());
@@ -630,7 +704,7 @@ mod tests {
         );
         for (from, to) in [
             ("Enabled:7", "Enabled:3"),
-            ("Format:0", "Format:1"),
+            ("Format:0", "Format:2"),
             ("Wd:1280", "Wd:1279"),
             ("Size:1024", "Size:16"),
             ("maxFPS", "missing"),

@@ -1,8 +1,12 @@
 mod admin;
+#[path = "../../integration/wire/annexb.rs"]
+mod annexb;
 #[path = "../../integration/wire/app_id.rs"]
 mod app_id;
 mod audio;
 mod colorspace;
+mod codec;
+mod codec_support;
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;
 mod display;
@@ -66,6 +70,7 @@ struct Host {
 impl Host {
     fn server_info(&self, paired: bool, local: IpAddr) -> String {
         let busy = self.sessions.busy();
+        let codecs = codec::capabilities();
         format!(
             concat!(
                 "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
@@ -73,8 +78,8 @@ impl Host {
                 "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
                 "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>00:00:00:00:00:00</mac>",
                 "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
-                "<state>{}</state><ServerCodecModeSupport>1</ServerCodecModeSupport>",
-                "<MaxLumaPixelsHEVC>0</MaxLumaPixelsHEVC>"
+                "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport>",
+                "<MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
             ),
             escape(&self.name),
             escape(&self.identity.id),
@@ -86,7 +91,8 @@ impl Host {
                 "SUNSHINE_SERVER_BUSY"
             } else {
                 "SUNSHINE_SERVER_FREE"
-            }
+            },
+            codecs.flags(), codecs.max_hevc_luma()
         )
     }
 

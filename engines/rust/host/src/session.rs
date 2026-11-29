@@ -240,13 +240,15 @@ impl Transport {
                 ensure!(id == self.id, "unexpected session ID");
             }
             let mut extra = String::new();
-            let mut payload = "";
+            let mut payload = String::new();
             let mut play = false;
             let code = match method {
                 "OPTIONS" => 200,
                 "DESCRIBE" => {
                     described = true;
-                    payload="a=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\na=fmtp:97 surround-params=21101\r\n";
+                    payload.push_str("a=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\n");
+                    crate::codec::capabilities().describe(&mut payload);
+                    payload.push_str("a=fmtp:97 surround-params=21101\r\n");
                     200
                 }
                 "SETUP" if described => {
