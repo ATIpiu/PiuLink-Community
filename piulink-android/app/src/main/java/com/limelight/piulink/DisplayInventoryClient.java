@@ -363,19 +363,19 @@ final class DisplayInventoryClient {
     }
     static void select(Context context, String host, String deviceId, boolean exclusive,
                        int width, int height, boolean gatherWindows,
-                       int scalePercent, int fps, String requestId) throws Exception {
+                       int scalePercent, int fps, String requestId, String permit) throws Exception {
         Network network = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(host));
-        try { selectOnce(context, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, network); }
+        try { selectOnce(context, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit, network); }
         catch (Exception failure) {
             if (network == null || !NetHelper.isNetworkBindingDenied(failure)) throw failure;
             NetHelper.noteDirectNetworkBindingDenied(network);
-            selectOnce(context, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, null);
+            selectOnce(context, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit, null);
         }
     }
 
     private static void selectOnce(Context context, String host, String deviceId, boolean exclusive,
                        int width, int height, boolean gatherWindows,
-                       int scalePercent, int fps, String requestId, Network network) throws Exception {
+                       int scalePercent, int fps, String requestId, String permit, Network network) throws Exception {
         if (host == null || host.trim().isEmpty()) throw new IOException("Host address is missing");
         String urlHost = NetHelper.formatAuthorityHost(host);
         URL url = new URL("https://" + urlHost + ":" + PORT + "/v1/displays/select");
@@ -390,6 +390,7 @@ final class DisplayInventoryClient {
         connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         JSONObject request = buildSelection(deviceId, exclusive, width, height, scalePercent);
         request.put("requestId", requestId);
+        if (permit != null) request.put("accessPermit", permit);
         if (exclusive && width > 0) request.put("fps", fps > 0 ? fps : 60);
         if (gatherWindows) request.put("gatherWindows", true);
         byte[] payload = request.toString().getBytes(StandardCharsets.UTF_8);

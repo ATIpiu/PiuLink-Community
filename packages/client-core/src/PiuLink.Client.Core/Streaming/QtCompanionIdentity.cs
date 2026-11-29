@@ -9,6 +9,14 @@ internal static class QtCompanionIdentity
 {
     public static async Task<HttpClient> CreateClientAsync(Networking.HostEndpoint endpoint, CancellationToken token)
     {
+        return CreateClient(await ReadHostIdAsync(endpoint, token).ConfigureAwait(false));
+    }
+
+    internal static async Task<string> ReadHostIdAsync(Networking.HostEndpoint endpoint, CancellationToken token)
+        => (await ReadIdentityAdvertisementAsync(endpoint, token)).Id;
+
+    internal static async Task<(string Id, bool DeviceAccess)> ReadIdentityAdvertisementAsync(Networking.HostEndpoint endpoint, CancellationToken token)
+    {
         using var discovery = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(5) };
         using var response = await discovery.GetAsync(new UriBuilder("http", endpoint.Host, endpoint.Port, "serverinfo").Uri, HttpCompletionOption.ResponseHeadersRead, token);
         response.EnsureSuccessStatusCode();
@@ -22,7 +30,7 @@ internal static class QtCompanionIdentity
         var hostId = document.Descendants("uniqueid").FirstOrDefault()?.Value;
         if (string.IsNullOrEmpty(hostId)) throw new IOException("Host did not advertise a device identity.");
         // Discovery is only a lookup hint. The resulting TLS connection must prove the stored certificate.
-        return CreateClient(hostId);
+        return (hostId, document.Descendants("PiuLinkDeviceAccess").FirstOrDefault()?.Value == "1");
     }
 
     private static HttpClient CreateClient(string hostId)

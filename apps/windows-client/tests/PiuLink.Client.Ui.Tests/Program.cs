@@ -155,7 +155,7 @@ internal static class Program
         window.WindowStyle = WindowStyle.SingleBorderWindow;
         window.WindowState = WindowState.Maximized;
         Set("_qtMoonlight", new PiuLink.Client.Core.Streaming.MoonlightQtCommandService(Environment.ProcessPath!));
-        Pump((Task)Invoke("StartAppAsync", first with { Address = "https://invalid.invalid" }, "Desktop", 0, false)!);
+        Pump((Task)Invoke("StartAppAsync", first with { Address = "https://invalid.invalid" }, "Desktop", 0, false, false)!);
         Check(window.WindowState == WindowState.Maximized && window.WindowStyle == WindowStyle.SingleBorderWindow,
             "failed stream preparation preserves maximized window and frame");
 
@@ -207,8 +207,13 @@ internal static class Program
         var local = new LocalSections();
         var shell = new MainWindow(local);
         var windows = Application.Current.Windows.Count;
+        var manageAccess = (Button)shell.FindName("ManageAccessButton");
+        var settingsOptions = (ContentControl)shell.FindName("SettingsAccessOptions");
+        Check(manageAccess.IsEnabled && settingsOptions.Content == null, "home provides a dedicated access settings action");
         foreach (var route in new[] { "Access", "Screen", "Network", "Service", "Access" }) {
             shell.OpenSection(route);
+            Check(ReferenceEquals(settingsOptions.Content, route == "Access" ? local.GetAccessOptions() : null),
+                "device management moves only to access settings");
             var presenter = (ContentControl)shell.FindName("LocalSettingsBody");
             Check(ReferenceEquals(local.GetSection(route), presenter.Content) &&
                   ((RadioButton)shell.FindName(route + "Tab")).IsChecked == true &&
@@ -222,12 +227,14 @@ internal static class Program
         }
         shell.OpenSection("Home");
         Check(((UIElement)shell.FindName("HomePage")).Visibility == Visibility.Visible, "home shortcut returns to remote control");
+        Check(settingsOptions.Content == null && manageAccess.IsEnabled, "home restores the access settings action");
         shell.Close();
         Console.WriteLine("UI evidence: " + directory);
     }
     private sealed class LocalSections : PiuLink.Desktop.ILocalSettings
     {
         private readonly Dictionary<string, FrameworkElement> _sections = new();
+        public FrameworkElement GetAccessOptions() => GetSection("AccessOptions");
         public FrameworkElement GetSection(string section)
         {
             if (!_sections.TryGetValue(section, out var body))

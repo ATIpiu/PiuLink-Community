@@ -24,10 +24,18 @@ import java.util.regex.Pattern;
 public final class HostInvite {
     static final String BASE = "https://atipiu.org:8443/piulink/";
     private static final Pattern FRAGMENT = Pattern.compile("([a-f0-9]{64})\\.([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})");
+    private static final Pattern ACCESS = Pattern.compile("\\.([A-F0-9]{64})\\.([A-F0-9]{64})\\.([0-9a-fA-F:.~]{0,192})");
     final String room, uuid, serviceBase;
+    final String hostKey, accessSecret, hints;
     private HostInvite(URI uri, Matcher match) {
         serviceBase = "https://" + uri.getRawAuthority() + "/piulink/";
         room = match.group(1); uuid = match.group(2);
+        Matcher access = ACCESS.matcher(uri.getRawFragment().substring(match.end()));
+        if (access.matches()) {
+            hostKey = access.group(1); accessSecret = access.group(2); hints = access.group(3);
+        } else {
+            hostKey = null; accessSecret = null; hints = null;
+        }
     }
 
     public static URI parseUri(String text) {
@@ -36,16 +44,22 @@ public final class HostInvite {
             URI uri = URI.create(text);
             if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null ||
                     uri.getRawQuery() != null || !"/piulink/join".equals(uri.getRawPath()) ||
-                    uri.getRawFragment() == null || !FRAGMENT.matcher(uri.getRawFragment()).matches()) return null;
+                    uri.getRawFragment() == null) return null;
+            String fragment = uri.getRawFragment();
+            Matcher legacy = FRAGMENT.matcher(fragment);
+            if (!legacy.lookingAt() || (legacy.end() != fragment.length() &&
+                    !ACCESS.matcher(fragment.substring(legacy.end())).matches())) return null;
             return uri;
         } catch (IllegalArgumentException ignored) { return null; }
     }
+
+    public static String deviceId(String text) { return parse(text).uuid; }
 
     static HostInvite parse(String text) {
         URI uri = parseUri(text);
         if (uri == null) throw new IllegalArgumentException("Invalid Host invitation");
         Matcher match = FRAGMENT.matcher(uri.getRawFragment());
-        if (!match.matches()) throw new IllegalArgumentException("Invalid Host invitation");
+        if (!match.lookingAt()) throw new IllegalArgumentException("Invalid Host invitation");
         return new HostInvite(uri, match);
     }
 
@@ -61,6 +75,37 @@ public final class HostInvite {
                     cause instanceof java.net.SocketException || cause instanceof java.net.UnknownHostException) return true;
         }
         return false;
+    }
+
+    public static boolean requiresDeviceAccess(URI uri) {
+        return uri != null && "https".equals(uri.getScheme()) && uri.getRawFragment() != null &&
+                uri.getRawFragment().length() > 101;
+    }
+
+    byte[] invitationSecret() {
+        if (accessSecret == null) return null;
+        byte[] secret = new byte[32];
+        for (int index = 0; index < secret.length; index++) {
+            secret[index] = (byte)(Character.digit(accessSecret.charAt(index * 2), 16) * 16 +
+                    Character.digit(accessSecret.charAt(index * 2 + 1), 16));
+        }
+        return secret;
+    }
+
+    List<AddressTuple> localHints() {
+        List<AddressTuple> result = new ArrayList<>();
+        if (hints == null || hints.isEmpty()) return result;
+        String[] addresses = hints.split("~", -1);
+        if (addresses.length > 4) return result;
+        for (String address : addresses) {
+            InetAddress ip = Os.inet_pton(address.contains(":") ? OsConstants.AF_INET6 : OsConstants.AF_INET, address);
+            if (ip == null) continue;
+            byte[] bytes = ip.getAddress();
+            boolean tailnet = bytes.length == 4 && (bytes[0] & 255) == 100 && (bytes[1] & 255) >= 64 && (bytes[1] & 255) <= 127;
+            boolean local = ip.isSiteLocalAddress() || tailnet || (bytes.length == 16 && (bytes[0] & 254) == 252);
+            if (local) result.add(new AddressTuple(ip.getHostAddress(), NvHTTP.DEFAULT_HTTP_PORT));
+        }
+        return result;
     }
 
     List<AddressTuple> resolve() throws IOException {

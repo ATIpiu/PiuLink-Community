@@ -143,6 +143,17 @@ public sealed class SunshineApiClient : IDisposable
             .ToArray();
     }
 
+    public async Task<bool> ConfigureDeviceAccessAsync(string action, string owner, string username, string password,
+        CancellationToken token, string? name = null, string? certificate = null, string? requestId = null, string? address = null)
+    {
+        if (!_endpoint.IsLoopback) throw new InvalidOperationException("Device access administration is local.");
+        using var request = CreateRequest(HttpMethod.Post, "api/piulink/device-access", username, password);
+        request.Content = JsonContent.Create(new { action, owner, name, certificate, requestId, address });
+        using var response = await _httpClient.SendAsync(request, token).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        using var reply = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
+        return reply.RootElement.GetProperty("status").GetBoolean();
+    }
     public async Task RevokePairingAsync(string id, string username, string password)
     {
         // The engine compares the UUID text byte for byte, including letter case.

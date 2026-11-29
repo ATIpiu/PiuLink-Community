@@ -1,0 +1,97 @@
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using PiuLink.Rendezvous;
+
+namespace PiuLink.Host.Core.Access;
+
+/// <summary>Runs enrollment authentication only. The caller supplies the server-observed route and enforces its permit in the engine.</summary>
+public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
+    Func<X509Certificate2, DeviceAccessChannel, string?, DeviceAccessResult, CancellationToken, Task<bool>>? onAuthorized = null,
+    Func<string, string, CancellationToken, Task<OwnerDecision>>? confirmOwner = null,
+    Action<string, string>? notify = null, Action<string>? invitationPresented = null)
+{
+    public async Task HandleAsync(Stream transport, X509Certificate2 hostCertificate, Guid routeId, bool isPublic,
+        CancellationToken cancellationToken = default)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        var token = deadline.Token;
+
+        var marker = new byte[1];
+        await transport.ReadExactlyAsync(marker, token).ConfigureAwait(false);
+        if (marker[0] != DeviceAccessProtocol.ProtocolMarker)
+            throw new InvalidDataException("Unknown device authentication protocol.");
+
+        // An unregistered certificate can establish this encrypted enrollment channel.
+        // It is not recognized as an authorized device until the challenge and password checks finish.
+        using var tls = new SslStream(transport, leaveInnerStreamOpen: true, (_, peer, _, _) => peer is not null);
+        await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+        {
+            ServerCertificate = hostCertificate,
+            ClientCertificateRequired = true,
+            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+            CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+            AllowTlsResume = false
+        }, token).ConfigureAwait(false);
+        if (tls.RemoteCertificate is not { } peer) throw new AuthenticationException("Missing streaming certificate.");
+
+        var channel = new DeviceAccessChannel(Guid.NewGuid(), routeId,
+            Convert.ToHexString(SHA256.HashData(peer.GetRawCertData())), isPublic);
+
+        try
+        {
+            var nonce = authority.IssueChallenge(channel, confirmOwner is not null);
+            await DeviceAccessProtocol.WriteAsync(tls, new DeviceAccessProtocol.Challenge(nonce), token).ConfigureAwait(false);
+            if (nonce is null) return;
+
+            var proof = await DeviceAccessProtocol.ReadAsync<DeviceAccessProtocol.Proof>(tls, token).ConfigureAwait(false);
+            var invitationTag = proof.Invitation is { Length: 32 } invitation
+                ? Convert.ToHexString(SHA256.HashData(invitation)) : null;
+            void PresentInvitation()
+            {
+                if (invitationTag == null) return;
+                invitationPresented?.Invoke(invitationTag);
+                invitationTag = null;
+            }
+            DeviceAccessResult result;
+            try
+            {
+                if (proof.RequestApproval && confirmOwner is not null)
+                {
+                    deadline.CancelAfter(TimeSpan.FromSeconds(28));
+                    result = await authority.RequestApprovalAsync(channel, proof.Key ?? [], proof.Signature ?? [],
+                        proof.Name, proof.Invitation, proof.DirectAddress, (name, key, ct) => {
+                            PresentInvitation();
+                            return confirmOwner(name, key, ct);
+                        }, token).ConfigureAwait(false);
+                }
+                else
+                    result = authority.Authorize(channel, proof.Key ?? [], proof.Signature ?? [], proof.Name, proof.Password, proof.Invitation, proof.DirectAddress);
+            }
+            finally
+            {
+                if (proof.Invitation is not null) CryptographicOperations.ZeroMemory(proof.Invitation);
+            }
+            if (result.Status is DeviceAccessStatus.Authorized or DeviceAccessStatus.PasswordRequired) PresentInvitation();
+            if (result.Status == DeviceAccessStatus.Authorized && onAuthorized is not null)
+            {
+                using var clientCertificate = new X509Certificate2(peer);
+                if (!await onAuthorized(clientCertificate, channel, proof.Name, result, token).ConfigureAwait(false))
+                {
+                    authority.ConsumeLaunchPermit(result.LaunchPermit, channel.StreamCertificate, channel.RouteId);
+                    result = new(DeviceAccessStatus.Unavailable);
+                }
+            }
+            if (result.Status == DeviceAccessStatus.Authorized && proof.Key is not null && notify is not null)
+            {
+                var device = authority.GetDevices().FirstOrDefault(d => d.KeyFingerprint == DeviceProof.Fingerprint(proof.Key));
+                if (device is not null) notify($"{device.Name} · {device.KeyFingerprint[..12]}", result.Method == "trusted" ? "信任设备免密" : result.Method == "once" ? "主机仅允许本次" : "连接密码");
+            }
+            await DeviceAccessProtocol.WriteAsync(tls, new DeviceAccessProtocol.Reply(result.Status.ToString(), result.LaunchPermit, result.Method), token)
+                .ConfigureAwait(false);
+        }
+        finally { authority.EndChallenge(channel.ConnectionId); }
+    }
+}

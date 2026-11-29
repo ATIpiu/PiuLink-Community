@@ -11,7 +11,7 @@ internal static class DisplayRecoveryJournal
     internal sealed record Entry(string Owner, string RequestId, DateTimeOffset ExpiresAt,
         DisplayTopologyService.Snapshot Desktop, string Configuration, string Phase = "Preparing", string? Fault = null,
         string? CaptureKey = null, string? PreparedDeviceId = null, bool Exclusive = false, bool TransientRoute = false,
-        SessionMicrophoneRoute? Microphone = null);
+        SessionMicrophoneRoute? Microphone = null, SessionMicrophoneRoute? MicrophoneBaseline = null);
     private static readonly JsonSerializerOptions Json = new() { IncludeFields = true, WriteIndented = true };
     private static string DirectoryPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiuLink", "DisplayRecovery");
     private static string JournalPath => Path.Combine(DirectoryPath, "transaction.json");
@@ -127,12 +127,13 @@ internal static class DisplayRecoveryJournal
     private static SessionMicrophoneRoute? EnsureMicrophone(Entry entry)
     {
         if (entry.Microphone != null) return entry.Microphone;
-        var route = SessionMicrophoneRoute.Capture();
+        var route = entry.MicrophoneBaseline ?? SessionMicrophoneRoute.Capture();
         if (route == null) return null;
         Save(entry with { Microphone = route });
         try { route.Switch(restore: false); }
         catch {
-            try { route.Switch(restore: true); } catch { }
+            // Keep the original endpoints on disk if a partially applied switch cannot be rolled back.
+            route.Switch(restore: true);
             Save(entry);
             throw;
         }
@@ -144,7 +145,8 @@ internal static class DisplayRecoveryJournal
         if (entry.Microphone == null) return entry;
         try { entry.Microphone.Switch(restore: true); }
         catch (Exception error) when (error is System.Runtime.InteropServices.COMException or InvalidOperationException or IOException) {
-            // Audio endpoint recovery failures must not block physical display restoration or wedge the guardian.
+            // Keep the original endpoints for the next guardian tick while the desktop recovers.
+            return entry;
         }
         var restored = entry with { Microphone = null };
         Save(restored);
@@ -207,7 +209,8 @@ internal static class DisplayRecoveryJournal
                 PreparedDeviceId: resumed is not null ? existing?.PreparedDeviceId : null,
                 Exclusive: resumed is not null && existing is not null && existing.Exclusive,
                 TransientRoute: resumed is not null && existing is not null && existing.TransientRoute,
-                Microphone: existing?.Microphone));
+                Microphone: existing?.Microphone,
+                MicrophoneBaseline: existing?.MicrophoneBaseline ?? existing?.Microphone ?? SessionMicrophoneRoute.TryCaptureBaseline()));
             EnsureGuardian(); return preparationLock;
         } catch { preparationLock.Dispose(); throw; }
     }
@@ -307,7 +310,7 @@ internal static class DisplayRecoveryJournal
             catch (IOException) { return false; }
             var entry = Read(); if (entry is null) return true;
             if (observed is not null && (entry.RequestId != observed.RequestId || entry.Owner != observed.Owner || entry.Phase != observed.Phase)) return false;
-            var desktopRecovered = entry.Phase == "AwaitingEngine";
+            var desktopRecovered = entry.Phase is "AwaitingEngine" or "AwaitingMicrophone";
             if (desktopRecovered && engineDead) return false;
             var topologyRestored = desktopRecovered;
             try {
@@ -354,6 +357,10 @@ internal static class DisplayRecoveryJournal
                         await api.RegisterPreparedDisplayLeaseAsync(entry.RequestId, entry.Owner,
                             credential.Username, credential.Secret, CancellationToken.None, action: "abort"); break;
                     } catch (Exception) when (attempt < 10) { await Task.Delay(500); }
+                }
+                if (entry.Microphone is not null) {
+                    Save(entry with { Phase = "AwaitingMicrophone", Fault = "Waiting for Windows to restore the capture endpoint." });
+                    return false;
                 }
                 if (!DisplayTopologyService.AllSnapshotTargetsActive(entry.Desktop)) {
                     // Finish recovery of connected outputs, retaining the complete original
@@ -498,7 +505,7 @@ internal static class DisplayRecoveryJournal
                     if (canAttemptFault &&
                         !(entry.Phase == "AwaitingEngine" && engineDead) &&
                         !(entry.Phase == "AwaitingApplication" && retained) &&
-                        (released || PhysicalDisplayRecoveryPolicy.ShouldRestore(active, !engineDead, true,
+                        (released || entry.Phase == "AwaitingMicrophone" || PhysicalDisplayRecoveryPolicy.ShouldRestore(active, !engineDead, true,
                             entry.Phase is "Preparing" or "Ready" or "Switching", DateTimeOffset.UtcNow >= entry.ExpiresAt,
                             wasStreaming, disconnectedSince is null ? null : DateTimeOffset.UtcNow - disconnectedSince.Value)))
                     {

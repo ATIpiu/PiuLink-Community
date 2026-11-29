@@ -46,7 +46,7 @@ public partial class MainWindow
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
         var labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 2, 14, 2) };
-        labels.Children.Add(new SettingLabel { Title = title, Explanation = HelpFor(value is CheckBox box ? box.Name : title) });
+        labels.Children.Add(new SettingLabel { Title = title, Explanation = HelpFor(value is CheckBox { Name.Length: > 0 } box ? box.Name : title) });
         foreach (var detail in details) {
             Inline(detail);
             detail.Margin = new Thickness(0, 3, 0, 0);
@@ -77,7 +77,10 @@ public partial class MainWindow
     }
 
     private static string HelpFor(string key) => key switch {
-        "连接邀请" => "把邀请链接发给需要连接的人。第一次连接仍需你在这台电脑上确认配对。",
+        "连接邀请" => "在需要连接的设备上打开邀请链接，按提示完成身份验证。",
+        "连接密码" => "对方可输入密码，或由你仅允许本次连接。请勿向陌生人提供密码。",
+        "公网直连" => "允许设备通过公网直接连接这台电脑。更改此设置需要在本机验证身份。",
+        "设备信任" => "设为信任后，该设备可免密连接。取消信任后，下次连接需要输入密码或由主机确认。",
         "邀请设置与历史" => "可以查看以前的邀请，也可以选择用哪台服务器发送邀请。",
         "设备名称" => "给这次配对的手机或电脑起个容易认的名字，以后可以在已配对设备里找到它。",
         "四位连接码" => "填写发起连接的设备上显示的数字，帮助确认你允许的是哪台设备。",
@@ -177,12 +180,52 @@ public partial class MainWindow
         return group;
     }
 
+    private FrameworkElement BuildSharingOverview()
+    {
+        var credentials = BuildDeviceAccessSettings();
+        var heading = new TextBlock { Text = "连接邀请", FontSize = 16, FontWeight = FontWeights.SemiBold };
+        var invite = Inline(InviteButton);
+        invite.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
+        invite.Margin = new Thickness(0, 12, 0, 0);
+        var status = Inline(InviteStatus);
+        status.Margin = new Thickness(0, 8, 0, 0);
+        var qr = new Button { Content = "显示邀请二维码", HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0) };
+        qr.Click += ShowInviteQr;
+        _guideInviteTarget.Child = Stack(heading, status, invite, qr, Inline(InviteLinkFallback));
+        var invitation = new Border { Child = _guideInviteTarget };
+        invitation.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
+        var overview = new Grid();
+        overview.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
+        overview.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
+        overview.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        overview.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        overview.Children.Add(credentials);
+        overview.Children.Add(invitation);
+        void ArrangeOverview(bool wide)
+        {
+            Grid.SetColumnSpan(credentials, wide ? 1 : 2);
+            Grid.SetColumn(invitation, wide ? 1 : 0);
+            Grid.SetColumnSpan(invitation, wide ? 1 : 2);
+            Grid.SetRow(invitation, wide ? 0 : 1);
+            invitation.BorderThickness = wide ? new Thickness(1, 0, 0, 0) : new Thickness(0, 1, 0, 0);
+            invitation.Padding = wide ? new Thickness(24, 0, 0, 0) : new Thickness(0, 16, 0, 0);
+            invitation.Margin = wide ? new Thickness(26, 0, 0, 0) : new Thickness(0, 18, 0, 0);
+        }
+        ArrangeOverview(false);
+        overview.SizeChanged += (_, args) => {
+            if (args.WidthChanged) ArrangeOverview(args.NewSize.Width >= 610);
+        };
+        return overview;
+    }
+
     private void BuildSections()
     {
         _sections["Language"] = Inline(LanguageSelector);
-        var connectionOptions = Disclosure(HostSymbol.Configuration, Stack(
-            Row("邀请设置与历史", Buttons(InviteSettingsButton, StopInviteButton)), _inviteOptions,
-            Row("网页访问", BrowserAccessButton), _browserOptions));
+        var deviceAccess = DeviceAccessRequested();
+        var connectionActions = Row("邀请设置与历史", Buttons(InviteSettingsButton, StopInviteButton));
+        var connectionOptions = Disclosure(HostSymbol.Configuration, deviceAccess
+            ? Stack(connectionActions, _inviteOptions)
+            : Stack(connectionActions, _inviteOptions, Row("网页访问", BrowserAccessButton), _browserOptions));
         connectionOptions.Header = "更多连接选项";
 
         var pinActions = new WrapPanel { Orientation = Orientation.Horizontal };
@@ -201,11 +244,21 @@ public partial class MainWindow
         }
         PairingPinBox.HorizontalContentAlignment = System.Windows.HorizontalAlignment.Center;
         AutomationProperties.SetName(PairingPinBox, "四位连接码");
-        _sections["Access"] = Stack(
-            Row("连接邀请", InviteButton, InviteStatus),
-            Inline(PunchApproval), Inline(InviteLinkFallback),
-            Group("配对新设备", deviceName, Row("四位连接码", pinActions), Inline(PairingStatusText)),
-            PairedDevicesSection(), connectionOptions);
+        if (!deviceAccess) _guideInviteTarget.Child = Row("连接邀请", InviteButton, InviteStatus);
+        _guidePinTarget.Child = Row("四位连接码", pinActions);
+        _sections["Access"] = deviceAccess
+            ? BuildSharingOverview()
+            : Stack(BuildTabletGuide(), _guideInviteTarget, Inline(PunchApproval), Inline(InviteLinkFallback),
+                Group("配对新设备", deviceName, _guidePinTarget, Inline(PairingStatusText)),
+                PairedDevicesSection(), connectionOptions);
+
+        if (deviceAccess && _accessSecurity is not null)
+            {
+            var pin = Disclosure(HostSymbol.Shield, Stack(_guidePinTarget, Inline(PairingStatusText)));
+            pin.Header = "手机显示四位配对码？";
+            _sections["AccessOptions"] = Stack(pin, _accessSecurity, connectionOptions);
+        }
+
         var recovery = Disclosure(HostSymbol.Recovery, Stack(
             Row("恢复桌面布局", ActionButton("修复", RepairDesktop_Click)),
             Row("找回屏幕外的窗口", ActionButton("找回", RecoverWindows_Click)),

@@ -14,10 +14,19 @@ import java.util.List;
 public final class StreamKeysPreference extends Preference {
     public StreamKeysPreference(Context context, AttributeSet attrs) { super(context, attrs); }
 
+    public static void editShortcuts(Context context, Runnable changed) {
+        StreamKeysPreference editor = new StreamKeysPreference(context, null);
+        editor.setTitle(R.string.edit_shortcuts);
+        editor.showEditor(true, changed);
+    }
+
     @Override protected void onClick() {
+        showEditor("edit_shortcut_rail_chords".equals(getKey()), () -> {});
+    }
+
+    private void showEditor(boolean shortcuts, Runnable changed) {
         Context ctx = getContext();
         KeyboardCustomization config = new KeyboardCustomization(PreferenceManager.getDefaultSharedPreferences(ctx));
-        boolean shortcuts = "edit_shortcut_rail_chords".equals(getKey());
         ArrayList<Integer> choices = new ArrayList<>(KeyboardCustomization.KEYS);
         if (shortcuts) {
             for (int i = choices.size()-1; i >= 0; --i)
@@ -44,6 +53,9 @@ public final class StreamKeysPreference extends Preference {
         ArrayList<String> labels = new ArrayList<>();
         for (int key : choices) labels.add(KeyboardCustomization.label(key));
         Spinner target = select(form, R.string.edit_remote_key, labels);
+        ArrayList<String> positions = new ArrayList<>();
+        for (int i = 1; i <= KeyboardCustomization.ACTIONS.length; i++) positions.add(String.valueOf(i));
+        Spinner position = shortcuts ? select(form, R.string.shortcut_position, positions) : null;
         CheckBox[] modifiers = new CheckBox[4];
         String[] modifierNames = {"Ctrl","Alt","Shift","Win"};
         int[] masks = {2,4,1,8};
@@ -61,6 +73,7 @@ public final class StreamKeysPreference extends Preference {
             public void onNothingSelected(AdapterView<?> parent) {}
             public void onItemSelected(AdapterView<?> parent, View view, int index, long id) {
                 if (shortcuts) {
+                    position.setSelection(config.shortcutOrder().indexOf(KeyboardCustomization.ACTIONS[index]));
                     ShortcutChord chord = config.chord(KeyboardCustomization.ACTIONS[index]);
                     target.setSelection(choices.indexOf(chord.getKeyCode()));
                     for (int i=0;i<4;i++) modifiers[i].setChecked((chord.getModifiers() & masks[i])!=0);
@@ -77,6 +90,8 @@ public final class StreamKeysPreference extends Preference {
                     String id=KeyboardCustomization.ACTIONS[index];
                     ShortcutChord original=ShortcutChord.forAction(id);
                     config.setChord(id,original.getKeyCode(),original.getModifiers());
+                    config.moveShortcut(id, index);
+                    changed.run();
                 } else {
                     int key=KeyboardCustomization.KEYS.get(index);
                     config.setTarget(key,key);
@@ -88,6 +103,8 @@ public final class StreamKeysPreference extends Preference {
                     byte mods=0;
                     for (int i=0;i<4;i++) if(modifiers[i].isChecked()) mods|=masks[i];
                     config.setChord(KeyboardCustomization.ACTIONS[index],code,mods);
+                    config.moveShortcut(KeyboardCustomization.ACTIONS[index], position.getSelectedItemPosition());
+                    changed.run();
                 } else config.setTarget(KeyboardCustomization.KEYS.get(index),code);
             }).show();
     }
@@ -117,7 +134,7 @@ public final class StreamKeysPreference extends Preference {
         header.setGravity(android.view.Gravity.CENTER_VERTICAL);
         header.addView(label);
         form.addView(header);
-        addHelp(header, label.getText(), title == R.string.edit_remote_key ? R.string.why_editor_target : R.string.why_editor_source);
+        if (title != R.string.shortcut_position) addHelp(header, label.getText(), title == R.string.edit_remote_key ? R.string.why_editor_target : R.string.why_editor_source);
         Spinner spinner=new Spinner(getContext(),Spinner.MODE_DROPDOWN);
         spinner.setContentDescription(getContext().getString(title));
         ArrayAdapter<String> options=new ArrayAdapter<>(getContext(),android.R.layout.simple_spinner_item,entries);

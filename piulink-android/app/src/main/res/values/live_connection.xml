@@ -35,7 +35,7 @@
     <string name="session_fps">Frame rate</string>
     <string name="route_bound_media">P2P · physical network</string>
     <string name="route_system_vpn">P2P · VPN route (direct preference off)</string>
-    <string name="super_screen_missing">The Host has no virtual display available for Super Screen.</string>
+    <string name="super_screen_missing">The Host has no virtual display available for privacy screen.</string>
     <string name="invite_vpn_choice_title">P2P stream route</string>
     <string name="invite_vpn_choice_help">Prefer Wi-Fi or mobile data for invitation streams when the VPN allows it. The Host can see your direct address. If the VPN requires its own route, you can exclude PiuLink from the VPN in Clash’s per-app settings.</string>
     <string name="invite_vpn_choose_direct">Prefer direct</string>

@@ -66,7 +66,7 @@
     <string name="pair_pc_ingame">Computer is currently in a game. You must close the game before pairing.</string>
     <string name="pair_pairing_title">Pairing</string>
     <string name="pair_pairing_msg">Please enter the following PIN on the target PC:</string>
-    <string name="pair_pairing_help">Enter the PIN on the Pairing page in PiuLink Host. Standalone Sunshine hosts accept the PIN in their web interface.</string>
+    <string name="pair_pairing_help">On the PC, open PiuLink, choose Manage access on the home page and expand the four-digit pairing section. Enter this code and select Pair. For standalone Sunshine, use its pairing page.</string>
     <string name="pair_incorrect_pin">Incorrect PIN</string>
     <string name="pair_fail">Pairing failed</string>
     <string name="pair_already_in_progress">Pairing already in progress</string>
@@ -530,8 +530,8 @@
     <string name="stream_running_app_changed">The running app changed. Open the app list and select the app again.</string>
     <string name="addpc_invalid_address">Enter a computer name or IP address. An optional port must be between 1 and 65535.</string>
     <string name="applist_menu_start">Start app</string>
-    <string name="pc_super_screen">Super Screen</string>
-    <string name="pc_super_screen_named">Open Super Screen on %1$s</string>
+    <string name="pc_super_screen">Privacy screen</string>
+    <string name="pc_super_screen_named">Open the privacy screen on %1$s</string>
     <string name="pc_open_desktop">Open desktop</string>
     <string name="pc_open_desktop_named">Open desktop on %1$s</string>
     <string name="pc_choose_desktop">Choose the desktop or application you want to open.</string>

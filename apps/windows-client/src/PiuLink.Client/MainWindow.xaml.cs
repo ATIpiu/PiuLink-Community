@@ -136,13 +136,13 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
         bool local = _localSettings != null;
-        GuideReceive.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
+        GuideOpenAccess.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
         RefreshGuideLanguage();
         HomePage.IsVisibleChanged += (_, _) => { if (HomePage.IsVisible) RefreshGuideLanguage(); };
         SupportGroup.IsVisibleChanged += (_, _) => { if (SupportGroup.IsVisible) RefreshGuideLanguage(); };
         InviteLocal.IsEnabled = local;
         if (!local) InviteHint.Text = "本机保留现有远控服务。你可以在首页连接其他电脑。";
-        LocalSettingsHint.Text = local ? "分享邀请，或输入对方的四位连接码，允许一台新设备连接。" : InviteHint.Text;
+        LocalSettingsHint.Text = local ? "通过邀请或本机 IP 连接，核对对方身份后选择授权方式。" : InviteHint.Text;
         ApplyAppearance();
         SectionMarker.Track(HomeNav);
         Hosts.CollectionChanged += (_, _) => NoDevicesHint.Visibility = Hosts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -567,6 +567,13 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         try
         {
             var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address);
+            var grant = await RequestDesktopGrantAsync(host, endpoint, CancellationToken.None);
+            if (grant != null)
+            {
+                _desktopGrants[host.Id] = new(endpoint, grant, Environment.TickCount64);
+                await RefreshSelectedHostAsync();
+                return;
+            }
             var pin = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4", System.Globalization.CultureInfo.InvariantCulture);
             PairingPinText.Text = pin;
             PairingPanel.Visibility = Visibility.Visible;
@@ -689,15 +696,17 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
 
         CancelAutomaticReconnect();
-        await StartAppAsync(host, appName);
+        await StartAppAsync(host, appName, privacy: HomeApps.IsVisible && TakeHomePrivacyChoice());
     }
-    private Task StartAppAsync(HostProfile host, string appName, int reconnectAttempt = 0, bool manualSettingsChange = false)
+    private bool _activePrivacy;
+
+    private Task StartAppAsync(HostProfile host, string appName, int reconnectAttempt = 0, bool manualSettingsChange = false, bool privacy = false)
     {
-        if (_streamingHosts.Count > 0) return StartAppCoreAsync(host, appName, reconnectAttempt, manualSettingsChange);
-        return _streamFinished = StartAppCoreAsync(host, appName, reconnectAttempt, manualSettingsChange);
+        if (_streamingHosts.Count > 0) return StartAppCoreAsync(host, appName, reconnectAttempt, manualSettingsChange, privacy);
+        return _streamFinished = StartAppCoreAsync(host, appName, reconnectAttempt, manualSettingsChange, privacy);
     }
 
-    private async Task StartAppCoreAsync(HostProfile host, string appName, int reconnectAttempt, bool manualSettingsChange)
+    private async Task StartAppCoreAsync(HostProfile host, string appName, int reconnectAttempt, bool manualSettingsChange, bool privacy)
     {
         if (_closed || _qtMoonlight is null) return;
         if (_streamingHosts.Count > 0) {
@@ -729,15 +738,17 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
             var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token);
             sessionEndpoint = endpoint;
+            var accessPermit = await RequestDesktopGrantAsync(host, endpoint, token);
             await ClientLog.WriteAsync($"Stream preparation started for {host.Name}, app {appName}");
             var selectedDisplayId = HostDisplayCombo.SelectedItem is ComboBoxItem choice ? choice.Tag as string : host.DisplayId;
             _drafts[host.Id] = (profile, selectedDisplayId);
             var inventory = await _companion.GetInventoryAsync(endpoint, token);
             token.ThrowIfCancellationRequested();
-            var display = HostCompanionClient.ResolveStreamDisplay(inventory, selectedDisplayId, profile);
+            var display = privacy ? HostCompanionClient.ResolvePrivacyDisplay(inventory, profile)
+                : HostCompanionClient.ResolveStreamDisplay(inventory, selectedDisplayId, profile);
             ScreenStatusText.Text = "正在打开对方的桌面…";
             string sessionId;
-            try { sessionId = await _companion.PrepareAsync(endpoint, display, profile, token); }
+            try { sessionId = await _companion.PrepareAsync(endpoint, display, profile, token, accessPermit); }
             catch (RetainedDisplayRouteException) when (manualSettingsChange && !token.IsCancellationRequested)
             {
                 if (_closed || SelectedHost?.Id != host.Id) return;
@@ -752,7 +763,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 token.ThrowIfCancellationRequested();
                 var quit = await _qtMoonlight.QuitAsync(endpoint, TimeSpan.FromSeconds(35), token);
                 if (!quit.IsSuccess) throw new IOException("Host 未确认结束原应用，已停止切换屏幕。");
-                sessionId = await _companion.PrepareAsync(endpoint, display, profile, token);
+                sessionId = await _companion.PrepareAsync(endpoint, display, profile, token,
+                    await RequestDesktopGrantAsync(host, endpoint, token));
             }
             token.ThrowIfCancellationRequested();
             if (_closed || SelectedHost?.Id != host.Id) return;
@@ -773,6 +785,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 _lastEngineTelemetry = null;
                 _ = ReadEngineTelemetryAsync(qtSession.Channel, launchProfile.BitrateKbps, token);
             }
+            _activePrivacy = privacy;
             _activeStream = launched; _activeHost = host; _activeApp = appName;
             if (display?.IsVirtual == true && inventory.SupportsVirtualDesktopResize)
                 _liveDesktop = new(endpoint, sessionId, token);
@@ -834,6 +847,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("stream", exception);
             await ClientLog.WriteAsync($"Stream failed for {host.Name}, app {appName}: {exception}");
             if (!_closed && SelectedHost?.Id == host.Id) ScreenStatusText.Text = "连接失败：" + exception.Message;
+            if (!_closed && _homeConnecting && exception is DeviceApprovalTimeoutException) HomeFeedback.Text = exception.Message;
         }
         finally {
             if (_userRequestedDisconnect && launched != null)
@@ -848,7 +862,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             }
             await ResetVirtualGamepadAsync();
             StreamSurface.SetInputCapture(false);
-            if (ReferenceEquals(_activeStream, launched)) { _activeStream = null; _activeHost = null; _activeApp = null; _activeEngineChannel = null; }
+            if (ReferenceEquals(_activeStream, launched)) { _activePrivacy = false; _activeStream = null; _activeHost = null; _activeApp = null; _activeEngineChannel = null; }
             _liveDesktop = null;
             if (ReferenceEquals(_launchCancellation, launchCancellation)) _launchCancellation = null;
             if (launched is not null) await launched.DisposeAsync();
@@ -861,7 +875,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             _userRequestedDisconnect = false;
             CancelPreparationButton.Visibility = Visibility.Collapsed;
             if (!_closed) UpdateStreamAction();
-            if (scheduleReconnect && !_closed) _ = ReconnectAfterNetworkRecoveryAsync(host, appName, reconnectAttempt);
+            if (scheduleReconnect && !_closed) _ = ReconnectAfterNetworkRecoveryAsync(host, appName, reconnectAttempt, privacy);
         }
     }
 
@@ -918,7 +932,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         _automaticReconnectCancellation = null;
     }
 
-    private async Task ReconnectAfterNetworkRecoveryAsync(HostProfile host, string appName, int attempt)
+    private async Task ReconnectAfterNetworkRecoveryAsync(HostProfile host, string appName, int attempt, bool privacy)
     {
         CancelAutomaticReconnect();
         using var cancellation = new CancellationTokenSource();
@@ -938,13 +952,13 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 {
                     ScreenStatusText.Text = "网络已恢复，正在重新连接串流…";
                     await ClientLog.WriteAsync($"Network recovered for {host.Name}; reconnect attempt {attempt + 1}");
-                    await StartAppAsync(host, appName, attempt + 1);
+                    await StartAppAsync(host, appName, attempt + 1, privacy: privacy);
                 }
                 return;
             }
 
             if (attempt + 1 < 3)
-                await ReconnectAfterNetworkRecoveryAsync(host, appName, attempt + 1);
+                await ReconnectAfterNetworkRecoveryAsync(host, appName, attempt + 1, privacy);
             else if (!_closed && SelectedHost?.Id == host.Id)
                 ScreenStatusText.Text = "网络尚未恢复，已停止自动重连。请检查网络后手动连接。";
         }
@@ -1067,6 +1081,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         if (SelectedHost is { } selected) CaptureSettingsDraft(selected);
         await SaveDraftsAsync();
         var process = _activeStream; var host = _activeHost; var app = _activeApp;
+        var privacy = _activePrivacy;
         if (process is null || host is null || app is null || host.Id != SelectedHost?.Id) {
             SettingsSaveStatus.Text = "已保存"; return;
         }
@@ -1076,7 +1091,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (_streamingHosts.Contains(host.Id)) throw new IOException("串流尚未退出，请退出串流窗口后重试。");
             // StartAppAsync owns the full process lifetime and handles its own failures.
             // The reconnect action must become available again once handoff has started.
-            if (!_closed && SelectedHost?.Id == host.Id) _ = StartAppAsync(SelectedHost, app, manualSettingsChange: true);
+            if (!_closed && SelectedHost?.Id == host.Id) _ = StartAppAsync(SelectedHost, app, manualSettingsChange: true, privacy: privacy);
         } catch (Exception error) { if (!_closed) ScreenStatusText.Text = error.Message; }
         finally { _restarting = false; ApplySettingsButton.IsEnabled = true; }
     }
@@ -1167,6 +1182,13 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
         CancelPreparationButton.IsEnabled = true;
     }
+    private bool TakeHomePrivacyChoice()
+    {
+        bool requested = HomePrivacy.IsChecked == true;
+        HomePrivacy.IsChecked = false;
+        return requested;
+    }
+
     private bool _homeConnecting;
     private Guid? _needsPairing;
     private Task _selectionRefresh = Task.CompletedTask;
@@ -1183,8 +1205,14 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         HomeNav.IsChecked = target == HomePage;
         if (target == HomePage)
         {
+            if (_localSettings != null && HomeReceiver != null)
+            {
+                LocalSettingsBody.Content = null;
+                SettingsAccessOptions.Content = null;
+                HomeReceiverBody.Content = _localSettings.GetSection("Access");
+            }
             SectionMarker.Track(HomeNav);
-            HomeArt.Replay();
+
         }
     }
 
@@ -1199,6 +1227,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         var localSection = tab is "Access" or "Screen" or "Network" or "Service";
         LocalSettingsBody.Visibility = localSection ? Visibility.Visible : Visibility.Collapsed;
         LocalSettingsHint.Visibility = localSection && _localSettings == null ? Visibility.Visible : Visibility.Collapsed;
+        SettingsAccessOptions.Content = tab == "Access" ? _localSettings?.GetAccessOptions() : null;
+        if (localSection && _localSettings != null) HomeReceiverBody.Content = null;
         if (localSection && _localSettings != null)
             LocalSettingsBody.Content = _localSettings.GetSection(tab);
         (tab switch { "Devices" or "Input" or "Picture" => ControlCategory, "Appearance" or "Support" => GeneralCategory, _ => ReceiverCategory }).IsExpanded = true;
@@ -1225,9 +1255,14 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     {
         App.EnsureDiagnostics();
         _localSettings = local;
+        HomeReceiver.Visibility = Visibility.Visible;
+        HomeReceiverFallback.Visibility = Visibility.Collapsed;
+        HomeReceiverBody.Content = local.GetSection("Access");
         LanguageRow.Visibility = Visibility.Visible;
         LocalLanguageBody.Content = local.GetSection("Language");
         Closed += (_, _) => {
+            HomeReceiverBody.Content = null;
+            SettingsAccessOptions.Content = null;
             LocalLanguageBody.Content = null;
             LocalSettingsBody.Content = null;
             if (_palette != null) Application.Current.Resources.MergedDictionaries.Remove(_palette);
@@ -1275,9 +1310,19 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (SelectedHost?.Id == target.Id) await RefreshSelectedHostAsync();
             else { HostsList.SelectedItem = target; await _selectionRefresh; }
             if (_closed || SelectedHost?.Id != target.Id) return;
+            if (Applications.Count == 0 && _needsPairing != target.Id)
+            {
+                var endpoint = await RemoteComputer.ResolveAsync(target.InviteLink ?? target.Address, target.Address);
+                var grant = await RequestDesktopGrantAsync(target, endpoint, CancellationToken.None);
+                if (grant != null)
+                {
+                    _desktopGrants[target.Id] = new(endpoint, grant, Environment.TickCount64);
+                    await RefreshSelectedHostAsync();
+                }
+            }
             if (_needsPairing == target.Id)
             {
-                HomeFeedback.Text = "首次连接，请对方在「发出邀请」里输入下面的四位数字。";
+                HomeFeedback.Text = "正在确定对方电脑使用的连接授权方式…";
                 await PairSelectedAsync();
             }
             if (_closed || SelectedHost?.Id != target.Id) return;
@@ -1290,7 +1335,11 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             }
             CancelAutomaticReconnect();
             HomeFeedback.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("Text") { Source = ScreenStatusText });
-            await StartAppAsync(SelectedHost, desktop);
+            await StartAppAsync(SelectedHost, desktop, privacy: TakeHomePrivacyChoice());
+        }
+        catch (DeviceApprovalTimeoutException timeout)
+        {
+            if (!_closed) HomeFeedback.Text = timeout.Message;
         }
         catch (Exception error)
         {

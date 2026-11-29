@@ -66,4 +66,9 @@
         android:textColor="@color/home_ink"
         android:textSize="14sp"
         android:visibility="gone" />
+    <Button android:id="@+id/pcDeviceActions" android:layout_width="48dp" android:layout_height="48dp"
+        android:minWidth="0dp" android:padding="0dp" android:focusable="false"
+        android:background="?android:attr/selectableItemBackgroundBorderless"
+        android:textColor="@color/home_ink" android:textSize="22sp" android:text="⋯"
+        android:contentDescription="@string/device_actions" />
 </LinearLayout>

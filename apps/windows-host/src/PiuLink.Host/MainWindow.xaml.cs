@@ -166,6 +166,14 @@ public partial class MainWindow : Window
         _displayCompanion.MicrophoneInUse = DisplayRecoveryJournal.ProbeVirtualMicrophone;
         _displayCompanion.EnsureMicrophone = DisplayRecoveryJournal.EnsureSessionMicrophone;
         _displayCompanion.SessionDisplays = HandleSessionDisplaysAsync;
+        if (DeviceAccessRequested())
+        {
+            _displayCompanion.DiscoverDeviceKey = (peer, local) => GetDeviceAccess().DiscoverKey(peer, local);
+            _displayCompanion.AuthenticateDevice = (stream, peer, local, token) =>
+                GetDeviceAccess().AuthenticateAsync(stream, peer, local, token);
+            _displayCompanion.PrepareAuthorizedDevice = (permit, owner, request, peer, local, apply, token) =>
+                GetDeviceAccess().PrepareAsync(permit, owner, request, peer, local, apply, token);
+        }
         _displayCompanion.Start();
         _fileTransferServer = new FileTransferServer(_fileTransferPairings.Validate, _log,
             PairedDisplaySecurity.IsPaired, PairedDisplaySecurity.LoadServerCertificate,
@@ -295,7 +303,8 @@ public partial class MainWindow : Window
     private async Task<FileTransferPairResponse?> PairFileTransferDeviceAsync(FileTransferPairRequest request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var token = _fileTransferPairings.Bind(request);
+        static bool StillPaired(string fingerprint) => PairedDisplaySecurity.ReadPairedFingerprints()?.Contains(fingerprint) == true;
+        var token = _fileTransferPairings.Bind(request, isStillPaired: StillPaired);
         if (token is null && !request.RefreshOnly)
         {
             var approved = await Dispatcher.InvokeAsync(() =>
@@ -306,7 +315,7 @@ public partial class MainWindow : Window
                     "PiuLink 文件传输", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
             });
             cancellationToken.ThrowIfCancellationRequested();
-            if (approved) token = _fileTransferPairings.Bind(request, approveLegacy: true);
+            if (approved) token = _fileTransferPairings.Bind(request, approveLegacy: true, isStillPaired: StillPaired);
         }
         return token is null ? null : new("ready", token, FileTransferServer.Port);
     }
@@ -2894,6 +2903,9 @@ public partial class MainWindow : Window
         var entry = DisplayRecoveryJournal.Read() ?? throw new InvalidOperationException("Display preparation expired.");
         if (DisplayRecoveryJournal.IsAborted(entry.Owner, entry.RequestId) || entry.ExpiresAt <= DateTimeOffset.UtcNow)
             throw new OperationCanceledException("Display preparation was cancelled or expired.");
+        if (exclusive && target?.IsVirtual == true &&
+            !DisplayTopologyService.IsVirtualDesktopOnly(target.DisplayName, target.FriendlyName))
+            throw new InvalidOperationException("隐私屏未就绪：物理显示器仍在输出，或虚拟屏已改变。");
         await _sunshineApi.RegisterPreparedDisplayLeaseAsync(entry.RequestId, entry.Owner, credential.Username, credential.Secret, token, mode: DisplayRequestContext.Mode.Value ?? "", output: output);
         if (DisplayRecoveryJournal.IsAborted(entry.Owner, entry.RequestId)) throw new OperationCanceledException("Display preparation was cancelled.");
         var captureSource = (exclusive && target?.IsVirtual == true)
@@ -3361,6 +3373,7 @@ public partial class MainWindow : Window
                 credential.Username,
                 credential.Secret);
             PairingPinBox.Clear();
+            if (_tabletStep is TabletStep.Pin or TabletStep.Add) SetTabletStep(TabletStep.Open);
             BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Done");
             PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "SuccessBrush");
             var overview = await _sunshineApi.GetOverviewAsync(

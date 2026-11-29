@@ -7,6 +7,7 @@
       <Payload SourceFile="$(var.ResumeDll)" bal:BAFunctions="yes" />
       <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
           LicenseUrl="https://github.com/ATIpiu/PiuLink-Community/blob/main/LICENSE.md"
+          LaunchTarget="[ProgramFiles64Folder]ATIPiu Labs\PiuLink Client\PiuLink.Client.exe"
           SuppressOptionsUI="yes" />
     </BootstrapperApplication>
     <Variable Name="PiuLinkInstallHost" Type="numeric" Value="0" />

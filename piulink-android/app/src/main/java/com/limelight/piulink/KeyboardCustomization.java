@@ -32,6 +32,22 @@ public final class KeyboardCustomization {
         }
     }
 
+    public List<String> shortcutOrder() {
+        List<String> known = java.util.Arrays.asList(ACTIONS);
+        List<String> ordered = new ArrayList<>();
+        for (String id : prefs.getString("stream.shortcut.order", "").split(","))
+            if (known.contains(id) && !ordered.contains(id)) ordered.add(id);
+        for (String id : known) if (!ordered.contains(id)) ordered.add(id);
+        return ordered;
+    }
+
+    public void moveShortcut(String action, int index) {
+        List<String> order = shortcutOrder();
+        if (!order.remove(action) || index < 0 || index > order.size()) return;
+        order.add(index, action);
+        prefs.edit().putString("stream.shortcut.order", android.text.TextUtils.join(",", order)).apply();
+    }
+
     public int target(int source) { return targets.get(source, source); }
     public void setTarget(int source, int target) {
         SharedPreferences.Editor edit = prefs.edit();

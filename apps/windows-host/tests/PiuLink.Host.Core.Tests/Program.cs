@@ -12,6 +12,8 @@ using PiuLink.Host.Core.Tests;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Device access binds password, trust, nonce and route to the registered key", DeviceAccessTests.Run),
+    ("TLS device access pins the Host and requires the protected device key", DeviceAccessTlsTests.Run),
     ("GPU vendors are classified", TestGpuClassification),
     ("Running Tailscale is ready", TestTailscaleReady),
     ("Tailscale status with empty TailscaleIPs array does not crash", TestTailscaleEmptyIps),

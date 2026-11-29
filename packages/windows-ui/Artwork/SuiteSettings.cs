@@ -6,6 +6,7 @@ namespace PiuLink.Desktop;
 public interface ILocalSettings
 {
     FrameworkElement GetSection(string section);
+    FrameworkElement? GetAccessOptions() => null;
 }
 
 public interface ISuiteNavigation

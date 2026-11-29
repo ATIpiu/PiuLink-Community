@@ -23,6 +23,7 @@ public class HostHttpResponseException extends IOException {
     
     @Override
     public String getMessage() {
-        return "Host PC returned error: "+errorMsg+" (Error code: "+errorCode+")";
+        return errorMsg == null || errorMsg.trim().isEmpty() ? "Host request failed (" + errorCode + ")" :
+                "Host PC returned error: " + errorMsg + " (Error code: " + errorCode + ")";
     }
 }

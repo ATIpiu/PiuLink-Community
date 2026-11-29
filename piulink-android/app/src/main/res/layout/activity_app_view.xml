@@ -65,6 +65,13 @@
                 android:textColor="@color/piulink_text_secondary"
                 android:textSize="12sp" />
         </LinearLayout>
+        <Button
+            android:id="@+id/retryDesktop"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/desktop_retry"
+            android:visibility="gone" />
         <TextView
             android:id="@+id/libraryFileAccess"
             android:layout_width="wrap_content"

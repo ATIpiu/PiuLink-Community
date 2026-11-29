@@ -798,6 +798,14 @@ public final class MonitorSelection {
                                          Selected selected, DisplayInventoryClient.Display display,
                                          boolean exclusive, int width, int height, int fps,
                                          int scalePercent) {
+        prepareAndAccept(activity, hostId, hostAddress, selected, display, exclusive, width, height, fps, scalePercent, null, false);
+    }
+
+    private static void prepareAndAccept(Activity activity, String hostId, String hostAddress,
+                                         Selected selected, DisplayInventoryClient.Display display,
+                                         boolean exclusive, int width, int height, int fps,
+                                         int scalePercent, String accessPassword, boolean askOwner) {
+        String uuid = hostId.length() >= 36 ? hostId.substring(0, 36) : hostId;
         final DisplayPreparationState lease;
         synchronized (MonitorSelection.class) {
             if (!isCurrent(activity, selected)) return;
@@ -832,12 +840,14 @@ public final class MonitorSelection {
                         // Resolution and FPS always reach the Android stream. Only a virtual
                         // display accepts a Host-side desktop mode; physical displays keep
                         // their Windows mode even when they are the only active display.
+                        String permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
+                                hostAddress, accessPassword, askOwner);
                         DisplayInventoryClient.select(activity, hostAddress,
                                 display == null ? null : display.deviceId, exclusive,
                                 display != null && display.virtual && exclusive ? width : 0,
                                 display != null && display.virtual && exclusive ? height : 0,
                                 display != null && !display.virtual && !exclusive &&
-                                        desiredGather(activity, hostId, selected), scalePercent, fps, lease.requestId);
+                                        desiredGather(activity, hostId, selected), scalePercent, fps, lease.requestId, permit);
                         if (!isCurrent(activity, selected)) {
                             release(activity, hostAddress, lease.requestId);
                             throw new java.io.IOException("Display request cancelled");
@@ -878,6 +888,26 @@ public final class MonitorSelection {
                     ((GuardedSelection) selected).preparedId = lease.requestId;
                     saveAndAccept(activity, hostId, selected, display, exclusive,
                             width, height, fps, scalePercent);
+                } else if (result instanceof com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) {
+                    String status = ((com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) result).status;
+                    if ("PasswordRequired".equals(status) || "PasswordRejected".equals(status)) {
+                        promptConnectionPassword(activity, "PasswordRejected".equals(status),
+                                password -> prepareAndAccept(activity, hostId, hostAddress, selected, display,
+                                        exclusive, width, height, fps, scalePercent, password, false),
+                                () -> prepareAndAccept(activity, hostId, hostAddress, selected, display,
+                                        exclusive, width, height, fps, scalePercent, null, true));
+                    } else {
+                        int message;
+                        switch (status) {
+                            case "RateLimited": message = R.string.device_access_rate_limited; break;
+                            case "Declined": message = R.string.device_owner_declined; break;
+                            case "ApprovalTimedOut": message = R.string.device_approval_timeout; break;
+                            case "ApprovalInterrupted": message = R.string.device_approval_no_reply; break;
+                            case "InviteRequired": message = R.string.device_access_invite_first; break;
+                            default: message = R.string.device_access_unavailable;
+                        }
+                        new TouchDialog(activity).setMessage(message).setPositiveButton(android.R.string.ok, null).show();
+                    }
                 } else {
                     LimeLog.warning("Unable to prepare display: " + result.getMessage());
                     ReminderPreferences.retryNotice(activity, R.string.monitor_prepare_failed_title,
@@ -895,6 +925,26 @@ public final class MonitorSelection {
                 }
             });
         }, "PiuLink display preparation").start();
+    }
+
+    private static void promptConnectionPassword(Activity activity, boolean incorrect,
+                                                 java.util.function.Consumer<String> submit, Runnable askOwner) {
+        android.widget.EditText input = new android.widget.EditText(activity);
+        input.setSingleLine();
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(128) });
+        input.setSaveEnabled(false);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        input.setHint(R.string.device_access_password);
+        if (incorrect) input.setError(activity.getText(R.string.device_access_password_wrong));
+        new TouchDialog(activity).setTitle(R.string.device_access_password).setView(input)
+                .setNeutralButton(R.string.device_request_owner, (dialog, which) -> askOwner.run())
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelReconnect(activity))
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    String password = input.getText().toString();
+                    input.setText("");
+                    if (!password.isEmpty()) submit.accept(password);
+                }).show();
     }
 
     private static String format(Activity activity, DisplayInventoryClient.Display display) {

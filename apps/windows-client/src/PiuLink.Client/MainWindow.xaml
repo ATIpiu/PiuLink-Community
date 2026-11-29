@@ -110,7 +110,7 @@
     </ResourceDictionary>
   </Window.Resources>
   <DockPanel Background="{DynamicResource BackgroundBrush}">
-    <Border DockPanel.Dock="Left" Width="216" Background="{DynamicResource SidebarBrush}"
+    <Border DockPanel.Dock="Left" Width="196" Background="{DynamicResource SidebarBrush}"
             BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,1,0">
       <Border.Style>
         <Style TargetType="Border"><Style.Triggers>
@@ -132,7 +132,7 @@
 <RadioButton x:Name="PictureTab" Tag="{x:Static art:HostSymbol.Displays}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="画面和声音" Checked="SettingsTab_Checked"/>
 <RadioButton x:Name="InputTab" Tag="{x:Static art:HostSymbol.Device}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="键盘鼠标与手柄" Checked="SettingsTab_Checked"/></StackPanel></Expander>
 <Expander Style="{StaticResource NavigationGroup}" x:Name="ReceiverCategory" Header="被控设置" IsExpanded="True" Margin="0,8,0,0" Foreground="{DynamicResource MutedBrush}"><StackPanel><RadioButton x:Name="AccessTab" Tag="{x:Static art:HostSymbol.Shield}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="允许连接与配对" Checked="SettingsTab_Checked"/>
-<RadioButton x:Name="ScreenTab" Tag="{x:Static art:HostSymbol.VirtualDisplay}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="本机屏幕与虚拟屏" Checked="SettingsTab_Checked"/>
+<RadioButton x:Name="ScreenTab" Tag="{x:Static art:HostSymbol.VirtualDisplay}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="屏幕与虚拟屏" Checked="SettingsTab_Checked"/>
 <RadioButton x:Name="NetworkTab" Tag="{x:Static art:HostSymbol.PrivateNetwork}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="网络与远程唤醒" Checked="SettingsTab_Checked"/>
 <RadioButton x:Name="ServiceTab" Tag="{x:Static art:HostSymbol.Diagnostics}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="本机服务与诊断" Checked="SettingsTab_Checked"/></StackPanel></Expander>
 <Expander Style="{StaticResource NavigationGroup}" x:Name="GeneralCategory" Header="通用" IsExpanded="True" Margin="0,8,0,0" Foreground="{DynamicResource MutedBrush}"><StackPanel><RadioButton x:Name="AppearanceTab" Tag="{x:Static art:HostSymbol.Configuration}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="外观与语言" Checked="SettingsTab_Checked"/>
@@ -142,29 +142,65 @@
     </Border>
     <Grid>
       <ScrollViewer x:Name="HomePage" VerticalScrollBarVisibility="Auto">
-        <StackPanel MaxWidth="920" Margin="30,30,30,24">
-          <Border Background="{DynamicResource NavigationActiveBrush}" CornerRadius="19" Padding="24,12,24,23">
-            <StackPanel>
-              <Grid MinHeight="100">
-                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <StackPanel VerticalAlignment="Center">
-                  <TextBlock Text="连接其他电脑" FontSize="30" FontWeight="SemiBold"/>
-                  <TextBlock Text="粘贴对方的邀请链接，或输入电脑地址。" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="1,4,8,0"/>
-                </StackPanel>
-                <art:HostArtwork x:Name="HomeArt" Grid.Column="1" Symbol="Overview" Illustrated="True" Width="176" Height="84"/>
-              </Grid>
-              <Grid Margin="0,8,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <TextBox x:Name="ConnectAddress" Height="44" VerticalContentAlignment="Center" Padding="13,4"
-                         AutomationProperties.Name="对方的邀请链接或电脑地址" KeyDown="Address_KeyDown"/>
-                <TextBlock Text="邀请链接或电脑地址" Margin="14,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource SubtleBrush}">
-                  <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers>
-                    <DataTrigger Binding="{Binding Text, ElementName=ConnectAddress}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger>
-                  </Style.Triggers></Style></TextBlock.Style>
+        <StackPanel MaxWidth="1020" Margin="30,28,30,30">
+          <Border CornerRadius="18">
+            <Border.Background>
+              <ImageBrush ImageSource="/PiuLink.Client;component/Assets/ConnectionHorizon.jpg" Stretch="UniformToFill" AlignmentY="Top"/>
+            </Border.Background>
+            <Border CornerRadius="18" Padding="28,22,28,20">
+              <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.25">
+                  <GradientStop Color="#FA11181D" Offset="0"/>
+                  <GradientStop Color="#ED11181D" Offset="0.48"/>
+                  <GradientStop Color="#2A11181D" Offset="1"/>
+                </LinearGradientBrush>
+              </Border.Background>
+              <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <StackPanel MinWidth="292">
+                <Label Target="{Binding ElementName=ConnectAddress}" Padding="0">
+                  <TextBlock Text="连接其他电脑" Foreground="White" FontSize="26" FontWeight="SemiBold"/>
+                </Label>
+                <Grid Margin="0,18,0,14">
+                  <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBox x:Name="ConnectAddress" MinWidth="195" Height="44" VerticalContentAlignment="Center" Padding="13,4"
+                           AutomationProperties.Name="对方的邀请链接或电脑地址" KeyDown="Address_KeyDown"/>
+                  <TextBlock Text="邀请链接或电脑地址" Margin="14,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource SubtleBrush}">
+                    <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers>
+                      <DataTrigger Binding="{Binding Text, ElementName=ConnectAddress}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                    </Style.Triggers></Style></TextBlock.Style>
+                  </TextBlock>
+                  <Button x:Name="RemoteButton" Grid.Column="1" Content="连接" MinWidth="80" Margin="8,0,0,0"
+                          Style="{StaticResource PrimaryButtonStyle}" Click="ConnectHome_Click"/>
+                </Grid>
+                <CheckBox x:Name="HomePrivacy" Content="本次使用隐私屏" Foreground="White"
+                          ToolTip="仅在对方的虚拟屏上显示桌面。连接期间物理屏幕停用，断开后恢复。">
+                  <CheckBox.Template>
+                    <ControlTemplate TargetType="CheckBox">
+                      <StackPanel Orientation="Horizontal" Background="Transparent">
+                        <Border x:Name="PrivacyTrack" Width="32" Height="18" CornerRadius="9" Background="#415058" BorderBrush="#829096" BorderThickness="1">
+                          <Ellipse x:Name="PrivacyKnob" Width="12" Height="12" Margin="2,0" HorizontalAlignment="Left" Fill="White"/>
+                        </Border>
+                        <ContentPresenter Margin="8,0,0,0" VerticalAlignment="Center"/>
+                      </StackPanel>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                          <Setter TargetName="PrivacyTrack" Property="Background" Value="{DynamicResource PrimaryBrush}"/>
+                          <Setter TargetName="PrivacyKnob" Property="HorizontalAlignment" Value="Right"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="PrivacyTrack" Property="BorderBrush" Value="White"/></Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </CheckBox.Template>
+                </CheckBox>
+                <TextBlock Text="远端物理屏幕将在连接期间停用，断开后恢复。" TextWrapping="Wrap" Margin="0,6,0,0" Foreground="#E1E9EB">
+                  <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/>
+                    <Style.Triggers><DataTrigger Binding="{Binding IsChecked, ElementName=HomePrivacy}" Value="True">
+                      <Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></TextBlock.Style>
                 </TextBlock>
-                <Button x:Name="RemoteButton" Grid.Column="1" Content="连接" MinWidth="90" Margin="10,0,0,0"
-                        Style="{StaticResource PrimaryButtonStyle}" Click="ConnectHome_Click"/>
-              </Grid>
+              </StackPanel></Grid>
+            </Border>
+          </Border>
+          <StackPanel>
               <TextBlock x:Name="HomeFeedback" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap">
                 <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Margin" Value="0,10,0,0"/><Style.Triggers>
                   <Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger>
@@ -176,19 +212,27 @@
               <ItemsControl x:Name="HomeApps" ItemsSource="{Binding Applications}" Visibility="Collapsed">
                 <ItemsControl.ItemTemplate><DataTemplate><Button Content="{Binding}" Tag="{Binding}" Click="StartApp_Click" Margin="0,4"/></DataTemplate></ItemsControl.ItemTemplate>
               </ItemsControl>
+          </StackPanel>
+          <Border x:Name="HomeReceiver" Visibility="Collapsed" Background="{DynamicResource RaisedPanelBrush}"
+                  BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="18" Padding="26,20,26,18" Margin="0,22,0,0">
+            <StackPanel>
+              <DockPanel LastChildFill="True">
+                <Button x:Name="ManageAccessButton" DockPanel.Dock="Right" Content="管理连接权限" Padding="12,6"
+                        VerticalAlignment="Center" Click="OpenLocalAccess_Click"/>
+                <TextBlock Text="允许连接本机" FontSize="23" FontWeight="SemiBold" VerticalAlignment="Center"/>
+              </DockPanel>
+              <ContentControl x:Name="HomeReceiverBody" HorizontalContentAlignment="Stretch" Margin="0,18,0,18"/>
+              <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,12,0,0">
+                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource MutedBrush}"><Run FontWeight="SemiBold" Text="反诈骗提醒   "/><Run Text="仅向认识的人分享邀请。远控期间请勿转账或展示验证码。"/></TextBlock>
+              </Border>
             </StackPanel>
           </Border>
-          <Expander x:Name="FirstConnectionGuide" Style="{StaticResource HostSection}" Margin="0,14,0,0"
+          <Expander x:Name="FirstConnectionGuide" Style="{StaticResource HostSection}" Margin="0,20,0,0"
                     Tag="{x:Static art:HostSymbol.Invitation}" Collapsed="Guide_Collapsed">
-            <StackPanel>
-              <TextBlock x:Name="GuideConnectText" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"/>
-              <Button x:Name="GuideEnterAddress" HorizontalAlignment="Left" Margin="0,8,0,0" Click="GuideEnterAddress_Click"/>
-              <StackPanel x:Name="GuideReceive">
-                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,14,0,12"/>
-                <TextBlock x:Name="GuideReceiveText" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"/>
-                <Button x:Name="GuideOpenAccess" HorizontalAlignment="Left" Margin="0,8,0,0" Click="OpenLocalAccess_Click"/>
-              </StackPanel>
-            </StackPanel>
+            <WrapPanel>
+              <Button x:Name="GuideEnterAddress" Margin="0,4,10,0" Click="GuideEnterAddress_Click"/>
+              <Button x:Name="GuideOpenAccess" Margin="0,4,0,0" Click="GuideTablet_Click"/>
+            </WrapPanel>
           </Expander>
           <TextBlock Text="我的设备" FontSize="18" FontWeight="SemiBold" Margin="2,25,0,8"/>
           <TextBlock x:Name="NoDevicesHint" Text="连接过的电脑会出现在这里。" Foreground="{DynamicResource MutedBrush}"/>
@@ -210,11 +254,11 @@
               </Button>
             </DataTemplate></ItemsControl.ItemTemplate>
           </ItemsControl>
-          <Grid Margin="2,24,0,0">
+          <Grid x:Name="HomeReceiverFallback" Margin="2,24,0,0">
             <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <art:HostArtwork Symbol="Invitation" Width="27" Height="27" VerticalAlignment="Center" Margin="0,0,12,0"/>
             <StackPanel Grid.Column="1" VerticalAlignment="Center">
-              <TextBlock Text="让别人连接我" FontSize="15" FontWeight="SemiBold"/>
+              <TextBlock Text="允许连接本机" FontSize="15" FontWeight="SemiBold"/>
               <TextBlock x:Name="InviteHint" Text="邀请对方访问这台电脑。" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}" Margin="0,3,8,0"/>
             </StackPanel>
             <Button x:Name="InviteLocal" Grid.Column="2" Content="发出邀请" VerticalAlignment="Center" Click="OpenLocalAccess_Click"/>
@@ -228,6 +272,7 @@
           <TextBlock x:Name="SectionHeading" FontSize="26" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
 <ContentControl x:Name="LocalSettingsBody" HorizontalContentAlignment="Stretch" Visibility="Collapsed"/>
+<ContentControl x:Name="SettingsAccessOptions" HorizontalContentAlignment="Stretch"/>
 <TextBlock x:Name="LocalSettingsHint" TextWrapping="Wrap" Visibility="Collapsed"/>
 <StackPanel x:Name="DeviceSettings">
   <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="当前设备" Tag="这里只改所选电脑的连接偏好。家里的电脑和办公室的电脑可以用不同设置。">

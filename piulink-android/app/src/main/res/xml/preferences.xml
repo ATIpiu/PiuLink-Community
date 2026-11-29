@@ -293,6 +293,9 @@
     </PreferenceCategory>
     <PreferenceCategory android:title="@string/category_ui_settings"
         android:key="category_ui_settings">
+        <com.limelight.preferences.TvListPreference android:key="display_theme" android:title="@string/display_theme"
+            android:entries="@array/display_theme_names" android:entryValues="@array/display_theme_values"
+            android:summary="%s" android:defaultValue="dark" />
         <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_enable_pip"
             android:title="@string/title_checkbox_enable_pip"

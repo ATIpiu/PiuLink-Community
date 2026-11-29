@@ -37,6 +37,7 @@ public partial class AccessWindow : Window
     private async void Share_Click(object sender, RoutedEventArgs e)
     {
         try {
+            if (!_local.ConfirmShareInvite()) return;
             var link = _local.InvitationState.Link;
             if (link == null) { _local.EnableInvitation(); InviteFeedback.Text = "等待连接服务就绪后，点「复制邀请链接」。"; }
             else {

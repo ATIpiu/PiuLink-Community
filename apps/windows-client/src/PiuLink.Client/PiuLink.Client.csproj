@@ -10,7 +10,7 @@
     <RootNamespace>PiuLink.Client</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\..\..\windows-host\src\PiuLink.Host\Assets\PiuLink.ico</ApplicationIcon>
-    <Version>0.2.56</Version>
+    <Version>0.2.70</Version>
     <Authors>Ryan</Authors>
     <Company>ATIPiu Labs</Company>
     <Product>PiuLink Client</Product>
@@ -28,6 +28,7 @@
     <ProjectReference Include="..\..\..\..\packages\client-core\src\PiuLink.Client.Core\PiuLink.Client.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <Resource Include="Assets/ConnectionHorizon.jpg" />
     <Resource Include="..\..\..\windows-host\src\PiuLink.Host\Assets\PiuLink.ico"
               Link="Assets\PiuLink.ico" />
     <Resource Include="..\..\..\windows-host\src\PiuLink.Host\Assets\PiuLink-256.png"

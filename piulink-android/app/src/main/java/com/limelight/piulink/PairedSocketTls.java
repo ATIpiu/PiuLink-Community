@@ -3,6 +3,7 @@ package com.limelight.piulink;
 import java.io.IOException;
 import java.net.Socket;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
@@ -23,6 +24,24 @@ public final class PairedSocketTls {
     public static SSLSocket handshake(Socket socket, Collection<X509Certificate> trusted, boolean client,
                                       X509Certificate identity, PrivateKey privateKey) throws Exception {
         if (trusted.isEmpty()) throw new IOException("请先完成串流配对");
+        return handshake(socket, trusted::contains, client, identity, privateKey);
+    }
+
+    public static SSLSocket handshakePinnedHost(Socket socket, byte[] hostKey, X509Certificate identity,
+                                                PrivateKey privateKey) throws Exception {
+        if (hostKey.length != 32) throw new IllegalArgumentException("Invalid host public key pin");
+        byte[] pin = hostKey.clone();
+        return handshake(socket, peer -> MessageDigest.isEqual(pin,
+                MessageDigest.getInstance("SHA-256").digest(peer.getPublicKey().getEncoded())), true, identity, privateKey);
+    }
+
+    @FunctionalInterface
+    private interface CertificatePin {
+        boolean accepts(X509Certificate certificate) throws Exception;
+    }
+
+    private static SSLSocket handshake(Socket socket, CertificatePin pin, boolean client,
+                                      X509Certificate identity, PrivateKey privateKey) throws Exception {
         KeyStore store = KeyStore.getInstance(KeyStore.getDefaultType());
         store.load(null, null);
         char[] password = new char[0];
@@ -32,7 +51,13 @@ public final class PairedSocketTls {
         X509TrustManager pins = new X509TrustManager() {
             private void check(X509Certificate[] chain) throws CertificateException {
                 if (chain == null || chain.length == 0) throw new CertificateException("Missing peer certificate");
-                if (!trusted.contains(chain[0])) throw new CertificateException("Paired certificate mismatch");
+                try {
+                    if (!pin.accepts(chain[0])) throw new CertificateException("Peer certificate mismatch");
+                } catch (CertificateException failure) {
+                    throw failure;
+                } catch (Exception failure) {
+                    throw new CertificateException("Peer certificate could not be verified", failure);
+                }
             }
             public void checkClientTrusted(X509Certificate[] chain, String auth) throws CertificateException { check(chain); }
             public void checkServerTrusted(X509Certificate[] chain, String auth) throws CertificateException { check(chain); }

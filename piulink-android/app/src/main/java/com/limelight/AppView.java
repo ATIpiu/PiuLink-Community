@@ -81,6 +81,7 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
             LimeLog.info("Desktop entry " + stage + " at " + (android.os.SystemClock.elapsedRealtime() - tap) + " ms");
     }
     private boolean shortcutHandled;
+    private int desktopRecoveryMessage;
     private int lastRunningAppId;
     private boolean suspendGridUpdates;
     private boolean inForeground;
@@ -233,7 +234,13 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
                         blockingLoadSpinner.dismiss();
                         blockingLoadSpinner = null;
                     }
-                    openPublishedDesktop(details, java.util.Collections.emptyList(), null);
+                    if (desktopRequested() && inForeground && managerBinder != null && !isFinishing() && !isDestroyed()
+                            && uuidString.equalsIgnoreCase(details.uuid) && details.state == ComputerDetails.State.UNKNOWN
+                            && getIntent().getBooleanExtra(OPEN_DESKTOP, false)) {
+                        finishDesktopRequest();
+                        desktopRecoveryMessage = R.string.pc_desktop_unavailable;
+                        updateDesktopRecovery();
+                    } else openPublishedDesktop(details, java.util.Collections.emptyList(), null);
                 });
             }
 
@@ -369,6 +376,7 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
 
         shortcutHandled = savedInstanceState != null && savedInstanceState.getBoolean("shortcutHandled");
         if (savedInstanceState != null) {
+            desktopRecoveryMessage = savedInstanceState.getInt("desktopRecoveryMessage");
             pendingTvFocusId = savedInstanceState.getInt("tvFocusId");
             libraryToolsOpen = savedInstanceState.getBoolean("libraryToolsOpen");
             librarySearchQuery = savedInstanceState.getString("librarySearchQuery", "");
@@ -421,6 +429,15 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
         if (desktopRequested() && getIntent().getIntExtra(TV_CONTINUE_ID, 0) == 0)
             subtitle.setText(R.string.pc_opening_desktop);
         else if (touch) subtitle.setText(computerName);
+        updateDesktopRecovery();
+        findViewById(R.id.retryDesktop).setOnClickListener(v -> {
+            if (poller == null || !inForeground || desktopRecoveryMessage == 0) return;
+            desktopRecoveryMessage = 0;
+            shortcutHandled = false;
+            updateDesktopRecovery();
+            subtitle.setText(R.string.pc_opening_desktop);
+            poller.requestDesktop();
+        });
         ImageButton backButton = findViewById(R.id.appBackButton);
         EditText searchInput = findViewById(R.id.appSearchInput);
         if (!touch) ((View) searchInput.getParent()).setVisibility(View.GONE);
@@ -630,6 +647,7 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
     @Override
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
+        state.putInt("desktopRecoveryMessage", desktopRecoveryMessage);
         state.putBoolean("shortcutHandled", shortcutHandled);
         state.putInt("tvFocusId", pendingTvFocusId);
         state.putBoolean("libraryToolsOpen", libraryToolsOpen);
@@ -637,7 +655,16 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
         state.putInt("libraryFilterMode", libraryFilterMode);
     }
 
+    private void updateDesktopRecovery() {
+        View retry = findViewById(R.id.retryDesktop);
+        retry.setVisibility(desktopRecoveryMessage != 0 ? View.VISIBLE : View.GONE);
+        if (desktopRecoveryMessage != 0)
+            ((TextView)findViewById(R.id.appLibrarySubtitle)).setText(desktopRecoveryMessage);
+    }
+
     private void finishDesktopRequest() {
+        desktopRecoveryMessage = 0;
+        updateDesktopRecovery();
         if (desktopRequested()) {
             shortcutHandled = true;
             TextView subtitle = findViewById(R.id.appLibrarySubtitle);
@@ -711,6 +738,10 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
         finishDesktopRequest();
         int tvAppId = getIntent().getIntExtra(TV_CONTINUE_ID, 0);
         if (runningApp == null) {
+            if (tvAppId == 0) {
+                desktopRecoveryMessage = R.string.pc_desktop_unavailable;
+                updateDesktopRecovery();
+            }
             Toast.makeText(this, tvAppId > 0 ? R.string.lost_connection : R.string.pc_desktop_unavailable,
                     Toast.LENGTH_LONG).show();
             return;
@@ -728,6 +759,8 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
         }
         NvApp target = findPublishedDesktop(apps);
         if (target == null) {
+            desktopRecoveryMessage = R.string.pc_choose_desktop;
+            updateDesktopRecovery();
             Toast.makeText(this, R.string.pc_choose_desktop, Toast.LENGTH_LONG).show();
             return;
         }

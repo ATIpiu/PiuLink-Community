@@ -14,6 +14,18 @@ internal static class CompanionTests
         while (root is not null && !File.Exists(Path.Combine(root.FullName, "PiuLink.sln"))) root = root.Parent;
         var fixture = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(root!.FullName, "contracts", "companion-v1.json")))!;
         var inventory = HostCompanionClient.ParseInventory(fixture["inventory"]!.ToJsonString());
+        var privacyProfile = StreamProfile.Default with { Resolution = "1920x1080", FramesPerSecond = 60 };
+        var physical = inventory.Displays[0] with { IsVirtual = false };
+        var privacy = physical with { IsVirtual = true, DeviceId = "privacy-vdd", Modes = [new(1920, 1080, 60)] };
+        var mixed = inventory with { Displays = [physical, privacy] };
+        Check(HostCompanionClient.ResolvePrivacyDisplay(mixed, privacyProfile) == privacy, "privacy requires the virtual display with the requested mode");
+        foreach (var unusable in new[] { new[] { physical }, new[] { physical, privacy with { Modes = [] } } })
+        {
+            bool rejected = false;
+            try { HostCompanionClient.ResolvePrivacyDisplay(inventory with { Displays = unusable }, privacyProfile); }
+            catch (InvalidOperationException) { rejected = true; }
+            Check(rejected, "privacy must reject an unavailable virtual mode");
+        }
         var unnamed = fixture["inventory"]!.DeepClone();
         unnamed["displays"]![0]!["name"] = "";
         Check(HostCompanionClient.ParseInventory(unnamed.ToJsonString()).Displays[0].Name == "Display 1",

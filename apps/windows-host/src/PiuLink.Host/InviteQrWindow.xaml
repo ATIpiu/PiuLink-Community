@@ -1,0 +1,33 @@
+<Window x:Class="PiuLink.Host.InviteQrWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:ClassModifier="internal" Title="扫码连接这台电脑" Width="416" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False"
+        Background="{DynamicResource BackgroundBrush}" Foreground="{DynamicResource TextBrush}"
+        UseLayoutRounding="True">
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="28,22,28,20">
+      <TextBlock Text="用手机连接" FontSize="25" FontWeight="SemiBold"/>
+      <TextBlock Margin="0,6,0,18" Text="打开 PiuLink，点「＋」→「扫描邀请二维码」。"
+                 TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}" FontSize="14"/>
+      <Border Background="White" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1"
+              HorizontalAlignment="Center" CornerRadius="12" Padding="6">
+        <Image x:Name="InviteImage" Width="258" Height="258" Stretch="Uniform"
+               RenderOptions.BitmapScalingMode="NearestNeighbor" AutomationProperties.Name="连接邀请二维码"/>
+      </Border>
+      <TextBlock Margin="0,12,0,20" HorizontalAlignment="Center" FontSize="13"
+                 Text="等待手机扫码 · 收到连接请求后自动收起" Foreground="{DynamicResource MutedBrush}"/>
+      <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,15,0,0">
+        <DockPanel LastChildFill="True">
+          <Button DockPanel.Dock="Right" Content="收起" IsCancel="True" VerticalAlignment="Center"
+                  MinWidth="62" MinHeight="34" Margin="14,0,0,0"/>
+          <StackPanel>
+            <TextBlock Text="反诈骗提醒" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource WarningBrush}"/>
+            <TextBlock Text="仅向认识的人展示二维码。" Margin="0,2,0,0" FontSize="13"
+                       TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"/>
+          </StackPanel>
+        </DockPanel>
+      </Border>
+    </StackPanel>
+  </ScrollViewer>
+</Window>

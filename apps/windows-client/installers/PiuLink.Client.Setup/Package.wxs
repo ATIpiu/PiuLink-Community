@@ -10,10 +10,12 @@
         </Directory>
       </Directory>
     </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder" />
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="ClientMenuFolder" Name="PiuLink">
         <Component Id="ClientMenuShortcut" Guid="78609B5B-39AD-4913-B20D-13DC53B00D66">
           <Shortcut Id="ClientShortcut" Name="PiuLink" Target="[INSTALLFOLDER]PiuLink.Client.exe" WorkingDirectory="INSTALLFOLDER" />
+          <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="PiuLink" Target="[INSTALLFOLDER]PiuLink.Client.exe" WorkingDirectory="INSTALLFOLDER" />
           <RemoveFolder Id="RemoveClientMenu" On="uninstall" />
           <RegistryValue Root="HKCU" Key="Software\ATIPiu Labs\PiuLink Client" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
         </Component>

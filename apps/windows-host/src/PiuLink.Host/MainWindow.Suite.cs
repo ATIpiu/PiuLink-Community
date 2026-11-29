@@ -33,6 +33,7 @@ public partial class MainWindow : ILocalSettings
             Assembly.LoadFrom(Path.Combine(clientDirectory, "PiuLink.Client.Core.dll"));
             _desktop = (Window)Activator.CreateInstance(type, new object[] { this })!;
             _desktop.Closed += (_, _) => {
+                SetTabletStep(TabletStep.Off);
                 _desktop = null;
                 _inviteOptions.Content = null;
                 _inviteForm?.Close();
@@ -52,12 +53,22 @@ public partial class MainWindow : ILocalSettings
     public FrameworkElement GetSection(string section)
     {
         if (_sections.Count == 0) BuildSections();
+        if (section == "TabletGuide") {
+            if (!DeviceAccessRequested()) SetTabletStep(TabletStep.Copy);
+            return _sections["Access"];
+        }
         if (section == "Network") _ = LoadWakeOnLanStatusAsync();
         if (section == "Screen") {
             LoadVirtualDisplayStatus();
             if (_displayState == null) _ = LoadDisplaySettingsAsync();
         }
         return _sections[section];
+    }
+
+    public FrameworkElement? GetAccessOptions()
+    {
+        if (_sections.Count == 0) BuildSections();
+        return _sections.GetValueOrDefault("AccessOptions");
     }
 
     private static FrameworkElement TakeBody(ContentControl source)
