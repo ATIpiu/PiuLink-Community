@@ -11,6 +11,43 @@ use windows_sys::Win32::{
 };
 
 pub struct Timer(HANDLE);
+
+pub struct LinkPacing {
+    pub batch_size: usize,
+    pub interval: Duration,
+}
+
+impl LinkPacing {
+    pub fn new(wire_bytes: usize, shards: u32, kbps: u32, fps: u32) -> Self {
+        // The negotiated rate is an average. Leave half the frame period
+        // for encoding, repair, scheduling jitter and scene changes.
+        let wire_ns = wire_bytes as u64 * 8_000_000 / (2 * u64::from(kbps.max(1)));
+        // A keyframe may greatly exceed a frame's usual byte budget. Give
+        // it up to two frame periods before the next frame can begin.
+        let frame_ns = 2_000_000_000 / u64::from(fps.max(1));
+        let interval_ns = wire_ns.min(frame_ns / u64::from(shards.max(1))).max(1);
+        Self {
+            batch_size: (1_000_000 / interval_ns).clamp(1, 16) as usize,
+            interval: Duration::from_nanos(interval_ns),
+        }
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn spaces_ordinary_frames_and_bounds_keyframe_delay() {
+        let normal = LinkPacing::new(1400, 100, 75_000, 60);
+        assert_eq!(normal.interval.as_nanos(), 74666);
+        assert_eq!(normal.batch_size, 13);
+        let keyframe = LinkPacing::new(1400, 800, 75_000, 60);
+        assert!(keyframe.interval * 800 <= Duration::from_secs(1) / 30);
+        assert!(keyframe.interval * 800 >= Duration::from_millis(33));
+        assert_eq!(LinkPacing::new(1400, 1, 1000, 30).batch_size, 1);
+    }
+}
 impl Timer {
     pub fn open() -> io::Result<Self> {
         for flags in [CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0] {

@@ -30,6 +30,7 @@ pub struct Mode {
     min_fec: u32,
     csc: u32,
     bitrate_kbps: u32,
+    link_kbps: u32,
     audio_ms: u32,
     audio_bps: i32,
 }
@@ -67,6 +68,11 @@ impl Mode {
             fps: offer.fps.try_into()?,
             audio_ms: offer.packet_duration.try_into()?,
             bitrate_kbps: budget.video_kbps.try_into()?,
+            link_kbps: if offer.configured > 0 {
+                offer.configured.try_into()?
+            } else {
+                u32::try_from(budget.video_kbps)?.saturating_mul(120) / 100
+            },
             audio_bps: budget.audio_bps,
             csc: offer.colorspace.try_into()?,
             packet: offer.packet_size.try_into()?,
@@ -410,6 +416,22 @@ impl Sender {
         let blocks = layout.blocks;
         let pts = ((self.frame as u64 - 1) * 90000 / u64::from(m.fps)) as u32;
         let start = Instant::now().max(self.next_frame_start);
+        let total_shards = data
+            .chunks(layout.source_per_block * capacity)
+            .map(|block| {
+                let count = block.len().div_ceil(capacity) as u32;
+                count + layout.repair(count, m.min_fec).0
+            })
+            .sum();
+        // The legacy pacing limits the sender to a fast LAN. Subdivide each
+        // batch so a slower negotiated link doesn't receive a 64 KiB burst.
+        let link = crate::network_send::LinkPacing::new(
+            capacity + 64 + 28,
+            total_shards,
+            m.link_kbps,
+            m.fps,
+        );
+        let mut link_due = start;
         let mut pacing = crate::video_sender::Pacing::default();
         ensure!(
             crate::video_sender::pl_pacing_init(&mut pacing, capacity + 32),
@@ -478,14 +500,22 @@ impl Sender {
                         self.timer
                             .wait_until(start + Duration::from_nanos(offset as u64))?;
                     }
-                    crate::network_send::send(sock, self.source, to, &shards[first..end])?;
+                    for batch in shards[first..end].chunks(link.batch_size) {
+                        self.timer.wait_until(link_due)?;
+                        let dispatched = Instant::now();
+                        crate::network_send::send(sock, self.source, to, batch)?;
+                        // Preserve the timeline on short timer overshoots. Limit
+                        // catch-up after a long FEC computation to one millisecond.
+                        link_due = link_due.max(dispatched - Duration::from_millis(1))
+                            + link.interval * batch.len() as u32;
+                    }
                     first = end;
                 }
             }
             self.seq = self.seq.wrapping_add(count + parity);
         }
-        self.next_frame_start =
-            start + Duration::from_nanos(crate::video_sender::pl_pacing_end(&pacing) as u64);
+        self.next_frame_start = link_due
+            .max(start + Duration::from_nanos(crate::video_sender::pl_pacing_end(&pacing) as u64));
         if self.frame == 1 {
             eprintln!(
                 "Sent desktop frame 1: {}x{} {}, {packets} data packets, protected={}",
@@ -610,6 +640,7 @@ pub fn stream(
                         refresh.pending.take();
                     }
                     received_frame = Instant::now();
+                    continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("capture/encoder stopped"),
                 _ => ensure!(
@@ -618,7 +649,9 @@ pub fn stream(
                 ),
             }
         }
-        thread::sleep(Duration::from_millis(1));
+        sender
+            .timer
+            .wait_until(Instant::now() + Duration::from_millis(1))?;
     }
     Ok(())
 }
