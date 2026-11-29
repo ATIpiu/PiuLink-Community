@@ -41,6 +41,14 @@ The portable receiver reads the frame type, actual header size, host latency and
 
 Generate a C comparison with `engines/rust/tests/frame_header_reference.py` and each target's original `VideoDepacketizer.c`. Link the generated comparison against `wire/video_header.rs` compiled as a cdylib, with `integration/portable` on the C include path. Each of the five pinned receiver inputs matched 44,928 cases, including versions either side of every length change. M367FC also ran the 44,928-case ARM64 comparison. The Windows receiver subsequently decoded the four measured source markers in both AVC and HEVC while paired to the Rust FEC sender.
 
+## Host video FEC block assembly
+
+The integrated Windows sender calls Rust to determine the shard counts and wire percentage, keep complete data shards in the encoded frame, pad the final shard and generate the parity shards. The UDP sender owns the buffers until transmission completes. Platform capture, the encoder and socket I/O still run through their existing adapters.
+
+On November 29 the Windows candidate (EXE SHA-256 `92255ce4f1acd0d365c21313966f8409e94f52665ea8449fd74cdf9da6b19873`) captured a 3840 × 2160 DXGI desktop on the physical GPU. Two separately PIN-paired runs negotiated NVENC AVC and HEVC. Each sent 10 data shards and 2 parity shards in the first block. A native Qt receiver sampled the four successive gray levels in software-decoded frames. For source levels 37, 171, 83 and 221, AVC yielded 37, 171, 82 and 221. HEVC yielded 36, 170, 82 and 221. Both runs received audio packets.
+
+A separate diagnostic sender dropped the first data shard of frame 1 before UDP transmission. In separate AVC and HEVC sessions, the receiver's recovery log and its successful decoder output both identified frame 1. All four subsequent gray levels matched in both sessions. This was a single-shard recovery trial on Windows loopback. Test instrumentation was confined to the diagnostic binaries.
+
 ## Remaining ownership
 
 - Windows Host uses the Sunshine runtime with Rust capture, NVENC input registration and live rate controls. Native session scheduling, remaining encoder orchestration, transport/control and platform paths require a call-site audit and migration.

@@ -73,6 +73,7 @@ pub unsafe extern "C" fn pl_rate_qp(handle: *const Controller) -> u32 {
 mod fec;
 #[path = "../wire/recovery.rs"]
 mod recovery;
+mod video_block;
 #[path = "../wire/layout.rs"]
 mod layout;
 #[path = "../wire/video_header.rs"]
