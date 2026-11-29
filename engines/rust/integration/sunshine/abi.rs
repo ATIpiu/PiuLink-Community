@@ -106,3 +106,6 @@ mod nv_init;
 
 #[cfg(windows)]
 mod windows_video;
+
+#[cfg(windows)]
+mod cuda_interop;

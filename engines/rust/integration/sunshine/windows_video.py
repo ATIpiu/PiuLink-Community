@@ -1,5 +1,6 @@
 """Replace Windows DXGI duplication and native NVENC resource setup in the source overlay."""
 from pathlib import Path
+import shutil
 
 
 def integrate(src: Path):
@@ -20,6 +21,22 @@ def integrate(src: Path):
     BOOST_LOG(info) << "Rust DXGI duplication opened";
 
 """ + code[end:])
+    here = Path(__file__).resolve().parent
+    target = src / "nvenc"
+    header = target / "nvenc_d3d11_on_cuda.h"
+    code = header.read_text()
+    begin = code.index("    bool cuda_succeeded(")
+    end = code.index("\n  };", begin)
+    code = code[:begin] + """    const ID3D11DevicePtr d3d_device;
+    PlCudaInterop *interop = nullptr;
+    PlCudaSurface surface {};
+""" + code[end:]
+    code = code.replace("  // lib includes\n  #include <ffnvcodec/dynlink_cuda.h>\n\n", "")
+    header.write_text(code.replace('#include "nvenc_d3d11.h"',
+                                   '#include "nvenc_d3d11.h"\n  #include "cuda_interop.h"'))
+    shutil.copyfile(here / "cuda_interop.h", target / "cuda_interop.h")
+    shutil.copyfile(here / "cuda_encoder.inc", target / "nvenc_d3d11_on_cuda.cpp")
+
     unit = src / "nvenc/nvenc_d3d11_native.cpp"
     code = unit.read_text().replace("namespace nvenc {", """extern "C" HRESULT pl_nv_input_texture(void *, uint32_t, uint32_t, DXGI_FORMAT, void **);
 
