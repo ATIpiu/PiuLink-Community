@@ -78,7 +78,8 @@ def main():
     # Manually reviewed against host/src/admin.rs. Presence is not equivalence.
     present = {("GET",p) for p in ["/api/apps","/api/config","/api/clients/list","/api/piulink/state"]}
     present.update({("POST","/api/piulink/prepared"),("POST","/api/piulink/device-access")})
-    validated = {("GET", "/api/clients/list"): "paired-clients replay and Windows profile test"}
+    validated = {("GET", "/api/clients/list"): "paired-clients replay and Windows profile test",
+                 ("GET", "/api/apps"): "app-catalog replay and Windows profile test"}
     rows(output/"management-routes.csv", ["verb","original_path","rust_handler"],
          [(verb,path,validated.get((verb,path), "present; equivalence open" if (verb,path) in present else "absent")) for path,verb in routes])
     print(f"{len(files)} source entries; {len(symbols)} parsed native definitions; {len(routes)} management operations")

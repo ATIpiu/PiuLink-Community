@@ -5,8 +5,10 @@ import hashlib
 import http.client
 import json
 import os
+import runpy
 from pathlib import Path
 import secrets
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -17,7 +19,13 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--host", required=True, type=Path)
 parser.add_argument("--openssl", required=True, type=Path)
 parser.add_argument("--port", required=True, type=int)
+parser.add_argument("--check-catalog", action="store_true")
 args = parser.parse_args()
+if args.check_catalog:
+    # A launch binds the media sockets even when the test only requests negotiation.
+    for offset in (9, 10, 11):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", args.port + offset))
 host = args.host.resolve()
 assert host.with_name("piulink-device-access.required").is_file()
 env = dict(os.environ, PIULINK_BIND_ADDRESS="127.0.0.1")
@@ -43,13 +51,13 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
         return subprocess.Popen([host, profile, str(args.port), "PairingAudit"], env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def request(client, port, route, headers):
+    def request(client, port, route, headers, body=None):
         tls = ssl.create_default_context(cafile=str(profile / "host.pem"))
         if client:
             tls.load_cert_chain(profile / (client + ".pem"), profile / (client + "-key.pem"))
         conn = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=3)
         try:
-            conn.request("GET", route, headers=headers)
+            conn.request("POST" if body is not None else "GET", route, body=body, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.read()
         finally:
@@ -82,6 +90,9 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
             assert request(None, args.port+1, "/api/clients/list", {})[0] == 401
             status, body = request("client", args.port-5, "/serverinfo?uniqueid=qa", {})
             assert status == 200 and b"<PairStatus>1</PairStatus>" in body
+            if args.check_catalog and expected_id is None:
+                script = Path(__file__).resolve().parents[1] / "app-catalog/wire_test.py"
+                runpy.run_path(str(script))["check"](profile, args.port, request, header)
             try:
                 status, _ = request("held", args.port-5, "/serverinfo?uniqueid=qa", {})
             except (ssl.SSLError, ConnectionResetError, http.client.RemoteDisconnected):

@@ -1,0 +1,58 @@
+#include <boost/algorithm/string.hpp>
+#include <boost/crc.hpp>
+#include <boost/process/v1/environment.hpp>
+#include <boost/property_tree/json_parser.hpp>
+#include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <set>
+#include <sstream>
+using namespace std::literals;
+namespace fs = std::filesystem;
+namespace pt = boost::property_tree;
+using nlohmann::json;
+#define SUNSHINE_ASSETS_DIR "assets"
+#define DEFAULT_APP_IMAGE_PATH SUNSHINE_ASSETS_DIR "/box.png"
+#define BOOST_LOG(level) if (false) std::cerr
+namespace crypto {
+struct Free { void operator()(EVP_MD_CTX *p) const { EVP_MD_CTX_free(p); } };
+using md_ctx_t = std::unique_ptr<EVP_MD_CTX, Free>;
+}
+#include "functions.inc"
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    fs::current_path(fs::path(argv[1]).parent_path());
+    json result;
+    try {
+        auto file_tree = json::parse(std::ifstream(argv[1]));
+#include "management.inc"
+        result["management"] = file_tree;
+    } catch (const std::exception &) { result["management"] = "invalid"; }
+    result["apps"] = json::array();
+    try {
+        pt::ptree tree;
+        pt::read_json(argv[1], tree);
+        auto &apps_node = tree.get_child("apps");
+        auto &env_vars = tree.get_child("env");
+        auto this_env = boost::this_process::environment();
+        for (auto &[name, val] : env_vars) this_env[name] = parse_env_val(this_env, val.get_value<std::string>());
+        std::set<std::string> ids;
+        int i = 0;
+        for (auto &[_, app_node] : apps_node) {
+            auto name = parse_env_val(this_env, app_node.get<std::string>("name"));
+            struct { std::string image_path, id; } ctx;
+            ctx.image_path = parse_env_val(this_env, app_node.get<std::string>("image-path", ""));
+#include "ids.inc"
+            auto image = validate_app_image_path(ctx.image_path);
+            result["apps"].push_back({{"name",name},{"id",std::stoi(ctx.id)},{"png",calculate_sha256(image).value()}});
+        }
+    } catch (const std::exception &) { result["apps"] = json::array(); }
+    std::cout << result.dump() << '\n';
+}

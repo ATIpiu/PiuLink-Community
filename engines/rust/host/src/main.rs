@@ -1,4 +1,5 @@
 mod admin;
+mod app_catalog;
 #[path = "../../integration/sunshine/announce.rs"]
 mod announce;
 mod stream_budget;
@@ -68,6 +69,7 @@ use std::{
 use zeroize::Zeroizing;
 
 struct Host {
+    catalog: app_catalog::Catalog,
     identity: Identity,
     enrollment: Enrollment,
     sessions: session::Sessions,
@@ -79,7 +81,7 @@ struct Host {
 
 impl Host {
     fn server_info(&self, paired: bool, local: IpAddr) -> String {
-        let busy = self.sessions.busy();
+        let (current_app, _) = self.sessions.status();
         let codecs = codec::capabilities();
         format!(
             concat!(
@@ -96,8 +98,8 @@ impl Host {
             self.port - 5,
             self.port,
             local,u8::from(self.gate.is_some()),u8::from(paired),
-            if busy { session::desktop_id() } else { 0 },
-            if busy {
+            current_app.unwrap_or(0),
+            if current_app.is_some() {
                 "SUNSHINE_SERVER_BUSY"
             } else {
                 "SUNSHINE_SERVER_FREE"
@@ -165,15 +167,50 @@ impl Host {
                 (200, "<paired>1</paired>".into())
             }
             "/applist" if authenticated => {
-                let [id, _] = app_id::application_ids(b"Desktop", 0);
-                (200, format!("<App><AppTitle>Desktop</AppTitle><ID>{id}</ID><IsHdrSupported>0</IsHdrSupported></App>"))
+                let mut body = String::new();
+                for app in self.catalog.applications().iter() {
+                    body.push_str(&format!("<App><IsHdrSupported>0</IsHdrSupported><AppTitle>{}</AppTitle><ID>{}</ID></App>", escape(&app.name), app.id));
+                }
+                (200, body)
             }
-            "/applist" | "/launch" | "/resume" | "/cancel" if !authenticated => {
+            "/appasset" if authenticated => {
+                let bytes = self
+                    .catalog
+                    .artwork(q.get("appid").and_then(|s| s.parse().ok()));
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
+                stream.write_all(&bytes)?;
+                stream.flush()?;
+                return Ok(());
+            }
+            "/applist" | "/appasset" | "/launch" | "/resume" | "/cancel" if !authenticated => {
                 (403, String::new())
             }
             "/launch" => {
                 let client = owner.context("unpaired launch")?;
-                let start = |output| self.sessions.launch(client, &q, ip, output);
+                let start = |output| {
+                    let id = q
+                        .get("appid")
+                        .context("missing application ID")?
+                        .parse::<i32>()?;
+                    let apps = self.catalog.applications();
+                    let app = apps
+                        .iter()
+                        .find(|app| app.id == id)
+                        .or_else(|| {
+                            // Earlier Rust builds published Desktop without its box art.
+                            (id == app_id::application_ids(b"Desktop", 0)[0])
+                                .then(|| {
+                                    apps.iter()
+                                        .find(|app| app.name == "Desktop" && app.desktop_only)
+                                })
+                                .flatten()
+                        })
+                        .context("unknown application")?;
+                    if !app.desktop_only {
+                        return Ok((0, false));
+                    }
+                    self.sessions.launch(client, app.id, &q, ip, output)
+                };
                 let result = match &self.gate {
                     Some(gate) => {
                         gate.launch(q.get("piulinkprepared"), client, ip, q.get("mode"), start)
@@ -312,6 +349,14 @@ fn main() -> Result<()> {
     };
     let host = Arc::new(Host {
         identity: Identity::open(&profile)?,
+        catalog: app_catalog::Catalog::open(
+            &profile,
+            env::current_exe()?
+                .parent()
+                .context("missing engine directory")?
+                .into(),
+            installed,
+        )?,
         enrollment: Enrollment::default(),
         sessions: session::Sessions::new(bind, port)?,
         name,

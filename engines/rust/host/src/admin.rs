@@ -265,10 +265,10 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
     if req.method == Some("GET") {
         return Ok(match req.path {
             Some("/api/piulink/state") => {
-                let (busy, playing) = host.sessions.status();
+                let (current_app, playing) = host.sessions.status();
                 (
                     200,
-                    json!({"activeStreams":u8::from(playing),"currentApplicationId":if busy{crate::session::desktop_id()}else{0},
+                    json!({"activeStreams":u8::from(playing),"currentApplicationId":current_app.unwrap_or(0),
                     "perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
                 )
             }
@@ -276,7 +276,10 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
                 200,
                 json!({"encoder":"software","capture":"ddx","port":host.port,"sunshine_name":host.name}),
             ),
-            Some("/api/apps") => (200, json!({"apps":[{"name":"Desktop"}]})),
+            Some("/api/apps") => match host.catalog.management() {
+                Ok(value) => (200, value),
+                Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
+            },
             Some("/api/clients/list") => (200, crate::paired_clients::list(&state)?),
             _ => (404, json!({"status":false})),
         });

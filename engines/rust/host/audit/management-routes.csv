@@ -1,6 +1,6 @@
 verb,original_path,rust_handler
 GET,/api/browse,absent
-GET,/api/apps,present; equivalence open
+GET,/api/apps,app-catalog replay and Windows profile test
 POST,/api/apps,absent
 DELETE,/api/apps/([0-9]+),absent
 POST,/api/apps/close,absent

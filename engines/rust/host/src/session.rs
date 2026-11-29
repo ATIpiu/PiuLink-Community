@@ -1,4 +1,4 @@
-use crate::{app_id, enrollment::Query, media, rtsp_record};
+use crate::{enrollment::Query, media, rtsp_record};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
@@ -13,12 +13,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const DESKTOP: &[u8] = b"Desktop";
-pub fn desktop_id() -> i32 {
-    app_id::application_ids(DESKTOP, 0)[0]
-}
-
 struct Active {
+    app_id: i32,
     playing: Arc<AtomicBool>,
     owner: Vec<u8>,
     stop: Arc<AtomicBool>,
@@ -48,31 +44,28 @@ impl Sessions {
     }
 
     pub fn busy(&self) -> bool {
-        self.status().0
+        self.status().0.is_some()
     }
 
-    pub fn status(&self) -> (bool, bool) {
+    pub fn status(&self) -> (Option<i32>, bool) {
         let registry = self.registry.lock().unwrap();
         match registry
             .active
             .as_ref()
             .filter(|s| !s.done.load(Ordering::Acquire))
         {
-            Some(s) => (true, s.playing.load(Ordering::Acquire)),
-            None => (false, false),
+            Some(s) => (Some(s.app_id), s.playing.load(Ordering::Acquire)),
+            None => (None, false),
         }
     }
     pub fn launch(
         &self,
         owner: &[u8],
+        app_id: i32,
         q: &Query,
         peer: IpAddr,
         output: Option<String>,
     ) -> Result<(u16, bool)> {
-        ensure!(
-            q.get("appid").and_then(|s| s.parse().ok()) == Some(desktop_id()),
-            "unknown application"
-        );
         ensure!(
             q.get("corever")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -131,6 +124,7 @@ impl Sessions {
             })?;
         registry.used_keys.insert(fingerprint);
         registry.active = Some(Active {
+            app_id,
             playing,
             owner: owner.to_vec(),
             stop,

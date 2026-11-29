@@ -1,0 +1,272 @@
+use crate::app_id::application_ids;
+use anyhow::{bail, Context, Result};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+const BOX_IMAGE: &[u8] = include_bytes!("../assets/box.png");
+const DEFAULT_APPS: &[u8] = include_bytes!("../assets/apps.json");
+
+pub struct Application {
+    pub name: String,
+    pub id: i32,
+    image: Arc<[u8]>,
+    pub desktop_only: bool,
+}
+
+pub struct Catalog {
+    path: PathBuf,
+    engine: PathBuf,
+    cached: Mutex<(Vec<u8>, Arc<Vec<Application>>)>,
+}
+
+impl Catalog {
+    pub fn open(profile: &Path, engine: PathBuf, installed: bool) -> Result<Self> {
+        let path = profile.join("apps.json");
+        if !path.try_exists()? {
+            let legacy = engine.join("config/apps.json");
+            let data = if installed && legacy.try_exists()? {
+                fs::read(legacy)?
+            } else {
+                DEFAULT_APPS.to_vec()
+            };
+            let mut file = tempfile::NamedTempFile::new_in(profile)?;
+            file.write_all(&data)?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(&path)?;
+        }
+        Ok(Self {
+            path,
+            engine,
+            cached: Mutex::default(),
+        })
+    }
+
+    pub fn management(&self) -> Result<Value> {
+        normalise_settings(serde_json::from_slice(&fs::read(&self.path)?)?)
+    }
+
+    pub fn applications(&self) -> Arc<Vec<Application>> {
+        let mut cached = self.cached.lock().unwrap();
+        let data = match fs::read(&self.path) {
+            Ok(data) => data,
+            Err(_) => return cached.1.clone(),
+        };
+        if data != cached.0 {
+            if let Ok(apps) = parse(&data, self.path.parent().unwrap(), &self.engine) {
+                cached.1 = Arc::new(apps);
+            }
+            cached.0 = data;
+        }
+        cached.1.clone()
+    }
+
+    pub fn artwork(&self, id: Option<i32>) -> Arc<[u8]> {
+        self.applications()
+            .iter()
+            .find(|app| Some(app.id) == id)
+            .map(|app| app.image.clone())
+            .unwrap_or_else(|| BOX_IMAGE.into())
+    }
+}
+
+fn normalise_settings(mut document: Value) -> Result<Value> {
+    let root = document
+        .as_object_mut()
+        .context("invalid application configuration")?;
+    let apps = root.entry("apps").or_insert(Value::Null);
+    if let Some(items) = apps.as_array_mut() {
+        for app in items {
+            for key in [
+                "exclude-global-prep-cmd",
+                "elevated",
+                "auto-detach",
+                "wait-all",
+            ] {
+                if let Some(value) = app[key].as_str() {
+                    app[key] = json!(value == "true");
+                }
+            }
+            if let Some(value) = app["exit-timeout"].as_str() {
+                // std::stoi consumes a signed decimal prefix and rejects 32-bit overflow.
+                let start = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                let digits = start.strip_prefix(['-', '+']).unwrap_or(start);
+                let count = digits.bytes().take_while(u8::is_ascii_digit).count();
+                if count == 0 {
+                    bail!("invalid exit-timeout");
+                }
+                let end = start.len() - digits.len() + count;
+                app["exit-timeout"] = json!(start[..end]
+                    .parse::<i32>()
+                    .context("exit-timeout exceeds 32-bit range")?);
+            }
+            if let Some(commands) = app.get_mut("prep-cmd").and_then(Value::as_array_mut) {
+                for cmd in commands {
+                    if let Some(value) = cmd["elevated"].as_str() {
+                        cmd["elevated"] = json!(value == "true");
+                    }
+                }
+            }
+        }
+    }
+    Ok(document)
+}
+
+#[derive(Deserialize)]
+struct Document {
+    #[serde(deserialize_with = "ordered_env")]
+    env: Vec<(String, String)>,
+    apps: Vec<Value>,
+}
+
+// Each assignment can reference earlier entries, even if their keys sort later.
+fn ordered_env<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<(String, String)>, D::Error> {
+    struct Env;
+    impl<'de> Visitor<'de> for Env {
+        type Value = Vec<(String, String)>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("application environment")
+        }
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut vars = Vec::new();
+            while let Some(pair) = map.next_entry()? {
+                vars.push(pair);
+            }
+            Ok(vars)
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> std::result::Result<Self::Value, E> {
+            if s.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Err(E::custom("invalid application environment"))
+            }
+        }
+    }
+    d.deserialize_any(Env)
+}
+
+fn expand(value: &str, env: &HashMap<String, String>) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some((before, tail)) = rest.split_once('$') {
+        out.push_str(before);
+        if let Some(after) = tail.strip_prefix('$') {
+            out.push('$');
+            rest = after;
+        } else if let Some(var) = tail.strip_prefix('(') {
+            let mut depth = 1;
+            let end = var
+                .char_indices()
+                .find_map(|(idx, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => (),
+                    }
+                    (depth == 0).then_some(idx)
+                })
+                .context("unterminated application environment variable")?;
+            if let Some(v) = env.get(&var[..end].to_uppercase()) {
+                out.push_str(v);
+            }
+            rest = &var[end + 1..];
+        } else {
+            out.push('$');
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn image(path: &str, profile: &Path, engine: &Path) -> (Arc<[u8]>, bool) {
+    let p = Path::new(path);
+    if !p
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return (BOX_IMAGE.into(), false);
+    }
+    for root in [profile.join("assets"), engine.join("assets")] {
+        let candidate = root.join(p);
+        if candidate.exists() {
+            return read_image(&candidate);
+        }
+    }
+    let bundled: Option<&[u8]> = match path {
+        "box.png" => Some(BOX_IMAGE),
+        "desktop.png" => Some(include_bytes!("../assets/desktop.png")),
+        "desktop-alt.png" => Some(include_bytes!("../assets/desktop-alt.png")),
+        "steam.png" | "./assets/steam.png" => Some(include_bytes!("../assets/steam.png")),
+        _ => None,
+    };
+    if let Some(bytes) = bundled {
+        // The Windows engine includes an explicitly selected box.png in the ID.
+        return (bytes.into(), true);
+    }
+    read_image(&engine.join(p))
+}
+
+fn read_image(path: &Path) -> (Arc<[u8]>, bool) {
+    match fs::read(path) {
+        Ok(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => (bytes.into(), true),
+        _ => (BOX_IMAGE.into(), false),
+    }
+}
+
+fn parse(data: &[u8], profile: &Path, engine: &Path) -> Result<Vec<Application>> {
+    let document: Document = serde_json::from_slice(data)?;
+    let mut env: HashMap<_, _> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_uppercase(), v.into_string().ok()?)))
+        .collect();
+    for (key, value) in document.env {
+        env.insert(key.to_uppercase(), expand(&value, &env)?);
+    }
+    let mut ids = HashSet::new();
+    let mut apps = Vec::new();
+    for (index, entry) in document.apps.iter().enumerate() {
+        let name = expand(
+            entry["name"].as_str().context("missing application name")?,
+            &env,
+        )?;
+        let path = expand(entry["image-path"].as_str().unwrap_or(""), &env)?;
+        let (image, include_in_id) = image(&path, profile, engine);
+        let mut input = name.as_bytes().to_vec();
+        if include_in_id {
+            input.extend(hex::encode(Sha256::digest(&image)).bytes());
+        }
+        let [primary, alternate] = application_ids(&input, i32::try_from(index)?);
+        let id = if ids.contains(&primary) {
+            alternate
+        } else {
+            primary
+        };
+        ids.insert(id);
+        let desktop_only = entry["cmd"].as_str().unwrap_or("").is_empty()
+            && ["prep-cmd", "detached"].iter().all(|k| {
+                entry
+                    .get(k)
+                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            });
+        apps.push(Application {
+            name,
+            id,
+            image,
+            desktop_only,
+        });
+    }
+    Ok(apps)
+}
