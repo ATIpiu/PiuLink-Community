@@ -99,7 +99,7 @@ impl Host {
                 "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>00:00:00:00:00:00</mac>",
                 "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
                 "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport>",
-                "<MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
+                "<MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC><piulink_control>1</piulink_control>"
             ),
             escape(&self.name),
             escape(&self.identity.id),

@@ -18,6 +18,6 @@ fn main() {
     match VideoRequest::decode(kind, &payload[..bytes]) {
         Some(VideoRequest::Keyframe) => println!("idr"),
         Some(VideoRequest::Invalidate { first, last }) => println!("invalidate {first} {last}"),
-        None => {}
+        Some(VideoRequest::Extension { .. }) | None => {}
     }
 }

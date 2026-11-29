@@ -20,10 +20,12 @@ use std::{
     time::{Duration, Instant},
 };
 mod live_capture;
+mod rate_control;
 pub(crate) use live_capture::{Change, LiveCapture};
 
 #[derive(Clone, Copy)]
 pub struct Mode {
+    control_v13: bool,
     codec: Codec,
     width: u32,
     height: u32,
@@ -75,6 +77,7 @@ impl Mode {
         let budget = crate::stream_budget::StreamBudget::from_offer(&offer, host, custom)
             .context("unsupported audio channel count")?;
         let m = Self {
+            control_v13: offer.control == 13,
             codec,
             width: offer.width.try_into()?,
             height: offer.height.try_into()?,
@@ -779,6 +782,7 @@ pub fn stream(
     let mut peer_id = None;
     let mut input = crate::input::SessionInput::default();
     let mut refresh = Refresh::default();
+    let mut rates = rate_control::RateControl::default();
     let mut dest = None;
     let mut last = Instant::now();
     let mut received_frame = Instant::now();
@@ -807,14 +811,26 @@ pub fn stream(
                 Event::Connect { peer, .. } => peer.disconnect_now(0),
                 Event::Disconnect { peer, .. } if Some(peer.id()) == peer_id => return Ok(()),
                 Event::Receive { peer, packet, .. } if Some(peer.id()) == peer_id => {
-                    if let (Some(_), Some(active)) =
-                        (input.receive(key, packet.data())?, capture.as_ref())
-                    {
-                        refresh.request(mode, active);
+                    use crate::video_control::VideoRequest;
+                    match input.receive(key, packet.data())? {
+                        Some(VideoRequest::Extension { operation, value }) => {
+                            if mode.control_v13 {
+                                rates.receive(operation, value, peer, key)?;
+                            }
+                        }
+                        Some(VideoRequest::Keyframe | VideoRequest::Invalidate { .. }) => {
+                            if let Some(active) = &capture {
+                                refresh.request(mode, active);
+                            }
+                        }
+                        None => {}
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some(id) = peer_id.filter(|_| first_sent) {
+            rates.poll(&live, enet.peer_mut(id), key)?;
         }
         let mut msg = [0u8; 256];
         match video.recv_from(&mut msg) {

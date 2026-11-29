@@ -100,6 +100,23 @@ impl LiveCapture {
         self.replace(opened, Duration::from_secs(4))
     }
 
+    pub(super) fn set_bitrate(&self, kbps: u32) -> Result<()> {
+        ensure!((500..=150_000).contains(&kbps), "invalid encoder bitrate");
+        let _change = self
+            .changing
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("capture change in progress"))?;
+        let mut opened = self.current()?;
+        if opened.mode.bitrate_kbps != kbps {
+            let mode = &mut opened.mode;
+            mode.bitrate_kbps = kbps;
+            mode.link_kbps = kbps * (100 + crate::stream_budget::FEC_PERCENT as u32) / 100
+                + (mode.audio_bps as u32).div_ceil(1000);
+            self.replace(opened, Duration::from_secs(5))?;
+        }
+        Ok(())
+    }
+
     fn replace(&self, opened: Opened, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         let (next, target) = Capture::start(

@@ -390,6 +390,15 @@ mod tests {
             Some(VideoRequest::Keyframe)
         );
         assert_eq!(input.receive(&key, &idr).unwrap(), None);
+        let command = packet(0x55a0, 8, &[1, 0, 0, 0, 0x70, 0x17, 0, 0]);
+        let mut damaged = command.clone();
+        damaged[35] ^= 1;
+        assert_eq!(input.receive(&key, &damaged).unwrap(), None);
+        assert_eq!(
+            input.receive(&key, &command).unwrap(),
+            Some(VideoRequest::Extension { operation: 1, value: 6000 })
+        );
+        assert_eq!(input.receive(&key, &command).unwrap(), None);
         assert_eq!(
             input.receive(&key, &packet(0x0301, 6, &[0; 15])).unwrap(),
             None
