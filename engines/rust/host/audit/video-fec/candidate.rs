@@ -11,7 +11,8 @@ fn main() {
         std::process::exit(2);
     }
     for &count in &args[4..] {
-        let l = FrameLayout::new(count, args[1] as u32).unwrap();
+        let wire_bytes = (count - 1) * args[0] + args[3];
+        let l = FrameLayout::new(wire_bytes, args[0], args[1] as u32).unwrap();
         print!("{count}");
         let mut left = count;
         for _ in 0..l.blocks {

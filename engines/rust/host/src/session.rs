@@ -310,11 +310,13 @@ impl Transport {
                 "RTSP reply encryption failed"
             );
             socket.write_all(&record)?;
+            let local = socket.local_addr()?.ip();
             drop(socket);
             if play {
                 playing.store(true, Ordering::Release);
                 return media::stream(
                     peer,
+                    local,
                     self.audio,
                     key_id,
                     self.control,

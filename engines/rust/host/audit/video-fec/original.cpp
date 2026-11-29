@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -7,6 +8,13 @@
 using namespace std::string_view_literals;
 constexpr int DATA_SHARDS_MAX = 255;
 #define BOOST_LOG(level) logs
+#ifdef DEVICE_ACCESS
+struct PlFrameLayout {
+    size_t lengths[4];
+    uint32_t blocks, percentage;
+};
+extern "C" bool pl_frame_layout(size_t, size_t, uint32_t, bool, PlFrameLayout *);
+#endif
 
 int main(int argc, char **argv) {
     if (argc < 6) return 2;

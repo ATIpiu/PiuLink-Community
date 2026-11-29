@@ -347,6 +347,9 @@ impl Capture {
 }
 
 struct Sender {
+    source: std::net::IpAddr,
+    timer: crate::network_send::Timer,
+    next_frame_start: Instant,
     seq: u32,
     frame: u32,
     cipher: VideoCipher,
@@ -419,12 +422,17 @@ impl Sender {
         data.extend_from_slice(&header);
         data.extend_from_slice(au);
         let packets = data.len().div_ceil(capacity);
-        let layout = crate::video_fec::FrameLayout::new(packets, 20)
-            .context("encoded frame exceeds GameStream limit")?;
+        let layout =
+            crate::video_fec::FrameLayout::new(data.len() + 32 * packets, capacity + 32, 20)
+                .context("encoded frame exceeds GameStream limit")?;
         let blocks = layout.blocks;
         let pts = ((self.frame as u64 - 1) * 90000 / u64::from(m.fps)) as u32;
-        let start = Instant::now();
-        let mut bytes_sent: u64 = 0;
+        let start = Instant::now().max(self.next_frame_start);
+        let mut pacing = crate::video_sender::Pacing::default();
+        ensure!(
+            crate::video_sender::pl_pacing_init(&mut pacing, capacity + 32),
+            "invalid video shard size"
+        );
         for (b, part) in data.chunks(layout.source_per_block * capacity).enumerate() {
             let count = part.len().div_ceil(capacity) as u32;
             let (parity, percent) = layout.repair(count, m.min_fec);
@@ -457,7 +465,7 @@ impl Sender {
                     "encoding video repair shards"
                 );
             }
-            for (i, mut packet) in shards.into_iter().enumerate() {
+            for (i, packet) in shards.iter_mut().enumerate() {
                 pl_video_shard(
                     (&mut packet[32..64]).try_into()?,
                     self.seq,
@@ -469,42 +477,33 @@ impl Sender {
                     b as u8,
                     (blocks - 1) as u8,
                 );
-                // Pace IDRs to avoid overflowing the receiver's socket queue.
-                if bytes_sent >= 8192 {
-                    let due = Duration::from_micros(
-                        bytes_sent * 8_000
-                            / u64::from(m.bitrate_kbps.saturating_mul(4).clamp(16_000, 300_000)),
-                    );
-                    if let Some(delay) = due.checked_sub(start.elapsed()) {
-                        thread::sleep(delay);
-                    }
-                }
-                bytes_sent += packet.len() as u64;
                 let (prefix, ciphertext) = packet.split_at_mut(32);
                 ensure!(
                     self.cipher.seal(self.frame, prefix.try_into()?, ciphertext),
                     "video seal failed"
                 );
-                // The same nonblocking socket receives endpoint pings. A busy NIC can
-                // temporarily fill its transmit buffer, particularly on an IDR frame.
-                let until = Instant::now() + Duration::from_millis(50);
-                loop {
-                    match sock.send_to(&packet, to) {
-                        Ok(n) => {
-                            ensure!(n == packet.len(), "incomplete video datagram");
-                            break;
-                        }
-                        Err(e)
-                            if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until =>
-                        {
-                            thread::sleep(Duration::from_millis(1))
-                        }
-                        Err(e) => return Err(e).context("sending video datagram"),
+            }
+            let mut first = 0;
+            for end in 1..=shards.len() {
+                let mut offset = -1;
+                if crate::video_sender::pl_pacing_due(
+                    &mut pacing,
+                    (end - first) as u32,
+                    end == shards.len(),
+                    &mut offset,
+                ) {
+                    if offset >= 0 {
+                        self.timer
+                            .wait_until(start + Duration::from_nanos(offset as u64))?;
                     }
+                    crate::network_send::send(sock, self.source, to, &shards[first..end])?;
+                    first = end;
                 }
             }
             self.seq = self.seq.wrapping_add(count + parity);
         }
+        self.next_frame_start =
+            start + Duration::from_nanos(crate::video_sender::pl_pacing_end(&pacing) as u64);
         if self.frame == 1 {
             eprintln!(
                 "Sent desktop frame 1: {}x{} {}, {packets} data packets, protected={}",
@@ -524,6 +523,7 @@ impl Sender {
 
 pub fn stream(
     client_ip: std::net::IpAddr,
+    local_ip: std::net::IpAddr,
     audio: UdpSocket,
     key_id: u32,
     control: UdpSocket,
@@ -554,6 +554,9 @@ pub fn stream(
     let mut last = Instant::now();
     let mut received_frame = Instant::now();
     let mut sender = Sender {
+        source: local_ip,
+        timer: crate::network_send::Timer::open()?,
+        next_frame_start: Instant::now(),
         seq: 0,
         frame: 1,
         cipher: VideoCipher::new(key).context("invalid video key")?,

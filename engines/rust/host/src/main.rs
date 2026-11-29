@@ -22,6 +22,9 @@ mod input_batch;
 #[path = "../../integration/wire/keyboard.rs"]
 mod keyboard;
 mod media;
+mod network_send;
+#[path = "../../integration/sunshine/udp.rs"]
+mod udp;
 #[path = "../../integration/wire/media_crypto.rs"]
 mod media_crypto;
 #[path = "../../integration/sunshine/pairing.rs"]

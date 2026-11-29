@@ -1,3 +1,6 @@
+#[path = "../../integration/wire/layout.rs"]
+mod layout;
+
 /// GameStream carries a two-bit block number and ten bits for the source count.
 /// Reed-Solomon over GF(256) allows at most 255 source and repair shards total.
 pub struct FrameLayout {
@@ -12,33 +15,29 @@ mod tests {
 
     #[test]
     fn bounds_and_unrepresentable_minimums() {
-        assert!(FrameLayout::new(0, 20).is_none());
-        assert!(FrameLayout::new(4093, 20).is_none());
-        assert!(FrameLayout::new(10, 256).is_none());
-        let protected = FrameLayout::new(1, 20).unwrap();
+        assert!(FrameLayout::new(0, 1024, 20).is_none());
+        assert!(FrameLayout::new(4093 * 1024, 1024, 20).is_none());
+        assert!(FrameLayout::new(10 * 1024, 1024, 256).is_none());
+        let protected = FrameLayout::new(1024, 1024, 20).unwrap();
         assert_eq!(protected.repair(1, u32::MAX), (2, 200));
-        let large = FrameLayout::new(849, 20).unwrap();
+        let large = FrameLayout::new(849 * 1024, 1024, 20).unwrap();
         assert_eq!((large.blocks, large.source_per_block), (4, 213));
         assert_eq!(large.repair(213, 2), (0, 0));
     }
 }
 
 impl FrameLayout {
-    pub fn new(source_packets: usize, percent: u32) -> Option<Self> {
-        if source_packets == 0 || percent > 255 {
-            return None;
-        }
-        let protected_capacity = 25500 / (100 + percent as usize);
-        let needed = source_packets.div_ceil(protected_capacity);
-        let blocks = needed.min(4);
-        let source_per_block = source_packets.div_ceil(blocks);
-        if source_per_block > 1023 {
+    pub fn new(wire_bytes: usize, shard_size: usize, percent: u32) -> Option<Self> {
+        let mut plan = layout::Layout::default();
+        if percent > 255
+            || !layout::pl_frame_layout(wire_bytes, shard_size, percent, false, &mut plan)
+        {
             return None;
         }
         Some(Self {
-            blocks,
-            source_per_block,
-            percent: if needed > 4 { 0 } else { percent },
+            blocks: plan.blocks as usize,
+            source_per_block: plan.lengths[0].div_ceil(shard_size),
+            percent: plan.percentage,
         })
     }
 
