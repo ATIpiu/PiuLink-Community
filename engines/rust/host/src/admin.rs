@@ -277,15 +277,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
                 json!({"encoder":"software","capture":"ddx","port":host.port,"sunshine_name":host.name}),
             ),
             Some("/api/apps") => (200, json!({"apps":[{"name":"Desktop"}]})),
-            Some("/api/clients/list") => {
-                let devices: Vec<_> = state["root"]["named_devices"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|d| json!({"uuid":d["uuid"],"name":d["name"],"enabled":d["enabled"]}))
-                    .collect();
-                (200, json!({"named_certs":devices}))
-            }
+            Some("/api/clients/list") => (200, crate::paired_clients::list(&state)?),
             _ => (404, json!({"status":false})),
         });
     }

@@ -38,6 +38,7 @@ mod recovery;
 #[path = "../../integration/wire/rtsp_record.rs"]
 mod rtsp_record;
 mod session;
+mod paired_clients;
 mod video_control;
 mod video_fec;
 #[path = "../../integration/wire/video_cipher.rs"]

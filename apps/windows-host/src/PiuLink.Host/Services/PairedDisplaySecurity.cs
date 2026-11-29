@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using PiuLink.Host.Core.Diagnostics;
+using PiuLink.Host.Core.Sunshine;
 
 namespace PiuLink.Host.Services;
 
@@ -31,41 +32,20 @@ internal static class PairedDisplaySecurity
         return ReadPairedFingerprints()?.Contains(peerHash) == true;
     }
 
-    public static List<string> PairingIds(string fingerprint)
+    private static Dictionary<string, List<string>> ReadTrustedDevices()
     {
         using var state = JsonDocument.Parse(File.ReadAllText(StateFile));
-        var ids = new List<string>();
-        foreach (var device in state.RootElement.GetProperty("root").GetProperty("named_devices").EnumerateArray())
-        {
-            var pem = device.GetProperty("cert").GetString();
-            using var cert = X509Certificate2.CreateFromPem(pem);
-            if (string.Equals(cert.GetCertHashString(HashAlgorithmName.SHA256), fingerprint, StringComparison.OrdinalIgnoreCase))
-                ids.Add(device.GetProperty("uuid").GetString() ?? throw new IOException("设备配对标识无效。"));
-        }
-        return ids;
+        return PairedDeviceTrust.Read(state.RootElement.GetProperty("root"));
     }
+
+    public static List<string> PairingIds(string fingerprint) =>
+        ReadTrustedDevices().GetValueOrDefault(fingerprint) ?? [];
 
     public static HashSet<string>? ReadPairedFingerprints()
     {
         try
         {
-            var fingerprints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using var state = JsonDocument.Parse(File.ReadAllText(StateFile));
-            foreach (var device in state.RootElement.GetProperty("root").GetProperty("named_devices").EnumerateArray())
-            {
-                if (device.TryGetProperty("enabled", out var enabled) &&
-                    (enabled.ValueKind == JsonValueKind.False || enabled.ToString() == "false" || enabled.ToString() == "0")) continue;
-                if (!device.TryGetProperty("cert", out var certProperty) || certProperty.ValueKind != JsonValueKind.String) continue;
-                var pem = certProperty.GetString();
-                if (string.IsNullOrWhiteSpace(pem)) continue;
-                try
-                {
-                    using var trusted = X509Certificate2.CreateFromPem(pem);
-                    fingerprints.Add(Convert.ToHexString(SHA256.HashData(trusted.RawData)));
-                }
-                catch (Exception ex) when (ex is CryptographicException or ArgumentException or FormatException) { }
-            }
-            return fingerprints;
+            return ReadTrustedDevices().Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException)
         {
