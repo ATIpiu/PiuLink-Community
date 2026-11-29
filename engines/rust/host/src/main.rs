@@ -308,9 +308,29 @@ fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()
     Ok(())
 }
 
+fn open_service_stop(id: uuid::Uuid) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name: Vec<_> = format!("Global\\PiuLinkRustStop-{id}").encode_utf16().chain(Some(0)).collect();
+    let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
-    let installed = args.len() == 2 && args[1] == "--installed";
+    if args.len() == 2 && args[1] == "--recover-audio" {
+        return audio_route::recover_on_start();
+    }
+    let stop_event = match &args[1..] {
+        [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
+            Some(open_service_stop(uuid::Uuid::parse_str(id)?)?)
+        }
+        _ => None,
+    };
+    let installed = stop_event.is_some() || (args.len() == 2 && args[1] == "--installed");
     let (profile, port, name, bind, gated) = if installed {
         let profile = std::path::PathBuf::from(
             env::var_os("LOCALAPPDATA").context("missing Windows user profile")?,
@@ -405,5 +425,24 @@ fn main() -> Result<()> {
     let secure = host.clone();
     thread::spawn(move || listen(secure, https, true));
     println!("PiuLink Rust Host listening on {bind} port {port}");
+    if let Some(event) = stop_event {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{WaitForSingleObject, INFINITE}};
+        // The main listener keeps its normal error/exit behavior. A service stop thread
+        // drains all media and application workers before ending the process.
+        let managed = host.clone();
+        thread::Builder::new().name("piulink-service-stop".into()).spawn(move || {
+            if unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+                std::process::exit(1);
+            }
+            managed.sessions.shutdown();
+            // Retry any output restoration the audio worker could not finish.
+            let status = if let Err(error) = audio_route::recover_on_start() {
+                eprintln!("Audio restoration at service stop: {error}");
+                1
+            } else { 0 };
+            std::process::exit(status);
+        })?;
+    }
     Ok(listen(host, http, false)?)
 }

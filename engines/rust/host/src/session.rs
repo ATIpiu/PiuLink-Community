@@ -40,6 +40,7 @@ impl Launch {
 
 #[derive(Default)]
 struct Registry {
+    stopping: bool,
     active: Option<Active>,
     application: Option<Arc<ApplicationSession>>,
     local_playback: bool,
@@ -109,6 +110,9 @@ impl Sessions {
         let mut key = Zeroizing::new([0; 16]);
         hex::decode_to_slice(q.get("rikey").context("missing session key")?, &mut key[..])?;
         let mut registry = self.registry.lock().unwrap();
+        if registry.stopping {
+            return Ok(None);
+        }
         if registry
             .active
             .as_ref()
@@ -213,6 +217,27 @@ impl Sessions {
         }
         Ok(Some(Launch(pending)))
     }
+    pub fn shutdown(&self) {
+        let (media, application) = {
+            let mut registry = self.registry.lock().unwrap();
+            registry.stopping = true;
+            let media = registry.active.as_ref().map(|s| {
+                s.stop.store(true, Ordering::Release);
+                s.done.clone()
+            });
+            let app = registry.application.as_ref().map(|a| {
+                a.stop.store(true, Ordering::Release);
+                a.clone()
+            });
+            (media, app)
+        };
+        while media.as_ref().is_some_and(|s| !s.load(Ordering::Acquire))
+            || application.as_ref().is_some_and(|a| !a.done.load(Ordering::Acquire))
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn cancel(&self, owner: &[u8]) -> bool {
         let active = self.registry.lock().unwrap();
         if let Some(app) = active

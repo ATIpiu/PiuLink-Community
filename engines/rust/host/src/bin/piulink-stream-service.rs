@@ -13,6 +13,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Security::{Authorization::*, SECURITY_ATTRIBUTES},
     System::{Environment::*, JobObjects::*, RemoteDesktop::*, Services::*, Threading::*},
 };
 
@@ -35,22 +36,32 @@ impl Drop for Environment {
         }
     }
 }
+const GRACEFUL_STOP_MS: u32 = 20_000;
+
+fn await_graceful_exit(signal: impl FnOnce() -> bool, wait: impl FnOnce(u32) -> bool) -> bool {
+    signal() && wait(GRACEFUL_STOP_MS)
+}
+
 struct Worker {
     session: u32,
+    token: OwnedHandle,
+    stop_event: OwnedHandle,
+    child: Option<Child>,
+}
+
+struct Child {
     process: OwnedHandle,
     job: OwnedHandle,
 }
-impl Worker {
-    fn start(session: u32) -> io::Result<Self> {
+
+impl Child {
+    fn start(token: &OwnedHandle, arguments: &str) -> io::Result<Self> {
         let executable = std::env::current_exe()?.with_file_name("piulink-stream-host.exe");
         let app = wide(executable.as_os_str());
         let cwd = wide(executable.parent().unwrap().as_os_str());
-        let mut args = wide(OsStr::new("piulink-stream-host.exe --installed"));
+        let mut args = wide(OsStr::new(&format!("piulink-stream-host.exe {arguments}")));
         let mut desktop = wide(OsStr::new("winsta0\\default"));
         unsafe {
-            let mut raw = null_mut();
-            checked(WTSQueryUserToken(session, &mut raw))?;
-            let token = OwnedHandle::from_raw_handle(raw);
             let mut env = null_mut();
             checked(CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0))?;
             let environment = Environment(env);
@@ -95,19 +106,86 @@ impl Worker {
             if ResumeThread(thread.as_raw_handle()) == u32::MAX {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self {
-                session,
-                process,
-                job,
-            })
+            Ok(Self { process, job })
         }
     }
 }
-impl Drop for Worker {
+impl Drop for Child {
     fn drop(&mut self) {
         unsafe {
             TerminateJobObject(self.job.as_raw_handle(), 0);
             WaitForSingleObject(self.process.as_raw_handle(), 5000);
+        }
+    }
+}
+impl Worker {
+    fn start(session: u32) -> io::Result<Self> {
+        let mut raw = null_mut();
+        checked(unsafe { WTSQueryUserToken(session, &mut raw) })?;
+        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let id = uuid::Uuid::new_v4();
+        let name = wide(OsStr::new(&format!("Global\\PiuLinkRustStop-{id}")));
+        // Session 0 signals the event. The interactive worker can only wait on it.
+        let dacl = wide(OsStr::new("D:P(A;;GA;;;SY)(A;;0x00100000;;;IU)"));
+        let mut descriptor = null_mut();
+        checked(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                dacl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        })?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        unsafe { SetLastError(0) };
+        let event = unsafe { CreateEventW(&attributes, 1, 0, name.as_ptr()) };
+        let status = unsafe { GetLastError() };
+        unsafe { LocalFree(descriptor) };
+        if event.is_null() {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let stop_event = unsafe { OwnedHandle::from_raw_handle(event) };
+        if status == ERROR_ALREADY_EXISTS {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        let child = Child::start(&token, &format!("--installed --service-stop {id}"))?;
+        Ok(Self {
+            session,
+            token,
+            stop_event,
+            child: Some(child),
+        })
+    }
+
+    fn exited(&self) -> bool {
+        let child = self.child.as_ref().unwrap();
+        unsafe { WaitForSingleObject(child.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let mut code = 1;
+        let exited = await_graceful_exit(
+            || unsafe { SetEvent(self.stop_event.as_raw_handle()) != 0 },
+            |ms| unsafe { WaitForSingleObject(child.process.as_raw_handle(), ms) == WAIT_OBJECT_0 },
+        );
+        let clean = exited
+            && unsafe { GetExitCodeProcess(child.process.as_raw_handle(), &mut code) } != 0
+            && code == 0;
+        drop(child); // Reap the job, including any remaining capture or application processes.
+        if !clean {
+            // Use the original account even if another console user is now active.
+            if let Ok(repair) = Child::start(&self.token, "--recover-audio") {
+                unsafe { WaitForSingleObject(repair.process.as_raw_handle(), 4000) };
+            }
         }
     }
 }
@@ -149,10 +227,10 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let mut retry = std::time::Instant::now();
     while !STOP.load(Ordering::Acquire) {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
-        if worker.as_ref().is_some_and(|w| {
-            w.session != session
-                || unsafe { WaitForSingleObject(w.process.as_raw_handle(), 0) } != WAIT_TIMEOUT
-        }) {
+        if worker
+            .as_ref()
+            .is_some_and(|w| w.session != session || w.exited())
+        {
             worker.take();
         }
         if worker.is_none()
@@ -165,7 +243,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         }
         thread::sleep(Duration::from_millis(250));
     }
-    report(SERVICE_STOP_PENDING, 0, 6000);
+    report(SERVICE_STOP_PENDING, 0, GRACEFUL_STOP_MS + 15_000);
     drop(worker);
     report(SERVICE_STOPPED, 0, 0);
 }
