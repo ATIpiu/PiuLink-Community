@@ -15,7 +15,7 @@ impl VideoCipher {
             counter: 0,
         })
     }
-    fn seal(&mut self, frame: u32, header: &mut [u8; 32], body: &mut [u8]) -> bool {
+    pub(crate) fn seal(&mut self, frame: u32, header: &mut [u8; 32], body: &mut [u8]) -> bool {
         let seq = self.counter;
         let Some(next) = seq.checked_add(1) else {
             return false;

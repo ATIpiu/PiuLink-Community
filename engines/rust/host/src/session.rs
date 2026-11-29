@@ -1,0 +1,339 @@
+use crate::{app_id, enrollment::Query, media, rtsp_record};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use rand::{rngs::OsRng, RngCore};
+use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+const DESKTOP: &[u8] = b"Desktop";
+pub fn desktop_id() -> i32 {
+    app_id::application_ids(DESKTOP, 0)[0]
+}
+
+struct Active {
+    owner: Vec<u8>,
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+#[derive(Default)]
+pub struct Sessions(Mutex<Registry>);
+
+#[derive(Default)]
+struct Registry {
+    active: Option<Active>,
+    used_keys: std::collections::HashSet<[u8; 32]>,
+}
+
+impl Sessions {
+    pub fn busy(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .is_some_and(|s| !s.done.load(Ordering::Acquire))
+    }
+    pub fn launch(&self, owner: &[u8], q: &Query) -> Result<(u16, bool)> {
+        ensure!(
+            q.get("appid").and_then(|s| s.parse().ok()) == Some(desktop_id()),
+            "unknown application"
+        );
+        ensure!(
+            q.get("corever")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0)
+                >= 1,
+            "encrypted RTSP required"
+        );
+        let key_id = q.get("rikeyid").context("missing key ID")?.parse::<i64>()?;
+        ensure!(
+            (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&key_id),
+            "invalid key ID"
+        );
+        media::encoder_path()?;
+        let mut key = Zeroizing::new([0; 16]);
+        hex::decode_to_slice(q.get("rikey").context("missing session key")?, &mut key[..])?;
+        let mut registry = self.0.lock().unwrap();
+        if registry
+            .active
+            .as_ref()
+            .is_some_and(|s| !s.done.load(Ordering::Acquire))
+        {
+            return Ok((0, false));
+        }
+        use sha2::{Digest, Sha256};
+        let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
+        ensure!(
+            !registry.used_keys.contains(&fingerprint),
+            "session requires a fresh key"
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        let transport = Transport::new()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_done = done.clone();
+        thread::Builder::new()
+            .name("piulink-session".into())
+            .spawn(move || {
+                let result = transport.run(listener, &key, &worker_stop);
+                if let Err(e) = result {
+                    eprintln!("Session ended: {e}");
+                }
+                worker_done.store(true, Ordering::Release);
+            })?;
+        registry.used_keys.insert(fingerprint);
+        registry.active = Some(Active {
+            owner: owner.to_vec(),
+            stop,
+            done,
+        });
+        Ok((port, true))
+    }
+    pub fn cancel(&self, owner: &[u8]) -> bool {
+        let active = self.0.lock().unwrap();
+        if let Some(s) = active
+            .active
+            .as_ref()
+            .filter(|s| !s.done.load(Ordering::Acquire))
+        {
+            if s.owner != owner {
+                return false;
+            }
+            s.stop.store(true, Ordering::Release);
+        }
+        true
+    }
+}
+
+struct Transport {
+    audio: UdpSocket,
+    video: UdpSocket,
+    control: UdpSocket,
+    ping: String,
+    connect: u32,
+    id: String,
+}
+impl Transport {
+    fn new() -> Result<Self> {
+        let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+        Ok(Self {
+            audio: bind()?,
+            video: bind()?,
+            control: bind()?,
+            ping: format!("{:016X}", OsRng.next_u64()),
+            connect: OsRng.next_u32(),
+            id: uuid::Uuid::new_v4().simple().to_string(),
+        })
+    }
+    fn run(self, listener: TcpListener, key: &[u8; 16], stop: &AtomicBool) -> Result<()> {
+        listener.set_nonblocking(true)?;
+        let until = Instant::now() + Duration::from_secs(35);
+        let mut incoming = 0;
+        let mut outgoing = 0u32;
+        let mut setup = 0;
+        let mut described = false;
+        let mut mode = None;
+        while Instant::now() < until && !stop.load(Ordering::Acquire) {
+            let (mut socket, _) = match listener.accept() {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            socket.set_nonblocking(false)?;
+            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+            let (seq, msg) = match read_request(&mut socket, key) {
+                Ok(request) => request,
+                Err(e) => {
+                    eprintln!("Rejected RTSP record: {e}");
+                    continue;
+                }
+            };
+            if seq <= incoming {
+                continue;
+            }
+            incoming = seq;
+            let (head, body) = msg.split_once("\r\n\r\n").context("missing RTSP header")?;
+            let mut lines = head.split("\r\n");
+            let mut request = lines.next().unwrap_or("").split_whitespace();
+            let method = request.next().unwrap_or("");
+            let target = request.next().unwrap_or("");
+            ensure!(request.next() == Some("RTSP/1.0"), "invalid RTSP request");
+            let headers: Vec<_> = lines.filter_map(|s| s.split_once(':')).collect();
+            let field = |name: &str| {
+                headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.trim())
+            };
+            let cseq = field("CSeq").context("missing CSeq")?.parse::<u32>()?;
+            let len = field("Content-Length").unwrap_or("0").parse::<usize>()?;
+            ensure!(len == body.len(), "invalid SDP length");
+            if let Some(id) = field("Session") {
+                ensure!(id == self.id, "unexpected session ID");
+            }
+            let mut extra = String::new();
+            let mut payload = "";
+            let mut play = false;
+            let code = match method {
+                "OPTIONS" => 200,
+                "DESCRIBE" => {
+                    described = true;
+                    payload="a=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:3\r\na=x-ss-general.encryptionRequested:3\r\na=fmtp:97 surround-params=21101\r\n";
+                    200
+                }
+                "SETUP" if described => {
+                    let kind = target
+                        .strip_prefix("streamid=")
+                        .unwrap_or("")
+                        .split('/')
+                        .next()
+                        .unwrap_or("");
+                    let (bit, sock, hdr) = match kind {
+                        "audio" => (1, &self.audio, format!("X-SS-Ping-Payload: {}", self.ping)),
+                        "video" => (2, &self.video, format!("X-SS-Ping-Payload: {}", self.ping)),
+                        "control" => (
+                            4,
+                            &self.control,
+                            format!("X-SS-Connect-Data: {}", self.connect),
+                        ),
+                        _ => bail!("unknown SETUP stream"),
+                    };
+                    setup |= bit;
+                    extra = format!(
+                        "Session: {};timeout = 90\r\nTransport: server_port={}\r\n{hdr}\r\n",
+                        self.id,
+                        sock.local_addr()?.port()
+                    );
+                    200
+                }
+                "ANNOUNCE" if setup == 7 => match media::Mode::from_sdp(body) {
+                    Ok(m) => {
+                        mode = Some(m);
+                        200
+                    }
+                    Err(e) => {
+                        mode = None;
+                        eprintln!("ANNOUNCE rejected: {e}");
+                        461
+                    }
+                },
+                "PLAY" if mode.is_some() => {
+                    play = true;
+                    200
+                }
+                _ => 455,
+            };
+            eprintln!("RTSP {method} {code} CSeq={cseq}");
+            let reason = if code == 200 {
+                "OK"
+            } else {
+                "Unsupported stream configuration"
+            };
+            let response=format!("RTSP/1.0 {code} {reason}\r\nCSeq: {cseq}\r\n{extra}Content-Length: {}\r\n\r\n{payload}",payload.len());
+            outgoing = outgoing.checked_add(1).context("RTSP sequence exhausted")?;
+            let mut record = vec![0; 24];
+            record.extend_from_slice(response.as_bytes());
+            ensure!(
+                rtsp_record::seal(key, true, outgoing, &mut record),
+                "RTSP reply encryption failed"
+            );
+            socket.write_all(&record)?;
+            drop(socket);
+            if play {
+                return media::stream(
+                    self.control,
+                    self.video,
+                    self.connect,
+                    self.ping.as_bytes(),
+                    key,
+                    mode.unwrap(),
+                    stop,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+fn read_request(socket: &mut TcpStream, key: &[u8; 16]) -> Result<(u32, String)> {
+    let mut header = [0; 24];
+    socket.read_exact(&mut header)?;
+    let length = u32::from_be_bytes(header[..4].try_into()?) ^ (1 << 31);
+    ensure!((1..=65536).contains(&length), "invalid RTSP record size");
+    let seq = u32::from_be_bytes(header[4..8].try_into()?);
+    let mut record = header.to_vec();
+    record.resize(24 + length as usize, 0);
+    socket.read_exact(&mut record[24..])?;
+    ensure!(
+        rtsp_record::open(key, false, &mut record),
+        "RTSP authentication failed"
+    );
+    let msg = String::from_utf8(record.split_off(24)).map_err(|_| anyhow!("invalid RTSP text"))?;
+    Ok((seq, msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exchange(port: u16, key: &[u8; 16], seq: u32, method: &str) -> Option<String> {
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = vec![0; 24];
+        write!(request, "{method} / RTSP/1.0\r\nCSeq: {seq}\r\n\r\n").unwrap();
+        assert!(rtsp_record::seal(key, false, seq, &mut request));
+        socket.write_all(&request).unwrap();
+        let mut record = vec![];
+        socket.read_to_end(&mut record).unwrap();
+        if record.is_empty() {
+            return None;
+        }
+        assert!(rtsp_record::open(key, true, &mut record));
+        String::from_utf8(record.split_off(24)).ok()
+    }
+
+    #[test]
+    fn rtsp_rejects_unauthenticated_records_replays_and_premature_play() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let key = [0x41; 16];
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                Transport::new()
+                    .unwrap()
+                    .run(listener, &key, &stop)
+                    .unwrap()
+            });
+            let result = std::panic::catch_unwind(|| {
+                assert!(exchange(port, &[0x42; 16], 1, "OPTIONS").is_none());
+                assert!(exchange(port, &key, 1, "PLAY")
+                    .unwrap()
+                    .starts_with("RTSP/1.0 455"));
+                assert!(exchange(port, &key, 1, "OPTIONS").is_none());
+                let reply = exchange(port, &key, 2, "OPTIONS").unwrap();
+                assert!(reply.starts_with("RTSP/1.0 200"));
+                assert!(reply.contains("\r\nCSeq: 2\r\n"));
+            });
+            stop.store(true, Ordering::Release);
+            if let Err(failure) = result {
+                std::panic::resume_unwind(failure);
+            }
+        });
+    }
+}

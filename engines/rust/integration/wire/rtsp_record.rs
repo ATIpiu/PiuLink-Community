@@ -13,7 +13,7 @@ fn nonce(seq: u32, host: bool) -> [u8; 12] {
     bytes[11] = b'R';
     bytes
 }
-fn seal(key: &[u8], host: bool, seq: u32, msg: &mut [u8]) -> bool {
+pub(crate) fn seal(key: &[u8], host: bool, seq: u32, msg: &mut [u8]) -> bool {
     if msg.len() <= HEADER || msg.len() - HEADER >= ENCRYPTED as usize || seq == 0 {
         return false;
     }
@@ -30,7 +30,7 @@ fn seal(key: &[u8], host: bool, seq: u32, msg: &mut [u8]) -> bool {
     hdr[8..].copy_from_slice(&tag);
     true
 }
-fn open(key: &[u8], host: bool, msg: &mut [u8]) -> bool {
+pub(crate) fn open(key: &[u8], host: bool, msg: &mut [u8]) -> bool {
     if msg.len() <= HEADER || msg.len() - HEADER >= ENCRYPTED as usize {
         return false;
     }

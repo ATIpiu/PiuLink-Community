@@ -1,10 +1,10 @@
 # PiuLink Windows Rust Host 开发入口
 
-`piulink-stream-host.exe` 是一个独立的 Windows 回环测试程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供 Desktop 应用列表。直接向这个进程请求启动或恢复串流会得到协议状态码 503。当前能输出画面和声音的 Windows 引擎仍是 `../integration/sunshine` 下的 Rust 与 Sunshine 混合实现。
+`piulink-stream-host.exe` 是一个独立的 Windows 回环测试程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供 Desktop 应用列表。已配对客户端可通过 HTTPS 启动 Desktop，随后由同一进程协商加密 RTSP、接受控制连接并发送加密 H.264 视频。当前开发入口仅监听 Windows 回环地址，支持单客户端。恢复会话仍返回 503。
 
 ## 编译与启动
 
-在仓库根目录打开 PowerShell。构建需要 Rust stable 和 Visual Studio C++ x64 构建工具。
+在仓库根目录打开 PowerShell。视频测试需要支持 ddagrab 与 libx264 的 Windows FFmpeg 程序。构建需要 Rust stable 和 Visual Studio C++ x64 构建工具。
 
 ```powershell
 cargo test --locked --manifest-path engines/rust/host/Cargo.toml
@@ -17,6 +17,7 @@ cargo build --release --locked --manifest-path engines/rust/host/Cargo.toml
 $profileDir = Join-Path $env:LOCALAPPDATA ("PiuLink-Rust-Dev-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $profileDir | Out-Null
 openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 30 -subj "/CN=PiuLink-Dev" -keyout "$profileDir/host-key.pem" -out "$profileDir/host.pem"
+$env:PIULINK_FFMPEG = (Get-Command ffmpeg.exe -ErrorAction Stop).Source
 .\engines\rust\host\target\release\piulink-stream-host.exe $profileDir 49889 PiuLink-Dev
 ```
 
@@ -26,4 +27,12 @@ openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 30 -subj "/CN=PiuLink-De
 
 Windows 原生客户端通过了新 PIN 配对，错误 PIN 未产生配对记录。隔离测试也验证了匿名请求无法获取应用列表。测试客户端显式固定经核对的 Host 证书后，在独立 Rust 进程重启前后均能列出 Desktop。该版本 Qt 命令行客户端在该测试环境下自动保存 Host 证书仍有问题。
 
-串流测试先停止独立 Rust 进程，再由隔离的 Windows 混合引擎读取相同的主机身份和配对状态。AVC 和 HEVC 两次会话都收到了音频包，客户端解码出的四次灰阶变化均与桌面源画面吻合。独立进程的会话启动、捕获到网络发送以及断线恢复仍待接入。
+用已配对的 Windows Qt 接收端启动以下命令，地址应与开发进程的端口相同。只要客户端配置目录里有对应 Host 的固定证书和原客户端私钥，重新启动进程后即可继续使用原配对。开发程序从独立目录读取现有配对时，目录内的证书、主机私钥和状态必须来自同一身份。
+
+```powershell
+& $receiver stream 127.0.0.1:49889 Desktop --720 --fps 30 --video-codec H.264 --video-decoder software --display-mode windowed --quit-after
+```
+
+2026-11-29，Windows 客户端用安装版既有证书和保存的 Host 证书完成回环实播。Rust 处理 OPTIONS、DESCRIBE、三个 SETUP、ANNOUNCE 和 PLAY，再将桌面视频发给客户端。Windows Desktop Duplication 及 libx264 由外部 FFmpeg 进程调用。测试在第二块显示器上读取客户端可见窗口像素，并与第一块显示器上交替出现的黑白色块、客户端的解码帧同时比对。退出后 Host 回到空闲。本次预验期间原服务仍在运行。
+
+停服验收要求启动前和客户端解码时均确认 SunshineService 已停止、旧引擎进程数为零，且配对 HTTPS 端口归属于 Rust Host。编译成功或看到 PLAY 200 单独均不能判断首帧。独立入口的音频、输入、FEC 修复、HDR 桌面灰阶准确性、局域网接入和日常套件集成仍待验证。

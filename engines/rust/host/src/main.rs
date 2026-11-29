@@ -1,9 +1,21 @@
-mod enrollment;
-mod identity;
 #[path = "../../integration/wire/app_id.rs"]
 mod app_id;
+mod enrollment;
+#[path = "../../integration/wire/fec.rs"]
+mod fec;
+mod identity;
+mod media;
 #[path = "../../integration/sunshine/pairing.rs"]
 mod pairing;
+#[path = "../../integration/wire/rtsp_record.rs"]
+mod rtsp_record;
+mod session;
+#[path = "../../integration/wire/video_cipher.rs"]
+mod video_cipher;
+#[path = "../../integration/wire/video_header.rs"]
+mod video_header;
+#[path = "../../integration/wire/video_sender.rs"]
+mod video_sender;
 
 use anyhow::{ensure, Context, Result};
 use enrollment::{Enrollment, Query};
@@ -26,6 +38,7 @@ use zeroize::Zeroizing;
 struct Host {
     identity: Identity,
     enrollment: Enrollment,
+    sessions: session::Sessions,
     name: String,
     port: u16,
     connections: AtomicUsize,
@@ -33,21 +46,28 @@ struct Host {
 
 impl Host {
     fn server_info(&self, paired: bool) -> String {
+        let busy = self.sessions.busy();
         format!(
             concat!(
-            "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
-            "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
-            "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
-            "<LocalIP>127.0.0.1</LocalIP><mac>00:00:00:00:00:00</mac>",
-            "<PairStatus>{}</PairStatus><currentgame>0</currentgame>",
-            "<state>SUNSHINE_SERVER_FREE</state><ServerCodecModeSupport>1</ServerCodecModeSupport>",
-            "<MaxLumaPixelsHEVC>0</MaxLumaPixelsHEVC>"
-        ),
+                "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
+                "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
+                "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
+                "<LocalIP>127.0.0.1</LocalIP><mac>00:00:00:00:00:00</mac>",
+                "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
+                "<state>{}</state><ServerCodecModeSupport>1</ServerCodecModeSupport>",
+                "<MaxLumaPixelsHEVC>0</MaxLumaPixelsHEVC>"
+            ),
             escape(&self.name),
             escape(&self.identity.id),
             self.port - 5,
             self.port,
-            u8::from(paired)
+            u8::from(paired),
+            if busy { session::desktop_id() } else { 0 },
+            if busy {
+                "SUNSHINE_SERVER_BUSY"
+            } else {
+                "SUNSHINE_SERVER_FREE"
+            }
         )
     }
 
@@ -55,7 +75,7 @@ impl Host {
         &self,
         stream: &mut (impl Read + Write),
         ip: IpAddr,
-        authenticated: bool,
+        owner: Option<&[u8]>,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut header = Vec::with_capacity(4096);
@@ -85,6 +105,7 @@ impl Host {
                 "duplicate parameter"
             );
         }
+        let authenticated = owner.is_some();
         let (code, body) = match path {
             "/serverinfo" => (200, self.server_info(authenticated && q.contains_key("uniqueid"))),
             "/pair" if !authenticated => match self.enrollment.handle(&self.identity, ip, &q) {
@@ -101,7 +122,14 @@ impl Host {
                 (200, format!("<App><AppTitle>Desktop</AppTitle><ID>{id}</ID><IsHdrSupported>0</IsHdrSupported></App>"))
             },
             "/applist"|"/launch"|"/resume"|"/cancel" if !authenticated => (403,String::new()),
-            "/launch"|"/resume" => (503,String::new()),
+            "/launch" => match self.sessions.launch(owner.context("unpaired launch")?, &q) {
+                Ok((port,true)) => (200,format!("<sessionUrl0>rtspenc://127.0.0.1:{port}</sessionUrl0><gamesession>1</gamesession>")),
+                Ok(_) => (503,"<gamesession>0</gamesession>".into()),
+                Err(_) => (400,"<gamesession>0</gamesession>".into()),
+            },
+            "/cancel" if self.sessions.cancel(owner.context("unpaired cancel")?) => (200,"<cancel>1</cancel>".into()),
+            "/cancel" => (403,String::new()),
+            "/resume" => (503,String::new()),
             _ => (404,String::new()),
         };
         let xml = format!(
@@ -117,7 +145,7 @@ impl Host {
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         if !secure {
-            return self.request(&mut socket, ip, false);
+            return self.request(&mut socket, ip, None);
         }
         let (tls, paired) = self.identity.tls()?;
         let mut conn = ServerConnection::new(tls)?;
@@ -131,8 +159,9 @@ impl Host {
             .and_then(|c| c.first())
             .context("missing client certificate")?;
         ensure!(paired.contains(peer), "client certificate is not paired");
+        let owner = peer.as_ref().to_vec();
         let mut tls_stream = StreamOwned::new(conn, socket);
-        self.request(&mut tls_stream, ip, true)?;
+        self.request(&mut tls_stream, ip, Some(&owner))?;
         tls_stream.conn.send_close_notify();
         tls_stream.flush()?;
         Ok(())
@@ -174,6 +203,7 @@ fn main() -> Result<()> {
     let host = Arc::new(Host {
         identity: Identity::open(Path::new(&args[1]))?,
         enrollment: Enrollment::default(),
+        sessions: session::Sessions::default(),
         name: args[3].clone(),
         port,
         connections: AtomicUsize::new(0),

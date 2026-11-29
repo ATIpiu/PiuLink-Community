@@ -12,6 +12,7 @@ fs2 = "0.4"
 hex = "0.4"
 httparse = "1"
 rsa = { version = "0.9", features = ["sha2"] }
+rusty_enet = "0.4.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 x509-parser = "0.18"
