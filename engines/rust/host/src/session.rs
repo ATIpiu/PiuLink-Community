@@ -18,6 +18,8 @@ use std::{
 use zeroize::Zeroizing;
 
 struct Active {
+    lease: Option<String>,
+    live: Arc<media::LiveCapture>,
     app_id: i32,
     playing: Arc<AtomicBool>,
     owner: Vec<u8>,
@@ -174,6 +176,8 @@ impl Sessions {
         registry.local_playback = local_playback;
         registry.used_keys.insert(fingerprint);
         registry.active = Some(Active {
+            lease: q.get("piulinkprepared").cloned(),
+            live: transport.live.clone(),
             app_id,
             playing,
             owner: owner.to_vec(),
@@ -287,6 +291,29 @@ impl Sessions {
         }
         true
     }
+    pub fn switch_capture(&self, id: &str, owner: &[u8; 32], output: &str) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let active_capture = || {
+            self.registry.lock().unwrap().active.as_ref()
+                .filter(|active| {
+                    active.lease.as_deref() == Some(id)
+                        && active.playing.load(Ordering::Acquire)
+                        && !active.stop.load(Ordering::Acquire)
+                        && !active.done.load(Ordering::Acquire)
+                        && <[u8; 32]>::from(Sha256::digest(&active.owner)) == *owner
+                })
+                .map(|active| active.live.clone())
+        };
+        let live = active_capture().context("no matching active display session")?;
+        crate::display::output_index(output)?;
+        live.select(output)?;
+        ensure!(
+            active_capture().is_some_and(|current| Arc::ptr_eq(&current, &live)),
+            "display session ended"
+        );
+        Ok(())
+    }
+
     pub fn display_busy(&self, owner: &[u8; 32]) -> bool {
         use sha2::{Digest, Sha256};
         let state = self.registry.lock().unwrap();
@@ -303,6 +330,8 @@ impl Sessions {
 }
 
 struct Transport {
+    live: Arc<media::LiveCapture>,
+    changes: std::sync::mpsc::Receiver<media::Change>,
     capture: Option<String>,
     audio_route: Option<Route>,
     surround: Option<crate::stream_budget::AudioLayout>,
@@ -318,7 +347,10 @@ struct Transport {
 impl Transport {
     fn new(bind: IpAddr, base: Option<u16>) -> Result<Self> {
         let bind = |offset| UdpSocket::bind((bind, base.map_or(0, |p| p + offset)));
+        let (live, changes) = media::LiveCapture::channel();
         Ok(Self {
+            live,
+            changes,
             capture: None,
             audio_route: None,
             requested_mode: None,
@@ -484,6 +516,8 @@ impl Transport {
                     mode.unwrap(),
                     self.output.as_deref(),
                     self.capture.as_deref(),
+                    self.live,
+                    self.changes,
                     stop,
                 );
             }

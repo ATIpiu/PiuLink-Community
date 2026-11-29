@@ -14,11 +14,13 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc,
+        mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
 };
+mod live_capture;
+pub(crate) use live_capture::{Change, LiveCapture};
 
 #[derive(Clone, Copy)]
 pub struct Mode {
@@ -252,6 +254,7 @@ impl Capture {
         m: Mode,
         output: Option<&str>,
         capture: Option<&str>,
+        deadline: Option<Instant>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
         let index = output
             .map(crate::display::output_index)
@@ -296,7 +299,7 @@ impl Capture {
             Some("wgc") => &automatic[..1],
             Some(other) => anyhow::bail!("unsupported Windows capture setting: {other}"),
         };
-        let capture = Self::try_sources(m, &encoder_path()?, sources)?;
+        let capture = Self::try_sources(m, &encoder_path()?, sources, deadline)?;
         Ok((
             capture,
             crate::input::PointerTarget {
@@ -310,12 +313,17 @@ impl Capture {
         m: Mode,
         executable: &std::path::Path,
         sources: &[&DesktopSource],
+        deadline: Option<Instant>,
     ) -> Result<Self> {
         for &capture_source in sources {
             for hardware in [true, false] {
                 if m.codec == Codec::Av1 && !hardware {
                     continue;
                 }
+                ensure!(
+                    deadline.is_none_or(|end| Instant::now() < end),
+                    "capture request expired"
+                );
                 let mut capture = match Self::spawn(m, executable, capture_source, hardware) {
                     Ok(capture) => capture,
                     Err(error) => {
@@ -323,7 +331,11 @@ impl Capture {
                         continue;
                     }
                 };
-                match capture.frames.recv_timeout(Duration::from_secs(3)) {
+                let timeout = Duration::from_secs(3);
+                let timeout = deadline.map_or(timeout, |end| {
+                    timeout.min(end.saturating_duration_since(Instant::now()))
+                });
+                match capture.frames.recv_timeout(timeout) {
                     Ok(frame) => {
                         capture.first = Some(frame);
                         return Ok(capture);
@@ -736,6 +748,8 @@ pub fn stream(
     mode: Mode,
     output: Option<&str>,
     capture_method: Option<&str>,
+    live: Arc<LiveCapture>,
+    changes: mpsc::Receiver<Change>,
     stop: &AtomicBool,
 ) -> Result<()> {
     video.set_nonblocking(true)?;
@@ -748,6 +762,7 @@ pub fn stream(
     )
     .map_err(|e| anyhow::anyhow!("ENet initialization: {e:?}"))?;
     let mut capture = None;
+    let mut first_sent = false;
     let mut audio_socket = Some(audio);
     let mut sound = None;
     let mut peer_id = None;
@@ -806,8 +821,8 @@ pub fn stream(
         }
         if let (Some(_), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
-                let (started, target) = Capture::start(mode, output, capture_method)?;
-                input.target = Some(target);
+                let (started, target) = Capture::start(mode, output, capture_method, None)?;
+                input.select_target(target)?;
                 capture = Some(started);
                 if let Some(route) = audio_route.take() {
                     sound = crate::audio::Worker::start(
@@ -833,6 +848,19 @@ pub fn stream(
                 sound = None;
             }
             let capture = capture.as_mut().unwrap();
+            if let Ok(change) = changes.try_recv() {
+                change.apply(|mut next, target| {
+                    ensure!(!stop.load(Ordering::Acquire), "session ended");
+                    let keyframe = next.first.take().context("missing switch keyframe")?;
+                    let captured = next.presentation_time(keyframe.pts);
+                    sender.send(&video, addr, &keyframe, captured, mode)?;
+                    refresh = Refresh::default();
+                    *capture = next;
+                    input.select_target(target)?;
+                    received_frame = Instant::now();
+                    Ok(())
+                })?;
+            }
             refresh.poll(capture);
             match capture
                 .first
@@ -842,6 +870,10 @@ pub fn stream(
                 Ok(frame) => {
                     let captured = capture.presentation_time(frame.pts);
                     sender.send(&video, addr, &frame, captured, mode)?;
+                    if !first_sent {
+                        live.initialized(output, mode, capture_method);
+                        first_sent = true;
+                    }
                     if refresh.pending.is_some() && frame.key {
                         refresh.pending.take();
                     }
@@ -892,7 +924,7 @@ mod tests {
                 .replace("encoderCscMode:3", &format!("encoderCscMode:{csc}"))
                 .replace("Format:0", "Format:2");
             let mode = Mode::from_sdp(&sdp, None, None).unwrap();
-            let (mut capture, _) = Capture::start(mode, None, Some("ddx")).unwrap();
+            let (mut capture, _) = Capture::start(mode, None, Some("ddx"), None).unwrap();
             assert!(matches!(capture.source, DesktopSource::ScRgb { .. }));
             let frame = capture.first.take().unwrap();
             drop(capture);
@@ -934,7 +966,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (mut capture, _) = Capture::start(mode, None, None).unwrap();
+        let (mut capture, _) = Capture::start(mode, None, None, None).unwrap();
         assert!(capture.first.take().unwrap().key);
         let old_pid = capture.child.id();
         let mut refresh = Refresh::default();
@@ -1031,6 +1063,7 @@ mod tests {
                 &DesktopSource::GraphicsCapture("unavailable_capture_filter".into()),
                 &DesktopSource::Gdi(output.DeviceName),
             ],
+            None,
         )
         .unwrap();
         assert!(matches!(capture.source, DesktopSource::Gdi(_)) && capture.hardware);

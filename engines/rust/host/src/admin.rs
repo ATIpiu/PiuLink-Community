@@ -320,7 +320,17 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
     let gate = host.gate.as_ref().context("device access is unavailable")?;
     if req.path == Some("/api/piulink/prepared") {
         let owner = digest(obj["owner"].as_str().context("missing owner")?)?;
-        gate.prepare(&obj, || host.sessions.display_busy(&owner))?;
+        if obj["action"] == "capture" {
+            let id = get("requestId")?;
+            let output = get("output")?;
+            ensure!(
+                obj["ready"] == true && id.len() == 36 && !output.is_empty() && output.len() <= 64,
+                "invalid capture request"
+            );
+            host.sessions.switch_capture(id, &owner, output)?;
+        } else {
+            gate.prepare(&obj, || host.sessions.display_busy(&owner))?;
+        }
         return Ok((
             200,
             json!({"status":true,"output":obj["output"].as_str().unwrap_or("")}),

@@ -31,7 +31,8 @@ pub struct SessionInput {
     replay: Sequences,
     keys: BTreeSet<u8>,
     buttons: BTreeSet<u8>,
-    pub target: Option<PointerTarget>,
+    target: Option<PointerTarget>,
+    absolute: Option<([i32; 2], [i32; 2])>,
 }
 
 pub struct PointerTarget {
@@ -145,6 +146,15 @@ fn send(event: INPUT) -> Result<()> {
     Ok(())
 }
 impl SessionInput {
+    pub fn select_target(&mut self, target: PointerTarget) -> Result<()> {
+        // Some receivers suppress repeated absolute coordinates. Preserve the
+        // remote pointer location on a new output even when the next event is only a click.
+        if let Some((point, extent)) = self.absolute {
+            target.send_absolute(point, extent)?;
+        }
+        self.target = Some(target);
+        Ok(())
+    }
     pub fn receive(
         &mut self,
         key_bytes: &[u8; 16],
@@ -197,10 +207,18 @@ impl SessionInput {
                     self.keys.insert(k.code);
                 }
             }
-            7 => send(mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0))?,
+            7 => {
+                self.absolute = None;
+                send(mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0))?;
+            }
             5 => {
                 if let Some(target) = &self.target {
-                    target.send_absolute([short(8), short(10)], [short(14), short(16)])?;
+                    let point = [short(8), short(10)];
+                    let extent = [short(14), short(16)];
+                    if extent.iter().all(|&v| v > 0) {
+                        target.send_absolute(point, extent)?;
+                        self.absolute = Some((point, extent));
+                    }
                 }
             }
             8 | 9 => {
@@ -330,6 +348,25 @@ mod tests {
                 "{x},{y} mapped to {a},{b}"
             );
         }
+        let target = |height| PointerTarget {
+            monitor: desc.Monitor.0 as usize,
+            video: [w as u32, height],
+        };
+        input.select_target(target(h as u32)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let [x, y] = position();
+        assert!((x - origin.x - 3 * w / 4).abs() <= 1 && (y - origin.y - 7 * h / 8).abs() <= 1);
+        // Relative motion invalidates the saved absolute position. Selecting
+        // another viewport must not pull a mouse back to an old touch location.
+        let mut relative = [0; 12];
+        relative[..4].copy_from_slice(&8u32.to_be_bytes());
+        relative[4..8].copy_from_slice(&7u32.to_le_bytes());
+        relative[8..10].copy_from_slice(&4i16.to_be_bytes());
+        input.input(&relative).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let before = position();
+        input.select_target(target(2 * h as u32)).unwrap();
+        assert_eq!(position(), before);
     }
     #[test]
     fn only_authenticated_fresh_recovery_requests_reach_the_encoder() {
