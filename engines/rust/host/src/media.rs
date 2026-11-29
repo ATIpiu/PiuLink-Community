@@ -104,6 +104,7 @@ pub fn encoder_path() -> Result<PathBuf> {
 
 struct Capture {
     child: Child,
+    first: Option<Vec<u8>>,
     frames: mpsc::Receiver<Vec<u8>>,
 }
 impl Drop for Capture {
@@ -118,7 +119,41 @@ impl Capture {
             .map(crate::display::output_index)
             .transpose()?
             .unwrap_or(0);
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+        let monitor = unsafe {
+            factory
+                .EnumAdapters1(0)?
+                .EnumOutputs(index)?
+                .GetDesc()?
+                .Monitor
+        };
+        let source = format!(
+            "gfxcapture=hmonitor={}:max_framerate={}:width={}:height={}:output_fmt=bgra",
+            monitor.0 as usize, m.fps, m.width, m.height
+        );
         let executable = encoder_path()?;
+        // WGC returns the SDR desktop before the monitor's HDR white boost.
+        // Direct RGB input to NVENC is validated for limited-range Rec.709.
+        // Other negotiated matrices and ranges use an explicit conversion.
+        let legacy = format!(
+            "ddagrab=output_idx={index}:framerate={}:output_fmt=bgra",
+            m.fps
+        );
+        for (capture_source, hardware) in [(&source, true), (&source, false), (&legacy, false)] {
+            let mut capture = Self::spawn(m, &executable, capture_source, hardware)?;
+            match capture.frames.recv_timeout(Duration::from_secs(3)) {
+                Ok(frame) => {
+                    capture.first = Some(frame);
+                    return Ok(capture);
+                }
+                Err(_) => continue,
+            }
+        }
+        anyhow::bail!("Windows screen capture could not start H.264 encoding")
+    }
+
+    fn spawn(m: Mode, executable: &std::path::Path, source: &str, hardware: bool) -> Result<Self> {
         let range = if m.csc & 1 == 1 { "pc" } else { "tv" };
         let matrix = if m.csc >> 1 == 1 {
             "bt709"
@@ -126,43 +161,87 @@ impl Capture {
             "smpte170m"
         };
         let mut command = Command::new(executable);
-        command
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("ddagrab=output_idx={index}:framerate={}:output_fmt=bgra", m.fps),
-                "-an",
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            source,
+            "-an",
+            "-r",
+            &m.fps.to_string(),
+        ]);
+        if !hardware || m.csc != 2 {
+            command.args([
                 "-vf",
                 &format!(
-                    "hwdownload,format=bgra,scale={}:{}:flags=fast_bilinear:out_range={range}:out_color_matrix={matrix}",
-                    m.width, m.height
+                    "hwdownload,format=bgra,scale={}:{}:flags=fast_bilinear:out_range={range}:out_color_matrix={matrix}", m.width, m.height
                 ),
                 "-pix_fmt",
                 "yuv420p",
-                "-color_range", range, "-colorspace", matrix,
+            ]);
+        }
+        command.args([
+            "-color_range",
+            range,
+            "-colorspace",
+            matrix,
+            "-color_primaries",
+            matrix,
+            "-color_trc",
+            matrix,
+            "-g",
+            &m.fps.to_string(),
+            "-b:v",
+            &format!("{}k", m.bitrate_kbps),
+            "-maxrate",
+            &format!("{}k", m.bitrate_kbps),
+        ]);
+        if hardware {
+            command.args([
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p2",
+                "-tune",
+                "ull",
+                "-bf",
+                "0",
+                "-delay",
+                "0",
+                "-zerolatency",
+                "1",
+                "-aud",
+                "1",
+                "-rc",
+                "cbr",
+                // The original NVENC configuration disables filler insertion.
+                // Some drivers still emit filler NALs in CBR mode. Exclude them
+                // before encrypting packets and computing their recovery shards.
+                "-bsf:v",
+                "filter_units=remove_types=12",
+                "-bufsize",
+                &format!("{}k", (m.bitrate_kbps / m.fps).max(1)),
+            ]);
+        } else {
+            command.args([
                 "-c:v",
                 "libx264",
                 "-preset",
                 "ultrafast",
                 "-tune",
                 "zerolatency",
-                "-b:v",
+                "-bufsize",
                 &format!("{}k", m.bitrate_kbps),
-                "-maxrate", &format!("{}k", m.bitrate_kbps),
-                "-bufsize", &format!("{}k", m.bitrate_kbps),
-                "-g",
-                &m.fps.to_string(),
                 "-x264-params",
                 "aud=1:repeat-headers=1:scenecut=0",
-                "-f",
-                "h264",
-                "pipe:1",
-            ])
+            ]);
+        }
+        command
+            .args(["-f", "h264", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
         #[cfg(windows)]
@@ -201,7 +280,11 @@ impl Capture {
                 scan = scan.max(buf.len().saturating_sub(4));
             }
         });
-        Ok(Self { child, frames })
+        Ok(Self {
+            child,
+            frames,
+            first: None,
+        })
     }
 }
 
@@ -410,7 +493,12 @@ pub fn stream(
             if let Some(worker) = sound.as_mut() {
                 worker.check()?;
             }
-            match capture.as_ref().unwrap().frames.try_recv() {
+            let capture = capture.as_mut().unwrap();
+            match capture
+                .first
+                .take()
+                .map_or_else(|| capture.frames.try_recv(), Ok)
+            {
                 Ok(frame) => {
                     sender.send(&video, addr, &frame, mode)?;
                     received_frame = Instant::now();
