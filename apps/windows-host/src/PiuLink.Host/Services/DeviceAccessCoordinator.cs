@@ -74,9 +74,21 @@ internal sealed class DeviceAccessCoordinator
         try
         {
             var remote = Normalize(peer.Address);
-            if (!Authority.ConsumeLaunchPermit(permit, owner, Route(remote, local.Address)))
+            var route = Route(remote, local.Address);
+            if (!Authority.BeginLaunchPreparation(permit, owner, route, requestId))
                 throw new AuthenticationException("Device authorization required.");
-            if (!await prepare()) return false;
+            try
+            {
+                if (!await prepare()) return false;
+            }
+            catch (DisplayRecoveryInProgressException) { throw; }
+            catch
+            {
+                Authority.ConsumeLaunchPermit(permit, owner, route);
+                throw;
+            }
+            if (!Authority.ConsumeLaunchPermit(permit, owner, route))
+                throw new AuthenticationException("Device authorization required.");
             if (!await EngineAsync("arm", owner, token, requestId: requestId, address: remote.ToString()))
                 throw new IOException("The streaming engine could not authorize the prepared session.");
             return true;

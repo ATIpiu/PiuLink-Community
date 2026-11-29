@@ -234,6 +234,12 @@ public sealed class DeviceAccessAuthority
     }
 
     public bool ConsumeLaunchPermit(string? token, string streamCertificate, Guid routeId)
+        => CheckLaunchPermit(token, streamCertificate, routeId, null);
+
+    public bool BeginLaunchPreparation(string? token, string streamCertificate, Guid routeId, string requestId)
+        => !string.IsNullOrEmpty(requestId) && CheckLaunchPermit(token, streamCertificate, routeId, requestId);
+
+    private bool CheckLaunchPermit(string? token, string streamCertificate, Guid routeId, string? requestId)
     {
         if (!DeviceProof.IsFingerprint(token)) return false;
         lock (_gate)
@@ -243,7 +249,12 @@ public sealed class DeviceAccessAuthority
                 permit.StreamCertificate != streamCertificate || permit.RouteId != routeId ||
                 (permit.IsPublic && !_publicEnabled)) return false;
 
-            _permits.Remove(token!);
+            if (requestId is null)
+                _permits.Remove(token!);
+            else if (permit.RequestId is null)
+                _permits[token!] = permit with { RequestId = requestId };
+            else if (permit.RequestId != requestId)
+                return false;
             return true;
         }
     }
@@ -306,5 +317,5 @@ public sealed class DeviceAccessAuthority
     private static string RandomToken() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 
     private sealed record Challenge(DeviceAccessChannel Channel, string Nonce, long Issued);
-    private sealed record Permit(string KeyFingerprint, string StreamCertificate, Guid RouteId, bool IsPublic, long Issued);
+    private sealed record Permit(string KeyFingerprint, string StreamCertificate, Guid RouteId, bool IsPublic, long Issued, string? RequestId = null);
 }

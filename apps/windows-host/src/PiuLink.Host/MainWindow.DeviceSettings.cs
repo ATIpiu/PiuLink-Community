@@ -155,6 +155,7 @@ public partial class MainWindow
             {
                 if (!await VerifyDeviceAccessOwnerAsync()) return;
                 await GetDeviceAccess().SetPublicAsync(allowPublic.IsChecked == true, CancellationToken.None);
+                RefreshInviteRoute();
             }
             catch (Exception error) { passwordStatus.Text = "公网直连设置未能保存。"; _ = _log.WriteAsync(error.GetType().Name); }
             finally { allowPublic.IsChecked = _deviceAccess?.PublicEnabled == true; allowPublic.IsEnabled = true; }

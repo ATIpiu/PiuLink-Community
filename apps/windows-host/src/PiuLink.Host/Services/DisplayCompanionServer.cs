@@ -435,7 +435,7 @@ public sealed class DisplayCompanionServer : IDisposable
                             : await ApplyAsync();
                         await WriteResponseAsync(stream, applied ? 200 : 409,
                             applied ? new { status = "ready", requestId = DisplayRequestContext.RequestId.Value,
-                                expiresAt = DateTimeOffset.UtcNow.AddSeconds(45) } : new { error = "stream_active" }, cancellationToken);
+                                expiresAt = DateTimeOffset.UtcNow.AddSeconds(45) } : new { error = "stream_active", retrySamePermit = PrepareAuthorizedDevice is not null }, cancellationToken);
                     }
                     catch (AuthenticationException)
                     {
@@ -451,7 +451,7 @@ public sealed class DisplayCompanionServer : IDisposable
                     }
                     catch (DisplayRecoveryInProgressException)
                     {
-                        await WriteResponseAsync(stream, 409, new { error = "display_recovering" }, cancellationToken);
+                        await WriteResponseAsync(stream, 409, new { error = "display_recovering", retrySamePermit = PrepareAuthorizedDevice is not null }, cancellationToken);
                     }
                     catch (Exception exception) when (exception is not OperationCanceledException)
                     {

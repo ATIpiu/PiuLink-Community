@@ -41,6 +41,9 @@ internal static class DeviceAccessTests
         Require(!File.ReadAllText(state).Contains(Password, StringComparison.Ordinal), "Plaintext password was stored.");
         Require(!authority.ConsumeLaunchPermit(added, Token(), channel.RouteId), "Permit accepted for a different certificate.");
         Require(!authority.ConsumeLaunchPermit(added, channel.StreamCertificate, Guid.NewGuid()), "Permit accepted on another route.");
+        Require(authority.BeginLaunchPreparation(added, channel.StreamCertificate, channel.RouteId, "first"), "First preparation rejected.");
+        Require(!authority.BeginLaunchPreparation(added, channel.StreamCertificate, channel.RouteId, "other"), "Busy permit moved to another request.");
+        Require(authority.BeginLaunchPreparation(added, channel.StreamCertificate, channel.RouteId, "first"), "Recovery retry rejected.");
         Require(authority.ConsumeLaunchPermit(added, channel.StreamCertificate, channel.RouteId), "Permit rejected for its route.");
         Require(!authority.ConsumeLaunchPermit(added, channel.StreamCertificate, channel.RouteId), "Permit accepted twice.");
         Check(Attempt(tablet), DeviceAccessStatus.PasswordRequired);

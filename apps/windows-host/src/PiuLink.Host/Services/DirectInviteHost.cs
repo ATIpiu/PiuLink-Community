@@ -18,7 +18,7 @@ internal static class DirectInviteHost
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public static async Task RunAsync(string owner, HostInvite invite, Func<string, CancellationToken, Task<bool>> approve,
-        Func<string,Task> log, CancellationToken token, Func<bool>? allowDeviceAccess = null)
+        Func<string,Task> log, CancellationToken token, Func<bool>? allowDeviceAccess = null, Action<bool>? registrationChanged = null)
     {
         var running = new List<Task>();
         var seen = new Dictionary<string,long>();
@@ -39,6 +39,7 @@ internal static class DirectInviteHost
                         request.Headers.TryAddWithoutValidation("Prefer", "wait=2");
                         request.Content = JsonContent.Create(new {hostId = invite.HostId, cert});
                         using var response = await HostInvite.DirectoryClient.SendAsync(request,token);
+                        registrationChanged?.Invoke(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent);
                         waited = response.IsSuccessStatusCode && response.Headers.TryGetValues("Preference-Applied", out var applied) && applied.Contains("wait=2");
                         if (response.StatusCode == HttpStatusCode.OK)
                         {
@@ -51,13 +52,17 @@ internal static class DirectInviteHost
                         }
                         else if (response.StatusCode != HttpStatusCode.NoContent) await Task.Delay(2500,token);
                     }
-                    catch (Exception) when (!token.IsCancellationRequested) { await Task.Delay(2500,token); }
+                    catch (Exception) when (!token.IsCancellationRequested)
+                    {
+                        registrationChanged?.Invoke(false);
+                        await Task.Delay(2500,token);
+                    }
                 }
                 if (!waited) await Task.Delay(1400,token);
             }
         }
         catch(OperationCanceledException) when(token.IsCancellationRequested) { }
-        finally { lifetime.Cancel(); await Task.WhenAll(running); }
+        finally { registrationChanged?.Invoke(false); lifetime.Cancel(); await Task.WhenAll(running); }
     }
 
     private static async Task ServeAsync(Pending pending,HostInvite invite,X509Certificate2 identity,

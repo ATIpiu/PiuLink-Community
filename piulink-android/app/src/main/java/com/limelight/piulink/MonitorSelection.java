@@ -834,14 +834,16 @@ public final class MonitorSelection {
                         !DisplayInventoryClient.fetchCached(activity, hostAddress).supportsWindowGathering)
                     throw new java.io.IOException("请更新 Host，以使用集中窗口功能。");
                 int shownWaitReason = 0;
+                String permit = null;
                 for (int attempt = 0; ; attempt++) {
                     if (!isCurrent(activity, selected)) throw new java.io.IOException("Display request cancelled");
                     try {
                         // Resolution and FPS always reach the Android stream. Only a virtual
                         // display accepts a Host-side desktop mode; physical displays keep
                         // their Windows mode even when they are the only active display.
-                        String permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
-                                hostAddress, accessPassword, askOwner);
+                        if (permit == null)
+                            permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
+                                    hostAddress, accessPassword, askOwner);
                         DisplayInventoryClient.select(activity, hostAddress,
                                 display == null ? null : display.deviceId, exclusive,
                                 display != null && display.virtual && exclusive ? width : 0,
@@ -854,6 +856,7 @@ public final class MonitorSelection {
                         }
                         break;
                     } catch (DisplayInventoryClient.StreamActiveException busy) {
+                        if (!busy.retrySamePermit) permit = null;
                         int reason = busy.recovering ? R.string.screen_wait_restore : R.string.screen_wait_active;
                         if (reason != shownWaitReason) {
                             shownWaitReason = reason;

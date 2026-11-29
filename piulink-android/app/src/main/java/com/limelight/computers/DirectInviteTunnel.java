@@ -120,7 +120,7 @@ public final class DirectInviteTunnel {
             .connectTimeout(4, TimeUnit.SECONDS).readTimeout(7, TimeUnit.SECONDS)
             .callTimeout(9, TimeUnit.SECONDS).build();
 
-    private static JSONObject post(String route, HostInvite invite, JSONObject body) throws IOException, JSONException {
+    private static JSONObject post(String route, HostInvite invite, JSONObject body) throws IOException, JSONException, InterruptedException {
         byte[] data = body == null ? new byte[0] : body.toString().getBytes(StandardCharsets.UTF_8);
         Request request = new Request.Builder().url(invite.serviceBase + "v2/" + route)
                 .header("Authorization", "Bearer " + invite.room)
@@ -128,6 +128,12 @@ public final class DirectInviteTunnel {
         for (int attempt = 1; ; attempt++) {
             try {
                 return postOnce(route, request);
+            } catch (FileNotFoundException offline) {
+                // The directory can publish a new room just before its host registers
+                // with v2. Only retry while the original room and host UUID still resolve.
+                if (attempt == 3 || invite.hostKey == null) throw offline;
+                invite.resolve();
+                Thread.sleep(750L * attempt);
             } catch (IOException failure) {
                 if (!HostInvite.isTransient(failure)) throw failure;
                 if (attempt == 3) throw new IOException("P2P " + route + " unavailable after 3 attempts", failure);

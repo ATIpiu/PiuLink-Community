@@ -22,9 +22,11 @@ import java.util.concurrent.ConcurrentHashMap;
 final class DisplayInventoryClient {
     static final class StreamActiveException extends IOException {
         final boolean recovering;
-        StreamActiveException(boolean recovering) {
+        final boolean retrySamePermit;
+        StreamActiveException(boolean recovering, boolean retrySamePermit) {
             super(recovering ? "display_recovering" : "stream_active");
             this.recovering = recovering;
+            this.retrySamePermit = retrySamePermit;
         }
     }
     static final int PORT = 48011;
@@ -402,6 +404,7 @@ final class DisplayInventoryClient {
             int status = connection.getResponseCode();
             if (status == HttpURLConnection.HTTP_CONFLICT) {
                 String reason = "";
+                boolean retrySamePermit = false;
                 try (java.io.InputStream body = connection.getErrorStream()) {
                     if (body != null) {
                         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -409,14 +412,16 @@ final class DisplayInventoryClient {
                         int count;
                         while ((count = body.read(buffer)) != -1 && bytes.size() + count <= 2048)
                             bytes.write(buffer, 0, count);
-                        reason = new JSONObject(bytes.toString("UTF-8")).optString("error");
+                        JSONObject detail = new JSONObject(bytes.toString("UTF-8"));
+                        reason = detail.optString("error");
+                        retrySamePermit = detail.optBoolean("retrySamePermit", false);
                     }
                 } catch (org.json.JSONException ignored) { }
                 if (reason.equals("display_recovery_failed"))
                     throw new IOException("请在电脑 Host 的显示设置中点击“修复桌面布局”，再重新连接。");
                 if (reason.equals("retained_application"))
                     throw new IOException("电脑仍保留原应用。可用原屏幕恢复，或先结束应用再更换屏幕。");
-                throw new StreamActiveException("display_recovering".equals(reason));
+                throw new StreamActiveException("display_recovering".equals(reason), retrySamePermit);
             }
             if (status == HttpURLConnection.HTTP_FORBIDDEN) throw new IOException("Host 拒绝了设备身份，请检查配对记录。");
             if (status == HttpURLConnection.HTTP_UNAVAILABLE) throw new IOException("Host 串流服务暂不可用，请在电脑上检查引擎状态。");

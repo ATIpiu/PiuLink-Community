@@ -11,6 +11,21 @@ public partial class MainWindow
     private CancellationTokenSource? _inviteSession;
     private HostInvite? _publishedInvite;
     private InviteQrWindow? _inviteQrWindow;
+    private bool _inviteAddressRegistered;
+    private bool _invitePunchRegistered;
+
+    private string InviteRouteStatus() => _deviceAccess?.PublicEnabled == false
+        ? "可在同一局域网扫码。跨网使用需在电脑上开启「允许公网直连」。"
+        : _inviteAddressRegistered && _invitePunchRegistered
+            ? "同网优先局域网，跨网自动尝试 P2P 直连。"
+            : "可在同一局域网扫码。正在等待跨网直连服务就绪。";
+
+    private void RefreshInviteRoute()
+    {
+        if (_publishedInvite is null) return;
+        InviteStatus.Text = InviteRouteStatus();
+        if (_inviteQrWindow is { } window) window.RouteStatus.Text = InviteStatus.Text;
+    }
     private TaskCompletionSource<bool>? _punchApproval;
     private WebAccessWindow? _webAccess;
 
@@ -65,6 +80,7 @@ public partial class MainWindow
         }
         if (!ConfirmShareInvite() || session.IsCancellationRequested) return;
         var dialog = new InviteQrWindow(invitation) { Owner = InteractionWindow };
+        dialog.RouteStatus.Text = InviteRouteStatus();
         _inviteQrWindow = dialog;
         using var registration = session.Token.Register(() => Dispatcher.BeginInvoke(new Action(() => { if (dialog.IsVisible) dialog.Close(); })));
         try { if (!session.IsCancellationRequested) dialog.ShowDialog(); }
@@ -120,6 +136,7 @@ public partial class MainWindow
         _inviteSession = session;
         var token = session.Token;
         Task? punch = null;
+        _inviteAddressRegistered = _invitePunchRegistered = false;
 
         StopInviteButton.Visibility = Visibility.Visible;
         InviteButton.IsEnabled = false;
@@ -144,10 +161,12 @@ public partial class MainWindow
                         _publishedInvite = invite;
                         InviteButton.Content = "复制邀请链接";
                         InviteButton.IsEnabled = true;
-                        InviteStatus.Text = "可凭密码连接，也可由你在主机上单次确认。";
+                        RefreshInviteRoute();
                         try { await InvitePublisher.PublishAsync(owner, token, service); }
                         catch (Exception failure) when (!token.IsCancellationRequested)
                         {
+                            _inviteAddressRegistered = false;
+                            RefreshInviteRoute();
                             await _log.WriteAsync("PiuLink public invitation registration unavailable: " + failure.GetType().Name);
                             await Task.Delay(TimeSpan.FromSeconds(30), token);
                             continue;
@@ -155,8 +174,15 @@ public partial class MainWindow
                     }
                     else invite = await InvitePublisher.PublishAsync(owner, token, service);
                     token.ThrowIfCancellationRequested();
+                    _inviteAddressRegistered = true;
                     if(punch == null || punch.IsCompleted)
-                        punch = DirectInviteHost.RunAsync(owner,invite,ApprovePunchAsync,s => _log.WriteAsync(s),token, access is null ? null : () => access.PublicEnabled);
+                        punch = DirectInviteHost.RunAsync(owner,invite,ApprovePunchAsync,s => _log.WriteAsync(s),token,
+                            access is null ? null : () => access.PublicEnabled, ready =>
+                            {
+                                if (session != _inviteSession || token.IsCancellationRequested || ready == _invitePunchRegistered) return;
+                                _invitePunchRegistered = ready;
+                                RefreshInviteRoute();
+                            });
                     if (_publishedInvite != invite)
                     {
                         try { InvitePreferences.Remember(invite.Link); }
@@ -166,6 +192,7 @@ public partial class MainWindow
                     }
                     _publishedInvite = invite;
                     InviteButton.Content = "复制邀请链接";
+                    RefreshInviteRoute();
                     InviteButton.IsEnabled = true;
                 }
                 catch (Exception error) when (!token.IsCancellationRequested)
