@@ -87,7 +87,9 @@ impl Mode {
 }
 
 pub fn encoder_path() -> Result<PathBuf> {
-    let path = match std::env::var_os("PIULINK_FFMPEG") {
+    let path = match std::env::var_os("PIULINK_FFMPEG").filter(|_| {
+        std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--installed"))
+    }) {
         Some(path) => PathBuf::from(path),
         None => std::env::current_exe()?
             .with_file_name("codecs")

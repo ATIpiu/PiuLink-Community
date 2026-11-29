@@ -78,7 +78,14 @@
       <Content Include="$(_WebStage)\%(_EngineWebText.WebPath)" Link="engine\assets\web\%(_EngineWebText.WebPath)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     </ItemGroup>
   </Target>
-  <ItemGroup Condition="'$(PiuLinkEngineDirectory)' == ''">
+  <Target Name="ValidateRustEngine" BeforeTargets="PrepareForBuild" Condition="'$(PiuLinkRustEngineDirectory)' != ''">
+    <Error Condition="'$(PiuLinkEngineDirectory)' != '' Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-stream-host.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-stream-service.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-device-access.required') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/opus.dll')" Text="Provide one complete Rust streaming runtime." />
+  </Target>
+  <ItemGroup Condition="'$(PiuLinkRustEngineDirectory)' != ''">
+    <Content Include="$(PiuLinkRustEngineDirectory)/piulink-stream-host.exe;$(PiuLinkRustEngineDirectory)/piulink-stream-service.exe;$(PiuLinkRustEngineDirectory)/piulink-device-access.required" Link="engine/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(PiuLinkRustEngineDirectory)/codecs/*.dll;$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe" Link="engine/codecs/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(PiuLinkEngineDirectory)' == '' And '$(PiuLinkRustEngineDirectory)' == ''">
     <Content Include="..\..\installers\manifests\sunshine-windows-x64.json"
              Link="third_party\sunshine\manifest.json"
              CopyToOutputDirectory="PreserveNewest"

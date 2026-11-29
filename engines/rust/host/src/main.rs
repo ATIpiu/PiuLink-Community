@@ -41,7 +41,6 @@ use std::{
     env,
     io::{self, BufRead, Read, Write},
     net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
-    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -58,12 +57,11 @@ struct Host {
     name: String,
     port: u16,
     connections: AtomicUsize,
-    bind: IpAddr,
     gate: Option<admin::Gate>,
 }
 
 impl Host {
-    fn server_info(&self, paired: bool) -> String {
+    fn server_info(&self, paired: bool, local: IpAddr) -> String {
         let busy = self.sessions.busy();
         format!(
             concat!(
@@ -79,7 +77,7 @@ impl Host {
             escape(&self.identity.id),
             self.port - 5,
             self.port,
-            self.bind,u8::from(self.gate.is_some()),u8::from(paired),
+            local,u8::from(self.gate.is_some()),u8::from(paired),
             if busy { session::desktop_id() } else { 0 },
             if busy {
                 "SUNSHINE_SERVER_BUSY"
@@ -93,6 +91,7 @@ impl Host {
         &self,
         stream: &mut (impl Read + Write),
         ip: IpAddr,
+        local: IpAddr,
         owner: Option<&[u8]>,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -127,7 +126,7 @@ impl Host {
         let (code, body) = match path {
             "/serverinfo" => (
                 200,
-                self.server_info(authenticated && q.contains_key("uniqueid")),
+                self.server_info(authenticated && q.contains_key("uniqueid"), local),
             ),
             "/pair" if self.gate.is_some() => (403, "<paired>0</paired>".into()),
             "/pair" if !authenticated => match self.enrollment.handle(&self.identity, ip, &q) {
@@ -168,7 +167,7 @@ impl Host {
                         200,
                         format!(
                             "<sessionUrl0>rtspenc://{}</sessionUrl0><gamesession>1</gamesession>",
-                            std::net::SocketAddr::new(self.bind, port)
+                            std::net::SocketAddr::new(local, port)
                         ),
                     ),
                     Some(Ok(_)) => (503, "<gamesession>0</gamesession>".into()),
@@ -192,10 +191,11 @@ impl Host {
 
     fn serve(&self, mut socket: TcpStream, secure: bool) -> Result<()> {
         let ip = socket.peer_addr()?.ip();
+        let local = socket.local_addr()?.ip();
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         if !secure {
-            return self.request(&mut socket, ip, None);
+            return self.request(&mut socket, ip, local, None);
         }
         let (tls, paired) = self.identity.tls()?;
         let mut conn = ServerConnection::new(tls)?;
@@ -211,7 +211,7 @@ impl Host {
         ensure!(paired.contains(peer), "client certificate is not paired");
         let owner = peer.as_ref().to_vec();
         let mut tls_stream = StreamOwned::new(conn, socket);
-        self.request(&mut tls_stream, ip, Some(&owner))?;
+        self.request(&mut tls_stream, ip, local, Some(&owner))?;
         tls_stream.conn.send_close_notify();
         tls_stream.flush()?;
         Ok(())
@@ -244,31 +244,60 @@ fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
-    ensure!(
-        args.len() == 4,
-        "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME"
-    );
-    let port = args[2].parse::<u16>()?;
-    ensure!(port > 5 && port < u16::MAX, "invalid base port");
-    let bind = env::var("PIULINK_BIND_ADDRESS")
-        .unwrap_or_else(|_| "127.0.0.1".into())
-        .parse::<IpAddr>()?;
-    ensure!(
-        !bind.is_unspecified() && !bind.is_multicast(),
-        "select a specific local interface address"
-    );
-    let gated = !bind.is_loopback()
-        || env::current_exe()?
-            .with_file_name("piulink-device-access.required")
-            .try_exists()?;
+    let installed = args.len() == 2 && args[1] == "--installed";
+    let (profile, port, name, bind, gated) = if installed {
+        let profile = std::path::PathBuf::from(
+            env::var_os("LOCALAPPDATA").context("missing Windows user profile")?,
+        )
+        .join("PiuLink")
+        .join("RustHost");
+        ensure!(
+            profile.join("state.json").is_file()
+                && env::current_exe()?
+                    .with_file_name("piulink-device-access.required")
+                    .is_file(),
+            "installed Host requires migrated identity and access control"
+        );
+        (
+            profile,
+            47989,
+            env::var("COMPUTERNAME")?,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            true,
+        )
+    } else {
+        ensure!(
+            args.len() == 4,
+            "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME or --installed"
+        );
+        let port = args[2].parse::<u16>()?;
+        ensure!(port > 5 && port <= u16::MAX - 21, "invalid base port");
+        let bind = env::var("PIULINK_BIND_ADDRESS")
+            .unwrap_or_else(|_| "127.0.0.1".into())
+            .parse::<IpAddr>()?;
+        ensure!(
+            !bind.is_unspecified() && !bind.is_multicast(),
+            "select a specific local interface address"
+        );
+        let gated = !bind.is_loopback()
+            || env::current_exe()?
+                .with_file_name("piulink-device-access.required")
+                .try_exists()?;
+        (
+            std::path::PathBuf::from(&args[1]),
+            port,
+            args[3].clone(),
+            bind,
+            gated,
+        )
+    };
     let host = Arc::new(Host {
-        identity: Identity::open(Path::new(&args[1]))?,
+        identity: Identity::open(&profile)?,
         enrollment: Enrollment::default(),
         sessions: session::Sessions::new(bind, port)?,
-        name: args[3].clone(),
+        name,
         port,
         connections: AtomicUsize::new(0),
-        bind,
         gate: gated.then(admin::Gate::default),
     });
     let http = TcpListener::bind((bind, port))?;

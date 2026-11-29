@@ -3,6 +3,7 @@ name = "piulink-stream-host"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "piulink-stream-host"
 
 [dependencies]
 aes-gcm = "0.10"
@@ -28,4 +29,4 @@ zeroize = { version = "1", features = ["derive"] }
 base64ct = { version = "1", features = ["alloc"] }
 cbc = "0.1.2"
 windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse","Win32_Graphics_Dxgi_Common","Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant", "Win32_System_Threading", "Win32_Security", "Win32_System_LibraryLoader"] }
-windows-sys = { version = "0.61", features = ["Win32_System_Threading","Win32_Graphics_Gdi","Win32_Devices_DeviceAndDriverInstallation","Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Services","Win32_System_RemoteDesktop","Win32_System_Environment","Win32_System_JobObjects","Win32_Security","Win32_System_Threading","Win32_Graphics_Gdi","Win32_Devices_DeviceAndDriverInstallation","Win32_System_Registry"] }

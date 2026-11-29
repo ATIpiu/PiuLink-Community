@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RustHost,
+    [string]$RustService,
     [Parameter(Mandatory)][string]$Ffmpeg,
     [Parameter(Mandatory)][string]$Dumpbin,
     [Parameter(Mandatory)][string]$Destination
@@ -11,6 +12,9 @@ $dump = (Resolve-Path -LiteralPath $Dumpbin).Path
 if (Test-Path -LiteralPath $Destination) { throw 'Select a new staging directory.' }
 $codecDir = New-Item -ItemType Directory -Path (Join-Path $Destination 'codecs')
 Copy-Item -LiteralPath $RustHost -Destination (Join-Path $Destination 'piulink-stream-host.exe')
+if ($RustService) {
+    Copy-Item -LiteralPath $RustService -Destination (Join-Path $Destination 'piulink-stream-service.exe')
+}
 New-Item -ItemType File -Path (Join-Path $Destination 'piulink-device-access.required') | Out-Null
 $pending = [Collections.Generic.Queue[string]]::new()
 $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)

@@ -31,12 +31,15 @@
       <Output TaskParameter="Result" PropertyName="HostVersion" />
     </XmlPeek>
     <PropertyGroup>
+      <RustEngine>0</RustEngine>
+      <RustEngine Condition="'$(PiuLinkRustEngineDirectory)' != ''">1</RustEngine>
       <EmbeddedEngine>0</EmbeddedEngine>
-      <EmbeddedEngine Condition="'$(PiuLinkEngineDirectory)' != ''">1</EmbeddedEngine>
+      <EmbeddedEngine Condition="'$(PiuLinkEngineDirectory)' != '' Or '$(RustEngine)' == '1'">1</EmbeddedEngine>
       <ShareEnabled>0</ShareEnabled>
       <ShareEnabled Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != '' Or '$(PiuLinkPrebuiltShareDirectory)' != ''">1</ShareEnabled>
       <EnginePublishArgument Condition="'$(PiuLinkEngineDirectory)' != ''">-p:PiuLinkEngineDirectory=&quot;$(PiuLinkEngineDirectory)&quot;</EnginePublishArgument>
-      <DefineConstants>PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);MicrophoneLayoutTest=$(MicrophoneLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone)</DefineConstants>
+      <EnginePublishArgument Condition="'$(RustEngine)' == '1'">-p:PiuLinkRustEngineDirectory=&quot;$(PiuLinkRustEngineDirectory)&quot;</EnginePublishArgument>
+      <DefineConstants>RustEngine=$(RustEngine);PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);MicrophoneLayoutTest=$(MicrophoneLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone)</DefineConstants>
       <LayoutArgument Condition="'$(MicrophoneLayoutTest)' == '1'">-LayoutTest</LayoutArgument>
     </PropertyGroup>
     <RemoveDir Directories="$(PublishDirectory)" />

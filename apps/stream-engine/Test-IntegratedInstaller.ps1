@@ -37,6 +37,11 @@ $files = @()
 while ($record = $view.Fetch()) { $files += ($record.StringData(1) -split '\|')[-1] }
 $view.Close()
 $requiredFiles = @('PiuLink.Engine.exe', 'PiuLink.Engine.Service.exe', 'dxgi-info.exe', 'piulink-engine.json', 'PiuLink.ShareTarget.exe', 'PiuLink.Share.msix', 'Register-ShareTarget.ps1')
+$rust = 'piulink-stream-service.exe' -in $files
+if ($rust) {
+    if (@($files | Where-Object { $_ -in @('PiuLink.Engine.exe','PiuLink.Engine.Service.exe','piulink_nvenc_rate.dll') }).Count) { throw 'Mixed Rust and Sunshine engine payloads.' }
+    $requiredFiles = @('piulink-stream-host.exe','piulink-stream-service.exe','ffmpeg.exe','opus.dll','piulink-device-access.required','PiuLink.ShareTarget.exe','PiuLink.Share.msix','Register-ShareTarget.ps1')
+}
 if ($RequireCli) { $requiredFiles += @('piulink-host.exe', 'piulink-host.dll', 'piulink-host.deps.json', 'piulink-host.runtimeconfig.json') }
 if ($driverFree -and ($LayoutOnly -or ($files -match '\.(sys|cat|inf)$'))) {
     throw 'A driver-free installer must not contain drivers or use the layout-only mode.'
@@ -52,7 +57,9 @@ $view = $database.OpenView('SELECT `Name`, `DisplayName` FROM `ServiceInstall`')
 $view.Execute()
 $found = $false
 while ($record = $view.Fetch()) {
-    if ($record.StringData(1) -eq 'SunshineService' -and $record.StringData(2) -eq 'PiuLink Streaming Engine') { $found = $true }
+    if ($rust -and $record.StringData(1) -eq 'SunshineService') { throw 'Unexpected Sunshine service in Rust package.' }
+    if ($rust -and $record.StringData(1) -eq 'PiuLinkRustStream' -and $record.StringData(2) -eq 'PiuLink Rust Streaming Service') { $found = $true }
+    if (!$rust -and $record.StringData(1) -eq 'SunshineService'  -and $record.StringData(2) -eq 'PiuLink Streaming Engine') { $found = $true }
 }
 $view.Close()
 if (!$found) { throw 'Integrated engine service registration is missing.' }
