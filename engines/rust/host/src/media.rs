@@ -31,6 +31,7 @@ pub struct Mode {
     rate: crate::frame_rate::FrameRate,
     packet: usize,
     min_fec: u32,
+    reference_limit: u32,
     csc: u32,
     bitrate_kbps: u32,
     link_kbps: u32,
@@ -94,6 +95,7 @@ impl Mode {
             csc: offer.colorspace.try_into()?,
             packet: offer.packet_size.try_into()?,
             min_fec: offer.fec_min.try_into()?,
+            reference_limit: offer.refs.try_into()?,
         };
         ensure!(
             (64..=3840).contains(&m.width)
@@ -423,6 +425,12 @@ impl Capture {
                 "-bufsize",
                 &format!("{}k", (m.bitrate_kbps / m.fps).max(1)),
             ]);
+            // NVENC's per-picture prediction count and its decoded picture
+            // buffer are separate. A client with a one-picture DPB needs both.
+            command.args(["-refs", "1"]);
+            if m.reference_limit != 0 {
+                command.args(["-dpb_size", &m.reference_limit.to_string()]);
+            }
             // The NVENC defaults disable filler. Some drivers emit filler
             // NALs in CBR mode; remove only the codec's filler type.
             match m.codec {
@@ -445,6 +453,9 @@ impl Capture {
                 "-bufsize",
                 &format!("{}k", m.bitrate_kbps),
             ]);
+            if m.reference_limit != 0 {
+                command.args(["-refs", &m.reference_limit.to_string()]);
+            }
             command.args(match m.codec {
                 Codec::Avc => ["-x264-params", "aud=1:repeat-headers=1:scenecut=0"],
                 Codec::Hevc => [
@@ -915,6 +926,36 @@ pub fn stream(
 mod tests {
     use super::*;
     const SDP: &str = "a=x-nv-audio.surround.channelMask:3\r\na=x-nv-audio.surround.AudioQuality:0\r\na=x-nv-video[0].maxNumReferenceFrames:1\r\na=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:8000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
+    #[test]
+    #[ignore = "requires a Windows desktop, NVENC and FFmpeg with trace_headers"]
+    fn h264_sequence_respects_announced_reference_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("desktop.h264");
+        for limit in [1, 3] {
+            let sdp = SDP.replace("maxNumReferenceFrames:1", &format!("maxNumReferenceFrames:{limit}"));
+            let mode = Mode::from_sdp(&sdp, None, None).unwrap();
+            let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None).unwrap();
+            assert!(capture.hardware);
+            std::fs::write(&sample, capture.first.take().unwrap().data).unwrap();
+            drop(capture);
+            let result = Command::new(encoder_path().unwrap())
+                .args(["-hide_banner", "-f", "h264", "-i"]).arg(&sample)
+                .args(["-c:v", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"])
+                .output().unwrap();
+            assert!(result.status.success());
+            let log = String::from_utf8_lossy(&result.stderr);
+            for field in ["max_num_ref_frames", "max_dec_frame_buffering"] {
+                let mut observed = log.lines()
+                    .filter(|line| line.split_whitespace().any(|word| word == field))
+                    .map(|line| line.split_whitespace().last().unwrap().parse::<u32>().unwrap());
+                let first = observed.next().expect("missing H.264 header field");
+                assert_eq!(first, limit);
+                assert!(observed.all(|value| value == first));
+                println!("H264_REFERENCE_LIMIT {limit} {field} {first}");
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires an HDR desktop on output 0, NVENC AV1 and the installed capture helper"]
     fn native_av1_sequence_header_carries_negotiated_sdr_colors() {

@@ -6,7 +6,7 @@
 
 对 Community 的 `apps/stream-engine/upstream.json` 固定的 Sunshine `14ffa6fdaa53f7b51512be2b3d24f3939695403c` 应用 18 个项目补丁，并在固定的 Simple-Web-Server 子模块上应用 2 个依赖补丁。该配方标记为 `2026.516.143833-piulink.20`。此前实际安装的套件 0.2.182 中的清单标记为 `piulink.21-device-access`，记录的 Rust 修订为 `f27fe66`。其额外二进制改动与该配方之间尚待逐项核对。
 
-已找回 `.21-device-access` Windows 最终链接产物和构建脚本。其 EXE 与原套件的 SHA-256 均为 `087d47de1038e37c8c730ed459dfe7d076e2058b1d702b80f1ab7343aef82a30`，配套 Rust DLL 为 `228054e8f51aa75b569548787838073c2b4b54168eabfe8b111f43e471d96d32`。最终链接替换了设备访问相关的 `nvhttp.cpp` 和 `confighttp.cpp` 对象，其他对象沿用前序构建。十九组差分共 1,159 项，1,114 项一致；另有 3 项普通音质声道映射和 42 项鼠标在显示器边缘的落点按验证结果修正。原行为来自该本地构建所留的源码或随套件交付的 DLL。分块布局和发包节奏比较直接调用原套件 DLL。下面的 1,250 个函数仍是公开 .20 源码清单的口径。
+已找回 `.21-device-access` Windows 最终链接产物和构建脚本。其 EXE 与原套件的 SHA-256 均为 `087d47de1038e37c8c730ed459dfe7d076e2058b1d702b80f1ab7343aef82a30`，配套 Rust DLL 为 `228054e8f51aa75b569548787838073c2b4b54168eabfe8b111f43e471d96d32`。最终链接替换了设备访问相关的 `nvhttp.cpp` 和 `confighttp.cpp` 对象，其他对象沿用前序构建。二十组差分共 1,161 项，1,116 项一致；另有 3 项普通音质声道映射和 42 项鼠标在显示器边缘的落点按验证结果修正。原行为来自该本地构建所留的源码或随套件交付的 DLL。分块布局和发包节奏比较直接调用原套件 DLL。下面的 1,250 个函数仍是公开 .20 源码清单的口径。
 
 | 核对项 | 已盘点 | 当前证据 |
 | --- | ---: | --- |
@@ -22,6 +22,7 @@
 | 比较边界 | 回放结果 | 复现入口 |
 | --- | ---: | --- |
 | HDR 桌面到 SDR 的亮度与色度着色器 | 64/64，完整 NV12 帧共 397,440 字节一致 | [desktop-sdr](desktop-sdr/README.md) |
+| H.264 客户端参考帧限制 | 2/2，原 NVENC 配置与真实 Rust Host 输出的序列头一致 | [announce](announce/README.md) |
 | 会话内查询和更改编码分辨率、帧率 | 15/15 项请求结果及操作后的有效编码规格一致，另测编码器失败后保留原画面 | [live-capture](live-capture/README.md) |
 | Windows 会话内切换物理采集屏 | 12 项原实现响应回放；另测失败后的画面和指针位置 | [live-capture](live-capture/README.md) |
 | Windows 多屏绝对鼠标和黑边定位 | 112/154 与原版一致，42 个边界修正已核对 | [absolute-pointer](absolute-pointer/README.md) |
