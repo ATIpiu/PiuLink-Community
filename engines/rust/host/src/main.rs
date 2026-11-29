@@ -1,12 +1,24 @@
 #[path = "../../integration/wire/app_id.rs"]
 mod app_id;
+mod audio;
+#[path = "../../integration/wire/audio_sender.rs"]
+mod audio_sender;
 mod enrollment;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;
 mod identity;
+mod input;
+#[path = "../../integration/wire/input_batch.rs"]
+mod input_batch;
+#[path = "../../integration/wire/keyboard.rs"]
+mod keyboard;
 mod media;
+#[path = "../../integration/wire/media_crypto.rs"]
+mod media_crypto;
 #[path = "../../integration/sunshine/pairing.rs"]
 mod pairing;
+#[path = "../../integration/wire/recovery.rs"]
+mod recovery;
 #[path = "../../integration/wire/rtsp_record.rs"]
 mod rtsp_record;
 mod session;
@@ -16,6 +28,8 @@ mod video_cipher;
 mod video_header;
 #[path = "../../integration/wire/video_sender.rs"]
 mod video_sender;
+#[path = "../../integration/sunshine/wasapi.rs"]
+mod wasapi;
 
 use anyhow::{ensure, Context, Result};
 use enrollment::{Enrollment, Query};

@@ -85,7 +85,7 @@ impl Sessions {
         thread::Builder::new()
             .name("piulink-session".into())
             .spawn(move || {
-                let result = transport.run(listener, &key, &worker_stop);
+                let result = transport.run(listener, &key, key_id as u32, &worker_stop);
                 if let Err(e) = result {
                     eprintln!("Session ended: {e}");
                 }
@@ -135,7 +135,13 @@ impl Transport {
             id: uuid::Uuid::new_v4().simple().to_string(),
         })
     }
-    fn run(self, listener: TcpListener, key: &[u8; 16], stop: &AtomicBool) -> Result<()> {
+    fn run(
+        self,
+        listener: TcpListener,
+        key: &[u8; 16],
+        key_id: u32,
+        stop: &AtomicBool,
+    ) -> Result<()> {
         listener.set_nonblocking(true)?;
         let until = Instant::now() + Duration::from_secs(35);
         let mut incoming = 0;
@@ -192,7 +198,7 @@ impl Transport {
                 "OPTIONS" => 200,
                 "DESCRIBE" => {
                     described = true;
-                    payload="a=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:3\r\na=x-ss-general.encryptionRequested:3\r\na=fmtp:97 surround-params=21101\r\n";
+                    payload="a=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\na=fmtp:97 surround-params=21101\r\n";
                     200
                 }
                 "SETUP" if described => {
@@ -255,6 +261,8 @@ impl Transport {
             drop(socket);
             if play {
                 return media::stream(
+                    self.audio,
+                    key_id,
                     self.control,
                     self.video,
                     self.connect,
@@ -317,7 +325,7 @@ mod tests {
             scope.spawn(|| {
                 Transport::new()
                     .unwrap()
-                    .run(listener, &key, &stop)
+                    .run(listener, &key, 0, &stop)
                     .unwrap()
             });
             let result = std::panic::catch_unwind(|| {

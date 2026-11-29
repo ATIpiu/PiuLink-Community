@@ -25,6 +25,7 @@ pub struct Mode {
     fps: u32,
     packet: usize,
     csc: u32,
+    audio_ms: u32,
 }
 impl Mode {
     pub fn from_sdp(s: &str) -> Result<Self> {
@@ -43,19 +44,25 @@ impl Mode {
             "only AVC is available"
         );
         ensure!(
-            field("x-ss-general.encryptionEnabled")? & 3 == 3,
-            "encrypted control and video required"
+            field("x-ss-general.encryptionEnabled")? & 7 == 7,
+            "encrypted control, video and audio required"
+        );
+        ensure!(
+            field("x-nv-audio.surround.numChannels")? == 2,
+            "only stereo audio is available"
         );
         let m = Self {
             width: field("x-nv-video[0].clientViewportWd")?,
             height: field("x-nv-video[0].clientViewportHt")?,
             fps: field("x-nv-video[0].maxFPS")?,
+            audio_ms: field("x-nv-aqos.packetDuration")?,
             csc: field("x-nv-video[0].encoderCscMode")?,
             packet: field("x-nv-video[0].packetSize")? as usize,
         };
         ensure!(
             (64..=3840).contains(&m.width)
                 && (64..=2160).contains(&m.height)
+                && matches!(m.audio_ms, 5 | 10)
                 && m.csc <= 3
                 && m.width % 2 == 0
                 && m.height % 2 == 0
@@ -245,6 +252,8 @@ impl Sender {
 }
 
 pub fn stream(
+    audio: UdpSocket,
+    key_id: u32,
     control: UdpSocket,
     video: UdpSocket,
     connect: u32,
@@ -263,7 +272,10 @@ pub fn stream(
     )
     .map_err(|e| anyhow::anyhow!("ENet initialization: {e:?}"))?;
     let mut capture = None;
+    let mut audio_socket = Some(audio);
+    let mut sound = None;
     let mut peer_id = None;
+    let mut input = crate::input::SessionInput::default();
     let mut dest = None;
     let mut last = Instant::now();
     let mut received_frame = Instant::now();
@@ -281,6 +293,9 @@ pub fn stream(
                 }
                 Event::Connect { peer, .. } => peer.disconnect_now(0),
                 Event::Disconnect { peer, .. } if Some(peer.id()) == peer_id => return Ok(()),
+                Event::Receive { peer, packet, .. } if Some(peer.id()) == peer_id => {
+                    input.receive(key, packet.data())?;
+                }
                 _ => {}
             }
         }
@@ -297,7 +312,18 @@ pub fn stream(
         if let (Some(_), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
                 capture = Some(Capture::start(mode)?);
+                sound = Some(crate::audio::Worker::start(
+                    audio_socket.take().context("missing audio socket")?,
+                    addr.ip(),
+                    ping,
+                    key,
+                    key_id,
+                    mode.audio_ms,
+                )?);
                 received_frame = Instant::now();
+            }
+            if let Some(worker) = sound.as_mut() {
+                worker.check()?;
             }
             match capture.as_ref().unwrap().frames.try_recv() {
                 Ok(frame) => {
@@ -319,7 +345,7 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    const SDP: &str = "a=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:3\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
+    const SDP: &str = "a=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
     #[test]
     fn accepts_encrypted_avc_and_rejects_unsupported_offers() {
         let mode = Mode::from_sdp(SDP).unwrap();
@@ -328,7 +354,7 @@ mod tests {
             (1280, 720, 30, 1024)
         );
         for (from, to) in [
-            ("Enabled:3", "Enabled:1"),
+            ("Enabled:7", "Enabled:3"),
             ("Format:0", "Format:1"),
             ("Wd:1280", "Wd:1279"),
             ("Size:1024", "Size:16"),

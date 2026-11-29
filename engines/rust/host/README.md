@@ -4,7 +4,7 @@
 
 ## 编译与启动
 
-在仓库根目录打开 PowerShell。视频测试需要支持 ddagrab 与 libx264 的 Windows FFmpeg 程序。构建需要 Rust stable 和 Visual Studio C++ x64 构建工具。
+在仓库根目录打开 PowerShell。视频测试需要支持 ddagrab 与 libx264 的 Windows FFmpeg 程序，同一目录还需要发行包内的 opus.dll。构建需要 Rust stable 和 Visual Studio C++ x64 构建工具。
 
 ```powershell
 cargo test --locked --manifest-path engines/rust/host/Cargo.toml
@@ -41,4 +41,10 @@ Windows 原生客户端通过了新 PIN 配对，错误 PIN 未产生配对记�
 
 七个加密 RTSP 请求均返回 200。Rust Host 用 48 个加密视频包发送了 1280×720 H.264 首帧。副屏上的安装版客户端窗口中心像素依次为 #000000、#FFFFFF、#000000、#FFFFFF，与主屏源画面一致。断开后 Rust Host 回到空闲，测试脚本恢复了 SunshineService。
 
-实测 Rust Host 的 SHA-256 为 `6565ffa84906259e1dc19d0c3cd17393a10c07d1c15af52aec756e1094668592`，安装版接收端为 `aedcff9ce7ba8e15c9384b60700b79a6e7f971adbc0ce9f44db245c70902877a`。独立入口的音频、输入、FEC 修复、HDR 桌面灰阶准确性、局域网接入和日常套件集成仍待验证。
+实测 Rust Host 的 SHA-256 为 `6565ffa84906259e1dc19d0c3cd17393a10c07d1c15af52aec756e1094668592`，安装版接收端为 `aedcff9ce7ba8e15c9384b60700b79a6e7f971adbc0ce9f44db245c70902877a`。该轮覆盖视频首帧。
+
+### 系统声音与输入
+
+独立 Host 使用 WASAPI 采集默认播放设备的混音，编码为 48 kHz 双声道 Opus，并发送加密音频和每四个数据包对应的两个修复包。Windows 安装版接收端分别协商了 5 ms 和 10 ms 分包。源桌面先在左声道播放 719 Hz，再在右声道播放 1193 Hz，两次均在接收端解码后的 PCM 中按顺序检测出相应频率和声道。接收端使用 SDL 的文件输出，避免同机测试将接收端的播放声音再采入 Host。实际丢包、设备热切换与多声道仍待实测。
+
+加密控制通道现在校验输入消息、过滤重复序号，并在会话结束时释放仍按住的键和鼠标按钮。对安装版接收端窗口投递 F15 按下和抬起，两次状态变化均到达 Windows。上述音频和键盘验证使用候选端口，测试期间安装版 Sunshine 服务在运行。鼠标、手柄、局域网接入和套件卸载替代仍需独立验收。

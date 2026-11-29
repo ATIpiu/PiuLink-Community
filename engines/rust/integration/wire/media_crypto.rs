@@ -9,7 +9,7 @@ use aes_gcm::{
 use std::{ptr, slice};
 
 /// The outer four bytes count only the following sequence, tag and ciphertext.
-fn control(key: &[u8], host: bool, encrypt: bool, seq: u32, wire: &mut [u8]) -> bool {
+pub(crate) fn control(key: &[u8], host: bool, encrypt: bool, seq: u32, wire: &mut [u8]) -> bool {
     if !(28..=65539).contains(&wire.len()) {
         return false;
     }
