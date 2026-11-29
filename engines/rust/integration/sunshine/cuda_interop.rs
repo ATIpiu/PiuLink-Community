@@ -343,6 +343,49 @@ pub unsafe extern "C" fn pl_cuda_prepare(
     0
 }
 
+// Returns a borrowed texture; the session cleanup unregisters its NVENC handle
+// before Interop releases the CUDA allocation.
+#[no_mangle]
+pub unsafe extern "C" fn pl_cuda_bind_input(
+    owner: Option<&mut Interop>,
+    session: &super::nv_input::NvSession,
+    width: u32,
+    height: u32,
+    format: u32,
+    texture: &mut Handle,
+    registered: &mut Handle,
+) -> i32 {
+    if !registered.is_null() {
+        return INVALID;
+    }
+    *texture = ptr::null_mut();
+    let Some(owner) = owner else {
+        return INVALID;
+    };
+    let mut view = View::default();
+    let status = pl_cuda_prepare(Some(owner), width, height, &mut view);
+    if status != 0 {
+        return status;
+    }
+    let input = super::nv_input::Input::Cuda {
+        address: view.address,
+        pitch: view.pitch,
+    };
+    match session.bind(input, width, height, format) {
+        Ok(handle) => {
+            *texture = view.texture;
+            *registered = handle;
+            0
+        }
+        Err(status) => {
+            if owner.current(|o| o.release_surface()).is_err() {
+                owner.unusable = true;
+            }
+            status
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pl_cuda_copy(owner: Option<&mut Interop>) -> i32 {
     let Some(owner) = owner else {

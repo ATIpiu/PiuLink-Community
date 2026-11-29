@@ -29,29 +29,31 @@ def integrate(src: Path):
     end = code.index("\n  };", begin)
     code = code[:begin] + """    const ID3D11DevicePtr d3d_device;
     PlCudaInterop *interop = nullptr;
-    PlCudaSurface surface {};
+    ID3D11Texture2D *input_texture = nullptr;
 """ + code[end:]
     code = code.replace("  // lib includes\n  #include <ffnvcodec/dynlink_cuda.h>\n\n", "")
     header.write_text(code.replace('#include "nvenc_d3d11.h"',
                                    '#include "nvenc_d3d11.h"\n  #include "cuda_interop.h"'))
+    shutil.copyfile(here / "nv_input.h", target / "nv_input.h")
     shutil.copyfile(here / "cuda_interop.h", target / "cuda_interop.h")
     shutil.copyfile(here / "cuda_encoder.inc", target / "nvenc_d3d11_on_cuda.cpp")
 
     unit = src / "nvenc/nvenc_d3d11_native.cpp"
-    code = unit.read_text().replace("namespace nvenc {", """extern "C" HRESULT pl_nv_input_texture(void *, uint32_t, uint32_t, DXGI_FORMAT, void **);
-
-namespace nvenc {""", 1)
-    begin = code.index("      D3D11_TEXTURE2D_DESC desc")
-    end = code.index("\n    }", begin)
-    unit.write_text(code[:begin] + """      void *texture = nullptr;
-      const HRESULT status = pl_nv_input_texture(d3d_device.GetInterfacePtr(), encoder_params.width,
-          encoder_params.height, dxgi_format_from_nvenc_format(encoder_params.buffer_format), &texture);
-      if (FAILED(status)) {
-        BOOST_LOG(error) << "Rust NVENC input texture creation failed: " << util::hex(status).to_string_view();
-        return false;
-      }
-      d3d_input_texture.Attach(static_cast<ID3D11Texture2D *>(texture));
-      BOOST_LOG(debug) << "Rust NVENC input texture created";""" + code[end:])
+    code = unit.read_text().replace('#include "nvenc_utils.h"', '#include "nvenc_utils.h"\n  #include "nv_input.h"')
+    begin = code.index("    if (!d3d_input_texture)")
+    end = code.index("    return true;", begin) + len("    return true;")
+    unit.write_text(code[:begin] + """    if (registered_input_buffer) return true;
+    const PlNvSession session {encoder, nvenc->nvEncRegisterResource};
+    ID3D11Texture2D *texture = nullptr;
+    const auto status = pl_nv_bind_d3d11(&session, d3d_device.GetInterfacePtr(), d3d_input_texture.GetInterfacePtr(),
+        encoder_params.width, encoder_params.height, dxgi_format_from_nvenc_format(encoder_params.buffer_format),
+        encoder_params.buffer_format, &texture, &registered_input_buffer);
+    if (status) {
+      BOOST_LOG(error) << "NvEnc: D3D11 input registration failed: " << status;
+      return false;
+    }
+    d3d_input_texture.Attach(texture);
+    return true;""" + code[end:])
     unit = src / "nvenc/nvenc_base.cpp"
     code = unit.read_text().replace("namespace nvenc {", """extern "C" int pl_nv_supports_codec(void *, const GUID *, PNVENCGETENCODEGUIDCOUNT, PNVENCGETENCODEGUIDS, bool *);
 

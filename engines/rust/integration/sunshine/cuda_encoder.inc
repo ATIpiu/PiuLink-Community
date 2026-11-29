@@ -1,4 +1,5 @@
 #include "nvenc_d3d11_on_cuda.h"
+#include "nv_input.h"
 
 namespace nvenc {
   nvenc_d3d11_on_cuda::nvenc_d3d11_on_cuda(ID3D11Device *input):
@@ -11,7 +12,7 @@ namespace nvenc {
   }
 
   ID3D11Texture2D *nvenc_d3d11_on_cuda::get_input_texture() {
-    return surface.texture;
+    return input_texture;
   }
 
   bool nvenc_d3d11_on_cuda::init_library() {
@@ -28,25 +29,11 @@ namespace nvenc {
   bool nvenc_d3d11_on_cuda::create_and_register_input_buffer() {
     if (encoder_params.buffer_format != NV_ENC_BUFFER_FORMAT_YUV444_10BIT) return false;
     if (registered_input_buffer) return true;
-    const auto status = pl_cuda_prepare(interop, encoder_params.width, encoder_params.height, &surface);
-    if (status) {
-      BOOST_LOG(error) << "NvEnc: CUDA input surface setup failed: " << status;
-      return false;
-    }
-    NV_ENC_REGISTER_RESOURCE reg {NV_ENC_REGISTER_RESOURCE_VER};
-    reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
-    reg.width = encoder_params.width;
-    reg.height = encoder_params.height;
-    reg.pitch = surface.pitch;
-    reg.resourceToRegister = reinterpret_cast<void *>(surface.address);
-    reg.bufferFormat = encoder_params.buffer_format;
-    reg.bufferUsage = NV_ENC_INPUT_IMAGE;
-    if (nvenc_failed(nvenc->nvEncRegisterResource(encoder, &reg))) {
-      BOOST_LOG(error) << "NvEnc: CUDA input registration failed: " << last_nvenc_error_string;
-      return false;
-    }
-    registered_input_buffer = reg.registeredResource;
-    return true;
+    const PlNvSession session {encoder, nvenc->nvEncRegisterResource};
+    const auto status = pl_cuda_bind_input(interop, &session, encoder_params.width, encoder_params.height,
+        encoder_params.buffer_format, &input_texture, &registered_input_buffer);
+    if (status) BOOST_LOG(error) << "NvEnc: CUDA input registration failed: " << status;
+    return status == 0;
   }
 
   bool nvenc_d3d11_on_cuda::synchronize_input_buffer() {

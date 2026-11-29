@@ -66,6 +66,33 @@ def run(source, toolchain, engine, result):
             raise ValueError(f"{name}: decoded sample error {max_error}")
         print(f"{name}: HEVC {w}x{h} 4:4:4 10-bit, 6 frames, max sample error {max_error}/1023")
 
+    for name, w, h in (("first.h264", 640, 360), ("resized.h264", 854, 480), ("p010.hevc", 854, 480), ("restored.h264", 640, 360)):
+        verify_native(result / name, w, h)
+
+
+def verify_native(path, w, h):
+    ten_bit = path.suffix == ".hevc"
+    codec, fmt = ("hevc", "yuv420p10le") if ten_bit else ("h264", "yuv420p")
+    stream, = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", path]))["streams"]
+    if (stream["codec_name"], stream["pix_fmt"], stream["width"], stream["height"]) != (codec, fmt, w, h):
+        raise ValueError(f"{path.name}: wrong format or dimensions")
+    raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-f", "rawvideo", "-pix_fmt", fmt, "-"])
+    samples = memoryview(raw).cast("H" if ten_bit else "B")
+    area = w * h
+    stride = area * 3 // 2
+    if len(samples) != stride * 6:
+        raise ValueError(f"{path.name}: unexpected frame count")
+    peak = 0
+    for f in range(6):
+        start = f * stride
+        for offset, size, value in ((0, area, 44 + f*13), (area, area//4, 88 + f*5), (area+area//4, area//4, 178 - f*7)):
+            plane = samples[start + offset : start + offset + size]
+            expected = value * 4 + 1 if ten_bit else value
+            peak = max(peak, abs(min(plane)-expected), abs(max(plane)-expected))
+    if peak > (8 if ten_bit else 2):
+        raise ValueError(f"{path.name}: pixel error {peak}")
+    print(f"{path.name}: {fmt} {w}x{h}, 6 frames, max sample error {peak}")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
