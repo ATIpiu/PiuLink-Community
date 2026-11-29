@@ -124,9 +124,49 @@ pub fn encoder_path() -> Result<PathBuf> {
     Ok(path)
 }
 
+#[derive(Clone)]
+enum DesktopSource {
+    GraphicsCapture(String),
+    Duplication(String),
+    // The GDI desktop uses physical coordinates relative to the primary monitor.
+    // It supplies an SDR image even when DWM composites this output in scRGB.
+    Gdi([u16; 32]),
+}
+
+impl DesktopSource {
+    fn input(&self, command: &mut Command, mode: Mode) -> Result<()> {
+        match self {
+            Self::GraphicsCapture(filter) | Self::Duplication(filter) => {
+                command.args(["-f", "lavfi", "-i", filter]);
+            }
+            Self::Gdi(name) => {
+                let display =
+                    crate::display::current_mode(name).context("capture output disappeared")?;
+                let origin = unsafe { display.Anonymous1.Anonymous2.dmPosition };
+
+                command.args([
+                    "-f",
+                    "gdigrab",
+                    "-framerate",
+                    &mode.rate.to_string(),
+                    "-offset_x",
+                    &origin.x.to_string(),
+                    "-offset_y",
+                    &origin.y.to_string(),
+                    "-video_size",
+                    &format!("{}x{}", display.dmPelsWidth, display.dmPelsHeight),
+                    "-i",
+                    "desktop",
+                ]);
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Capture {
     child: Child,
-    source: String,
+    source: DesktopSource,
     hardware: bool,
     first: Option<EncodedFrame>,
     clock: Option<(Duration, Instant)>,
@@ -151,32 +191,53 @@ impl Capture {
             .map(crate::display::output_index)
             .transpose()?
             .unwrap_or(0);
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
-        let monitor = unsafe {
-            factory
-                .EnumAdapters1(0)?
-                .EnumOutputs(index)?
-                .GetDesc()?
-                .Monitor
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::{
+            Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, CreateDXGIFactory1, IDXGIFactory1,
+            IDXGIOutput6,
         };
-        let source = format!(
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+        let output = unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)? };
+        let desc = unsafe { output.GetDesc()? };
+        let primary = DesktopSource::GraphicsCapture(format!(
             "gfxcapture=hmonitor={}:max_framerate={}:width={}:height={}:resize_mode=scale_aspect:output_fmt=bgra",
-            monitor.0 as usize, m.rate, m.width, m.height
-        );
-        let executable = encoder_path()?;
-        // WGC returns the SDR desktop before the monitor's HDR white boost.
-        // Direct RGB input to NVENC is validated for limited-range Rec.709.
-        // Other negotiated matrices and ranges use an explicit conversion.
-        let legacy = format!(
-            "ddagrab=output_idx={index}:framerate={}:output_fmt=bgra",
-            m.rate
-        );
-        for (capture_source, hardware) in [(&source, true), (&source, false), (&legacy, false)] {
+            desc.Monitor.0 as usize, m.rate, m.width, m.height
+        ));
+        // Desktop Duplication in BGRA clips boosted scRGB whites before an encoder
+        // can recover them. Use the SDR desktop rendition on HDR or unknown outputs.
+        let space = output
+            .cast::<IDXGIOutput6>()
+            .and_then(|output6| unsafe { output6.GetDesc1() })
+            .ok()
+            .map(|d| d.ColorSpace);
+        let fallback = match space {
+            Some(space) if space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => {
+                DesktopSource::Duplication(format!(
+                    "ddagrab=output_idx={index}:framerate={}:output_fmt=bgra",
+                    m.rate
+                ))
+            }
+            _ => DesktopSource::Gdi(desc.DeviceName),
+        };
+        Self::try_sources(m, &encoder_path()?, &primary, &fallback)
+    }
+
+    fn try_sources(
+        m: Mode,
+        executable: &std::path::Path,
+        primary: &DesktopSource,
+        fallback: &DesktopSource,
+    ) -> Result<Self> {
+        for (capture_source, hardware) in [
+            (primary, true),
+            (primary, false),
+            (fallback, true),
+            (fallback, false),
+        ] {
             if m.codec == Codec::Av1 && !hardware {
                 continue;
             }
-            let mut capture = Self::spawn(m, &executable, capture_source, hardware)?;
+            let mut capture = Self::spawn(m, executable, capture_source, hardware)?;
             match capture.frames.recv_timeout(Duration::from_secs(3)) {
                 Ok(frame) => {
                     capture.first = Some(frame);
@@ -191,7 +252,12 @@ impl Capture {
         )
     }
 
-    fn spawn(m: Mode, executable: &std::path::Path, source: &str, hardware: bool) -> Result<Self> {
+    fn spawn(
+        m: Mode,
+        executable: &std::path::Path,
+        source: &DesktopSource,
+        hardware: bool,
+    ) -> Result<Self> {
         // Both encoders currently consume an 8-bit SDR surface.
         let color = crate::colorspace::Colorspace::from_client(m.csc as i32, 0, false);
         let metadata = color.codec();
@@ -202,30 +268,25 @@ impl Capture {
             "smpte170m"
         };
         let mut command = Command::new(executable);
+        command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        source.input(&mut command, m)?;
         command.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-f",
-            "lavfi",
-            "-i",
-            source,
             "-an",
             "-fps_mode",
             "passthrough",
             "-enc_time_base",
             "1:90000",
         ]);
-        if !hardware || m.csc != 2 {
-            command.args([
-                "-vf",
-                &format!(
-                    "hwdownload,format=bgra,scale={}:{}:flags=fast_bilinear:out_range={range}:out_color_matrix={matrix}", m.width, m.height
-                ),
-                "-pix_fmt",
-                "yuv420p",
-            ]);
+        if !matches!(source, DesktopSource::GraphicsCapture(_)) || !hardware || m.csc != 2 {
+            let download = match source {
+                DesktopSource::Gdi(_) => "",
+                _ => "hwdownload,format=bgra,",
+            };
+            let filter = format!(
+                "{download}scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format=yuv420p,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                w=m.width, h=m.height
+            );
+            command.args(["-vf", &filter, "-pix_fmt", "yuv420p"]);
         }
         command.args([
             "-color_range",
@@ -757,7 +818,7 @@ mod tests {
         let exe = encoder_path().unwrap();
         for hardware in [true, false] {
             let capture = Capture::spawn(mode, &exe,
-                "gfxcapture=monitor_idx=0:width=1280:height=720:resize_mode=scale_aspect:output_fmt=bgra",
+                &DesktopSource::GraphicsCapture("gfxcapture=monitor_idx=0:width=1280:height=720:resize_mode=scale_aspect:output_fmt=bgra".into()),
                 hardware).unwrap();
             let first = capture.frames.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(first.key && mode.codec.random_access(&first.data));
@@ -795,6 +856,71 @@ mod tests {
             assert!(frames.contains("1280x720"));
             assert_eq!(frames.lines().filter(|s| s.starts_with("0,")).count(), 2);
         }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop, AV1 NVENC and the shipped codecs"]
+    fn av1_recovers_from_unavailable_graphics_capture_at_the_negotiated_size() {
+        use std::io::Write;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        let output = unsafe {
+            factory
+                .EnumAdapters1(0)
+                .unwrap()
+                .EnumOutputs(0)
+                .unwrap()
+                .GetDesc()
+        }
+        .unwrap();
+        let mode = Mode::from_sdp(
+            &SDP.replace("Format:0", "Format:2")
+                .replace("ViewportHt:720", "ViewportHt:800"),
+            None,
+            None,
+        )
+        .unwrap();
+        let exe = encoder_path().unwrap();
+        let mut capture = Capture::try_sources(
+            mode,
+            &exe,
+            &DesktopSource::GraphicsCapture("unavailable_capture_filter".into()),
+            &DesktopSource::Gdi(output.DeviceName),
+        )
+        .unwrap();
+        assert!(matches!(capture.source, DesktopSource::Gdi(_)) && capture.hardware);
+        let first = capture.first.take().unwrap();
+        assert!(first.key);
+        let mut decoder = Command::new(exe)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "obu",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-f",
+                "framemd5",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        decoder
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&first.data)
+            .unwrap();
+        let result = decoder.wait_with_output().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("1280x800"));
     }
 
     #[test]

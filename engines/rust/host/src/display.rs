@@ -94,26 +94,26 @@ fn device(parent: *const u16, index: u32, flags: u32) -> Option<DISPLAY_DEVICEW>
     (unsafe { EnumDisplayDevicesW(parent, index, &mut info, flags) } != 0).then_some(info)
 }
 
+// EnumDisplaySettingsW always reports physical pixels, including for a
+// DPI-unaware service worker. DXGI DesktopCoordinates can be virtualized.
+pub fn current_mode(name: &[u16; 32]) -> Option<DEVMODEW> {
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    (unsafe { EnumDisplaySettingsW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0)
+        .then_some(mode)
+}
+
 pub fn active_displays() -> Vec<Value> {
     let mut result = Vec::new();
     for adapter in (0..).map_while(|i| device(null(), i, 0)) {
         if adapter.StateFlags & DISPLAY_DEVICE_ACTIVE == 0 {
             continue;
         }
-        let mut mode = DEVMODEW {
-            dmSize: size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        if unsafe {
-            EnumDisplaySettingsW(
-                adapter.DeviceName.as_ptr(),
-                ENUM_CURRENT_SETTINGS,
-                &mut mode,
-            )
-        } == 0
-        {
+        let Some(mode) = current_mode(&adapter.DeviceName) else {
             continue;
-        }
+        };
         let origin = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
         for monitor in (0..).map_while(|i| device(adapter.DeviceName.as_ptr(), i, 1)) {
             if monitor.StateFlags & DISPLAY_DEVICE_ACTIVE == 0 {
