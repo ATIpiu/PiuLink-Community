@@ -162,6 +162,7 @@ static async Task TestArtifactHashVerification()
 static async Task TestSunshineOverview()
 {
     var requestCount = 0;
+    var inventoryCapability = "";
     using var httpClient = new HttpClient(new FakeHttpHandler((request, _) =>
     {
         var requestNumber = Interlocked.Increment(ref requestCount);
@@ -176,7 +177,7 @@ static async Task TestSunshineOverview()
             "/api/apps" => "{\"apps\":[{\"name\":\"Desktop\"},{\"name\":\"Steam\"}]}",
             "/api/clients/list" => "{\"named_certs\":[{\"name\":\"Tablet\"}]}",
             "/serverinfo" => "<root status_code=\"200\"><currentgame>881448767</currentgame><state>SUNSHINE_SERVER_BUSY</state></root>",
-            "/api/piulink/state" => "{\"currentApplicationId\":881448767,\"activeStreams\":0,\"displays\":[]}",
+            "/api/piulink/state" => "{\"currentApplicationId\":881448767,\"activeStreams\":0,\"displays\":[]" + inventoryCapability + "}",
             _ => throw new InvalidOperationException("Unexpected Sunshine API path.")
         };
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
@@ -194,6 +195,14 @@ static async Task TestSunshineOverview()
     AssertEqual(881448767, overview.CurrentApplicationId);
     AssertEqual(0, overview.ActiveStreamCount);
     AssertEqual(true, overview.HasRetainedApplication);
+    AssertEqual(false, overview.LiveDisplayInventory);
+    foreach (var (value, expected) in new[] { ("true", true), ("false", false), ("\"true\"", false) })
+    {
+        inventoryCapability = ",\"liveDisplayInventory\":" + value;
+        var advertised = await client.GetOverviewAsync("admin", "secret");
+        AssertEqual(expected, advertised.LiveDisplayInventory);
+        AssertEqual(true, advertised.HasRetainedApplication);
+    }
 }
 
 static async Task TestSunshineReadFailures()

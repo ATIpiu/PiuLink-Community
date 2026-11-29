@@ -269,7 +269,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
                 (
                     200,
                     json!({"activeStreams":u8::from(playing),"currentApplicationId":if busy{crate::session::desktop_id()}else{0},
-                    "perSessionCaptureOutput":true,"displays":crate::display::active_displays()}),
+                    "perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
                 )
             }
             Some("/api/config") => (

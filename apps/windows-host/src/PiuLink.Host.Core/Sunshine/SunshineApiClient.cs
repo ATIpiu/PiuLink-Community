@@ -16,6 +16,7 @@ public sealed record SunshineOverview(
     public bool HasCurrentApplication => CurrentApplicationId != 0;
     public bool HasActiveStreams => ActiveStreamCount != 0; // Unknown fails closed.
     public bool HasRetainedApplication => HasCurrentApplication && !HasActiveStreams;
+    public bool LiveDisplayInventory { get; init; }
 }
 
 public sealed record SunshineDisplayPreparation(SunshineDisplayState State, int ActiveStreams,
@@ -131,7 +132,11 @@ public sealed class SunshineApiClient : IDisposable
             CountArray(apps.RootElement, "apps", "applications"),
             CountArray(clients.RootElement, "named_certs", "clients", "paired_clients"),
             currentApplicationId,
-            state.RootElement.GetProperty("activeStreams").GetInt32());
+            state.RootElement.GetProperty("activeStreams").GetInt32())
+        {
+            LiveDisplayInventory = state.RootElement.TryGetProperty("liveDisplayInventory", out var live) &&
+                                   live.ValueKind == JsonValueKind.True
+        };
     }
 
     public sealed record PairedDevice(string Id, string Name);

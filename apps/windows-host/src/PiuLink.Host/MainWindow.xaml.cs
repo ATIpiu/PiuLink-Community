@@ -2056,9 +2056,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task LoadDisplaySettingsAsync()
+    private async Task<bool> LoadDisplaySettingsAsync()
     {
-        if (_remoteDisplaySettingsBusy) return;
+        if (_remoteDisplaySettingsBusy) return false;
         var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
         if (credential is null || !_sunshineAuthenticated)
         {
@@ -2080,7 +2080,7 @@ public partial class MainWindow : Window
             LocalizeProperty(VddStatusText, TextBlock.TextProperty);
             LocalizeProperty(VddStatusDetail, TextBlock.TextProperty);
             LocalizeProperty(DisplayApplyStatusText, TextBlock.TextProperty);
-            return;
+            return false;
         }
 
         _sunshineCredential = credential;
@@ -2199,6 +2199,7 @@ public partial class MainWindow : Window
             if (_pendingDisplaySettings is null) DisplayApplyStatusText.Text = string.Empty;
             await _log.WriteAsync(
                 $"Display inventory loaded. Total={state.Displays.Count}; Physical={physicalCount}; Virtual={virtualDisplays.Length}; Exclusive={state.ExclusiveDisplay}");
+            return true;
         }
         catch (Exception exception)
         {
@@ -2210,6 +2211,7 @@ public partial class MainWindow : Window
             DisplayApplyStatusText.Text = "PiuLink could not read Sunshine display settings.";
             DisplayApplyStatusText.Foreground = ResourceBrush("ErrorBrush");
             await _log.WriteAsync($"Sunshine display inventory failed: {DescribeExceptionForLog(exception)}");
+            return false;
         }
         finally
         {
@@ -2310,7 +2312,12 @@ public partial class MainWindow : Window
                 if (_pendingDisplayInventoryRefresh)
                 {
                     VddStatusText.Text = "Virtual display refresh queued";
-                    VddStatusDetail.Text = "The current stream is protected. Sunshine will refresh its display list after disconnect.";
+                    VddStatusDetail.Text = overview.ActiveStreamCount switch
+                    {
+                        > 0 => "The current stream is protected. Sunshine will refresh its display list after disconnect.",
+                        0 => "Display refresh is waiting for the retained application to close.",
+                        _ => "Display refresh is waiting for the engine to report its session state."
+                    };
                 }
 
                 return;
@@ -2318,7 +2325,7 @@ public partial class MainWindow : Window
 
             if (_pendingDisplayInventoryRefresh)
             {
-                await RefreshSunshineDisplayInventoryAsync(credential);
+                await RefreshSunshineDisplayInventoryAsync(credential, overview);
             }
 
             if (_pendingDisplaySettings is not null && !DisplayRecoveryJournal.Pending)
@@ -2348,7 +2355,7 @@ public partial class MainWindow : Window
         HostPreferences.PendingDisplayInventoryRefresh = true;
     }
 
-    private async Task RefreshSunshineDisplayInventoryAsync(SunshineDeviceCredential credential)
+    private async Task RefreshSunshineDisplayInventoryAsync(SunshineDeviceCredential credential, SunshineOverview overview)
     {
         if (_displayInventoryRefreshAttempted || !_pendingDisplayInventoryRefresh)
         {
@@ -2370,18 +2377,26 @@ public partial class MainWindow : Window
             _displayInventoryRefreshAttempted = true;
             _displaySettingsBusy = true;
             VddStatusText.Text = "Refreshing Sunshine display list…";
-            VddStatusDetail.Text = "The virtual display is active in Windows. Sunshine is restarting once to detect it.";
-            DisplayApplyStatusText.Text = "Refreshing Sunshine so it can detect the virtual display…";
+            VddStatusDetail.Text = overview.LiveDisplayInventory
+                ? "Reading the current Windows display list…"
+                : "The virtual display is active in Windows. Sunshine is restarting once to detect it.";
+            DisplayApplyStatusText.Text = VddStatusDetail.Text;
             DisplayApplyStatusText.Foreground = ResourceBrush("PrimaryBrush");
             UpdateDisplayControls();
 
             try
             {
-                await _sunshineApi.RestartAsync(credential.Username, credential.Secret);
-                var overview = await GetSunshineOverviewWithRetryAsync(credential);
-                RenderSunshineOverview(overview);
+                if (!overview.LiveDisplayInventory)
+                {
+                    await _sunshineApi.RestartAsync(credential.Username, credential.Secret);
+                    RenderSunshineOverview(await GetSunshineOverviewWithRetryAsync(credential));
+                }
                 _displaySettingsBusy = false;
-                await LoadDisplaySettingsAsync();
+                if (!await LoadDisplaySettingsAsync())
+                {
+                    _displayInventoryRefreshAttempted = false;
+                    return;
+                }
                 _pendingDisplayInventoryRefresh = false;
                 HostPreferences.PendingDisplayInventoryRefresh = false;
 
