@@ -17,12 +17,18 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.6'
+          cache-dependency-path: packages/direct-tunnel/go.sum
       - name: Prepare universal Qt and Rust targets
         run: |
           rustup target add x86_64-apple-darwin aarch64-apple-darwin
           python3 -m venv "$RUNNER_TEMP/aqt"
           "$RUNNER_TEMP/aqt/bin/pip" install --quiet aqtinstall==3.3.0
           "$RUNNER_TEMP/aqt/bin/aqt" install-qt mac desktop 6.7.3 clang_64 -O "$RUNNER_TEMP/qt"
+          # This optional SQL plugin requires Mimer SQL, which the client does not use.
+          rm -f "$RUNNER_TEMP/qt/6.7.3/macos/plugins/sqldrivers/libqsqlmimer.dylib"
           echo "$RUNNER_TEMP/qt/6.7.3/macos/bin" >> "$GITHUB_PATH"
       - name: Build both app bundles with the native receiver
         shell: pwsh
