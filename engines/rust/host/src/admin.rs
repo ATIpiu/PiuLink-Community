@@ -269,7 +269,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
                 (
                     200,
                     json!({"activeStreams":u8::from(playing),"currentApplicationId":current_app.unwrap_or(0),
-                    "perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
+                    "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
                 )
             }
             Some("/api/config") => (
@@ -320,6 +320,23 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
     let gate = host.gate.as_ref().context("device access is unavailable")?;
     if req.path == Some("/api/piulink/prepared") {
         let owner = digest(obj["owner"].as_str().context("missing owner")?)?;
+        if matches!(obj["action"].as_str(), Some("video-size" | "resize-video")) {
+            let id = get("requestId")?;
+            let number = |key: &str| -> Result<u32> {
+                Ok(match obj.get(key) {
+                    None => 0,
+                    Some(value) => value.as_u64().context("invalid video mode field")?.try_into()?,
+                })
+            };
+            let (width, height, fps) = host.sessions.with_live_capture(id, &owner, |live| {
+                if obj["action"] == "resize-video" {
+                    live.resize(number("width")?, number("height")?, number("fps")?)
+                } else {
+                    live.video_size()
+                }
+            })?;
+            return Ok((200, json!({"status":true,"width":width,"height":height,"fps":fps})));
+        }
         if obj["action"] == "capture" {
             let id = get("requestId")?;
             let output = get("output")?;
@@ -327,7 +344,10 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
                 obj["ready"] == true && id.len() == 36 && !output.is_empty() && output.len() <= 64,
                 "invalid capture request"
             );
-            host.sessions.switch_capture(id, &owner, output)?;
+            host.sessions.with_live_capture(id, &owner, |live| {
+                crate::display::output_index(output)?;
+                live.select(output)
+            })?;
         } else {
             gate.prepare(&obj, || host.sessions.display_busy(&owner))?;
         }

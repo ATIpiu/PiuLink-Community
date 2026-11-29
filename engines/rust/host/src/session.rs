@@ -291,7 +291,12 @@ impl Sessions {
         }
         true
     }
-    pub fn switch_capture(&self, id: &str, owner: &[u8; 32], output: &str) -> Result<()> {
+    pub fn with_live_capture<T>(
+        &self,
+        id: &str,
+        owner: &[u8; 32],
+        action: impl FnOnce(&crate::media::LiveCapture) -> Result<T>,
+    ) -> Result<T> {
         use sha2::{Digest, Sha256};
         let active_capture = || {
             self.registry.lock().unwrap().active.as_ref()
@@ -305,13 +310,12 @@ impl Sessions {
                 .map(|active| active.live.clone())
         };
         let live = active_capture().context("no matching active display session")?;
-        crate::display::output_index(output)?;
-        live.select(output)?;
+        let result = action(&live)?;
         ensure!(
             active_capture().is_some_and(|current| Arc::ptr_eq(&current, &live)),
             "display session ended"
         );
-        Ok(())
+        Ok(result)
     }
 
     pub fn display_busy(&self, owner: &[u8; 32]) -> bool {

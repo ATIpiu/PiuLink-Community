@@ -6,7 +6,7 @@
 
 对 Community 的 `apps/stream-engine/upstream.json` 固定的 Sunshine `14ffa6fdaa53f7b51512be2b3d24f3939695403c` 应用 18 个项目补丁，并在固定的 Simple-Web-Server 子模块上应用 2 个依赖补丁。该配方标记为 `2026.516.143833-piulink.20`。此前实际安装的套件 0.2.182 中的清单标记为 `piulink.21-device-access`，记录的 Rust 修订为 `f27fe66`。其额外二进制改动与该配方之间尚待逐项核对。
 
-已找回 `.21-device-access` Windows 最终链接产物和构建脚本。其 EXE 与原套件的 SHA-256 均为 `087d47de1038e37c8c730ed459dfe7d076e2058b1d702b80f1ab7343aef82a30`，配套 Rust DLL 为 `228054e8f51aa75b569548787838073c2b4b54168eabfe8b111f43e471d96d32`。最终链接替换了设备访问相关的 `nvhttp.cpp` 和 `confighttp.cpp` 对象，其他对象沿用前序构建。十八组差分共 1,144 项，1,099 项一致；另有 3 项普通音质声道映射和 42 项鼠标在显示器边缘的落点按验证结果修正。原行为来自该本地构建所留的源码或随套件交付的 DLL。分块布局和发包节奏比较直接调用原套件 DLL。下面的 1,250 个函数仍是公开 .20 源码清单的口径。
+已找回 `.21-device-access` Windows 最终链接产物和构建脚本。其 EXE 与原套件的 SHA-256 均为 `087d47de1038e37c8c730ed459dfe7d076e2058b1d702b80f1ab7343aef82a30`，配套 Rust DLL 为 `228054e8f51aa75b569548787838073c2b4b54168eabfe8b111f43e471d96d32`。最终链接替换了设备访问相关的 `nvhttp.cpp` 和 `confighttp.cpp` 对象，其他对象沿用前序构建。十九组差分共 1,159 项，1,114 项一致；另有 3 项普通音质声道映射和 42 项鼠标在显示器边缘的落点按验证结果修正。原行为来自该本地构建所留的源码或随套件交付的 DLL。分块布局和发包节奏比较直接调用原套件 DLL。下面的 1,250 个函数仍是公开 .20 源码清单的口径。
 
 | 核对项 | 已盘点 | 当前证据 |
 | --- | ---: | --- |
@@ -22,6 +22,7 @@
 | 比较边界 | 回放结果 | 复现入口 |
 | --- | ---: | --- |
 | HDR 桌面到 SDR 的亮度与色度着色器 | 64/64，完整 NV12 帧共 397,440 字节一致 | [desktop-sdr](desktop-sdr/README.md) |
+| 会话内查询和更改编码分辨率、帧率 | 15/15 项请求结果及操作后的有效编码规格一致，另测编码器失败后保留原画面 | [live-capture](live-capture/README.md) |
 | Windows 会话内切换物理采集屏 | 12 项原实现响应回放；另测失败后的画面和指针位置 | [live-capture](live-capture/README.md) |
 | Windows 多屏绝对鼠标和黑边定位 | 112/154 与原版一致，42 个边界修正已核对 | [absolute-pointer](absolute-pointer/README.md) |
 | 颜色协商、编码标记和转换系数 | 96/96 | [colorspace](colorspace/README.md) |
@@ -79,7 +80,7 @@ Windows 本机升级至开发套件 0.2.185.14（Host 0.2.193）后保留了七�
 | HEVC、AV1、HDR、色度格式 | `video.cpp`、`video_colorspace.cpp`、Windows 着色器 | 候选 Host 已通过 Windows 客户端 AVC、HEVC、AV1 SDR 实播。0.2.185.3 使用 AVC。HDR、4:4:4 及不同显示设备仍需验证。 |
 | 音频布局 | `audio.cpp`、`platform/windows/audio.cpp` | 支持 2、6、8 声道、普通及高音质和自定义映射。已测 RTSP、WASAPI 与 Opus 多流。已验证全局音频开关、默认输出切换及切回，已验证物理与虚拟端点选择策略及逐声道传输，物理环绕扬声器仍待核对。 |
 | 输入回传 | `input.cpp`、`platform/windows/input.cpp` | 已有键盘、鼠标、滚轮和文字输入处理。绝对鼠标已验证副屏定位、黑边和不同 DPI。原生触摸、笔、控制器及反馈仍需对应实现和设备验证。 |
-| 运行中调整 | `stream.cpp`、`video.cpp`、`live_capture.h` 及 PiuLink 补丁 | Windows 活跃会话可切换物理采集屏，并从新编码器发送关键帧。运行中更改输出视频分辨率、帧率和码率仍需对应验证。 |
+| 运行中调整 | `stream.cpp`、`video.cpp`、`live_capture.h` 及 PiuLink 补丁 | Windows 活跃会话可切换物理采集屏，并从新编码器发送关键帧。可在原会话内调整编码分辨率和帧率。运行中更改码率仍需对应验证。 |
 | 网络和设备差异 | `network.cpp`、`upnp.cpp`、`src/nvenc`、`platform/windows` | 本机物理屏上通过的 IPv4、单显卡和单会话路径只覆盖原功能的一部分。其他网卡、GPU 和多用户场景仍需逐项核对。 |
 
 生成清单时，在安装了 `tree-sitter==0.25.2`、`tree-sitter-cpp==0.23.4` 和 `tree-sitter-c==0.24.1` 的 Python 环境运行 `python index.py <已应用补丁的源码目录> <新的输出目录>`。CSV 中的函数定义是人工审查的起点。单凭行数差、函数名或路径匹配无法得出剩余移植百分比。

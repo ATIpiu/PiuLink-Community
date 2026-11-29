@@ -745,7 +745,7 @@ pub fn stream(
     connect: u32,
     ping: &[u8],
     key: &[u8; 16],
-    mode: Mode,
+    mut mode: Mode,
     output: Option<&str>,
     capture_method: Option<&str>,
     live: Arc<LiveCapture>,
@@ -849,11 +849,12 @@ pub fn stream(
             }
             let capture = capture.as_mut().unwrap();
             if let Ok(change) = changes.try_recv() {
-                change.apply(|mut next, target| {
+                change.apply(|mut next, target, next_mode| {
                     ensure!(!stop.load(Ordering::Acquire), "session ended");
                     let keyframe = next.first.take().context("missing switch keyframe")?;
                     let captured = next.presentation_time(keyframe.pts);
-                    sender.send(&video, addr, &keyframe, captured, mode)?;
+                    sender.send(&video, addr, &keyframe, captured, next_mode)?;
+                    mode = next_mode;
                     refresh = Refresh::default();
                     *capture = next;
                     input.select_target(target)?;

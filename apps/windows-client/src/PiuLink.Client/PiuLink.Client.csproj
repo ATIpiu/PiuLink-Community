@@ -10,12 +10,12 @@
     <RootNamespace>PiuLink.Client</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\..\..\windows-host\src\PiuLink.Host\Assets\PiuLink.ico</ApplicationIcon>
-    <Version>0.2.71</Version>
+    <Version>0.2.72</Version>
     <Authors>Ryan</Authors>
     <Company>ATIPiu Labs</Company>
     <Product>PiuLink Client</Product>
     <PiuLinkNativeEngineDirectory Condition="'$(PiuLinkNativeEngineDirectory)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\artifacts\windows-engine\PiuLink-Native-0.1.0-x64</PiuLinkNativeEngineDirectory>
-    <PiuLinkQtEngineDirectory Condition="'$(PiuLinkQtEngineDirectory)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\artifacts\windows-engine\PiuLink-Client-6.1.0-piulink.12-x64</PiuLinkQtEngineDirectory>
+    <PiuLinkQtEngineDirectory Condition="'$(PiuLinkQtEngineDirectory)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\artifacts\windows-engine\PiuLink-Client-6.1.0-piulink.13-x64</PiuLinkQtEngineDirectory>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../../windows-host/src/PiuLink.Host/Services/SingleInstanceService.cs" Link="Services/SingleInstanceService.cs" />

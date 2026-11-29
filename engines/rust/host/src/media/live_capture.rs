@@ -4,8 +4,9 @@ use anyhow::{ensure, Context, Result};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 struct Opened {
-    output: String,
+    output: Option<String>,
     mode: Mode,
     method: Option<String>,
 }
@@ -13,10 +14,12 @@ struct Opened {
 pub(crate) struct LiveCapture {
     opened: Mutex<Option<Opened>>,
     changes: mpsc::SyncSender<Change>,
+    changing: Mutex<()>,
 }
 
 pub(crate) struct Change {
     next: Capture,
+    mode: Mode,
     target: PointerTarget,
     deadline: Instant,
     cancelled: Arc<Mutex<bool>>,
@@ -30,6 +33,7 @@ impl LiveCapture {
             Arc::new(Self {
                 opened: Mutex::new(None),
                 changes,
+                changing: Mutex::new(()),
             }),
             receive,
         )
@@ -37,28 +41,70 @@ impl LiveCapture {
 
     pub(super) fn initialized(&self, output: Option<&str>, mode: Mode, method: Option<&str>) {
         *self.opened.lock().unwrap() = Some(Opened {
-            output: output.unwrap_or_default().to_owned(),
+            output: output.map(str::to_owned),
             mode,
             method: method.map(str::to_owned),
         });
     }
 
-    pub fn select(&self, output: &str) -> Result<()> {
-        let mut opened = self
-            .opened
+    fn current(&self) -> Result<Opened> {
+        self.opened
+            .lock()
+            .unwrap()
+            .clone()
+            .context("capture has not produced a frame")
+    }
+
+    pub fn video_size(&self) -> Result<(u32, u32, u32)> {
+        let mode = self.current()?.mode;
+        Ok((mode.width, mode.height, mode.fps))
+    }
+
+    pub fn resize(&self, width: u32, height: u32, fps: u32) -> Result<(u32, u32, u32)> {
+        ensure!(
+            (320..=8192).contains(&width)
+                && width % 2 == 0
+                && (240..=8192).contains(&height)
+                && height % 2 == 0
+                && (fps == 0 || (15..=240).contains(&fps)),
+            "invalid encoder dimensions or frame rate"
+        );
+        let _change = self
+            .changing
             .try_lock()
             .map_err(|_| anyhow::anyhow!("capture change in progress"))?;
-        let opened = opened
-            .as_mut()
-            .context("capture has not produced a frame")?;
-        if opened.output == output {
+        let mut opened = self.current()?;
+        let mode = &mut opened.mode;
+        if mode.width != width || mode.height != height || (fps != 0 && mode.fps != fps) {
+            mode.width = width;
+            mode.height = height;
+            if fps != 0 && fps != mode.fps {
+                mode.fps = fps;
+                mode.rate = crate::frame_rate::FrameRate::negotiated(fps, 0);
+            }
+            self.replace(opened, Duration::from_secs(5))?;
+        }
+        self.video_size()
+    }
+
+    pub fn select(&self, output: &str) -> Result<()> {
+        let _change = self
+            .changing
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("capture change in progress"))?;
+        let mut opened = self.current()?;
+        if opened.output.as_deref() == Some(output) {
             return Ok(());
         }
-        let deadline = Instant::now() + Duration::from_secs(4);
-        // Prepare on the management thread while the media thread continues sending the old desktop.
+        opened.output = Some(output.to_owned());
+        self.replace(opened, Duration::from_secs(4))
+    }
+
+    fn replace(&self, opened: Opened, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
         let (next, target) = Capture::start(
             opened.mode,
-            Some(output),
+            opened.output.as_deref(),
             opened.method.as_deref(),
             Some(deadline),
         )?;
@@ -71,6 +117,7 @@ impl LiveCapture {
         self.changes
             .try_send(Change {
                 next,
+                mode: opened.mode,
                 target,
                 deadline,
                 cancelled: cancelled.clone(),
@@ -86,7 +133,7 @@ impl LiveCapture {
             *cancelled.lock().unwrap() = true;
             rx.try_recv().context("capture change was not confirmed")?;
         }
-        opened.output = output.to_owned();
+        *self.opened.lock().unwrap() = Some(opened);
         Ok(())
     }
 }
@@ -94,11 +141,11 @@ impl LiveCapture {
 impl Change {
     pub(super) fn apply(
         self,
-        commit: impl FnOnce(Capture, PointerTarget) -> Result<()>,
+        commit: impl FnOnce(Capture, PointerTarget, Mode) -> Result<()>,
     ) -> Result<()> {
         let cancelled = self.cancelled.lock().unwrap();
         if !*cancelled && Instant::now() < self.deadline {
-            commit(self.next, self.target)?;
+            commit(self.next, self.target, self.mode)?;
             let _ = self.reply.send(());
         }
         Ok(())
