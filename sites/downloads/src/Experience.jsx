@@ -209,42 +209,34 @@ function ProductFilm({ player }) {
 
 function PackageRow({ item, platform }) {
   const alternate = item.portable || item.standard;
-  const alternateLabel = item.portable ? "便携压缩包" : "标准安装包";
-  const size =
-    item.bytes >= 1048576
-      ? (item.bytes / 1048576).toFixed(1) + " MiB"
-      : Math.round(item.bytes / 1024) + " KiB";
+  const [variant, setVariant] = useState("default");
+  const file = variant === "alternate" ? alternate : item;
+  const size = (file.bytes / 1048576).toFixed(1) + " MiB";
   return (
-    <li className={"package-row" + (["win-suite", "android-client", "linux-suite"].includes(item.id) ? " recommended" : "")}>
-      <span className="package-icon" aria-hidden="true"><Icon name={item.role} size={22} /></span>
+    <li className="package-row">
       <div className="package-info">
         <div className="package-title">
+          <span className="package-icon" aria-hidden="true"><Icon name={item.role} size={19} /></span>
           <h3>{item.title}</h3>
-          <span className="arch">{item.arch}</span>
         </div>
         <p>{item.description}</p>
-        <small className="package-meta">v{item.version} · {size}</small>
+        <div className="package-meta">
+          <span>v{item.version}</span><span>{item.arch}</span><span>{size}</span>
+        </div>
+        {alternate && (
+          <label className="package-variant">
+            <span>文件</span>
+            <select value={variant} onChange={event => setVariant(event.target.value)} aria-label={item.title + "文件类型"}>
+              <option value="default">{item.standard ? "精简安装包" : "DEB 安装包"}</option>
+              <option value="alternate">{item.standard ? "标准安装包" : "便携压缩包"}</option>
+            </select>
+          </label>
+        )}
       </div>
       <div className="package-actions">
-        <MirrorLink
-          file={item}
-          className="file-link"
-          aria-label={`下载 ${platform} ${item.title} ${item.arch} ${item.format}`}
-        >
-          <span className="file-arrow">
-            <Icon name="download" size={15} />
-          </span>
-          <span>CDN 下载 {item.format}</span>
+        <MirrorLink key={file.url} file={file} className="file-link" aria-label={`下载 ${platform} ${item.title} ${item.arch} ${file.format}`}>
+          <Icon name="download" size={16} /><span>下载 {file.format}</span>
         </MirrorLink>
-        {alternate && (
-          <MirrorLink
-            className="portable-link"
-            file={alternate}
-            aria-label={`下载 ${platform} ${item.title} ${item.arch} ${alternateLabel}`}
-          >
-            {alternateLabel} · {item.portable ? alternate.format : (alternate.bytes / 1048576).toFixed(1) + " MiB"}
-          </MirrorLink>
-        )}
       </div>
     </li>
   );
