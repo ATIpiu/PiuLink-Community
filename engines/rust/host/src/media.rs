@@ -29,15 +29,6 @@ pub struct Mode {
     audio_ms: u32,
 }
 impl Mode {
-    pub fn check_launch(self, requested: Option<&str>) -> Result<Self> {
-        if let Some(mode) = requested {
-            ensure!(
-                mode == format!("{}x{}x{}", self.width, self.height, self.fps),
-                "announced mode differs from launch"
-            );
-        }
-        Ok(self)
-    }
     pub fn from_sdp(s: &str) -> Result<Self> {
         let field = |key: &str| -> Result<u32> {
             s.lines()
@@ -87,9 +78,7 @@ impl Mode {
 }
 
 pub fn encoder_path() -> Result<PathBuf> {
-    let path = match std::env::var_os("PIULINK_FFMPEG").filter(|_| {
-        std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--installed"))
-    }) {
+    let path = match std::env::var_os("PIULINK_FFMPEG") {
         Some(path) => PathBuf::from(path),
         None => std::env::current_exe()?
             .with_file_name("codecs")
@@ -113,11 +102,7 @@ impl Drop for Capture {
     }
 }
 impl Capture {
-    fn start(m: Mode, output: Option<&str>) -> Result<Self> {
-        let index = output
-            .map(crate::display::output_index)
-            .transpose()?
-            .unwrap_or(0);
+    fn start(m: Mode) -> Result<Self> {
         let executable = encoder_path()?;
         let range = if m.csc & 1 == 1 { "pc" } else { "tv" };
         let matrix = if m.csc >> 1 == 1 {
@@ -135,7 +120,7 @@ impl Capture {
                 "-f",
                 "lavfi",
                 "-i",
-                &format!("ddagrab=output_idx={index}:framerate={}:output_fmt=bgra", m.fps),
+                &format!("ddagrab=output_idx=0:framerate={}:output_fmt=bgra", m.fps),
                 "-an",
                 "-vf",
                 &format!(
@@ -336,7 +321,6 @@ pub fn stream(
     ping: &[u8],
     key: &[u8; 16],
     mode: Mode,
-    output: Option<&str>,
     stop: &AtomicBool,
 ) -> Result<()> {
     video.set_nonblocking(true)?;
@@ -396,7 +380,7 @@ pub fn stream(
         }
         if let (Some(_), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
-                capture = Some(Capture::start(mode, output)?);
+                capture = Some(Capture::start(mode)?);
                 sound = Some(crate::audio::Worker::start(
                     audio_socket.take().context("missing audio socket")?,
                     addr.ip(),
@@ -434,8 +418,6 @@ mod tests {
     #[test]
     fn accepts_encrypted_avc_and_rejects_unsupported_offers() {
         let mode = Mode::from_sdp(SDP).unwrap();
-        assert!(mode.check_launch(Some("1280x720x30")).is_ok());
-        assert!(mode.check_launch(Some("1280x720x60")).is_err());
         assert_eq!(
             (mode.width, mode.height, mode.fps, mode.packet),
             (1280, 720, 30, 1024)

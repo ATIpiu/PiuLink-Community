@@ -1,6 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:firewall="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <?ifndef RustEngine ?><?define RustEngine=0 ?><?endif?>
   <Package Id="ATIPiuLabs.PiuLink.Host"
            Name="PiuLink Host"
            Manufacturer="ATIPiu Labs"
@@ -12,8 +11,6 @@
       <RegistrySearch Id="LocalBoundMicrophone" Root="HKLM" Key="SYSTEM\CurrentControlSet\Enum\ROOT\PIULINKVIRTUALMICROPHONE\0000" Name="Service" Type="raw" />
     </Property>
     <Launch Condition='Installed OR (WIX_UPGRADE_DETECTED AND ComputerName ~= "$(var.LocalMicComputer)" AND PIULINK_LOCAL_MIC_SERVICE ~= "SteamStreamingMicrophone")' Message="This local development upgrade requires the existing PiuLink Host and bound microphone on the original computer." />
-    <?elseif $(var.RustEngine) = 1 ?>
-    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of PiuLink Host is already installed." />
     <?else?>
     <MajorUpgrade DowngradeErrorMessage="A newer version of PiuLink Host is already installed." />
     <?endif?>
@@ -77,28 +74,11 @@
           <Files Include="$(var.PublishDir)\**">
             <Exclude Files="$(var.PublishDir)\**\*.pdb" />
             <?if $(var.EmbeddedEngine) = 1 ?>
-            <?if $(var.RustEngine) = 1 ?>
-            <Exclude Files="$(var.PublishDir)\engine\piulink-stream-service.exe" />
-            <?else?>
             <Exclude Files="$(var.PublishDir)\engine\tools\PiuLink.Engine.Service.exe" />
-            <?endif?>
             <?endif?>
           </Files>
           <?if $(var.EmbeddedEngine) = 1 ?>
           <Directory Id="ENGINEFOLDER" Name="engine">
-            <?if $(var.RustEngine) = 1 ?>
-            <Component Id="PiuLinkRustServiceComponent" Guid="39360C2C-30A1-4AE7-A9CD-D2EA4C2764B3">
-              <File Id="RustServiceFile" Source="$(var.PublishDir)\engine\piulink-stream-service.exe" KeyPath="yes" />
-              <ServiceInstall Id="RustServiceInstall" Name="PiuLinkRustStream" DisplayName="PiuLink Rust Streaming Service" Description="Starts the PiuLink streaming Host in the signed-in console session." Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
-              <ServiceControl Id="RustServiceControl" Name="PiuLinkRustStream" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
-                <firewall:FirewallException Id="RustEnginePairingTls" Name="PiuLink stream pairing TLS" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="47984" Protocol="tcp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineDiscovery" Name="PiuLink stream discovery" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="47989" Protocol="tcp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineSession" Name="PiuLink stream session" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48010" Protocol="tcp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineVideo" Name="PiuLink video" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="47998" Protocol="udp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineControl" Name="PiuLink stream control" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="47999" Protocol="udp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineAudio" Name="PiuLink audio" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48000" Protocol="udp" Profile="all" Scope="any" />
-            </Component>
-            <?else?>
             <Directory Id="ENGINETOOLSFOLDER" Name="tools">
               <Component Id="PiuLinkStreamServiceComponent" Guid="F157D21C-AD28-495E-B21A-8234016EC899">
                 <File Id="PiuLinkStreamServiceBinary" Source="$(var.PublishDir)\engine\tools\PiuLink.Engine.Service.exe" KeyPath="yes" />
@@ -114,7 +94,6 @@
                 <firewall:FirewallException Id="EngineMicrophone" Name="PiuLink microphone" Program="[ENGINEFOLDER]PiuLink.Engine.exe" Port="48002" Protocol="udp" Profile="all" Scope="any" />
               </Component>
             </Directory>
-            <?endif?>
           </Directory>
           <?endif?>
           <Component Id="PiuLinkWebAccessFirewall" Guid="50F1A9CA-F63D-4AD4-B473-22F36939E3A8">

@@ -470,10 +470,8 @@ internal static class DisplayRecoveryJournal
                     }
                     catch (Exception) { }
                 }
-                var processes = Process.GetProcessesByName("PiuLink.Engine")
-                    .Concat(Process.GetProcessesByName("sunshine"))
-                    .Concat(Process.GetProcessesByName("piulink-stream-host")).ToArray();
-                var engineDead = active is null && processes.Length == 0;
+                var processes = Process.GetProcessesByName("PiuLink.Engine").Concat(Process.GetProcessesByName("sunshine")).ToArray();
+                var engineDead = processes.Length == 0;
                 foreach (var process in processes) process.Dispose();
                 if (active == true) {
                     wasStreaming = true;

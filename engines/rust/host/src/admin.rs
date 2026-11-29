@@ -21,7 +21,6 @@ struct Permit {
     expires: Instant,
 }
 struct DisplayLease {
-    output: Option<String>,
     id: String,
     owner: [u8; 32],
     mode: String,
@@ -94,14 +93,10 @@ impl Gate {
             grants.display.is_none() || same,
             "another display session owns the desktop"
         );
-        let output = obj["output"].as_str().filter(|s| !s.is_empty());
-        if let Some(id) = output {
-            ensure!(
-                obj["ready"] == true && id.len() <= 64,
-                "invalid capture selection"
-            );
-            crate::display::output_index(id)?;
-        }
+        ensure!(
+            obj["output"].as_str().unwrap_or("").is_empty(),
+            "explicit capture output is unavailable"
+        );
         let mode = obj["mode"].as_str().unwrap_or("");
         ensure!(mode.len() <= 48, "invalid display mode");
         let ready = obj["ready"]
@@ -113,7 +108,6 @@ impl Gate {
             .filter(|_| ready && same)
             .map_or(now + Duration::from_secs(45), |l| l.expires);
         grants.display = Some(DisplayLease {
-            output: output.map(str::to_owned),
             id: id.into(),
             owner,
             mode: mode.into(),
@@ -128,7 +122,7 @@ impl Gate {
         cert: &[u8],
         address: IpAddr,
         mode: Option<&String>,
-        start: impl FnOnce(Option<String>) -> T,
+        start: impl FnOnce() -> T,
     ) -> Option<T> {
         let mut grants = self.0.lock().unwrap();
         let owner = <[u8; 32]>::from(Sha256::digest(cert));
@@ -147,8 +141,8 @@ impl Gate {
             return None;
         }
         grants.permit = None;
-        let output = grants.display.take()?.output;
-        Some(start(output))
+        grants.display = None;
+        Some(start())
     }
 }
 
@@ -264,17 +258,9 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
     }
     if req.method == Some("GET") {
         return Ok(match req.path {
-            Some("/api/piulink/state") => {
-                let (busy, playing) = host.sessions.status();
-                (
-                    200,
-                    json!({"activeStreams":u8::from(playing),"currentApplicationId":if busy{crate::session::desktop_id()}else{0},
-                    "perSessionCaptureOutput":true,"displays":crate::display::active_displays()}),
-                )
-            }
-            Some("/api/config") => (
+            Some("/api/piulink/state") => (
                 200,
-                json!({"encoder":"software","capture":"ddx","port":host.port,"sunshine_name":host.name}),
+                json!({"activeStreams":u8::from(host.sessions.busy()),"currentApplicationId":if host.sessions.busy(){crate::session::desktop_id()}else{0}}),
             ),
             Some("/api/apps") => (200, json!({"apps":[{"name":"Desktop"}]})),
             Some("/api/clients/list") => {
@@ -306,10 +292,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
     let gate = host.gate.as_ref().context("device access is unavailable")?;
     if req.path == Some("/api/piulink/prepared") {
         gate.prepare(&obj, || host.sessions.busy())?;
-        return Ok((
-            200,
-            json!({"status":true,"output":obj["output"].as_str().unwrap_or("")}),
-        ));
+        return Ok((200, json!({"status":true,"output":""})));
     }
     match get("action")? {
         "arm" => gate.arm(
@@ -349,28 +332,19 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
         "management requires loopback"
     );
     let tls = host.identity.admin_tls()?;
-    thread::Builder::new().name("piulink-local-admin".into()).spawn(move || {
-        for socket in listener.incoming().flatten() {
-            let result = (|| -> Result<()> {
+    thread::Builder::new().name("piulink-local-admin".into()).spawn(move||{
+        for socket in listener.incoming().flatten(){
+            let result=(||->Result<()>{
                 socket.set_read_timeout(Some(Duration::from_secs(4)))?;
                 socket.set_write_timeout(Some(Duration::from_secs(4)))?;
-                let connection = ServerConnection::new(tls.clone())?;
-                let mut stream = StreamOwned::new(connection, socket);
-                let (code, response) = handle(&host, &mut BufReader::new(&mut stream))
-                    .unwrap_or_else(|_| (400, json!({"status": false})));
-                let body = response.to_string();
-                let reason = match code {
-                    200 => "OK",
-                    401 => "Unauthorized",
-                    404 => "Not Found",
-                    _ => "Bad Request",
-                };
-                write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len())?;
-                stream.conn.send_close_notify();
-                stream.flush()?;
-                Ok(())
+                let mut stream=StreamOwned::new(ServerConnection::new(tls.clone())?,socket);
+                let (code,obj)=handle(&host,&mut BufReader::new(&mut stream)).unwrap_or_else(|_|(400,json!({"status":false})));
+                let body=obj.to_string();
+                let reason=match code {200=>"OK",401=>"Unauthorized",404=>"Not Found",_=>"Bad Request"};
+                write!(stream,"HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",body.len())?;
+                stream.conn.send_close_notify();stream.flush()?;Ok(())
             })();
-            if result.is_err() {eprintln!("Local management connection closed");}
+            if result.is_err(){eprintln!("Local management connection closed");}
         }
     })?;
     Ok(())
@@ -387,7 +361,7 @@ mod tests {
             .unwrap();
         let mode = String::from("1280x720x30");
         let attempt = |cert: &[u8], source, requested: Option<&String>| {
-            gate.launch(Some(&id), cert, source, requested, |_| ())
+            gate.launch(Some(&id), cert, source, requested, || ())
                 .is_some()
         };
         assert!(!attempt(b"paired", peer, Some(&mode)));

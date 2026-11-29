@@ -31,15 +31,12 @@
       <Output TaskParameter="Result" PropertyName="HostVersion" />
     </XmlPeek>
     <PropertyGroup>
-      <RustEngine>0</RustEngine>
-      <RustEngine Condition="'$(PiuLinkRustEngineDirectory)' != ''">1</RustEngine>
       <EmbeddedEngine>0</EmbeddedEngine>
-      <EmbeddedEngine Condition="'$(PiuLinkEngineDirectory)' != '' Or '$(RustEngine)' == '1'">1</EmbeddedEngine>
+      <EmbeddedEngine Condition="'$(PiuLinkEngineDirectory)' != ''">1</EmbeddedEngine>
       <ShareEnabled>0</ShareEnabled>
       <ShareEnabled Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != '' Or '$(PiuLinkPrebuiltShareDirectory)' != ''">1</ShareEnabled>
       <EnginePublishArgument Condition="'$(PiuLinkEngineDirectory)' != ''">-p:PiuLinkEngineDirectory=&quot;$(PiuLinkEngineDirectory)&quot;</EnginePublishArgument>
-      <EnginePublishArgument Condition="'$(RustEngine)' == '1'">-p:PiuLinkRustEngineDirectory=&quot;$(PiuLinkRustEngineDirectory)&quot;</EnginePublishArgument>
-      <DefineConstants>RustEngine=$(RustEngine);PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);MicrophoneLayoutTest=$(MicrophoneLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone)</DefineConstants>
+      <DefineConstants>PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);MicrophoneLayoutTest=$(MicrophoneLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone)</DefineConstants>
       <LayoutArgument Condition="'$(MicrophoneLayoutTest)' == '1'">-LayoutTest</LayoutArgument>
     </PropertyGroup>
     <RemoveDir Directories="$(PublishDirectory)" />
@@ -51,12 +48,5 @@
     <Exec Condition="'$(PiuLinkPrebuiltShareDirectory)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;Copy-Item -LiteralPath '$(PiuLinkPrebuiltShareDirectory)\PiuLink.Share.msix' -Destination '$(PublishDirectory)\PiuLink.Share.msix' -Force; Copy-Item -LiteralPath '$(PiuLinkPrebuiltShareDirectory)\ShareTarget' -Destination '$(PublishDirectory)\ShareTarget' -Recurse -Force&quot;" />
     <Exec Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;Copy-Item -LiteralPath '$(ShareBuildDirectory)\PiuLink.Share.msix' -Destination '$(PublishDirectory)\PiuLink.Share.msix' -Force; Copy-Item -LiteralPath '$(ShareBuildDirectory)\ShareTarget' -Destination '$(PublishDirectory)\ShareTarget' -Recurse -Force&quot;" />
     <Copy Condition="'$(ShareEnabled)' == '1'" SourceFiles="$(MSBuildThisFileDirectory)..\share\Register-ShareTarget.ps1" DestinationFolder="$(PublishDirectory)" />
-    <!-- The publish tree is recreated for each build. Rebind even when a previous
-         build used a different staging directory and those older inputs still exist. -->
-    <MakeDir Directories="$(IntermediateOutputPath)" />
-    <Touch Files="$(IntermediateOutputPath)host-published.stamp" AlwaysCreate="true" />
-    <ItemGroup>
-      <Content Include="$(IntermediateOutputPath)host-published.stamp" />
-    </ItemGroup>
   </Target>
 </Project>
