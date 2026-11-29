@@ -12,10 +12,13 @@ using System.Xml.Linq;
 
 namespace PiuLink.Rendezvous;
 
-public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = HostInvite.Base)
+public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = HostInvite.Base,
+    string? HostKey = null, string? AccessSecret = null, string? LocalHints = null)
 {
     public const string Base = "https://atipiu.org:8443/piulink/";
-    public string Link => $"{ServiceBase}join#{Room}.{HostId:D}";
+    public string Link => $"{ServiceBase}join#{Room}.{HostId:D}" +
+        (HostKey is null ? "" : $".{HostKey}.{AccessSecret}.{LocalHints}");
+    public override string ToString() => HostId.ToString("D");
     public static string NormalizeService(string value)
     {
         value = value.Trim();
@@ -39,15 +42,45 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
         var service = NormalizeService(value[..marker]);
         var authority = value[..marker];
         var fragment = value[(marker + "/piulink/join#".Length)..];
-        if (new Uri(authority).AbsolutePath == "/" && fragment.Length == 101 && fragment[64] == '.' &&
-            Regex.IsMatch(fragment[..64], "^[0-9a-f]{64}$") && Guid.TryParseExact(fragment[65..], "D", out var id))
-            return new(fragment[..64], id, service);
+        // IPv4 hints contain dots. Split only the four fixed separators.
+        var parts = fragment.Split('.', 5);
+        if (new Uri(authority).AbsolutePath == "/" && parts.Length is 2 or 5 &&
+            Regex.IsMatch(parts[0], "^[0-9a-f]{64}$") && Guid.TryParseExact(parts[1], "D", out var id))
+        {
+            if (parts.Length == 2) return new(parts[0], id, service);
+            if (Regex.IsMatch(parts[2], "^[0-9A-F]{64}$") && Regex.IsMatch(parts[3], "^[0-9A-F]{64}$") &&
+                parts[4].Length <= 192 && parts[4].Split('~').Length <= 4 &&
+                (parts[4].Length == 0 || parts[4].Split('~').All(hint => IPAddress.TryParse(hint, out var ip) && IsLocalHint(ip))))
+                return new(parts[0], id, service, parts[2], parts[3], parts[4]);
+        }
         throw new FormatException("请输入从 PiuLink Host 复制的完整邀请链接。");
     }
 
     public static HostInvite FromOwner(string owner, Guid id, string serviceBase = Base) => new(
         Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes($"{owner}\n{id:D}"))).ToLowerInvariant(), id, NormalizeService(serviceBase));
 
+    public HostInvite WithDeviceAccess(string owner, string hostKey, IEnumerable<IPAddress> addresses)
+    {
+        var key = Convert.FromHexString(owner);
+        try
+        {
+            var secret = Convert.ToHexString(HMACSHA256.HashData(key,
+                Encoding.ASCII.GetBytes($"piulink-device-invite-v1\n{HostId:D}")));
+            var local = string.Join('~', addresses.Where(IsLocalHint).Distinct().Take(4).Select(address => address.ToString()));
+            return this with { HostKey = hostKey, AccessSecret = secret, LocalHints = local };
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
+    private static bool IsLocalHint(IPAddress ip)
+    {
+        if (!IsCandidate(ip) || ip.IsIPv4MappedToIPv6) return false;
+        var b = ip.GetAddressBytes();
+        return ip.AddressFamily == AddressFamily.InterNetwork
+            ? b[0] == 10 || (b[0] == 172 && b[1] is >= 16 and <= 31) ||
+                (b[0] == 192 && b[1] == 168) || (b[0] == 100 && b[1] is >= 64 and <= 127)
+            : (b[0] & 0xfe) == 0xfc;
+    }
     internal HttpRequestMessage Post(string verb, string credential, int version = 1)
     {
         var message = new HttpRequestMessage(HttpMethod.Post, $"{ServiceBase}v{version}/{verb}");
@@ -87,6 +120,21 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
         if (IPAddress.TryParse(cached?.Trim('[', ']'), out var previous) && IsCandidate(previous) &&
             await ProbeAsync(previous, token).ConfigureAwait(false) != null) return previous.ToString();
 
+        if (!string.IsNullOrEmpty(LocalHints))
+        {
+            using var stopHints = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var hints = LocalHints.Split('~').Select(IPAddress.Parse).Select(ip => ProbeAsync(ip, stopHints.Token)).ToList();
+            while (hints.Count > 0)
+            {
+                var task = await Task.WhenAny(hints).ConfigureAwait(false);
+                hints.Remove(task);
+                if (await task.ConfigureAwait(false) is { } candidate)
+                {
+                    stopHints.Cancel();
+                    return candidate.ToString();
+                }
+            }
+        }
         using var request = Post("resolve", Room);
         using var response = await DirectoryClient.SendAsync(request, token).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)

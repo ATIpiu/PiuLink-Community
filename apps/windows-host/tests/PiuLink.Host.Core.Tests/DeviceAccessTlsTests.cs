@@ -1,0 +1,175 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.Versioning;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using PiuLink.Client.Core.Networking;
+using PiuLink.Host.Core.Access;
+
+namespace PiuLink.Host.Core.Tests;
+
+[SupportedOSPlatform("windows")]
+internal static class DeviceAccessTlsTests
+{
+    public static async Task Run()
+    {
+        const string password = "a test connection password";
+        var name = $"PiuLink TLS Test {Guid.NewGuid():N}";
+        var folder = Path.Combine(Path.GetTempPath(), $"piulink-device-tls-{Guid.NewGuid():N}");
+        var route = Guid.NewGuid();
+        var invite = RandomNumberGenerator.GetBytes(32);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        try
+        {
+            using var serverCertificate = Certificate("Host");
+            using var clientCertificate = Certificate("Tablet");
+            using var deviceKey = WindowsDeviceKey.OpenOrCreate(name);
+            using var copiedDevice = WindowsDeviceKey.OpenOrCreate($"{name} copy");
+            var hostKey = Convert.ToHexString(SHA256.HashData(serverCertificate.PublicKey.ExportSubjectPublicKeyInfo()));
+            var streamCertificate = clientCertificate.GetCertHashString(HashAlgorithmName.SHA256);
+            var fingerprint = Convert.ToHexString(SHA256.HashData(deviceKey.GetPublicKey()));
+            var clock = new ApprovalClock();
+            var authority = new DeviceAccessAuthority(hostKey, Path.Combine(folder, "devices.json"), clock);
+
+            authority.SetInvitation(invite, DateTimeOffset.UtcNow.AddMinutes(10));
+            var allow = false;
+            var approved = OwnerDecision.AllowOnce;
+            Action? beforeDecision = null;
+            string? notifiedInvite = null;
+            var endpoint = new DeviceAccessEndpoint(authority, confirmOwner: (name, key, token) => {
+                beforeDecision?.Invoke();
+                return Task.FromResult(allow && name == "Tablet" && key == fingerprint && !token.IsCancellationRequested ? approved : OwnerDecision.Decline);
+            }, invitationPresented: tag => notifiedInvite = tag);
+            listener.Start();
+            allow = true;
+            var attendedOnly = await Connect(deviceKey, hostKey, null, null, true, true);
+            Require(attendedOnly.Method == "once", "An owner could not approve without a configured password.");
+            var reloaded = new DeviceAccessAuthority(hostKey, Path.Combine(folder, "devices.json"), clock);
+            Require(!reloaded.HasPassword && !reloaded.GetDevices().Single().Trusted, "Reload changed attended-only access.");
+            Require(authority.RemoveDeviceFromLocalOwner(fingerprint), "Could not reset attended-only fixture.");
+            allow = false;
+            authority.SetPassword(password);
+            authority.SetInvitation(invite, DateTimeOffset.UtcNow.AddMinutes(10));
+
+            try
+            {
+                var wrongPin = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+                await Connect(deviceKey, wrongPin, password, invite);
+                throw new InvalidOperationException("Credentials were sent to the wrong host.");
+            }
+            catch (AuthenticationException) { }
+            Require(authority.GetDevices().Length == 0, "Wrong server pin registered a device.");
+
+            notifiedInvite = null;
+            Require((await Connect(deviceKey, hostKey, null, invite)).Status == "PasswordRequired", "Initial password prompt missing.");
+            Require(notifiedInvite == Convert.ToHexString(SHA256.HashData(invite)), "QR remained open while waiting for a password.");
+            Require((await Connect(deviceKey, hostKey, null, null, true, true)).Status == "Declined", "IP request ignored owner refusal.");
+            Require(authority.GetDevices().Length == 0, "Denied IP request registered a device.");
+            allow = true;
+            beforeDecision = () => clock.Advance(TimeSpan.FromSeconds(31));
+            Require((await Connect(deviceKey, hostKey, null, null, true, true)).Status == "ProofRejected", "Expired approval issued a permit.");
+            beforeDecision = () => authority.SetPassword(password);
+            Require((await Connect(deviceKey, hostKey, null, null, true, true)).Status == "ProofRejected", "Password change did not cancel pending approval.");
+            beforeDecision = null;
+            var once = await Connect(deviceKey, hostKey, null, null, true, true);
+            Require(authority.ConsumeLaunchPermit(once.LaunchPermit, streamCertificate, route), "Owner approval did not issue a permit.");
+            Require(!authority.ConsumeLaunchPermit(once.LaunchPermit, streamCertificate, route), "Single approval was reusable.");
+            Require((await Connect(deviceKey, hostKey, null, null)).Status == "PasswordRequired", "Single approval trusted the device.");
+            Require(authority.RemoveDeviceFromLocalOwner(fingerprint), "Test device could not be reset.");
+            approved = OwnerDecision.TrustDevice;
+            var permanent = await Connect(deviceKey, hostKey, null, null, true, true);
+            Require(permanent.Method == "trusted" && authority.GetDevices().Single().Trusted, "Local trust decision was lost.");
+            Require((await Connect(deviceKey, hostKey, null, null)).Method == "trusted", "Trusted reconnect prompted again.");
+            Require(authority.RemoveDeviceFromLocalOwner(fingerprint), "Could not remove trusted fixture.");
+            approved = OwnerDecision.AllowOnce;
+            notifiedInvite = null;
+            var directPassword = await Connect(deviceKey, hostKey, password, null, false, true);
+            Require(authority.ConsumeLaunchPermit(directPassword.LaunchPermit, streamCertificate, route), "IP and password failed.");
+            Require(authority.RemoveDeviceFromLocalOwner(fingerprint), "IP device could not be reset.");
+            Require(notifiedInvite == null, "Direct address authorization acknowledged a QR invitation.");
+            var first = await Connect(deviceKey, hostKey, password, invite);
+            Require(notifiedInvite == Convert.ToHexString(SHA256.HashData(invite)), "Authorized invitation was not acknowledged.");
+            Require(first.Status == "Authorized", "First connection failed.");
+            Require(authority.ConsumeLaunchPermit(first.LaunchPermit, streamCertificate, route), "First launch permit was not valid.");
+            Require((await Connect(deviceKey, hostKey, null, null)).Status == "PasswordRequired", "Trust was enabled automatically.");
+
+            Require(authority.SetTrustFromLocalOwner(fingerprint, true), "Cannot set trust on a registered device.");
+            Require((await Connect(copiedDevice, hostKey, null, invite)).Status == "ProofRejected",
+                "Copying the streaming certificate was sufficient to bypass protected device identity.");
+            var trusted = await Connect(deviceKey, hostKey, null, null);
+            Require(trusted.Status == "Authorized", "Trusted device was rejected.");
+            Require(authority.ConsumeLaunchPermit(trusted.LaunchPermit, streamCertificate, route), "Trusted launch permit was not valid.");
+            Require(!authority.ConsumeLaunchPermit(trusted.LaunchPermit, streamCertificate, route), "Trusted permit could be replayed.");
+            Require(authority.SetTrustFromLocalOwner(fingerprint, false), "Cannot cancel trust.");
+            Require((await Connect(deviceKey, hostKey, null, null)).Status == "PasswordRequired", "Canceled trust still bypassed password.");
+            return;
+
+            async Task<DeviceAccessClientResult> Connect(WindowsDeviceKey key, string expectedHost, string? suppliedPassword, byte[]? suppliedInvite, bool ask = false, bool direct = false)
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var accepted = ServeAsync(timeout.Token);
+                using var client = new TcpClient();
+                try
+                {
+                    await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, timeout.Token);
+                    return await DeviceAccessClient.AuthorizeAsync(client.GetStream(), expectedHost,
+                        clientCertificate, key, "Tablet", suppliedPassword, suppliedInvite, timeout.Token, ask, direct);
+                }
+                finally
+                {
+                    client.Close();
+                    await accepted;
+                }
+            }
+
+            async Task ServeAsync(CancellationToken token)
+            {
+                using var connection = await listener.AcceptTcpClientAsync(token);
+                try { await endpoint.HandleAsync(connection.GetStream(), serverCertificate, route, false, token); }
+                catch (Exception error) when (error is IOException or AuthenticationException) { }
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            RemoveTestKey(name);
+            RemoveTestKey($"{name} copy");
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private sealed class ApprovalClock : TimeProvider
+    {
+        private long ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref ticks);
+        public void Advance(TimeSpan interval) => Interlocked.Add(ref ticks, interval.Ticks);
+    }
+
+    private static X509Certificate2 Certificate(string name)
+    {
+        using var key = RSA.Create(2048);
+        using var issued = new CertificateRequest($"CN={name}", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+        return new X509Certificate2(issued.Export(X509ContentType.Pkcs12), (string?)null, X509KeyStorageFlags.UserKeySet);
+    }
+
+    private static void RemoveTestKey(string name)
+    {
+        foreach (var provider in new[] { CngProvider.MicrosoftPlatformCryptoProvider, CngProvider.MicrosoftSoftwareKeyStorageProvider })
+        {
+            bool exists;
+            try { exists = CngKey.Exists(name, provider); }
+            catch (CryptographicException) when (provider == CngProvider.MicrosoftPlatformCryptoProvider) { continue; }
+            if (!exists) continue;
+            using var key = CngKey.Open(name, provider);
+            key.Delete();
+        }
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+}

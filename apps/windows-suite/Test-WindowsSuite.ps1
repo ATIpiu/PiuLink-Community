@@ -118,5 +118,15 @@ foreach ($pkg in $chain) {
     $original = Get-AdminFiles $inputs[$role] "reference-$role"
     $restored = Get-AdminFiles $msi "bundle-$role"
     Assert-EqualFiles $original $restored "$role installation files"
+    $app = Join-Path $work "bundle-$role/PFiles64/ATIPiu Labs/PiuLink $role/PiuLink.$role"
+    $runtime = (Get-Content -LiteralPath "$app.runtimeconfig.json" -Raw | ConvertFrom-Json).runtimeOptions
+    if ($runtime.includedFrameworks) {
+        $deps = Get-Content -LiteralPath "$app.deps.json" -Raw | ConvertFrom-Json -AsHashtable
+        $target = $deps.targets[$deps.runtimeTarget.name]
+        $hasRuntime = $target.Values | Where-Object { $_.native -and $_.native.Keys -contains 'coreclr.dll' }
+        if (!$hasRuntime -or !(Test-Path -LiteralPath (Join-Path (Split-Path $app) 'coreclr.dll'))) {
+            throw "$role self-contained runtime configuration does not match its dependency manifest and runtime files."
+        }
+    }
     Write-Output "PASS $role - $($original.Count) installed paths and SHA-256 hashes match."
 }

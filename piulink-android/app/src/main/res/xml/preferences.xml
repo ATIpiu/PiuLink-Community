@@ -167,6 +167,11 @@
             android:title="@string/title_checkbox_touchscreen_trackpad"
             android:summary="@string/summary_checkbox_touchscreen_trackpad"
             android:defaultValue="true" />
+        <CheckBoxPreference
+            android:key="checkbox_remote_pinch_scroll"
+            android:title="@string/remote_pinch_title"
+            android:summary="@string/remote_pinch_summary"
+            android:defaultValue="false" />
         <com.limelight.preferences.TvListPreference
             android:key="list_touchpad_pointer_speed"
             android:dependency="checkbox_touchscreen_trackpad"
@@ -180,6 +185,10 @@
             android:title="@string/auto_input_title"
             android:summary="@string/auto_input_summary"
             android:defaultValue="true" />
+        <com.limelight.piulink.StreamKeysPreference android:key="edit_shortcut_rail_mapping"
+            android:title="@string/edit_key_mapping" android:summary="@string/edit_key_mapping_help"/>
+        <com.limelight.piulink.StreamKeysPreference android:key="edit_shortcut_rail_chords"
+            android:title="@string/edit_shortcuts" android:summary="@string/edit_shortcuts_help"/>
         <com.limelight.preferences.TvListPreference
             android:key="bottom_shortcut_mode"
             android:title="@string/bottom_shortcut_bar"
@@ -284,6 +293,9 @@
     </PreferenceCategory>
     <PreferenceCategory android:title="@string/category_ui_settings"
         android:key="category_ui_settings">
+        <com.limelight.preferences.TvListPreference android:key="display_theme" android:title="@string/display_theme"
+            android:entries="@array/display_theme_names" android:entryValues="@array/display_theme_values"
+            android:summary="%s" android:defaultValue="dark" />
         <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_enable_pip"
             android:title="@string/title_checkbox_enable_pip"

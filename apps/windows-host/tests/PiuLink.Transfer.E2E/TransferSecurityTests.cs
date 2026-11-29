@@ -52,6 +52,12 @@ internal static class TransferSecurityTests
             await TransferAsync(host, phone, peer, store, reverse: true);
             await RejectPeerAsync(host, phone, wrongCertificate: true);
             await RejectPeerAsync(host, phone, wrongCertificate: false);
+            store.RemoveByCertificate(phoneId.ToLowerInvariant());
+            store.RemoveByCertificate(phoneId);
+            Check(store.Peers().Count == 1 && !store.Validate(device, first!, phoneId)
+                && store.Validate(device, second!, hostId), "Removal crossed certificate identities");
+            Check(store.Bind(request, isStillPaired: _ => false) is null, "Delayed refresh after removal");
+            Console.WriteLine("PASS idempotent removal with a shared device ID and delayed refresh");
             Console.WriteLine("PASS transfer TLS refuses mismatched and removed peer certificates");
             Console.WriteLine("PASS encrypted file payload and save acknowledgement in both TLS roles");
             Console.WriteLine("PASS legacy token migration, address refresh and independent certificate bindings");

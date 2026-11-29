@@ -12,6 +12,7 @@
             <TextView android:id="@+id/detailFeatureDescription" android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:layout_marginTop="5dp" android:textSize="13sp" android:textColor="#585952" />
         </LinearLayout>
+        <com.limelight.piulink.SettingHelpButton android:id="@+id/settingHelp" android:layout_width="48dp" android:layout_height="48dp" />
         <ImageView android:id="@+id/detailFeatureImage" android:layout_width="0dp" android:layout_height="@dimen/detail_instrument_height"
             android:layout_weight="1" android:scaleType="fitCenter" android:importantForAccessibility="no" />
     </LinearLayout>

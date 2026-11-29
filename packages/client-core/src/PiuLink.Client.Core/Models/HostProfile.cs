@@ -10,7 +10,8 @@ public sealed record HostProfile(
     string? DisplayId = null,
     string[]? RecentApplications = null,
     string? MacAddress = null,
-    string? InviteLink = null);
+    string? InviteLink = null,
+    string? AccessHostKey = null);
 
 public sealed record HostProbeResult(
     bool IsReachable,

@@ -11,12 +11,14 @@ public sealed class LanHostDiscoveryService
 {
     public async Task<IReadOnlyList<DiscoveredHost>> DiscoverAsync(CancellationToken cancellationToken = default)
     {
-        var addresses = NetworkInterface.GetAllNetworkInterfaces()
+        var interfaces = NetworkInterface.GetAllNetworkInterfaces();
+        var local = interfaces.SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address.ToString()).ToHashSet();
+        var addresses = interfaces
             .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType is not NetworkInterfaceType.Loopback)
             .SelectMany(n => n.GetIPProperties().UnicastAddresses)
             .Where(u => u.Address.AddressFamily == AddressFamily.InterNetwork && u.PrefixLength is >= 24 and <= 30 && IsLan(u.Address))
             .SelectMany(u => Candidates(u.Address, u.PrefixLength))
-            .Distinct().ToArray();
+            .Where(address => !local.Contains(address)).Distinct().ToArray();
         using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
         return await ProbeAddressesAsync(client, addresses, cancellationToken).ConfigureAwait(false);
     }

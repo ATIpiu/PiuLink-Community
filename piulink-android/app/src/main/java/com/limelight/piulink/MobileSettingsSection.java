@@ -68,9 +68,17 @@ public enum MobileSettingsSection {
     public void populate(PreferenceScreen screen, PreferenceCategory original) {
         Context context = screen.getContext();
         Map<Integer, List<Preference>> groups = new LinkedHashMap<>();
+        if (this == TOUCH) groups.put(R.string.detail_shortcuts_group, new ArrayList<>());
         while (original.getPreferenceCount() > 0) {
             Preference child = original.getPreference(0);
             original.removePreference(child);
+            if ("bottom_shortcut_mode".equals(child.getKey()) || "checkbox_shortcut_rail".equals(child.getKey()) ||
+                    "multiselect_shortcut_rail_actions".equals(child.getKey())) continue;
+            if (this == TOUCH && "edit_shortcut_rail_chords".equals(child.getKey())) {
+                child = StreamLayoutSettings.create(screen.getPreferenceManager(), context);
+                groups.computeIfAbsent(R.string.detail_shortcuts_group, label -> new ArrayList<>()).add(0, child);
+                continue;
+            }
             if (feature.equals(child.getKey())) {
                 child.setOrder(0);
                 child.setLayoutResource(R.layout.detail_feature_preference);

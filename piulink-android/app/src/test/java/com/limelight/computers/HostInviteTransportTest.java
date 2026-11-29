@@ -20,6 +20,23 @@ public class HostInviteTransportTest {
         assertNull(HostInvite.parseUri("https://user@self.example" + fragment));
         assertNull(HostInvite.parseUri("http://self.example" + fragment));
     }
+    @Test public void deviceLinkPreservesIndependentHostAndAdmissionCredentials() {
+        String room = new String(new char[64]).replace((char)0, 'a');
+        String pin = new String(new char[64]).replace((char)0, 'B');
+        String secret = new String(new char[64]).replace((char)0, 'C');
+        String base = "https://self.example:9443/piulink/join#" + room +
+                ".12345678-1234-1234-1234-123456789abc." + pin + "." + secret + ".";
+        HostInvite invite = HostInvite.parse(base + "192.168.1.8~fd7a:115c:a1e0::123");
+        assertEquals(room, invite.room);
+        assertEquals(pin, invite.hostKey);
+        assertEquals(secret, invite.accessSecret);
+        assertEquals(0xcc, invite.invitationSecret()[0] & 255);
+        assertEquals("192.168.1.8~fd7a:115c:a1e0::123", invite.hints);
+        assertTrue(HostInvite.requiresDeviceAccess(HostInvite.parseUri(base)));
+        assertNull(HostInvite.parseUri(base + "name.example"));
+        assertNull(HostInvite.parseUri(base.replace(pin, "BAD")));
+    }
+
     @Test public void onlyTemporaryFailuresQualifyForRetryOrPairedLanRecovery() {
         assertTrue(HostInvite.isTransient(new IOException("read failed", new SocketTimeoutException())));
         assertTrue(HostInvite.isTransient(new HostInvite.ServiceUnavailable(503)));

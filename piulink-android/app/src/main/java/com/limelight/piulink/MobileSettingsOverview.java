@@ -24,7 +24,7 @@ final class MobileSettingsOverview extends LinearLayout {
     private final Activity activity;
     private final LinearLayout features, categories;
     private final QualityModeBar modes;
-    private final View quality;
+    private final View quality, presetRow;
     private final TextView bitrate, soundValue, touchValue, gamepadValue;
     private final String[] modeValues;
     private int columns;
@@ -45,6 +45,9 @@ final class MobileSettingsOverview extends LinearLayout {
         quality = sections[0] = card.findViewById(R.id.settingsQualityEntry);
         bitrate = card.findViewById(R.id.settingsBitrateValue);
         modes = card.findViewById(R.id.settingsModes);
+        presetRow = card.findViewById(R.id.settingsPresetRow);
+        card.findViewById(R.id.settingsPresetHelp).setOnClickListener(v ->
+                SettingHelpButton.show(v, activity.getText(R.string.settings_quality), R.string.why_list_auto_bitrate_mode));
         quality.setOnClickListener(v -> open.accept(0));
         modeValues = getResources().getStringArray(R.array.auto_bitrate_mode_values);
         String[] names = getResources().getStringArray(R.array.auto_bitrate_mode_names);
@@ -106,7 +109,7 @@ final class MobileSettingsOverview extends LinearLayout {
         bitrate.setText(current);
         String mode = prefs.autoBitrate ? current : activity.getString(R.string.settings_quality_fixed) + " · " + current;
         quality.setContentDescription(activity.getString(R.string.settings_quality) + " · " + mode);
-        modes.setVisibility(prefs.autoBitrate ? VISIBLE : GONE);
+        presetRow.setVisibility(prefs.autoBitrate ? VISIBLE : GONE);
         int selectedMode = java.util.Arrays.asList(modeValues).indexOf(prefs.autoBitrateMode);
         modes.select(selectedMode >= 0 ? selectedMode : java.util.Arrays.asList(modeValues).indexOf("balanced"), animate);
         soundValue.setText(PreferenceConfiguration.getAudioConfigurationLabel(activity));

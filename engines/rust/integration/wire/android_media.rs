@@ -100,13 +100,14 @@ unsafe fn read(fd: i32, data: *mut u8, len: usize, poll_first: bool) -> Result<u
     }
 }
 #[no_mangle]
-pub unsafe extern "C" fn pl_media_ping(
+pub unsafe extern "C" fn pl_media_ping_timed(
     fd: i32,
     addr: *const c_void,
     addr_len: u32,
     id: *const u8,
+    video: bool,
     interrupted: extern "C" fn() -> bool,
-    wait: extern "C" fn(),
+    wait: extern "C" fn(u32),
 ) {
     if id.is_null() || addr.is_null() {
         return;
@@ -115,6 +116,9 @@ pub unsafe extern "C" fn pl_media_ping(
     let mut ping = [0u8; 20];
     ping[..16].copy_from_slice(id);
     let mut seq = 0u32;
+    // A host may still be registering the UDP endpoint on the first send.
+    // Limit fast retries to startup, including on hosts that never send video.
+    let mut startup_waits = [50, 100].into_iter();
     while !interrupted() {
         let bytes = if id[0] == 0 {
             &b"PING"[..]
@@ -125,7 +129,12 @@ pub unsafe extern "C" fn pl_media_ping(
         };
         // ICMP errors on pings before SETUP completes are handled by the receive path.
         sendto(fd, bytes.as_ptr(), bytes.len(), 0, addr, addr_len);
-        wait();
+        let delay_ms = if video && !pl_media_seen(true) {
+            startup_waits.next().unwrap_or(500)
+        } else {
+            500
+        };
+        wait(delay_ms);
     }
 }
 

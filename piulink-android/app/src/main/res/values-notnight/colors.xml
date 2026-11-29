@@ -1,0 +1,20 @@
+<resources>
+    <color name="piulink_background">#F7F7F4</color>
+    <color name="piulink_surface">#FFFFFF</color>
+    <color name="piulink_surface_secondary">#EDEFEA</color>
+    <color name="piulink_surface_pressed">#DDE6E1</color>
+    <color name="piulink_text_primary">#182320</color>
+    <color name="piulink_text_secondary">#52635B</color>
+    <color name="piulink_blue">#235E4A</color>
+    <color name="piulink_blue_pressed">#194336</color>
+    <color name="piulink_blue_soft">#D8E9DD</color>
+    <color name="piulink_purple">#584C69</color>
+    <color name="piulink_success">#286143</color>
+    <color name="piulink_warning">#7B500D</color>
+    <color name="piulink_danger">#A03934</color>
+    <color name="piulink_divider">#C9D2CC</color>
+    <color name="piulink_focus">#236C50</color>
+    <color name="piulink_on_accent">#FFFFFF</color>
+    <color name="home_device_start">#E4EEE7</color>
+    <color name="home_device_end">#F1F5F0</color>
+</resources>

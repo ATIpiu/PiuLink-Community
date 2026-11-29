@@ -39,6 +39,12 @@ internal sealed record SessionMicrophoneRoute(string Endpoint, Dictionary<Role,s
 
     private static IPolicyConfig CreatePolicy() => (IPolicyConfig)Activator.CreateInstance(Type.GetTypeFromCLSID(
         new Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9"), true)!)!;
+    internal static SessionMicrophoneRoute? TryCaptureBaseline()
+    {
+        try { return Capture(); }
+        catch (Exception error) when (error is COMException or InvalidOperationException) { return null; }
+    }
+
     internal static SessionMicrophoneRoute? Capture()
     {
         using var devices = new MMDeviceEnumerator();
@@ -70,19 +76,21 @@ internal sealed record SessionMicrophoneRoute(string Endpoint, Dictionary<Role,s
                     if (restore) eligible.Add(role);
                 }
             }
+            Exception? failure = null;
             foreach (var role in eligible) {
                 string target = restore ? Original[role] : Endpoint;
                 if (restore) {
                     try {
                         using var previous = devices.GetDevice(target);
                         if (previous.State != DeviceState.Active) continue;
-                    } catch (COMException) { continue; } // Original hardware was unplugged.
+                    } catch (COMException error) when (error.HResult == unchecked((int)0x80070490)) { continue; }
                     try { Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(target, role)); }
-                    catch (COMException) { /* Continue restoring remaining roles. */ }
+                    catch (COMException error) { failure ??= error; }
                 } else {
                     Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(target, role));
                 }
             }
+            if (failure != null) throw new System.IO.IOException("Windows could not restore a microphone role.", failure);
         } finally { Marshal.ReleaseComObject(policy); }
     }
 

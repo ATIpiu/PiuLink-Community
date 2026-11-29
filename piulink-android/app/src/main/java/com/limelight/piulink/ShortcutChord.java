@@ -8,7 +8,7 @@ public final class ShortcutChord {
     private final int keyCode;
     private final byte modifiers;
 
-    private ShortcutChord(int keyCode, byte modifiers) {
+    ShortcutChord(int keyCode, byte modifiers) {
         this.keyCode = keyCode;
         this.modifiers = modifiers;
     }

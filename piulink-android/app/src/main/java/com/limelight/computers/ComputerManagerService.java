@@ -314,8 +314,22 @@ public class ComputerManagerService extends Service {
         }
 
         public boolean addInvite(String link, boolean directOnly, String expectedHostId) throws IOException, InterruptedException {
+            return addInvite(link, directOnly, expectedHostId, null);
+        }
+
+        public boolean addInvite(String link, boolean directOnly, String expectedHostId, String password) throws IOException, InterruptedException {
+            return addInvite(link, directOnly, expectedHostId, password, false);
+        }
+
+        public boolean addInvite(String link, boolean directOnly, String expectedHostId, String password, boolean askOwner) throws IOException, InterruptedException {
+            return addInvite(link, directOnly, expectedHostId, password, askOwner, null);
+        }
+
+        public boolean addInvite(String link, boolean directOnly, String expectedHostId, String password, boolean askOwner,
+                                 java.util.function.IntConsumer progress) throws IOException, InterruptedException {
             HostInvite invite = HostInvite.parse(link);
             if (expectedHostId != null && !expectedHostId.equalsIgnoreCase(invite.uuid)) return false;
+            if (invite.hostKey != null) return registerFromInvite(invite, link, directOnly, password, askOwner, progress);
             ConnectionHistory.explicit(ComputerManagerService.this, invite.uuid, link);
             ComputerDetails expected = new ComputerDetails();
             expected.uuid = invite.uuid;
@@ -346,6 +360,73 @@ public class ComputerManagerService extends Service {
             } else if (!finishAddAtAddress(found)) return false;
             rememberAcceptedInvitation(found.uuid, link);
             return true;
+        }
+
+        private boolean registerFromInvite(HostInvite invite, String link, boolean directOnly, String password, boolean askOwner, java.util.function.IntConsumer progress)
+                throws IOException, InterruptedException {
+            ComputerDetails expected = new ComputerDetails();
+            expected.uuid = invite.uuid;
+            ComputerDetails saved = getComputer(invite.uuid);
+            if (saved != null) expected.serverCert = saved.serverCert;
+            ComputerDetails found = resolveInvite(expected, invite, directOnly);
+            if (found == null || found.activeAddress == null) return false;
+            byte[] secret = invite.invitationSecret();
+            try { return registerAuthorized(found, invite.hostKey, link, password, secret, askOwner, progress); }
+            finally { java.util.Arrays.fill(secret, (byte) 0); }
+        }
+
+        public String addDirect(ComputerDetails.AddressTuple address, String expectedId, String confirmedPin,
+                                 String password, boolean askOwner) throws IOException, InterruptedException {
+            ComputerDetails found = pollAddresses(new ComputerDetails(), java.util.Collections.singletonList(address));
+            if (found == null || found.uuid == null || (expectedId != null && !expectedId.equalsIgnoreCase(found.uuid))) return null;
+            String savedPin = com.limelight.piulink.access.DeviceAccessFlow.pinnedKey(ComputerManagerService.this, found.uuid);
+            String pin = savedPin;
+            if (pin == null) {
+                try { pin = com.limelight.piulink.access.DeviceAccessFlow.discoverKey(ComputerManagerService.this, address.address); }
+                catch (IOException notAvailable) {
+                    if (confirmedPin != null || askOwner || password != null) throw notAvailable;
+                    if (expectedId != null) return addHistoricalAddress(expectedId, address) ? found.uuid : null;
+                    ComputerDetails legacy = new ComputerDetails();
+                    legacy.manualAddress = address;
+                    return addComputerBlocking(legacy) ? found.uuid : null;
+                }
+                ComputerDetails saved = getComputer(found.uuid);
+                if (saved != null && saved.serverCert != null) {
+                    try {
+                        byte[] known = java.security.MessageDigest.getInstance("SHA-256").digest(saved.serverCert.getPublicKey().getEncoded());
+                        StringBuilder hex = new StringBuilder();
+                        for (byte value : known) hex.append(String.format(java.util.Locale.ROOT, "%02X", value));
+                        if (!hex.toString().equals(pin)) throw new IOException("Saved host identity changed");
+                    } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+                } else if (!pin.equals(confirmedPin)) throw new com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost(pin);
+            }
+            found.activeAddress = address;
+            return registerAuthorized(found, pin, null, password, null, askOwner, null) ? found.uuid : null;
+        }
+
+        private boolean registerAuthorized(ComputerDetails found, String pin, String link, String password, byte[] secret, boolean askOwner, java.util.function.IntConsumer progress)
+                throws IOException, InterruptedException {
+            try {
+                if (progress != null) progress.accept(com.limelight.R.string.invite_authorizing);
+                com.limelight.piulink.access.DeviceAccessClient.Result access =
+                        com.limelight.piulink.access.DeviceAccessFlow.authorize(ComputerManagerService.this,
+                                found.activeAddress.address, pin, password, secret, askOwner, link == null);
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                if (progress != null) progress.accept(com.limelight.R.string.invite_preparing);
+                ComputerDetails exact = new ComputerDetails();
+                exact.uuid = found.uuid;
+                exact.manualAddress = found.activeAddress;
+                exact.serverCert = access.hostCertificate;
+                if (!ComputerManagerService.this.addComputerBlocking(exact, true)) return false;
+                selectedRoutes.put(found.uuid.toLowerCase(java.util.Locale.ROOT), found.activeAddress);
+                String route = link != null ? link : ConnectionHistory.address(found.activeAddress);
+                ConnectionHistory.explicit(ComputerManagerService.this, found.uuid, route);
+                if (link != null) rememberAcceptedInvitation(found.uuid, link);
+                com.limelight.piulink.access.DeviceAccessFlow.remember(ComputerManagerService.this,
+                        found.uuid, pin, found.activeAddress.address, access.launchPermit, access.method);
+                return true;
+            } catch (InterruptedException | IOException failure) { throw failure; }
+            catch (Exception failure) { throw new IOException("Device authentication unavailable", failure); }
         }
 
         private void rememberAcceptedInvitation(String uuid, String link) {
@@ -454,12 +535,16 @@ public class ComputerManagerService extends Service {
 
         private boolean keepVerifiedRoute(ComputerDetails peer) {
             synchronized (pollingTuples) {
-                ComputerDetails saved = getComputer(peer.uuid);
-                if (saved == null || !peer.serverCert.equals(saved.serverCert)) return false;
-                selectedRoutes.put(peer.uuid.toLowerCase(java.util.Locale.ROOT), peer.activeAddress);
-                saved.update(peer);
+                for (PollingTuple tuple : pollingTuples) {
+                    if (!peer.uuid.equalsIgnoreCase(tuple.computer.uuid)) continue;
+                    if (!peer.serverCert.equals(tuple.computer.serverCert)) return false;
+                    selectedRoutes.put(peer.uuid.toLowerCase(java.util.Locale.ROOT), peer.activeAddress);
+                    tuple.computer.update(peer);
+                    tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
+                    return true;
+                }
+                return false;
             }
-            return true;
         }
 
         public boolean selectDesktopRoute(ComputerDetails peer) {
@@ -772,13 +857,14 @@ public class ComputerManagerService extends Service {
         retryThread.start();
     }
 
-    private void addTuple(ComputerDetails details) {
+    private void addTuple(ComputerDetails details, boolean justPolled) {
         synchronized (pollingTuples) {
             for (PollingTuple tuple : pollingTuples) {
                 // Check if this is the same computer
-                if (tuple.computer.uuid.equals(details.uuid)) {
+                if (tuple.computer.uuid.equalsIgnoreCase(details.uuid)) {
                     // Update the saved computer with potentially new details
                     tuple.computer.update(details);
+                    if (justPolled) tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
 
                     // Start a polling thread if polling is active
                     if (pollingActive && tuple.thread == null) {
@@ -793,6 +879,7 @@ public class ComputerManagerService extends Service {
 
             // If we got here, we didn't find an entry
             PollingTuple tuple = new PollingTuple(details, null);
+            if (justPolled) tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
             if (pollingActive) {
                 tuple.thread = createPollingThread(tuple);
             }
@@ -820,7 +907,9 @@ public class ComputerManagerService extends Service {
                     boolean existingHost = false;
                     for (PollingTuple tuple : pollingTuples) {
                         if (tuple.computer.uuid.equalsIgnoreCase(fakeDetails.uuid)) {
-                            fakeDetails.serverCert = tuple.computer.serverCert;
+                            if (fakeDetails.serverCert != null && tuple.computer.serverCert != null &&
+                                    !fakeDetails.serverCert.equals(tuple.computer.serverCert)) return false;
+                            if (fakeDetails.serverCert == null) fakeDetails.serverCert = tuple.computer.serverCert;
                             existingHost = true;
                             break;
                         }
@@ -847,7 +936,7 @@ public class ComputerManagerService extends Service {
 
                 // Add before releasing the capacity reservation so a concurrent discovery cannot
                 // pass the Free-tier capacity check in between persistence and tuple creation.
-                addTuple(fakeDetails);
+                addTuple(fakeDetails, true);
                 rememberRoutes(fakeDetails);
                 return true;
             }
@@ -880,6 +969,7 @@ public class ComputerManagerService extends Service {
         // Remove it from the database
         dbManager.deleteComputer(computer);
         storeInvitation(computer.uuid, null);
+        com.limelight.piulink.access.DeviceAccessFlow.forget(this, computer.uuid);
         ConnectionHistory.forget(this, computer.uuid);
         inviteRetries.remove(computer.uuid);
         selectedRoutes.remove(computer.uuid.toLowerCase(java.util.Locale.ROOT));
@@ -1094,6 +1184,11 @@ public class ComputerManagerService extends Service {
             ComputerDetails reachable = pollAddresses(details, java.util.Collections.singletonList(active.address));
             if (reachable != null) return reachable;
         }
+        if (!directOnly && invite.hostKey != null) {
+            ComputerDetails local = pollAddresses(details, invite.localHints(),
+                    SystemClock.elapsedRealtime() + 1500);
+            if (local != null) return local;
+        }
         List<ComputerDetails.AddressTuple> published = java.util.Collections.emptyList();
         if (!directOnly) {
             try {
@@ -1293,7 +1388,7 @@ public class ComputerManagerService extends Service {
 
         for (ComputerDetails computer : dbManager.getAllComputers()) {
             rememberRoutes(computer);
-            addTuple(computer);
+            addTuple(computer, false);
         }
 
         releaseLocalDatabaseReference();
@@ -1380,12 +1475,17 @@ public class ComputerManagerService extends Service {
         private volatile boolean receivedAppList;
         private final java.util.concurrent.atomic.AtomicBoolean refreshStatus = new java.util.concurrent.atomic.AtomicBoolean();
 
-        private boolean openDesktop;
+        private final java.util.concurrent.atomic.AtomicBoolean openDesktop;
 
         public ApplistPoller(ComputerDetails computer, boolean hasUsableCache, boolean openDesktop) {
             this.computer = computer;
             receivedAppList = hasUsableCache;
-            this.openDesktop = openDesktop;
+            this.openDesktop = new java.util.concurrent.atomic.AtomicBoolean(openDesktop);
+        }
+
+        public void requestDesktop() {
+            openDesktop.set(true);
+            pollNow();
         }
 
         public void pollNow() {
@@ -1438,12 +1538,21 @@ public class ComputerManagerService extends Service {
                 public void run() {
                     int emptyAppListResponses = 0;
                     do {
+                        boolean opening = openDesktop.getAndSet(false);
+                        if (opening && computer.state == ComputerDetails.State.UNKNOWN && computer.uuid != null
+                                && computer.serverCert != null && computer.activeAddress != null) {
+                            ComputerDetails peer = binder.verifyDesktopEndpoint(new ComputerDetails(computer), computer.activeAddress);
+                            if (Thread.currentThread() != thread) return;
+                            if (peer != null) binder.keepVerifiedRoute(peer);
+                        }
                         // Can't poll if it's not online or paired
                         if (computer.state != ComputerDetails.State.ONLINE ||
                                 computer.pairState != PairingManager.PairState.PAIRED) {
                             ComputerManagerListener activeListener = listener;
                             if (activeListener != null) {
                                 activeListener.notifyComputerUpdated(computer);
+                                if (opening && computer.state == ComputerDetails.State.UNKNOWN)
+                                    activeListener.notifyAppListUnavailable(computer);
                             }
                             continue;
                         }
@@ -1456,7 +1565,7 @@ public class ComputerManagerService extends Service {
                         ConnectivityManager connectivityManager =
                                 (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
                         boolean checkRunning = refreshStatus.getAndSet(false);
-                        boolean useCache = receivedAppList && connectivityManager != null &&
+                        boolean useCache = !opening && receivedAppList && connectivityManager != null &&
                                 connectivityManager.isActiveNetworkMetered();
                         if (useCache && !checkRunning) {
                             // The cached list is sufficient while browsing. Avoid periodic
@@ -1468,11 +1577,10 @@ public class ComputerManagerService extends Service {
                         Integer verifiedRunningApp = null;
                         try {
                             ServerHelper.getCurrentAddressFromComputer(computer);
-                            DesktopLookup lookup = openDesktop ? takeDesktop(computer) : null;
-                            if (openDesktop) {
+                            DesktopLookup lookup = opening ? takeDesktop(computer) : null;
+                            if (opening) {
                                 LimeLog.info("Desktop entry lookup " + (lookup == null ? "cold" :
                                         lookup.apps.isDone() && lookup.status.isDone() ? "ready" : "in flight"));
-                                openDesktop = false;
                             }
                             boolean prefetched = lookup != null;
                             if (!prefetched) lookup = new DesktopLookup(ComputerManagerService.this, computer, idManager.getUniqueId());
@@ -1583,7 +1691,7 @@ class PollingTuple {
     public Thread thread;
     public final ComputerDetails computer;
     public final Object networkLock;
-    public long lastSuccessfulPollMs;
+    public volatile long lastSuccessfulPollMs;
 
     public PollingTuple(ComputerDetails computer, Thread thread) {
         this.computer = computer;

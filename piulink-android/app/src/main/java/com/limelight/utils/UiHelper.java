@@ -80,6 +80,14 @@ public class UiHelper {
 
     public static void setLocale(Activity activity)
     {
+        String theme = android.preference.PreferenceManager.getDefaultSharedPreferences(activity)
+                .getString("display_theme", "dark");
+        Configuration current = new Configuration(activity.getResources().getConfiguration());
+        int mode = "light".equals(theme) ? Configuration.UI_MODE_NIGHT_NO : Configuration.UI_MODE_NIGHT_YES;
+        if ((current.uiMode & Configuration.UI_MODE_NIGHT_MASK) != mode) {
+            current.uiMode = (current.uiMode & ~Configuration.UI_MODE_NIGHT_MASK) | mode;
+            activity.getResources().updateConfiguration(current, activity.getResources().getDisplayMetrics());
+        }
         String locale = PreferenceConfiguration.readPreferences(activity).language;
         if (!locale.equals(PreferenceConfiguration.DEFAULT_LANGUAGE)) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

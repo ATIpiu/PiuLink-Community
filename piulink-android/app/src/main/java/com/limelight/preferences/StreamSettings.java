@@ -489,6 +489,11 @@ public class StreamSettings extends Activity {
             super.onCreate(savedInstanceState);
 
             addPreferencesFromResource(R.xml.preferences);
+            findPreference("display_theme").setOnPreferenceChangeListener((pref, value) -> {
+                android.app.Activity activity = getActivity();
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(activity::recreate);
+                return true;
+            });
             PreferenceScreen screen = getPreferenceScreen();
 
             Preference reminders = findPreference("manage_reminders");

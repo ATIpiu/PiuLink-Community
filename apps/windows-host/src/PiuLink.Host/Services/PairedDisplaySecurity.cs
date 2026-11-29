@@ -8,7 +8,7 @@ namespace PiuLink.Host.Services;
 
 internal static class PairedDisplaySecurity
 {
-    private static string ConfigDirectory => Path.Combine(Path.GetDirectoryName(
+    internal static string ConfigDirectory => Path.Combine(Path.GetDirectoryName(
         ExecutableLocator.FindSunshine() ?? throw new IOException("Streaming engine is missing."))!, "config");
 
     public static X509Certificate2 LoadServerCertificate()
@@ -24,6 +24,20 @@ internal static class PairedDisplaySecurity
         if (peer is null) return false;
         var peerHash = Convert.ToHexString(SHA256.HashData(peer.GetRawCertData()));
         return ReadPairedFingerprints()?.Contains(peerHash) == true;
+    }
+
+    public static List<string> PairingIds(string fingerprint)
+    {
+        using var state = JsonDocument.Parse(File.ReadAllText(Path.Combine(ConfigDirectory, "sunshine_state.json")));
+        var ids = new List<string>();
+        foreach (var device in state.RootElement.GetProperty("root").GetProperty("named_devices").EnumerateArray())
+        {
+            var pem = device.GetProperty("cert").GetString();
+            using var cert = X509Certificate2.CreateFromPem(pem);
+            if (string.Equals(cert.GetCertHashString(HashAlgorithmName.SHA256), fingerprint, StringComparison.OrdinalIgnoreCase))
+                ids.Add(device.GetProperty("uuid").GetString() ?? throw new IOException("设备配对标识无效。"));
+        }
+        return ids;
     }
 
     public static HashSet<string>? ReadPairedFingerprints()

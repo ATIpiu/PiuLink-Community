@@ -34,8 +34,8 @@ android {
         minSdk 26
         targetSdk 36
 
-        versionName "0.3.264"
-        versionCode = 284
+        versionName "0.3.293"
+        versionCode = 313
         buildConfigField "String", "UPDATE_CHANNEL", project.hasProperty("piulinkAbi") ? '"android-arm64"' : '"android-client"'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
@@ -199,6 +199,8 @@ android {
 }
 
 dependencies {
+    implementation "androidx.core:core:1.13.1"
+    implementation "com.journeyapps:zxing-android-embedded:4.3.0"
     implementation files('libs/piulink-direct.aar')
     implementation 'com.github.mwiede:jsch:2.28.0'
     implementation 'org.bouncycastle:bcprov-jdk18on:1.84'

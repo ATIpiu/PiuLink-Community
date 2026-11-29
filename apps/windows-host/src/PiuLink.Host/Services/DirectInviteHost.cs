@@ -18,7 +18,7 @@ internal static class DirectInviteHost
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public static async Task RunAsync(string owner, HostInvite invite, Func<string, CancellationToken, Task<bool>> approve,
-        Func<string,Task> log, CancellationToken token)
+        Func<string,Task> log, CancellationToken token, Func<bool>? allowDeviceAccess = null)
     {
         var running = new List<Task>();
         var seen = new Dictionary<string,long>();
@@ -47,7 +47,7 @@ internal static class DirectInviteHost
                             foreach(var id in seen.Where(p=>p.Value < now-120).Select(p=>p.Key).ToArray()) seen.Remove(id);
                             if (job != null && job.Offer.Id.Length == 32 && job.Offer.Id.All(char.IsAsciiHexDigit) &&
                                 job.Offer.Time >= now-65 && job.Offer.Time <= now+45 && seen.TryAdd(job.Offer.Id,now))
-                                running.Add(ServeAsync(job,invite,identity,approve,log,lifetime.Token));
+                                running.Add(ServeAsync(job,invite,identity,approve,log,lifetime.Token,allowDeviceAccess));
                         }
                         else if (response.StatusCode != HttpStatusCode.NoContent) await Task.Delay(2500,token);
                     }
@@ -61,7 +61,7 @@ internal static class DirectInviteHost
     }
 
     private static async Task ServeAsync(Pending pending,HostInvite invite,X509Certificate2 identity,
-        Func<string,CancellationToken,Task<bool>> approve,Func<string,Task> log,CancellationToken token)
+        Func<string,CancellationToken,Task<bool>> approve,Func<string,Task> log,CancellationToken token,Func<bool>? allowDeviceAccess)
     {
         try
         {
@@ -74,7 +74,12 @@ internal static class DirectInviteHost
             using var privateKey=identity.GetRSAPrivateKey();
             var secret=privateKey!.Decrypt(Convert.FromBase64String(offer.Wrapped),RSAEncryptionPadding.OaepSHA256);
             if(secret.Length!=32) return;
-            if(!PairedDisplaySecurity.IsPaired(device) && !await approve(device.GetCertHashString(HashAlgorithmName.SHA256), token)) return;
+            if (allowDeviceAccess is not null)
+            {
+                // ICE only creates the path. The separate TLS exchange admits the device.
+                if (!allowDeviceAccess()) return;
+            }
+            else if (!PairedDisplaySecurity.IsPaired(device) && !await approve(device.GetCertHashString(HashAlgorithmName.SHA256), token)) return;
             var lease = new {serviceBase=invite.ServiceBase,leaseId=offer.Id,ticket=pending.Ticket,transportKey=Convert.ToBase64String(secret).TrimEnd('=').Replace('+','-').Replace('/','_'),
                 sourceClientId="source",hostClientId="host"};
             CryptographicOperations.ZeroMemory(secret);

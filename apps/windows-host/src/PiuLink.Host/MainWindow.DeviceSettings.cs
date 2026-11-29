@@ -1,0 +1,248 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using PiuLink.Host.Core.Access;
+using PiuLink.Host.Services;
+using Windows.Security.Credentials.UI;
+using Button = System.Windows.Controls.Button;
+using CheckBox = System.Windows.Controls.CheckBox;
+using ComboBox = System.Windows.Controls.ComboBox;
+
+namespace PiuLink.Host;
+
+public partial class MainWindow
+{
+    private FrameworkElement? _accessSecurity;
+
+    private FrameworkElement BuildDeviceAccessSettings()
+    {
+        var password = new PasswordBox { MaxLength = 128 };
+        var passwordStatus = new TextBlock();
+        var plain = new System.Windows.Controls.TextBox { MaxLength = 128, Visibility = Visibility.Collapsed };
+        var reveal = new Button { Content = "查看" };
+        var address = new TextBlock { FontSize = 22, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+        var fingerprint = new TextBlock { FontFamily = new System.Windows.Media.FontFamily("Consolas"), TextWrapping = TextWrapping.Wrap };
+        var remainingAddresses = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 4) };
+        var addressOptions = new Expander { Header = "其他网络地址", Content = remainingAddresses, Margin = new Thickness(0, 8, 0, 0) };
+        static Grid Field(string caption, FrameworkElement content)
+        {
+            var row = new Grid { Margin = new Thickness(0, 5, 0, 5) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(78) });
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            var label = new TextBlock { Text = caption, VerticalAlignment = VerticalAlignment.Center };
+            label.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            row.Children.Add(label);
+            Grid.SetColumn(content, 1);
+            row.Children.Add(content);
+            return row;
+        }
+        
+        bool loaded = false;
+        bool masking = false;
+        void Mask()
+        {
+            masking = true;
+            if (plain.Visibility == Visibility.Visible) password.Password = plain.Text;
+            plain.Clear();
+            plain.Visibility = Visibility.Collapsed;
+            password.Visibility = Visibility.Visible;
+            reveal.Content = "查看";
+            masking = false;
+        }
+        reveal.Click += async (_, _) => {
+            if (plain.Visibility == Visibility.Visible) { Mask(); return; }
+            if (password.Password.Length == 0) { passwordStatus.Text = "请先在框内输入连接密码并保存。"; return; }
+            if (!await VerifyDeviceAccessOwnerAsync() || !password.IsVisible || !password.IsEnabled) return;
+            plain.Text = password.Password;
+            plain.Visibility = Visibility.Visible;
+            password.Visibility = Visibility.Collapsed;
+            reveal.Content = "隐藏";
+        };
+        var save = new Button { Content = "保存密码", IsEnabled = false };
+        bool saving = false;
+        void Edited()
+        {
+            if (!loaded || saving || masking) return;
+            passwordStatus.Text = "密码已修改，保存后生效。";
+            save.IsEnabled = true;
+        }
+        password.PasswordChanged += (_, _) => Edited();
+        plain.TextChanged += (_, _) => { if (plain.IsVisible) Edited(); };
+        var allowPublic = new CheckBox { Content = "允许公网直连" };
+        var devices = new ComboBox { HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch, DisplayMemberPath = nameof(ConnectedDevice.DisplayLabel) };
+        var deviceStatus = new TextBlock();
+        var trust = new Button { Content = "设为信任", IsEnabled = false };
+        var remove = new Button { Content = "移除", IsEnabled = false };
+        var refresh = new Button { Content = "刷新" };
+
+        void Refresh()
+        {
+            try
+            {
+                var previous = (devices.SelectedItem as ConnectedDevice)?.KeyFingerprint;
+                var access = GetDeviceAccess();
+                allowPublic.IsChecked = access.PublicEnabled;
+                var addresses = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                    .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up &&
+                        n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback)
+                    .OrderByDescending(n => n.GetIPProperties().GatewayAddresses.Count != 0 &&
+                        n.GetIPProperties().UnicastAddresses.Any(a => a.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                            IsLanAddress(a.Address)))
+                    .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
+                    .Where(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).Distinct().ToArray();
+                address.Text = addresses.FirstOrDefault()?.ToString() ?? "—";
+                remainingAddresses.Text = string.Join("   ·   ", addresses.Skip(1));
+                addressOptions.Visibility = addresses.Length > 1 ? Visibility.Visible : Visibility.Collapsed;
+                fingerprint.Text = access.HostKey[..16];
+                if (!loaded)
+                {
+                    var credentialTarget = "PiuLink/ConnectionPassword/" + access.HostKey;
+                    var saved = new WindowsCredentialStore().Read(credentialTarget);
+                    if (saved is not null && access.Authority.MatchesConfiguredPassword(saved.Secret)) password.Password = saved.Secret;
+                    else if (access.Authority.HasPassword) passwordStatus.Text = "已有密码继续有效。重新输入并保存后可查看。";
+                    loaded = true;
+                }
+                var rows = access.Authority.GetDevices();
+                devices.ItemsSource = rows;
+                devices.SelectedItem = rows.FirstOrDefault(device => device.KeyFingerprint == previous);
+                if (devices.SelectedItem is null) deviceStatus.Text = $"已连接 {rows.Length} 台设备";
+            }
+            catch (Exception error) { deviceStatus.Text = "设备列表暂不可用。"; _ = _log.WriteAsync(error.GetType().Name); }
+        }
+
+        devices.SelectionChanged += (_, _) =>
+        {
+            var selected = devices.SelectedItem as ConnectedDevice;
+            trust.IsEnabled = remove.IsEnabled = selected is not null;
+            trust.Content = selected?.Trusted == true ? "取消信任" : "设为信任";
+            if (selected is not null) deviceStatus.Text = selected.Trusted ? "已信任 · 验证设备身份后免密" : "每次连接需授权 · 可由主机仅允许本次";
+        };
+        refresh.Click += (_, _) => Refresh();
+        save.Click += async (_, _) =>
+        {
+            Mask();
+            string candidate = password.Password;
+            if (!DeviceAccessAuthority.ValidPassword(candidate)) {
+                passwordStatus.Text = "请输入 8 到 128 个字符，不能全为空白或包含控制字符。";
+                return;
+            }
+            saving = true;
+            bool applied = false;
+            password.IsEnabled = reveal.IsEnabled = save.IsEnabled = false;
+            try
+            {
+                if (!await VerifyDeviceAccessOwnerAsync()) { passwordStatus.Text = "请在这台电脑上完成身份验证。"; return; }
+                var access = GetDeviceAccess();
+                await access.SetPasswordAsync(candidate, CancellationToken.None);
+                applied = true;
+                try { new WindowsCredentialStore().Write("PiuLink/ConnectionPassword/" + access.HostKey, new("local", candidate)); }
+                catch (System.ComponentModel.Win32Exception) { passwordStatus.Text = "密码已生效，Windows 未能保存可查看的副本。"; return; }
+                passwordStatus.Text = "连接密码已保存。";
+            }
+            catch (ArgumentException) { passwordStatus.Text = "请输入 8 到 128 个字符的密码。"; }
+            catch (Exception error) { passwordStatus.Text = "保存密码失败，请稍后重试。"; _ = _log.WriteAsync(error.GetType().Name); }
+            finally {
+                saving = false;
+                password.IsEnabled = reveal.IsEnabled = true;
+                save.IsEnabled = !applied;
+            }
+        };
+        allowPublic.Click += async (_, _) =>
+        {
+            allowPublic.IsEnabled = false;
+            try
+            {
+                if (!await VerifyDeviceAccessOwnerAsync()) return;
+                await GetDeviceAccess().SetPublicAsync(allowPublic.IsChecked == true, CancellationToken.None);
+            }
+            catch (Exception error) { passwordStatus.Text = "公网直连设置未能保存。"; _ = _log.WriteAsync(error.GetType().Name); }
+            finally { allowPublic.IsChecked = _deviceAccess?.PublicEnabled == true; allowPublic.IsEnabled = true; }
+        };
+        trust.Click += async (_, _) =>
+        {
+            if (devices.SelectedItem is not ConnectedDevice selected) return;
+            trust.IsEnabled = false;
+            try
+            {
+                if (!selected.Trusted && !ConfirmAccess("信任设备",
+                    $"{selected.Name} · 设备标识 {selected.KeyFingerprint[..12]}。以后它可以免密远控这台电脑。只信任自己管理的设备。",
+                    "继续设为信任", false)) return;
+                if (!await VerifyDeviceAccessOwnerAsync()) {
+                    deviceStatus.Text = "请在这台电脑上验证身份后更改信任。";
+                    return;
+                }
+                if (!await GetDeviceAccess().ChangeTrustAsync(selected.KeyFingerprint, !selected.Trusted, CancellationToken.None))
+                    deviceStatus.Text = "设备信任状态未能更新。";
+                else Refresh();
+            }
+            catch (Exception error) { deviceStatus.Text = "设备信任状态未能更新。"; _ = _log.WriteAsync(error.GetType().Name); }
+            finally { trust.IsEnabled = devices.SelectedItem is not null; }
+        };
+        remove.Click += async (_, _) =>
+        {
+            if (devices.SelectedItem is not ConnectedDevice selected) return;
+            remove.IsEnabled = false;
+            try
+            {
+                if (!await VerifyDeviceAccessOwnerAsync()) { deviceStatus.Text = "请在这台电脑上验证身份后移除设备。"; return; }
+                if (!await GetDeviceAccess().RemoveAsync(selected.KeyFingerprint, CancellationToken.None))
+                    deviceStatus.Text = "无法移除此设备。";
+                else Refresh();
+            }
+            catch (Exception error) { deviceStatus.Text = "无法移除此设备。"; _ = _log.WriteAsync(error.GetType().Name); }
+            finally { remove.IsEnabled = devices.SelectedItem is not null; }
+        };
+
+        var passwordControls = new Grid();
+        passwordControls.ColumnDefinitions.Add(new ColumnDefinition());
+        passwordControls.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        passwordControls.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        foreach (System.Windows.Controls.Control field in new System.Windows.Controls.Control[] { password, plain }) {
+            field.Height = 40;
+            field.Padding = new Thickness(10, 3, 10, 3);
+            field.VerticalContentAlignment = VerticalAlignment.Center;
+        }
+        Grid.SetColumn(reveal, 1);
+        Grid.SetColumn(save, 2);
+        reveal.Margin = save.Margin = new Thickness(4, 0, 0, 0);
+        passwordControls.Children.Add(password);
+        passwordControls.Children.Add(plain);
+        passwordControls.Children.Add(reveal);
+        passwordControls.Children.Add(save);
+        var actions = Buttons(refresh, trust, remove);
+        actions.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
+        var security = Disclosure(HostSymbol.Shield, Stack(
+            Field("已连接设备", devices),
+            Field("授权状态", deviceStatus),
+            Field("设备操作", actions),
+            allowPublic));
+        security.Header = "设备信任与公网设置";
+        security.IsExpanded = true;
+        _accessSecurity = security;
+        security.Expanded += (_, _) => Refresh();
+        var settings = Stack(Field("本机 IP", address), Field("主机标识", fingerprint), Field("连接密码", passwordControls), passwordStatus, addressOptions);
+        System.Windows.Automation.AutomationProperties.SetName(password, "连接密码");
+        System.Windows.Automation.AutomationProperties.SetName(plain, "连接密码（可见）");
+        passwordStatus.TextWrapping = TextWrapping.Wrap;
+        passwordStatus.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+        settings.IsVisibleChanged += (_, _) => { if (settings.IsVisible) Refresh(); else Mask(); };
+        return settings;
+    }
+
+    private static bool IsLanAddress(System.Net.IPAddress address)
+    {
+        var bytes = address.GetAddressBytes();
+        return bytes.Length == 4 && (bytes[0] == 10 || (bytes[0] == 192 && bytes[1] == 168) ||
+            (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31));
+    }
+
+    private async Task<bool> VerifyDeviceAccessOwnerAsync()
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return false;
+        if (await UserConsentVerifier.CheckAvailabilityAsync() != UserConsentVerifierAvailability.Available) return false;
+        var handle = new WindowInteropHelper(InteractionWindow).EnsureHandle();
+        var verification = await UserConsentVerifierInterop.RequestVerificationForWindowAsync(handle,
+            "验证 Windows 用户身份以更改 PiuLink 连接权限。");
+        return verification == UserConsentVerificationResult.Verified;
+    }
+}

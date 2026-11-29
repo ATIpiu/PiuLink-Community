@@ -70,6 +70,16 @@ public sealed class HostCompanionClient : IDisposable
                 ?? inventory.Displays.FirstOrDefault(display => !display.IsVirtual)
                 ?? inventory.Displays.FirstOrDefault(display => display.IsVirtual);
 
+    public static HostDisplay ResolvePrivacyDisplay(HostDisplayInventory inventory, StreamProfile profile)
+    {
+        var virtualDisplays = inventory.Displays.Where(display => display.IsVirtual).ToArray();
+        if (virtualDisplays.Length == 0)
+            throw new InvalidOperationException("无法启用隐私屏。请先在对方电脑的屏幕设置中启用虚拟显示器。");
+        return virtualDisplays.FirstOrDefault(display => (display.Modes ?? []).Any(mode =>
+            mode.Resolution == profile.Resolution && mode.Fps == profile.FramesPerSecond))
+            ?? throw new InvalidOperationException("虚拟屏不支持当前分辨率或帧率，请在画面设置中调整后重试。");
+    }
+
     public static HostDisplay? ResolveStreamDisplay(HostDisplayInventory inventory, string? displayId, StreamProfile profile)
     {
         var display = ResolveDisplay(inventory, displayId);
@@ -96,11 +106,12 @@ public sealed class HostCompanionClient : IDisposable
         }
         return request;
     }
-    public async Task<string> PrepareAsync(HostEndpoint endpoint, HostDisplay? display, StreamProfile profile, CancellationToken token) {
+    public async Task<string> PrepareAsync(HostEndpoint endpoint, HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit = null) {
         using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
         var selection = Selection(display, profile);
         string sessionId = Guid.NewGuid().ToString();
         selection["requestId"] = sessionId;
+        if (accessPermit != null) selection["accessPermit"] = accessPermit;
         Streaming.GameStreamHttpClient.PreparedRequests[endpoint.Host] = sessionId;
         for (int attempt = 0; ; attempt++) {
             var payload = JsonSerializer.Serialize(selection, Json);
@@ -122,6 +133,7 @@ public sealed class HostCompanionClient : IDisposable
                     throw new IOException("Host 屏幕不支持当前分辨率、帧率或显示模式。");
                 if (!string.IsNullOrEmpty(reason) && reason is not ("stream_active" or "display_recovering"))
                     throw new IOException($"Host 无法准备屏幕（{reason}）。");
+                if (accessPermit != null) throw new IOException("主机正在使用或恢复桌面。请稍后重新连接。");
                 if (attempt < 39) { await Task.Delay(500, token); continue; }
                 throw new IOException(reason == "display_recovering" ? "Host 仍在恢复屏幕，请稍后重试。" : "Host 仍有串流连接，请稍后重试。");
             }

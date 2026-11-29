@@ -12,6 +12,8 @@ using PiuLink.Host.Core.Tests;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Device access binds password, trust, nonce and route to the registered key", DeviceAccessTests.Run),
+    ("TLS device access pins the Host and requires the protected device key", DeviceAccessTlsTests.Run),
     ("GPU vendors are classified", TestGpuClassification),
     ("Running Tailscale is ready", TestTailscaleReady),
     ("Tailscale status with empty TailscaleIPs array does not crash", TestTailscaleEmptyIps),
@@ -23,6 +25,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Sunshine read retries are bounded and preserve HTTP errors", TestSunshineReadFailures),
     ("Sunshine closes a retained application through the local API", TestSunshineCloseCurrentApplication),
     ("Sunshine pairing sends the Moonlight PIN", TestSunshinePairing),
+    ("Revoking a pairing preserves the exact ID returned by the engine", TestPairingRemoval),
     ("Sunshine pairing PIN validation is strict", TestSunshinePinValidation),
     ("Sunshine display inventory parses physical and virtual displays", TestSunshineDisplayParsing),
     ("Sunshine display inventory uses the newest topology", TestSunshineLatestDisplayParsing),
@@ -232,6 +235,24 @@ static async Task TestSunshineCloseCurrentApplication()
     using var client = new SunshineApiClient(httpClient, new Uri("https://localhost:47990/"));
 
     await client.CloseCurrentApplicationAsync("admin", "secret");
+}
+
+static async Task TestPairingRemoval()
+{
+    const string deviceId = "ABCDEF12-abcd-4321-9876-A1B2C3D4E5F6";
+    using var http = new HttpClient(new FakeHttpHandler(async (request, token) => {
+        var response = JsonSerializer.Serialize(new { named_certs = new[] { new { uuid = deviceId, name = "Pad" } } });
+        if (request.Method == HttpMethod.Post) {
+            AssertEqual("/api/clients/unpair", request.RequestUri?.AbsolutePath);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            AssertEqual(deviceId, body.RootElement.GetProperty("uuid").GetString());
+            response = "{\"status\":true}";
+        }
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(response) };
+    }));
+    using var client = new SunshineApiClient(http, new Uri("https://localhost:47990/"));
+    var device = (await client.GetPairedDevicesAsync("admin", "secret")).Single();
+    await client.RevokePairingAsync(device.Id, "admin", "secret");
 }
 
 static async Task TestSunshinePairing()
