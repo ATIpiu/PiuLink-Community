@@ -29,6 +29,7 @@ mod frame_rate;
 mod fec;
 mod identity;
 mod input;
+mod pointer_geometry;
 #[path = "../../integration/wire/input_batch.rs"]
 mod input_batch;
 #[path = "../../integration/wire/keyboard.rs"]

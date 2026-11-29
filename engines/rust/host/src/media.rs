@@ -248,7 +248,11 @@ impl Capture {
         Some(origin.checked_add(pts.checked_sub(first)?)?.min(now))
     }
 
-    fn start(m: Mode, output: Option<&str>, capture: Option<&str>) -> Result<Self> {
+    fn start(
+        m: Mode,
+        output: Option<&str>,
+        capture: Option<&str>,
+    ) -> Result<(Self, crate::input::PointerTarget)> {
         let index = output
             .map(crate::display::output_index)
             .transpose()?
@@ -292,7 +296,14 @@ impl Capture {
             Some("wgc") => &automatic[..1],
             Some(other) => anyhow::bail!("unsupported Windows capture setting: {other}"),
         };
-        Self::try_sources(m, &encoder_path()?, sources)
+        let capture = Self::try_sources(m, &encoder_path()?, sources)?;
+        Ok((
+            capture,
+            crate::input::PointerTarget {
+                monitor: desc.Monitor.0 as usize,
+                video: [m.width, m.height],
+            },
+        ))
     }
 
     fn try_sources(
@@ -795,7 +806,9 @@ pub fn stream(
         }
         if let (Some(_), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
-                capture = Some(Capture::start(mode, output, capture_method)?);
+                let (started, target) = Capture::start(mode, output, capture_method)?;
+                input.target = Some(target);
+                capture = Some(started);
                 if let Some(route) = audio_route.take() {
                     sound = crate::audio::Worker::start(
                         audio_socket.take().context("missing audio socket")?,
@@ -879,7 +892,7 @@ mod tests {
                 .replace("encoderCscMode:3", &format!("encoderCscMode:{csc}"))
                 .replace("Format:0", "Format:2");
             let mode = Mode::from_sdp(&sdp, None, None).unwrap();
-            let mut capture = Capture::start(mode, None, Some("ddx")).unwrap();
+            let (mut capture, _) = Capture::start(mode, None, Some("ddx")).unwrap();
             assert!(matches!(capture.source, DesktopSource::ScRgb { .. }));
             let frame = capture.first.take().unwrap();
             drop(capture);
@@ -921,7 +934,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut capture = Capture::start(mode, None, None).unwrap();
+        let (mut capture, _) = Capture::start(mode, None, None).unwrap();
         assert!(capture.first.take().unwrap().key);
         let old_pid = capture.child.id();
         let mut refresh = Refresh::default();

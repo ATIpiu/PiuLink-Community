@@ -31,6 +31,64 @@ pub struct SessionInput {
     replay: Sequences,
     keys: BTreeSet<u8>,
     buttons: BTreeSet<u8>,
+    pub target: Option<PointerTarget>,
+}
+
+pub struct PointerTarget {
+    pub monitor: usize,
+    pub video: [u32; 2],
+}
+
+impl PointerTarget {
+    fn send_absolute(&self, point: [i32; 2], extent: [i32; 2]) -> Result<()> {
+        use windows_sys::Win32::{
+            Graphics::Gdi::{GetMonitorInfoW, MONITORINFO},
+            UI::{
+                HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+                WindowsAndMessaging::{
+                    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                    SM_YVIRTUALSCREEN,
+                },
+            },
+        };
+        // SendInput also interprets VIRTUALDESK coordinates using the caller's
+        // DPI context. Keep the physical geometry and delivery in the same scope.
+        unsafe {
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if previous.is_null() {
+                return Ok(());
+            }
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let found = GetMonitorInfoW(self.monitor as _, &mut info);
+            let r = info.rcMonitor;
+            let viewport = crate::pointer_geometry::Viewport {
+                origin: [
+                    r.left - GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    r.top - GetSystemMetrics(SM_YVIRTUALSCREEN),
+                ],
+                display: [r.right - r.left, r.bottom - r.top],
+                desktop: [
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                ],
+                video: self.video,
+            };
+            let result = match (found != 0, viewport.absolute(point, extent)) {
+                (true, Some([x, y])) => send(mouse(
+                    MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK,
+                    x,
+                    y,
+                    0,
+                )),
+                _ => Ok(()),
+            };
+            SetThreadDpiAwarenessContext(previous);
+            result
+        }
+    }
 }
 fn keyboard_input(code: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
@@ -141,15 +199,8 @@ impl SessionInput {
             }
             7 => send(mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0))?,
             5 => {
-                let (w, h) = (short(14), short(16));
-                if w > 1 && h > 1 {
-                    let scale = |v: i32, size: i32| v.clamp(0, size - 1) * 65535 / (size - 1);
-                    send(mouse(
-                        MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
-                        scale(short(8), w),
-                        scale(short(10), h),
-                        0,
-                    ))?;
+                if let Some(target) = &self.target {
+                    target.send_absolute([short(8), short(10)], [short(14), short(16)])?;
                 }
             }
             8 | 9 => {
@@ -205,6 +256,81 @@ impl Drop for SessionInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "moves the physical cursor; requires an interactive secondary monitor"]
+    fn absolute_input_stays_on_the_selected_monitor_including_letterbox_edges() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{GetPhysicalCursorPos, SetPhysicalCursorPos},
+        };
+        let position = || {
+            let mut p = POINT::default();
+            assert_ne!(unsafe { GetPhysicalCursorPos(&mut p) }, 0);
+            [p.x, p.y]
+        };
+        struct Restore([i32; 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    SetPhysicalCursorPos(self.0[0], self.0[1]);
+                }
+            }
+        }
+        let saved = Restore(position());
+        let display = crate::display::active_displays()
+            .into_iter()
+            .find(|row| row["info"]["primary"] == false)
+            .expect("requires a secondary monitor");
+        let index = crate::display::output_index(display["device_id"].as_str().unwrap()).unwrap();
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        let desc = unsafe {
+            factory
+                .EnumAdapters1(0)
+                .unwrap()
+                .EnumOutputs(index)
+                .unwrap()
+                .GetDesc()
+        }
+        .unwrap();
+        let mode = crate::display::current_mode(&desc.DeviceName).unwrap();
+        let origin = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
+        let (w, h) = (mode.dmPelsWidth as i32, mode.dmPelsHeight as i32);
+        let mut input = SessionInput::default();
+        let packet = |x: i16, y: i16| {
+            let mut p = [0; 18];
+            p[..4].copy_from_slice(&14u32.to_be_bytes());
+            p[4..8].copy_from_slice(&5u32.to_le_bytes());
+            p[8..10].copy_from_slice(&x.to_be_bytes());
+            p[10..12].copy_from_slice(&y.to_be_bytes());
+            p[14..16].copy_from_slice(&1000i16.to_be_bytes());
+            p[16..18].copy_from_slice(&1000i16.to_be_bytes());
+            p
+        };
+        input.input(&packet(0, 0)).unwrap();
+        assert_eq!(position(), saved.0, "input before capture must be ignored");
+        input.target = Some(PointerTarget {
+            monitor: desc.Monitor.0 as usize,
+            video: [w as u32, 2 * h as u32],
+        });
+        // The encoded video has black bars covering its top and bottom quarters.
+        for (x, y, px, py) in [
+            (0, 0, 0, 0),
+            (1000, 1000, w - 1, h - 1),
+            (500, 500, w / 2, h / 2),
+            (250, 125, w / 4, 0),
+            (750, 875, 3 * w / 4, h - 1),
+        ] {
+            input.input(&packet(x, y)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let [a, b] = position();
+            assert!((origin.x..origin.x + w).contains(&a) && (origin.y..origin.y + h).contains(&b));
+            assert!(
+                (a - origin.x - px).abs() <= 1 && (b - origin.y - py).abs() <= 1,
+                "{x},{y} mapped to {a},{b}"
+            );
+        }
+    }
     #[test]
     fn only_authenticated_fresh_recovery_requests_reach_the_encoder() {
         use crate::video_control::VideoRequest;
