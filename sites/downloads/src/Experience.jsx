@@ -359,6 +359,18 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 整合版 0.2.190",
+    tag: "windows-0.2.190",
+    date: "2026-11-29",
+    changes: ["帮助与更新页可查看当前安装版本，再检查或下载安装包。", "侧栏按内容取宽，主机设置在窄窗口中自动改为上下排列。"],
+  },
+  {
+    title: "Android 0.3.301",
+    tag: "android-0.3.301",
+    date: "2026-11-29",
+    changes: ["进入设置，右上角即可检查更新。更新页跟随应用主题。", "设备名称与 P2P 邀请分行，隐私屏和应用库会根据可用空间排列。", "扫码留空密码会向主机请求本次授权。"],
+  },
+  {
     title: "Windows 整合版 0.2.188",
     tag: "windows-0.2.188",
     date: "2026-11-29",
