@@ -73,3 +73,9 @@ Rust 通过 Windows 枚举已连接的活动显示器，并保留旧引擎的显
 用 `cargo build --release --bins` 生成服务和串流进程。运行 `Stage-WindowsDevelopmentHost.ps1` 时，通过 `-RustHost` 和 `-RustService` 指定两个 EXE。构建 Windows Host WiX 项目时把这个目录传给 `PiuLinkRustEngineDirectory`，再用 `apps/windows-suite/Build-WindowsSuite.ps1` 与 Windows Client MSI 组装套件。升级前备份原用户状态并结束串流。
 
 Windows 服务 `PiuLinkRustStream` 自动启动。用户登录物理控制台后，服务在该用户的会话启动串流进程。首次连接仍需通过原配对证书、桌面访问授权和显示选择。当前服务版支持 IPv4、物理屏和 H.264 SDR 桌面。
+
+### Windows 原配对客户端重启验收（2026-11-29）
+
+本地开发套件 0.2.185（Host 0.2.179）安装后移除了旧引擎程序和 Sunshine 服务。实机于 21:43（UTC+8）重启。原用户登录后，自动服务在会话 0 运行，在物理控制台会话 1 启动 Rust Host。原先的 6 条配对和 Host 证书得到保留。双网卡的同机测试将原客户端卡片的本地地址缓存修正为用于申请授权的以太网地址。
+
+已安装的 Windows 客户端通过原有证书和桌面授权，按 1280×720、30 fps、H.264 连接本机 Host。重启前及重启后均在客户端窗口采到黑、白、黑、白四次变化，断开后桌面恢复事务自动完成。此次覆盖本人登录后的物理桌面和本机 Windows 接收端。
