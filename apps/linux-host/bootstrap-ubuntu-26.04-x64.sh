@@ -31,9 +31,13 @@ download() {
     mv -f "$name.partial" "$name"
 }
 
-download sunshine.AppImage \
-    https://github.com/LizardByte/Sunshine/releases/download/v2026.516.143833/sunshine.AppImage \
-    d0ee0a9cfb66f27869b559455f84622d21615047ccf3443c9a2f572ca971c7a2 sha256sum
+if [[ ! -x "$source_dir/native/sunshine" ]]; then
+    download sunshine.AppImage \
+        https://github.com/LizardByte/Sunshine/releases/download/v2026.516.143833/sunshine.AppImage \
+        d0ee0a9cfb66f27869b559455f84622d21615047ccf3443c9a2f572ca971c7a2 sha256sum
+    chmod 700 sunshine.AppImage
+    (cd "$base/runtime"; ../downloads/sunshine.AppImage --appimage-extract > extract.log)
+fi
 mkdir -p "$base/runtime/desktop"
 if [[ ! -x "$source_dir/app/PiuLink.Host.Linux" ]]; then
     download dotnet-runtime.tar.gz \
@@ -42,8 +46,6 @@ if [[ ! -x "$source_dir/app/PiuLink.Host.Linux" ]]; then
     mkdir -p "$base/runtime/dotnet"
     tar -xzf dotnet-runtime.tar.gz -C "$base/runtime/dotnet"
 fi
-chmod 700 sunshine.AppImage
-(cd "$base/runtime"; ../downloads/sunshine.AppImage --appimage-extract > extract.log)
 
 if [[ ! -x "$source_dir/app/PiuLink.Host.Linux" ]]; then
     mkdir -p ubuntu

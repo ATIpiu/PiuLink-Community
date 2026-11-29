@@ -25,7 +25,14 @@ fi
 dotnet_bin=${PIULINK_DOTNET:-dotnet}
 if [[ -z "${PIULINK_DOTNET:-}" && -x "$base/runtime/dotnet/dotnet" ]]; then dotnet_bin="$base/runtime/dotnet/dotnet"; fi
 sunshine=${PIULINK_SUNSHINE:-sunshine}
-if [[ -z "${PIULINK_SUNSHINE:-}" && -x "$base/runtime/squashfs-root/AppRun" ]]; then sunshine="$base/runtime/squashfs-root/AppRun"; fi
+if [[ -z "${PIULINK_SUNSHINE:-}" ]]; then
+    sender_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    if [[ -x "$sender_dir/native/sunshine" ]]; then
+        sunshine="$sender_dir/native/sunshine"
+    elif [[ -x "$base/runtime/squashfs-root/AppRun" ]]; then
+        sunshine="$base/runtime/squashfs-root/AppRun"
+    fi
+fi
 app_dir=${PIULINK_HOST_APP_DIR:-$base/app}
 host=("$dotnet_bin" "$app_dir/PiuLink.Host.Linux.dll")
 if [[ -z "${PIULINK_DOTNET:-}" && -x "$app_dir/PiuLink.Host.Linux" ]]; then host=("$app_dir/PiuLink.Host.Linux"); fi

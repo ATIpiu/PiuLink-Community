@@ -21,6 +21,8 @@ systemctl --user enable --now piulink-host.service
 
 ## 构建
 
+在同一个 payload 目录准备发送引擎。使用含递归子模块的 Sunshine `v2026.516.143833` 检出和该版本的 Linux 构建依赖，运行 `python3 apps/linux-host/build-engine.py <Sunshine源码> <独立构建目录> <payload目录>`。可在参数末尾用 `--` 后接 CMake 选项。整合包包含编译后的发送引擎、网页和着色器资源，桌面用户继续沿用原配对。
+
 在 Ubuntu 26.04 x64 上，从包含递归子模块的 Qt v6.2.0 源码检出构建接收引擎。使用独立检出，构建脚本会应用 PiuLink 窗口和图标补丁。运行 `python3 apps/linux-client/build-engine.py <源码检出> <构建目录> <payload目录>`，将下述两个 .NET 发布目录和 X11 库放入同一 payload。
 
 以自包含模式分别发布 `apps/macos-client/src/PiuLink.Mac` 与 `apps/linux-host/src/PiuLink.Host.Linux`，目标为 `linux-x64`，输出到同一目录下的 `client/` 和 `host/`。在 Ubuntu 26.04 用 `apps/linux-host/build-x11-input.sh` 将 `libpiulink-x11-input.so` 编译到该目录。在 Linux 上运行 `tools/build-linux-deb.py --suite-apps <该目录> --packages <输出目录> --licenses licenses --client-notices <第三方声明目录>`。

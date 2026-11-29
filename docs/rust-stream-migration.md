@@ -49,10 +49,12 @@ On November 29 the Windows candidate (EXE SHA-256 `92255ce4f1acd0d365c21313966f8
 
 A separate diagnostic sender dropped the first data shard of frame 1 before UDP transmission. In separate AVC and HEVC sessions, the receiver's recovery log and its successful decoder output both identified frame 1. All four subsequent gray levels matched in both sessions. This was a single-shard recovery trial on Windows loopback. Test instrumentation was confined to the diagnostic binaries.
 
+The Ubuntu 26.04 x86-64 suite now packages a source-built sender and its assets. In a test of the extracted DEB, the normal Host script launched the packaged binary (SHA-256 `db97a20403de1548c1272faf4b7f6bf0669d250136ea8fa9eecd170f70e184fe`) with a copy of the existing test pairing. On two separate Xvfb desktops, the native receiver negotiated AVC and HEVC from the X11 software sender. The first blocks contained 1 data + 2 parity shards for AVC and 4 + 2 for HEVC. For both codecs, source colors `e04030`, `3090e0`, `23bc57` yielded `df402e`, `2e90de`, `21bd56` on the receiving desktop. Both sessions disconnected. The test DEB was built privately with the existing suite version and X11 test configuration.
+
 ## Remaining ownership
 
 - Windows Host uses the Sunshine runtime with Rust capture, NVENC input registration and live rate controls. Native session scheduling, remaining encoder orchestration, transport/control and platform paths require a call-site audit and migration.
-- Linux Host bootstrap currently extracts the upstream Sunshine AppImage. The Linux sender needs a Rust-enabled build wired into the actual installer and a real source-to-decoder test.
+- Linux suite Host uses Rust video FEC assembly. Its Sunshine capture, encoder, packetization, session and socket paths still need migration. The older standalone distribution can still use the upstream AppImage.
 - Desktop, Apple and Harmony receivers still use C for portions of frame lifecycle, queue ownership, timing, transport and disconnect/recovery. Android already has additional Rust modules for those paths. They must be compared against each client's pinned behavior before reuse.
 - Android still has JNI/native session and MediaCodec integration. Rust ownership of lifecycle, retries and packet delivery must be checked against the signed app's build, including reconnect tests.
 - The browser desktop path uses a separate WebRTC transport. Audit the project's capture, signaling and media decisions at its entry point. Browser APIs and external WebRTC implementation remain platform dependencies.

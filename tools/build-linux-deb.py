@@ -116,6 +116,15 @@ def host(root, docs, arch, version, args):
         bridge = payload / "native/libpiulink-x11-input.so"
         shutil.copyfile(args.suite_apps / bridge.name, bridge)
         bridge.chmod(0o755)
+        sender = payload / "native/sunshine"
+        shutil.copy2(args.suite_apps / sender.name, sender)
+        verify_elf(sender, arch)
+        exports = subprocess.check_output(["nm", "-D", "--defined-only", sender], text=True)
+        required = {"pl_video_block_plan", "pl_video_block_fill"}
+        if required - {line.split()[-1] for line in exports.splitlines() if line.split()}:
+            raise ValueError("The suite sender is missing Rust video FEC")
+        unpack(args.suite_apps / "sunshine-assets.tar", "sunshine", root / "usr/share/piulink-host/sunshine")
+        shutil.copyfile(args.suite_apps / "sunshine-LICENSE", docs / "sunshine-LICENSE")
         for name in ("bootstrap-ubuntu-26.04-x64.sh", "piulink-host.service", "README.md"):
             write(payload / name, (ROOT / "apps/linux-host" / name).read_text("utf8"), 0o755 if name.endswith(".sh") else 0o644)
     else:
@@ -139,7 +148,7 @@ def host(root, docs, arch, version, args):
     (payload / "README.md").rename(docs / "README-upstream.md")
     write(docs / "README.Debian",
           "On Ubuntu 26.04 x86-64, run piulink-host-setup-user as your desktop user.\n"
-          "This downloads the pinned runtime and Sunshine. Then choose your mode with\n"
+          "This prepares the user runtime. Then choose your mode with\n"
           "/usr/bin/piulink-host setup desktop (or headless) and run\n"
           "systemctl --user enable --now piulink-host.service.\n")
 
@@ -196,7 +205,8 @@ def suite(root, docs, arch, version, args):
           "PiuLink integration: apps/linux-client/build-engine.py and engines/rust/integration/portable.\n")
     (root / "debian").mkdir()
     (root / "debian/control").touch()
-    native_deps = subprocess.check_output(["dpkg-shlibdeps", "-O", "-e" + str(engine.resolve())],
+    sender = root / "usr/lib/piulink-host/native/sunshine"
+    native_deps = subprocess.check_output(["dpkg-shlibdeps", "-O", "-e" + str(engine.resolve()), "-e" + str(sender.resolve())],
                                           cwd=root, text=True).strip().removeprefix("shlibs:Depends=")
     if not native_deps:
         raise ValueError("Could not determine native stream engine dependencies")
