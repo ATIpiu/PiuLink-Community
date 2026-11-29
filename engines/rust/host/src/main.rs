@@ -25,6 +25,7 @@ mod recovery;
 #[path = "../../integration/wire/rtsp_record.rs"]
 mod rtsp_record;
 mod session;
+mod video_control;
 #[path = "../../integration/wire/video_cipher.rs"]
 mod video_cipher;
 #[path = "../../integration/wire/video_header.rs"]

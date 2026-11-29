@@ -104,6 +104,8 @@ pub fn encoder_path() -> Result<PathBuf> {
 
 struct Capture {
     child: Child,
+    source: String,
+    hardware: bool,
     first: Option<Vec<u8>>,
     frames: mpsc::Receiver<Vec<u8>>,
 }
@@ -129,7 +131,7 @@ impl Capture {
                 .Monitor
         };
         let source = format!(
-            "gfxcapture=hmonitor={}:max_framerate={}:width={}:height={}:output_fmt=bgra",
+            "gfxcapture=hmonitor={}:max_framerate={}:width={}:height={}:resize_mode=scale_aspect:output_fmt=bgra",
             monitor.0 as usize, m.fps, m.width, m.height
         );
         let executable = encoder_path()?;
@@ -285,6 +287,8 @@ impl Capture {
         });
         Ok(Self {
             child,
+            source: source.to_owned(),
+            hardware,
             frames,
             first: None,
         })
@@ -296,11 +300,62 @@ struct Sender {
     frame: u32,
     cipher: VideoCipher,
 }
+fn is_idr(au: &[u8]) -> bool {
+    au.windows(4).any(|p| p[..3] == [0, 0, 1] && p[3] & 31 == 5)
+}
+
+// The FFmpeg subprocess cannot invalidate references or force a picture type
+// on a queued frame. Race a fresh encoder's IDR against the active GOP. Keep
+// sending the active stream until an independently decodable picture is ready.
+#[derive(Default)]
+struct Refresh {
+    pending: Option<Capture>,
+    attempted: Option<Instant>,
+}
+impl Refresh {
+    fn request(&mut self, mode: Mode, active: &Capture) {
+        if self.pending.is_some()
+            || self
+                .attempted
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+        {
+            return;
+        }
+        self.attempted = Some(Instant::now());
+        match encoder_path()
+            .and_then(|exe| Capture::spawn(mode, &exe, &active.source, active.hardware))
+        {
+            Ok(next) => self.pending = Some(next),
+            Err(err) => eprintln!("Starting keyframe encoder: {err}"),
+        }
+    }
+
+    fn poll(&mut self, active: &mut Capture) {
+        let Some(next) = self.pending.as_mut() else {
+            return;
+        };
+        match next.frames.try_recv() {
+            Ok(au) if is_idr(&au) => {
+                next.first = Some(au);
+                std::mem::swap(active, next);
+            }
+            Ok(_) | Err(mpsc::TryRecvError::Empty)
+                if self
+                    .attempted
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2)) =>
+            {
+                return
+            }
+            _ => {}
+        }
+        self.pending.take();
+    }
+}
 impl Sender {
     fn send(&mut self, sock: &UdpSocket, to: SocketAddr, au: &[u8], m: Mode) -> Result<()> {
         let capacity = m.packet - 16;
         let mut header = [0; 8];
-        let idr = au.windows(4).any(|p| p[..3] == [0, 0, 1] && p[3] & 31 == 5);
+        let idr = is_idr(au);
         ensure!(
             pl_write_header(&mut header, au.len(), capacity as u32, idr, false, 0),
             "invalid header"
@@ -439,6 +494,7 @@ pub fn stream(
     let mut sound = None;
     let mut peer_id = None;
     let mut input = crate::input::SessionInput::default();
+    let mut refresh = Refresh::default();
     let mut dest = None;
     let mut last = Instant::now();
     let mut received_frame = Instant::now();
@@ -461,7 +517,11 @@ pub fn stream(
                 Event::Connect { peer, .. } => peer.disconnect_now(0),
                 Event::Disconnect { peer, .. } if Some(peer.id()) == peer_id => return Ok(()),
                 Event::Receive { peer, packet, .. } if Some(peer.id()) == peer_id => {
-                    input.receive(key, packet.data())?;
+                    if let (Some(_), Some(active)) =
+                        (input.receive(key, packet.data())?, capture.as_ref())
+                    {
+                        refresh.request(mode, active);
+                    }
                 }
                 _ => {}
             }
@@ -497,6 +557,7 @@ pub fn stream(
                 worker.check()?;
             }
             let capture = capture.as_mut().unwrap();
+            refresh.poll(capture);
             match capture
                 .first
                 .take()
@@ -504,6 +565,9 @@ pub fn stream(
             {
                 Ok(frame) => {
                     sender.send(&video, addr, &frame, mode)?;
+                    if refresh.pending.is_some() && is_idr(&frame) {
+                        refresh.pending.take();
+                    }
                     received_frame = Instant::now();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("capture/encoder stopped"),
@@ -522,6 +586,29 @@ pub fn stream(
 mod tests {
     use super::*;
     const SDP: &str = "a=x-nv-vqos[0].bw.maximumBitrateKbps:8000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and the bundled FFmpeg"]
+    fn refresh_starts_a_decodable_gop_on_the_selected_desktop() {
+        let mode = Mode::from_sdp(&SDP.replace("encoderCscMode:3", "encoderCscMode:2")).unwrap();
+        let mut capture = Capture::start(mode, None).unwrap();
+        assert!(is_idr(&capture.first.take().unwrap()));
+        let old_pid = capture.child.id();
+        let mut refresh = Refresh::default();
+        refresh.request(mode, &capture);
+        let pending = refresh.pending.as_ref().unwrap().child.id();
+        refresh.request(mode, &capture);
+        assert_eq!(refresh.pending.as_ref().unwrap().child.id(), pending);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while capture.child.id() == old_pid && Instant::now() < deadline {
+            refresh.poll(&mut capture);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(capture.child.id(), pending);
+        assert!(is_idr(&capture.first.take().unwrap()));
+        let next = capture.frames.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!is_idr(&next));
+    }
+
     #[test]
     fn accepts_encrypted_avc_and_rejects_unsupported_offers() {
         let mode = Mode::from_sdp(SDP).unwrap();
