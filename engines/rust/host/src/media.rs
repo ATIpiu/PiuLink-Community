@@ -78,11 +78,16 @@ impl Mode {
 }
 
 pub fn encoder_path() -> Result<PathBuf> {
-    let path = PathBuf::from(
-        std::env::var_os("PIULINK_FFMPEG")
-            .context("set PIULINK_FFMPEG to the Windows FFmpeg executable")?,
+    let path = match std::env::var_os("PIULINK_FFMPEG") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_exe()?
+            .with_file_name("codecs")
+            .join("ffmpeg.exe"),
+    };
+    ensure!(
+        path.is_absolute() && path.is_file(),
+        "missing Windows FFmpeg executable in codecs"
     );
-    ensure!(path.is_absolute() && path.is_file(), "invalid FFmpeg path");
     Ok(path)
 }
 
