@@ -1,4 +1,5 @@
 mod admin;
+#[cfg(test)]
 #[path = "../../integration/wire/annexb.rs"]
 mod annexb;
 #[path = "../../integration/wire/app_id.rs"]
@@ -11,6 +12,7 @@ mod codec_support;
 mod audio_sender;
 mod display;
 mod enrollment;
+mod encoded_frame;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;
 mod identity;

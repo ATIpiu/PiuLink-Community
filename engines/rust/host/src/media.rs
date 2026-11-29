@@ -1,5 +1,6 @@
 use crate::{
     codec::Codec,
+    encoded_frame::EncodedFrame,
     video_cipher::VideoCipher,
     video_header::pl_write_header,
     video_sender::{pl_video_shard, pl_video_source},
@@ -7,7 +8,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use rusty_enet::{Event, Host, HostSettings};
 use std::{
-    io::{self, Read},
+    io::{self, BufReader},
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -57,6 +58,7 @@ impl Mode {
         let codec = match field("x-nv-vqos[0].bitStreamFormat")? {
             0 => Codec::Avc,
             1 if crate::codec::hevc_available() => Codec::Hevc,
+            2 if crate::codec::av1_available() => Codec::Av1,
             _ => anyhow::bail!("unsupported video codec"),
         };
         ensure!(
@@ -131,8 +133,8 @@ struct Capture {
     child: Child,
     source: String,
     hardware: bool,
-    first: Option<Vec<u8>>,
-    frames: mpsc::Receiver<Vec<u8>>,
+    first: Option<EncodedFrame>,
+    frames: mpsc::Receiver<EncodedFrame>,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -168,6 +170,9 @@ impl Capture {
             m.fps
         );
         for (capture_source, hardware) in [(&source, true), (&source, false), (&legacy, false)] {
+            if m.codec == Codec::Av1 && !hardware {
+                continue;
+            }
             let mut capture = Self::spawn(m, &executable, capture_source, hardware)?;
             match capture.frames.recv_timeout(Duration::from_secs(3)) {
                 Ok(frame) => {
@@ -247,21 +252,22 @@ impl Capture {
                 "0",
                 "-zerolatency",
                 "1",
-                "-aud",
-                "1",
                 "-rc",
                 "cbr",
-                // The original NVENC configuration disables filler insertion.
-                // Some drivers still emit filler NALs in CBR mode. Exclude them
-                // before encrypting packets and computing their recovery shards.
-                "-bsf:v",
-                match m.codec {
-                    Codec::Avc => "filter_units=remove_types=12",
-                    Codec::Hevc => "filter_units=remove_types=38",
-                },
                 "-bufsize",
                 &format!("{}k", (m.bitrate_kbps / m.fps).max(1)),
             ]);
+            // The NVENC defaults disable filler. Some drivers emit filler
+            // NALs in CBR mode; remove only the codec's filler type.
+            match m.codec {
+                Codec::Avc => {
+                    command.args(["-aud", "1", "-bsf:v", "filter_units=remove_types=12"]);
+                }
+                Codec::Hevc => {
+                    command.args(["-aud", "1", "-bsf:v", "filter_units=remove_types=38"]);
+                }
+                Codec::Av1 => {}
+            }
         } else {
             command.args([
                 "-c:v",
@@ -279,11 +285,25 @@ impl Capture {
                     "-x265-params",
                     "aud=1:repeat-headers=1:scenecut=0:open-gop=0",
                 ],
+                Codec::Av1 => anyhow::bail!("software AV1 is disabled in automatic selection"),
             });
         }
         command
-            .args(["-f", m.codec.format(), "pipe:1"])
+            .args([
+                "-map",
+                "0:v:0",
+                "-stats_mux_pre",
+                "pipe:2",
+                "-stats_mux_pre_fmt",
+                "PLFRAME {size} {key}",
+                "-flush_packets",
+                "1",
+                "-f",
+                "data",
+                "pipe:1",
+            ])
             .stdin(Stdio::null())
+            .stderr(Stdio::piped())
             .stdout(Stdio::piped());
         #[cfg(windows)]
         {
@@ -292,33 +312,28 @@ impl Capture {
         }
         let mut child = command.spawn()?;
         let mut output = child.stdout.take().context("capture pipe unavailable")?;
+        let mut meta = BufReader::new(
+            child
+                .stderr
+                .take()
+                .context("capture metadata unavailable")?,
+        );
         let (tx, frames) = mpsc::sync_channel(3);
         thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 32768];
-            let mut scan = 0;
-            while let Ok(n) = output.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                while let Some(i) = buf[scan..]
-                    .windows(5)
-                    .position(|p| p[..4] == [0, 0, 0, 1] && m.codec.delimiter(p[4]))
-                {
-                    let split = scan + i;
-                    if split > 0 {
-                        let tail = buf.split_off(split);
-                        if tx.send(std::mem::replace(&mut buf, tail)).is_err() {
-                            return;
+            let max = 4092 * (m.packet - 16) - 8;
+            loop {
+                match EncodedFrame::read(&mut meta, &mut output, max) {
+                    Ok(Some(frame)) => {
+                        if tx.send(frame).is_err() {
+                            break;
                         }
                     }
-                    scan = 5;
+                    Ok(None) => break,
+                    Err(error) => {
+                        eprintln!("Reading encoded frame: {error}");
+                        break;
+                    }
                 }
-                if buf.len() > 4 * 1024 * 1024 {
-                    break;
-                }
-                scan = scan.max(buf.len().saturating_sub(4));
             }
         });
         Ok(Self {
@@ -363,12 +378,12 @@ impl Refresh {
         }
     }
 
-    fn poll(&mut self, active: &mut Capture, codec: Codec) {
+    fn poll(&mut self, active: &mut Capture) {
         let Some(next) = self.pending.as_mut() else {
             return;
         };
         match next.frames.try_recv() {
-            Ok(au) if codec.random_access(&au) => {
+            Ok(au) if au.key => {
                 next.first = Some(au);
                 std::mem::swap(active, next);
             }
@@ -385,10 +400,17 @@ impl Refresh {
     }
 }
 impl Sender {
-    fn send(&mut self, sock: &UdpSocket, to: SocketAddr, au: &[u8], m: Mode) -> Result<()> {
+    fn send(
+        &mut self,
+        sock: &UdpSocket,
+        to: SocketAddr,
+        frame: &EncodedFrame,
+        m: Mode,
+    ) -> Result<()> {
+        let au = &frame.data;
         let capacity = m.packet - 16;
         let mut header = [0; 8];
-        let idr = m.codec.random_access(au);
+        let idr = frame.key;
         ensure!(
             pl_write_header(&mut header, au.len(), capacity as u32, idr, false, 0),
             "invalid header"
@@ -590,7 +612,7 @@ pub fn stream(
                 worker.check()?;
             }
             let capture = capture.as_mut().unwrap();
-            refresh.poll(capture, mode.codec);
+            refresh.poll(capture);
             match capture
                 .first
                 .take()
@@ -598,7 +620,7 @@ pub fn stream(
             {
                 Ok(frame) => {
                     sender.send(&video, addr, &frame, mode)?;
-                    if refresh.pending.is_some() && mode.codec.random_access(&frame) {
+                    if refresh.pending.is_some() && frame.key {
                         refresh.pending.take();
                     }
                     received_frame = Instant::now();
@@ -624,7 +646,7 @@ mod tests {
     fn refresh_starts_a_decodable_gop_on_the_selected_desktop() {
         let mode = Mode::from_sdp(&SDP.replace("encoderCscMode:3", "encoderCscMode:2")).unwrap();
         let mut capture = Capture::start(mode, None).unwrap();
-        assert!(mode.codec.random_access(&capture.first.take().unwrap()));
+        assert!(capture.first.take().unwrap().key);
         let old_pid = capture.child.id();
         let mut refresh = Refresh::default();
         refresh.request(mode, &capture);
@@ -633,13 +655,13 @@ mod tests {
         assert_eq!(refresh.pending.as_ref().unwrap().child.id(), pending);
         let deadline = Instant::now() + Duration::from_secs(3);
         while capture.child.id() == old_pid && Instant::now() < deadline {
-            refresh.poll(&mut capture, mode.codec);
+            refresh.poll(&mut capture);
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(capture.child.id(), pending);
-        assert!(mode.codec.random_access(&capture.first.take().unwrap()));
+        assert!(capture.first.take().unwrap().key);
         let next = capture.frames.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(!mode.codec.random_access(&next));
+        assert!(!next.key);
     }
 
     #[test]
@@ -652,9 +674,16 @@ mod tests {
             let capture = Capture::spawn(mode, &exe,
                 "gfxcapture=monitor_idx=0:width=1280:height=720:resize_mode=scale_aspect:output_fmt=bgra",
                 hardware).unwrap();
-            let mut bytes = capture.frames.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert!(mode.codec.random_access(&bytes));
-            bytes.extend(capture.frames.recv_timeout(Duration::from_secs(3)).unwrap());
+            let first = capture.frames.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(first.key && mode.codec.random_access(&first.data));
+            let mut bytes = first.data;
+            bytes.extend(
+                capture
+                    .frames
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .data,
+            );
             let mut decoder = Command::new(&exe)
                 .args([
                     "-nostdin",
@@ -704,7 +733,7 @@ mod tests {
         );
         for (from, to) in [
             ("Enabled:7", "Enabled:3"),
-            ("Format:0", "Format:2"),
+            ("Format:0", "Format:3"),
             ("Wd:1280", "Wd:1279"),
             ("Size:1024", "Size:16"),
             ("maxFPS", "missing"),
