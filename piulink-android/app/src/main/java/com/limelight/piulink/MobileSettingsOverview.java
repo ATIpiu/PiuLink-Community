@@ -121,7 +121,7 @@ final class MobileSettingsOverview extends LinearLayout {
         LinearLayout entry = column();
         entry.setMinimumHeight(dp(100));
         entry.setGravity(Gravity.TOP | Gravity.START);
-        entry.setPaddingRelative(dp(16), dp(12), dp(16), dp(12));
+        entry.setPaddingRelative(dp(16), dp(15), dp(16), dp(15));
         action(entry, () -> open.accept(index));
         ImageView glyph = new ImageView(activity);
         glyph.setImageResource(icon);
@@ -145,7 +145,7 @@ final class MobileSettingsOverview extends LinearLayout {
         heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         LayoutParams params = new LayoutParams(-1, -2);
-        params.topMargin = categories.getChildCount() == 0 ? 0 : dp(20);
+        params.topMargin = categories.getChildCount() == 0 ? 0 : dp(24);
         heading.setPaddingRelative(dp(16), dp(6), dp(16), dp(8));
         categories.addView(heading, params);
         View rule = new View(activity);

@@ -16,7 +16,7 @@
     <dimen name="app_grid_small_column_width">124dp</dimen>
     <dimen name="app_grid_small_poster_width">108dp</dimen>
     <dimen name="app_grid_small_poster_height">145dp</dimen>
-    <dimen name="home_page_gutter">32dp</dimen>
+    <dimen name="home_page_gutter">40dp</dimen>
     <dimen name="home_header_top">36dp</dimen>
     <dimen name="detail_instrument_height">159dp</dimen>
 </resources>
