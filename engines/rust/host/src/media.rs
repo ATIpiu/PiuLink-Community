@@ -34,6 +34,7 @@ pub struct Mode {
     link_kbps: u32,
     audio_ms: u32,
     audio_bps: i32,
+    audio_layout: crate::stream_budget::AudioLayout,
 }
 impl Mode {
     pub fn check_launch(self, requested: Option<&str>) -> Result<Self> {
@@ -45,7 +46,11 @@ impl Mode {
         }
         Ok(self)
     }
-    pub fn from_sdp(s: &str, host: Option<&str>) -> Result<Self> {
+    pub fn from_sdp(
+        s: &str,
+        host: Option<&str>,
+        custom: Option<crate::stream_budget::AudioLayout>,
+    ) -> Result<Self> {
         let offer = crate::announce::parse(s.as_bytes()).context("invalid RTSP announcement")?;
         ensure!(
             (1..=120).contains(&offer.fps),
@@ -64,8 +69,8 @@ impl Mode {
             encryption & 7 == 7,
             "encrypted control, video and audio required"
         );
-        ensure!(offer.channels == 2, "only stereo audio is available");
-        let budget = crate::stream_budget::StereoBudget::from_offer(&offer, host);
+        let budget = crate::stream_budget::StreamBudget::from_offer(&offer, host, custom)
+            .context("unsupported audio channel count")?;
         let m = Self {
             codec,
             width: offer.width.try_into()?,
@@ -83,6 +88,7 @@ impl Mode {
                 u32::try_from(budget.video_kbps)?.saturating_mul(120) / 100
             },
             audio_bps: budget.audio_bps,
+            audio_layout: budget.layout,
             csc: offer.colorspace.try_into()?,
             packet: offer.packet_size.try_into()?,
             min_fec: offer.fec_min.try_into()?,
@@ -658,6 +664,7 @@ pub fn stream(
                     key_id,
                     mode.audio_ms,
                     mode.audio_bps,
+                    mode.audio_layout,
                 )?);
                 received_frame = Instant::now();
             }
@@ -708,8 +715,12 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop and the bundled FFmpeg"]
     fn refresh_starts_a_decodable_gop_on_the_selected_desktop() {
-        let mode =
-            Mode::from_sdp(&SDP.replace("encoderCscMode:3", "encoderCscMode:2"), None).unwrap();
+        let mode = Mode::from_sdp(
+            &SDP.replace("encoderCscMode:3", "encoderCscMode:2"),
+            None,
+            None,
+        )
+        .unwrap();
         let mut capture = Capture::start(mode, None).unwrap();
         assert!(capture.first.take().unwrap().key);
         let old_pid = capture.child.id();
@@ -733,7 +744,7 @@ mod tests {
     #[ignore = "requires the Windows desktop and packaged HEVC codecs"]
     fn hevc_hardware_and_software_produce_decodable_access_units() {
         use std::io::Write;
-        let mode = Mode::from_sdp(&SDP.replace("Format:0", "Format:1"), None).unwrap();
+        let mode = Mode::from_sdp(&SDP.replace("Format:0", "Format:1"), None, None).unwrap();
         let exe = encoder_path().unwrap();
         for hardware in [true, false] {
             let capture = Capture::spawn(mode, &exe,
@@ -779,17 +790,19 @@ mod tests {
 
     #[test]
     fn accepts_encrypted_avc_and_rejects_unsupported_offers() {
-        let mode = Mode::from_sdp(SDP, None).unwrap();
+        let mode = Mode::from_sdp(SDP, None, None).unwrap();
         assert_eq!(mode.min_fec, 0);
         for field in [
             "x-nv-video[0].dynamicRangeMode",
             "x-ss-video[0].chromaSamplingType",
         ] {
-            assert!(Mode::from_sdp(&format!("{SDP}a={field}:1\r\n"), None).is_err());
+            assert!(Mode::from_sdp(&format!("{SDP}a={field}:1\r\n"), None, None).is_err());
         }
         let negotiated = format!("{SDP}a=x-nv-vqos[0].fec.minRequiredFecPackets:2\r\n");
-        assert_eq!(Mode::from_sdp(&negotiated, None).unwrap().min_fec, 2);
-        assert!(Mode::from_sdp(&negotiated.replace("Packets:2", "Packets:-1"), None).is_err());
+        assert_eq!(Mode::from_sdp(&negotiated, None, None).unwrap().min_fec, 2);
+        assert!(
+            Mode::from_sdp(&negotiated.replace("Packets:2", "Packets:-1"), None, None).is_err()
+        );
         assert!(mode.check_launch(Some("1280x720x30")).is_ok());
         assert!(mode.check_launch(Some("1280x720x60")).is_err());
         assert_eq!(
@@ -803,7 +816,7 @@ mod tests {
             ("Size:1024", "Size:16"),
             ("maxFPS", "missing"),
         ] {
-            assert!(Mode::from_sdp(&SDP.replace(from, to), None).is_err());
+            assert!(Mode::from_sdp(&SDP.replace(from, to), None, None).is_err());
         }
     }
 }

@@ -6,7 +6,7 @@
 
 对 Community 的 `apps/stream-engine/upstream.json` 固定的 Sunshine `14ffa6fdaa53f7b51512be2b3d24f3939695403c` 应用 18 个项目补丁，并在固定的 Simple-Web-Server 子模块上应用 2 个依赖补丁。该配方标记为 `2026.516.143833-piulink.20`。此前实际安装的套件 0.2.182 中的清单标记为 `piulink.21-device-access`，记录的 Rust 修订为 `f27fe66`。其额外二进制改动与该配方之间尚待逐项核对。
 
-已找回 `.21-device-access` Windows 最终链接产物和构建脚本。其 EXE 与原套件的 SHA-256 均为 `087d47de1038e37c8c730ed459dfe7d076e2058b1d702b80f1ab7343aef82a30`，配套 Rust DLL 为 `228054e8f51aa75b569548787838073c2b4b54168eabfe8b111f43e471d96d32`。最终链接替换了设备访问相关的 `nvhttp.cpp` 和 `confighttp.cpp` 对象，其他对象沿用前序构建。十一组差分共 566 项，均已对照这份本地构建所留的源码或随套件交付的 DLL 回放通过。分块布局和发包节奏比较直接调用原套件 DLL。下面的 1,250 个函数仍是公开 .20 源码清单的口径。
+已找回 `.21-device-access` Windows 最终链接产物和构建脚本。其 EXE 与原套件的 SHA-256 均为 `087d47de1038e37c8c730ed459dfe7d076e2058b1d702b80f1ab7343aef82a30`，配套 Rust DLL 为 `228054e8f51aa75b569548787838073c2b4b54168eabfe8b111f43e471d96d32`。最终链接替换了设备访问相关的 `nvhttp.cpp` 和 `confighttp.cpp` 对象，其他对象沿用前序构建。十二组差分共 612 项，609 项一致，3 项普通音质声道映射有意修正。原行为来自该本地构建所留的源码或随套件交付的 DLL。分块布局和发包节奏比较直接调用原套件 DLL。下面的 1,250 个函数仍是公开 .20 源码清单的口径。
 
 | 核对项 | 已盘点 | 当前证据 |
 | --- | ---: | --- |
@@ -23,12 +23,13 @@
 | --- | ---: | --- |
 | 颜色协商、编码标记和转换系数 | 96/96 | [colorspace](colorspace/README.md) |
 | 应用进程保留、退出和快速分离 | 96/96 | [app-lifecycle](app-lifecycle/README.md) |
+| 环绕声 RTSP 声道映射 | 7/10 与原版一致，3 条按接收端解码顺序修正 | [surround](surround/README.md) |
 | 关键帧请求和参考帧失效事件 | 26/26 | [video-control](video-control/README.md) |
 | 分块和纠错包数量 | 108/108，覆盖 2,448 种帧布局 | [video-fec](video-fec/README.md) |
 | 编码能力通告和 RTSP 描述 | 25/25，覆盖 400 组能力组合 | [codec-support](codec-support/README.md) |
 | 编码输出的帧边界、关键帧标记和有效负载 | 6/6，覆盖 42 个实际编码包 | [encoded-packets](encoded-packets/README.md) |
 | Windows 视频分批发送和等待时间 | 28/28，与原 .21 DLL 比对 | [pacing](pacing/README.md) |
-| RTSP ANNOUNCE、视频带宽预留和立体声音质 | 60/60，与原 .21 DLL 和音频码率表比对 | [announce](announce/README.md) |
+| RTSP ANNOUNCE、视频带宽预留和音频质量 | 96/96，覆盖 2、6、8 声道，与原 .21 DLL 和音频码率表比对 | [announce](announce/README.md) |
 | 整数和分数刷新率（含 59.94 Hz） | 70/70，与原视频接口和编解码库比对 | [frame-rate](frame-rate/README.md) |
 
 本机开发套件 0.2.185.3（Host 0.2.182，Client 0.2.70）安装后保留 7 条配对，运行 Rust 服务。原配对 M367FC 经局域网两次连上，点卡片到客户端首帧分别为 15.284 和 13.799 秒，两次断开都回到空闲。4K 自然画面切换后约 0.55 秒的采样仍出现大面积不匹配，花屏、拖影和过曝未通过验收。此前套件的重启记录不能替代本版重启测试。
@@ -55,11 +56,13 @@ Windows 本机升级至开发套件 0.2.185.14（Host 0.2.193）后保留了七�
 
 0.2.185.15（Host 0.2.194）安装后保留了七条配对，Rust 配置与原有 sunshine.conf 内容一致。原配对 Windows 客户端连接配置了全局命令的隔离端口，两次窗口实播共执行一次准备命令，结束保留的应用后执行一次撤销。安装服务上的原配对平板连续两次从局域网打开桌面，点击至实际首帧分别为 1.112 秒和 0.998 秒，两次退出都恢复为零串流、零应用。
 
+0.2.185.16（Host 0.2.195）的 Windows 接收端分别以 5.1、7.1 的普通和高音质完成四次实播。原配对平板通过局域网连接安装服务，两次点击到首帧分别为 1.202 秒和 1.264 秒，每次断开后为零串流、零应用。七条配对均保留。逐声道测试和实播边界见 [环绕声验收](surround/README.md)。
+
 | 功能 | 对应源码 | Rust 独立 Host 现状 |
 | --- | --- | --- |
 | 应用目录、进程生命周期和恢复会话 | `process.cpp`、`nvhttp.cpp` | 可从现有配置读取应用、封面及原始 ID。桌面型条目和带外部进程的条目已验证。应用级准备命令失败可回滚，传输中断后可恢复同一应用。支持全局准备命令及按应用跳过，已验证全局和应用级命令的执行、失败与撤销。UWP 和真实 Steam 行为待验证。 |
 | HEVC、AV1、HDR、色度格式 | `video.cpp`、`video_colorspace.cpp`、Windows 着色器 | 候选 Host 已通过 Windows 客户端 AVC、HEVC、AV1 SDR 实播。0.2.185.3 使用 AVC。HDR、4:4:4 及不同显示设备仍需验证。 |
-| 音频布局 | `audio.cpp`、`platform/windows/audio.cpp` | SDP 只接受双声道。环绕声、声道映射和端点切换待核对。 |
+| 音频布局 | `audio.cpp`、`platform/windows/audio.cpp` | 支持 2、6、8 声道、普通及高音质和自定义映射。已测 RTSP、WASAPI 与 Opus 多流。物理环绕扬声器及端点切换仍待核对。 |
 | 输入回传 | `input.cpp`、`platform/windows/input.cpp` | 已有键盘、鼠标、滚轮和文字输入处理。原生触摸、笔、控制器及反馈仍需对应实现和设备验证。 |
 | 运行中调整 | `stream.cpp`、`video.cpp`、`live_capture.h` 及 PiuLink 补丁 | 当前单次启动配置不能覆盖原实现的换屏、改分辨率、改帧率、码率调整和重建编码器。 |
 | 网络和设备差异 | `network.cpp`、`upnp.cpp`、`src/nvenc`、`platform/windows` | 本机物理屏上通过的 IPv4、单显卡和单会话路径只覆盖原功能的一部分。其他网卡、GPU 和多用户场景仍需逐项核对。 |

@@ -19,9 +19,9 @@ source = args.source.resolve() / "src"
 rtsp = (source / "rtsp.cpp").read_text(encoding="utf8")
 quality = re.search(r'HIGH_QUALITY\] = (\(content\.find\(.*?\));', rtsp)[1]
 audio = (source / "audio.cpp").read_text(encoding="utf8")
-rates = re.findall(r'map_stereo,\s*(\d+),', audio)
-if len(rates) != 2:
-    raise ValueError("missing original stereo configurations")
+rates = re.findall(r'map_(?:stereo|surround51|surround71),\s*(\d+),', audio)
+if len(rates) != 6:
+    raise ValueError("missing original audio configurations")
 dll = args.shipping_dll.resolve()
 env = dict(os.environ, PATH=os.pathsep.join([str(dll.parent), str(args.cxx.resolve().parent), os.environ["PATH"]]))
 def run(*cmd, **kwargs):
@@ -56,6 +56,12 @@ for configured, quality_value, host in itertools.product(
     case(fields.items(), host)
 for missing, _ in required:
     case([(k, v) for k, v in required if k != missing], "absent")
+for channels, quality_value, host, bitrate in itertools.product(
+        (6, 8), (0, 1), ("absent", "0.0.0.0:48010", "192.0.2.1:48010"), (0, 1000, 45000)):
+    fields = dict(required)
+    fields.update({"x-nv-audio.surround.numChannels":channels, "x-nv-audio.surround.AudioQuality":quality_value,
+                   "x-ml-video.configuredBitrateKbps":bitrate})
+    case(fields.items(), host)
 for hz in (5994, 6101):
     case(required, "absent", f"a=x-nv-video[0].clientRefreshRateX100:{hz}\ra=x-nv-vqos[0].fec.minRequiredFecPackets:2\ra=x-nv-vqos[0].fec.minRequiredFecPackets:8")
 (work / "inputs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))

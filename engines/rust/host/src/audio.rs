@@ -1,4 +1,6 @@
-use crate::{audio_sender, media::encoder_path, media_crypto, recovery, wasapi};
+use crate::{
+    audio_sender, media::encoder_path, media_crypto, recovery, stream_budget::AudioLayout, wasapi,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     ffi::c_void,
@@ -35,6 +37,7 @@ impl Worker {
         key_id: u32,
         ms: u32,
         bitrate: i32,
+        layout: AudioLayout,
     ) -> Result<Self> {
         let cookie: [u8; 16] = ping.try_into()?;
         let secret = Zeroizing::new(*key);
@@ -62,7 +65,16 @@ impl Worker {
                         Err(e) => return Err(e.into()),
                     }
                 };
-                transmit(&socket, addr, &secret, key_id, ms, bitrate, &worker_stop)
+                transmit(
+                    &socket,
+                    addr,
+                    &secret,
+                    key_id,
+                    ms,
+                    bitrate,
+                    layout,
+                    &worker_stop,
+                )
             })?;
         Ok(Self {
             stop,
@@ -91,15 +103,24 @@ impl Drop for Worker {
 }
 
 type Encode = unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut u8, i32) -> i32;
+#[cfg(test)]
+#[path = "../audit/surround/roundtrip.rs"]
+mod roundtrip;
 type Destroy = unsafe extern "C" fn(*mut c_void);
+// Moonlight reads a maximum of 1400 bytes per audio datagram. Allow for the
+// longer repair header and the mandatory PKCS#7 padding on encrypted shards.
+const MAX_OPUS_BYTES: usize = (1400 - 24) / 16 * 16 - 1;
 struct Opus {
+    bitrate: i32,
     state: *mut c_void,
     encode: Encode,
     destroy: Destroy,
     _library: Owned<HMODULE>,
 }
 impl Opus {
-    unsafe fn open(bitrate: i32) -> Result<Self> {
+    unsafe fn open(bitrate: i32, layout: AudioLayout, ms: u32) -> Result<Self> {
+        ensure!(matches!(ms, 5 | 10), "unsupported audio packet duration");
+        let bitrate = bitrate.min((MAX_OPUS_BYTES as u32 * 8000 / ms) as i32);
         let path = encoder_path()?.with_file_name("opus.dll");
         let library = Owned::new(
             LoadLibraryExW(
@@ -112,16 +133,32 @@ impl Opus {
         let symbol = |name: &'static [u8]| {
             GetProcAddress(*library, PCSTR::from_raw(name.as_ptr())).context("missing Opus export")
         };
-        let create: unsafe extern "C" fn(i32, i32, i32, *mut i32) -> *mut c_void =
-            std::mem::transmute(symbol(b"opus_encoder_create\0")?);
+        let create: unsafe extern "C" fn(
+            i32,
+            i32,
+            i32,
+            i32,
+            *const u8,
+            i32,
+            *mut i32,
+        ) -> *mut c_void = std::mem::transmute(symbol(b"opus_multistream_encoder_create\0")?);
         let ctl: unsafe extern "C" fn(*mut c_void, i32, ...) -> i32 =
-            std::mem::transmute(symbol(b"opus_encoder_ctl\0")?);
-        let encode: Encode = std::mem::transmute(symbol(b"opus_encode_float\0")?);
-        let destroy: Destroy = std::mem::transmute(symbol(b"opus_encoder_destroy\0")?);
+            std::mem::transmute(symbol(b"opus_multistream_encoder_ctl\0")?);
+        let encode: Encode = std::mem::transmute(symbol(b"opus_multistream_encode_float\0")?);
+        let destroy: Destroy = std::mem::transmute(symbol(b"opus_multistream_encoder_destroy\0")?);
         let mut err = 0;
-        let state = create(48000, 2, 2051, &mut err);
+        let state = create(
+            48000,
+            layout.channels.into(),
+            layout.streams.into(),
+            layout.coupled.into(),
+            layout.mapping.as_ptr(),
+            2051,
+            &mut err,
+        );
         ensure!(!state.is_null(), "Opus encoder creation failed: {err}");
         let codec = Self {
+            bitrate,
             state,
             encode,
             destroy,
@@ -130,7 +167,7 @@ impl Opus {
         // Constant-size data packets allow the two FEC shards to repair ciphertext.
         ensure!(
             ctl(state, 4002, bitrate) == 0 && ctl(state, 4006, 0i32) == 0,
-            "Opus stereo CBR setup failed"
+            "Opus CBR setup failed"
         );
         Ok(codec)
     }
@@ -158,6 +195,7 @@ fn transmit(
     key_id: u32,
     ms: u32,
     bitrate: i32,
+    layout: AudioLayout,
     stop: &AtomicBool,
 ) -> Result<()> {
     unsafe {
@@ -168,14 +206,38 @@ fn transmit(
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
     let endpoint = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }?;
     let client: IAudioClient = unsafe { endpoint.Activate(CLSCTX_ALL, None) }?;
-    let format = WAVEFORMATEX {
-        wFormatTag: 3,
-        nChannels: 2,
-        nSamplesPerSec: 48000,
-        nAvgBytesPerSec: 384000,
-        nBlockAlign: 8,
-        wBitsPerSample: 32,
-        cbSize: 0,
+    let channels = usize::from(layout.channels);
+    let mut mask = match channels {
+        2 => 3,
+        6 => 0x3f,
+        8 => 0x63f,
+        _ => bail!("unsupported WASAPI speaker count"),
+    };
+    unsafe {
+        let mix = client.GetMixFormat()?;
+        if (*mix).nChannels == u16::from(layout.channels)
+            && (*mix).wFormatTag == 0xfffe
+            && (*mix).cbSize >= 22
+        {
+            mask = (*mix.cast::<WAVEFORMATEXTENSIBLE>()).dwChannelMask;
+        }
+        CoTaskMemFree(Some(mix.cast()));
+    }
+    let format = WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: 0xfffe,
+            nChannels: layout.channels.into(),
+            nSamplesPerSec: 48000,
+            nAvgBytesPerSec: 48000 * 4 * u32::from(layout.channels),
+            nBlockAlign: 4 * u16::from(layout.channels),
+            wBitsPerSample: 32,
+            cbSize: 22,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 {
+            wValidBitsPerSample: 32,
+        },
+        dwChannelMask: mask,
+        SubFormat: windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71),
     };
     unsafe {
         client.Initialize(
@@ -185,17 +247,19 @@ fn transmit(
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             500000,
             0,
-            &format,
+            &format.Format,
             None,
         )
     }
-    .context("WASAPI stereo loopback")?;
+    .context("WASAPI loopback")?;
     let input: IAudioCaptureClient = unsafe { client.GetService() }?;
-    let opus = unsafe { Opus::open(bitrate) }?;
+    let opus = unsafe { Opus::open(bitrate, layout, ms) }?;
     let samples = ms as usize * 48;
-    let mut pcm = vec![0f32; (unsafe { client.GetBufferSize() }? as usize + samples * 2) * 2];
+    let frame_values = samples * channels;
+    let mut pcm =
+        vec![0f32; (unsafe { client.GetBufferSize() }? as usize + samples * 2) * channels];
     let mut used = 0;
-    let mut enc = [0u8; 1400];
+    let mut enc = [0u8; MAX_OPUS_BYTES];
     let mut rtp = [0; 12];
     let mut seq = 0u16;
     let mut pts = 0u32;
@@ -203,7 +267,7 @@ fn transmit(
     let period = Duration::from_millis(ms.into());
     let mut next = Instant::now() + Duration::from_millis(20);
     unsafe { client.Start() }?;
-    eprintln!("Audio: WASAPI rendering endpoint, 48 kHz stereo Opus at {bitrate} bps, {ms} ms, encrypted RTP");
+    eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP", opus.bitrate);
     while !stop.load(Ordering::Acquire) {
         thread::sleep(next.saturating_duration_since(Instant::now()));
         next += period;
@@ -211,11 +275,19 @@ fn transmit(
             next = Instant::now() + period;
         }
         ensure!(
-            unsafe { wasapi::drain(&input, 2, &mut pcm, &mut used, report_capture) } == 0,
+            unsafe {
+                wasapi::drain(
+                    &input,
+                    layout.channels.into(),
+                    &mut pcm,
+                    &mut used,
+                    report_capture,
+                )
+            } == 0,
             "WASAPI capture interrupted"
         );
-        if used < samples * 2 {
-            pcm[used..samples * 2].fill(0.0);
+        if used < frame_values {
+            pcm[used..frame_values].fill(0.0);
         }
         let n = unsafe {
             (opus.encode)(
@@ -227,10 +299,10 @@ fn transmit(
             )
         };
         ensure!(n > 0, "Opus encode failed: {n}");
-        if used > samples * 2 {
-            pcm.copy_within(samples * 2..used, 0);
+        if used > frame_values {
+            pcm.copy_within(frame_values..used, 0);
         }
-        used = used.saturating_sub(samples * 2);
+        used = used.saturating_sub(frame_values);
         let last = seq;
         let timestamp = pts;
         let index = (last % 4) as usize;

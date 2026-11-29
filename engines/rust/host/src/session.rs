@@ -123,6 +123,9 @@ impl Sessions {
         let mut transport = Transport::new(self.bind, Some(self.base))?;
         transport.output = output;
         transport.requested_mode = q.get("mode").cloned();
+        transport.surround = q
+            .get("surroundparams")
+            .and_then(|value| crate::stream_budget::AudioLayout::custom(value));
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let playing = Arc::new(AtomicBool::new(false));
@@ -249,6 +252,7 @@ impl Sessions {
 }
 
 struct Transport {
+    surround: Option<crate::stream_budget::AudioLayout>,
     requested_mode: Option<String>,
     output: Option<String>,
     audio: UdpSocket,
@@ -263,6 +267,7 @@ impl Transport {
         let bind = |offset| UdpSocket::bind((bind, base.map_or(0, |p| p + offset)));
         Ok(Self {
             requested_mode: None,
+            surround: None,
             output: None,
             audio: bind(11)?,
             video: bind(9)?,
@@ -342,7 +347,7 @@ impl Transport {
                     described = true;
                     payload.push_str("a=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\n");
                     crate::codec::capabilities().describe(&mut payload);
-                    payload.push_str("a=fmtp:97 surround-params=21101\r\n");
+                    crate::stream_budget::AudioLayout::describe_all(self.surround, &mut payload);
                     200
                 }
                 "SETUP" if described => {
@@ -370,19 +375,21 @@ impl Transport {
                     );
                     200
                 }
-                "ANNOUNCE" if setup == 7 => match media::Mode::from_sdp(body, field("Host"))
-                    .and_then(|m| m.check_launch(self.requested_mode.as_deref()))
-                {
-                    Ok(m) => {
-                        mode = Some(m);
-                        200
+                "ANNOUNCE" if setup == 7 => {
+                    match media::Mode::from_sdp(body, field("Host"), self.surround)
+                        .and_then(|m| m.check_launch(self.requested_mode.as_deref()))
+                    {
+                        Ok(m) => {
+                            mode = Some(m);
+                            200
+                        }
+                        Err(e) => {
+                            mode = None;
+                            eprintln!("ANNOUNCE rejected: {e}");
+                            461
+                        }
                     }
-                    Err(e) => {
-                        mode = None;
-                        eprintln!("ANNOUNCE rejected: {e}");
-                        461
-                    }
-                },
+                }
                 "PLAY" if mode.is_some() => {
                     play = true;
                     200

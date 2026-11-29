@@ -19,8 +19,9 @@ int main(int argc, char **argv) {
     }
     auto quality = offer.quality != 0;
     std::string_view content{argv[2]};
-    if (content != "absent") quality = ORIGINAL_STEREO_QUALITY;
-    const auto video = offer.configured ? pl_announced_bitrate(offer.configured, 20, quality, 2) : offer.bitrate;
-    const std::array<int, 2> audio{ORIGINAL_AUDIO_RATES};
-    std::cout << video << ' ' << audio[quality] << ' ' << offer.refresh << ' ' << offer.fec_min << '\n';
+    if (offer.channels == 2 && content != "absent") quality = ORIGINAL_STEREO_QUALITY;
+    const auto video = offer.configured ? pl_announced_bitrate(offer.configured, 20, quality, offer.channels) : offer.bitrate;
+    const std::array<int, 6> audio{ORIGINAL_AUDIO_RATES};
+    const size_t pair = offer.channels == 2 ? 0 : offer.channels == 6 ? 2 : 4;
+    std::cout << video << ' ' << audio[pair + quality] << ' ' << offer.refresh << ' ' << offer.fec_min << '\n';
 }
