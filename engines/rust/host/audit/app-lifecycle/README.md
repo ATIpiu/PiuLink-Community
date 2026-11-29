@@ -11,4 +11,6 @@ The second test uses the Windows executable, a temporary private profile, a pair
 
 The paired Windows desktop receiver was also interrupted during playback and relaunched. The same application PID and fresh desktop transitions were observed on the second connection. The local management close then returned the Host to idle.
 
-Machine-wide preparation commands, system-account elevation, UWP activation, a real Steam session and browser CSRF-token compatibility still need separate coverage.
+Lifecycle checks also run global preparation before per-app preparation, fail at both levels, opt an app out of global preparation, and cancel a commandless desktop with global steps. Undo runs in reverse order, including global steps. Changes to sunshine.conf take effect on engine restart.
+
+System-account elevation, UWP activation, a real Steam session and browser CSRF-token compatibility still need separate coverage.

@@ -40,6 +40,9 @@ if label in ("main","child"): time.sleep(100)
                     {"do":command("fail"), "undo":command("undo-second")}],
         "exit-timeout":0, "wait-all":True, "auto-detach":False,
     }]}
+    env = config["env"]
+    env.update(GLOBAL_BEFORE=command("global"), GLOBAL_UNDO=command("undo-global"),
+               GLOBAL_SECOND=command("fail"), GLOBAL_SECOND_UNDO=command("undo-global-second"))
     owner = hashlib.sha256(ssl.PEM_cert_to_DER_cert((profile / "client.pem").read_text())).hexdigest()
     def endpoint(route):
         return ElementTree.fromstring(request("client",port-5,route,{})[1])
@@ -69,9 +72,22 @@ if label in ("main","child"): time.sleep(100)
         app_id = int(endpoint("/applist").findtext("App/ID"))
         assert connect().findtext("gamesession") == "0"
         wait_for(lambda: state()["currentApplicationId"] == 0)
-        assert [r[0] for r in events()] == ["first","fail","undo-first"]
+        assert [r[0] for r in events()] == ["global","fail","undo-global"]
         (directory/"events.jsonl").unlink()
         app = config["apps"][0]
+        env["GLOBAL_SECOND"] = command("global-second")
+        path.write_text(json.dumps(config))
+        assert connect().findtext("gamesession") == "0"
+        wait_for(lambda: state()["currentApplicationId"] == 0)
+        assert [r[0] for r in events()] == ["global","global-second","first","fail","undo-first","undo-global-second","undo-global"]
+        (directory/"events.jsonl").unlink()
+        app["exclude-global-prep-cmd"] = True
+        path.write_text(json.dumps(config))
+        assert connect().findtext("gamesession") == "0"
+        wait_for(lambda: state()["currentApplicationId"] == 0)
+        assert [r[0] for r in events()] == ["first","fail","undo-first"]
+        (directory/"events.jsonl").unlink()
+        app["exclude-global-prep-cmd"] = False
         app["prep-cmd"][1]["do"] = command("second")
         app["prep-cmd"].append({"undo":command("undo-only")})
         app["detached"] = [command("detached"), "missing-qa-program.exe"]
@@ -91,8 +107,9 @@ if label in ("main","child"): time.sleep(100)
         assert post("/api/apps/close",{}) == 200
         rows = events()
         labels = [e[0] for e in rows]
-        assert labels[:2] == ["first","second"] and labels[-3:] == ["undo-only","undo-second","undo-first"]
-        assert sorted(labels[2:-3]) == ["child","detached","main"]
+        assert labels[:4] == ["global","global-second","first","second"]
+        assert labels[-5:] == ["undo-only","undo-second","undo-first","undo-global-second","undo-global"]
+        assert sorted(labels[4:-5]) == ["child","detached","main"]
         assert all(e[2:] == [title,"1280","configured"] for e in rows)
         log = (directory/"out.txt").read_text()
         missing = [label for label in labels if "log "+label not in log]
@@ -105,7 +122,16 @@ if label in ("main","child"): time.sleep(100)
             if handle:
                 try: assert kernel.WaitForSingleObject(ctypes.c_void_p(handle),0) == 0
                 finally: kernel.CloseHandle(ctypes.c_void_p(handle))
-        print("Failed prep rolled back; retained process resumed once; cancel stopped root and child and undid all completed steps.")
+        (directory/"events.jsonl").unlink()
+        for key in ("cmd","prep-cmd","detached"):
+            app.pop(key)
+        path.write_text(json.dumps(config))
+        assert connect().findtext("gamesession") == "1"
+        assert [r[0] for r in events()] == ["global","global-second"]
+        assert endpoint("/cancel").findtext("cancel") == "1"
+        wait_for(lambda: state()["currentApplicationId"] == 0)
+        assert [r[0] for r in events()] == ["global","global-second","undo-global-second","undo-global"]
+        print("Global and local failure rollback, opt-out, resume and process-tree cleanup passed; desktop-only commands ran and were undone.")
     finally:
         endpoint("/cancel")
         path.write_bytes(default)

@@ -9,10 +9,14 @@ use std::path::PathBuf;
 fn main() -> Result<()> {
     let file = PathBuf::from(std::env::args_os().nth(1).context("missing fixture")?);
     let root = file.parent().unwrap();
-    let catalog = app_catalog::Catalog::open(root, root.into(), false)?;
+    let Ok(catalog) = app_catalog::Catalog::open(root, root.into(), false) else {
+        println!("\"invalid-config\"");
+        return Ok(());
+    };
     let apps = catalog.applications();
     let rows: Vec<_> = apps.iter().map(|app| json!({
-        "name": app.name, "id": app.id, "png": hex::encode(Sha256::digest(catalog.artwork(Some(app.id))))
+        "name": app.name, "id": app.id, "png": hex::encode(Sha256::digest(catalog.artwork(Some(app.id)))),
+        "prep": app.plan.prep.iter().map(|step| [&step.run,&step.undo]).collect::<Vec<_>>()
     })).collect();
     println!(
         "{}",

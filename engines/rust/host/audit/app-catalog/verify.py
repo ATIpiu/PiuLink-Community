@@ -24,6 +24,10 @@ def between(text, start, end):
     return text[a:text.index(end, a)]
 src = (args.source / "src/process.cpp").read_text(encoding="utf8")
 web = (args.source / "src/confighttp.cpp").read_text(encoding="utf8")
+config = (args.source / "src/config.cpp").read_text(encoding="utf8")
+(work / "config.inc").write_text(between(config, "  bool endline(char ch)", "  template<typename T, typename F>") +
+                                 between(config, "  void list_prep_cmd_f(", "  void list_int_f("))
+(work / "prep.inc").write_text(between(src, "std::vector<proc::cmd_t> prep_cmds;", "std::vector<std::string> detached;"))
 (work / "functions.inc").write_text(between(src, "std::string_view::iterator find_match(", "std::optional<proc::proc_t> parse("))
 (work / "ids.inc").write_text(between(src, "auto possible_ids = calculate_app_id(", "ctx.name ="))
 (work / "management.inc").write_text(between(web, "const std::vector<std::string> boolean_keys", "send_response(response, file_tree);"))
@@ -55,9 +59,29 @@ for i, value in enumerate(("  +0012tail", "-2147483648", "2147483648", "bad", Fa
     cases["options-" + str(i)] = {"env": {}, "apps": [{"name":"A", "elevated":"TRUE", "auto-detach":"true",
         "wait-all":"1", "exclude-global-prep-cmd":"false", "exit-timeout":value}]}
 rows = []
+configs = {}
+global_steps = [{"do":"first $(QA_SETTING)","undo":"undo-first"}, {"undo":"undo-only"}]
+for name, options, conf in [
+    ("global", {}, "global_prep_cmd = " + json.dumps(global_steps)),
+    ("multiline", {}, "unrelated = [\n1,2\n]\r\nglobal_prep_cmd = " + json.dumps(global_steps,indent=2)),
+    ("comments", {}, "# global_prep_cmd=[]\nglobal_prep_cmd = [\n# comment\n" + json.dumps(global_steps[0]) + "\n]"),
+    ("duplicate", {}, "global_prep_cmd=[]\nglobal_prep_cmd=" + json.dumps(global_steps)),
+    ("undo-only", {}, 'global_prep_cmd=[{"undo":"undo-global"}]'),
+    ("without-local", {"prep-cmd":[]}, "global_prep_cmd=" + json.dumps(global_steps)),
+    ("empty", {}, "global_prep_cmd = []"),
+    ("malformed", {}, 'global_prep_cmd=[{"do":"unterminated"}'),
+] + [("exclude-"+str(i), {"exclude-global-prep-cmd":v}, "global_prep_cmd="+json.dumps(global_steps))
+     for i,v in enumerate((True,False,"true","false",1,0,"1","0","unknown"))]:
+    name = "prep-" + name
+    cases[name] = {"env":{"QA_SETTING":"expanded"}, "apps":[
+        {"name":"First", "prep-cmd":[{"do":"local","undo":"undo-local"}], **options},
+        {"name":"Second", "exclude-global-prep-cmd":True}]}
+    configs[name] = conf
 for name, document in cases.items():
     directory = work / name
     directory.mkdir()
+    if name in configs:
+        (directory / "sunshine.conf").write_bytes(configs[name].encode())
     shutil.copytree(host / "assets", directory / "assets")
     (directory / "custom.PNG").write_bytes((host / "assets/desktop.png").read_bytes())
     (directory / "bad.png").write_bytes(b"not a PNG")

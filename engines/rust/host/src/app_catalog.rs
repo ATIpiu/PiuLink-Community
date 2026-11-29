@@ -23,8 +23,10 @@ pub struct Application {
     pub plan: LaunchPlan,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Preparation {
+    #[serde(rename = "do")]
     pub run: String,
     pub undo: String,
 }
@@ -43,7 +45,11 @@ pub struct LaunchPlan {
 }
 
 impl LaunchPlan {
-    fn from_entry(entry: &Value, env: &Arc<HashMap<String, String>>) -> Result<Self> {
+    fn from_entry(
+        entry: &Value,
+        env: &Arc<HashMap<String, String>>,
+        global: &[Preparation],
+    ) -> Result<Self> {
         let text = |node: &Value, key: &str| -> Result<String> {
             match node.get(key) {
                 None => Ok(String::new()),
@@ -70,6 +76,20 @@ impl LaunchPlan {
             _ => true,
         };
         let mut prep = Vec::new();
+        let excluded = match &entry["exclude-global-prep-cmd"] {
+            Value::Bool(value) => *value,
+            Value::Number(value) => value.as_u64() == Some(1),
+            Value::String(value) => matches!(value.trim(), "true" | "1"),
+            _ => false,
+        };
+        if !excluded {
+            for step in global {
+                prep.push(Preparation {
+                    run: expand(&step.run, env)?,
+                    undo: expand(&step.undo, env)?,
+                });
+            }
+        }
         for step in list("prep-cmd")? {
             prep.push(Preparation {
                 run: text(step, "do")?,
@@ -105,12 +125,90 @@ impl LaunchPlan {
 pub struct Catalog {
     path: PathBuf,
     engine: PathBuf,
+    global: Vec<Preparation>,
     cached: Mutex<(Vec<u8>, Arc<Vec<Application>>)>,
+}
+
+// Sunshine options can span lines inside a list, including lists for other settings.
+// Treat # and brackets inside a JSON string as literal command characters.
+fn global_preparation(config: &str) -> Result<Vec<Preparation>> {
+    let mut lines = config.trim_start_matches('\u{feff}').lines();
+    while let Some(line) = lines.next() {
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        if key.contains('#') {
+            continue;
+        }
+        let wanted = key.trim() == "global_prep_cmd";
+        let raw = raw.trim_start();
+        if !raw.starts_with('[') {
+            if wanted && !raw.split('#').next().unwrap_or("").trim().is_empty() {
+                bail!("global_prep_cmd must be a list");
+            }
+            continue;
+        }
+        let mut data = String::new();
+        let mut depth = 0usize;
+        let mut quoted = false;
+        let mut escaped = false;
+        'list: for part in std::iter::once(raw).chain(lines.by_ref()) {
+            for c in part.chars() {
+                if !quoted && c == '#' {
+                    break;
+                }
+                if wanted {
+                    data.push(c);
+                }
+                if quoted {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        quoted = false;
+                    }
+                } else {
+                    match c {
+                        '"' => quoted = true,
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break 'list;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if wanted {
+                data.push('\n');
+            }
+        }
+        if wanted {
+            return serde_json::from_str(&data).context("invalid global_prep_cmd");
+        }
+    }
+    Ok(Vec::new())
 }
 
 impl Catalog {
     pub fn open(profile: &Path, engine: PathBuf, installed: bool) -> Result<Self> {
         let path = profile.join("apps.json");
+        let config = profile.join("sunshine.conf");
+        let legacy = engine.join("config/sunshine.conf");
+        if installed && !config.try_exists()? && legacy.try_exists()? {
+            let mut file = tempfile::NamedTempFile::new_in(profile)?;
+            std::io::copy(&mut fs::File::open(legacy)?, &mut file)?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(&config)?;
+        }
+        let global = if config.try_exists()? {
+            global_preparation(&fs::read_to_string(&config)?)?
+        } else {
+            Vec::new()
+        };
         if !path.try_exists()? {
             let legacy = engine.join("config/apps.json");
             let data = if installed && legacy.try_exists()? {
@@ -126,6 +224,7 @@ impl Catalog {
         Ok(Self {
             path,
             engine,
+            global,
             cached: Mutex::default(),
         })
     }
@@ -141,7 +240,12 @@ impl Catalog {
             Err(_) => return cached.1.clone(),
         };
         if data != cached.0 {
-            if let Ok(apps) = parse(&data, self.path.parent().unwrap(), &self.engine) {
+            if let Ok(apps) = parse(
+                &data,
+                self.path.parent().unwrap(),
+                &self.engine,
+                &self.global,
+            ) {
                 cached.1 = Arc::new(apps);
             }
             cached.0 = data;
@@ -307,7 +411,12 @@ fn read_image(path: &Path) -> (Arc<[u8]>, bool) {
     }
 }
 
-fn parse(data: &[u8], profile: &Path, engine: &Path) -> Result<Vec<Application>> {
+fn parse(
+    data: &[u8],
+    profile: &Path,
+    engine: &Path,
+    global: &[Preparation],
+) -> Result<Vec<Application>> {
     let document: Document = serde_json::from_slice(data)?;
     let mut env: HashMap<_, _> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.to_str()?.to_uppercase(), v.into_string().ok()?)))
@@ -336,7 +445,7 @@ fn parse(data: &[u8], profile: &Path, engine: &Path) -> Result<Vec<Application>>
             primary
         };
         ids.insert(id);
-        let plan = LaunchPlan::from_entry(entry, &env)?;
+        let plan = LaunchPlan::from_entry(entry, &env, global)?;
         let desktop_only =
             plan.command.is_empty() && plan.prep.is_empty() && plan.detached.is_empty();
         apps.push(Application {
@@ -348,4 +457,53 @@ fn parse(data: &[u8], profile: &Path, engine: &Path) -> Result<Vec<Application>>
         });
     }
     Ok(apps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_preparation_preserves_json_literals_and_uses_first_assignment() {
+        let steps = global_preparation(
+            r##"arbitrary = [
+          "global_prep_cmd = []"
+        ]
+        global_prep_cmd = [
+          # A whole-line comment
+          {"do": "run \"#file]\"", "undo": "[clean"} # A trailing comment
+        ]
+        global_prep_cmd = []
+        "##,
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].run, "run \"#file]\"");
+        assert_eq!(steps[0].undo, "[clean");
+    }
+
+    #[test]
+    fn legacy_settings_import_keeps_profile_edits_and_recovers_after_invalid_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = temp.path().join("engine");
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(engine.join("config")).unwrap();
+        fs::create_dir(&profile).unwrap();
+        let legacy = engine.join("config/sunshine.conf");
+        fs::write(&legacy, r#"global_prep_cmd = [{"do":"test"}]"#).unwrap();
+        let catalog = Catalog::open(&profile, engine.clone(), true).unwrap();
+        assert_eq!(catalog.applications()[0].plan.prep[0].run, "test");
+        let settings = profile.join("sunshine.conf");
+        assert_eq!(fs::read(&legacy).unwrap(), fs::read(&settings).unwrap());
+        fs::write(&settings, "global_prep_cmd = [{").unwrap();
+        assert!(Catalog::open(&profile, engine.clone(), true).is_err());
+        assert_eq!(fs::read(&settings).unwrap(), b"global_prep_cmd = [{");
+        fs::write(&settings, "global_prep_cmd = []").unwrap();
+        assert!(Catalog::open(&profile, engine, true)
+            .unwrap()
+            .applications()[0]
+            .plan
+            .prep
+            .is_empty());
+    }
 }

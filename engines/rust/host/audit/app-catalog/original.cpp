@@ -25,10 +25,30 @@ struct Free { void operator()(EVP_MD_CTX *p) const { EVP_MD_CTX_free(p); } };
 using md_ctx_t = std::unique_ptr<EVP_MD_CTX, Free>;
 }
 #include "functions.inc"
+namespace proc {
+struct cmd_t { std::string do_cmd, undo_cmd; bool elevated; };
+}
+namespace config {
+using prep_cmd_t = proc::cmd_t;
+struct { std::vector<prep_cmd_t> prep_cmds; } sunshine;
+#define KITTY_WHILE_LOOP(x,y,z) {x; while(y) z}
+#define TUPLE_2D(a,b,expr) auto [a,b] = expr
+#include "config.inc"
+}
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     fs::current_path(fs::path(argv[1]).parent_path());
+    try {
+        std::ifstream file("sunshine.conf", std::ios::binary);
+        std::ostringstream buffer;
+        buffer << file.rdbuf();
+        auto vars = config::parse_config(buffer.str());
+        config::list_prep_cmd_f(vars,"global_prep_cmd",config::sunshine.prep_cmds);
+    } catch (const std::exception &) {
+        std::cout << "\"invalid-config\"\n";
+        return 0;
+    }
     json result;
     try {
         auto file_tree = json::parse(std::ifstream(argv[1]));
@@ -51,7 +71,12 @@ int main(int argc, char **argv) {
             ctx.image_path = parse_env_val(this_env, app_node.get<std::string>("image-path", ""));
 #include "ids.inc"
             auto image = validate_app_image_path(ctx.image_path);
-            result["apps"].push_back({{"name",name},{"id",std::stoi(ctx.id)},{"png",calculate_sha256(image).value()}});
+            auto prep_nodes_opt = app_node.get_child_optional("prep-cmd"s);
+            auto exclude_global_prep = app_node.get_optional<bool>("exclude-global-prep-cmd"s);
+#include "prep.inc"
+            auto steps = json::array();
+            for (const auto &step : prep_cmds) steps.push_back({step.do_cmd,step.undo_cmd});
+            result["apps"].push_back({{"name",name},{"id",std::stoi(ctx.id)},{"png",calculate_sha256(image).value()},{"prep",steps}});
         }
     } catch (const std::exception &) { result["apps"] = json::array(); }
     std::cout << result.dump() << '\n';

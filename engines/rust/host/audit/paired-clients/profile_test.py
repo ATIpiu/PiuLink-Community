@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
         finally:
             conn.close()
 
-    def verify(expected_id=None):
+    def verify(expected_id=None, *, lifecycle=False):
         proc = launch()
         try:
             for attempt in range(60):
@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
             if args.check_catalog and expected_id is None:
                 script = Path(__file__).resolve().parents[1] / "app-catalog/wire_test.py"
                 runpy.run_path(str(script))["check"](profile, args.port, request, header)
-            if args.check_lifecycle and expected_id is None:
+            if lifecycle:
                 script = Path(__file__).resolve().parents[1] / "app-lifecycle/wire_test.py"
                 runpy.run_path(str(script))["check"](profile, args.port, request, header)
             try:
@@ -111,7 +111,20 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
 
     imported_id = verify()
     saved = path.read_bytes()
-    verify(imported_id)
+    if args.check_lifecycle:
+        settings = profile / "sunshine.conf"
+        settings.write_text('global_prep_cmd=[{"do":',encoding="utf8")
+        proc = launch()
+        try:
+            assert proc.wait(timeout=5) != 0 and path.read_bytes() == saved
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+        settings.write_text('global_prep_cmd = ' + json.dumps([
+            {"do":"$(GLOBAL_BEFORE)","undo":"$(GLOBAL_UNDO)"},
+            {"do":"$(GLOBAL_SECOND)","undo":"$(GLOBAL_SECOND_UNDO)"}], indent=2),encoding="utf8")
+    verify(imported_id, lifecycle=args.check_lifecycle)
     assert path.read_bytes() == saved
     broken = json.loads(saved)
     broken["root"]["devices"][0]["certs"] = [peer, "invalid"]
