@@ -411,6 +411,10 @@ impl Sender {
         m: Mode,
     ) -> Result<()> {
         let au = &frame.data;
+        self.frame = self
+            .frame
+            .checked_add(frame.skipped_before)
+            .context("frame counter exhausted")?;
         let capacity = m.packet - 16;
         let mut header = [0; 8];
         let idr = frame.key;
