@@ -1,0 +1,267 @@
+use crate::wasapi;
+use anyhow::{bail, Context, Result};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+use windows::core::{implement, PCWSTR};
+use windows::Win32::{Foundation::PROPERTYKEY, Media::Audio::*, System::Com::*};
+
+#[implement(IMMNotificationClient)]
+struct Notifications(Arc<AtomicBool>);
+
+#[allow(non_snake_case)]
+impl IMMNotificationClient_Impl for Notifications_Impl {
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        _: ERole,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if flow == eRender {
+            self.0.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+struct Monitor {
+    devices: IMMDeviceEnumerator,
+    callback: IMMNotificationClient,
+    changed: Arc<AtomicBool>,
+}
+impl Monitor {
+    fn new() -> Result<Self> {
+        let devices: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        let changed = Arc::new(AtomicBool::new(false));
+        let callback: IMMNotificationClient = Notifications(changed.clone()).into();
+        unsafe {
+            devices.RegisterEndpointNotificationCallback(&callback)?;
+        }
+        Ok(Self {
+            devices,
+            callback,
+            changed,
+        })
+    }
+    fn current(&self) -> Result<(IMMDevice, Vec<u16>)> {
+        let endpoint = unsafe { self.devices.GetDefaultAudioEndpoint(eRender, eConsole)? };
+        let id = unsafe { endpoint.GetId()? };
+        let name = unsafe { id.as_wide().to_vec() };
+        unsafe {
+            CoTaskMemFree(Some(id.as_ptr().cast()));
+        }
+        Ok((endpoint, name))
+    }
+}
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self
+                .devices
+                .UnregisterEndpointNotificationCallback(&self.callback);
+        }
+    }
+}
+
+struct Capture {
+    id: Vec<u16>,
+    client: IAudioClient,
+    input: IAudioCaptureClient,
+    pcm: Vec<f32>,
+    used: usize,
+}
+impl Capture {
+    fn open(endpoint: IMMDevice, id: Vec<u16>, count: u8, samples: usize) -> Result<Self> {
+        let client: IAudioClient = unsafe { endpoint.Activate(CLSCTX_ALL, None) }?;
+        let channels = usize::from(count);
+        let mut mask = match channels {
+            2 => 3,
+            6 => 0x3f,
+            8 => 0x63f,
+            _ => bail!("unsupported WASAPI speaker count"),
+        };
+        unsafe {
+            let mix = client.GetMixFormat()?;
+            if (*mix).nChannels == u16::from(count)
+                && (*mix).wFormatTag == 0xfffe
+                && (*mix).cbSize >= 22
+            {
+                mask = (*mix.cast::<WAVEFORMATEXTENSIBLE>()).dwChannelMask;
+            }
+            CoTaskMemFree(Some(mix.cast()));
+        }
+        let format = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: 0xfffe,
+                nChannels: count.into(),
+                nSamplesPerSec: 48000,
+                nAvgBytesPerSec: 48000 * 4 * u32::from(count),
+                nBlockAlign: 4 * u16::from(count),
+                wBitsPerSample: 32,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 32,
+            },
+            dwChannelMask: mask,
+            SubFormat: windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71),
+        };
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                500000,
+                0,
+                &format.Format,
+                None,
+            )
+        }
+        .context("WASAPI loopback")?;
+        let input: IAudioCaptureClient = unsafe { client.GetService() }?;
+        let capacity = (unsafe { client.GetBufferSize()? } as usize + samples * 2) * channels;
+        let pcm = vec![0.; capacity];
+        unsafe {
+            client.Start()?;
+        }
+        Ok(Self {
+            id,
+            client,
+            input,
+            pcm,
+            used: 0,
+        })
+    }
+    fn read(&mut self, channels: u8, frame: &mut [f32]) -> bool {
+        wasapi::read_continuous_frame(
+            &self.input,
+            channels.into(),
+            &mut self.pcm,
+            &mut self.used,
+            frame,
+        ) == 0
+    }
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+pub struct Loopback {
+    capture: Option<Capture>,
+    monitor: Option<Monitor>,
+    retry_at: Instant,
+    channels: u8,
+    samples: usize,
+    unavailable: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_endpoint_supplies_silence_during_retry() {
+        let mut capture = Loopback::new(2, 240);
+        capture.invalidate();
+        capture.retry_at = Instant::now() + Duration::from_secs(1);
+        let mut frame = [1.; 480];
+        capture.read(&mut frame);
+        assert_eq!(frame, [0.; 480]);
+        assert!(capture.monitor.is_none() && capture.capture.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a Windows default rendering endpoint"]
+    fn invalidated_capture_can_reopen_without_a_new_session() {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        }
+        {
+            let mut capture = Loopback::new(2, 240);
+            let mut frame = [0.; 480];
+            capture.read(&mut frame);
+            let original = capture.capture.as_ref().unwrap().id.clone();
+            capture.invalidate();
+            assert!(capture.capture.is_none());
+            capture.retry_at = Instant::now();
+            capture.read(&mut frame);
+            assert_eq!(capture.capture.as_ref().unwrap().id, original);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+impl Loopback {
+    pub fn new(channels: u8, samples: usize) -> Self {
+        Self {
+            capture: None,
+            monitor: None,
+            retry_at: Instant::now(),
+            channels,
+            samples,
+            unavailable: false,
+        }
+    }
+    fn refresh(&mut self) -> Result<()> {
+        if self.monitor.is_none() {
+            self.monitor = Some(Monitor::new()?);
+        }
+        let (endpoint, id) = self.monitor.as_ref().unwrap().current()?;
+        if self.capture.as_ref().is_some_and(|c| c.id == id) {
+            return Ok(());
+        }
+        let capture = Capture::open(endpoint, id, self.channels, self.samples)?;
+        self.capture = Some(capture);
+        self.unavailable = false;
+        eprintln!("Audio: attached default Windows render endpoint");
+        Ok(())
+    }
+    fn invalidate(&mut self) {
+        self.capture = None;
+        self.monitor = None;
+        self.retry_at = Instant::now() + Duration::from_millis(250);
+        if !self.unavailable {
+            eprintln!("Audio: render endpoint unavailable, retrying capture");
+            self.unavailable = true;
+        }
+    }
+    pub fn read(&mut self, frame: &mut [f32]) {
+        let changed = self
+            .monitor
+            .as_ref()
+            .is_some_and(|m| m.changed.swap(false, Ordering::AcqRel));
+        if (changed || (self.capture.is_none() && Instant::now() >= self.retry_at))
+            && self.refresh().is_err()
+        {
+            self.invalidate();
+        }
+        if let Some(capture) = self.capture.as_mut() {
+            if capture.read(self.channels, frame) {
+                return;
+            }
+            self.invalidate();
+        }
+        frame.fill(0.);
+    }
+}

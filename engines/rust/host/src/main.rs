@@ -12,6 +12,7 @@ mod annexb;
 #[path = "../../integration/wire/app_id.rs"]
 mod app_id;
 mod audio;
+mod audio_capture;
 mod colorspace;
 mod codec;
 mod codec_support;

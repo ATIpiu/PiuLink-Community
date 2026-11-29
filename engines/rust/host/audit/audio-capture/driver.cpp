@@ -1,0 +1,61 @@
+#include <windows.h>
+#include <audioclient.h>
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <string>
+#include "wasapi.h"
+
+struct QueuedAudio : IAudioCaptureClient {
+    std::string event;
+    UINT32 frames;
+    std::array<float, 64> pcm;
+    QueuedAudio(std::string e, UINT32 n) : event(e), frames(n) {
+        for (size_t i=0; i<pcm.size(); ++i) pcm[i]=float(i+1);
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void**) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE GetNextPacketSize(UINT32* out) override {
+        if (event=="invalidated") return AUDCLNT_E_DEVICE_INVALIDATED;
+        if (event=="query-error") return E_FAIL;
+        *out=frames;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetBuffer(BYTE** data,UINT32* count,DWORD* flags,UINT64*,UINT64*) override {
+        if (event=="read-error") return E_FAIL;
+        if (event=="empty") return AUDCLNT_S_BUFFER_EMPTY;
+        *count=frames;
+        *data=event=="silent" ? nullptr : reinterpret_cast<BYTE*>(pcm.data());
+        *flags=event=="silent" ? AUDCLNT_BUFFERFLAGS_SILENT : 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ReleaseBuffer(UINT32) override {
+        frames=0;
+        return event=="release-error" ? E_FAIL : S_OK;
+    }
+};
+
+int main(int argc,char** argv) {
+    if (argc!=5) return 2;
+    auto dll=LoadLibraryExW(LIBRARY_PATH,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return 3;
+    auto read=reinterpret_cast<decltype(&pl_wasapi_sample)>(GetProcAddress(dll,READ_SYMBOL));
+    if (!read) return 4;
+    unsigned channels=std::stoul(argv[1]);
+    size_t used=std::stoul(argv[2])*channels;
+    QueuedAudio audio(argv[3],std::stoul(argv[4]));
+    std::array<float,64> buffer{}, out{};
+    for(size_t i=0;i<used;++i) buffer[i]=float(-1-int(i));
+    out.fill(-100);
+    HANDLE signal=CreateEventW(nullptr,FALSE,TRUE,nullptr);
+    PlWasapi cap{&audio,signal,channels,0,true,buffer.data(),8*channels,&used,nullptr,
+        [](void*){return false;},[](uint32_t){}};
+    const auto length=4*channels;
+    std::cout<<read(&cap,out.data(),length)<<' '<<used;
+    for(size_t i=0;i<length;++i) std::cout<<' '<<out[i];
+    for(size_t i=0;i<used;++i) std::cout<<' '<<buffer[i];
+    std::cout<<'\n';
+    CloseHandle(signal);
+    FreeLibrary(dll);
+}

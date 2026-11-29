@@ -656,7 +656,7 @@ pub fn stream(
         if let (Some(_), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
                 capture = Some(Capture::start(mode, output)?);
-                sound = Some(crate::audio::Worker::start(
+                sound = crate::audio::Worker::start(
                     audio_socket.take().context("missing audio socket")?,
                     addr.ip(),
                     ping,
@@ -665,11 +665,14 @@ pub fn stream(
                     mode.audio_ms,
                     mode.audio_bps,
                     mode.audio_layout,
-                )?);
+                )
+                .map_err(|e| eprintln!("Audio: worker could not start: {e}"))
+                .ok();
                 received_frame = Instant::now();
             }
-            if let Some(worker) = sound.as_mut() {
-                worker.check()?;
+            if let Some(Err(error)) = sound.as_mut().map(crate::audio::Worker::check) {
+                eprintln!("Audio: worker stopped: {error}");
+                sound = None;
             }
             let capture = capture.as_mut().unwrap();
             refresh.poll(capture);

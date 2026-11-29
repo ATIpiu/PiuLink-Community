@@ -89,6 +89,31 @@ pub(crate) unsafe fn drain(
     }
 }
 
+// Read one continuous interleaved frame from a nonblocking Windows loopback client.
+pub(crate) fn read_continuous_frame(
+    input: &IAudioCaptureClient,
+    channels: u32,
+    buffer: &mut [f32],
+    used: &mut usize,
+    frame: &mut [f32],
+) -> i32 {
+    extern "C" fn report(_event: u32) {}
+    if !(1..=8).contains(&channels) || *used > buffer.len() || frame.len() > buffer.len() {
+        return ERROR;
+    }
+    if *used < frame.len() {
+        let status = unsafe { drain(input, channels, buffer, used, report) };
+        if status != OK {
+            return status;
+        }
+    }
+    let n = frame.len().min(*used);
+    frame[..n].copy_from_slice(&buffer[..n]);
+    frame[n..].fill(0.);
+    buffer.copy_within(n..*used, 0);
+    *used -= n;
+    OK
+}
 #[no_mangle]
 pub unsafe extern "C" fn pl_wasapi_sample(
     cap: &mut Capture,

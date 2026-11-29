@@ -1,5 +1,5 @@
 use crate::{
-    audio_sender, media::encoder_path, media_crypto, recovery, stream_budget::AudioLayout, wasapi,
+    audio_sender, media::encoder_path, media_crypto, recovery, stream_budget::AudioLayout,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
@@ -17,7 +17,6 @@ use windows::{
     core::{Owned, HSTRING, PCSTR},
     Win32::{
         Foundation::HMODULE,
-        Media::Audio::*,
         System::{Com::*, LibraryLoader::*},
     },
 };
@@ -186,7 +185,6 @@ impl Drop for Apartment {
         unsafe { CoUninitialize() }
     }
 }
-extern "C" fn report_capture(_event: u32) {}
 
 fn transmit(
     socket: &UdpSocket,
@@ -202,63 +200,11 @@ fn transmit(
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
     }
     let _com = Apartment;
-    let enumerator: IMMDeviceEnumerator =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-    let endpoint = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }?;
-    let client: IAudioClient = unsafe { endpoint.Activate(CLSCTX_ALL, None) }?;
     let channels = usize::from(layout.channels);
-    let mut mask = match channels {
-        2 => 3,
-        6 => 0x3f,
-        8 => 0x63f,
-        _ => bail!("unsupported WASAPI speaker count"),
-    };
-    unsafe {
-        let mix = client.GetMixFormat()?;
-        if (*mix).nChannels == u16::from(layout.channels)
-            && (*mix).wFormatTag == 0xfffe
-            && (*mix).cbSize >= 22
-        {
-            mask = (*mix.cast::<WAVEFORMATEXTENSIBLE>()).dwChannelMask;
-        }
-        CoTaskMemFree(Some(mix.cast()));
-    }
-    let format = WAVEFORMATEXTENSIBLE {
-        Format: WAVEFORMATEX {
-            wFormatTag: 0xfffe,
-            nChannels: layout.channels.into(),
-            nSamplesPerSec: 48000,
-            nAvgBytesPerSec: 48000 * 4 * u32::from(layout.channels),
-            nBlockAlign: 4 * u16::from(layout.channels),
-            wBitsPerSample: 32,
-            cbSize: 22,
-        },
-        Samples: WAVEFORMATEXTENSIBLE_0 {
-            wValidBitsPerSample: 32,
-        },
-        dwChannelMask: mask,
-        SubFormat: windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71),
-    };
-    unsafe {
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            500000,
-            0,
-            &format.Format,
-            None,
-        )
-    }
-    .context("WASAPI loopback")?;
-    let input: IAudioCaptureClient = unsafe { client.GetService() }?;
     let opus = unsafe { Opus::open(bitrate, layout, ms) }?;
     let samples = ms as usize * 48;
-    let frame_values = samples * channels;
-    let mut pcm =
-        vec![0f32; (unsafe { client.GetBufferSize() }? as usize + samples * 2) * channels];
-    let mut used = 0;
+    let mut capture = crate::audio_capture::Loopback::new(layout.channels, samples);
+    let mut pcm = vec![0f32; samples * channels];
     let mut enc = [0u8; MAX_OPUS_BYTES];
     let mut rtp = [0; 12];
     let mut seq = 0u16;
@@ -266,7 +212,7 @@ fn transmit(
     let mut shards = [[0u8; 1440]; 6];
     let period = Duration::from_millis(ms.into());
     let mut next = Instant::now() + Duration::from_millis(20);
-    unsafe { client.Start() }?;
+
     eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP", opus.bitrate);
     while !stop.load(Ordering::Acquire) {
         thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -274,21 +220,7 @@ fn transmit(
         if next < Instant::now() {
             next = Instant::now() + period;
         }
-        ensure!(
-            unsafe {
-                wasapi::drain(
-                    &input,
-                    layout.channels.into(),
-                    &mut pcm,
-                    &mut used,
-                    report_capture,
-                )
-            } == 0,
-            "WASAPI capture interrupted"
-        );
-        if used < frame_values {
-            pcm[used..frame_values].fill(0.0);
-        }
+        capture.read(&mut pcm);
         let n = unsafe {
             (opus.encode)(
                 opus.state,
@@ -299,10 +231,6 @@ fn transmit(
             )
         };
         ensure!(n > 0, "Opus encode failed: {n}");
-        if used > frame_values {
-            pcm.copy_within(frame_values..used, 0);
-        }
-        used = used.saturating_sub(frame_values);
         let last = seq;
         let timestamp = pts;
         let index = (last % 4) as usize;
@@ -343,6 +271,6 @@ fn transmit(
             }
         }
     }
-    unsafe { client.Stop() }?;
+
     Ok(())
 }
