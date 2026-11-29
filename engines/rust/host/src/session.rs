@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
     io::{Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
+    net::{IpAddr, TcpListener, TcpStream, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -23,8 +23,12 @@ struct Active {
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
 }
-#[derive(Default)]
-pub struct Sessions(Mutex<Registry>);
+pub struct Sessions {
+    registry: Mutex<Registry>,
+    rtsp: TcpListener,
+    bind: IpAddr,
+    base: u16,
+}
 
 #[derive(Default)]
 struct Registry {
@@ -33,15 +37,24 @@ struct Registry {
 }
 
 impl Sessions {
+    pub fn new(bind: IpAddr, base: u16) -> Result<Self> {
+        Ok(Self {
+            registry: Mutex::default(),
+            rtsp: TcpListener::bind((bind, base.checked_add(21).context("invalid RTSP port")?))?,
+            bind,
+            base,
+        })
+    }
+
     pub fn busy(&self) -> bool {
-        self.0
+        self.registry
             .lock()
             .unwrap()
             .active
             .as_ref()
             .is_some_and(|s| !s.done.load(Ordering::Acquire))
     }
-    pub fn launch(&self, owner: &[u8], q: &Query) -> Result<(u16, bool)> {
+    pub fn launch(&self, owner: &[u8], q: &Query, peer: IpAddr) -> Result<(u16, bool)> {
         ensure!(
             q.get("appid").and_then(|s| s.parse().ok()) == Some(desktop_id()),
             "unknown application"
@@ -61,7 +74,7 @@ impl Sessions {
         media::encoder_path()?;
         let mut key = Zeroizing::new([0; 16]);
         hex::decode_to_slice(q.get("rikey").context("missing session key")?, &mut key[..])?;
-        let mut registry = self.0.lock().unwrap();
+        let mut registry = self.registry.lock().unwrap();
         if registry
             .active
             .as_ref()
@@ -75,9 +88,9 @@ impl Sessions {
             !registry.used_keys.contains(&fingerprint),
             "session requires a fresh key"
         );
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listener = self.rtsp.try_clone()?;
         let port = listener.local_addr()?.port();
-        let transport = Transport::new()?;
+        let transport = Transport::new(self.bind, Some(self.base))?;
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
@@ -85,7 +98,7 @@ impl Sessions {
         thread::Builder::new()
             .name("piulink-session".into())
             .spawn(move || {
-                let result = transport.run(listener, &key, &worker_stop);
+                let result = transport.run(listener, peer, &key, key_id as u32, &worker_stop);
                 if let Err(e) = result {
                     eprintln!("Session ended: {e}");
                 }
@@ -100,7 +113,7 @@ impl Sessions {
         Ok((port, true))
     }
     pub fn cancel(&self, owner: &[u8]) -> bool {
-        let active = self.0.lock().unwrap();
+        let active = self.registry.lock().unwrap();
         if let Some(s) = active
             .active
             .as_ref()
@@ -124,18 +137,25 @@ struct Transport {
     id: String,
 }
 impl Transport {
-    fn new() -> Result<Self> {
-        let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+    fn new(bind: IpAddr, base: Option<u16>) -> Result<Self> {
+        let bind = |offset| UdpSocket::bind((bind, base.map_or(0, |p| p + offset)));
         Ok(Self {
-            audio: bind()?,
-            video: bind()?,
-            control: bind()?,
+            audio: bind(11)?,
+            video: bind(9)?,
+            control: bind(10)?,
             ping: format!("{:016X}", OsRng.next_u64()),
             connect: OsRng.next_u32(),
             id: uuid::Uuid::new_v4().simple().to_string(),
         })
     }
-    fn run(self, listener: TcpListener, key: &[u8; 16], stop: &AtomicBool) -> Result<()> {
+    fn run(
+        self,
+        listener: TcpListener,
+        peer: IpAddr,
+        key: &[u8; 16],
+        key_id: u32,
+        stop: &AtomicBool,
+    ) -> Result<()> {
         listener.set_nonblocking(true)?;
         let until = Instant::now() + Duration::from_secs(35);
         let mut incoming = 0;
@@ -144,7 +164,7 @@ impl Transport {
         let mut described = false;
         let mut mode = None;
         while Instant::now() < until && !stop.load(Ordering::Acquire) {
-            let (mut socket, _) = match listener.accept() {
+            let (mut socket, from) = match listener.accept() {
                 Ok(p) => p,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(2));
@@ -152,6 +172,9 @@ impl Transport {
                 }
                 Err(e) => return Err(e.into()),
             };
+            if from.ip() != peer {
+                continue;
+            }
             socket.set_nonblocking(false)?;
             socket.set_read_timeout(Some(Duration::from_secs(2)))?;
             socket.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -192,7 +215,7 @@ impl Transport {
                 "OPTIONS" => 200,
                 "DESCRIBE" => {
                     described = true;
-                    payload="a=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:3\r\na=x-ss-general.encryptionRequested:3\r\na=fmtp:97 surround-params=21101\r\n";
+                    payload="a=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\na=fmtp:97 surround-params=21101\r\n";
                     200
                 }
                 "SETUP" if described => {
@@ -255,6 +278,9 @@ impl Transport {
             drop(socket);
             if play {
                 return media::stream(
+                    peer,
+                    self.audio,
+                    key_id,
                     self.control,
                     self.video,
                     self.connect,
@@ -288,6 +314,7 @@ fn read_request(socket: &mut TcpStream, key: &[u8; 16]) -> Result<(u32, String)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn exchange(port: u16, key: &[u8; 16], seq: u32, method: &str) -> Option<String> {
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
@@ -315,9 +342,9 @@ mod tests {
         let key = [0x41; 16];
         thread::scope(|scope| {
             scope.spawn(|| {
-                Transport::new()
+                Transport::new(Ipv4Addr::LOCALHOST.into(), None)
                     .unwrap()
-                    .run(listener, &key, &stop)
+                    .run(listener, Ipv4Addr::LOCALHOST.into(), &key, 0, &stop)
                     .unwrap()
             });
             let result = std::panic::catch_unwind(|| {

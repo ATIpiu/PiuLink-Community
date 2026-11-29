@@ -33,7 +33,13 @@ fn status(hr: i32) -> i32 {
     }
 }
 
-unsafe fn drain(cap: &mut Capture, client: &IAudioCaptureClient) -> i32 {
+pub(crate) unsafe fn drain(
+    client: &IAudioCaptureClient,
+    channels: u32,
+    buffer: &mut [f32],
+    used: &mut usize,
+    report: extern "C" fn(u32),
+) -> i32 {
     loop {
         match client.GetNextPacketSize() {
             Ok(0) => return OK,
@@ -55,24 +61,24 @@ unsafe fn drain(cap: &mut Capture, client: &IAudioCaptureClient) -> i32 {
         if hr.is_err() {
             return status(hr.0);
         }
-        let total = frames as usize * cap.channels as usize;
-        let count = total.min(cap.capacity - *cap.used);
+        let total = frames as usize * channels as usize;
+        let count = total.min(buffer.len() - *used);
         if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
-            (cap.report)(1);
+            report(1);
         }
         if count < total {
-            (cap.report)(2);
+            report(2);
         }
         let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
         let valid = silent || count == 0 || !raw.is_null();
         if valid && count != 0 {
-            let target = cap.buffer.add(*cap.used);
+            let target = buffer.as_mut_ptr().add(*used);
             if silent {
                 ptr::write_bytes(target, 0, count);
             } else {
                 ptr::copy_nonoverlapping(raw.cast::<f32>(), target, count);
             }
-            *cap.used += count;
+            *used += count;
         }
         if let Err(e) = client.ReleaseBuffer(frames) {
             return status(e.code().0);
@@ -107,7 +113,13 @@ pub unsafe extern "C" fn pl_wasapi_sample(
         }
         match WaitForSingleObjectEx(cap.event, cap.timeout, 0) {
             WAIT_OBJECT_0 => {
-                let code = drain(cap, client);
+                let code = drain(
+                    client,
+                    cap.channels,
+                    slice::from_raw_parts_mut(cap.buffer, cap.capacity),
+                    cap.used,
+                    cap.report,
+                );
                 if code != OK {
                     return code;
                 }

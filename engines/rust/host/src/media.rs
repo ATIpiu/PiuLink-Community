@@ -25,6 +25,8 @@ pub struct Mode {
     fps: u32,
     packet: usize,
     csc: u32,
+    bitrate_kbps: u32,
+    audio_ms: u32,
 }
 impl Mode {
     pub fn from_sdp(s: &str) -> Result<Self> {
@@ -43,19 +45,27 @@ impl Mode {
             "only AVC is available"
         );
         ensure!(
-            field("x-ss-general.encryptionEnabled")? & 3 == 3,
-            "encrypted control and video required"
+            field("x-ss-general.encryptionEnabled")? & 7 == 7,
+            "encrypted control, video and audio required"
+        );
+        ensure!(
+            field("x-nv-audio.surround.numChannels")? == 2,
+            "only stereo audio is available"
         );
         let m = Self {
             width: field("x-nv-video[0].clientViewportWd")?,
             height: field("x-nv-video[0].clientViewportHt")?,
             fps: field("x-nv-video[0].maxFPS")?,
+            audio_ms: field("x-nv-aqos.packetDuration")?,
+            bitrate_kbps: field("x-nv-vqos[0].bw.maximumBitrateKbps")?,
             csc: field("x-nv-video[0].encoderCscMode")?,
             packet: field("x-nv-video[0].packetSize")? as usize,
         };
         ensure!(
             (64..=3840).contains(&m.width)
                 && (64..=2160).contains(&m.height)
+                && matches!(m.audio_ms, 5 | 10)
+                && (100..=500_000).contains(&m.bitrate_kbps)
                 && m.csc <= 3
                 && m.width % 2 == 0
                 && m.height % 2 == 0
@@ -68,11 +78,16 @@ impl Mode {
 }
 
 pub fn encoder_path() -> Result<PathBuf> {
-    let path = PathBuf::from(
-        std::env::var_os("PIULINK_FFMPEG")
-            .context("set PIULINK_FFMPEG to the Windows FFmpeg executable")?,
+    let path = match std::env::var_os("PIULINK_FFMPEG") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_exe()?
+            .with_file_name("codecs")
+            .join("ffmpeg.exe"),
+    };
+    ensure!(
+        path.is_absolute() && path.is_file(),
+        "missing Windows FFmpeg executable in codecs"
     );
-    ensure!(path.is_absolute() && path.is_file(), "invalid FFmpeg path");
     Ok(path)
 }
 
@@ -122,7 +137,9 @@ impl Capture {
                 "-tune",
                 "zerolatency",
                 "-b:v",
-                "8000k",
+                &format!("{}k", m.bitrate_kbps),
+                "-maxrate", &format!("{}k", m.bitrate_kbps),
+                "-bufsize", &format!("{}k", m.bitrate_kbps),
                 "-g",
                 &m.fps.to_string(),
                 "-x264-params",
@@ -191,15 +208,23 @@ impl Sender {
         data.extend_from_slice(&header);
         data.extend_from_slice(au);
         let packets = data.len().div_ceil(capacity);
-        let blocks = packets.div_ceil(1023);
+        // GF(256) supports at most 255 data and repair shards per block.
+        let protected = packets <= 4 * 212;
+        let blocks = packets.div_ceil(if protected { 212 } else { 1023 });
         ensure!(blocks <= 4, "encoded frame exceeds GameStream limit");
+        let per_block = packets.div_ceil(blocks);
         let pts = ((self.frame as u64 - 1) * 90000 / u64::from(m.fps)) as u32;
-        for (b, part) in data.chunks(1023 * capacity).enumerate() {
+        let start = Instant::now();
+        let mut bytes_sent: u64 = 0;
+        for (b, part) in data.chunks(per_block * capacity).enumerate() {
             let count = part.len().div_ceil(capacity) as u32;
+            let parity = if protected { count.div_ceil(5) } else { 0 };
+            let percent = if protected { 20 } else { 0 };
+            let mut shards = vec![vec![0u8; 64 + capacity]; (count + parity) as usize];
             for (i, chunk) in part.chunks(capacity).enumerate() {
-                let mut rtp = [0; 32];
+                let packet = &mut shards[i];
                 pl_video_source(
-                    &mut rtp,
+                    (&mut packet[32..64]).try_into()?,
                     self.seq,
                     i as u32,
                     count,
@@ -207,32 +232,74 @@ impl Sender {
                     b as u8,
                     (blocks - 1) as u8,
                 );
+                packet[64..64 + chunk.len()].copy_from_slice(chunk);
+            }
+            if parity != 0 {
+                let buffers: Vec<_> = shards.iter_mut().map(|p| p[32..].as_mut_ptr()).collect();
+                // Each pointer covers a distinct initialized header and payload.
+                ensure!(
+                    unsafe {
+                        crate::recovery::pl_video_encode(
+                            buffers.as_ptr(),
+                            count,
+                            parity,
+                            (32 + capacity) as u32,
+                        )
+                    } == 0,
+                    "encoding video repair shards"
+                );
+            }
+            for (i, mut packet) in shards.into_iter().enumerate() {
                 pl_video_shard(
-                    &mut rtp,
+                    (&mut packet[32..64]).try_into()?,
                     self.seq,
                     i as u32,
                     pts,
                     self.frame,
                     count,
-                    0,
+                    percent,
                     b as u8,
                     (blocks - 1) as u8,
                 );
-                let mut packet = vec![0; 32 + 32 + capacity];
-                packet[32..64].copy_from_slice(&rtp);
-                packet[64..64 + chunk.len()].copy_from_slice(chunk);
+                // Pace IDRs to avoid overflowing the receiver's socket queue.
+                if bytes_sent >= 8192 {
+                    let due = Duration::from_micros(
+                        bytes_sent * 8_000
+                            / u64::from(m.bitrate_kbps.saturating_mul(4).clamp(16_000, 300_000)),
+                    );
+                    if let Some(delay) = due.checked_sub(start.elapsed()) {
+                        thread::sleep(delay);
+                    }
+                }
+                bytes_sent += packet.len() as u64;
                 let (prefix, ciphertext) = packet.split_at_mut(32);
                 ensure!(
                     self.cipher.seal(self.frame, prefix.try_into()?, ciphertext),
                     "video seal failed"
                 );
-                sock.send_to(&packet, to)?;
+                // The same nonblocking socket receives endpoint pings. A busy NIC can
+                // temporarily fill its transmit buffer, particularly on an IDR frame.
+                let until = Instant::now() + Duration::from_millis(50);
+                loop {
+                    match sock.send_to(&packet, to) {
+                        Ok(n) => {
+                            ensure!(n == packet.len(), "incomplete video datagram");
+                            break;
+                        }
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until =>
+                        {
+                            thread::sleep(Duration::from_millis(1))
+                        }
+                        Err(e) => return Err(e).context("sending video datagram"),
+                    }
+                }
             }
-            self.seq = self.seq.wrapping_add(count);
+            self.seq = self.seq.wrapping_add(count + parity);
         }
         if self.frame == 1 {
             eprintln!(
-                "Sent desktop frame 1: {}x{} AVC, {packets} encrypted packets",
+                "Sent desktop frame 1: {}x{} AVC, {packets} data packets, protected={protected}",
                 m.width, m.height
             );
         }
@@ -245,6 +312,9 @@ impl Sender {
 }
 
 pub fn stream(
+    client_ip: std::net::IpAddr,
+    audio: UdpSocket,
+    key_id: u32,
     control: UdpSocket,
     video: UdpSocket,
     connect: u32,
@@ -263,7 +333,10 @@ pub fn stream(
     )
     .map_err(|e| anyhow::anyhow!("ENet initialization: {e:?}"))?;
     let mut capture = None;
+    let mut audio_socket = Some(audio);
+    let mut sound = None;
     let mut peer_id = None;
+    let mut input = crate::input::SessionInput::default();
     let mut dest = None;
     let mut last = Instant::now();
     let mut received_frame = Instant::now();
@@ -273,20 +346,31 @@ pub fn stream(
         cipher: VideoCipher::new(key).context("invalid video key")?,
     };
     while !stop.load(Ordering::Acquire) && last.elapsed() < Duration::from_secs(12) {
-        while let Some(event) = enet.service()? {
+        while let Some(event) = enet.service().context("servicing control channel")? {
             match event {
-                Event::Connect { peer, data } if data == connect && peer_id.is_none() => {
+                Event::Connect { peer, data }
+                    if data == connect
+                        && peer_id.is_none()
+                        && peer.address().is_some_and(|p| p.ip() == client_ip) =>
+                {
                     peer_id = Some(peer.id());
                     eprintln!("Control connected");
                 }
                 Event::Connect { peer, .. } => peer.disconnect_now(0),
                 Event::Disconnect { peer, .. } if Some(peer.id()) == peer_id => return Ok(()),
+                Event::Receive { peer, packet, .. } if Some(peer.id()) == peer_id => {
+                    input.receive(key, packet.data())?;
+                }
                 _ => {}
             }
         }
         let mut msg = [0u8; 256];
         match video.recv_from(&mut msg) {
-            Ok((20, addr)) if &msg[..16] == ping && dest.is_none_or(|d| d == addr) => {
+            Ok((20, addr))
+                if addr.ip() == client_ip
+                    && &msg[..16] == ping
+                    && dest.is_none_or(|d| d == addr) =>
+            {
                 dest = Some(addr);
                 last = Instant::now();
             }
@@ -297,7 +381,18 @@ pub fn stream(
         if let (Some(_), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
                 capture = Some(Capture::start(mode)?);
+                sound = Some(crate::audio::Worker::start(
+                    audio_socket.take().context("missing audio socket")?,
+                    addr.ip(),
+                    ping,
+                    key,
+                    key_id,
+                    mode.audio_ms,
+                )?);
                 received_frame = Instant::now();
+            }
+            if let Some(worker) = sound.as_mut() {
+                worker.check()?;
             }
             match capture.as_ref().unwrap().frames.try_recv() {
                 Ok(frame) => {
@@ -319,7 +414,7 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    const SDP: &str = "a=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:3\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
+    const SDP: &str = "a=x-nv-vqos[0].bw.maximumBitrateKbps:8000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
     #[test]
     fn accepts_encrypted_avc_and_rejects_unsupported_offers() {
         let mode = Mode::from_sdp(SDP).unwrap();
@@ -328,7 +423,7 @@ mod tests {
             (1280, 720, 30, 1024)
         );
         for (from, to) in [
-            ("Enabled:3", "Enabled:1"),
+            ("Enabled:7", "Enabled:3"),
             ("Format:0", "Format:1"),
             ("Wd:1280", "Wd:1279"),
             ("Size:1024", "Size:16"),

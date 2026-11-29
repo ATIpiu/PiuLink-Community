@@ -1,0 +1,206 @@
+use crate::{input_batch, keyboard, media_crypto};
+use anyhow::{ensure, Result};
+use std::collections::BTreeSet;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+#[derive(Default)]
+struct Sequences {
+    newest: u32,
+    seen: BTreeSet<u32>,
+}
+impl Sequences {
+    fn accept(&mut self, seq: u32) -> bool {
+        // ENet orders individual channels; mouse and keyboard can overtake one another.
+        const WINDOW: u32 = 1024;
+        if self.newest.saturating_sub(seq) >= WINDOW {
+            return false;
+        }
+        if seq > self.newest {
+            self.newest = seq;
+            let cutoff = seq.saturating_sub(WINDOW - 1);
+            while self.seen.first().is_some_and(|n| *n < cutoff) {
+                self.seen.pop_first();
+            }
+        }
+        self.seen.insert(seq)
+    }
+}
+
+#[derive(Default)]
+pub struct SessionInput {
+    replay: Sequences,
+    keys: BTreeSet<u8>,
+    buttons: BTreeSet<u8>,
+}
+fn keyboard_input(code: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(code),
+                wScan: scan,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+fn key(code: u8, up: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS::default();
+    if matches!(code,0x21..=0x28|0x2d|0x2e|0x5b..=0x5d|0x6f|0xa3|0xa5) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    keyboard_input(u16::from(code), 0, flags)
+}
+fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: data,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+fn button(code: u8, up: bool) -> Option<INPUT> {
+    let (down, release, data) = match code {
+        1 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+        2 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+        3 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+        4 | 5 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, u32::from(code) - 3),
+        _ => return None,
+    };
+    Some(mouse(if up { release } else { down }, 0, 0, data))
+}
+fn send(event: INPUT) -> Result<()> {
+    ensure!(
+        unsafe { SendInput(&[event], std::mem::size_of::<INPUT>() as i32) } == 1,
+        "Windows input delivery failed"
+    );
+    Ok(())
+}
+impl SessionInput {
+    pub fn receive(&mut self, key_bytes: &[u8; 16], wire: &[u8]) -> Result<()> {
+        if !(28..=65539).contains(&wire.len()) {
+            return Ok(());
+        }
+        let mut record = wire.to_vec();
+        if !media_crypto::control(key_bytes, false, false, 0, &mut record) {
+            return Ok(());
+        }
+        let seq = u32::from_le_bytes(record[4..8].try_into()?);
+        if !self.replay.accept(seq) || record[24..26] != 0x0206u16.to_le_bytes() {
+            return Ok(());
+        }
+        let body = &record[28..];
+        if !unsafe { input_batch::pl_valid_input(body.as_ptr(), body.len()) } {
+            return Ok(());
+        }
+        let magic = u32::from_le_bytes(body[4..8].try_into()?);
+        let short = |i| i32::from(i16::from_be_bytes([body[i], body[i + 1]]));
+        match magic {
+            3 | 4 => {
+                let mut k = keyboard::Key {
+                    code: 0,
+                    flags: 0,
+                    modifiers: 0,
+                    release: false,
+                };
+                if !keyboard::pl_read_key(body.try_into()?, &mut k) {
+                    return Ok(());
+                }
+                if k.release && !self.keys.contains(&k.code) {
+                    return Ok(());
+                }
+                send(key(k.code, k.release))?;
+                if k.release {
+                    self.keys.remove(&k.code);
+                } else {
+                    self.keys.insert(k.code);
+                }
+            }
+            7 => send(mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0))?,
+            5 => {
+                let (w, h) = (short(14), short(16));
+                if w > 1 && h > 1 {
+                    let scale = |v: i32, size: i32| v.clamp(0, size - 1) * 65535 / (size - 1);
+                    send(mouse(
+                        MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
+                        scale(short(8), w),
+                        scale(short(10), h),
+                        0,
+                    ))?;
+                }
+            }
+            8 | 9 => {
+                let code = body[8];
+                let up = magic == 9;
+                if up && !self.buttons.contains(&code) {
+                    return Ok(());
+                }
+                if let Some(event) = button(code, up) {
+                    send(event)?;
+                    if up {
+                        self.buttons.remove(&code);
+                    } else {
+                        self.buttons.insert(code);
+                    }
+                }
+            }
+            10 | 0x55000001 => send(mouse(
+                if magic == 10 {
+                    MOUSEEVENTF_WHEEL
+                } else {
+                    MOUSEEVENTF_HWHEEL
+                },
+                0,
+                0,
+                short(8) as u32,
+            ))?,
+            0x17 => {
+                if let Ok(text) = std::str::from_utf8(&body[8..]) {
+                    for unit in text.encode_utf16() {
+                        send(keyboard_input(0, unit, KEYEVENTF_UNICODE))?;
+                        send(keyboard_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+impl Drop for SessionInput {
+    fn drop(&mut self) {
+        for &k in &self.keys {
+            let _ = send(key(k, true));
+        }
+        for &b in &self.buttons {
+            if let Some(event) = button(b, true) {
+                let _ = send(event);
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accepts_reordered_channels_once() {
+        let mut seq = Sequences::default();
+        for n in [0, 5, 4, 7, 6] {
+            assert!(seq.accept(n));
+            assert!(!seq.accept(n));
+        }
+        assert!(seq.accept(2000));
+        assert!(!seq.accept(5));
+        assert!(seq.accept(1999));
+    }
+}

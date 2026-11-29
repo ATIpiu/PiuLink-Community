@@ -1,10 +1,10 @@
 # PiuLink Windows Rust Host 开发入口
 
-`piulink-stream-host.exe` 是一个独立的 Windows 回环测试程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供 Desktop 应用列表。已配对客户端可通过 HTTPS 启动 Desktop，随后由同一进程协商加密 RTSP、接受控制连接并发送加密 H.264 视频。当前开发入口仅监听 Windows 回环地址，支持单客户端。恢复会话仍返回 503。
+`piulink-stream-host.exe` 是一个独立的 Windows 串流 Host 开发程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供 Desktop 应用列表。已配对客户端可通过 HTTPS 启动 Desktop，随后由同一进程协商加密 RTSP、接受控制连接并发送加密 H.264 视频。默认监听 Windows 回环地址。设置 PIULINK_BIND_ADDRESS 可选择本机的单个网卡地址，非回环监听强制启用设备授权和显示准备。支持一个活动客户端。恢复会话仍返回 503。
 
 ## 编译与启动
 
-在仓库根目录打开 PowerShell。视频测试需要支持 ddagrab 与 libx264 的 Windows FFmpeg 程序。构建需要 Rust stable 和 Visual Studio C++ x64 构建工具。
+在仓库根目录打开 PowerShell。视频测试需要支持 ddagrab 与 libx264 的 Windows FFmpeg 程序，同一目录还需要发行包内的 opus.dll。构建需要 Rust stable 和 Visual Studio C++ x64 构建工具。
 
 ```powershell
 cargo test --locked --manifest-path engines/rust/host/Cargo.toml
@@ -41,4 +41,20 @@ Windows 原生客户端通过了新 PIN 配对，错误 PIN 未产生配对记�
 
 七个加密 RTSP 请求均返回 200。Rust Host 用 48 个加密视频包发送了 1280×720 H.264 首帧。副屏上的安装版客户端窗口中心像素依次为 #000000、#FFFFFF、#000000、#FFFFFF，与主屏源画面一致。断开后 Rust Host 回到空闲，测试脚本恢复了 SunshineService。
 
-实测 Rust Host 的 SHA-256 为 `6565ffa84906259e1dc19d0c3cd17393a10c07d1c15af52aec756e1094668592`，安装版接收端为 `aedcff9ce7ba8e15c9384b60700b79a6e7f971adbc0ce9f44db245c70902877a`。独立入口的音频、输入、FEC 修复、HDR 桌面灰阶准确性、局域网接入和日常套件集成仍待验证。
+实测 Rust Host 的 SHA-256 为 `6565ffa84906259e1dc19d0c3cd17393a10c07d1c15af52aec756e1094668592`，安装版接收端为 `aedcff9ce7ba8e15c9384b60700b79a6e7f971adbc0ce9f44db245c70902877a`。该轮覆盖视频首帧。
+
+### 系统声音与输入
+
+独立 Host 使用 WASAPI 采集默认播放设备的混音，编码为 48 kHz 双声道 Opus，并发送加密音频和每四个数据包对应的两个修复包。Windows 安装版接收端分别协商了 5 ms 和 10 ms 分包。源桌面先在左声道播放 719 Hz，再在右声道播放 1193 Hz，两次均在接收端解码后的 PCM 中按顺序检测出相应频率和声道。接收端使用 SDL 的文件输出，避免同机测试将接收端的播放声音再采入 Host。实际丢包、设备热切换与多声道仍待实测。
+
+加密控制通道现在校验输入消息、过滤重复序号，并在会话结束时释放仍按住的键和鼠标按钮。对安装版接收端窗口投递 F15 按下和抬起，两次状态变化均到达 Windows。上述音频和键盘验证使用候选端口，测试期间安装版 Sunshine 服务在运行。鼠标、手柄、局域网接入和套件卸载替代仍需独立验收。
+
+### 已配对 Windows 客户端与跨机实播
+
+2026-11-29，在独立测试端口，安装版 Windows 接收端沿用原配对与固定的 Host 证书，以 1280×720、30 fps 连接。客户端窗口完成四次黑白变化、F15 按下与释放、左右声道测试音解码，断开后 Host 回到空闲。另一台局域网电脑使用临时授权证书和已安装的原生接收端，在独立的 X11 显示上测得 251、0、251、0 的灰度变化，接收端的鼠标侧键按下和松开传回 Windows，左右声道分别识别出 719 Hz、1193 Hz。开发测试期间原套件在其原端口运行。
+
+管理端口仅监听 IPv4 回环地址，使用 Host TLS 证书和本机管理凭据。对外监听时，同时要求设备一次性授权与已就绪的显示准备记录，并匹配客户端证书、来源地址、请求编号及指定模式。客户端通过批准后沿用加密 RTSP 和固定 UDP 端口。尚未支持选择其他采集输出、会话恢复与当前套件的服务安装流程。
+
+### Windows 已配对客户端停服验收（2026-11-29 21:03）
+
+独立开发目录的 Host SHA-256 为 `a2009215672c40fffc0cbaf0d03c8e4b63521bd634203274b17c1e06f8921228`。在启动、解码和画面变化后三次观测到 SunshineService 已停止，旧引擎进程数为零。Rust 进程独占发现与双向 TLS 端口。原配对的已安装 Windows 接收端窗口测得黑、白、黑、白，F15 传回 Windows。接收端先在左声道检出 719 Hz，再在右声道检出 1193 Hz，两侧各十个检测窗口。会话断开后 Host 回到空闲，测试恢复了原服务。此次验收不含系统重启与安装升级。

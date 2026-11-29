@@ -1,12 +1,25 @@
+mod admin;
 #[path = "../../integration/wire/app_id.rs"]
 mod app_id;
+mod audio;
+#[path = "../../integration/wire/audio_sender.rs"]
+mod audio_sender;
 mod enrollment;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;
 mod identity;
+mod input;
+#[path = "../../integration/wire/input_batch.rs"]
+mod input_batch;
+#[path = "../../integration/wire/keyboard.rs"]
+mod keyboard;
 mod media;
+#[path = "../../integration/wire/media_crypto.rs"]
+mod media_crypto;
 #[path = "../../integration/sunshine/pairing.rs"]
 mod pairing;
+#[path = "../../integration/wire/recovery.rs"]
+mod recovery;
 #[path = "../../integration/wire/rtsp_record.rs"]
 mod rtsp_record;
 mod session;
@@ -16,6 +29,8 @@ mod video_cipher;
 mod video_header;
 #[path = "../../integration/wire/video_sender.rs"]
 mod video_sender;
+#[path = "../../integration/sunshine/wasapi.rs"]
+mod wasapi;
 
 use anyhow::{ensure, Context, Result};
 use enrollment::{Enrollment, Query};
@@ -42,6 +57,8 @@ struct Host {
     name: String,
     port: u16,
     connections: AtomicUsize,
+    bind: IpAddr,
+    gate: Option<admin::Gate>,
 }
 
 impl Host {
@@ -52,7 +69,7 @@ impl Host {
                 "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
                 "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
                 "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
-                "<LocalIP>127.0.0.1</LocalIP><mac>00:00:00:00:00:00</mac>",
+                "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>00:00:00:00:00:00</mac>",
                 "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
                 "<state>{}</state><ServerCodecModeSupport>1</ServerCodecModeSupport>",
                 "<MaxLumaPixelsHEVC>0</MaxLumaPixelsHEVC>"
@@ -61,7 +78,7 @@ impl Host {
             escape(&self.identity.id),
             self.port - 5,
             self.port,
-            u8::from(paired),
+            self.bind,u8::from(self.gate.is_some()),u8::from(paired),
             if busy { session::desktop_id() } else { 0 },
             if busy {
                 "SUNSHINE_SERVER_BUSY"
@@ -107,30 +124,62 @@ impl Host {
         }
         let authenticated = owner.is_some();
         let (code, body) = match path {
-            "/serverinfo" => (200, self.server_info(authenticated && q.contains_key("uniqueid"))),
+            "/serverinfo" => (
+                200,
+                self.server_info(authenticated && q.contains_key("uniqueid")),
+            ),
+            "/pair" if self.gate.is_some() => (403, "<paired>0</paired>".into()),
             "/pair" if !authenticated => match self.enrollment.handle(&self.identity, ip, &q) {
-                Ok((tag,value)) => {
+                Ok((tag, value)) => {
                     let mut xml = String::from("<paired>1</paired>");
-                    if !tag.is_empty() { xml.push_str(&format!("<{tag}>{value}</{tag}>")); }
-                    (200,xml)
+                    if !tag.is_empty() {
+                        xml.push_str(&format!("<{tag}>{value}</{tag}>"));
+                    }
+                    (200, xml)
                 }
-                Err(_) => (400,String::from("<paired>0</paired>")),
+                Err(_) => (400, String::from("<paired>0</paired>")),
             },
-            "/pair" if authenticated && q.get("phrase").map(String::as_str)==Some("pairchallenge") => (200,"<paired>1</paired>".into()),
+            "/pair"
+                if authenticated
+                    && q.get("phrase").map(String::as_str) == Some("pairchallenge") =>
+            {
+                (200, "<paired>1</paired>".into())
+            }
             "/applist" if authenticated => {
                 let [id, _] = app_id::application_ids(b"Desktop", 0);
                 (200, format!("<App><AppTitle>Desktop</AppTitle><ID>{id}</ID><IsHdrSupported>0</IsHdrSupported></App>"))
-            },
-            "/applist"|"/launch"|"/resume"|"/cancel" if !authenticated => (403,String::new()),
-            "/launch" => match self.sessions.launch(owner.context("unpaired launch")?, &q) {
-                Ok((port,true)) => (200,format!("<sessionUrl0>rtspenc://127.0.0.1:{port}</sessionUrl0><gamesession>1</gamesession>")),
-                Ok(_) => (503,"<gamesession>0</gamesession>".into()),
-                Err(_) => (400,"<gamesession>0</gamesession>".into()),
-            },
-            "/cancel" if self.sessions.cancel(owner.context("unpaired cancel")?) => (200,"<cancel>1</cancel>".into()),
-            "/cancel" => (403,String::new()),
-            "/resume" => (503,String::new()),
-            _ => (404,String::new()),
+            }
+            "/applist" | "/launch" | "/resume" | "/cancel" if !authenticated => {
+                (403, String::new())
+            }
+            "/launch" => {
+                let client = owner.context("unpaired launch")?;
+                let start = || self.sessions.launch(client, &q, ip);
+                let result = match &self.gate {
+                    Some(gate) => {
+                        gate.launch(q.get("piulinkprepared"), client, ip, q.get("mode"), start)
+                    }
+                    None => Some(start()),
+                };
+                match result {
+                    None => (403, String::new()),
+                    Some(Ok((port, true))) => (
+                        200,
+                        format!(
+                            "<sessionUrl0>rtspenc://{}</sessionUrl0><gamesession>1</gamesession>",
+                            std::net::SocketAddr::new(self.bind, port)
+                        ),
+                    ),
+                    Some(Ok(_)) => (503, "<gamesession>0</gamesession>".into()),
+                    Some(Err(_)) => (400, "<gamesession>0</gamesession>".into()),
+                }
+            }
+            "/cancel" if self.sessions.cancel(owner.context("unpaired cancel")?) => {
+                (200, "<cancel>1</cancel>".into())
+            }
+            "/cancel" => (403, String::new()),
+            "/resume" => (503, String::new()),
+            _ => (404, String::new()),
         };
         let xml = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"{code}\">{body}</root>"
@@ -199,17 +248,36 @@ fn main() -> Result<()> {
         "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME"
     );
     let port = args[2].parse::<u16>()?;
-    ensure!(port > 5, "invalid base port");
+    ensure!(port > 5 && port < u16::MAX, "invalid base port");
+    let bind = env::var("PIULINK_BIND_ADDRESS")
+        .unwrap_or_else(|_| "127.0.0.1".into())
+        .parse::<IpAddr>()?;
+    ensure!(
+        !bind.is_unspecified() && !bind.is_multicast(),
+        "select a specific local interface address"
+    );
+    let gated = !bind.is_loopback()
+        || env::current_exe()?
+            .with_file_name("piulink-device-access.required")
+            .try_exists()?;
     let host = Arc::new(Host {
         identity: Identity::open(Path::new(&args[1]))?,
         enrollment: Enrollment::default(),
-        sessions: session::Sessions::default(),
+        sessions: session::Sessions::new(bind, port)?,
         name: args[3].clone(),
         port,
         connections: AtomicUsize::new(0),
+        bind,
+        gate: gated.then(admin::Gate::default),
     });
-    let http = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-    let https = TcpListener::bind((Ipv4Addr::LOCALHOST, port - 5))?;
+    let http = TcpListener::bind((bind, port))?;
+    let https = TcpListener::bind((bind, port - 5))?;
+    if gated {
+        admin::start(
+            host.clone(),
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1))?,
+        )?;
+    }
     let admin = host.clone();
     thread::spawn(move || {
         let mut input = io::stdin().lock();
@@ -227,6 +295,6 @@ fn main() -> Result<()> {
     });
     let secure = host.clone();
     thread::spawn(move || listen(secure, https, true));
-    println!("PiuLink Rust Host listening on loopback at {port}");
+    println!("PiuLink Rust Host listening on {bind} port {port}");
     Ok(listen(host, http, false)?)
 }
