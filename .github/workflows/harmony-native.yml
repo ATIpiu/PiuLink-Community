@@ -228,6 +228,7 @@ jobs:
     - name: Patch SDK
       run: |
         chmod +x ci/patch-sdk.sh
+        git apply ../piulink/apps/harmony-client/ci-rcp-declarations.patch
         ci/patch-sdk.sh ~/ohos-sdk
 
     # ── 构建 ──

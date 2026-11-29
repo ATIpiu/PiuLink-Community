@@ -1,8 +1,8 @@
 #import "PLDeviceAccess.h"
-#import "TemporaryHost.h"
-#import "CryptoManager.h"
-#import "PiuLinkInvite.h"
-#import "Utils.h"
+#import "Database/TemporaryHost.h"
+#import "Crypto/CryptoManager.h"
+#import "Network/PiuLinkInvite.h"
+#import "Utility/Utils.h"
 #import <Security/Security.h>
 
 #import "PLAppleDeviceKey.h"

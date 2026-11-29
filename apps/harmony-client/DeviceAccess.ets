@@ -1,4 +1,5 @@
-import { connection, socket } from '@kit.NetworkKit';
+import connection from '@ohos.net.connection';
+import socket from '@ohos.net.socket';
 import { buffer } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { huks } from '@kit.UniversalKeystoreKit';
