@@ -35,4 +35,10 @@ Windows 原生客户端通过了新 PIN 配对，错误 PIN 未产生配对记�
 
 2026-11-29，Windows 客户端用安装版既有证书和保存的 Host 证书完成回环实播。Rust 处理 OPTIONS、DESCRIBE、三个 SETUP、ANNOUNCE 和 PLAY，再将桌面视频发给客户端。Windows Desktop Duplication 及 libx264 由外部 FFmpeg 进程调用。测试在第二块显示器上读取客户端可见窗口像素，并与第一块显示器上交替出现的黑白色块、客户端的解码帧同时比对。安装目录内的 PiuLink-Stream.exe 也使用原配对做了独立复测。它的可见窗口在副屏呈现黑、白、黑、白，四次中心像素与主屏的源色块一致，退出后 Rust Host 回到空闲。两次预验期间原服务均在运行。
 
-停服验收要求启动前和客户端解码时均确认 SunshineService 已停止、旧引擎进程数为零，且配对 HTTPS 端口归属于 Rust Host。编译成功或看到 PLAY 200 单独均不能判断首帧。独立入口的音频、输入、FEC 修复、HDR 桌面灰阶准确性、局域网接入和日常套件集成仍待验证。
+### Sunshine 停服首帧验收
+
+2026-11-29 19:44（北京时间），安装版 Windows 接收端使用原客户端证书与先前固定的 Host 证书，通过 Windows 回环连接独立 Rust Host。启动前、首帧发送后、客户端窗口完成四次黑白变化后三次检查均显示 SunshineService 已停止，旧引擎进程数为零。发现和双向 TLS 端口均由同一个 Rust Host 进程持有。
+
+七个加密 RTSP 请求均返回 200。Rust Host 用 48 个加密视频包发送了 1280×720 H.264 首帧。副屏上的安装版客户端窗口中心像素依次为 #000000、#FFFFFF、#000000、#FFFFFF，与主屏源画面一致。断开后 Rust Host 回到空闲，测试脚本恢复了 SunshineService。
+
+实测 Rust Host 的 SHA-256 为 `6565ffa84906259e1dc19d0c3cd17393a10c07d1c15af52aec756e1094668592`，安装版接收端为 `aedcff9ce7ba8e15c9384b60700b79a6e7f971adbc0ce9f44db245c70902877a`。独立入口的音频、输入、FEC 修复、HDR 桌面灰阶准确性、局域网接入和日常套件集成仍待验证。
