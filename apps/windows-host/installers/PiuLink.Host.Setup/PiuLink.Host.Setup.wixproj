@@ -51,5 +51,12 @@
     <Exec Condition="'$(PiuLinkPrebuiltShareDirectory)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;Copy-Item -LiteralPath '$(PiuLinkPrebuiltShareDirectory)\PiuLink.Share.msix' -Destination '$(PublishDirectory)\PiuLink.Share.msix' -Force; Copy-Item -LiteralPath '$(PiuLinkPrebuiltShareDirectory)\ShareTarget' -Destination '$(PublishDirectory)\ShareTarget' -Recurse -Force&quot;" />
     <Exec Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;Copy-Item -LiteralPath '$(ShareBuildDirectory)\PiuLink.Share.msix' -Destination '$(PublishDirectory)\PiuLink.Share.msix' -Force; Copy-Item -LiteralPath '$(ShareBuildDirectory)\ShareTarget' -Destination '$(PublishDirectory)\ShareTarget' -Recurse -Force&quot;" />
     <Copy Condition="'$(ShareEnabled)' == '1'" SourceFiles="$(MSBuildThisFileDirectory)..\share\Register-ShareTarget.ps1" DestinationFolder="$(PublishDirectory)" />
+    <!-- The publish tree is recreated for each build. Rebind even when a previous
+         build used a different staging directory and those older inputs still exist. -->
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Touch Files="$(IntermediateOutputPath)host-published.stamp" AlwaysCreate="true" />
+    <ItemGroup>
+      <Content Include="$(IntermediateOutputPath)host-published.stamp" />
+    </ItemGroup>
   </Target>
 </Project>
