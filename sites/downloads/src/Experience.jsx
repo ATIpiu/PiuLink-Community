@@ -359,6 +359,18 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 整合版 0.2.183",
+    tag: "windows-0.2.183",
+    date: "2026-11-29",
+    changes: ["首页地址框和连接按钮等高。设置页中的输入框、操作按钮和密码提示已对齐。"],
+  },
+  {
+    title: "Android 0.3.295",
+    tag: "android-0.3.295",
+    date: "2026-11-29",
+    changes: ["首页的桌面、隐私屏和应用库入口已对齐。设置项的导航箭头和帮助按钮固定在行尾。"],
+  },
+  {
     title: "macOS 控制端 0.1.14",
     tag: "macos-0.1.14",
     date: "2026-11-29",
