@@ -1,4 +1,7 @@
 mod admin;
+#[path = "../../integration/sunshine/announce.rs"]
+mod announce;
+mod stream_budget;
 #[cfg(test)]
 #[path = "../../integration/wire/annexb.rs"]
 mod annexb;

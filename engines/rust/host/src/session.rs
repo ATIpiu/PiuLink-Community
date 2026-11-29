@@ -276,7 +276,7 @@ impl Transport {
                     );
                     200
                 }
-                "ANNOUNCE" if setup == 7 => match media::Mode::from_sdp(body)
+                "ANNOUNCE" if setup == 7 => match media::Mode::from_sdp(body, field("Host"))
                     .and_then(|m| m.check_launch(self.requested_mode.as_deref()))
                 {
                     Ok(m) => {

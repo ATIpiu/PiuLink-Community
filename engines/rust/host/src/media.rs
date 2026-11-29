@@ -31,6 +31,7 @@ pub struct Mode {
     csc: u32,
     bitrate_kbps: u32,
     audio_ms: u32,
+    audio_bps: i32,
 }
 impl Mode {
     pub fn check_launch(self, requested: Option<&str>) -> Result<Self> {
@@ -42,60 +43,34 @@ impl Mode {
         }
         Ok(self)
     }
-    pub fn from_sdp(s: &str) -> Result<Self> {
-        let value = |key: &str| {
-            s.lines()
-                .filter_map(|l| l.trim().strip_prefix("a=")?.split_once(':'))
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| v.trim())
-        };
-        let field = |key: &str| -> Result<u32> {
-            value(key)
-                .context("missing announced parameter")?
-                .parse()
-                .context("invalid announced value")
-        };
-        let codec = match field("x-nv-vqos[0].bitStreamFormat")? {
+    pub fn from_sdp(s: &str, host: Option<&str>) -> Result<Self> {
+        let offer = crate::announce::parse(s.as_bytes()).context("invalid RTSP announcement")?;
+        let codec = match offer.codec {
             0 => Codec::Avc,
             1 if crate::codec::hevc_available() => Codec::Hevc,
             2 if crate::codec::av1_available() => Codec::Av1,
             _ => anyhow::bail!("unsupported video codec"),
         };
+        ensure!(offer.hdr == 0, "capture requires SDR");
+        ensure!(offer.chroma == 0, "capture requires 4:2:0 chroma");
+        let encryption = offer.encryption | if offer.nv_flags & 0x20 != 0 { 4 } else { 0 };
         ensure!(
-            value("x-nv-video[0].dynamicRangeMode")
-                .unwrap_or("0")
-                .parse::<u32>()?
-                == 0,
-            "capture requires SDR"
-        );
-        ensure!(
-            value("x-ss-video[0].chromaSamplingType")
-                .unwrap_or("0")
-                .parse::<u32>()?
-                == 0,
-            "capture requires 4:2:0 chroma"
-        );
-        ensure!(
-            field("x-ss-general.encryptionEnabled")? & 7 == 7,
+            encryption & 7 == 7,
             "encrypted control, video and audio required"
         );
-        ensure!(
-            field("x-nv-audio.surround.numChannels")? == 2,
-            "only stereo audio is available"
-        );
+        ensure!(offer.channels == 2, "only stereo audio is available");
+        let budget = crate::stream_budget::StereoBudget::from_offer(&offer, host);
         let m = Self {
             codec,
-            width: field("x-nv-video[0].clientViewportWd")?,
-            height: field("x-nv-video[0].clientViewportHt")?,
-            fps: field("x-nv-video[0].maxFPS")?,
-            audio_ms: field("x-nv-aqos.packetDuration")?,
-            bitrate_kbps: field("x-nv-vqos[0].bw.maximumBitrateKbps")?,
-            csc: field("x-nv-video[0].encoderCscMode")?,
-            packet: field("x-nv-video[0].packetSize")? as usize,
-            min_fec: value("x-nv-vqos[0].fec.minRequiredFecPackets")
-                .unwrap_or("0")
-                .parse()
-                .context("invalid minimum FEC packet count")?,
+            width: offer.width.try_into()?,
+            height: offer.height.try_into()?,
+            fps: offer.fps.try_into()?,
+            audio_ms: offer.packet_duration.try_into()?,
+            bitrate_kbps: budget.video_kbps.try_into()?,
+            audio_bps: budget.audio_bps,
+            csc: offer.colorspace.try_into()?,
+            packet: offer.packet_size.try_into()?,
+            min_fec: offer.fec_min.try_into()?,
         };
         ensure!(
             (64..=3840).contains(&m.width)
@@ -426,9 +401,12 @@ impl Sender {
         data.extend_from_slice(&header);
         data.extend_from_slice(au);
         let packets = data.len().div_ceil(capacity);
-        let layout =
-            crate::video_fec::FrameLayout::new(data.len() + 32 * packets, capacity + 32, 20)
-                .context("encoded frame exceeds GameStream limit")?;
+        let layout = crate::video_fec::FrameLayout::new(
+            data.len() + 32 * packets,
+            capacity + 32,
+            crate::stream_budget::FEC_PERCENT as u32,
+        )
+        .context("encoded frame exceeds GameStream limit")?;
         let blocks = layout.blocks;
         let pts = ((self.frame as u64 - 1) * 90000 / u64::from(m.fps)) as u32;
         let start = Instant::now().max(self.next_frame_start);
@@ -612,6 +590,7 @@ pub fn stream(
                     key,
                     key_id,
                     mode.audio_ms,
+                    mode.audio_bps,
                 )?);
                 received_frame = Instant::now();
             }
@@ -647,11 +626,12 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    const SDP: &str = "a=x-nv-vqos[0].bw.maximumBitrateKbps:8000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
+    const SDP: &str = "a=x-nv-audio.surround.channelMask:3\r\na=x-nv-audio.surround.AudioQuality:0\r\na=x-nv-video[0].maxNumReferenceFrames:1\r\na=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:8000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
     #[test]
     #[ignore = "requires an interactive Windows desktop and the bundled FFmpeg"]
     fn refresh_starts_a_decodable_gop_on_the_selected_desktop() {
-        let mode = Mode::from_sdp(&SDP.replace("encoderCscMode:3", "encoderCscMode:2")).unwrap();
+        let mode =
+            Mode::from_sdp(&SDP.replace("encoderCscMode:3", "encoderCscMode:2"), None).unwrap();
         let mut capture = Capture::start(mode, None).unwrap();
         assert!(capture.first.take().unwrap().key);
         let old_pid = capture.child.id();
@@ -675,7 +655,7 @@ mod tests {
     #[ignore = "requires the Windows desktop and packaged HEVC codecs"]
     fn hevc_hardware_and_software_produce_decodable_access_units() {
         use std::io::Write;
-        let mode = Mode::from_sdp(&SDP.replace("Format:0", "Format:1")).unwrap();
+        let mode = Mode::from_sdp(&SDP.replace("Format:0", "Format:1"), None).unwrap();
         let exe = encoder_path().unwrap();
         for hardware in [true, false] {
             let capture = Capture::spawn(mode, &exe,
@@ -721,17 +701,17 @@ mod tests {
 
     #[test]
     fn accepts_encrypted_avc_and_rejects_unsupported_offers() {
-        let mode = Mode::from_sdp(SDP).unwrap();
+        let mode = Mode::from_sdp(SDP, None).unwrap();
         assert_eq!(mode.min_fec, 0);
         for field in [
             "x-nv-video[0].dynamicRangeMode",
             "x-ss-video[0].chromaSamplingType",
         ] {
-            assert!(Mode::from_sdp(&format!("{SDP}a={field}:1\r\n")).is_err());
+            assert!(Mode::from_sdp(&format!("{SDP}a={field}:1\r\n"), None).is_err());
         }
         let negotiated = format!("{SDP}a=x-nv-vqos[0].fec.minRequiredFecPackets:2\r\n");
-        assert_eq!(Mode::from_sdp(&negotiated).unwrap().min_fec, 2);
-        assert!(Mode::from_sdp(&negotiated.replace("Packets:2", "Packets:-1")).is_err());
+        assert_eq!(Mode::from_sdp(&negotiated, None).unwrap().min_fec, 2);
+        assert!(Mode::from_sdp(&negotiated.replace("Packets:2", "Packets:-1"), None).is_err());
         assert!(mode.check_launch(Some("1280x720x30")).is_ok());
         assert!(mode.check_launch(Some("1280x720x60")).is_err());
         assert_eq!(
@@ -745,7 +725,7 @@ mod tests {
             ("Size:1024", "Size:16"),
             ("maxFPS", "missing"),
         ] {
-            assert!(Mode::from_sdp(&SDP.replace(from, to)).is_err());
+            assert!(Mode::from_sdp(&SDP.replace(from, to), None).is_err());
         }
     }
 }

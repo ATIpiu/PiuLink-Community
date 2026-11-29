@@ -6,7 +6,7 @@
 
 对 Community 的 `apps/stream-engine/upstream.json` 固定的 Sunshine `14ffa6fdaa53f7b51512be2b3d24f3939695403c` 应用 18 个项目补丁，并在固定的 Simple-Web-Server 子模块上应用 2 个依赖补丁。该配方标记为 `2026.516.143833-piulink.20`。此前实际安装的套件 0.2.182 中的清单标记为 `piulink.21-device-access`，记录的 Rust 修订为 `f27fe66`。其额外二进制改动与该配方之间尚待逐项核对。
 
-已找回 `.21-device-access` Windows 最终链接产物和构建脚本。其 EXE 与原套件的 SHA-256 均为 `087d47de1038e37c8c730ed459dfe7d076e2058b1d702b80f1ab7343aef82a30`，配套 Rust DLL 为 `228054e8f51aa75b569548787838073c2b4b54168eabfe8b111f43e471d96d32`。最终链接替换了设备访问相关的 `nvhttp.cpp` 和 `confighttp.cpp` 对象，其他对象沿用前序构建。六组差分共 289 项，均已对照这份本地构建所留的源码或随套件交付的 DLL 回放通过。分块布局和发包节奏比较直接调用原套件 DLL。下面的 1,250 个函数仍是公开 .20 源码清单的口径。
+已找回 `.21-device-access` Windows 最终链接产物和构建脚本。其 EXE 与原套件的 SHA-256 均为 `087d47de1038e37c8c730ed459dfe7d076e2058b1d702b80f1ab7343aef82a30`，配套 Rust DLL 为 `228054e8f51aa75b569548787838073c2b4b54168eabfe8b111f43e471d96d32`。最终链接替换了设备访问相关的 `nvhttp.cpp` 和 `confighttp.cpp` 对象，其他对象沿用前序构建。七组差分共 349 项，均已对照这份本地构建所留的源码或随套件交付的 DLL 回放通过。分块布局和发包节奏比较直接调用原套件 DLL。下面的 1,250 个函数仍是公开 .20 源码清单的口径。
 
 | 核对项 | 已盘点 | 当前证据 |
 | --- | ---: | --- |
@@ -27,6 +27,7 @@
 | 编码能力通告和 RTSP 描述 | 25/25，覆盖 400 组能力组合 | [codec-support](codec-support/README.md) |
 | 编码输出的帧边界、关键帧标记和有效负载 | 6/6，覆盖 42 个实际编码包 | [encoded-packets](encoded-packets/README.md) |
 | Windows 视频分批发送和等待时间 | 28/28，与原 .21 DLL 比对 | [pacing](pacing/README.md) |
+| RTSP ANNOUNCE、视频带宽预留和立体声音质 | 60/60，与原 .21 DLL 和音频码率表比对 | [announce](announce/README.md) |
 
 本机开发套件 0.2.185.3（Host 0.2.182，Client 0.2.70）安装后保留 7 条配对，运行 Rust 服务。原配对 M367FC 经局域网两次连上，点卡片到客户端首帧分别为 15.284 和 13.799 秒，两次断开都回到空闲。4K 自然画面切换后约 0.55 秒的采样仍出现大面积不匹配，花屏、拖影和过曝未通过验收。此前套件的重启记录不能替代本版重启测试。
 

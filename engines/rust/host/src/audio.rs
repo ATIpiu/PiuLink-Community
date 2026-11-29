@@ -34,6 +34,7 @@ impl Worker {
         key: &[u8; 16],
         key_id: u32,
         ms: u32,
+        bitrate: i32,
     ) -> Result<Self> {
         let cookie: [u8; 16] = ping.try_into()?;
         let secret = Zeroizing::new(*key);
@@ -61,7 +62,7 @@ impl Worker {
                         Err(e) => return Err(e.into()),
                     }
                 };
-                transmit(&socket, addr, &secret, key_id, ms, &worker_stop)
+                transmit(&socket, addr, &secret, key_id, ms, bitrate, &worker_stop)
             })?;
         Ok(Self {
             stop,
@@ -98,7 +99,7 @@ struct Opus {
     _library: Owned<HMODULE>,
 }
 impl Opus {
-    unsafe fn open() -> Result<Self> {
+    unsafe fn open(bitrate: i32) -> Result<Self> {
         let path = encoder_path()?.with_file_name("opus.dll");
         let library = Owned::new(
             LoadLibraryExW(
@@ -128,7 +129,7 @@ impl Opus {
         };
         // Constant-size data packets allow the two FEC shards to repair ciphertext.
         ensure!(
-            ctl(state, 4002, 96000i32) == 0 && ctl(state, 4006, 0i32) == 0,
+            ctl(state, 4002, bitrate) == 0 && ctl(state, 4006, 0i32) == 0,
             "Opus stereo CBR setup failed"
         );
         Ok(codec)
@@ -156,6 +157,7 @@ fn transmit(
     key: &[u8; 16],
     key_id: u32,
     ms: u32,
+    bitrate: i32,
     stop: &AtomicBool,
 ) -> Result<()> {
     unsafe {
@@ -189,7 +191,7 @@ fn transmit(
     }
     .context("WASAPI stereo loopback")?;
     let input: IAudioCaptureClient = unsafe { client.GetService() }?;
-    let opus = unsafe { Opus::open() }?;
+    let opus = unsafe { Opus::open(bitrate) }?;
     let samples = ms as usize * 48;
     let mut pcm = vec![0f32; (unsafe { client.GetBufferSize() }? as usize + samples * 2) * 2];
     let mut used = 0;
@@ -201,7 +203,7 @@ fn transmit(
     let period = Duration::from_millis(ms.into());
     let mut next = Instant::now() + Duration::from_millis(20);
     unsafe { client.Start() }?;
-    eprintln!("Audio: WASAPI rendering endpoint, 48 kHz stereo Opus, {ms} ms, encrypted RTP");
+    eprintln!("Audio: WASAPI rendering endpoint, 48 kHz stereo Opus at {bitrate} bps, {ms} ms, encrypted RTP");
     while !stop.load(Ordering::Acquire) {
         thread::sleep(next.saturating_duration_since(Instant::now()));
         next += period;
