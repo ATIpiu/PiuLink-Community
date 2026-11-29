@@ -856,3 +856,9 @@ summary:focus-visible { outline: 2px solid var(--dusk); outline-offset: -2px; bo
     transition: none !important;
   }
 }
+
+.download-route { display: inline-flex; flex-direction: column; align-items: flex-start; gap: .3rem; }
+.package-actions .download-route { align-items: flex-end; }
+.download-origin, .download-status { font-size: .75rem; line-height: 1.5; }
+.download-origin { color: inherit; text-underline-offset: .2em; }
+.download-status:empty { display: none; }

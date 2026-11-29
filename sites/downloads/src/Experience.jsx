@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import "@fontsource-variable/geist";
 import "@fontsource/instrument-serif/latin-400-italic.css";
 import { edition, platformFor, platforms, repository } from "./catalog.js";
+import { MirrorLink } from "./MirrorLink.jsx";
 import { Icon } from "./Icons.jsx";
 import { LunarStage } from "./LunarStage.jsx";
 import { recommendDevice } from "./device.js";
@@ -117,10 +118,9 @@ function Hero({ selected, setSystem, playFilm }) {
           <p className="hero-description">用手边的设备，连接远处的电脑。</p>
           <div className="hero-actions">
             {device.file ? (
-              <a
+              <MirrorLink
                 className="primary-button"
-                href={device.file.url}
-                download
+                file={device.file}
                 aria-label={`${downloadLabel}，${device.detail}`}
               >
                 <span>
@@ -129,7 +129,7 @@ function Hero({ selected, setSystem, playFilm }) {
                 <span className="button-arrow">
                   <Icon name="download" size={16} />
                 </span>
-              </a>
+              </MirrorLink>
             ) : (
               <a
                 className="primary-button"
@@ -226,26 +226,24 @@ function PackageRow({ item, platform }) {
         <small className="package-meta">v{item.version} · {size}</small>
       </div>
       <div className="package-actions">
-        <a
-          href={item.url}
-          download
+        <MirrorLink
+          file={item}
           className="file-link"
           aria-label={`下载 ${platform} ${item.title} ${item.arch} ${item.format}`}
         >
           <span className="file-arrow">
             <Icon name="download" size={15} />
           </span>
-          <span>下载 {item.format}</span>
-        </a>
+          <span>CDN 下载 {item.format}</span>
+        </MirrorLink>
         {alternate && (
-          <a
+          <MirrorLink
             className="portable-link"
-            href={alternate.url}
-            download
+            file={alternate}
             aria-label={`下载 ${platform} ${item.title} ${item.arch} ${alternateLabel}`}
           >
             {alternateLabel} · {item.portable ? alternate.format : (alternate.bytes / 1048576).toFixed(1) + " MiB"}
-          </a>
+          </MirrorLink>
         )}
       </div>
     </li>
@@ -368,6 +366,24 @@ function Downloads({ selected, setSystem }) {
 }
 
 const updates = [
+  {
+    title: "Windows 整合版 0.2.182",
+    tag: "windows-0.2.182",
+    date: "2026-11-29",
+    changes: ["连接由主机主人审批。仅允许本次在断开后失效，长期信任需要 Windows Hello 身份验证。控制端会提示审批超时后重新连接。"],
+  },
+  {
+    title: "鸿蒙原生控制端 0.1.11",
+    tag: "harmony-0.1.11",
+    date: "2026-11-29",
+    changes: ["在 API 24 模拟器上完成新包安装和局域网主机发现。首次用 IP 连接可先核对主机标识。"],
+  },
+  {
+    title: "Android 0.3.293",
+    tag: "android-0.3.293",
+    date: "2026-11-29",
+    changes: ["局域网可请求主机授权，审批超时会提示重新连接。底部快捷键支持单排和双排，虚拟键盘布局可在设置中调整。"],
+  },
   {
     title: "Windows 整合版 0.2.145",
     tag: "windows-0.2.145",
