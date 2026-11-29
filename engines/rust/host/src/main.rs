@@ -2,6 +2,7 @@ mod admin;
 #[path = "../../integration/wire/app_id.rs"]
 mod app_id;
 mod audio;
+mod colorspace;
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;
 mod display;

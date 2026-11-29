@@ -154,8 +154,11 @@ impl Capture {
     }
 
     fn spawn(m: Mode, executable: &std::path::Path, source: &str, hardware: bool) -> Result<Self> {
-        let range = if m.csc & 1 == 1 { "pc" } else { "tv" };
-        let matrix = if m.csc >> 1 == 1 {
+        // The current AVC capture path produces an 8-bit SDR surface.
+        let color = crate::colorspace::Colorspace::from_client(m.csc as i32, 0, false);
+        let metadata = color.codec();
+        let range = if color.full_range { "pc" } else { "tv" };
+        let matrix = if metadata.swscale == 1 {
             "bt709"
         } else {
             "smpte170m"
@@ -186,13 +189,13 @@ impl Capture {
         }
         command.args([
             "-color_range",
-            range,
+            &metadata.range.to_string(),
             "-colorspace",
-            matrix,
+            &metadata.matrix.to_string(),
             "-color_primaries",
-            matrix,
+            &metadata.primaries.to_string(),
             "-color_trc",
-            matrix,
+            &metadata.transfer.to_string(),
             "-g",
             &m.fps.to_string(),
             "-b:v",

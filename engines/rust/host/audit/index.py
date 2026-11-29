@@ -1,6 +1,7 @@
 """Index an already patched Sunshine checkout. Requires tree-sitter, tree-sitter-c and tree-sitter-cpp."""
 import argparse
 import csv
+import hashlib
 from pathlib import Path
 import re
 import subprocess
@@ -8,6 +9,9 @@ import subprocess
 import tree_sitter_c
 import tree_sitter_cpp
 from tree_sitter import Language, Parser
+
+# LF-normalized source used to record the four functions in audit/colorspace.
+COLOR_SOURCE = "b402e09fce82fbc367dfa60d3c5ed27656f5a0f22ec87334285dd907cf2bf47e"
 
 
 def rows(path, header, data):
@@ -60,8 +64,11 @@ def main():
             line_count = len(code.splitlines())
             scope = "Windows shader" if path.suffix in {".hlsl",".hlsli"} else "Windows or shared native code"
             if scope != "Windows shader":
+                color_contract = (key == "src/video_colorspace.cpp" and
+                                  hashlib.sha256(code.replace(b"\r\n", b"\n")).hexdigest() == COLOR_SOURCE)
                 for begin, end, name in functions(parsers[path.suffix == ".c"], code):
-                    symbols.append((key, begin, end, name, "unreviewed"))
+                    status = "color contract replayed (audit/colorspace)" if color_contract else "unreviewed"
+                    symbols.append((key, begin, end, name, status))
         files.append((key, scope, line_count))
     rows(output/"source-files.csv", ["path","scope","physical_lines_in_native_scope"], files)
     rows(output/"native-functions.csv", ["path","start_line","end_line","definition","equivalence"], symbols)

@@ -1225,10 +1225,10 @@ src/video.h,324,326,data_size,unreviewed
 src/video.h,336,338,hdr_info_raw_t,unreviewed
 src/video.h,339,341,hdr_info_raw_t,unreviewed
 src/video.h,377,391,framerateX100_to_rational,unreviewed
-src/video_colorspace.cpp,18,20,colorspace_is_hdr,unreviewed
-src/video_colorspace.cpp,22,77,colorspace_from_client_config,unreviewed
-src/video_colorspace.cpp,79,121,avcodec_colorspace_from_sunshine_colorspace,unreviewed
-src/video_colorspace.cpp,123,257,color_vectors_from_colorspace,unreviewed
+src/video_colorspace.cpp,18,20,colorspace_is_hdr,color contract replayed (audit/colorspace)
+src/video_colorspace.cpp,22,77,colorspace_from_client_config,color contract replayed (audit/colorspace)
+src/video_colorspace.cpp,79,121,avcodec_colorspace_from_sunshine_colorspace,color contract replayed (audit/colorspace)
+src/video_colorspace.cpp,123,257,color_vectors_from_colorspace,color contract replayed (audit/colorspace)
 tools/audio.cpp,28,30,Release,unreviewed
 tools/audio.cpp,33,35,co_task_free,unreviewed
 tools/audio.cpp,51,53,prop_var_t,unreviewed
