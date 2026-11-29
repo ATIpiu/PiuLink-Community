@@ -185,7 +185,7 @@ def suite(root, docs, arch, version, args):
     verify_elf(engine, arch)
     exported = subprocess.check_output(["nm", "-D", "--defined-only", engine], text=True)
     symbols = {line.split()[-1] for line in exported.splitlines() if line.split()}
-    required = {"pl_frame_stage", "pl_audio_recover", "pl_video_recover", "pl_rtsp_parse"}
+    required = {"pl_frame_stage", "pl_audio_recover", "pl_video_recover", "pl_rtsp_parse", "pl_nal_fragment_policy"}
     if required - symbols:
         raise ValueError(f"Rust streaming engine is missing {sorted(required - symbols)}")
     shutil.copyfile(args.suite_apps / "stream-engine-LICENSE", docs / "client/stream-engine-LICENSE")

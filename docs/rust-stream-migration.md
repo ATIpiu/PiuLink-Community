@@ -1,0 +1,44 @@
+# Rust streaming core migration
+
+## Scope
+
+PiuLink owns the streaming protocol, packet queues and reassembly, session and rate control, and the dispatch of capture, encode, decode and presentation. System APIs, codec libraries and native UI remain dependencies. A port is complete when its normal packaged entry point calls the Rust implementation and preserves interoperability, recovery and teardown.
+
+## 2026-11-29 receiver integration
+
+The portable receiver now uses the same Rust Annex B parser for H.264 and HEVC as the Android wire library. The C adapter passes packet spans and hands ranges to Moonlight's existing buffer owner. The Harmony renderer can retain HEVC prefix SEIs. Its IDR dispatch looks past retained SEIs for a VPS without consuming those bytes. The Android archive retains the two prior entry points used by the checked-in JNI sources.
+
+| Receiver | Build entry | Evidence for this change | Open verification |
+| --- | --- | --- | --- |
+| Windows | `apps/windows-client/engine/Build-Engine.ps1`, qmake and `portable/qt.py` | Built staged Qt EXE. Isolated candidate Host and receiver paired, listed Desktop and streamed H.264 and HEVC over loopback on the Windows GPU. Both runs logged the first Rust reference slice and audio packet. The SDL player on the second monitor reproduced three changes of the source patch on the primary display. | WAN and concurrent sessions |
+| Linux | `apps/linux-client/build-engine.py`, qmake and `portable/qt.py` | 12,000 differential packets passed on physical x86-64 Linux with the Linux pin. | New packaged receiver and real display playback |
+| macOS | `apps/macos-client/installers/Build-Mac.ps1` and `build-engine.py` on macOS | Two Apple Rust archives built. The fixed Qt revision's C parser matched 12,000 differential packets on Windows. The Mac build embeds the universal helper and checks its symbols per architecture. | Xcode/Qt final link, packaged application and device playback |
+| iOS | `apps/ios-client/prepare.py` and `portable/apple.py` | Three target archives built. 12,000 differential packets matched the pinned C parser on Windows. | Xcode final link, iPhone playback. The shared Xcode project's tvOS target still uses its C fallback. |
+| HarmonyOS | `apps/harmony-client/prepare.sh` and `rust-core.cmake` | Three OHOS Rust targets built. ARM64 and x86-64 full native shared libraries linked using the SDK and included the new depacketizer. 24,000 packets matched with the HEVC metadata capability both enabled and disabled. | New HAP, device rendering and HDR output |
+| Android | `piulink-android/app/build.gradle`, checked-in JNI and `integration/android` | Built the normal Rust wire archive for all four Android ABIs. The ARM64 archive linked into a native test program on M367FC and matched 24,000 reference packets across both metadata modes. The installed app still uses the default policy at the old ABI. | End-to-end tablet session with this exact candidate Host |
+
+The two Windows runs used the `ac0c9f6` Host. The SHA-256 of its EXE was `ea0efdca482274c6220b921eebe2844eb0f43593ba2bc3e3e7a700f72317942f`. The client EXE SHA-256 was `0731a0885e1d5ebc8e294c009ad581859863df9a861e83ba4f3028ff1eeed51d`. Both receivers sampled `e04030`, `3090e0` and `23bc57` in that order. Both clients logged 400 ms to first video packet. This timestamp measures packet receipt after the receiver starts waiting.
+
+### Reproducing the packet comparison
+
+Start with the unmodified `src/VideoDepacketizer.c` of the common library pinned by the target. On Linux, run the following from this repository in a shell with Rust, Python 3 and a C compiler. The generator extracts the original C functions and selects the HEVC metadata capability when present in the source.
+
+```sh
+out=$(mktemp -d)
+rustc --edition 2021 --crate-type cdylib -O engines/rust/integration/wire/annexb.rs -o "$out/libnal.so"
+python3 engines/rust/tests/annexb_reference.py "$PINNED_COMMON/src/VideoDepacketizer.c" "$out/check.c"
+cc -O2 -Werror "$out/check.c" -L"$out" -lnal -o "$out/check"
+LD_LIBRARY_PATH="$out" "$out/check"
+cargo test --locked --manifest-path engines/rust/integration/portable/Cargo.toml
+cargo test --locked --manifest-path engines/rust/integration/wire/Cargo.toml
+```
+
+Each target compares the leading offset, IDR decision, fragment offsets and ends, reference ownership and next-prefix behavior. The corpus covers three- and four-byte start codes, truncated prefixes and two consecutive prefix SEIs before VPS/SPS/PPS. Some platforms pin identical code and run identical inputs.
+
+## Remaining ownership
+
+- Windows Host uses the Sunshine runtime with Rust capture, NVENC input registration and live rate controls. Native session scheduling, remaining encoder orchestration, transport/control and platform paths require a call-site audit and migration.
+- Linux Host bootstrap currently extracts the upstream Sunshine AppImage. The Linux sender needs a Rust-enabled build wired into the actual installer and a real source-to-decoder test.
+- Desktop, Apple and Harmony receivers still use C for portions of frame lifecycle, queue ownership, timing, transport and disconnect/recovery. Android already has additional Rust modules for those paths. They must be compared against each client's pinned behavior before reuse.
+- Android still has JNI/native session and MediaCodec integration. Rust ownership of lifecycle, retries and packet delivery must be checked against the signed app's build, including reconnect tests.
+- The browser desktop path uses a separate WebRTC transport. Audit the project's capture, signaling and media decisions at its entry point. Browser APIs and external WebRTC implementation remain platform dependencies.

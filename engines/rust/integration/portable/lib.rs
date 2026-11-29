@@ -1,3 +1,5 @@
+#[path = "../wire/annexb.rs"]
+mod annexb;
 #[path = "../wire/byte_buffer.rs"]
 mod byte_buffer;
 #[path = "../wire/recovery.rs"]

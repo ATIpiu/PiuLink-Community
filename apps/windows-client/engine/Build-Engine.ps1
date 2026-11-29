@@ -50,7 +50,7 @@ $builtExe = Join-Path $buildRoot 'app\release\Moonlight.exe'
 if (-not (Test-Path -LiteralPath $builtExe)) { throw "Native build did not produce $builtExe" }
 $exports = & cmd.exe /d /s /c "call `"$vcvars`" amd64 >nul && dumpbin /nologo /exports `"$builtExe`""
 if ($LASTEXITCODE) { throw 'Cannot inspect the built streaming engine.' }
-foreach ($symbol in 'pl_frame_stage', 'pl_video_recover', 'pl_audio_recover', 'pl_rtsp_parse') {
+foreach ($symbol in 'pl_frame_stage', 'pl_video_recover', 'pl_audio_recover', 'pl_rtsp_parse', 'pl_nal_fragment_policy') {
     if (-not ($exports -match "\b$symbol\s*$")) { throw "Missing Rust export $symbol in $builtExe" }
 }
 $antiHookingDll = Join-Path $buildRoot 'AntiHooking\release\AntiHooking.dll'

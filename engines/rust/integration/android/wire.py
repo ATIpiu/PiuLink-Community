@@ -50,12 +50,12 @@ def integrate(project):
     from block import integrate_block
     code = integrate_block(native, wire, code)
     from frame import integrate_frame, integrate_audio
+    import sys
+    sys.path.insert(0, str(wire.parent / "portable"))
     from annexb import integrate_nal
     integrate_audio(native)
     integrate_nal(native)
     code = integrate_frame(native, code)
-    import sys
-    sys.path.insert(0, str(wire.parent / "portable"))
     from client import readiness
     shutil.copy2(wire.parent / "portable/piulink_portable.h", native)
     queue.write_text('#include "piulink_fec.h"\n#include "piulink_portable.h"\n' + readiness(code))

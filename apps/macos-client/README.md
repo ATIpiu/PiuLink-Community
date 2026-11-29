@@ -19,7 +19,7 @@
 pwsh ./apps/macos-client/installers/Build-Mac.ps1 -OutputDirectory ./artifacts/mac-build
 ```
 
-需要 .NET 8 SDK 与 PowerShell 7。脚本在 Windows 或 macOS 上交叉发布两个架构，包含 .NET 运行时，打包 `.app` 并保留 ZIP 中的 Unix 执行权限。重复构建应指定新的输出目录。
+在 Mac 上打包内置引擎还需要 Xcode、Rust 的两个 macOS 架构目标、Qt 的 qmake 与 macdeployqt。脚本从固定的 Moonlight Qt 版本构建并检查内置引擎的两种架构。启动器需要 .NET 8 SDK 与 PowerShell 7。脚本在 Windows 或 macOS 上交叉发布两个架构，包含 .NET 运行时，打包 `.app` 并保留 ZIP 中的 Unix 执行权限。重复构建应指定新的输出目录。
 
 当前为交叉编译的未签名预览包，尚未在 Mac 上验证窗口、键鼠、配对和视频解码。未完成 Developer ID 签名、公证或正式分发，不能视为即装即用的正式发行版。发布前必须在 Mac 上检查原生库和 apphost 签名，完成签名与公证并跑完整串流验收；不要要求用户关闭系统安全保护。
 
@@ -29,6 +29,6 @@ pwsh ./apps/macos-client/installers/Build-Mac.ps1 -OutputDirectory ./artifacts/m
 
 - Avalonia 11.3.19（MIT）及其 NuGet 传递依赖，包括 SkiaSharp；准确版本见源码目录 `src/PiuLink.Mac/packages.lock.json`。
 - .NET 8 runtime（MIT）随 self-contained 包分发。
-- 外部安装的 Moonlight Qt（GPLv3）不在此包中分发。
+- macOS 本机打包的串流引擎基于 Moonlight Qt（GPLv3）。
 
 首次配对在 Windows Host 本机确认 PIN。此客户端复用 PiuLink.Client.Core 的地址校验、Qt 启动参数和主机列表存储。

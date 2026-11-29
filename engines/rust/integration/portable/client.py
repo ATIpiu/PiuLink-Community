@@ -3,6 +3,8 @@ import argparse
 from pathlib import Path
 import shutil
 
+from nal_adapter import convert_payload
+
 
 def once(text, old, new):
     if text.count(old) != 1:
@@ -113,6 +115,7 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
+    replacements["VideoDepacketizer.c"] = lambda text: convert_payload(text, harmony=platform == "harmony")
     # This fork marks duplicate RTSP fields and compares names case-insensitively.
     if platform != "harmony":
         replacements["RtspParser.c"] = parser

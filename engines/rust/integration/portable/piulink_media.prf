@@ -12,6 +12,7 @@ equals(TARGET, moonlight-common-c) {
         }
     }
     !contains(staged_units, RtpVideoQueue.c): error("Missing staged PiuLink video receiver")
+    !contains(staged_units, VideoDepacketizer.c): error("Missing staged PiuLink depacketizer")
     INCLUDEPATH = "$$staged" $$INCLUDEPATH
 }
 project_leaf = $$basename(_PRO_FILE_)
@@ -24,7 +25,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         LIBS += "$$rustlib" -ldl -lpthread -lm
     }
     PRE_TARGETDEPS += "$$rustlib"
-    for(symbol, $$list(pl_frame_stage pl_video_recover pl_audio_recover pl_rtsp_parse)) {
+    for(symbol, $$list(pl_frame_stage pl_video_recover pl_audio_recover pl_rtsp_parse pl_nal_fragment_policy)) {
         win32: QMAKE_LFLAGS += /EXPORT:$$symbol
         else: QMAKE_LFLAGS += -Wl,--export-dynamic-symbol=$$symbol
     }

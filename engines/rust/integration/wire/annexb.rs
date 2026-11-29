@@ -80,15 +80,40 @@ pub unsafe extern "C" fn pl_nal_next(ptr: *const u8, len: u32) -> u32 {
 // Strip leading padding, one optional AUD and all prefix SEIs, as Moonlight does.
 #[no_mangle]
 pub unsafe extern "C" fn pl_nal_leading(ptr: *const u8, len: u32, hevc: bool) -> u32 {
+    pl_nal_leading_policy(ptr, len, hevc, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_nal_leading_policy(
+    ptr: *const u8,
+    len: u32,
+    hevc: bool,
+    preserve_sei: bool,
+) -> u32 {
     let bytes = payload(ptr, len);
     let mut at = if prefix(bytes) == 0 { next(bytes) } else { 0 };
     if kind(&bytes[at..], hevc) == Kind::Aud {
         at += next(&bytes[at..]);
     }
-    while kind(&bytes[at..], hevc) == Kind::Sei {
+    while !(hevc && preserve_sei) && kind(&bytes[at..], hevc) == Kind::Sei {
         at += next(&bytes[at..]);
     }
     at as u32
+}
+
+// A renderer may retain HEVC prefix SEIs ahead of the VPS in an IDR packet.
+#[no_mangle]
+pub unsafe extern "C" fn pl_nal_idr(
+    ptr: *const u8,
+    len: u32,
+    hevc: bool,
+    preserve_sei: bool,
+) -> bool {
+    let mut bytes = payload(ptr, len);
+    while hevc && preserve_sei && kind(bytes, true) == Kind::Sei {
+        bytes = &bytes[next(bytes)..];
+    }
+    kind(bytes, hevc) == if hevc { Kind::Vps } else { Kind::Sps }
 }
 
 // Return a fragment of an IDR packet. Config NALs remain separate; all bytes
@@ -106,12 +131,23 @@ pub unsafe extern "C" fn pl_nal_fragment(
     hevc: bool,
     out: &mut Fragment,
 ) -> bool {
+    pl_nal_fragment_policy(ptr, len, hevc, false, out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_nal_fragment_policy(
+    ptr: *const u8,
+    len: u32,
+    hevc: bool,
+    preserve_sei: bool,
+    out: &mut Fragment,
+) -> bool {
     let bytes = payload(ptr, len);
     let mut at = 0;
     while at < bytes.len() {
         let remaining = &bytes[at..];
         let k = kind(remaining, hevc);
-        if prefix(remaining) == 0 || matches!(k, Kind::Aud | Kind::Sei) {
+        if prefix(remaining) == 0 || k == Kind::Aud || (k == Kind::Sei && !(hevc && preserve_sei)) {
             at += next(remaining);
             continue;
         }
@@ -129,4 +165,42 @@ pub unsafe extern "C" fn pl_nal_fragment(
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_hevc_metadata_precedes_configuration_and_reference_slice() {
+        let packet = [
+            0, 0, 1, 78, 7, 0, 0, 1, 78, 8, 0, 0, 1, 64, 1, 0, 0, 1, 38, 2,
+        ];
+        let ptr = packet.as_ptr();
+        let len = packet.len() as u32;
+        unsafe {
+            assert_eq!(pl_nal_leading_policy(ptr, len, true, true), 0);
+            assert_eq!(pl_nal_leading(ptr, len, true), 10);
+            assert!(pl_nal_idr(ptr, len, true, true));
+            assert!(!pl_nal_idr(ptr, 10, true, true));
+            let mut fragment = Fragment {
+                offset: 0,
+                end: 0,
+                reference: false,
+            };
+            let mut at = 0;
+            for (end, reference) in [(5, false), (10, false), (15, false), (packet.len(), true)] {
+                assert!(pl_nal_fragment_policy(
+                    ptr.add(at),
+                    len - at as u32,
+                    true,
+                    true,
+                    &mut fragment
+                ));
+                assert_eq!(fragment.offset, 0);
+                at += fragment.end as usize;
+                assert_eq!((at, fragment.reference), (end, reference));
+            }
+        }
+    }
 }
