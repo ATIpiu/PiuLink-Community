@@ -1,0 +1,261 @@
+use crate::{
+    app_catalog::{Application, LaunchPlan},
+    app_process::Process,
+    enrollment::Query,
+};
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub struct ApplicationSession {
+    pub id: i32,
+    pub owner: Vec<u8>,
+    pub stop: AtomicBool,
+    pub done: AtomicBool,
+    stream: Mutex<Arc<AtomicBool>>,
+}
+impl ApplicationSession {
+    pub fn new(app_id: i32, owner: &[u8], stream: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            id: app_id,
+            owner: owner.into(),
+            stop: false.into(),
+            done: false.into(),
+            stream: Mutex::new(stream),
+        })
+    }
+    pub fn attach(&self, stream: Arc<AtomicBool>) -> Result<()> {
+        let mut current = self.stream.lock().unwrap();
+        ensure!(
+            !self.stop.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire),
+            "application is closing"
+        );
+        *current = stream;
+        Ok(())
+    }
+    pub fn start(
+        self: &Arc<Self>,
+        app: &Application,
+        query: &Query,
+    ) -> Result<mpsc::Receiver<Result<()>>> {
+        let env = environment(app, query);
+        let plan = app.plan.clone();
+        let session = self.clone();
+        let (send, receive) = mpsc::channel();
+        thread::Builder::new()
+            .name("piulink-application".into())
+            .spawn(move || {
+                let launched = Running::launch(plan, env, &session.stop);
+                match launched {
+                    Ok(mut app) => {
+                        if send.send(Ok(())).is_ok() {
+                            while !session.stop.load(Ordering::Acquire)
+                                && app.running().unwrap_or(false)
+                            {
+                                thread::sleep(Duration::from_millis(30));
+                            }
+                        }
+                        session.stop.store(true, Ordering::Release);
+                        session
+                            .stream
+                            .lock()
+                            .unwrap()
+                            .store(true, Ordering::Release);
+                        app.cleanup();
+                    }
+                    Err(e) => {
+                        session.done.store(true, Ordering::Release);
+                        let _ = send.send(Err(e));
+                    }
+                }
+                session.done.store(true, Ordering::Release);
+            })?;
+        Ok(receive)
+    }
+}
+
+fn environment(app: &Application, q: &Query) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<_, _> = app
+        .plan
+        .environment
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut set = |key: &str, value: String| {
+        env.insert(format!("SUNSHINE_{key}"), value);
+    };
+    set("APP_ID", app.id.to_string());
+    set("APP_NAME", app.name.clone());
+    let mut mode = q.get("mode").map(String::as_str).unwrap_or("").split('x');
+    for key in ["CLIENT_WIDTH", "CLIENT_HEIGHT", "CLIENT_FPS"] {
+        set(
+            key,
+            mode.next()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0)
+                .to_string(),
+        );
+    }
+    let num = |field: &str, default| {
+        q.get(field)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(default)
+    };
+    for (field, key) in [
+        ("hdrmode", "CLIENT_HDR"),
+        ("localaudioplaymode", "CLIENT_HOST_AUDIO"),
+        ("sops", "CLIENT_ENABLE_SOPS"),
+    ] {
+        set(key, (num(field, 0) != 0).to_string());
+    }
+    set("CLIENT_GCMAP", num("gcmap", 0).to_string());
+    if let Some(layout) = match num("surroundaudioinfo", 196610) & 65535 {
+        2 => Some("2.0"),
+        6 => Some("5.1"),
+        8 => Some("7.1"),
+        _ => None,
+    } {
+        set("CLIENT_AUDIO_CONFIGURATION", layout.into());
+    }
+    set(
+        "CLIENT_AUDIO_SURROUND_PARAMS",
+        q.get("surroundparams")
+            .filter(|s| s.len() <= 11 && s.bytes().all(|b| b.is_ascii_digit()))
+            .cloned()
+            .unwrap_or_default(),
+    );
+    env
+}
+
+struct Running {
+    plan: LaunchPlan,
+    env: BTreeMap<String, String>,
+    output: Option<File>,
+    main: Option<Process>,
+    completed: usize,
+    started: Instant,
+    detached: bool,
+}
+
+impl Running {
+    fn launch(plan: LaunchPlan, env: BTreeMap<String, String>, stop: &AtomicBool) -> Result<Self> {
+        let output = match plan.output.as_str() {
+            "" | "null" => None,
+            path => Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .context("opening application output")?,
+            ),
+        };
+        let mut app = Self {
+            plan,
+            env,
+            output,
+            main: None,
+            completed: 0,
+            started: Instant::now(),
+            detached: false,
+        };
+        let result = app.start(stop);
+        if let Err(e) = result {
+            app.cleanup();
+            return Err(e);
+        }
+        Ok(app)
+    }
+    fn start(&mut self, stop: &AtomicBool) -> Result<()> {
+        for step in &self.plan.prep {
+            ensure!(
+                !stop.load(Ordering::Acquire),
+                "application launch cancelled"
+            );
+            if !step.run.is_empty() {
+                self.run_step(&step.run, Some(stop))?;
+            }
+            self.completed += 1;
+        }
+        for command in &self.plan.detached {
+            ensure!(
+                !stop.load(Ordering::Acquire),
+                "application launch cancelled"
+            );
+            if self.spawn(command, false).is_err() {
+                eprintln!("A configured detached application did not start");
+            }
+        }
+        ensure!(
+            !stop.load(Ordering::Acquire),
+            "application launch cancelled"
+        );
+        if !self.plan.command.is_empty() {
+            self.main = Some(self.spawn(&self.plan.command, true)?);
+        }
+        self.started = Instant::now();
+        Ok(())
+    }
+    fn spawn(&self, command: &str, tracked: bool) -> Result<Process> {
+        Process::spawn(
+            command,
+            &self.plan.directory,
+            &self.env,
+            self.output.as_ref(),
+            tracked,
+        )
+    }
+    fn run_step(&self, cmd: &str, stop: Option<&AtomicBool>) -> Result<()> {
+        let child = self.spawn(cmd, true)?;
+        loop {
+            if let Some(code) = child.exit_code()? {
+                ensure!(code == 0, "application preparation exited with code {code}");
+                child.release_descendants()?;
+                return Ok(());
+            }
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                child.close(Duration::ZERO);
+                bail!("application preparation cancelled");
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    fn running(&mut self) -> Result<bool> {
+        let Some(child) = &self.main else {
+            return Ok(true);
+        };
+        use crate::process_state::{observe, ApplicationState};
+        if self.detached {
+            return Ok(true);
+        }
+        let state = observe(
+            false,
+            self.plan.wait_all,
+            self.plan.wait_all && child.group_running()?,
+            child.exit_code()?,
+            self.plan.auto_detach,
+            self.started.elapsed(),
+        );
+        self.detached = state == ApplicationState::Detached;
+        Ok(state != ApplicationState::Exited)
+    }
+    fn cleanup(&mut self) {
+        if let Some(child) = self.main.take() {
+            child.close(Duration::from_secs(self.plan.exit_timeout));
+        }
+        while self.completed > 0 {
+            self.completed -= 1;
+            let cmd = &self.plan.prep[self.completed].undo;
+            if !cmd.is_empty() && self.run_step(cmd, None).is_err() {
+                eprintln!("A configured application undo command failed");
+            }
+        }
+    }
+}

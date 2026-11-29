@@ -3,7 +3,7 @@ GET,/api/browse,absent
 GET,/api/apps,app-catalog replay and Windows profile test
 POST,/api/apps,absent
 DELETE,/api/apps/([0-9]+),absent
-POST,/api/apps/close,absent
+POST,/api/apps/close,Windows native management close; browser token parity open
 GET,/api/clients/list,paired-clients replay and Windows profile test
 POST,/api/clients/unpair,absent
 POST,/api/clients/unpair-all,absent

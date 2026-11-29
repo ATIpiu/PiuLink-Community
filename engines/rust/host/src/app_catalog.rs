@@ -20,6 +20,86 @@ pub struct Application {
     pub id: i32,
     image: Arc<[u8]>,
     pub desktop_only: bool,
+    pub plan: LaunchPlan,
+}
+
+#[derive(Clone)]
+pub struct Preparation {
+    pub run: String,
+    pub undo: String,
+}
+
+#[derive(Clone)]
+pub struct LaunchPlan {
+    pub command: String,
+    pub directory: String,
+    pub output: String,
+    pub prep: Vec<Preparation>,
+    pub detached: Vec<String>,
+    pub environment: Arc<HashMap<String, String>>,
+    pub wait_all: bool,
+    pub auto_detach: bool,
+    pub exit_timeout: u64,
+}
+
+impl LaunchPlan {
+    fn from_entry(entry: &Value, env: &Arc<HashMap<String, String>>) -> Result<Self> {
+        let text = |node: &Value, key: &str| -> Result<String> {
+            match node.get(key) {
+                None => Ok(String::new()),
+                Some(v) => expand(
+                    v.as_str().context("invalid application command field")?,
+                    env,
+                ),
+            }
+        };
+        let list = |key: &str| -> Result<&[Value]> {
+            match entry.get(key) {
+                None => Ok(&[]),
+                Some(v) if v.as_str() == Some("") => Ok(&[]),
+                Some(v) => v
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .context("invalid application command list"),
+            }
+        };
+        let flag = |key: &str| match &entry[key] {
+            Value::Bool(v) => *v,
+            Value::String(v) if v == "false" || v == "0" => false,
+            Value::Number(v) if v.as_i64() == Some(0) => false,
+            _ => true,
+        };
+        let mut prep = Vec::new();
+        for step in list("prep-cmd")? {
+            prep.push(Preparation {
+                run: text(step, "do")?,
+                undo: text(step, "undo")?,
+            });
+        }
+        let mut detached = Vec::new();
+        for item in list("detached")? {
+            detached.push(expand(
+                item.as_str().context("invalid detached command")?,
+                env,
+            )?);
+        }
+        let timeout = &entry["exit-timeout"];
+        let timeout = timeout
+            .as_i64()
+            .or_else(|| timeout.as_str()?.trim().parse::<i64>().ok())
+            .unwrap_or(5);
+        Ok(Self {
+            command: text(entry, "cmd")?,
+            directory: text(entry, "working-dir")?.replace('"', ""),
+            output: text(entry, "output")?,
+            prep,
+            detached,
+            environment: env.clone(),
+            wait_all: flag("wait-all"),
+            auto_detach: flag("auto-detach"),
+            exit_timeout: timeout.clamp(0, i32::MAX as i64) as u64,
+        })
+    }
 }
 
 pub struct Catalog {
@@ -236,6 +316,7 @@ fn parse(data: &[u8], profile: &Path, engine: &Path) -> Result<Vec<Application>>
         env.insert(key.to_uppercase(), expand(&value, &env)?);
     }
     let mut ids = HashSet::new();
+    let env = Arc::new(env);
     let mut apps = Vec::new();
     for (index, entry) in document.apps.iter().enumerate() {
         let name = expand(
@@ -255,17 +336,15 @@ fn parse(data: &[u8], profile: &Path, engine: &Path) -> Result<Vec<Application>>
             primary
         };
         ids.insert(id);
-        let desktop_only = entry["cmd"].as_str().unwrap_or("").is_empty()
-            && ["prep-cmd", "detached"].iter().all(|k| {
-                entry
-                    .get(k)
-                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-            });
+        let plan = LaunchPlan::from_entry(entry, &env)?;
+        let desktop_only =
+            plan.command.is_empty() && plan.prep.is_empty() && plan.detached.is_empty();
         apps.push(Application {
             name,
             id,
             image,
             desktop_only,
+            plan,
         });
     }
     Ok(apps)

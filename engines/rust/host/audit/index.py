@@ -79,7 +79,8 @@ def main():
     present = {("GET",p) for p in ["/api/apps","/api/config","/api/clients/list","/api/piulink/state"]}
     present.update({("POST","/api/piulink/prepared"),("POST","/api/piulink/device-access")})
     validated = {("GET", "/api/clients/list"): "paired-clients replay and Windows profile test",
-                 ("GET", "/api/apps"): "app-catalog replay and Windows profile test"}
+                 ("GET", "/api/apps"): "app-catalog replay and Windows profile test",
+                 ("POST", "/api/apps/close"): "Windows native management close; browser token parity open"}
     rows(output/"management-routes.csv", ["verb","original_path","rust_handler"],
          [(verb,path,validated.get((verb,path), "present; equivalence open" if (verb,path) in present else "absent")) for path,verb in routes])
     print(f"{len(files)} source entries; {len(symbols)} parsed native definitions; {len(routes)} management operations")

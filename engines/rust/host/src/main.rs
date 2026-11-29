@@ -1,5 +1,8 @@
 mod admin;
 mod app_catalog;
+mod app_lifecycle;
+mod app_process;
+mod process_state;
 #[path = "../../integration/sunshine/announce.rs"]
 mod announce;
 mod stream_budget;
@@ -185,9 +188,13 @@ impl Host {
             "/applist" | "/appasset" | "/launch" | "/resume" | "/cancel" if !authenticated => {
                 (403, String::new())
             }
-            "/launch" => {
+            "/launch" | "/resume" => {
                 let client = owner.context("unpaired launch")?;
+                let resume = path == "/resume";
                 let start = |output| {
+                    if resume {
+                        return self.sessions.launch(client, None, &q, ip, output);
+                    }
                     let id = q
                         .get("appid")
                         .context("missing application ID")?
@@ -206,10 +213,7 @@ impl Host {
                                 .flatten()
                         })
                         .context("unknown application")?;
-                    if !app.desktop_only {
-                        return Ok((0, false));
-                    }
-                    self.sessions.launch(client, app.id, &q, ip, output)
+                    self.sessions.launch(client, Some(app), &q, ip, output)
                 };
                 let result = match &self.gate {
                     Some(gate) => {
@@ -217,24 +221,26 @@ impl Host {
                     }
                     None => Some(start(None)),
                 };
-                match result {
+                let field = if resume { "resume" } else { "gamesession" };
+                let confirmed = result
+                    .map(|r| r.and_then(|pending| pending.map(session::Launch::wait).transpose()));
+                match confirmed {
                     None => (403, String::new()),
-                    Some(Ok((port, true))) => (
+                    Some(Ok(Some(port))) => (
                         200,
                         format!(
-                            "<sessionUrl0>rtspenc://{}</sessionUrl0><gamesession>1</gamesession>",
+                            "<sessionUrl0>rtspenc://{}</sessionUrl0><{field}>1</{field}>",
                             std::net::SocketAddr::new(local, port)
                         ),
                     ),
-                    Some(Ok(_)) => (503, "<gamesession>0</gamesession>".into()),
-                    Some(Err(_)) => (400, "<gamesession>0</gamesession>".into()),
+                    Some(Ok(_)) => (503, format!("<{field}>0</{field}>")),
+                    Some(Err(_)) => (400, format!("<{field}>0</{field}>")),
                 }
             }
             "/cancel" if self.sessions.cancel(owner.context("unpaired cancel")?) => {
                 (200, "<cancel>1</cancel>".into())
             }
             "/cancel" => (403, String::new()),
-            "/resume" => (503, String::new()),
             _ => (404, String::new()),
         };
         let xml = format!(

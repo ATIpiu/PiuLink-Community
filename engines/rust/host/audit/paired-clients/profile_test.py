@@ -20,8 +20,9 @@ parser.add_argument("--host", required=True, type=Path)
 parser.add_argument("--openssl", required=True, type=Path)
 parser.add_argument("--port", required=True, type=int)
 parser.add_argument("--check-catalog", action="store_true")
+parser.add_argument("--check-lifecycle", action="store_true")
 args = parser.parse_args()
-if args.check_catalog:
+if args.check_catalog or args.check_lifecycle:
     # A launch binds the media sockets even when the test only requests negotiation.
     for offset in (9, 10, 11):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -92,6 +93,9 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
             assert status == 200 and b"<PairStatus>1</PairStatus>" in body
             if args.check_catalog and expected_id is None:
                 script = Path(__file__).resolve().parents[1] / "app-catalog/wire_test.py"
+                runpy.run_path(str(script))["check"](profile, args.port, request, header)
+            if args.check_lifecycle and expected_id is None:
+                script = Path(__file__).resolve().parents[1] / "app-lifecycle/wire_test.py"
                 runpy.run_path(str(script))["check"](profile, args.port, request, header)
             try:
                 status, _ = request("held", args.port-5, "/serverinfo?uniqueid=qa", {})

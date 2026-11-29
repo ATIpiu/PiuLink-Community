@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, TcpListener},
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -284,6 +284,25 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             _ => (404, json!({"status":false})),
         });
     }
+    if req.method == Some("POST") && req.path == Some("/api/apps/close") {
+        let length = field("Content-Length")?;
+        let encoding = field("Transfer-Encoding")?;
+        if length.is_some() || encoding.is_some() {
+            read_body(r, length, encoding)?;
+        }
+        let port = host.port + 1;
+        let local = [format!("https://localhost:{port}"), format!("https://127.0.0.1:{port}")];
+        for (name, allow_path) in [("Origin", false), ("Referer", true)] {
+            if let Some(value) = field(name)? {
+                if !local.iter().any(|url| value == url || (allow_path && value.strip_prefix(url).is_some_and(|tail| tail.starts_with('/')))) {
+                    return Ok((403, json!({"status":false})));
+                }
+            }
+        }
+        return Ok(if host.sessions.close_retained() {
+            (200, json!({"status":true}))
+        } else { (409, json!({"status":false})) });
+    }
     if req.method != Some("POST")
         || !matches!(
             req.path,
@@ -300,7 +319,8 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
     let get = |k: &str| obj[k].as_str().context("missing device-access field");
     let gate = host.gate.as_ref().context("device access is unavailable")?;
     if req.path == Some("/api/piulink/prepared") {
-        gate.prepare(&obj, || host.sessions.busy())?;
+        let owner = digest(obj["owner"].as_str().context("missing owner")?)?;
+        gate.prepare(&obj, || host.sessions.display_busy(&owner))?;
         return Ok((
             200,
             json!({"status":true,"output":obj["output"].as_str().unwrap_or("")}),
@@ -345,11 +365,20 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
     );
     let tls = host.identity.admin_tls()?;
     thread::Builder::new().name("piulink-local-admin".into()).spawn(move || {
+        let workers = Arc::new(AtomicUsize::new(0));
         for socket in listener.incoming().flatten() {
+            if workers.fetch_add(1, Ordering::Relaxed) >= 16 {
+                workers.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
+            let host = host.clone();
+            let tls = tls.clone();
+            let workers = workers.clone();
+            thread::spawn(move || {
             let result = (|| -> Result<()> {
                 socket.set_read_timeout(Some(Duration::from_secs(4)))?;
                 socket.set_write_timeout(Some(Duration::from_secs(4)))?;
-                let connection = ServerConnection::new(tls.clone())?;
+                let connection = ServerConnection::new(tls)?;
                 let mut stream = StreamOwned::new(connection, socket);
                 let (code, response) = handle(&host, &mut BufReader::new(&mut stream))
                     .unwrap_or_else(|_| (400, json!({"status": false})));
@@ -357,15 +386,20 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
                 let reason = match code {
                     200 => "OK",
                     401 => "Unauthorized",
+                    403 => "Forbidden",
+                    409 => "Conflict",
                     404 => "Not Found",
                     _ => "Bad Request",
                 };
-                write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len())?;
+                let message = format!("HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(message.as_bytes())?;
                 stream.conn.send_close_notify();
                 stream.flush()?;
                 Ok(())
             })();
             if result.is_err() {eprintln!("Local management connection closed");}
+            workers.fetch_sub(1, Ordering::Relaxed);
+            });
         }
     })?;
     Ok(())

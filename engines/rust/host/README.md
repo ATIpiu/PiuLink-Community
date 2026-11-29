@@ -1,6 +1,6 @@
 # PiuLink Windows Rust Host 开发入口
 
-`piulink-stream-host.exe` 是一个独立的 Windows 串流 Host 开发程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供 Desktop 应用列表。已配对客户端可通过 HTTPS 启动 Desktop，随后由同一进程协商加密 RTSP、接受控制连接并发送加密 H.264 视频。默认监听 Windows 回环地址。设置 PIULINK_BIND_ADDRESS 可选择本机的单个网卡地址，非回环监听强制启用设备授权和显示准备。支持一个活动客户端。恢复会话仍返回 503。
+`piulink-stream-host.exe` 是一个独立的 Windows 串流 Host 开发程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供已配置的应用列表。已配对客户端可启动桌面或配置的外部应用，由同一进程协商加密 RTSP、接受控制连接并发送视频。Windows 客户端已实播 AVC、HEVC 和 AV1 SDR。默认监听 Windows 回环地址。设置 PIULINK_BIND_ADDRESS 可选择本机的单个网卡地址，非回环监听强制启用设备授权和显示准备。支持一个活动客户端。外部应用在传输中断后可由原配对客户端通过 `/resume` 恢复。
 
 ## 编译与启动
 

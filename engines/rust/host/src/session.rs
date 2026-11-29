@@ -1,4 +1,7 @@
-use crate::{enrollment::Query, media, rtsp_record};
+use crate::{
+    app_catalog::Application, app_lifecycle::ApplicationSession, enrollment::Query, media,
+    rtsp_record,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
@@ -26,10 +29,17 @@ pub struct Sessions {
     bind: IpAddr,
     base: u16,
 }
+pub struct Launch(std::sync::mpsc::Receiver<Result<u16>>);
+impl Launch {
+    pub fn wait(self) -> Result<u16> {
+        self.0.recv().context("session startup interrupted")?
+    }
+}
 
 #[derive(Default)]
 struct Registry {
     active: Option<Active>,
+    application: Option<Arc<ApplicationSession>>,
     used_keys: std::collections::HashSet<[u8; 32]>,
 }
 
@@ -43,10 +53,6 @@ impl Sessions {
         })
     }
 
-    pub fn busy(&self) -> bool {
-        self.status().0.is_some()
-    }
-
     pub fn status(&self) -> (Option<i32>, bool) {
         let registry = self.registry.lock().unwrap();
         match registry
@@ -55,17 +61,24 @@ impl Sessions {
             .filter(|s| !s.done.load(Ordering::Acquire))
         {
             Some(s) => (Some(s.app_id), s.playing.load(Ordering::Acquire)),
-            None => (None, false),
+            None => (
+                registry
+                    .application
+                    .as_ref()
+                    .filter(|a| !a.done.load(Ordering::Acquire))
+                    .map(|a| a.id),
+                false,
+            ),
         }
     }
     pub fn launch(
         &self,
         owner: &[u8],
-        app_id: i32,
+        launch: Option<&Application>,
         q: &Query,
         peer: IpAddr,
         output: Option<String>,
-    ) -> Result<(u16, bool)> {
+    ) -> Result<Option<Launch>> {
         ensure!(
             q.get("corever")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -87,8 +100,18 @@ impl Sessions {
             .as_ref()
             .is_some_and(|s| !s.done.load(Ordering::Acquire))
         {
-            return Ok((0, false));
+            return Ok(None);
         }
+        let retained = registry
+            .application
+            .as_ref()
+            .filter(|a| !a.done.load(Ordering::Acquire))
+            .cloned();
+        let app_id = match (launch, &retained) {
+            (Some(app), None) => app.id,
+            (None, Some(app)) if app.owner == owner => app.id,
+            _ => return Ok(None),
+        };
         use sha2::{Digest, Sha256};
         let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
         ensure!(
@@ -106,9 +129,42 @@ impl Sessions {
         let worker_playing = playing.clone();
         let worker_stop = stop.clone();
         let worker_done = done.clone();
-        thread::Builder::new()
+        let mut new_app = None;
+        let mut ready = None;
+        if let Some(app) = launch.filter(|a| !a.desktop_only) {
+            let runtime = ApplicationSession::new(app_id, owner, stop.clone());
+            ready = Some(runtime.start(app, q)?);
+            registry.application = Some(runtime.clone());
+            new_app = Some(runtime);
+        } else if let Some(app) = &retained {
+            app.attach(stop.clone())?;
+        }
+        registry.used_keys.insert(fingerprint);
+        registry.active = Some(Active {
+            app_id,
+            playing,
+            owner: owner.to_vec(),
+            stop: stop.clone(),
+            done: done.clone(),
+        });
+        drop(registry);
+        let (confirm, pending) = std::sync::mpsc::channel();
+        let worker = thread::Builder::new()
             .name("piulink-session".into())
             .spawn(move || {
+                let started = (|| -> Result<()> {
+                    if let Some(ready) = ready {
+                        ready.recv().context("application launch interrupted")??;
+                    }
+                    ensure!(!worker_stop.load(Ordering::Acquire), "session cancelled");
+                    Ok(())
+                })();
+                if let Err(e) = started {
+                    worker_done.store(true, Ordering::Release);
+                    let _ = confirm.send(Err(e));
+                    return;
+                }
+                let _ = confirm.send(Ok(port));
                 let result = transport.run(
                     listener,
                     peer,
@@ -121,19 +177,28 @@ impl Sessions {
                     eprintln!("Session ended: {e}");
                 }
                 worker_done.store(true, Ordering::Release);
-            })?;
-        registry.used_keys.insert(fingerprint);
-        registry.active = Some(Active {
-            app_id,
-            playing,
-            owner: owner.to_vec(),
-            stop,
-            done,
-        });
-        Ok((port, true))
+            });
+        if let Err(e) = worker {
+            if let Some(app) = new_app {
+                app.stop.store(true, Ordering::Release);
+            }
+            done.store(true, Ordering::Release);
+            return Err(e.into());
+        }
+        Ok(Some(Launch(pending)))
     }
     pub fn cancel(&self, owner: &[u8]) -> bool {
         let active = self.registry.lock().unwrap();
+        if let Some(app) = active
+            .application
+            .as_ref()
+            .filter(|a| !a.done.load(Ordering::Acquire))
+        {
+            if app.owner != owner {
+                return false;
+            }
+            app.stop.store(true, Ordering::Release);
+        }
         if let Some(s) = active
             .active
             .as_ref()
@@ -145,6 +210,41 @@ impl Sessions {
             s.stop.store(true, Ordering::Release);
         }
         true
+    }
+    pub fn close_retained(&self) -> bool {
+        let app = {
+            let state = self.registry.lock().unwrap();
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|s| !s.done.load(Ordering::Acquire))
+            {
+                return false;
+            }
+            state.application.as_ref().map(|a| {
+                a.stop.store(true, Ordering::Release);
+                a.clone()
+            })
+        };
+        if let Some(app) = app {
+            while !app.done.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        true
+    }
+    pub fn display_busy(&self, owner: &[u8; 32]) -> bool {
+        use sha2::{Digest, Sha256};
+        let state = self.registry.lock().unwrap();
+        state
+            .active
+            .as_ref()
+            .is_some_and(|s| !s.done.load(Ordering::Acquire))
+            || state.application.as_ref().is_some_and(|a| {
+                !a.done.load(Ordering::Acquire)
+                    && (a.stop.load(Ordering::Acquire)
+                        || &<[u8; 32]>::from(Sha256::digest(&a.owner)) != owner)
+            })
     }
 }
 
