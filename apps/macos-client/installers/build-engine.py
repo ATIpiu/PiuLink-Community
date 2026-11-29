@@ -64,6 +64,7 @@ def main():
     run("git", "submodule", "update", "--init", "--recursive", "--depth=1", cwd=source)
     run(sys.executable, ROOT / "packages/client-security/prepare.py", "macos", source)
     run(sys.executable, CORE / "client.py", "macos", source / "moonlight-common-c/moonlight-common-c/src")
+    run(sys.executable, ROOT / "packages/client-core/qt-access/prepare.py", source)
     brand_engine(source, out / "PiuLink.iconset")
     lib = source / "PiuLinkCore"
     run(sys.executable, CORE / "apple.py", "macos", lib)

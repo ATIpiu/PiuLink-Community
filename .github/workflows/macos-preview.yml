@@ -1,0 +1,48 @@
+name: Build macOS preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/macos-client/**'
+      - 'packages/client-core/qt-access/**'
+      - '.github/workflows/macos-preview.yml'
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Prepare universal Qt and Rust targets
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          python3 -m venv "$RUNNER_TEMP/aqt"
+          "$RUNNER_TEMP/aqt/bin/pip" install --quiet aqtinstall==3.3.0
+          "$RUNNER_TEMP/aqt/bin/aqt" install-qt mac desktop 6.7.3 clang_64 -O "$RUNNER_TEMP/qt"
+          echo "$RUNNER_TEMP/qt/6.7.3/macos/bin" >> "$GITHUB_PATH"
+      - name: Build both app bundles with the native receiver
+        shell: pwsh
+        run: ./apps/macos-client/installers/Build-Mac.ps1 -OutputDirectory "$env:RUNNER_TEMP/piulink-mac"
+      - name: Check packaged receiver startup and app architectures
+        run: |
+          set -eu
+          for rid in osx-arm64 osx-x64; do
+            root=$(mktemp -d)
+            ditto -x -k "$RUNNER_TEMP"/piulink-mac/*-"$rid"-unsigned.zip "$root"
+            app="$root/PiuLink.app"
+            arch=arm64; if [ "$rid" = osx-x64 ]; then arch=x86_64; fi
+            lipo "$app/Contents/MacOS/PiuLink.Mac" -verify_arch "$arch"
+            engine="$app/Contents/Helpers/PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
+            lipo "$engine" -verify_arch arm64 x86_64
+            "$engine" --help > "$root/help.txt"
+            test -s "$root/help.txt"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: piulink-macos-unsigned
+          path: ${{ runner.temp }}/piulink-mac/*-unsigned.zip
+          if-no-files-found: error

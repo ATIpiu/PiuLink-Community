@@ -1,8 +1,8 @@
 # PiuLink Linux 客户端
 
-Ubuntu 26.04 x64 的本地开发整合包 `piulink-suite_0.1.1-1_amd64.deb` 同时提供控制端和被控端。用 `sudo apt install ./piulink-suite_0.1.1-1_amd64.deb` 安装，然后从应用菜单打开 PiuLink。控制端默认使用随包安装的 `/usr/lib/piulink-client/engine/PiuLink-Stream`，支持 Rust 整帧重组和音视频丢包恢复。被控端首次配置仍从「PiuLink 串流组件设置」进入。
+Ubuntu 26.04 x64 的本地开发整合包 `piulink-suite_0.1.3-1_amd64.deb` 同时提供控制端和被控端。用 `sudo apt install ./piulink-suite_0.1.3-1_amd64.deb` 安装，然后从应用菜单打开 PiuLink。控制端默认使用随包安装的 `/usr/lib/piulink-client/engine/PiuLink-Stream`，支持 Rust 整帧重组和音视频丢包恢复。被控端首次配置仍从「PiuLink 串流组件设置」进入。
 
-构建整合包时，用下面的命令准备接收引擎，再把同一 payload 目录传给 `tools/build-linux-deb.py --suite-apps`。源码检出需包含 v6.2.0 的递归子模块，构建环境使用 Ubuntu 26.04 x64、Qt 6、原生媒体开发库和 Rust。
+构建整合包时，用下面的命令准备接收引擎，再把同一 payload 目录传给 `tools/build-linux-deb.py --suite-apps`。源码检出需包含 v6.2.0 的递归子模块，构建环境使用 Ubuntu 26.04 x64、Qt 6、原生媒体开发库、libnss3-dev 和 Rust。
 
 ```sh
 python3 apps/linux-client/build-engine.py /path/to/moonlight-qt /tmp/piulink-qt-build /path/to/payload

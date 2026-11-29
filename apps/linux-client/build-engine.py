@@ -17,6 +17,7 @@ def main():
     portable = Path(__file__).resolve().parents[2] / "engines/rust/integration/portable"
     build.mkdir(parents=True, exist_ok=True)
     subprocess.run([sys.executable, portable / "qt.py", "linux", source, build], check=True)
+    subprocess.run([sys.executable, Path(__file__).resolve().parents[2] / "packages/client-core/qt-access/prepare.py", source], check=True)
     patch = Path(__file__).with_name("qt-brand.patch").resolve()
     git_apply = ["git", "-C", source, "apply", "--ignore-space-change"]
     if subprocess.run([*git_apply, "--reverse", "--check", patch], capture_output=True).returncode:

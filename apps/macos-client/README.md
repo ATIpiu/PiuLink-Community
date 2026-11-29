@@ -1,15 +1,15 @@
-# PiuLink Mac 客户端 0.1.7（预览版）
+# PiuLink Mac 客户端 0.1.14（预览版）
 
 **未在 Mac 真机上验证。** 主播目前预算有限，手头没有 Mac 可供测试。
 
-可连接 Windows 和 Linux Host，支持邀请链接 P2P 打洞。粘贴 Host 的完整邀请会自动选择相应打洞服务；在「管理主机」也可选择「用邀请链接打洞」。支持保存主机、PIN 配对、应用列表、窗口或全屏串流。重新打开时会选中最近连接的主机，恢复它的串流设置和上次使用的应用，可直接开始串流。点「刷新应用」可获取主机当前发布的列表。Linux 客户端与 Mac 共用这个界面。
+可连接 Windows 和 Linux Host，支持邀请链接 P2P 打洞。粘贴 Host 的完整邀请会自动选择相应打洞服务；在首页「添加电脑」也可选择「用邀请链接打洞」。支持保存主机、PIN 配对、应用列表、窗口或全屏串流。重新打开时会选中最近连接的主机，恢复它的串流设置和上次使用的应用，可直接开始串流。点「刷新应用」可获取主机当前发布的列表。Linux 客户端与 Mac 共用这个界面。
 
 ## 使用
 
 1. macOS 12 或更新版本。选择 `osx-arm64`（Apple Silicon）或 `osx-x64`（Intel）包。
-2. 在 Mac 上打包的客户端使用包内的 `Contents/Helpers/PiuLinkStream.app`。Windows 交叉构建的启动器需要另行配置串流引擎。可在“串流引擎”中填写其他可执行文件路径，或设置 `PIULINK_MOONLIGHT_PATH`。
-3. 解压，将 PiuLink.app 放到“应用程序”。在「管理主机」粘贴 Host 复制的直连邀请链接，也可填写局域网 IP 或 Tailscale 地址。手动输入地址时可指定 Sunshine HTTP 端口，默认 47989。
-4. 点击首次配对，将显示的四位码输入 Host 的配对页面。之后刷新应用、选择应用并连接。
+2. macOS 原生构建内置支持设备签名的 PiuLinkStream。仅含界面的交叉构建包需要在「串流引擎」里选择同版本的 PiuLinkStream 可执行文件。
+3. 解压，将 PiuLink.app 放到“应用程序”。在首页「添加电脑」粘贴 Host 复制的直连邀请链接，也可填写局域网 IP 或 Tailscale 地址。手动输入地址时可指定 Sunshine HTTP 端口，默认 47989。
+4. 首次 IP 直连时，与电脑主人核对主机首页的标识。核对后可输入连接密码，或请主人点击「仅允许本次」。只有选择信任的设备可以在后续连接时免密。旧版 PIN 主机仍在电脑端输入四位配对码。
 
 主机列表保存于 `~/Library/Application Support/PiuLink/hosts.json`。配对凭据由 Moonlight 管理。窗口关闭不会强制终止已运行的串流。配对等待最多 120 秒，应用列表等待最多 20 秒；失败后可重试。保存文件损坏时会禁止覆盖，需修复该文件后重新启动。
 
@@ -31,4 +31,4 @@ pwsh ./apps/macos-client/installers/Build-Mac.ps1 -OutputDirectory ./artifacts/m
 - .NET 8 runtime（MIT）随 self-contained 包分发。
 - macOS 本机打包的串流引擎基于 Moonlight Qt（GPLv3）。
 
-首次配对在 Windows Host 本机确认 PIN。此客户端复用 PiuLink.Client.Core 的地址校验、Qt 启动参数和主机列表存储。
+设备授权原生扩展位于 `packages/client-core/qt-access`。在含递归子模块的 Moonlight Qt v6.2.0 检出上运行 `python3 packages/client-core/qt-access/prepare.py <moonlight-qt 源码目录>`，再依照该版本的 macOS 构建说明编译。签名模块使用设备的 Secure Enclave。两个 macOS 架构的原生编译和实机授权仍待验证。

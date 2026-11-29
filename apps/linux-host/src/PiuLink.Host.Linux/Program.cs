@@ -34,7 +34,7 @@ if (args.Length > 0 && args[0] == "update")
 if (args.Length == 0 || args[0] is "-h" or "--help")
 {
     Console.WriteLine("""
-        PiuLink Host Linux 0.1.9
+        PiuLink Host Linux 0.1.10
         update check | update download [previous-installer]
         doctor | apps | clients | config | pin | peers | send <device-name-or-fingerprint> <file> [file ...]
         ssh-pending | ssh-approve <request-id> <ssh-key-fingerprint>
@@ -60,6 +60,7 @@ try
     switch (args)
     {
         case ["invite"]:
+            if (!invitations.ConfirmSharing()) return 0;
             Console.WriteLine(await invitations.EnableAsync(token));
             break;
         case ["invite-off"]:
@@ -125,6 +126,7 @@ try
             }
             break;
         case ["pin"]:
+            Console.Error.WriteLine("配对会让此设备再次访问本机。请当面核对设备上的配对码，勿按陌生来电或客服要求配对。");
             Console.Error.Write("Client pairing PIN: ");
             var pin = Console.ReadLine();
             if (pin is null || pin.Length != 4 || !pin.All(char.IsAsciiDigit))

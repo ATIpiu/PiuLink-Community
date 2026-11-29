@@ -18,11 +18,12 @@ public sealed class MainWindow : Window
     private readonly StackPanel controls = new() { Spacing = 14 };
     private readonly ComboBox hosts = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox apps = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly TextBox name = new() { Watermark = "主机名称" };
+    private readonly TextBox name = new() { Watermark = "主机备注（可选）" };
     private readonly TextBox address = new() { Watermark = "Host 邀请链接、IP 或 Tailscale 地址" };
     private static string EngineName => OperatingSystem.IsLinux() ? "串流引擎" : "Moonlight";
     private readonly TextBox engine = new() { Text = DesktopPlatform.FindEngine(), Watermark = $"{EngineName}可执行文件路径" };
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Text = "正在读取主机…" };
+    private readonly TextBlock accessNotice = new() { IsVisible = false, TextWrapping = TextWrapping.Wrap };
     private readonly ComboBox resolution = Options("1920x1080", "1280x720", "2560x1440", "3840x2160");
     private readonly ComboBox fps = Options("60", "30", "120");
     private readonly ComboBox bitrate = Options("20000", "10000", "40000", "80000");
@@ -30,8 +31,9 @@ public sealed class MainWindow : Window
     private readonly Button connect;
     private readonly Button refreshApps;
     private readonly Button pair;
-    private readonly Expander manageHosts;
+
     private List<HostProfile> saved = [];
+    private (Guid HostId, HostEndpoint Endpoint, string Permit, long Issued)? pendingPermit;
     private bool loaded;
     private bool busy;
     private bool closed;
@@ -45,20 +47,26 @@ public sealed class MainWindow : Window
         root.Children.Add(new TextBlock { Classes = { "hint" }, Text = $"PiuLink for {DesktopPlatform.Name} · {typeof(MainWindow).Assembly.GetName().Version?.ToString(3)} 预览版" });
         root.Children.Add(controls);
 
-        var manage = new StackPanel { Spacing = 8 };
-        manage.Children.Add(name);
-        manage.Children.Add(address);
-        manage.Children.Add(Row(Action("添加主机", () => AddHost(false), "resolve"), Action("用邀请链接打洞", () => AddHost(true), "p2p"), Action("移除所选主机", RemoveHost)));
-        manage.Children.Add(Action("断开所选主机的 P2P 连接", async () => {
-            await HostEndpoint.DisconnectInviteAsync(SelectedHost().InviteLink); status.Text = "P2P 连接已关闭。"; }));
-        manageHosts = new Expander { Header = "管理主机", Content = manage, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        controls.Children.Add(Card("我的电脑", hosts, manageHosts));
+        controls.Children.Add(Card("添加电脑", address, name,
+            Flow(Action("添加主机", () => AddHost(false), "resolve"),
+                Action("用邀请链接打洞", () => AddHost(true), "p2p"))));
+        var manage = new Expander
+        {
+            Header = "管理已保存的电脑",
+            Content = Flow(Action("移除所选主机", RemoveHost),
+                Action("断开 P2P 连接", async () =>
+                {
+                    await HostEndpoint.DisconnectInviteAsync(SelectedHost().InviteLink);
+                    status.Text = "P2P 连接已关闭。";
+                }))
+        };
+        controls.Children.Add(Card("我的电脑", hosts, manage));
 
         connect = Action("开始串流", Stream, "stream");
         connect.Classes.Add("connect");
         refreshApps = Action("刷新应用", RefreshApps, "host");
         pair = Action("首次配对", Pair, "pair");
-        controls.Children.Add(Card("桌面与应用", apps, Row(connect, refreshApps, pair)));
+        controls.Children.Add(Card("桌面与应用", apps, Flow(connect, refreshApps, pair), accessNotice));
         status.Classes.Add("hint");
         root.Children.Add(status);
         var updateButton = new Button { Content = "检查更新" };
@@ -131,7 +139,7 @@ public sealed class MainWindow : Window
         options.Children.Add(new TextBlock { Text = $"{EngineName}路径", FontWeight = FontWeight.SemiBold });
         options.Children.Add(new TextBlock { Classes = { "hint" }, Text = OperatingSystem.IsLinux()
             ? "整合版默认使用随包安装的接收引擎，也可填写其他兼容引擎的绝对路径。"
-            : "默认使用 PiuLink 随附的串流引擎，也可手动指定其他引擎。" });
+            : "可使用随包引擎或“应用程序”中的 Moonlight，也可指定可执行文件。" });
         options.Children.Add(engine);
         options.Children.Add(Action("查看日志", ShowLogs));
         var settings = new Expander { Header = "串流设置", Content = options, HorizontalContentAlignment = HorizontalAlignment.Stretch };
@@ -145,6 +153,7 @@ public sealed class MainWindow : Window
 
         hosts.SelectionChanged += (_, _) =>
         {
+            accessNotice.IsVisible = false;
             apps.ItemsSource = null; apps.SelectedIndex = -1;
             if (hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count)
             {
@@ -168,7 +177,6 @@ public sealed class MainWindow : Window
             await LocalLog.WriteAsync($"{DesktopPlatform.Name} client started");
             saved = (await repository.LoadAsync(lifetime.Token)).ToList();
             loaded = true; RenderHosts(saved.MaxBy(h => h.LastConnectedAt)?.Id);
-            manageHosts.IsExpanded = saved.Count == 0;
             if (saved.Count == 0) status.Text = "添加主机后点击“首次配对”。已配对的主机可直接刷新应用。";
         });
         Closed += (_, _) => { closed = true; lifetime.Cancel(); };
@@ -201,6 +209,47 @@ public sealed class MainWindow : Window
         foreach (var child in children) row.Children.Add(child);
         return row;
     }
+    private static WrapPanel Flow(params Control[] children)
+    {
+        var panel = new WrapPanel();
+        foreach (var child in children)
+        {
+            child.Margin = new Thickness(0, 0, 8, 6);
+            panel.Children.Add(child);
+        }
+        return panel;
+    }
+
+    private async Task<bool> ConfirmPeer(bool pairing, string? compare = null)
+    {
+        var host = SelectedHost();
+        var prompt = new Window
+        {
+            Title = pairing ? "核对配对设备" : "核对本次连接",
+            SizeToContent = SizeToContent.Height, Width = 420, CanResize = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
+        var cancel = new Button { Content = "取消", IsCancel = true };
+        var proceed = new Button { Content = pairing ? "确认配对" : "连接此电脑" };
+        cancel.Click += (_, _) => prompt.Close(false);
+        proceed.Click += (_, _) => prompt.Close(true);
+        prompt.Content = new StackPanel
+        {
+            Margin = new Thickness(24), Spacing = 12,
+            Children =
+            {
+                new TextBlock { Text = host.Name, FontSize = 20, TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = compare == null ? host.Address : $"请与主机首页核对设备标识 {compare}，一致后再继续。", TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = pairing
+                    ? "反诈骗提醒：配对会保存设备关系。请通过熟悉的联系方式核对电脑主人，只与自己或认识的人配对。"
+                    : "反诈骗提醒：请核对目标电脑。有人以退款、贷款或办案为由要求远程操作时，请取消连接。",
+                    TextWrapping = TextWrapping.Wrap },
+                Flow(cancel, proceed)
+            }
+        };
+        return await prompt.ShowDialog<bool>(this);
+    }
+
     private static StackPanel Label(string text, Control control) => new()
     { Spacing = 6, Children = { new TextBlock { Text = text }, control } };
     private Button Action(string text, Func<Task> action, string? stage = null)
@@ -222,6 +271,7 @@ public sealed class MainWindow : Window
         busy = true; UpdateControls();
         try { await action(); }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (!lifetime.IsCancellationRequested && !closed) { status.Text = "操作已取消或等待超时。"; }
         catch (Exception error) {
             if (stage != null) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure(stage, error);
             await LocalLog.WriteAsync("Operation failed: " + error); if (!closed) status.Text = "未完成：" + error.Message; }
@@ -268,9 +318,78 @@ public sealed class MainWindow : Window
         await repository.SaveAsync(next, lifetime.Token);
         saved = next; RenderHosts(); status.Text = "已移除本机的主机记录。";
     }
+    private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, bool wrong)
+    {
+        var dialog = new Window
+        {
+            Title = "连接授权", SizeToContent = SizeToContent.Height, Width = 430, CanResize = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
+        var password = new TextBox { PasswordChar = '●', MaxLength = 128, Watermark = "连接密码" };
+        var submit = new Button { Content = "使用密码", IsEnabled = false };
+        var once = new Button { Content = "请求主机授权" };
+        var cancel = new Button { Content = "取消", IsCancel = true };
+        password.TextChanged += (_, _) => submit.IsEnabled = !string.IsNullOrEmpty(password.Text);
+        submit.Click += (_, _) => dialog.Close(1);
+        once.Click += (_, _) => dialog.Close(2);
+        cancel.Click += (_, _) => dialog.Close(0);
+        dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 12, Children =
+        {
+            new TextBlock { Text = $"{SelectedHost().Name} · {target.Fingerprint[..16]}", TextWrapping = TextWrapping.Wrap },
+            new TextBlock { Text = wrong ? "密码不正确，可重试或请求主机授权。" : "输入连接密码，或请电脑主人授权。",
+                TextWrapping = TextWrapping.Wrap }, password, Flow(cancel, submit, once)
+        }};
+        int choice = await dialog.ShowDialog<int>(this);
+        string? value = choice == 1 ? password.Text : null;
+        password.Text = "";
+        return choice == 0 ? null : (value, choice == 2);
+    }
+
+    private async Task<string?> RequestPermit(HostEndpoint endpoint)
+    {
+        var host = SelectedHost();
+        var prior = pendingPermit;
+        pendingPermit = null;
+        if (prior is { } p && p.HostId == host.Id && p.Endpoint == endpoint && Environment.TickCount64 - p.Issued < 25_000)
+            return p.Permit;
+        var target = await UnixAccessTarget.FindAsync(endpoint, host, Engine(), lifetime.Token);
+        if (target == null) return null;
+        if (target.CompareOnHost && !await ConfirmPeer(false, target.Fingerprint[..16]))
+            throw new OperationCanceledException();
+        status.Text = "正在向主机申请连接，请留意被控电脑上的确认窗口…";
+        var result = await target.AuthorizeAsync(null, false, lifetime.Token);
+        while (result.Status is "PasswordRequired" or "PasswordRejected")
+        {
+            var decision = await ChooseAccess(target, result.Status == "PasswordRejected");
+            if (decision == null) throw new OperationCanceledException();
+            status.Text = decision.Value.Once ? "正在等待电脑主人确认连接…" : "正在核验连接密码…";
+            result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, lifetime.Token);
+        }
+        if (result.Status != "Authorized" || result.LaunchPermit == null)
+            throw new IOException(result.Status == "Declined" ? "主机没有允许本次连接。" : "主机未授权此设备。");
+        if (host.AccessHostKey != target.Fingerprint)
+        {
+            var next = saved.Select(h => h.Id == host.Id ? h with { AccessHostKey = target.Fingerprint } : h).ToList();
+            await repository.SaveAsync(next, lifetime.Token);
+            saved = next;
+        }
+        var method = result.Method switch { "trusted" => "信任设备免密", "once" => "主机仅允许本次", _ => "密码已验证" };
+        accessNotice.Text = $"{host.Name} · {target.Fingerprint[..16]} · {method}。请勿向陌生人共享验证码。";
+        accessNotice.IsVisible = true;
+        return result.LaunchPermit;
+    }
+
     private async Task Pair()
     {
+        if (!await ConfirmPeer(true)) return;
         var endpoint = await ResolveSelectedAsync();
+        var permit = await RequestPermit(endpoint);
+        if (permit != null)
+        {
+            pendingPermit = (SelectedHost().Id, endpoint, permit, Environment.TickCount64);
+            await RefreshApps();
+            return;
+        }
         var service = Engine();
         var pin = RandomNumberGenerator.GetInt32(10000).ToString("D4");
         status.Text = $"配对码 {pin}。在 Windows Host 的配对页输入，或在 Linux Host 执行 piulink-host pin。等待最多 120 秒…";
@@ -292,6 +411,7 @@ public sealed class MainWindow : Window
     }
     private async Task Stream()
     {
+        if (!await ConfirmPeer(false)) return;
         var endpoint = await ResolveSelectedAsync();
         var app = apps.SelectedItem as string ?? throw new InvalidOperationException("请先刷新并选择应用。");
         var host = SelectedHost();
@@ -304,11 +424,22 @@ public sealed class MainWindow : Window
         profile.Validate();
         if (string.IsNullOrWhiteSpace(app) || app.StartsWith("-", StringComparison.Ordinal))
             throw new ArgumentException("请选择有效的应用。");
-        using var process = Engine().LaunchExternalStream(endpoint, app, profile);
+        using var companion = new HostCompanionClient();
+        string? permit = await RequestPermit(endpoint);
+        if (permit != null) await companion.PrepareAsync(endpoint, null, profile, lifetime.Token, permit);
+        Process launched;
+        try { launched = Engine().LaunchExternalStream(endpoint, app, profile); }
+        catch
+        {
+            if (permit != null) await companion.AbortAsync(endpoint);
+            throw;
+        }
+        using var process = launched;
         status.Text = $"正在启动 {EngineName}…";
         var exit = process.WaitForExitAsync(lifetime.Token);
         if (await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit) {
             await exit;
+            if (permit != null) await companion.AbortAsync(endpoint);
             throw new IOException($"{EngineName} 启动后立即退出（{process.ExitCode}）。请检查引擎路径、配对和串流参数。");
         }
         status.Text = $"{EngineName} 正在运行。";

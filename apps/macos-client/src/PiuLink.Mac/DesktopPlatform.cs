@@ -29,7 +29,8 @@ internal static class DesktopPlatform
             string bundled = Path.Combine(Xdg("XDG_DATA_HOME", ".local/share"), "piulink-linux/runtime/moonlight-6.2.0/AppRun");
             return File.Exists(bundled) ? bundled : "/usr/bin/moonlight";
         }
-        return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Helpers",
+        var helper = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Helpers",
             "PiuLinkStream.app", "Contents", "MacOS", "PiuLinkStream"));
+        return File.Exists(helper) ? helper : "/Applications/Moonlight.app/Contents/MacOS/Moonlight";
     }
 }

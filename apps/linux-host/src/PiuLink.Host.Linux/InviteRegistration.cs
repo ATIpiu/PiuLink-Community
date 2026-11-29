@@ -6,6 +6,24 @@ internal sealed class InviteRegistration(string directory)
 {
     private string SecretPath => Path.Combine(directory, "invite.key");
 
+    internal bool ConfirmSharing()
+    {
+        var preference = Path.Combine(directory, "invite-warning-dismissed");
+        if (File.Exists(preference)) return true;
+        Console.Error.WriteLine("反诈骗提醒：邀请链接用于连接这台电脑。只发给认识的人，勿发到群聊或按陌生客服要求共享。");
+        // Preserve the invite command's stdout contract for scripts.
+        if (Console.IsInputRedirected || Console.IsOutputRedirected) return true;
+        Console.Error.Write("生成链接？[y] 本次继续 / [a] 继续且下次不再提示 / [Enter] 取消：");
+        var answer = Console.ReadLine()?.Trim();
+        if (string.Equals(answer, "a", StringComparison.OrdinalIgnoreCase))
+        {
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(preference, "1");
+            return true;
+        }
+        return string.Equals(answer, "y", StringComparison.OrdinalIgnoreCase);
+    }
+
     internal async Task<string> EnableAsync(CancellationToken token)
     {
         Directory.CreateDirectory(directory);
