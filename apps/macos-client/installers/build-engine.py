@@ -77,13 +77,13 @@ def main():
     app = build / "app/PiuLinkStream.app"
     # Check both slices of the actual process before shipping its dependencies.
     binary = app / "Contents/MacOS/PiuLinkStream"
-    run("xcrun", "lipo", "-verify_arch", "x86_64", "arm64", binary)
+    run("xcrun", "lipo", binary, "-verify_arch", "x86_64", "arm64")
     for arch in ("x86_64", "arm64"):
         symbols = subprocess.check_output(["xcrun", "nm", "-arch", arch, "-gU", binary], text=True)
         if not all(name in symbols.split() for name in ("_pl_video_recover", "_pl_rtsp_parse", "_pl_block_readiness", "_pl_audio_recover", "_pl_frame_stage", "_pl_nal_fragment_policy")):
             raise RuntimeError(f"Rust media symbols missing from {arch} client")
     run("macdeployqt", app, "-qmldir=" + str(source / "app/gui"), "-appstore-compliant")
-    run("xcrun", "lipo", "-verify_arch", "x86_64", "arm64", binary)
+    run("xcrun", "lipo", binary, "-verify_arch", "x86_64", "arm64")
     run("ditto", app, out / "PiuLinkStream.app")
 
 
