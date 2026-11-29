@@ -28,6 +28,19 @@ if out.is_relative_to(source) or source.is_relative_to(out):
 out.mkdir(exist_ok=True, parents=True)
 overlay = out / "overlay"
 shutil.copytree(source / "src", overlay / "src", dirs_exist_ok=True)
+process = overlay / "src/process.cpp"
+app_code = process.read_text()
+crc = app_code.index("  uint32_t calculate_crc32(")
+ids = app_code.index("  std::tuple<std::string, std::string> calculate_app_id(", crc)
+app_code = app_code[:crc] + app_code[ids:]
+start = app_code.index("    // Create combined strings for hash", crc)
+end = app_code.index("\n  }", start)
+app_code = app_code[:start] + """    std::string material;
+    for (const auto &part : to_hash) material += part;
+    int32_t ids[2];
+    pl_application_ids(reinterpret_cast<const uint8_t *>(material.data()), material.size(), index, &ids);
+    return {std::to_string(ids[0]), std::to_string(ids[1])};""" + app_code[end:]
+process.write_text('#include <cstddef>\n#include <cstdint>\nextern "C" void pl_application_ids(const uint8_t *, size_t, int32_t, int32_t (*)[2]);\n' + app_code)
 shutil.copy2(here / "piulink_content_rate.h", overlay / "src/nvenc")
 native = overlay / "src/nvenc/nvenc_base.cpp"
 code = native.read_text()
@@ -271,6 +284,7 @@ exports = sorted(set(re.findall(r'fn (pl_rate_\w+)\(', (here / "abi.rs").read_te
 exports += ["pl_fec_info", "pl_fec_blocks", "pl_fec_read", "pl_video_encode", "pl_video_recover", "pl_audio_encode", "pl_audio_recover", "pl_frame_layout", "pl_write_header", "pl_read_header", "pl_packetized_size", "pl_packetize", "pl_write_key", "pl_read_key", "pl_rtsp_parse", "pl_rtsp_serialize", "pl_pointer_read", "pl_scroll_delta", "pl_batch_input", "pl_pad_read", "pl_audio_data", "pl_audio_parity", "pl_audio_iv", "pl_pacing_init", "pl_pacing_due", "pl_pacing_end", "pl_video_source", "pl_video_shard", "pl_valid_input", "pl_setup_kind", "pl_host_new", "pl_host_free", "pl_host_begin", "pl_host_publish", "pl_host_state", "pl_host_wait", "pl_host_stop", "pl_host_finish", "pl_host_active", "pl_opus_encode_stream", "pl_udp_send", "pl_capture_rate", "pl_capture_run", "pl_dxgi_acquire", "pl_dxgi_release", "pl_encode_frame", "pl_nv_invalidate", "pl_announce", "pl_announced_bitrate", "pl_wasapi_sample", "pl_rtsp_record", "pl_video_cipher_new", "pl_video_cipher_free", "pl_video_cipher_seal", "pl_opus_crypt", "pl_control_record", "pl_avcodec_encode", "pl_wgc_start", "pl_wgc_free", "pl_wgc_cursor", "pl_wgc_release", "pl_wgc_next"]
 exports += ["pl_dxgi_plan_frame", "pl_nv_close", "pl_dxgi_duplicate", "pl_nv_input_texture", "pl_nv_supports_codec", "pl_nv_initialize", "pl_nv_plan", "pl_enet_dispatch", "pl_convert_texture", "pl_https_launch", "pl_pair_new", "pl_pair_free", "pl_pair_fresh", "pl_pair_begin", "pl_pair_challenge", "pl_pair_proof", "pl_pair_finish"]
 exports += ["pl_video_block_plan", "pl_video_block_fill"]
+exports += ["pl_application_ids"]
 exports += ["pl_nv_bind_d3d11", "pl_cuda_bind_input", "pl_cuda_open", "pl_cuda_prepare", "pl_cuda_copy", "pl_cuda_close"]
 definition = out / "rate.def"
 definition.write_text("LIBRARY piulink_nvenc_rate.dll\nEXPORTS\n" + "\n".join(exports))
@@ -290,6 +304,8 @@ for line in ninja("deps").splitlines():
 if not dependents:
     raise RuntimeError("Missing Ninja header dependency records")
 replacements = {}
+process_unit, = [entry for entry in db if Path(entry["file"]).as_posix().endswith("/src/process.cpp")]
+dependents.add(process_unit["output"])
 
 def compile_unit(entry):
     obj = entry["output"]

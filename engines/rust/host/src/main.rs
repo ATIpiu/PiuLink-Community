@@ -1,5 +1,7 @@
 mod enrollment;
 mod identity;
+#[path = "../../integration/wire/app_id.rs"]
+mod app_id;
 #[path = "../../integration/sunshine/pairing.rs"]
 mod pairing;
 
@@ -94,8 +96,10 @@ impl Host {
                 Err(_) => (400,String::from("<paired>0</paired>")),
             },
             "/pair" if authenticated && q.get("phrase").map(String::as_str)==Some("pairchallenge") => (200,"<paired>1</paired>".into()),
-            // Protocol ID of the standard Desktop entry with its default image.
-            "/applist" if authenticated => (200, "<App><AppTitle>Desktop</AppTitle><ID>958645192</ID><IsHdrSupported>0</IsHdrSupported></App>".into()),
+            "/applist" if authenticated => {
+                let [id, _] = app_id::application_ids(b"Desktop", 0);
+                (200, format!("<App><AppTitle>Desktop</AppTitle><ID>{id}</ID><IsHdrSupported>0</IsHdrSupported></App>"))
+            },
             "/applist"|"/launch"|"/resume"|"/cancel" if !authenticated => (403,String::new()),
             "/launch"|"/resume" => (503,String::new()),
             _ => (404,String::new()),

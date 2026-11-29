@@ -1,5 +1,25 @@
 # Rust streaming core migration
 
+## 当前目标：Windows Host 完全替代 Sunshine
+
+当前开发范围是 Windows 被控端。最终验收环境中没有 Sunshine 安装、服务或进程；用户从常规 PiuLink Windows 套件启动 Host，即可使用已有配对完成日常串流。沿用系统 SDK、编解码库和原生界面。下方其他平台的数据是此前的验证记录。
+
+每次迁移记录原来的 Sunshine 调用点、新 Rust 调用点和实播结果。独立进程验收与混合引擎验收分别记录。客户端验证实际协商的编码、解码出的画面或实际收到的输入，断开后检查资源和显示状态。
+
+| Windows 功能 | 已有证据 | 独立 Host 还需验证 |
+|---|---|---|
+| 发现、配对和应用列表 | 独立 Rust 进程完成 PIN 配对、持久化证书和双向 TLS 应用列表读取。测试客户端显式固定了核对过的 Host 证书。 | 日常客户端自动保存主机证书，通过原配对打开完整应用列表 |
+| 启动和恢复会话 | 混合引擎能够响应启动请求并建立真实会话。独立进程的启动和恢复目前返回 503。 | 由独立进程接受已配对客户端的启动请求，完成 RTSP 协商，送出可解码的第一帧 |
+| 画面、声音和输入 | 混合引擎已有 Windows 实播记录。 | 独立进程持续发送音视频、接收输入，验证画面变化、音频和前台程序响应 |
+| 运行中切换和退出 | 混合引擎已有分辨率切换及重连记录。 | 切显示器、分辨率和码率，验证异常断开、编码器释放、显示恢复和重新连接 |
+| 套件与升级 | 独立程序可单独编译。 | 从普通套件安装、升级和重启，沿用用户的主机身份与旧配对，完成上述实播 |
+
+### Windows 应用 ID
+
+Windows 混合引擎列出与启动应用使用的 ID、以及独立进程的 Desktop ID，均由 `engines/rust/integration/wire/app_id.rs` 生成。混合引擎继续检查 PNG 并提供图像摘要，Rust 负责原始 ID 和发生冲突时使用的索引后缀 ID。可用 `python engines/rust/tests/application_ids.py <piulink_nvenc_rate.dll>` 直接与标准 CRC-32 进行 6,192 次比较。
+
+在 Windows 原生客户端上，独立进程配对后的 Desktop ID 为 958645192。混合引擎读取同一主机身份后，通过双向 TLS 返回了同一个 Desktop ID，带自定义图像且同名的两个测试应用分别返回 861536212 和 683767022。AVC 和 HEVC 各启动一次 Desktop，两次均收到音频包，且四次源桌面灰度变化均在解码帧中出现。该轮验证的混合引擎 EXE SHA-256 为 `423bf138dd7109d7983a933029df67d42ca704510bccc9559115000e0536eeae`。
+
 ## Scope
 
 PiuLink owns the streaming protocol, packet queues and reassembly, session and rate control, and the dispatch of capture, encode, decode and presentation. System APIs, codec libraries and native UI remain dependencies. A port is complete when its normal packaged entry point calls the Rust implementation and preserves interoperability, recovery and teardown.

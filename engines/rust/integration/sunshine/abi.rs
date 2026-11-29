@@ -1,6 +1,25 @@
 use piulink_stream_rate::{Controller, RateChange};
 use std::ffi::c_void;
 
+#[path = "../wire/app_id.rs"]
+mod app_id;
+
+// The caller owns both the string view and two writable output slots for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pl_application_ids(
+    data: *const u8,
+    len: usize,
+    index: i32,
+    out: &mut [i32; 2],
+) {
+    let material = if len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(data, len)
+    };
+    *out = app_id::application_ids(material, index);
+}
+
 // The C++ owner creates one handle per encoder and calls it on its encoding thread.
 #[no_mangle]
 pub extern "C" fn pl_rate_new() -> *mut Controller {
