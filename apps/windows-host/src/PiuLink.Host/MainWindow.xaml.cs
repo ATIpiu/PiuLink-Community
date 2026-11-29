@@ -1739,7 +1739,9 @@ public partial class MainWindow : Window
     {
         if (_sessionGuardianBusy || _remoteDisplaySettingsBusy || _displaySettingsBusy ||
             _sunshineConfigurationBusy ||
-            (SessionGuardianCheckBox.IsChecked != true && !SunshineSessionStateText.IsVisible) ||
+            (SessionGuardianCheckBox.IsChecked != true && !SunshineSessionStateText.IsVisible &&
+             !SaveSunshineConfigurationButton.IsVisible && !DisplayApplyStatusText.IsVisible &&
+             !VirtualDisplayActionStatusText.IsVisible) ||
             !_sunshineAuthenticated)
         {
             return;
@@ -2167,9 +2169,12 @@ public partial class MainWindow : Window
 
             if (_pendingDisplaySettings is not null)
             {
-                DisplayApplyStatusText.Text = _sunshineOverview?.HasActiveStreams == true
-                    ? "Display change queued. The current stream is unchanged; it will apply after disconnect."
-                    : "Display change queued. PiuLink is applying it before the next connection…";
+                DisplayApplyStatusText.Text = _sunshineOverview?.ActiveStreamCount switch
+                {
+                    > 0 => "Display change queued. The current stream is unchanged; it will apply after disconnect.",
+                    0 => "Display change queued. PiuLink is applying it before the next connection…",
+                    _ => WaitingForSessionState()
+                };
                 DisplayApplyStatusText.Foreground = ResourceBrush("WarningBrush");
             }
 
@@ -2190,9 +2195,12 @@ public partial class MainWindow : Window
                 {
                     QueueDisplayInventoryRefresh();
                     VddStatusText.Text = "Virtual display is waiting for Sunshine";
-                    VddStatusDetail.Text = _sunshineOverview?.HasActiveStreams == true
-                        ? "The driver is active. PiuLink will refresh Sunshine after the current stream disconnects."
-                        : "The driver is active. PiuLink is refreshing Sunshine so it appears in this list…";
+                    VddStatusDetail.Text = _sunshineOverview?.ActiveStreamCount switch
+                    {
+                        > 0 => "The driver is active. PiuLink will refresh Sunshine after the current stream disconnects.",
+                        0 => "The driver is active. PiuLink is refreshing Sunshine so it appears in this list…",
+                        _ => WaitingForSessionState()
+                    };
                 }
                 else
                 {
@@ -2258,9 +2266,12 @@ public partial class MainWindow : Window
         _displayAutoSaveCancellation?.Dispose();
         var cancellation = new CancellationTokenSource();
         _displayAutoSaveCancellation = cancellation;
-        DisplayApplyStatusText.Text = _sunshineOverview?.HasActiveStreams == true
-            ? "Display change queued. The current stream is unchanged; it will apply after disconnect."
-            : "Display choice changed. Saving automatically…";
+        DisplayApplyStatusText.Text = _sunshineOverview?.ActiveStreamCount switch
+        {
+            > 0 => "Display change queued. The current stream is unchanged; it will apply after disconnect.",
+            0 => "Display choice changed. Saving automatically…",
+            _ => WaitingForSessionState()
+        };
         DisplayApplyStatusText.Foreground = _sunshineOverview?.HasActiveStreams == true
             ? ResourceBrush("WarningBrush")
             : ResourceBrush("PrimaryBrush");
@@ -2463,14 +2474,6 @@ public partial class MainWindow : Window
 
         var requestedSettings = CreatePendingDisplaySettings(choice);
         SetPendingDisplaySettings(requestedSettings);
-        if (_sunshineOverview?.HasActiveStreams == true)
-        {
-            ShowQueuedDisplayConfirmation(showQueuedConfirmation);
-            await _log.WriteAsync("Display settings were queued while a client was streaming.");
-            UpdateDisplayControls();
-            return;
-        }
-
         var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
         if (credential is null)
         {
@@ -2492,6 +2495,12 @@ public partial class MainWindow : Window
             RenderSunshineOverview(freshOverview);
             if (freshOverview.HasActiveStreams)
             {
+                if (freshOverview.ActiveStreamCount < 0)
+                {
+                    DisplayApplyStatusText.Text = WaitingForSessionState();
+                    DisplayApplyStatusText.Foreground = ResourceBrush("WarningBrush");
+                    return;
+                }
                 ShowQueuedDisplayConfirmation(showQueuedConfirmation);
                 await _log.WriteAsync("Display settings were queued after a fresh active-stream check.");
                 return;
@@ -3081,7 +3090,8 @@ public partial class MainWindow : Window
     private void UpdateDisplayControls()
     {
         var choice = StreamingDisplayComboBox.SelectedItem as DisplayChoice;
-        var hasActiveStream = _sunshineOverview?.HasActiveStreams == true;
+        var streamCount = _sunshineOverview?.ActiveStreamCount;
+        var hasActiveStream = streamCount > 0;
         var hasCredential = _sunshineAuthenticated && _sunshineCredential is not null;
         var sunshineInstalled = _snapshot?.Sunshine.State != ComponentState.Missing;
 
@@ -3110,14 +3120,26 @@ public partial class MainWindow : Window
             ExclusiveDisplayCheckBox.IsChecked = false;
         }
 
-        if (hasActiveStream)
+        const string queuedDuringStream = "Saved for next connection. The current stream will continue unchanged.";
+        if (streamCount is null or < 0 && _pendingDisplaySettings is not null)
+        {
+            DisplayApplyStatusText.Text = WaitingForSessionState();
+            DisplayApplyStatusText.Foreground = ResourceBrush("WarningBrush");
+        }
+        else if (hasActiveStream)
         {
             DisplayApplyStatusText.Text = _pendingDisplaySettings is null
                 ? string.Empty
-                : "Saved for next connection. The current stream will continue unchanged.";
+                : queuedDuringStream;
             DisplayApplyStatusText.Foreground = _pendingDisplaySettings is null
                 ? ResourceBrush("WarningBrush")
                 : ResourceBrush("SuccessBrush");
+        }
+        else if (DisplayApplyStatusText.Text == queuedDuringStream ||
+                 DisplayApplyStatusText.Text == UiText(queuedDuringStream))
+        {
+            DisplayApplyStatusText.Text = _pendingDisplaySettings is null ? string.Empty :
+                UiText("Display change queued. PiuLink is applying it before the next connection…");
         }
     }
 
@@ -3281,9 +3303,11 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_sunshineOverview?.HasActiveStreams == true)
+        if (_sunshineOverview?.ActiveStreamCount != 0)
         {
-            VirtualDisplayActionStatusText.Text = "A client is streaming now. End the stream before closing its display.";
+            VirtualDisplayActionStatusText.Text = _sunshineOverview?.ActiveStreamCount > 0
+                ? "A client is streaming now. End the stream before closing its display."
+                : WaitingForSessionState();
             VirtualDisplayActionStatusText.Foreground = ResourceBrush("WarningBrush");
             return;
         }
@@ -3453,6 +3477,7 @@ public partial class MainWindow : Window
         }
 
         EndSunshineSessionButton.IsEnabled = overview.HasRetainedApplication;
+        UpdateConfigurationSaveAvailability();
         UpdateDisplayControls();
     }
 
@@ -3460,7 +3485,8 @@ public partial class MainWindow : Window
     {
         SunshineSessionStateText.Text = "—";
         SunshineSessionStateText.Foreground = ResourceBrush("MutedBrush");
-        SunshineSessionStatusText.Text = LocalizationService.Instance.TranslateLiteral("Waiting for the engine to report the session state.");
+        SunshineSessionStatusText.Text = WaitingForSessionState();
+        UpdateConfigurationSaveAvailability();
         EndSunshineSessionButton.IsEnabled = false;
         EndSunshineSessionButton.Visibility = Visibility.Collapsed;
     }
@@ -3575,11 +3601,16 @@ public partial class MainWindow : Window
         var configurationAvailable = _sunshineAuthenticated && !_sunshineConfigurationBusy;
         LoadSunshineConfigurationButton.IsEnabled = configurationAvailable;
         SunshineConfigurationEditor.IsEnabled = configurationAvailable;
-        SaveSunshineConfigurationButton.IsEnabled = configurationAvailable &&
-                                                     _sunshineConfigurationLoaded &&
-                                                     _sunshineOverview?.HasActiveStreams != true;
+        UpdateConfigurationSaveAvailability();
         UpdateDisplayControls();
     }
+
+    private static string WaitingForSessionState() =>
+        LocalizationService.Instance.TranslateLiteral("Waiting for the engine to report the session state.");
+
+    private void UpdateConfigurationSaveAvailability() =>
+        SaveSunshineConfigurationButton.IsEnabled = _sunshineAuthenticated && !_sunshineConfigurationBusy &&
+            _sunshineConfigurationLoaded && _sunshineOverview?.ActiveStreamCount == 0;
 
     private void UpdateSunshineConnectionAction(bool isBusy)
     {
@@ -3846,11 +3877,14 @@ public partial class MainWindow : Window
     {
         if (_sunshineConfigurationBusy ||
             !_sunshineConfigurationLoaded ||
-            _sunshineOverview?.HasActiveStreams == true)
+            _sunshineOverview?.ActiveStreamCount != 0)
         {
-            SunshineConfigurationStatusText.Text = _sunshineOverview?.HasActiveStreams == true
-                ? "A client is streaming now. End the stream before saving Sunshine settings."
-                : "Load the complete configuration before saving it.";
+            SunshineConfigurationStatusText.Text = _sunshineOverview?.ActiveStreamCount switch
+            {
+                > 0 => "A client is streaming now. End the stream before saving Sunshine settings.",
+                0 => "Load the complete configuration before saving it.",
+                _ => WaitingForSessionState()
+            };
             SunshineConfigurationStatusText.Foreground = ResourceBrush("WarningBrush");
             return;
         }
