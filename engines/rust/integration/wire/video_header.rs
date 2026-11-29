@@ -43,13 +43,14 @@ pub extern "C" fn pl_write_header(
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pl_read_header(
-    ptr: *const u8,
-    len: u32,
-    version: &[i32; 4],
-    out: &mut FrameHeader,
-) -> bool {
+const HAS_KIND: u8 = 1;
+const HAS_LATENCY: u8 = 2;
+const HAS_TAIL: u8 = 4;
+const COMPLETE: u8 = 8;
+
+// A partial packet may carry valid fields even when the declared header extends
+// past its end. The receiver chooses the appropriate recovery behavior.
+unsafe fn inspect(ptr: *const u8, len: u32, version: &[i32; 4]) -> (FrameHeader, u8) {
     let v = (version[0], version[1], version[2]);
     let data = if len == 0 || ptr.is_null() {
         &[][..]
@@ -84,23 +85,58 @@ pub unsafe extern "C" fn pl_read_header(
     } else {
         0
     };
-    if data.len() < size {
+    let field = |i| data.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let kind = data.get(3).copied().filter(|_| v >= (7, 1, 350));
+    let latency = field(1).filter(|_| version[3] < 0);
+    let tail = field(4);
+    let mut flags = 0;
+    if kind.is_some() {
+        flags |= HAS_KIND;
+    }
+    if latency.is_some() {
+        flags |= HAS_LATENCY;
+    }
+    if tail.is_some() {
+        flags |= HAS_TAIL;
+    }
+    if data.len() >= size {
+        flags |= COMPLETE;
+    }
+    (
+        FrameHeader {
+            size: size as u8,
+            kind: kind.unwrap_or(0),
+            latency: latency.unwrap_or(0),
+            tail: tail.unwrap_or(0),
+        },
+        flags,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_inspect_header(
+    ptr: *const u8,
+    len: u32,
+    version: &[i32; 4],
+    out: &mut FrameHeader,
+) -> u8 {
+    let (header, flags) = inspect(ptr, len, version);
+    *out = header;
+    flags
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_read_header(
+    ptr: *const u8,
+    len: u32,
+    version: &[i32; 4],
+    out: &mut FrameHeader,
+) -> bool {
+    let (header, flags) = inspect(ptr, len, version);
+    if flags & COMPLETE == 0 {
         return false;
     }
-    *out = FrameHeader {
-        size: size as u8,
-        kind: if v >= (7, 1, 350) { data[3] } else { 0 },
-        latency: if version[3] < 0 && data.len() >= 3 {
-            u16::from_le_bytes([data[1], data[2]])
-        } else {
-            0
-        },
-        tail: if data.len() >= 6 {
-            u16::from_le_bytes([data[4], data[5]])
-        } else {
-            0
-        },
-    };
+    *out = header;
     true
 }
 #[cfg(test)]

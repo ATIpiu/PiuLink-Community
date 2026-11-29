@@ -1,3 +1,5 @@
+#[path = "../wire/video_header.rs"]
+mod video_header;
 #[path = "../wire/annexb.rs"]
 mod annexb;
 #[path = "../wire/byte_buffer.rs"]

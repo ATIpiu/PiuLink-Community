@@ -112,10 +112,35 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
 """ + text[end:]
 
 
+def video_payload(text, platform):
+    text = convert_payload(text, harmony=platform == "harmony")
+    text = once(text, "        // Parse the frame type from the header", """        PlFrameHeader header;
+        uint8_t fields = pl_inspect_header((const uint8_t*)currentPos.data + currentPos.offset,
+                                          currentPos.length, AppVersionQuad, &header);""")
+    text = once(text, "APP_VERSION_AT_LEAST(7, 1, 350) && currentPos.length >= 4",
+                "fields & PL_HEADER_KIND")
+    text = text.replace("currentPos.data[currentPos.offset + 3]", "header.kind")
+    start = text.index("        // Sunshine can provide host processing latency")
+    end = text.index("        // We only parse H.264 and HEVC", start)
+    text = text[:start] + """        if (fields & PL_HEADER_LATENCY)
+            frameHostProcessingLatency = header.latency;
+        if ((fields & PL_HEADER_TAIL) && !(NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265)))
+            lastPacketPayloadLength = header.tail;
+        frameHeaderSize = header.size;
+        LC_ASSERT_VT(fields & PL_HEADER_COMPLETE);
+        if (fields & PL_HEADER_COMPLETE) {
+            currentPos.offset += frameHeaderSize;
+            currentPos.length -= frameHeaderSize;
+        }
+
+""" + text[end:]
+    return '#include "piulink_frame_header.h"\n' + text
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
-    replacements["VideoDepacketizer.c"] = lambda text: convert_payload(text, harmony=platform == "harmony")
+    replacements["VideoDepacketizer.c"] = lambda text: video_payload(text, platform)
     # This fork marks duplicate RTSP fields and compares names case-insensitively.
     if platform != "harmony":
         replacements["RtspParser.c"] = parser
@@ -134,6 +159,7 @@ def integrate(src, platform):
     for path, value in updates:
         path.write_text(value)
     shutil.copy2(here / "piulink_portable.h", src)
+    shutil.copy2(here / "piulink_frame_header.h", src)
     if platform != "harmony":
         shutil.copy2(here.parent / "wire/rtsp_adapter.h", src / "piulink_rtsp.h")
 

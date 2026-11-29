@@ -11,7 +11,7 @@ The portable receiver now uses the same Rust Annex B parser for H.264 and HEVC a
 | Receiver | Build entry | Evidence for this change | Open verification |
 | --- | --- | --- | --- |
 | Windows | `apps/windows-client/engine/Build-Engine.ps1`, qmake and `portable/qt.py` | Built staged Qt EXE. Isolated candidate Host and receiver paired, listed Desktop and streamed H.264 and HEVC over loopback on the Windows GPU. Both runs logged the first Rust reference slice and audio packet. The SDL player on the second monitor reproduced three changes of the source patch on the primary display. | WAN and concurrent sessions |
-| Linux | `apps/linux-client/build-engine.py`, qmake and `portable/qt.py` | 12,000 differential packets passed on physical x86-64 Linux with the Linux pin. | New packaged receiver and real display playback |
+| Linux | `apps/linux-client/build-engine.py`, qmake and `portable/qt.py` | 12,000 differential packets passed on physical x86-64 Linux with the Linux pin. In an Ubuntu 26.04 Xvfb test, the Qt receiver reproduced three source colors twice. Its HEVC request negotiated AVC, confirmed by the receiver. | HEVC negotiation and physical display playback |
 | macOS | `apps/macos-client/installers/Build-Mac.ps1` and `build-engine.py` on macOS | Two Apple Rust archives built. The fixed Qt revision's C parser matched 12,000 differential packets on Windows. The Mac build embeds the universal helper and checks its symbols per architecture. | Xcode/Qt final link, packaged application and device playback |
 | iOS | `apps/ios-client/prepare.py` and `portable/apple.py` | Three target archives built. 12,000 differential packets matched the pinned C parser on Windows. | Xcode final link, iPhone playback. The shared Xcode project's tvOS target still uses its C fallback. |
 | HarmonyOS | `apps/harmony-client/prepare.sh` and `rust-core.cmake` | Three OHOS Rust targets built. ARM64 and x86-64 full native shared libraries linked using the SDK and included the new depacketizer. 24,000 packets matched with the HEVC metadata capability both enabled and disabled. | New HAP, device rendering and HDR output |
@@ -34,6 +34,12 @@ cargo test --locked --manifest-path engines/rust/integration/wire/Cargo.toml
 ```
 
 Each target compares the leading offset, IDR decision, fragment offsets and ends, reference ownership and next-prefix behavior. The corpus covers three- and four-byte start codes, truncated prefixes and two consecutive prefix SEIs before VPS/SPS/PPS. Some platforms pin identical code and run identical inputs.
+
+## Versioned video frame headers
+
+The portable receiver reads the frame type, actual header size, host latency and final packet length in Rust. Legacy clients can use the fields already present in a partial header. The strict Android ABI continues to reject a truncated header and preserves the caller's output on failure. Pyrowave keeps its separate dispatch.
+
+Generate a C comparison with `engines/rust/tests/frame_header_reference.py` and each target's original `VideoDepacketizer.c`. Link the generated comparison against `wire/video_header.rs` compiled as a cdylib, with `integration/portable` on the C include path. Each of the five pinned receiver inputs matched 44,928 cases, including versions either side of every length change. M367FC also ran the 44,928-case ARM64 comparison. The Windows receiver subsequently decoded the four measured source markers in both AVC and HEVC while paired to the Rust FEC sender.
 
 ## Remaining ownership
 

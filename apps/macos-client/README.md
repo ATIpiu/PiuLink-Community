@@ -7,7 +7,7 @@
 ## 使用
 
 1. macOS 12 或更新版本。选择 `osx-arm64`（Apple Silicon）或 `osx-x64`（Intel）包。
-2. 从 [Moonlight 官方网站](https://moonlight-stream.org/) 安装 Moonlight.app 到 `/Applications`。此预览包不内置 Moonlight；PiuLink 使用它的命令行接口启动串流。可在“串流引擎”中填写其他可执行文件路径，或设置 `PIULINK_MOONLIGHT_PATH`。
+2. 在 Mac 上打包的客户端使用包内的 `Contents/Helpers/PiuLinkStream.app`。Windows 交叉构建的启动器需要另行配置串流引擎。可在“串流引擎”中填写其他可执行文件路径，或设置 `PIULINK_MOONLIGHT_PATH`。
 3. 解压，将 PiuLink.app 放到“应用程序”。在「管理主机」粘贴 Host 复制的直连邀请链接，也可填写局域网 IP 或 Tailscale 地址。手动输入地址时可指定 Sunshine HTTP 端口，默认 47989。
 4. 点击首次配对，将显示的四位码输入 Host 的配对页面。之后刷新应用、选择应用并连接。
 
