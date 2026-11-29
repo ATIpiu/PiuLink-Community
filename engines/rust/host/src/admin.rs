@@ -274,7 +274,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             }
             Some("/api/config") => (
                 200,
-                json!({"encoder":"software","capture":"ddx","port":host.port,"sunshine_name":host.name}),
+                json!({"encoder":"software","capture":host.catalog.capture_method()?.unwrap_or_default(),"port":host.port,"sunshine_name":host.name}),
             ),
             Some("/api/apps") => match host.catalog.management() {
                 Ok(value) => (200, value),

@@ -1,0 +1,314 @@
+use crate::colorspace::Colorspace;
+use anyhow::{ensure, Context, Result};
+use std::io::Write;
+use windows::core::{s, PCSTR};
+use windows::Win32::Graphics::{
+    Direct3D::{Fxc::D3DCompile, ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST},
+    Direct3D11::*,
+    Dxgi::Common::*,
+};
+
+#[repr(C)]
+struct Constants {
+    colors: [f32; 16],
+    offset: [f32; 2],
+    rotation: u32,
+    white: f32,
+}
+
+fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+    let text = include_bytes!("convert.hlsl");
+    let mut blob = None;
+    let mut errors = None;
+    unsafe {
+        if let Err(e) = D3DCompile(
+            text.as_ptr().cast(),
+            text.len(),
+            PCSTR::null(),
+            None,
+            None,
+            entry,
+            target,
+            0,
+            0,
+            &mut blob,
+            Some(&mut errors),
+        ) {
+            if let Some(errors) = errors {
+                eprintln!(
+                    "{}",
+                    String::from_utf8_lossy(std::slice::from_raw_parts(
+                        errors.GetBufferPointer().cast(),
+                        errors.GetBufferSize()
+                    ))
+                );
+            }
+            return Err(e.into());
+        }
+    }
+    blob.context("compiling SDR conversion shader")
+}
+fn bytecode(blob: &ID3DBlob) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
+}
+fn texture(device: &ID3D11Device, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+    let mut result = None;
+    unsafe { device.CreateTexture2D(desc, None, Some(&mut result)) }?;
+    result.context("creating conversion texture")
+}
+struct Plane {
+    target: ID3D11Texture2D,
+    view: ID3D11RenderTargetView,
+    staging: ID3D11Texture2D,
+    shader: ID3D11PixelShader,
+    viewport: D3D11_VIEWPORT,
+    rows: usize,
+}
+impl Plane {
+    fn new(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        desc: D3D11_TEXTURE2D_DESC,
+        entry: PCSTR,
+        viewport: D3D11_VIEWPORT,
+        black: [f32; 4],
+    ) -> Result<Self> {
+        let target = texture(device, &desc)?;
+        let staging = texture(
+            device,
+            &D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..desc
+            },
+        )?;
+        let mut view = None;
+        let mut shader = None;
+        unsafe {
+            device.CreateRenderTargetView(&target, None, Some(&mut view))?;
+            let view = view.context("creating plane render target")?;
+            ctx.ClearRenderTargetView(&view, &black);
+            device.CreatePixelShader(
+                bytecode(&compile(entry, s!("ps_5_0"))?),
+                None,
+                Some(&mut shader),
+            )?;
+            Ok(Self {
+                target,
+                view,
+                staging,
+                shader: shader.context("creating plane pixel shader")?,
+                viewport,
+                rows: desc.Height as usize,
+            })
+        }
+    }
+    fn write(&self, ctx: &ID3D11DeviceContext, width: usize, dst: &mut impl Write) -> Result<()> {
+        unsafe {
+            let mut m = Default::default();
+            ctx.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let stride = m.RowPitch as usize;
+            let data = std::slice::from_raw_parts(m.pData.cast::<u8>(), stride * self.rows);
+            let result = if stride == width {
+                dst.write_all(data)
+            } else {
+                data.chunks_exact(stride)
+                    .try_for_each(|row| dst.write_all(&row[..width]))
+            };
+            ctx.Unmap(&self.staging, 0);
+            result?;
+        }
+        Ok(())
+    }
+}
+pub struct Converter {
+    ctx: ID3D11DeviceContext,
+    source: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    vertex: ID3D11VertexShader,
+    sampler: ID3D11SamplerState,
+    constants: ID3D11Buffer,
+    planes: [Plane; 2],
+    input_size: (u32, u32),
+    width: usize,
+}
+impl Converter {
+    pub fn new(
+        input: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        csc: i32,
+        white: f32,
+        rotation: u32,
+    ) -> Result<Self> {
+        unsafe {
+            let device = input.GetDevice()?;
+            let ctx = device.GetImmediateContext()?;
+            let mut desc = Default::default();
+            input.GetDesc(&mut desc);
+            ensure!(
+                desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && desc.Width > 0 && desc.Height > 0,
+                "expected scRGB desktop texture"
+            );
+            let input_size = (desc.Width, desc.Height);
+            let source = texture(
+                &device,
+                &D3D11_TEXTURE2D_DESC {
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    ArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Format: desc.Format,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    ..Default::default()
+                },
+            )?;
+            let mut srv = None;
+            device.CreateShaderResourceView(&source, None, Some(&mut srv))?;
+            let (sw, sh) = if rotation % 2 == 0 {
+                input_size
+            } else {
+                (input_size.1, input_size.0)
+            };
+            let k = (width as f32 / sw as f32).min(height as f32 / sh as f32);
+            let (fw, fh) = (sw as f32 * k, sh as f32 * k);
+            let color = Colorspace::from_client(csc, 0, false);
+            let data = Constants {
+                colors: color.vectors(true),
+                offset: [1. / fw, 1. / fh],
+                rotation,
+                white,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: std::ptr::from_ref(&data).cast(),
+                ..Default::default()
+            };
+            let mut constants = None;
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: size_of_val(&data) as u32,
+                    Usage: D3D11_USAGE_IMMUTABLE,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                Some(&init),
+                Some(&mut constants),
+            )?;
+            let mut vertex = None;
+            device.CreateVertexShader(
+                bytecode(&compile(s!("main_vs"), s!("vs_5_0"))?),
+                None,
+                Some(&mut vertex),
+            )?;
+            let mut sampler = None;
+            device.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_WRAP,
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                },
+                Some(&mut sampler),
+            )?;
+            let plane = |div: u32, fmt, entry, black| {
+                let d = div as f32;
+                Plane::new(
+                    &device,
+                    &ctx,
+                    D3D11_TEXTURE2D_DESC {
+                        Width: width / div,
+                        Height: height / div,
+                        Format: fmt,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                        ..Default::default()
+                    },
+                    entry,
+                    D3D11_VIEWPORT {
+                        TopLeftX: (width as f32 - fw) / (2. * d),
+                        TopLeftY: (height as f32 - fh) / (2. * d),
+                        Width: fw / d,
+                        Height: fh / d,
+                        MaxDepth: 1.,
+                        ..Default::default()
+                    },
+                    black,
+                )
+            };
+            let y = plane(
+                1,
+                DXGI_FORMAT_R8_UNORM,
+                s!("luma"),
+                [if color.full_range { 0. } else { 16. / 255. }, 0., 0., 0.],
+            )?;
+            let uv = plane(
+                2,
+                DXGI_FORMAT_R8G8_UNORM,
+                if sw > width || sh > height {
+                    s!("chroma_downscaled")
+                } else {
+                    s!("chroma_native")
+                },
+                [128. / 255., 128. / 255., 0., 0.],
+            )?;
+            Ok(Self {
+                ctx,
+                source,
+                srv: srv.context("creating scRGB view")?,
+                sampler: sampler.context("creating linear sampler")?,
+                vertex: vertex.context("creating desktop vertex shader")?,
+                constants: constants.context("creating color constants")?,
+                planes: [y, uv],
+                input_size,
+                width: width as usize,
+            })
+        }
+    }
+    pub fn write(&self, input: &ID3D11Texture2D, slice: u32, dst: &mut impl Write) -> Result<()> {
+        unsafe {
+            let mut d = Default::default();
+            input.GetDesc(&mut d);
+            ensure!(
+                (d.Width, d.Height) == self.input_size
+                    && d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                    && slice < d.ArraySize,
+                "capture output changed"
+            );
+            let ctx = &self.ctx;
+            ctx.CopySubresourceRegion(&self.source, 0, 0, 0, 0, input, slice * d.MipLevels, None);
+            // DDA draws the hardware pointer on this immediate context between frames.
+            ctx.ClearState();
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.vertex, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.PSSetShaderResources(0, Some(&[Some(self.srv.clone())]));
+            for plane in &self.planes {
+                ctx.OMSetRenderTargets(Some(&[Some(plane.view.clone())]), None);
+                ctx.PSSetShader(&plane.shader, None);
+                ctx.RSSetViewports(Some(&[plane.viewport]));
+                ctx.Draw(3, 0);
+                ctx.CopyResource(&plane.staging, &plane.target);
+            }
+            ctx.ClearState();
+            for plane in &self.planes {
+                plane.write(ctx, self.width, dst)?;
+            }
+        }
+        Ok(())
+    }
+}

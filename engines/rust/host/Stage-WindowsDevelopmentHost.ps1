@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$RustHost,
     [string]$RustService,
+    [string]$RustDesktopCapture,
     [Parameter(Mandatory)][string]$Ffmpeg,
     [Parameter(Mandatory)][string]$Dumpbin,
     [Parameter(Mandatory)][string]$Destination
@@ -12,6 +13,8 @@ $dump = (Resolve-Path -LiteralPath $Dumpbin).Path
 if (Test-Path -LiteralPath $Destination) { throw 'Select a new staging directory.' }
 $codecDir = New-Item -ItemType Directory -Path (Join-Path $Destination 'codecs')
 Copy-Item -LiteralPath $RustHost -Destination (Join-Path $Destination 'piulink-stream-host.exe')
+if (!$RustDesktopCapture) { $RustDesktopCapture = Join-Path (Split-Path (Resolve-Path $RustHost)) 'piulink-dxgi-sdr.exe' }
+Copy-Item -LiteralPath $RustDesktopCapture -Destination $codecDir.FullName
 if ($RustService) {
     Copy-Item -LiteralPath $RustService -Destination (Join-Path $Destination 'piulink-stream-service.exe')
 }

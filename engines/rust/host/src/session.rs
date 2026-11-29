@@ -93,6 +93,7 @@ impl Sessions {
         q: &Query,
         peer: IpAddr,
         output: Option<String>,
+        capture: Option<&str>,
     ) -> Result<Option<Launch>> {
         ensure!(
             q.get("corever")
@@ -106,6 +107,7 @@ impl Sessions {
             (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&key_id),
             "invalid key ID"
         );
+        ensure!(matches!(capture, None | Some("wgc" | "ddx")), "unsupported Windows capture method");
         media::encoder_path()?;
         let mut key = Zeroizing::new([0; 16]);
         hex::decode_to_slice(q.get("rikey").context("missing session key")?, &mut key[..])?;
@@ -140,6 +142,7 @@ impl Sessions {
         let port = listener.local_addr()?.port();
         let mut transport = Transport::new(self.bind, Some(self.base))?;
         transport.output = output;
+        transport.capture = capture.map(str::to_owned);
         let local_playback = playback_mode(
             q.get("localaudioplaymode").map(String::as_str),
             launch.is_none().then_some(registry.local_playback),
@@ -300,6 +303,7 @@ impl Sessions {
 }
 
 struct Transport {
+    capture: Option<String>,
     audio_route: Option<Route>,
     surround: Option<crate::stream_budget::AudioLayout>,
     requested_mode: Option<String>,
@@ -315,6 +319,7 @@ impl Transport {
     fn new(bind: IpAddr, base: Option<u16>) -> Result<Self> {
         let bind = |offset| UdpSocket::bind((bind, base.map_or(0, |p| p + offset)));
         Ok(Self {
+            capture: None,
             audio_route: None,
             requested_mode: None,
             surround: None,
@@ -478,6 +483,7 @@ impl Transport {
                     key,
                     mode.unwrap(),
                     self.output.as_deref(),
+                    self.capture.as_deref(),
                     stop,
                 );
             }

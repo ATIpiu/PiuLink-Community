@@ -128,16 +128,69 @@ pub fn encoder_path() -> Result<PathBuf> {
 enum DesktopSource {
     GraphicsCapture(String),
     Duplication(String),
+    ScRgb { index: u32, monitor: usize },
     // The GDI desktop uses physical coordinates relative to the primary monitor.
     // It supplies an SDR image even when DWM composites this output in scRGB.
     Gdi([u16; 32]),
 }
 
 impl DesktopSource {
-    fn input(&self, command: &mut Command, mode: Mode) -> Result<()> {
+    fn input(
+        &self,
+        command: &mut Command,
+        mode: Mode,
+        executable: &std::path::Path,
+        metadata: &crate::colorspace::CodecColor,
+    ) -> Result<Option<DesktopWorker>> {
+        use std::os::windows::process::CommandExt;
+        command.stdin(Stdio::null());
         match self {
             Self::GraphicsCapture(filter) | Self::Duplication(filter) => {
                 command.args(["-f", "lavfi", "-i", filter]);
+            }
+            Self::ScRgb { index, monitor } => {
+                let mut worker = DesktopWorker(
+                    Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"))
+                        .args([
+                            index.to_string(),
+                            mode.width.to_string(),
+                            mode.height.to_string(),
+                            mode.rate.to_string(),
+                            mode.csc.to_string(),
+                            monitor.to_string(),
+                        ])
+                        .creation_flags(0x08000000)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .context("starting GPU desktop conversion")?,
+                );
+                command.stdin(Stdio::from(
+                    worker.0.stdout.take().context("missing NV12 pipe")?,
+                ));
+                // Raw NV12 has no frame metadata. NVENC can copy unspecified
+                // primaries and transfer from these frames into the AV1 header.
+                command.args([
+                    "-f",
+                    "rawvideo",
+                    "-pixel_format",
+                    "nv12",
+                    "-video_size",
+                    &format!("{}x{}", mode.width, mode.height),
+                    "-framerate",
+                    &mode.rate.to_string(),
+                    "-color_range",
+                    &metadata.range.to_string(),
+                    "-colorspace",
+                    &metadata.matrix.to_string(),
+                    "-color_primaries",
+                    &metadata.primaries.to_string(),
+                    "-color_trc",
+                    &metadata.transfer.to_string(),
+                    "-i",
+                    "pipe:0",
+                ]);
+                return Ok(Some(worker));
             }
             Self::Gdi(name) => {
                 let display =
@@ -160,12 +213,21 @@ impl DesktopSource {
                 ]);
             }
         }
-        Ok(())
+        Ok(None)
+    }
+}
+
+struct DesktopWorker(Child);
+impl Drop for DesktopWorker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
 struct Capture {
     child: Child,
+    _desktop: Option<DesktopWorker>,
     source: DesktopSource,
     hardware: bool,
     first: Option<EncodedFrame>,
@@ -186,7 +248,7 @@ impl Capture {
         Some(origin.checked_add(pts.checked_sub(first)?)?.min(now))
     }
 
-    fn start(m: Mode, output: Option<&str>) -> Result<Self> {
+    fn start(m: Mode, output: Option<&str>, capture: Option<&str>) -> Result<Self> {
         let index = output
             .map(crate::display::output_index)
             .transpose()?
@@ -203,47 +265,60 @@ impl Capture {
             "gfxcapture=hmonitor={}:max_framerate={}:width={}:height={}:resize_mode=scale_aspect:output_fmt=bgra",
             desc.Monitor.0 as usize, m.rate, m.width, m.height
         ));
-        // Desktop Duplication in BGRA clips boosted scRGB whites before an encoder
-        // can recover them. Use the SDR desktop rendition on HDR or unknown outputs.
         let space = output
             .cast::<IDXGIOutput6>()
-            .and_then(|output6| unsafe { output6.GetDesc1() })
+            .and_then(|o| unsafe { o.GetDesc1() })
             .ok()
             .map(|d| d.ColorSpace);
-        let fallback = match space {
-            Some(space) if space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => {
-                DesktopSource::Duplication(format!(
-                    "ddagrab=output_idx={index}:framerate={}:output_fmt=bgra",
-                    m.rate
-                ))
+        let duplication = match space {
+            Some(space) if space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => {
+                DesktopSource::ScRgb {
+                    index,
+                    monitor: desc.Monitor.0 as usize,
+                }
             }
-            _ => DesktopSource::Gdi(desc.DeviceName),
+            _ => DesktopSource::Duplication(format!(
+                "ddagrab=output_idx={index}:framerate={}:output_fmt=bgra",
+                m.rate
+            )),
         };
-        Self::try_sources(m, &encoder_path()?, &primary, &fallback)
+        let gdi = DesktopSource::Gdi(desc.DeviceName);
+        let automatic = [&primary, &duplication, &gdi];
+        let unknown = [&primary, &gdi];
+        let sources = match capture {
+            None | Some("") if space.is_none() => &unknown[..],
+            None | Some("") => &automatic[..],
+            Some("ddx") => &automatic[1..2],
+            Some("wgc") => &automatic[..1],
+            Some(other) => anyhow::bail!("unsupported Windows capture setting: {other}"),
+        };
+        Self::try_sources(m, &encoder_path()?, sources)
     }
 
     fn try_sources(
         m: Mode,
         executable: &std::path::Path,
-        primary: &DesktopSource,
-        fallback: &DesktopSource,
+        sources: &[&DesktopSource],
     ) -> Result<Self> {
-        for (capture_source, hardware) in [
-            (primary, true),
-            (primary, false),
-            (fallback, true),
-            (fallback, false),
-        ] {
-            if m.codec == Codec::Av1 && !hardware {
-                continue;
-            }
-            let mut capture = Self::spawn(m, executable, capture_source, hardware)?;
-            match capture.frames.recv_timeout(Duration::from_secs(3)) {
-                Ok(frame) => {
-                    capture.first = Some(frame);
-                    return Ok(capture);
+        for &capture_source in sources {
+            for hardware in [true, false] {
+                if m.codec == Codec::Av1 && !hardware {
+                    continue;
                 }
-                Err(_) => continue,
+                let mut capture = match Self::spawn(m, executable, capture_source, hardware) {
+                    Ok(capture) => capture,
+                    Err(error) => {
+                        eprintln!("Starting desktop encoder: {error}");
+                        continue;
+                    }
+                };
+                match capture.frames.recv_timeout(Duration::from_secs(3)) {
+                    Ok(frame) => {
+                        capture.first = Some(frame);
+                        return Ok(capture);
+                    }
+                    Err(_) => continue,
+                }
             }
         }
         anyhow::bail!(
@@ -269,7 +344,7 @@ impl Capture {
         };
         let mut command = Command::new(executable);
         command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        source.input(&mut command, m)?;
+        let desktop = source.input(&mut command, m, executable, &metadata)?;
         command.args([
             "-an",
             "-fps_mode",
@@ -277,7 +352,9 @@ impl Capture {
             "-enc_time_base",
             "1:90000",
         ]);
-        if !matches!(source, DesktopSource::GraphicsCapture(_)) || !hardware || m.csc != 2 {
+        if !matches!(source, DesktopSource::ScRgb { .. })
+            && (!matches!(source, DesktopSource::GraphicsCapture(_)) || !hardware || m.csc != 2)
+        {
             let download = match source {
                 DesktopSource::Gdi(_) => "",
                 _ => "hwdownload,format=bgra,",
@@ -368,7 +445,6 @@ impl Capture {
                 "data",
                 "pipe:1",
             ])
-            .stdin(Stdio::null())
             .stderr(Stdio::piped())
             .stdout(Stdio::piped());
         #[cfg(windows)]
@@ -404,6 +480,7 @@ impl Capture {
         });
         Ok(Self {
             child,
+            _desktop: desktop,
             source: source.to_owned(),
             hardware,
             frames,
@@ -647,6 +724,7 @@ pub fn stream(
     key: &[u8; 16],
     mode: Mode,
     output: Option<&str>,
+    capture_method: Option<&str>,
     stop: &AtomicBool,
 ) -> Result<()> {
     video.set_nonblocking(true)?;
@@ -717,7 +795,7 @@ pub fn stream(
         }
         if let (Some(_), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
-                capture = Some(Capture::start(mode, output)?);
+                capture = Some(Capture::start(mode, output, capture_method)?);
                 if let Some(route) = audio_route.take() {
                     sound = crate::audio::Worker::start(
                         audio_socket.take().context("missing audio socket")?,
@@ -757,6 +835,15 @@ pub fn stream(
                     received_frame = Instant::now();
                     continue;
                 }
+                Err(mpsc::TryRecvError::Disconnected)
+                    if matches!(capture.source, DesktopSource::ScRgb { .. }) =>
+                {
+                    ensure!(
+                        received_frame.elapsed() < Duration::from_secs(8),
+                        "GPU desktop capture did not recover"
+                    );
+                    refresh.request(mode, capture);
+                }
                 Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("capture/encoder stopped"),
                 Err(mpsc::TryRecvError::Empty) => {
                     // WGC may emit nothing on a completely stationary desktop.
@@ -783,6 +870,49 @@ mod tests {
     use super::*;
     const SDP: &str = "a=x-nv-audio.surround.channelMask:3\r\na=x-nv-audio.surround.AudioQuality:0\r\na=x-nv-video[0].maxNumReferenceFrames:1\r\na=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:8000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
     #[test]
+    #[ignore = "requires an HDR desktop on output 0, NVENC AV1 and the installed capture helper"]
+    fn native_av1_sequence_header_carries_negotiated_sdr_colors() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("desktop.obu");
+        for csc in 0..4 {
+            let sdp = SDP
+                .replace("encoderCscMode:3", &format!("encoderCscMode:{csc}"))
+                .replace("Format:0", "Format:2");
+            let mode = Mode::from_sdp(&sdp, None, None).unwrap();
+            let mut capture = Capture::start(mode, None, Some("ddx")).unwrap();
+            assert!(matches!(capture.source, DesktopSource::ScRgb { .. }));
+            let frame = capture.first.take().unwrap();
+            drop(capture);
+            std::fs::write(&sample, frame.data).unwrap();
+            let result = Command::new(encoder_path().unwrap())
+                .args(["-hide_banner", "-f", "obu", "-i"])
+                .arg(&sample)
+                .args(["-c:v", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            let log = String::from_utf8_lossy(&result.stderr);
+            let standard = if csc < 2 { 6 } else { 1 };
+            for (field, value) in [
+                ("color_primaries", standard),
+                ("transfer_characteristics", standard),
+                ("matrix_coefficients", standard),
+                ("color_range", csc & 1),
+            ] {
+                let values: Vec<_> = log
+                    .lines()
+                    .filter(|l| l.split_whitespace().any(|s| s == field))
+                    .map(|l| l.split_whitespace().last().unwrap())
+                    .collect();
+                assert!(
+                    !values.is_empty() && values.iter().all(|&v| v == value.to_string()),
+                    "CSC {csc}: {field} = {values:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires an interactive Windows desktop and the bundled FFmpeg"]
     fn refresh_starts_a_decodable_gop_on_the_selected_desktop() {
         let mode = Mode::from_sdp(
@@ -791,7 +921,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut capture = Capture::start(mode, None).unwrap();
+        let mut capture = Capture::start(mode, None, None).unwrap();
         assert!(capture.first.take().unwrap().key);
         let old_pid = capture.child.id();
         let mut refresh = Refresh::default();
@@ -884,8 +1014,10 @@ mod tests {
         let mut capture = Capture::try_sources(
             mode,
             &exe,
-            &DesktopSource::GraphicsCapture("unavailable_capture_filter".into()),
-            &DesktopSource::Gdi(output.DeviceName),
+            &[
+                &DesktopSource::GraphicsCapture("unavailable_capture_filter".into()),
+                &DesktopSource::Gdi(output.DeviceName),
+            ],
         )
         .unwrap();
         assert!(matches!(capture.source, DesktopSource::Gdi(_)) && capture.hardware);

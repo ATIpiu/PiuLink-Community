@@ -176,6 +176,14 @@ impl Catalog {
         })
     }
 
+    pub fn capture_method(&self) -> Result<Option<String>> {
+        match fs::read_to_string(self.path.with_file_name("sunshine.conf")) {
+            Ok(settings) => Ok(crate::engine_config::option(&settings, "capture")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn management(&self) -> Result<Value> {
         normalise_settings(serde_json::from_slice(&fs::read(&self.path)?)?)
     }

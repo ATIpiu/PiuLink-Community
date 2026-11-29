@@ -196,8 +196,9 @@ impl Host {
                 let client = owner.context("unpaired launch")?;
                 let resume = path == "/resume";
                 let start = |output| {
+                    let capture = self.catalog.capture_method()?;
                     if resume {
-                        return self.sessions.launch(client, None, &q, ip, output);
+                        return self.sessions.launch(client, None, &q, ip, output, capture.as_deref());
                     }
                     let id = q
                         .get("appid")
@@ -217,7 +218,7 @@ impl Host {
                                 .flatten()
                         })
                         .context("unknown application")?;
-                    self.sessions.launch(client, Some(app), &q, ip, output)
+                    self.sessions.launch(client, Some(app), &q, ip, output, capture.as_deref())
                 };
                 let result = match &self.gate {
                     Some(gate) => {
