@@ -6,9 +6,9 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 [观看短片（1:03）](https://atipiu.github.io/PiuLink-Community/#film) · [前往官网下载](https://atipiu.github.io/PiuLink-Community/#downloads)
 
-## PiuLink Rust 全新主线
+## Windows 开发分支
 
-PiuLink Rust 是完全全新的开发版本。自本次发布起，后续优化、修复和功能迭代统一基于新的 main。旧版 fork、旧版 commit 和基于旧主线的 PR 均不接受合并。希望继续贡献的开发者，请从新的 main 创建新的 fork 或分支，重新实现所需改动并提交新的 PR。
+Windows 整合版在 `main` 上使用基于 Sunshine 的串流引擎，并保留已集成的 Rust 组件。独立 Windows Rust 主机在 [codex/windows-rust-standalone](https://github.com/ATIpiu/PiuLink-Community/tree/codex/windows-rust-standalone) 分支继续开发。
 
 [本次大版本说明](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) · [Rust 串流核心](engines/rust/) · [贡献说明](CONTRIBUTING.md) · [旧主线存档](https://github.com/ATIpiu/PiuLink-Community/tree/history/pre-rust-main-20261127)
 

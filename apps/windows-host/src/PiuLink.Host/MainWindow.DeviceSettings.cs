@@ -27,7 +27,7 @@ public partial class MainWindow
         const double labelColumnWidth = 88;
         static Grid Field(string caption, FrameworkElement content)
         {
-            var row = new Grid { Margin = new Thickness(0, 5, 0, 5) };
+            var row = new Grid { Margin = new Thickness(0, 8, 0, 8) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(labelColumnWidth) });
             row.ColumnDefinitions.Add(new ColumnDefinition());
             var label = new TextBlock { Text = caption, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0), TextWrapping = TextWrapping.Wrap };
@@ -205,7 +205,7 @@ public partial class MainWindow
         }
         Grid.SetColumn(reveal, 1);
         Grid.SetColumn(save, 2);
-        reveal.Margin = save.Margin = new Thickness(4, 0, 0, 0);
+        reveal.Margin = save.Margin = new Thickness(8, 0, 0, 0);
         passwordControls.Children.Add(password);
         passwordControls.Children.Add(plain);
         passwordControls.Children.Add(reveal);

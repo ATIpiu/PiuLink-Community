@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$InstallerPath, [switch]$LayoutOnly, [switch]$UseThisComputersMicrophone, [switch]$PublicPreview, [switch]$WithPreviewMicrophone, [switch]$RequireCli)
+param([Parameter(Mandatory)][string]$InstallerPath, [switch]$LayoutOnly, [switch]$UseThisComputersMicrophone, [switch]$PublicPreview, [switch]$WithPreviewMicrophone, [switch]$RequireCli, [switch]$RequireEngineRuntime)
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path -LiteralPath $InstallerPath).Path
 $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -37,6 +37,20 @@ $files = @()
 while ($record = $view.Fetch()) { $files += ($record.StringData(1) -split '\|')[-1] }
 $view.Close()
 $requiredFiles = @('PiuLink.Engine.exe', 'PiuLink.Engine.Service.exe', 'dxgi-info.exe', 'piulink-engine.json', 'PiuLink.ShareTarget.exe', 'PiuLink.Share.msix', 'Register-ShareTarget.ps1')
+if ($RequireEngineRuntime) {
+    $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
+    $view.Execute()
+    $locations = @{}
+    while ($record = $view.Fetch()) {
+        $name = ($record.StringData(1) -split '\|')[-1]
+        $locations[$name] = @($locations[$name]) + $record.StringData(2)
+    }
+    $view.Close()
+    $engineDirectory = $locations['PiuLink.Engine.exe'][-1]
+    foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
+        if ($engineDirectory -notin @($locations[$dll])) { throw "Missing engine-local runtime: $dll" }
+    }
+}
 if ($RequireCli) { $requiredFiles += @('piulink-host.exe', 'piulink-host.dll', 'piulink-host.deps.json', 'piulink-host.runtimeconfig.json') }
 if ($driverFree -and ($LayoutOnly -or ($files -match '\.(sys|cat|inf)$'))) {
     throw 'A driver-free installer must not contain drivers or use the layout-only mode.'

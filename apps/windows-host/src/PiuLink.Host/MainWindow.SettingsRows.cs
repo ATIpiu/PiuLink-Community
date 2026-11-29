@@ -42,7 +42,7 @@ public partial class MainWindow
 
     private static FrameworkElement Row(string title, FrameworkElement value, params FrameworkElement[] details)
     {
-        var grid = new Grid { MinHeight = 40, Margin = new Thickness(0, 4, 0, 4) };
+        var grid = new Grid { MinHeight = 40, Margin = new Thickness(0, 7, 0, 7) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
         var labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 2, 14, 2) };
@@ -187,10 +187,10 @@ public partial class MainWindow
         var heading = new TextBlock { Text = "连接邀请", FontSize = 16, FontWeight = FontWeights.SemiBold };
         var invite = Inline(InviteButton);
         invite.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
-        invite.Margin = new Thickness(0, 12, 0, 0);
+        invite.Margin = new Thickness(0, 16, 0, 0);
         var status = Inline(InviteStatus);
         status.Margin = new Thickness(0, 8, 0, 0);
-        var qr = new Button { Content = "显示邀请二维码", HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0) };
+        var qr = new Button { Content = "显示邀请二维码", HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Margin = new Thickness(0, 10, 0, 0) };
         qr.Click += ShowInviteQr;
         _guideInviteTarget.Child = Stack(heading, status, invite, qr, Inline(InviteLinkFallback));
         var invitation = new Border { Child = _guideInviteTarget };

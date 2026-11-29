@@ -81,7 +81,7 @@
       </Style>
       <Style x:Key="PreferenceRow" TargetType="HeaderedContentControl">
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="HeaderedContentControl">
-          <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0" Padding="1,8" MinHeight="56">
+          <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0" Padding="1,11" MinHeight="62">
             <Grid>
               <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <art:SettingLabel Title="{TemplateBinding Header}" Explanation="{TemplateBinding Tag}" Margin="0,0,10,0" VerticalAlignment="Center"/>
@@ -161,16 +161,16 @@
                 <Label Target="{Binding ElementName=ConnectAddress}" Padding="0">
                   <TextBlock Text="连接其他电脑" Foreground="White" FontSize="26" FontWeight="SemiBold"/>
                 </Label>
-                <Grid Margin="0,18,0,14">
+                <Grid Margin="0,20,0,16">
                   <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <TextBox x:Name="ConnectAddress" MinWidth="0" Height="44" VerticalContentAlignment="Center" Padding="13,4"
+                  <TextBox x:Name="ConnectAddress" MinWidth="0" MinHeight="40" Height="40" VerticalContentAlignment="Center" Padding="13,4"
                            AutomationProperties.Name="对方的邀请链接或电脑地址" KeyDown="Address_KeyDown"/>
                   <TextBlock Text="邀请链接或电脑地址" Margin="14,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource SubtleBrush}">
                     <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers>
                       <DataTrigger Binding="{Binding Text, ElementName=ConnectAddress}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger>
                     </Style.Triggers></Style></TextBlock.Style>
                   </TextBlock>
-                  <Button x:Name="RemoteButton" Grid.Column="1" Content="连接" MinWidth="80" Height="44" VerticalAlignment="Center" Margin="8,0,0,0"
+                  <Button x:Name="RemoteButton" Grid.Column="1" Content="连接" MinWidth="76" Height="40" VerticalAlignment="Center" Margin="8,0,0,0"
                           Style="{StaticResource PrimaryButtonStyle}" Click="ConnectHome_Click"/>
                 </Grid>
                 <CheckBox x:Name="HomePrivacy" Content="本次使用隐私屏" Foreground="White"
@@ -215,14 +215,14 @@
               </ItemsControl>
           </StackPanel>
           <Border x:Name="HomeReceiver" Visibility="Collapsed" Background="{DynamicResource RaisedPanelBrush}"
-                  BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="18" Padding="26,20,26,18" Margin="0,22,0,0">
+                  BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="18" Padding="26,22,26,20" Margin="0,28,0,0">
             <StackPanel>
               <DockPanel LastChildFill="True">
                 <Button x:Name="ManageAccessButton" DockPanel.Dock="Right" Content="管理连接权限" Padding="12,6"
                         VerticalAlignment="Center" Click="OpenLocalAccess_Click"/>
                 <TextBlock Text="允许连接本机" FontSize="23" FontWeight="SemiBold" VerticalAlignment="Center"/>
               </DockPanel>
-              <ContentControl x:Name="HomeReceiverBody" HorizontalContentAlignment="Stretch" Margin="0,18,0,18"/>
+              <ContentControl x:Name="HomeReceiverBody" HorizontalContentAlignment="Stretch" Margin="0,20,0,20"/>
               <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,12,0,0">
                 <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource MutedBrush}"><Run FontWeight="SemiBold" Text="反诈骗提醒   "/><Run Text="仅向认识的人分享邀请。远控期间请勿转账或展示验证码。"/></TextBlock>
               </Border>
@@ -235,7 +235,7 @@
               <Button x:Name="GuideOpenAccess" Margin="0,4,0,0" Click="GuideTablet_Click"/>
             </WrapPanel>
           </Expander>
-          <TextBlock Text="我的设备" FontSize="18" FontWeight="SemiBold" Margin="2,25,0,8"/>
+          <TextBlock Text="我的设备" FontSize="18" FontWeight="SemiBold" Margin="2,28,0,12"/>
           <TextBlock x:Name="NoDevicesHint" Text="连接过的电脑会出现在这里。" Foreground="{DynamicResource MutedBrush}"/>
           <ItemsControl ItemsSource="{Binding Hosts}" Margin="0,4,0,0">
             <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></ItemsControl.ItemsPanel>

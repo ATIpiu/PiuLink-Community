@@ -24,7 +24,7 @@ function Read-Product($file, $expectedName) {
 $hostVersion = Read-Product $HostMsi 'PiuLink Host'
 $version = if ($SuiteVersion) { $SuiteVersion } else { $hostVersion }
 $null = Read-Product $ClientMsi 'PiuLink Client'
-& "$PSScriptRoot/../stream-engine/Test-IntegratedInstaller.ps1" -InstallerPath $HostMsi -PublicPreview -RequireCli
+& "$PSScriptRoot/../stream-engine/Test-IntegratedInstaller.ps1" -InstallerPath $HostMsi -PublicPreview -RequireCli -RequireEngineRuntime:($hostVersion -ge [version]'0.2.182')
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $PSScriptRoot "../../artifacts/PiuLink-Windows-$version" }
 $out = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $project = Join-Path $PSScriptRoot 'PiuLink.Windows.wixproj'
