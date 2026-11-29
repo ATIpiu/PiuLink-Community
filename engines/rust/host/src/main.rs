@@ -355,6 +355,7 @@ fn main() -> Result<()> {
             gated,
         )
     };
+    let identity = Identity::open(&profile)?;
     let catalog = app_catalog::Catalog::open(
         &profile,
         env::current_exe()?
@@ -364,7 +365,7 @@ fn main() -> Result<()> {
         installed,
     )?;
     let host = Arc::new(Host {
-        identity: Identity::open(&profile)?,
+        identity,
         sessions: session::Sessions::new(bind, port, catalog.stream_audio)?,
         catalog,
         enrollment: Enrollment::default(),

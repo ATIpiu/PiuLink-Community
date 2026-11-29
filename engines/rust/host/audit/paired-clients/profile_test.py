@@ -92,6 +92,17 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
             status, body = request("client", args.port-5, "/serverinfo?uniqueid=qa", {})
             assert status == 200 and b"<PairStatus>1</PairStatus>" in body
             if args.check_catalog and expected_id is None:
+                # A duplicate process must acquire ownership before importing or creating files.
+                catalog = profile / "apps.json"
+                saved_catalog = catalog.read_bytes()
+                catalog.unlink()
+                try:
+                    duplicate = subprocess.run([host, profile, str(args.port), "DuplicateAudit"],
+                        env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                    assert duplicate.returncode and b"another Rust Host owns this profile" in duplicate.stderr
+                    assert not catalog.exists() and proc.poll() is None
+                finally:
+                    catalog.write_bytes(saved_catalog)
                 script = Path(__file__).resolve().parents[1] / "app-catalog/wire_test.py"
                 runpy.run_path(str(script))["check"](profile, args.port, request, header)
             if lifecycle:
