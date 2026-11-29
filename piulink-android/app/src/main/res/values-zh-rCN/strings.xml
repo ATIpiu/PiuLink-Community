@@ -474,7 +474,7 @@
 \n尝试禁用 HDR 模式、更改流分辨率或更改主机 PC 的显示分辨率。</string>
     <string name="summary_full_range">如果你的设备无法正确显示全范围视频内容，这会导致明暗区域的细节丢失。</string>
     <string name="title_full_range">强制完全动态范围视频 (实验性)</string>
-    <string name="pair_pairing_help">在电脑上打开 PiuLink Host 的配对页面，输入上方 PIN 码。使用独立 Sunshine 的电脑可在其网页中输入。</string>
+    <string name="pair_pairing_help">在电脑首页点「管理连接权限」→「手机显示四位配对码？」。输入上方四位码并配对。独立 Sunshine 主机可在自己的配对页面输入。</string>
     <string name="pcview_menu_eol">NVIDIA GameStream 终止服务</string>
     <string name="perf_overlay_hostprocessinglatency">主机处理延迟最小值/最大值/平均值: %1$.1f/%2$.1f/%3$.1f ms</string>
     <string name="fps_suffix_fps">FPS</string>
@@ -507,8 +507,8 @@
     <string name="summary_show_guide_button">在屏幕手柄上显示 Guide 主页键</string>
     <string name="title_checkbox_keyboard_interceptor">转发系统快捷键</string>
     <string name="summary_checkbox_keyboard_interceptor">把 Alt+Tab、Win、Ctrl+Shift+Esc 等按键发送到电脑。请在系统无障碍设置中开启 PiuLink 键盘拦截服务。</string>
-    <string name="pc_super_screen">超级屏</string>
-    <string name="pc_super_screen_named">打开 %1$s 的超级屏</string>
+    <string name="pc_super_screen">隐私屏</string>
+    <string name="pc_super_screen_named">打开 %1$s 的隐私屏</string>
     <string name="pc_open_desktop">进入桌面</string>
     <string name="pc_open_desktop_named">进入 %1$s 的桌面</string>
     <string name="pc_choose_desktop">请从列表选择要连接的桌面或应用。</string>
@@ -560,4 +560,7 @@
     <string name="update_installing">正在交给系统安装程序…</string>
     <string name="update_done">更新完成。</string>
     <string name="update_incomplete">系统未完成安装。</string>
+    <string name="remote_pinch_title">双指控制电脑滚轮</string>
+    <string name="remote_pinch_summary">在远程鼠标所在位置滚动。</string>
+    <string name="remote_pinch_help">把鼠标移到图表上，再用两指张开或捏合。支持滚轮缩放的图表会放大或缩小。关闭后，双指只缩放这台设备上的画面。</string>
 </resources>

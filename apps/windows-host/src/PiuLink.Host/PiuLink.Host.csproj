@@ -1,8 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF>
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -14,7 +15,7 @@
          Establish DPI awareness in the manifest before WPF creates any HWND. -->
     <NoWarn>$(NoWarn);WFAC010</NoWarn>
     <ApplicationIcon>Assets\PiuLink.ico</ApplicationIcon>
-    <Version>0.2.144</Version>
+    <Version>0.2.178</Version>
     <Authors>Ryan</Authors>
     <Company>ATIPiu Labs</Company>
     <Product>PiuLink Host</Product>
@@ -28,8 +29,9 @@
     <Page Include="..\..\..\..\packages\windows-ui\PiuLinkTheme.xaml" Link="Themes\PiuLinkTheme.xaml" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="QRCoder" Version="1.7.0" />
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
-    <ProjectReference Include="..\PiuLink.Host.Core\PiuLink.Host.Core.csproj" />
+    <ProjectReference Include="..\PiuLink.Host.Core\PiuLink.Host.Core.csproj" GlobalPropertiesToRemove="Version" />
     <Compile Include="../../../../packages/rendezvous/*.cs" Link="Rendezvous/%(Filename)%(Extension)" />
     <!-- Preserve the production endpoint in artifact metadata for the install
          audit required by project memory. The open-source Host has no activation check. -->
@@ -41,7 +43,8 @@
     <Content Include="..\..\installers\licenses\NAudio-MIT.txt" Link="third_party\NAudio\LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Resource Include="Assets\PiuLink.ico" />
     <Resource Include="Assets\PiuLink-256.png" />
-    <Resource Include="../../../../assets/brand/host-lunar-settings-sheet.png" Link="Assets/LunarSettings.png" />
+    <Compile Remove="HostArtwork.cs;HostLayout.cs;SettingsIconSheet.cs" />
+    <ProjectReference Include="../../../../packages/windows-ui/Artwork/PiuLink.Desktop.Artwork.csproj" GlobalPropertiesToRemove="Version" />
   </ItemGroup>
   <PropertyGroup>
     <PiuLinkEngineDirectory Condition="'$(PiuLinkEngineDirectory)' == ''"></PiuLinkEngineDirectory>

@@ -10,12 +10,12 @@ def integrate(native):
         start = code.index("static void " + name + "PingThreadProc(")
         end = code.index("\n}",start) + 2
         code = code[:start] + f"""static bool pingInterrupted(void) {{ return PltIsThreadInterrupted(&udpPingThread); }}
-static void sleepForNextPing(void) {{ PltSleepMsInterruptible(&udpPingThread, 500); }}
+static void sleepForNextPing(uint32_t ms) {{ PltSleepMsInterruptible(&udpPingThread, (int)ms); }}
 static void {name}PingThreadProc(void* context) {{
     LC_SOCKADDR peer;
     memcpy(&peer, &RemoteAddr, sizeof(peer));
     SET_PORT(&peer, {name}PortNumber);
-    pl_media_ping(rtpSocket, &peer, AddrLen, (const uint8_t*){name}PingPayload.payload, pingInterrupted, sleepForNextPing);
+    pl_media_ping_timed(rtpSocket, &peer, AddrLen, (const uint8_t*){name}PingPayload.payload, {str(name == "Video").lower()}, pingInterrupted, sleepForNextPing);
 }}""" + code[end:]
         start = code.index(f"static void {name}ReceiveThreadProc(void* context)")
         end = code.index("\n}",start) + 2

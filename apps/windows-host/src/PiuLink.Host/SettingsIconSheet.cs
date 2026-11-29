@@ -14,7 +14,7 @@ internal static class SettingsIconSheet
         var sheet = new BitmapImage();
         sheet.BeginInit();
         sheet.CacheOption = BitmapCacheOption.OnLoad;
-        sheet.UriSource = new Uri("pack://application:,,,/PiuLink.Host;component/Assets/LunarSettings.png");
+        sheet.UriSource = new Uri("pack://application:,,,/PiuLink.Desktop.Artwork;component/Assets/LunarSettings.png");
         sheet.EndInit();
         sheet.Freeze();
 

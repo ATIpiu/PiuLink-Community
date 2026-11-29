@@ -7,6 +7,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../../../packages/client-core/src/PiuLink.Client.Core/PiuLink.Client.Core.csproj" />
     <ProjectReference Include="..\..\src\PiuLink.Host.Core\PiuLink.Host.Core.csproj" />
   </ItemGroup>
 </Project>

@@ -20,7 +20,11 @@ internal static class Program
     }
     private static void Run(string[] args)
     {
-        var app = new App(); app.InitializeComponent();
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        app.Resources.MergedDictionaries.Add(new ResourceDictionary
+        {
+            Source = new Uri("pack://application:,,,/PiuLink.Client;component/Themes/PiuLinkTheme.xaml")
+        });
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
         string directory = Path.GetFullPath(args.FirstOrDefault() ?? Path.Combine(Path.GetTempPath(), "piulink-ui-" + Guid.NewGuid()));
         Directory.CreateDirectory(directory);
@@ -111,7 +115,7 @@ internal static class Program
         Invoke("BeginDisplayInventoryLoad");
         Check(!Control<ComboBox>("HostDisplayCombo").IsEnabled &&
               !Control<CheckBox>("GatherWindowsCheckBox").IsEnabled &&
-              Control<TextBlock>("DisplayCapabilityHint").Text.Contains("正在读取"),
+              Control<TextBlock>("DisplayCapabilityHint").Text.Contains("正在查找对方的屏幕"),
             "display controls remain unavailable while another Host capability set is loading");
 
         Set("_displayInventory", new HostDisplayInventory(false,
@@ -151,7 +155,7 @@ internal static class Program
         window.WindowStyle = WindowStyle.SingleBorderWindow;
         window.WindowState = WindowState.Maximized;
         Set("_qtMoonlight", new PiuLink.Client.Core.Streaming.MoonlightQtCommandService(Environment.ProcessPath!));
-        Pump((Task)Invoke("StartAppAsync", first with { Address = "https://invalid.invalid" }, "Desktop", 0, false)!);
+        Pump((Task)Invoke("StartAppAsync", first with { Address = "https://invalid.invalid" }, "Desktop", 0, false, false)!);
         Check(window.WindowState == WindowState.Maximized && window.WindowStyle == WindowStyle.SingleBorderWindow,
             "failed stream preparation preserves maximized window and frame");
 
@@ -160,7 +164,24 @@ internal static class Program
         Control<TextBlock>("EngineStatusText").Text = "串流内核已就绪";
         var content = (FrameworkElement)window.Content;
         content.Measure(new Size(964, 710)); content.Arrange(new Rect(0, 0, 964, 710)); content.UpdateLayout();
-        Check(Grid.GetRow(Control<Border>("SettingsCard")) == 1, "narrow window stacks settings below apps");
+        Check(Control<ScrollViewer>("HomePage").Visibility == Visibility.Visible, "narrow window opens on remote control");
+        Set("_appearanceReady", false); // exercise controls without changing the user's appearance preferences
+        Invoke("SelectSettingsTab", "Picture");
+        foreach (var theme in new[] { "Day", "Night" })
+        foreach (var layout in new[] { "A", "B" })
+        {
+            foreach (var (name, value) in new[] { ("LayoutChoice", layout), ("ThemeChoice", theme) })
+            {
+                var combo = Control<ComboBox>(name);
+                combo.SelectedItem = combo.Items.OfType<ComboBoxItem>().Single(i => Equals(i.Tag, value));
+            }
+            var before = (StreamProfile)Invoke("ReadProfile")!;
+            Invoke("ApplyAppearance");
+            content.Measure(new Size(964, 710)); content.Arrange(new Rect(0, 0, 964, 710)); content.UpdateLayout();
+            Check(Control<ListBox>("ResolutionSegments").Visibility == (layout == "B" ? Visibility.Visible : Visibility.Collapsed)
+                  && Control<CheckBox>("MuteOnFocusLossCheckBox").IsEnabled
+                  && Equals(before, Invoke("ReadProfile")), theme + "/" + layout + " preserves media preferences");
+        }
         var more = Control<System.Windows.Controls.Primitives.ToggleButton>("MoreHostActions");
         var extraActions = (WrapPanel)Control<Button>("SshHostButton").Parent;
         Check(extraActions.Visibility == Visibility.Collapsed, "secondary host actions start collapsed");
@@ -178,11 +199,47 @@ internal static class Program
             return null;
         }
         Check(FindLabel(primary)?.Foreground == app.FindResource("OnAccentBrush"),
-            "the rendered primary button label uses the dark foreground on the light button");
+            "the rendered primary button label uses the current theme foreground");
         var bitmap = new RenderTargetBitmap(964, 710, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
         using (var file = File.Create(Path.Combine(directory, "client-980.png"))) encoder.Save(file);
         Set("_closed", true); Set("_closingAfterSave", true); window.Close();
+        var local = new LocalSections();
+        var shell = new MainWindow(local);
+        var windows = Application.Current.Windows.Count;
+        var manageAccess = (Button)shell.FindName("ManageAccessButton");
+        var settingsOptions = (ContentControl)shell.FindName("SettingsAccessOptions");
+        Check(manageAccess.IsEnabled && settingsOptions.Content == null, "home provides a dedicated access settings action");
+        foreach (var route in new[] { "Access", "Screen", "Network", "Service", "Access" }) {
+            shell.OpenSection(route);
+            Check(ReferenceEquals(settingsOptions.Content, route == "Access" ? local.GetAccessOptions() : null),
+                "device management moves only to access settings");
+            var presenter = (ContentControl)shell.FindName("LocalSettingsBody");
+            Check(ReferenceEquals(local.GetSection(route), presenter.Content) &&
+                  ((RadioButton)shell.FindName(route + "Tab")).IsChecked == true &&
+                  Application.Current.Windows.Count == windows, route + " presents the live settings inside the shell");
+        }
+        foreach (var route in new[] { "Devices", "Input", "Picture", "Appearance", "Support" }) {
+            shell.OpenSection(route);
+            Check(((UIElement)shell.FindName("LocalSettingsBody")).Visibility == Visibility.Collapsed &&
+                  ((RadioButton)shell.FindName(route + "Tab")).IsChecked == true,
+                  route + " selects the matching navigation item and hides local controls");
+        }
+        shell.OpenSection("Home");
+        Check(((UIElement)shell.FindName("HomePage")).Visibility == Visibility.Visible, "home shortcut returns to remote control");
+        Check(settingsOptions.Content == null && manageAccess.IsEnabled, "home restores the access settings action");
+        shell.Close();
         Console.WriteLine("UI evidence: " + directory);
+    }
+    private sealed class LocalSections : PiuLink.Desktop.ILocalSettings
+    {
+        private readonly Dictionary<string, FrameworkElement> _sections = new();
+        public FrameworkElement GetAccessOptions() => GetSection("AccessOptions");
+        public FrameworkElement GetSection(string section)
+        {
+            if (!_sections.TryGetValue(section, out var body))
+                _sections[section] = body = new TextBox();
+            return body;
+        }
     }
 }

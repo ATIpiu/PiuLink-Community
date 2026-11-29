@@ -35,12 +35,12 @@ typedef struct _QUEUED_AUDIO_PACKET {
 } QUEUED_AUDIO_PACKET, *PQUEUED_AUDIO_PACKET;
 
 static bool pingInterrupted(void) { return PltIsThreadInterrupted(&udpPingThread); }
-static void sleepForNextPing(void) { PltSleepMsInterruptible(&udpPingThread, 500); }
+static void sleepForNextPing(uint32_t ms) { PltSleepMsInterruptible(&udpPingThread, (int)ms); }
 static void AudioPingThreadProc(void* context) {
     LC_SOCKADDR peer;
     memcpy(&peer, &RemoteAddr, sizeof(peer));
     SET_PORT(&peer, AudioPortNumber);
-    pl_media_ping(rtpSocket, &peer, AddrLen, (const uint8_t*)AudioPingPayload.payload, pingInterrupted, sleepForNextPing);
+    pl_media_ping_timed(rtpSocket, &peer, AddrLen, (const uint8_t*)AudioPingPayload.payload, false, pingInterrupted, sleepForNextPing);
 }
 
 // Initialize the audio stream and start

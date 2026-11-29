@@ -54,6 +54,18 @@ public partial class InviteDialog : Window
         PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { e.Handled = true; DialogResult = false; } };
     }
 
+    private Action<bool>? _finish;
+    internal FrameworkElement Embed(Action<bool> finish)
+    {
+        _finish = finish;
+        CancelAction.IsCancel = false;
+        CancelAction.Click += (_, _) => finish(false);
+        var body = (FrameworkElement)Content;
+        Content = null;
+        body.PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { e.Handled = true; finish(false); } };
+        return body;
+    }
+
     private void ProviderChanged(object sender, RoutedEventArgs e)
     {
         if (!_initialized) return;
@@ -82,7 +94,7 @@ public partial class InviteDialog : Window
             try { InvitePreferences.Service = Official.IsChecked == true ? HostInvite.Base : ServiceAddress.Text; }
             catch (Exception ex) { Notify(ex.Message); ServiceAddress.Focus(); return; }
         }
-        DialogResult = true;
+        if (_finish != null) _finish(true); else DialogResult = true;
     }
 
     private void OpenGuide(object sender, RequestNavigateEventArgs e)
@@ -116,8 +128,8 @@ public partial class InviteDialog : Window
         var index = History.SelectedIndex;
         if (index < 0 || index >= _history.Count) return;
         var link = _history[index].Link;
-        var result = await DesktopClipboard.CopyAsync(this, link, CancellationToken.None);
-        if (!IsVisible || index != History.SelectedIndex || result == CopyResult.Canceled) return;
+        var result = await DesktopClipboard.CopyAsync(Window.GetWindow(History) ?? this, link, CancellationToken.None);
+        if (!History.IsVisible || index != History.SelectedIndex || result == CopyResult.Canceled) return;
         if (result == CopyResult.Copied) {
             CopyFallback.Clear();
             CopyFallback.Visibility = Visibility.Collapsed;

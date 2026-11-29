@@ -1,0 +1,69 @@
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Text.Json;
+using PiuLink.Client.Core.Models;
+using PiuLink.Client.Core.Networking;
+using PiuLink.Rendezvous;
+
+namespace PiuLink.Client;
+
+internal static class RemoteComputer
+{
+    internal const string SelfMessage = "这是正在使用的这台电脑。请输入另一台电脑的地址或邀请链接。";
+
+    private static bool OwnInvite(HostInvite invite)
+    {
+        var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "ATIPiu Labs", "PiuLink Host", "engine", "config", "sunshine_state.json");
+        try {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var state = JsonDocument.Parse(stream);
+            return state.RootElement.TryGetProperty("root", out var root) &&
+                root.TryGetProperty("uniqueid", out var id) && id.TryGetGuid(out var local) && local == invite.HostId;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return false; }
+    }
+
+    private static bool OwnAddress(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        return IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) ||
+            NetworkInterface.GetAllNetworkInterfaces().SelectMany(n => n.GetIPProperties().UnicastAddresses)
+                .Any(a => a.Address.Equals(ip));
+    }
+
+    private static bool OwnHost(string host)
+    {
+        var name = host.TrimEnd('.');
+        return name.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase) ||
+            name.Equals(Environment.MachineName + ".local", StringComparison.OrdinalIgnoreCase) ||
+            (IPAddress.TryParse(name, out var ip) && OwnAddress(ip));
+    }
+
+    internal static bool IsSelf(HostProfile host) =>
+        host.InviteLink is { } link && HostInvite.Parse(link) is { } invite ? OwnInvite(invite) :
+        OwnHost(HostEndpoint.Parse(host.Address).Host);
+
+    internal static async Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default)
+    {
+        var invite = HostInvite.Parse(input);
+        if (invite != null) {
+            if (OwnInvite(invite)) throw new InvalidOperationException(SelfMessage);
+            // A remote invite may use a local forwarding socket. Its host ID identifies the peer.
+            return await HostEndpoint.ResolveAsync(input, cached, token);
+        }
+        var endpoint = HostEndpoint.Parse(input);
+        if (OwnHost(endpoint.Host)) throw new InvalidOperationException(SelfMessage);
+        if (!IPAddress.TryParse(endpoint.Host, out _)) {
+            try {
+                var addresses = await Dns.GetHostAddressesAsync(endpoint.Host, token);
+                if (addresses.Any(OwnAddress)) throw new InvalidOperationException(SelfMessage);
+            }
+            catch (SocketException) { /* Keep support for saving an offline computer by name. */ }
+        }
+        return endpoint;
+    }
+}

@@ -10,13 +10,23 @@ public partial class MainWindow
     private const string InviteCredential = "PiuLink/AddressInvite/v1";
     private CancellationTokenSource? _inviteSession;
     private HostInvite? _publishedInvite;
+    private InviteQrWindow? _inviteQrWindow;
     private TaskCompletionSource<bool>? _punchApproval;
     private WebAccessWindow? _webAccess;
 
     private void OpenWebAccess(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) {
+            if (_webAccess == null) {
+                _webAccess = new WebAccessWindow();
+                _webAccess.Closed += (_, _) => _webAccess = null;
+                _browserOptions.Content = TakeBody(_webAccess);
+            }
+            Reveal(_browserOptions);
+            return;
+        }
         if (_webAccess is { } existing) { existing.Activate(); return; }
-        _webAccess = new WebAccessWindow { Owner = this };
+        _webAccess = new WebAccessWindow { Owner = InteractionWindow };
         _webAccess.Closed += (_, _) => _webAccess = null;
         _webAccess.Show();
     }
@@ -26,8 +36,9 @@ public partial class MainWindow
         if (_punchApproval != null) return false;
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _punchApproval = pending;
-        PunchApproval.Content = $"允许新设备打洞 · {fingerprint[..12]}";
+        PunchApproval.Content = $"允许这台设备尝试连接 · {fingerprint[..12]}";
         PunchApproval.Visibility = Visibility.Visible;
+        if (!IsVisible) ShowAccessCenter();
         try { return await pending.Task.WaitAsync(TimeSpan.FromSeconds(20),token); }
         catch (TimeoutException) { return false; }
         finally { PunchApproval.Visibility = Visibility.Collapsed; _punchApproval = null; }
@@ -46,18 +57,34 @@ public partial class MainWindow
         catch (Exception error) { InviteStatus.Text = error.Message; }
     }
 
+    private void ShowInviteQr(object sender, RoutedEventArgs e)
+    {
+        if (_publishedInvite is not { } invitation || _inviteSession is not { } session) {
+            InviteStatus.Text = "请先开启邀请，等邀请就绪后再显示二维码。";
+            return;
+        }
+        if (!ConfirmShareInvite() || session.IsCancellationRequested) return;
+        var dialog = new InviteQrWindow(invitation) { Owner = InteractionWindow };
+        _inviteQrWindow = dialog;
+        using var registration = session.Token.Register(() => Dispatcher.BeginInvoke(new Action(() => { if (dialog.IsVisible) dialog.Close(); })));
+        try { if (!session.IsCancellationRequested) dialog.ShowDialog(); }
+        finally { _inviteQrWindow = null; }
+    }
+
     private async void Invite_Click(object sender, RoutedEventArgs e)
     {
         try
         {
+            if (!ConfirmShareInvite()) return;
             if (_publishedInvite is { } invite && _inviteSession is { } session)
             {
-                var result = await DesktopClipboard.CopyAsync(this, invite.Link, session.Token);
+                var result = await DesktopClipboard.CopyAsync(InteractionWindow, invite.Link, session.Token);
                 if (result == CopyResult.Canceled || session != _inviteSession || invite != _publishedInvite) return;
                 if (result == CopyResult.Copied)
                 {
                     HideInviteLink();
                     InviteStatus.Text = "邀请链接已复制。请在客户端的「添加电脑」中粘贴。";
+                    if (!DeviceAccessRequested() && _tabletStep == TabletStep.Copy) SetTabletStep(TabletStep.Add);
                 }
                 else
                 {
@@ -70,12 +97,12 @@ public partial class MainWindow
             }
             else if (_inviteSession == null)
             {
+                if (DeviceAccessRequested()) { EnableInvitation(); return; }
                 var service = InvitePreferences.Service;
-                var warning = new InviteDialog(true, service, false, null) { Owner = this };
+                var warning = new InviteDialog(true, service, false, null) { Owner = InteractionWindow };
+                if (_desktop != null) { ShowInlineInvite(warning, ok => { if (ok) EnableInvitation(); }); return; }
                 if (warning.ShowDialog() != true) return;
-                var owner = InvitePublisher.NewOwner();
-                new WindowsCredentialStore().Write(InviteCredential, new(service == HostInvite.Base ? "enabled" : service, owner));
-                _ = MaintainInviteAsync(owner, service);
+                EnableInvitation();
             }
         }
         catch (Exception error) { InviteStatus.Text = error.Message; }
@@ -93,28 +120,52 @@ public partial class MainWindow
         _inviteSession = session;
         var token = session.Token;
         Task? punch = null;
+
         StopInviteButton.Visibility = Visibility.Visible;
         InviteButton.IsEnabled = false;
         InviteStatus.Text = "正在登记这台电脑的直连地址…";
         try
         {
+            var access = DeviceAccessRequested() ? GetDeviceAccess() : null;
             while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    var invite = await InvitePublisher.PublishAsync(owner, token, service);
+                    HostInvite invite;
+                    if (access is not null)
+                    {
+                        var id = await HostInvite.ReadHostIdAsync(System.Net.IPAddress.Loopback, token);
+                        invite = HostInvite.FromOwner(owner, id, service)
+                            .WithDeviceAccess(owner, access.HostKey, InvitePublisher.LocalCandidates());
+                        token.ThrowIfCancellationRequested();
+                        var inviteSecret = Convert.FromHexString(invite.AccessSecret!);
+                        try { access.Authority.SetInvitation(inviteSecret, DateTimeOffset.UtcNow.AddMinutes(2)); }
+                        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(inviteSecret); }
+                        _publishedInvite = invite;
+                        InviteButton.Content = "复制邀请链接";
+                        InviteButton.IsEnabled = true;
+                        InviteStatus.Text = "可凭密码连接，也可由你在主机上单次确认。";
+                        try { await InvitePublisher.PublishAsync(owner, token, service); }
+                        catch (Exception failure) when (!token.IsCancellationRequested)
+                        {
+                            await _log.WriteAsync("PiuLink public invitation registration unavailable: " + failure.GetType().Name);
+                            await Task.Delay(TimeSpan.FromSeconds(30), token);
+                            continue;
+                        }
+                    }
+                    else invite = await InvitePublisher.PublishAsync(owner, token, service);
                     token.ThrowIfCancellationRequested();
                     if(punch == null || punch.IsCompleted)
-                        punch = DirectInviteHost.RunAsync(owner,invite,ApprovePunchAsync,s => _log.WriteAsync(s),token);
+                        punch = DirectInviteHost.RunAsync(owner,invite,ApprovePunchAsync,s => _log.WriteAsync(s),token, access is null ? null : () => access.PublicEnabled);
                     if (_publishedInvite != invite)
                     {
                         try { InvitePreferences.Remember(invite.Link); }
                         catch (Exception ex) { await _log.WriteAsync("Invite history unavailable: " + ex.GetType().Name); }
                         HideInviteLink();
-                        InviteStatus.Text = "邀请已开启。首次连接仍需在 Host 确认配对。";
+                        InviteStatus.Text = access is null ? "邀请已开启。首次连接仍需在本机确认配对。" : "邀请已开启。仅向认识的人分享。";
                     }
                     _publishedInvite = invite;
-                    InviteButton.Content = "复制直连邀请链接";
+                    InviteButton.Content = "复制邀请链接";
                     InviteButton.IsEnabled = true;
                 }
                 catch (Exception error) when (!token.IsCancellationRequested)
@@ -123,12 +174,21 @@ public partial class MainWindow
                     _publishedInvite = null;
                     HideInviteLink();
                     InviteButton.IsEnabled = false;
-                    InviteStatus.Text = "登记失败，请检查 Sunshine 和网络。30 秒后自动重试。";
+                    InviteStatus.Text = "登记失败，请检查本机服务和网络。30 秒后自动重试。";
                 }
                 await Task.Delay(TimeSpan.FromSeconds(30), token);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            if (!token.IsCancellationRequested)
+            {
+                InviteButton.IsEnabled = true;
+                InviteStatus.Text = "连接设置暂不可用，请检查本机串流服务。";
+                await _log.WriteAsync("Device access initialization failed: " + error.GetType().Name);
+            }
+        }
         finally {
             session.Cancel();
             if (punch != null) try { await punch; } catch (Exception ex) { await _log.WriteAsync("P2P listener ended: " + ex.GetType().Name); }
@@ -141,14 +201,15 @@ public partial class MainWindow
         try
         {
             new WindowsCredentialStore().Write(InviteCredential, new("disabled", "-"));
+            _deviceAccess?.Authority.CloseInvitation();
             _inviteSession?.Cancel();
             _inviteSession = null;
             _publishedInvite = null;
             HideInviteLink();
             StopInviteButton.Visibility = Visibility.Collapsed;
-            InviteButton.Content = "开启直连邀请";
+            InviteButton.Content = "开启邀请";
             InviteButton.IsEnabled = true;
-            InviteStatus.Text = "已停止登记，旧链接将在 90 秒内过期。再次开启会生成新链接。";
+            InviteStatus.Text = DeviceAccessRequested() ? "旧邀请链接已关闭。再次开启会生成新链接。" : "已停止登记，旧链接将在 90 秒内过期。再次开启会生成新链接。";
         }
         catch (Exception error) { InviteStatus.Text = error.Message; }
     }
@@ -158,8 +219,9 @@ public partial class MainWindow
         try
         {
             var service = _publishedInvite?.ServiceBase ?? InvitePreferences.Service;
-            var window = new InviteDialog(false, service, _inviteSession != null, _publishedInvite?.Link) { Owner = this };
-            window.ShowDialog();
+            var window = new InviteDialog(false, service, _inviteSession != null, _publishedInvite?.Link) { Owner = InteractionWindow };
+            if (_desktop != null) ShowInlineInvite(window);
+            else window.ShowDialog();
         }
         catch (Exception ex) { InviteStatus.Text = ex.Message; }
     }

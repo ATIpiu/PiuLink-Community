@@ -193,6 +193,13 @@ public final class DirectInviteTunnel {
                         .generateCertificate(new ByteArrayInputStream(peer));
             }
 
+            if (invite.hostKey != null) {
+                byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest(cert.getPublicKey().getEncoded());
+                StringBuilder fingerprint = new StringBuilder(64);
+                for (byte value : hash) fingerprint.append(String.format(java.util.Locale.ROOT, "%02X", value & 255));
+                if (!invite.hostKey.contentEquals(fingerprint)) throw new IOException("PiuLink Host identity mismatch");
+            }
+
             ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
             Network defaultNetwork = cm.getActiveNetwork();
             boolean preferPhysical = NetHelper.preferPhysicalInviteNetwork(ctx);

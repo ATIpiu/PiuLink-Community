@@ -33,8 +33,8 @@ public sealed class MoonlightQtEngineLocator
     private static IEnumerable<string?> GetCandidates()
     {
         yield return Environment.GetEnvironmentVariable("PIULINK_MOONLIGHT_QT_EXE_PATH");
-        yield return Path.Combine(AppContext.BaseDirectory, "moonlight-qt", "PiuLink-Stream.exe");
-        yield return Path.Combine(AppContext.BaseDirectory, "moonlight-qt", "PiuLink-Moonlight.exe");
+        yield return Path.Combine(Path.GetDirectoryName(typeof(MoonlightQtEngineLocator).Assembly.Location) ?? AppContext.BaseDirectory, "moonlight-qt", "PiuLink-Stream.exe");
+        yield return Path.Combine(Path.GetDirectoryName(typeof(MoonlightQtEngineLocator).Assembly.Location) ?? AppContext.BaseDirectory, "moonlight-qt", "PiuLink-Moonlight.exe");
     }
 }
 

@@ -1,6 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:firewall="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <?include obj\SunshineRemoval.wxi ?>
   <Package Id="ATIPiuLabs.PiuLink.Host"
            Name="PiuLink Host"
            Manufacturer="ATIPiu Labs"
@@ -32,15 +31,11 @@
     <CustomAction Id="CommitBundledMicrophone" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-commit-microphone [ProductCode]" Execute="commit" Impersonate="no" Return="check" />
     <?endif?>
-    <Property Id="SunshineRemovalCommand" Value="$(var.SunshineRemovalCommand)" Hidden="yes" />
     <?if $(var.BundleMicrophone) = 1 ?>
     <CustomAction Id="RemoveOwnedMicrophoneDevice" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]pnputil.exe&quot; /remove-device &quot;ROOT\PIULINKVIRTUALMICROPHONE\0000&quot;"
                   Execute="commit" Impersonate="no" Return="ignore" />
     <?endif?>
-    <CustomAction Id="RemoveStandaloneSunshineOnUninstall" Directory="System64Folder"
-                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -EncodedCommand [SunshineRemovalCommand]"
-                  Execute="commit" Impersonate="no" Return="check" />
     <?if $(var.ShareEnabled) = 1 ?>
     <CustomAction Id="RegisterPiuLinkShareTarget" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Register-ShareTarget.ps1&quot; -Action Register"
@@ -65,8 +60,6 @@
       <?endif?>
       <Custom Action="UnregisterPiuLinkShareTarget" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <?endif?>
-      <Custom Action="RemoveStandaloneSunshineOnUninstall" Before="InstallFinalize"
-              Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
     <?if $(var.EmbeddedEngine) = 1 ?>
     <Property Id="EXISTING_STREAM_SERVICE">
@@ -133,23 +126,5 @@
       </Directory>
     </StandardDirectory>
 
-    <StandardDirectory Id="ProgramMenuFolder">
-      <Directory Id="PiuLinkProgramMenuFolder" Name="PiuLink">
-        <Component Id="PiuLinkStartMenuShortcut" Guid="D8F74E53-B81A-4528-A6F5-FF6543C51877">
-          <Shortcut Id="PiuLinkHostShortcut"
-                    Name="PiuLink Host"
-                    Description="Manage remote streaming on this PC"
-                    Target="[INSTALLFOLDER]PiuLink.Host.exe"
-                    WorkingDirectory="INSTALLFOLDER" />
-          <RemoveFolder Id="RemovePiuLinkProgramMenuFolder" On="uninstall" />
-          <RegistryValue Root="HKCU"
-                         Key="Software\ATIPiu Labs\PiuLink Host"
-                         Name="StartMenuShortcut"
-                         Type="integer"
-                         Value="1"
-                         KeyPath="yes" />
-        </Component>
-      </Directory>
-    </StandardDirectory>
   </Package>
 </Wix>

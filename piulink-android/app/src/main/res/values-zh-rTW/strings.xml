@@ -261,7 +261,7 @@
 \n嘗試停用 HDR 模式，變更串流解析度，或變更您的主機電腦的顯示器解析度。</string>
     <string name="title_full_range">強制全範圍視訊 (實驗性)</string>
     <string name="summary_full_range">若您的裝置無法正確地顯示全範圍視訊內容，將會導致淺色區域和深色區域的細節遺失。</string>
-    <string name="pair_pairing_help">若您的主機電腦正在執行 Sunshine，請導覽至 Sunshine 網頁 UI 並輸入 PIN 碼。</string>
+    <string name="pair_pairing_help">在電腦首頁開啟連線權限，展開四位配對碼欄位，輸入上方四位碼。獨立 Sunshine 主機可在其配對頁面輸入。</string>
     <string name="pcview_menu_eol">NVIDIA GameStream 終止服務</string>
     <string name="fps_suffix_fps">FPS</string>
     <string name="title_native_fps_dialog">原生 FPS 警告</string>
@@ -279,4 +279,7 @@
     <string name="title_checkbox_gamepad_motion_fallback">模擬手把動態感測器支援</string>
     <string name="touchpad_pointer_speed">觸控板滑鼠速度</string>
     <string name="touchpad_pointer_speed_summary">調整手指滑動相同距離時，遠端游標移動的距離。</string>
+    <string name="remote_pinch_title">雙指控制電腦滾輪</string>
+    <string name="remote_pinch_summary">在遠端滑鼠所在位置捲動。</string>
+    <string name="remote_pinch_help">將滑鼠移到圖表上，再用兩指張開或捏合。支援滾輪縮放的圖表會放大或縮小。關閉後，雙指只縮放這台裝置上的畫面。</string>
 </resources>

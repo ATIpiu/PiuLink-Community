@@ -166,6 +166,14 @@ public partial class MainWindow : Window
         _displayCompanion.MicrophoneInUse = DisplayRecoveryJournal.ProbeVirtualMicrophone;
         _displayCompanion.EnsureMicrophone = DisplayRecoveryJournal.EnsureSessionMicrophone;
         _displayCompanion.SessionDisplays = HandleSessionDisplaysAsync;
+        if (DeviceAccessRequested())
+        {
+            _displayCompanion.DiscoverDeviceKey = (peer, local) => GetDeviceAccess().DiscoverKey(peer, local);
+            _displayCompanion.AuthenticateDevice = (stream, peer, local, token) =>
+                GetDeviceAccess().AuthenticateAsync(stream, peer, local, token);
+            _displayCompanion.PrepareAuthorizedDevice = (permit, owner, request, peer, local, apply, token) =>
+                GetDeviceAccess().PrepareAsync(permit, owner, request, peer, local, apply, token);
+        }
         _displayCompanion.Start();
         _fileTransferServer = new FileTransferServer(_fileTransferPairings.Validate, _log,
             PairedDisplaySecurity.IsPaired, PairedDisplaySecurity.LoadServerCertificate,
@@ -173,7 +181,7 @@ public partial class MainWindow : Window
         if (!_fileTransferServer.Start())
         {
             _ = _log.WriteAsync("File transfer listener could not bind TCP 48012.");
-            Loaded += (_, _) => System.Windows.MessageBox.Show(this,
+            Loaded += (_, _) => System.Windows.MessageBox.Show(InteractionWindow,
                 "文件接收服务无法监听 TCP 48012。请检查端口占用后重启 Host；串流功能可继续使用。",
                 "PiuLink 文件传输", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
@@ -278,7 +286,7 @@ public partial class MainWindow : Window
         var approved = await Dispatcher.InvokeAsync(() =>
         {
             ShowFromTray();
-            var result = System.Windows.MessageBox.Show(this,
+            var result = System.Windows.MessageBox.Show(InteractionWindow,
                 $"手机“{request.DeviceName}”正在请求 SSH 终端连接。\n\n来源：{request.RemoteAddress}\n设备指纹：{fingerprint}\n\n允许后，这部手机可连接当前 Windows 账户的终端。仅在这是你的设备时允许。",
                 "PiuLink 终端连接", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
             return result == MessageBoxResult.Yes;
@@ -295,18 +303,19 @@ public partial class MainWindow : Window
     private async Task<FileTransferPairResponse?> PairFileTransferDeviceAsync(FileTransferPairRequest request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var token = _fileTransferPairings.Bind(request);
+        static bool StillPaired(string fingerprint) => PairedDisplaySecurity.ReadPairedFingerprints()?.Contains(fingerprint) == true;
+        var token = _fileTransferPairings.Bind(request, isStillPaired: StillPaired);
         if (token is null && !request.RefreshOnly)
         {
             var approved = await Dispatcher.InvokeAsync(() =>
             {
                 ShowFromTray();
-                return System.Windows.MessageBox.Show(this,
+                return System.Windows.MessageBox.Show(InteractionWindow,
                     $"旧文件授权需要重新绑定。允许手机“{request.DeviceName}”使用这台电脑互传文件？\n\n设备证书：{request.CertificateFingerprint}",
                     "PiuLink 文件传输", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
             });
             cancellationToken.ThrowIfCancellationRequested();
-            if (approved) token = _fileTransferPairings.Bind(request, approveLegacy: true);
+            if (approved) token = _fileTransferPairings.Bind(request, approveLegacy: true, isStillPaired: StillPaired);
         }
         return token is null ? null : new("ready", token, FileTransferServer.Port);
     }
@@ -346,6 +355,7 @@ public partial class MainWindow : Window
     private void ApplyLiteralLocalization()
     {
         LocalizeDependencyObject(this);
+        foreach (var section in _sections.Values) LocalizeDependencyObject(section);
         if (_trayIcon.ContextMenuStrip is not null)
         {
             LocalizeTrayItems(_trayIcon.ContextMenuStrip.Items);
@@ -601,7 +611,7 @@ public partial class MainWindow : Window
         var stateBrush = StateBrush(snapshot.Tailscale.State);
 
         TailscaleGuideStatusDot.Background = stateBrush;
-        TailscaleGuideStatusText.Foreground = stateBrush;
+        TailscaleGuideStatusText.SetResourceReference(TextBlock.ForegroundProperty, StateBrushKey(snapshot.Tailscale.State));
         TailscaleGuideStatusText.Text = UiText(connected
             ? "Connected"
             : installed
@@ -615,9 +625,7 @@ public partial class MainWindow : Window
         TailscaleInstallStepStatus.Text = UiText(installed
             ? "Installed on this PC."
             : "Waiting for installation.");
-        TailscaleInstallStepStatus.Foreground = installed
-            ? ResourceBrush("SuccessBrush")
-            : ResourceBrush("MutedBrush");
+        TailscaleInstallStepStatus.SetResourceReference(TextBlock.ForegroundProperty, installed ? "SuccessBrush" : "MutedBrush");
         TailscaleSignInButton.IsEnabled = installed && !connected && !_tailscaleSignInInProgress;
         TailscaleSignInButton.Content = UiText(connected
             ? "Connected"
@@ -631,14 +639,10 @@ public partial class MainWindow : Window
                 : installed
                     ? "Ready to start Tailscale's secure authentication flow."
                     : "Install Tailscale first.");
-            TailscaleSignInStatusText.Foreground = connected
-                ? ResourceBrush("SuccessBrush")
-                : ResourceBrush("MutedBrush");
+            TailscaleSignInStatusText.SetResourceReference(TextBlock.ForegroundProperty, connected ? "SuccessBrush" : "MutedBrush");
         }
         TailscaleGuideAddressText.Text = UiText(snapshot.TailscaleIp ?? "No private IP");
-        TailscaleGuideAddressText.Foreground = connected
-            ? ResourceBrush("PrimaryBrush")
-            : ResourceBrush("MutedBrush");
+        TailscaleGuideAddressText.SetResourceReference(TextBlock.ForegroundProperty, connected ? "PrimaryBrush" : "MutedBrush");
         SetTailscaleSettingsControlsBusy(_tailscaleSettingsBusy);
     }
 
@@ -695,7 +699,7 @@ public partial class MainWindow : Window
             Padding = new Forms.Padding(8),
             Renderer = new Forms.ToolStripProfessionalRenderer(new PiuLinkTrayColors())
         };
-        var openItem = new Forms.ToolStripMenuItem("Open PiuLink Host") { Font = new Drawing.Font("Segoe UI Semibold", 10F) };
+        var openItem = new Forms.ToolStripMenuItem("PiuLink") { Font = new Drawing.Font("Segoe UI Semibold", 10F) };
         var networkItem = new Forms.ToolStripMenuItem("Private network · Checking") { Enabled = false };
         var sunshineItem = new Forms.ToolStripMenuItem("Streaming host · Checking") { Enabled = false };
         var refreshItem = new Forms.ToolStripMenuItem("Refresh status");
@@ -707,7 +711,7 @@ public partial class MainWindow : Window
         var silentItem = new Forms.ToolStripMenuItem("Start silently in tray") { CheckOnClick = true, Checked = HostPreferences.StartSilently };
         var exitItem = new Forms.ToolStripMenuItem("Exit PiuLink");
 
-        openItem.Click += (_, _) => Dispatcher.Invoke(ShowFromTray);
+        openItem.Click += (_, _) => Dispatcher.Invoke(OpenSuiteHome);
         refreshItem.Click += (_, _) => Dispatcher.Invoke(async () => await RefreshAsync());
         recoverItem.Click += (_, _) => Dispatcher.Invoke(() => RecoverWindows_Click(this, new RoutedEventArgs()));
         logsItem.Click += (_, _) => Dispatcher.Invoke(() => ViewLogs_Click(this, new RoutedEventArgs()));
@@ -736,10 +740,10 @@ public partial class MainWindow : Window
         {
             ContextMenuStrip = menu,
             Icon = CreatePiuLinkIcon(),
-            Text = "PiuLink Host",
+            Text = "PiuLink",
             Visible = true
         };
-        icon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowFromTray);
+        icon.DoubleClick += (_, _) => Dispatcher.Invoke(OpenSuiteHome);
         return (icon, networkItem, sunshineItem, autoStartItem, silentItem);
     }
 
@@ -749,7 +753,7 @@ public partial class MainWindow : Window
         if (paths is null)
         {
             var picker = new Microsoft.Win32.OpenFileDialog { Title = "选择发送到手机的文件", Multiselect = true };
-            if (picker.ShowDialog(this) != true) return;
+            if (picker.ShowDialog(InteractionWindow) != true) return;
             paths = picker.FileNames;
         }
         var allPeers = _fileTransferPairings.Peers();
@@ -759,7 +763,7 @@ public partial class MainWindow : Window
             : allPeers;
         if (peers.Count == 0)
         {
-            System.Windows.MessageBox.Show(this, "请先在手机分享一个文件到这台电脑，确认一次后即可双向传输。", "PiuLink 文件传输");
+            System.Windows.MessageBox.Show(InteractionWindow, "请先在手机分享一个文件到这台电脑，确认一次后即可双向传输。", "PiuLink 文件传输");
             return;
         }
         var dialog = new Window { Title = "发送到哪台手机？", Width = 440, Height = 320, Owner = this,
@@ -966,8 +970,11 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OpenSuiteHome() => ShowFromTray();
+
     internal void ShowFromTray()
     {
+        if (OpenIntegrated()) return;
         bool wasHidden = !IsVisible;
         ShowInTaskbar = true;
         Show();
@@ -1022,13 +1029,15 @@ public partial class MainWindow : Window
         public override Drawing.Color ToolStripBorder => TrayColor("BorderBrush");
     }
 
-    private System.Windows.Media.Brush StateBrush(ComponentState state) => state switch
+    private System.Windows.Media.Brush StateBrush(ComponentState state) => ResourceBrush(StateBrushKey(state));
+
+    private static string StateBrushKey(ComponentState state) => state switch
     {
-        ComponentState.Ready => ResourceBrush("SuccessBrush"),
-        ComponentState.Installed => ResourceBrush("PrimaryBrush"),
-        ComponentState.NeedsAttention => ResourceBrush("WarningBrush"),
-        ComponentState.Missing => ResourceBrush("ErrorBrush"),
-        _ => ResourceBrush("SubtleBrush")
+        ComponentState.Ready => "SuccessBrush",
+        ComponentState.Installed => "PrimaryBrush",
+        ComponentState.NeedsAttention => "WarningBrush",
+        ComponentState.Missing => "ErrorBrush",
+        _ => "SubtleBrush"
     };
 
     private System.Windows.Media.Brush ResourceBrush(string key) =>
@@ -1083,6 +1092,7 @@ public partial class MainWindow : Window
 
     private void OpenDiagnostics_Click(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) { OpenIntegrated("Service"); Reveal(DiagnosticsSunshineDetail); return; }
         DiagnosticsNavButton.IsChecked = true;
     }
 
@@ -1173,10 +1183,12 @@ public partial class MainWindow : Window
     }
 
     private int _wakeInspection;
+    private bool _otherAdaptersExpanded;
 
     private async Task LoadWakeOnLanStatusAsync()
     {
         var inspection = ++_wakeInspection;
+        WakeOnLanStatusDetail.Visibility = Visibility.Visible;
         BindMessage(WakeOnLanStatusTitle, TextBlock.TextProperty, "Wake.Check");
         BindMessage(WakeOnLanStatusDetail, TextBlock.TextProperty, "Wake.Inspect");
         WakeOnLanAdapterList.Children.Clear();
@@ -1208,40 +1220,41 @@ public partial class MainWindow : Window
         BindMessage(WakeOnLanStatusDetail, TextBlock.TextProperty,
             status.HasArmedAdapter ? "Wake.ReadyHint" : status.PowerQuerySucceeded ? "Wake.SetupHint" : errorKey);
 
-        foreach (var adapter in status.Adapters)
+        if (status.HasArmedAdapter) WakeOnLanStatusDetail.Visibility = Visibility.Collapsed;
+        var others = new StackPanel();
+        foreach (var adapter in status.Adapters.OrderByDescending(item => item.IsWakeArmed))
         {
-            AddWakeOnLanAdapter(adapter);
+            var target = adapter.IsWakeArmed || WakeOnLanAdapterList.Children.Count == 0 ? WakeOnLanAdapterList : others;
+            target.Children.Add(BuildWakeAdapterRow(adapter));
+        }
+        if (others.Children.Count > 0)
+        {
+            var more = Disclosure(HostSymbol.Device, others);
+            BindMessage(more, HeaderedContentControl.HeaderProperty, "Wake.OtherAdapters");
+            more.IsExpanded = _otherAdaptersExpanded;
+            more.Expanded += (_, _) => _otherAdaptersExpanded = true;
+            more.Collapsed += (_, _) => _otherAdaptersExpanded = false;
+            WakeOnLanAdapterList.Children.Add(more);
         }
     }
 
-    private void AddWakeOnLanAdapter(WakeOnLanAdapter adapter)
+    private Border BuildWakeAdapterRow(WakeOnLanAdapter adapter)
     {
-        var border = new Border
-        {
-            BorderBrush = ResourceBrush("DividerBrush"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(14),
-            Margin = new Thickness(0, 0, 0, 8)
-        };
+        var border = new Border { Padding = new Thickness(12, 12, 0, 8) };
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition());
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
         var details = new StackPanel();
-        details.Children.Add(new TextBlock
-        {
-            Text = adapter.Name,
-            FontSize = 14,
-            FontWeight = FontWeights.SemiBold
-        });
+        var name = new System.Windows.Controls.WrapPanel();
+        name.Children.Add(new TextBlock { Text = adapter.Name, FontSize = 13, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap });
+        details.Children.Add(name);
         var addresses = new TextBlock
         {
             FontFamily = new System.Windows.Media.FontFamily("Cascadia Mono, Consolas"),
-            Foreground = ResourceBrush("MutedBrush"),
             FontSize = 12,
             Margin = new Thickness(0, 4, 0, 0)
         };
+        addresses.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
         if (adapter.Ipv4Addresses.Count == 0)
             BindMessage(addresses, TextBlock.TextProperty, "Wake.NoIP", adapter.MacAddress + "  ·  {0}");
         else
@@ -1249,19 +1262,22 @@ public partial class MainWindow : Window
         details.Children.Add(addresses);
         var permission = new TextBlock
         {
-            Foreground = adapter.IsWakeArmed
-                ? ResourceBrush("SuccessBrush")
-                : ResourceBrush("WarningBrush"),
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(0, 4, 0, 0)
         };
+        permission.SetResourceReference(TextBlock.ForegroundProperty, adapter.IsWakeArmed ? "SuccessBrush" : "MutedBrush");
         BindMessage(permission, TextBlock.TextProperty, adapter.IsWakeArmed ? "Wake.Armed" : "Wake.Unarmed");
-        details.Children.Add(permission);
+        permission.Margin = new Thickness(10, 0, 0, 0);
+        permission.FontWeight = FontWeights.Normal;
+        name.Children.Add(permission);
 
         var copyButton = new System.Windows.Controls.Button
         {
             Tag = adapter.MacAddress,
+            Padding = new Thickness(10, 4, 10, 4),
+            MinHeight = 28,
+            FontSize = 12,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(16, 0, 0, 0)
         };
@@ -1271,14 +1287,14 @@ public partial class MainWindow : Window
         grid.Children.Add(details);
         grid.Children.Add(copyButton);
         border.Child = grid;
-        WakeOnLanAdapterList.Children.Add(border);
+        return border;
     }
 
     private async void CopyWakeMac_Click(object sender, RoutedEventArgs e)
     {
         if (sender is System.Windows.Controls.Button { Tag: string macAddress } && macAddress != "Unavailable")
         {
-            var result = await DesktopClipboard.CopyAsync(this, macAddress);
+            var result = await DesktopClipboard.CopyAsync(InteractionWindow, macAddress);
             if (result != CopyResult.Canceled)
                 BindMessage((System.Windows.Controls.Button)sender, ContentControl.ContentProperty,
                     result == CopyResult.Copied ? "Wake.Copied" : "Wake.CopyFailed");
@@ -1329,7 +1345,7 @@ public partial class MainWindow : Window
         _copyFeedbackCancellation = feedback;
         try
         {
-            var result = await DesktopClipboard.CopyAsync(this, _snapshot.ConnectionSummary, feedback.Token);
+            var result = await DesktopClipboard.CopyAsync(InteractionWindow, _snapshot.ConnectionSummary, feedback.Token);
             if (result == CopyResult.Canceled) return;
             CopyButton.Content = LocalizationService.Instance.TranslateLiteral(
                 result == CopyResult.Copied ? "Copied" : "Copy failed. Retry");
@@ -1357,7 +1373,7 @@ public partial class MainWindow : Window
             AddExtension = true
         };
 
-        if (dialog.ShowDialog(this) != true)
+        if (dialog.ShowDialog(InteractionWindow) != true)
         {
             return;
         }
@@ -1380,6 +1396,13 @@ public partial class MainWindow : Window
 
     private void ViewLogs_Click(object sender, RoutedEventArgs e)
     {
+        if (OpenIntegrated("Service")) {
+            var logs = new LogViewerWindow(_log);
+            _serviceLogs.Content = TakeBody(logs);
+            logs.Close();
+            Reveal(_serviceLogs);
+            return;
+        }
         new LogViewerWindow(_log) { Owner = this }.ShowDialog();
     }
 
@@ -1570,7 +1593,7 @@ public partial class MainWindow : Window
             _sunshineAuthenticated = false;
             BindMessage(SunshineControlStatusText, TextBlock.TextProperty, "Engine.Credentials");
             SunshineControlStatusText.Foreground = ResourceBrush("WarningBrush");
-            PairingStatusText.Text = "Set up PiuLink control first.";
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Engine.RequireConnection");
             SetSunshineControlsBusy(isBusy: false);
             return;
         }
@@ -1594,8 +1617,8 @@ public partial class MainWindow : Window
             }
             BindMessage(SunshineControlStatusText, TextBlock.TextProperty, "Engine.Connected");
             SunshineControlStatusText.Foreground = ResourceBrush("SuccessBrush");
-            PairingStatusText.Text = "Ready for a four-digit PIN from a PiuLink client.";
-            PairingStatusText.Foreground = ResourceBrush("MutedBrush");
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Ready");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             await _log.WriteAsync("Connected to the local Sunshine API from the native host page.");
         }
         catch (Exception exception)
@@ -1610,8 +1633,8 @@ public partial class MainWindow : Window
             EndSunshineSessionButton.Visibility = Visibility.Collapsed;
             ShowEngineFailure(SunshineControlStatusText, exception);
             SunshineControlStatusText.Foreground = ResourceBrush("ErrorBrush");
-            PairingStatusText.Text = "Repair PiuLink secure control first.";
-            PairingStatusText.Foreground = ResourceBrush("MutedBrush");
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Engine.RequireConnection");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             await _log.WriteAsync($"Local Sunshine API connection failed: {DescribeExceptionForLog(exception)}");
 
             // The engine and Credential Manager are separate stores.  If an engine
@@ -2078,9 +2101,14 @@ public partial class MainWindow : Window
             _displayState = state;
 
             InventoryDisplayList.ItemsSource = state.Displays
-                .OrderBy(display => display.Bounds?.X ?? int.MaxValue)
-                .ThenBy(display => display.Bounds?.Y ?? int.MaxValue)
-                .Select(FormatDisplayChoice).ToArray();
+                .OrderByDescending(display => display.IsPrimary)
+                .ThenBy(display => display.IsVirtual)
+                .ThenBy(display => display.FriendlyName, StringComparer.OrdinalIgnoreCase)
+                .Select(display => new {
+                    Name = string.IsNullOrWhiteSpace(display.FriendlyName) ? display.DisplayName : display.FriendlyName,
+                    Role = DisplayRole(display),
+                    Mode = DisplayModeText(display)
+                }).ToArray();
             var choices = new List<DisplayChoice>
             {
                 new("Automatic · Sunshine chooses", null, null)
@@ -2168,7 +2196,7 @@ public partial class MainWindow : Window
                 VddStatusDetail.Text = "Select a virtual display above to use it as the Sunshine streaming target.";
             }
 
-            if (_pendingDisplaySettings is null) DisplayApplyStatusText.Text = "Select a screen in the client's screen panel to switch during a stream.";
+            if (_pendingDisplaySettings is null) DisplayApplyStatusText.Text = string.Empty;
             await _log.WriteAsync(
                 $"Display inventory loaded. Total={state.Displays.Count}; Physical={physicalCount}; Virtual={virtualDisplays.Length}; Exclusive={state.ExclusiveDisplay}");
         }
@@ -2875,6 +2903,9 @@ public partial class MainWindow : Window
         var entry = DisplayRecoveryJournal.Read() ?? throw new InvalidOperationException("Display preparation expired.");
         if (DisplayRecoveryJournal.IsAborted(entry.Owner, entry.RequestId) || entry.ExpiresAt <= DateTimeOffset.UtcNow)
             throw new OperationCanceledException("Display preparation was cancelled or expired.");
+        if (exclusive && target?.IsVirtual == true &&
+            !DisplayTopologyService.IsVirtualDesktopOnly(target.DisplayName, target.FriendlyName))
+            throw new InvalidOperationException("隐私屏未就绪：物理显示器仍在输出，或虚拟屏已改变。");
         await _sunshineApi.RegisterPreparedDisplayLeaseAsync(entry.RequestId, entry.Owner, credential.Username, credential.Secret, token, mode: DisplayRequestContext.Mode.Value ?? "", output: output);
         if (DisplayRecoveryJournal.IsAborted(entry.Owner, entry.RequestId)) throw new OperationCanceledException("Display preparation was cancelled.");
         var captureSource = (exclusive && target?.IsVirtual == true)
@@ -3055,7 +3086,7 @@ public partial class MainWindow : Window
         if (hasActiveStream)
         {
             DisplayApplyStatusText.Text = _pendingDisplaySettings is null
-                ? "Select a screen in the client's screen panel to switch during a stream."
+                ? string.Empty
                 : "Saved for next connection. The current stream will continue unchanged.";
             DisplayApplyStatusText.Foreground = _pendingDisplaySettings is null
                 ? ResourceBrush("WarningBrush")
@@ -3065,16 +3096,17 @@ public partial class MainWindow : Window
 
     private static string FormatDisplayChoice(SunshineDisplay display)
     {
-        var role = display.IsVirtual
-            ? "Virtual display"
-            : display.IsPrimary
-                ? "Windows primary"
-                : "Physical display";
-        var refresh = display.RefreshRate.HasValue
-            ? $" · {display.RefreshRate.Value:0.##} Hz"
-            : string.Empty;
         var name = string.IsNullOrWhiteSpace(display.FriendlyName) ? display.DisplayName : display.FriendlyName;
-        return $"{name} · {LocalizationService.Instance.TranslateLiteral(role)} · {LocalizationService.Instance.TranslateLiteral(display.ResolutionText)}{refresh}";
+        return $"{name} · {DisplayRole(display)} · {DisplayModeText(display)}";
+    }
+
+    private static string DisplayRole(SunshineDisplay display) =>
+        LocalizationService.Instance.TranslateLiteral(display.IsVirtual ? "Virtual display" : display.IsPrimary ? "Windows primary" : "Physical display");
+
+    private static string DisplayModeText(SunshineDisplay display)
+    {
+        var resolution = LocalizationService.Instance.TranslateLiteral(display.ResolutionText);
+        return display.RefreshRate.HasValue ? $"{resolution} · {display.RefreshRate.Value:0.##} Hz" : resolution;
     }
 
     private static string FormatDisplayDetail(SunshineDisplay display)
@@ -3087,11 +3119,13 @@ public partial class MainWindow : Window
 
     private void OpenVirtualDisplaySetup_Click(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) { OpenIntegrated("Screen"); Reveal(VirtualDisplayActionStatusText); return; }
         VirtualDisplayNavButton.IsChecked = true;
     }
 
     private void OpenDisplaysPage_Click(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) { OpenIntegrated("Screen"); Reveal(VddStatusText); return; }
         DisplaysNavButton.IsChecked = true;
     }
 
@@ -3307,22 +3341,22 @@ public partial class MainWindow : Window
         var clientName = PairingNameBox.Text.Trim();
         if (!SunshineApiClient.IsValidPairingPin(pin))
         {
-            PairingStatusText.Text = "Enter the four digits shown by the PiuLink client.";
-            PairingStatusText.Foreground = ResourceBrush("WarningBrush");
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Invalid");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "WarningBrush");
             return;
         }
 
         if (string.IsNullOrWhiteSpace(clientName))
         {
-            PairingStatusText.Text = "Enter a name for this client.";
-            PairingStatusText.Foreground = ResourceBrush("WarningBrush");
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Name");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "WarningBrush");
             return;
         }
 
         SetSunshineControlsBusy(isBusy: true);
         PageArtwork.PlayPairing();
-        PairingStatusText.Text = "Sending the PIN to Sunshine…";
-        PairingStatusText.Foreground = ResourceBrush("MutedBrush");
+        BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Sending");
+        PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
 
         try
         {
@@ -3339,8 +3373,9 @@ public partial class MainWindow : Window
                 credential.Username,
                 credential.Secret);
             PairingPinBox.Clear();
-            PairingStatusText.Text = $"{clientName} was paired successfully.";
-            PairingStatusText.Foreground = ResourceBrush("SuccessBrush");
+            if (_tabletStep is TabletStep.Pin or TabletStep.Add) SetTabletStep(TabletStep.Open);
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Done");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "SuccessBrush");
             var overview = await _sunshineApi.GetOverviewAsync(
                 credential.Username,
                 credential.Secret);
@@ -3350,7 +3385,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             ShowEngineFailure(PairingStatusText, exception);
-            PairingStatusText.Foreground = ResourceBrush("ErrorBrush");
+            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush");
             await _log.WriteAsync($"Sunshine pairing failed: {exception.GetType().Name}");
         }
         finally
@@ -3844,6 +3879,7 @@ public partial class MainWindow : Window
 
     private void OpenTailscale_Click(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) { OpenIntegrated("Network"); Reveal(TailscaleGuideStatusText); return; }
         NetworkNavButton.IsChecked = true;
     }
 
@@ -3914,6 +3950,7 @@ public partial class MainWindow : Window
 
     private void OpenSunshine_Click(object sender, RoutedEventArgs e)
     {
+        if (_desktop != null) { OpenIntegrated("Service"); Reveal(SunshineConnectButton); return; }
         StreamingNavButton.IsChecked = true;
         SunshineConnectButton.Focus();
     }

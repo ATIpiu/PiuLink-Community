@@ -133,6 +133,41 @@ public sealed class SunshineApiClient : IDisposable
             state.RootElement.GetProperty("activeStreams").GetInt32());
     }
 
+    public sealed record PairedDevice(string Id, string Name);
+
+    public async Task<IReadOnlyList<PairedDevice>> GetPairedDevicesAsync(string username, string password)
+    {
+        using var json = await GetJsonAsync("api/clients/list", username, password, CancellationToken.None);
+        return json.RootElement.GetProperty("named_certs").EnumerateArray()
+            .Select(client => new PairedDevice(client.GetProperty("uuid").GetString() ?? throw new JsonException("Missing device ID"), client.GetProperty("name").GetString() ?? "设备"))
+            .ToArray();
+    }
+
+    public async Task<bool> ConfigureDeviceAccessAsync(string action, string owner, string username, string password,
+        CancellationToken token, string? name = null, string? certificate = null, string? requestId = null, string? address = null)
+    {
+        if (!_endpoint.IsLoopback) throw new InvalidOperationException("Device access administration is local.");
+        using var request = CreateRequest(HttpMethod.Post, "api/piulink/device-access", username, password);
+        request.Content = JsonContent.Create(new { action, owner, name, certificate, requestId, address });
+        using var response = await _httpClient.SendAsync(request, token).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        using var reply = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
+        return reply.RootElement.GetProperty("status").GetBoolean();
+    }
+    public async Task RevokePairingAsync(string id, string username, string password)
+    {
+        // The engine compares the UUID text byte for byte, including letter case.
+        if (!Guid.TryParse(id, out _)) throw new ArgumentException("Invalid device ID", nameof(id));
+        using var request = CreateRequest(HttpMethod.Post, "api/clients/unpair", username, password);
+        request.Content = JsonContent.Create(new { uuid = id });
+        using var response = await _httpClient.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        if (!json.RootElement.GetProperty("status").GetBoolean() &&
+            (await GetPairedDevicesAsync(username, password)).Any(device => device.Id == id))
+            throw new InvalidOperationException("这台设备仍在配对列表中，请刷新后重试。");
+    }
+
     public async Task<int> GetActiveStreamCountAsync(string username, string password, CancellationToken token)
     {
         using var state = await GetJsonAsync("api/piulink/state", username, password, token);

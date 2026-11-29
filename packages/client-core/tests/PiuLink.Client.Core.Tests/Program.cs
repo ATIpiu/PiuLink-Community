@@ -17,6 +17,7 @@ if (args.FirstOrDefault() == "stream" && Environment.GetEnvironmentVariable("PIU
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Windows device identity produces verifiable signatures without exporting its key", DeviceKeyTests.Run),
     ("Matches Host companion contract and preserves desktop preferences", CompanionTests.Run),
     ("LAN discovery retains a valid Host alongside a malformed response", CompanionTests.DiscoverMixedResponses),
     ("Verifies HTTP XML status, quit, fast 409 failure, bounded discovery, and identity disposal", CompanionTests.VerifyBugfixContracts),
@@ -25,7 +26,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Parses host with explicit port", ParseHostPort),
     ("Parses bracketed IPv6", ParseIpv6),
     ("Rejects URL input", RejectUrl),
-    ("Host invitation matches the directory protocol and rejects changed origins", TestHostInvitation),
+    ("Host invitation matches the directory protocol and supports explicit HTTPS services", TestHostInvitation),
     ("Recognizes Tailscale IPv4", RecognizeTailscaleIpv4),
     ("Recognizes Tailscale IPv6", RecognizeTailscaleIpv6),
     ("Recognizes Tailscale MagicDNS", RecognizeTailscaleDns),
@@ -205,7 +206,17 @@ static async Task TestHostInvitation()
     var invitation = PiuLink.Rendezvous.HostInvite.FromOwner(new string('a', 64), id);
     Equal("459617d8c4ee175243e93401e6f519aac468220ae2e04d14fae2457320c2ff53", invitation.Room);
     True(PiuLink.Rendezvous.HostInvite.Parse(invitation.Link) == invitation);
-    Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(invitation.Link.Replace("atipiu.org", "example.test")));
+    var selfHosted = PiuLink.Rendezvous.HostInvite.FromOwner(new string('a', 64), id, "https://example.test/piulink/");
+    True(PiuLink.Rendezvous.HostInvite.Parse(selfHosted.Link) == selfHosted);
+    Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(selfHosted.Link.Replace("https:", "http:")));
+    var access = invitation.WithDeviceAccess(new string('a', 64), new string('B', 64),
+        new[] { System.Net.IPAddress.Parse("192.168.1.8"), System.Net.IPAddress.Parse("100.70.102.126"),
+            System.Net.IPAddress.Parse("fd7a:115c:a1e0::123"), System.Net.IPAddress.Parse("203.0.113.4") });
+    True(PiuLink.Rendezvous.HostInvite.Parse(access.Link) == access);
+    Equal("192.168.1.8~100.70.102.126~fd7a:115c:a1e0::123", access.LocalHints);
+    True(!string.Equals(access.AccessSecret, access.Room, StringComparison.OrdinalIgnoreCase));
+    Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(access.Link.Replace("192.168.1.8", "127.0.0.1")));
+    Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(access.Link.Replace("192.168.1.8", "example.test")));
     Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(invitation.Link[..^1]));
     True(!PiuLink.Rendezvous.HostInvite.IsCandidate(System.Net.IPAddress.Parse("::ffff:127.0.0.1")));
     True(!PiuLink.Rendezvous.HostInvite.IsCandidate(System.Net.IPAddress.Parse("169.254.1.1")));

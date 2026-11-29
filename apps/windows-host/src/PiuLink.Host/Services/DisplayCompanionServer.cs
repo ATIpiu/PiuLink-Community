@@ -51,6 +51,9 @@ public sealed class DisplayCompanionServer : IDisposable
         string CreateStatus, DisplayTopologyService.VirtualDesktopMode? VirtualDesktop = null, SunshineApiClient.VideoSize? EncodedVideo = null);
     internal Func<string, SessionDisplayCommand, CancellationToken, Task<SessionDisplayState>>? SessionDisplays { get; set; }
     public Func<string, string, string, CancellationToken, Task<bool>>? UpdateLease { get; set; }
+    internal Func<IPEndPoint, IPEndPoint, string?>? DiscoverDeviceKey { get; set; }
+    internal Func<Stream, IPEndPoint, IPEndPoint, CancellationToken, Task>? AuthenticateDevice { get; set; }
+    internal Func<string?, string, string, IPEndPoint, IPEndPoint, Func<Task<bool>>, CancellationToken, Task<bool>>? PrepareAuthorizedDevice { get; set; }
     internal Func<X509Certificate2> LoadTlsCertificate { get; set; } = PairedDisplaySecurity.LoadServerCertificate;
     internal Func<X509Certificate?, bool> AuthenticatePeer { get; set; } = PairedDisplaySecurity.IsPaired;
     internal Func<SunshineDisplay, IReadOnlyList<DisplayTopologyService.DisplayMode>> ReadModes { get; set; } = display =>
@@ -161,6 +164,23 @@ public sealed class DisplayCompanionServer : IDisposable
             readTimeout.CancelAfter(TimeSpan.FromSeconds(10));
             var prefix = new byte[1];
             if (await client.Client.ReceiveAsync(prefix, SocketFlags.Peek, readTimeout.Token) == 0) return;
+            if (prefix[0] is 1 or 2)
+            {
+                if (prefix[0] == 2)
+                {
+                    if (client.Client.RemoteEndPoint is IPEndPoint source && client.Client.LocalEndPoint is IPEndPoint target &&
+                        DiscoverDeviceKey?.Invoke(source, target) is string key)
+                    {
+                        await network.ReadExactlyAsync(prefix, readTimeout.Token);
+                        await network.WriteAsync(System.Text.Encoding.ASCII.GetBytes(key), readTimeout.Token);
+                    }
+                    return;
+                }
+                if (AuthenticateDevice is not null && client.Client.RemoteEndPoint is IPEndPoint peer &&
+                    client.Client.LocalEndPoint is IPEndPoint local)
+                    await AuthenticateDevice(network, peer, local, cancellationToken);
+                return;
+            }
             using var certificate = prefix[0] == 22 ? LoadTlsCertificate() : null;
             using var tls = certificate is null ? null : new SslStream(network, true,
                 (_, peer, _, _) => AuthenticatePeer(peer));
@@ -400,15 +420,26 @@ public sealed class DisplayCompanionServer : IDisposable
                     }
                     try
                     {
-                        var applied = _selectWithScale is not null
-                            ? await _selectWithScale(deviceId, exclusive, width, height, gatherWindows,
+                        Task<bool> ApplyAsync() => _selectWithScale is not null
+                            ? _selectWithScale(deviceId, exclusive, width, height, gatherWindows,
                                 scalePercent, cancellationToken)
                             : _selectWithWindows is not null
-                            ? await _selectWithWindows(deviceId, exclusive, width, height, gatherWindows, cancellationToken)
-                            : await _selectDisplay(deviceId, exclusive, width, height, cancellationToken);
+                            ? _selectWithWindows(deviceId, exclusive, width, height, gatherWindows, cancellationToken)
+                            : _selectDisplay(deviceId, exclusive, width, height, cancellationToken);
+                        var permit = root.TryGetProperty("accessPermit", out var accessPermit) &&
+                            accessPermit.ValueKind == JsonValueKind.String ? accessPermit.GetString() : null;
+                        var applied = PrepareAuthorizedDevice is not null
+                            ? await PrepareAuthorizedDevice(permit, DisplayRequestContext.Owner.Value!,
+                                DisplayRequestContext.RequestId.Value!, (IPEndPoint)client.Client.RemoteEndPoint!,
+                                (IPEndPoint)client.Client.LocalEndPoint!, ApplyAsync, cancellationToken)
+                            : await ApplyAsync();
                         await WriteResponseAsync(stream, applied ? 200 : 409,
                             applied ? new { status = "ready", requestId = DisplayRequestContext.RequestId.Value,
                                 expiresAt = DateTimeOffset.UtcNow.AddSeconds(45) } : new { error = "stream_active" }, cancellationToken);
+                    }
+                    catch (AuthenticationException)
+                    {
+                        await WriteResponseAsync(stream, 403, new { error = "device_authorization_required" }, cancellationToken);
                     }
                     catch (RetainedDisplayRouteException)
                     {

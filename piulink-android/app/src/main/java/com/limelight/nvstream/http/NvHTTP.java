@@ -440,6 +440,7 @@ public class NvHTTP {
         details.runningGameId = getCurrentGame(serverInfo);
 
         // The MJOLNIR codename was used by GFE but never by any third-party server
+        details.deviceAccessRequired = "1".equals(getXmlString(serverInfo, "PiuLinkDeviceAccess", false));
         details.nvidiaServer = getXmlString(serverInfo, "state", true).contains("MJOLNIR");
 
         // We could reach it so it's online

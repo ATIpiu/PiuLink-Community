@@ -27,7 +27,6 @@
   </ItemGroup>
 
   <Target Name="PublishPiuLinkHost" BeforeTargets="BeforeBuild">
-    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\Generate-UninstallAction.ps1&quot; -OutputPath &quot;$(MSBuildThisFileDirectory)obj\SunshineRemoval.wxi&quot;" />
     <XmlPeek XmlInputPath="$(HostProject)" Query="/Project/PropertyGroup/Version/text()">
       <Output TaskParameter="Result" PropertyName="HostVersion" />
     </XmlPeek>

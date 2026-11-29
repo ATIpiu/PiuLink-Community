@@ -1,0 +1,310 @@
+using System.Security.Cryptography;
+using System.Text;
+using PiuLink.Rendezvous;
+
+namespace PiuLink.Host.Core.Access;
+
+public enum OwnerDecision { Decline, AllowOnce, TrustDevice }
+
+public enum DeviceAccessStatus
+{
+    Authorized,
+    Unavailable,
+    InviteRequired,
+    PasswordRequired,
+    PasswordRejected,
+    ProofRejected,
+    RouteDisabled,
+    RateLimited,
+    DeviceLimit,
+    Declined
+}
+
+public sealed record DeviceAccessResult(DeviceAccessStatus Status, string? LaunchPermit = null, string? Method = null)
+{
+    public override string ToString() => Status.ToString();
+}
+
+public sealed record ConnectedDevice(string KeyFingerprint, string StreamCertificate, string Name,
+    DateTimeOffset LastConnected, bool Trusted)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string DisplayLabel => $"{Name} · {KeyFingerprint[..12]}";
+}
+
+/// <summary>Values are assigned by the server from a pinned TLS connection and authenticated stream route.</summary>
+public sealed record DeviceAccessChannel(Guid ConnectionId, Guid RouteId,
+    string StreamCertificate, bool IsPublic);
+
+/// <summary>Issues one-use permits after checking device key possession and the host's access settings.</summary>
+public sealed class DeviceAccessAuthority
+{
+    private static readonly TimeSpan ChallengeLifetime = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan PermitLifetime = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan PasswordWindow = TimeSpan.FromMinutes(1);
+    private const int MaxPending = 32;
+    private const int MaxDevices = 128;
+    private const int AttemptsPerWindow = 12;
+    private const int InvitationBytes = 32;
+    internal const int PasswordIterations = 600_000;
+
+    private readonly object _gate = new();
+    private readonly string _hostKey;
+    private readonly TimeProvider _clock;
+    private readonly DeviceAccessStore _store;
+    private readonly Dictionary<Guid, Challenge> _challenges = [];
+    private readonly Dictionary<string, Permit> _permits = new(StringComparer.Ordinal);
+    private readonly Queue<long> _failedPasswords = new();
+    private DeviceAccessState _state;
+    private byte[]? _invitationHash;
+    private DateTimeOffset _invitationExpiry;
+    private bool _publicEnabled;
+
+    public DeviceAccessAuthority(string hostKey, string stateFile, TimeProvider? clock = null)
+    {
+        if (!DeviceProof.IsFingerprint(hostKey)) throw new ArgumentException("Invalid host public key fingerprint.", nameof(hostKey));
+        _hostKey = hostKey;
+        _clock = clock ?? TimeProvider.System;
+        _store = new DeviceAccessStore(stateFile);
+        _state = _store.Load(hostKey);
+    }
+
+    public bool HasPassword { get { lock (_gate) return _state.Password is not null; } }
+    public bool MatchesConfiguredPassword(string password) { lock (_gate) return CheckPassword(password); }
+
+    public void SetPassword(string password)
+    {
+        if (!ValidPassword(password)) throw new ArgumentException("Use 8 to 128 characters for the connection password.", nameof(password));
+        var salt = RandomNumberGenerator.GetBytes(16);
+        var hash = DerivePassword(password, salt);
+        lock (_gate)
+        {
+            Commit(_state with { Password = new(salt, hash) });
+            _challenges.Clear();
+            _permits.Clear();
+            _failedPasswords.Clear();
+        }
+    }
+
+    public void SetInvitation(ReadOnlySpan<byte> secret, DateTimeOffset expiry)
+    {
+        if (secret.Length != InvitationBytes) throw new ArgumentException("Invalid invitation secret.", nameof(secret));
+        lock (_gate)
+        {
+            _invitationHash = SHA256.HashData(secret);
+            _invitationExpiry = expiry;
+        }
+    }
+
+    public void CloseInvitation()
+    {
+        lock (_gate) _invitationHash = null;
+    }
+
+    public void SetPublicEnabled(bool enabled)
+    {
+        lock (_gate)
+        {
+            _publicEnabled = enabled;
+            if (enabled) return;
+            foreach (var pair in _challenges.Where(item => item.Value.Channel.IsPublic).ToArray())
+                _challenges.Remove(pair.Key);
+            foreach (var pair in _permits.Where(item => item.Value.IsPublic).ToArray())
+                _permits.Remove(pair.Key);
+        }
+    }
+
+    public ConnectedDevice[] GetDevices()
+    {
+        lock (_gate) return _state.Devices.OrderByDescending(device => device.LastConnected).ToArray();
+    }
+
+    /// <summary>The local owner authentication flow calls this after verifying user presence.</summary>
+    public bool SetTrustFromLocalOwner(string keyFingerprint, bool trusted)
+    {
+        lock (_gate)
+        {
+            var device = FindDevice(keyFingerprint);
+            if (device is null) return false;
+            if (device.Trusted == trusted) return true;
+            SaveDevice(device with { Trusted = trusted });
+            RevokePermits(keyFingerprint);
+            return true;
+        }
+    }
+
+    public bool RemoveDeviceFromLocalOwner(string keyFingerprint)
+    {
+        lock (_gate)
+        {
+            if (FindDevice(keyFingerprint) is null) return false;
+            Commit(_state with { Devices = _state.Devices.Where(device => device.KeyFingerprint != keyFingerprint).ToArray() });
+            RevokePermits(keyFingerprint);
+            // A proof issued earlier could otherwise register the removed key again.
+            _challenges.Clear();
+            return true;
+        }
+    }
+
+    public string? IssueChallenge(DeviceAccessChannel channel, bool allowAttended = false)
+    {
+        if (channel.ConnectionId == Guid.Empty || channel.RouteId == Guid.Empty ||
+            !DeviceProof.IsFingerprint(channel.StreamCertificate)) return null;
+
+        lock (_gate)
+        {
+            if ((_state.Password is null && !allowAttended) || (channel.IsPublic && !_publicEnabled)) return null;
+            var now = _clock.GetTimestamp();
+            PurgeExpired(now);
+            if (!_challenges.ContainsKey(channel.ConnectionId) && _challenges.Count >= MaxPending) return null;
+            var nonce = RandomToken();
+            _challenges[channel.ConnectionId] = new(channel, nonce, now);
+            return nonce;
+        }
+    }
+
+    public void EndChallenge(Guid connectionId)
+    {
+        lock (_gate) _challenges.Remove(connectionId);
+    }
+
+    public DeviceAccessResult Authorize(DeviceAccessChannel channel, byte[] key, byte[] signature,
+        string? name, string? password, byte[]? invitation, bool directAddress = false)
+        => AuthorizeCore(channel, key, signature, name, password, invitation, directAddress, false, OwnerDecision.Decline);
+
+    internal async Task<DeviceAccessResult> RequestApprovalAsync(DeviceAccessChannel channel, byte[] key, byte[] signature,
+        string? name, byte[]? invitation, bool directAddress, Func<string, string, CancellationToken, Task<OwnerDecision>> confirm,
+        CancellationToken token)
+    {
+        try
+        {
+            var check = AuthorizeCore(channel, key, signature, name, null, invitation, directAddress, true, OwnerDecision.Decline);
+            if (check.Status != DeviceAccessStatus.PasswordRequired) return check;
+            var decision = await confirm(DeviceName(name), DeviceProof.Fingerprint(key), token).ConfigureAwait(false);
+            if (decision is not (OwnerDecision.AllowOnce or OwnerDecision.TrustDevice))
+                return new(DeviceAccessStatus.Declined);
+            token.ThrowIfCancellationRequested();
+            return AuthorizeCore(channel, key, signature, name, null, invitation, directAddress, false, decision);
+        }
+        finally { EndChallenge(channel.ConnectionId); }
+    }
+
+    private DeviceAccessResult AuthorizeCore(DeviceAccessChannel channel, byte[] key, byte[] signature,
+        string? name, string? password, byte[]? invitation, bool directAddress, bool awaitingOwner, OwnerDecision decision)
+    {
+        lock (_gate)
+        {
+            var now = _clock.GetTimestamp();
+            PurgeExpired(now);
+            if (channel.IsPublic && !_publicEnabled) return new(DeviceAccessStatus.RouteDisabled);
+            if (!_challenges.TryGetValue(channel.ConnectionId, out var challenge) || challenge.Channel != channel)
+                return new(DeviceAccessStatus.ProofRejected);
+            if (!awaitingOwner) _challenges.Remove(channel.ConnectionId);
+            var transcript = DeviceProof.Transcript(_hostKey, challenge.Nonce, channel.StreamCertificate);
+            if (!DeviceProof.Verify(key, signature, transcript)) return new(DeviceAccessStatus.ProofRejected);
+
+            var keyFingerprint = DeviceProof.Fingerprint(key);
+            var device = FindDevice(keyFingerprint);
+            if (device is not null && device.StreamCertificate != channel.StreamCertificate)
+                return new(DeviceAccessStatus.ProofRejected);
+            if (device is null && _state.Devices.Any(item => item.StreamCertificate == channel.StreamCertificate))
+                return new(DeviceAccessStatus.ProofRejected);
+
+            if (device is null && !(directAddress && invitation is null) && !ValidInvitation(invitation)) return new(DeviceAccessStatus.InviteRequired);
+            if (device is null && _state.Devices.Length >= MaxDevices) return new(DeviceAccessStatus.DeviceLimit);
+            if (device?.Trusted != true && decision == OwnerDecision.Decline)
+            {
+                if (password is null) return new(DeviceAccessStatus.PasswordRequired);
+                if (_failedPasswords.Count >= AttemptsPerWindow) return new(DeviceAccessStatus.RateLimited);
+                if (!CheckPassword(password))
+                {
+                    _failedPasswords.Enqueue(now);
+                    return new(DeviceAccessStatus.PasswordRejected);
+                }
+            }
+
+            if (_permits.Count >= MaxPending) return new(DeviceAccessStatus.RateLimited);
+            var connected = device ?? new(keyFingerprint, channel.StreamCertificate, DeviceName(name), default, false);
+            var trusted = connected.Trusted || decision == OwnerDecision.TrustDevice;
+            SaveDevice(connected with { LastConnected = _clock.GetUtcNow(), Trusted = trusted });
+            var permit = RandomToken();
+            _permits.Add(permit, new(keyFingerprint, channel.StreamCertificate, channel.RouteId, channel.IsPublic, now));
+            return new(DeviceAccessStatus.Authorized, permit, trusted ? "trusted" : decision == OwnerDecision.AllowOnce ? "once" : "password");
+        }
+    }
+
+    public bool ConsumeLaunchPermit(string? token, string streamCertificate, Guid routeId)
+    {
+        if (!DeviceProof.IsFingerprint(token)) return false;
+        lock (_gate)
+        {
+            PurgeExpired(_clock.GetTimestamp());
+            if (!_permits.TryGetValue(token!, out var permit) ||
+                permit.StreamCertificate != streamCertificate || permit.RouteId != routeId ||
+                (permit.IsPublic && !_publicEnabled)) return false;
+
+            _permits.Remove(token!);
+            return true;
+        }
+    }
+
+    private bool ValidInvitation(byte[]? invitation) => invitation is { Length: InvitationBytes } &&
+        _invitationHash is not null && _clock.GetUtcNow() < _invitationExpiry &&
+        CryptographicOperations.FixedTimeEquals(SHA256.HashData(invitation), _invitationHash);
+
+    private bool CheckPassword(string password)
+    {
+        if (_state.Password is not { } stored || !ValidPassword(password)) return false;
+        var hash = DerivePassword(password, stored.Salt);
+        try { return CryptographicOperations.FixedTimeEquals(hash, stored.Hash); }
+        finally { CryptographicOperations.ZeroMemory(hash); }
+    }
+
+    private void PurgeExpired(long now)
+    {
+        foreach (var pair in _challenges.Where(item => _clock.GetElapsedTime(item.Value.Issued, now) >= ChallengeLifetime).ToArray())
+            _challenges.Remove(pair.Key);
+        foreach (var pair in _permits.Where(item => _clock.GetElapsedTime(item.Value.Issued, now) >= PermitLifetime).ToArray())
+            _permits.Remove(pair.Key);
+        while (_failedPasswords.TryPeek(out var oldest) && _clock.GetElapsedTime(oldest, now) >= PasswordWindow)
+            _failedPasswords.Dequeue();
+    }
+
+    private ConnectedDevice? FindDevice(string key) => _state.Devices.FirstOrDefault(device => device.KeyFingerprint == key);
+
+    private void SaveDevice(ConnectedDevice replacement) =>
+        Commit(_state with { Devices = [.. _state.Devices.Where(device => device.KeyFingerprint != replacement.KeyFingerprint), replacement] });
+
+    private void Commit(DeviceAccessState state)
+    {
+        _store.Save(state);
+        _state = state;
+    }
+
+    private void RevokePermits(string key)
+    {
+        foreach (var pair in _permits.Where(item => item.Value.KeyFingerprint == key).ToArray())
+            _permits.Remove(pair.Key);
+    }
+
+    private static string DeviceName(string? name)
+    {
+        var trimmed = name?.Trim();
+        return trimmed is { Length: > 0 and <= 80 } && !trimmed.Any(char.IsControl) ? trimmed : "PiuLink";
+    }
+
+    public static bool ValidPassword(string? password) =>
+        password is { Length: >= 8 and <= 128 } && !password.All(char.IsWhiteSpace) && !password.Any(char.IsControl);
+
+    private static byte[] DerivePassword(string password, byte[] salt)
+    {
+        var text = Encoding.UTF8.GetBytes(password);
+        try { return Rfc2898DeriveBytes.Pbkdf2(text, salt, PasswordIterations, HashAlgorithmName.SHA256, 32); }
+        finally { CryptographicOperations.ZeroMemory(text); }
+    }
+
+    private static string RandomToken() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+
+    private sealed record Challenge(DeviceAccessChannel Channel, string Nonce, long Issued);
+    private sealed record Permit(string KeyFingerprint, string StreamCertificate, Guid RouteId, bool IsPublic, long Issued);
+}

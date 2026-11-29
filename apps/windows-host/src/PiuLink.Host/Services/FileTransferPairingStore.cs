@@ -32,13 +32,14 @@ internal sealed class FileTransferPairingStore(string registryPath = @"Software\
 
     // FileTransferPeers is the authoritative, atomically replaced record. Old hashes are
     // read only when migrating a previously unbound device.
-    public string? Bind(FileTransferPairRequest request, bool approveLegacy = false)
+    public string? Bind(FileTransferPairRequest request, bool approveLegacy = false, Func<string, bool>? isStillPaired = null)
     {
         if (!ValidDeviceId(request.DeviceId) || request.CertificateFingerprint.Length != 64 ||
             !request.CertificateFingerprint.All(char.IsAsciiHexDigit) || !IPAddress.TryParse(request.RemoteAddress, out var ip))
             throw new ArgumentException("Invalid file-transfer identity.");
         lock (Gate)
         {
+            if (isStillPaired is not null && !isStillPaired(request.CertificateFingerprint)) return null;
             var peers = Peers();
             var bound = peers.SingleOrDefault(p => p.CertificateFingerprint == request.CertificateFingerprint);
             var legacy = peers.SingleOrDefault(p => p.CertificateFingerprint is null && p.DeviceId == request.DeviceId);
@@ -63,6 +64,21 @@ internal sealed class FileTransferPairingStore(string registryPath = @"Software\
             using var key = Registry.CurrentUser.CreateSubKey(registryPath);
             key.SetValue("FileTransferPeers", JsonSerializer.Serialize(peers), RegistryValueKind.String);
             return token;
+        }
+    }
+
+    public void RemoveByCertificate(string fingerprint)
+    {
+        if (fingerprint.Length != 64 || !fingerprint.All(char.IsAsciiHexDigit))
+            throw new ArgumentException("Invalid certificate fingerprint.", nameof(fingerprint));
+        lock (Gate)
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(registryPath, writable: true);
+            if (key?.GetValue("FileTransferPeers") is not string json) return;
+            var records = JsonSerializer.Deserialize<List<JsonElement>>(json) ?? throw new IOException("文件传输设备列表为空。");
+            if (records.RemoveAll(row => row.TryGetProperty(nameof(Peer.CertificateFingerprint), out var cert)
+                    && string.Equals(cert.GetString(), fingerprint, StringComparison.OrdinalIgnoreCase)) > 0)
+                key.SetValue("FileTransferPeers", JsonSerializer.Serialize(records), RegistryValueKind.String);
         }
     }
 

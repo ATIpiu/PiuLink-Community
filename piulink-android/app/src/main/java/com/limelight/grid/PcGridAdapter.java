@@ -17,6 +17,9 @@ import java.util.Comparator;
 
 public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
 
+    private java.util.function.BiConsumer<View, PcView.ComputerObject> deviceActions;
+    public void setDeviceActions(java.util.function.BiConsumer<View, PcView.ComputerObject> actions) { deviceActions = actions; }
+
     private final java.util.function.Consumer<ComputerDetails> openDesktop;
     private final java.util.function.Consumer<ComputerDetails> openLibrary;
 
@@ -68,11 +71,14 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
         sortList();
     }
 
-    private void sortList() {
+    public void sortList() {
         Collections.sort(itemList, new Comparator<PcView.ComputerObject>() {
             @Override
             public int compare(PcView.ComputerObject lhs, PcView.ComputerObject rhs) {
-                return lhs.details.name.toLowerCase().compareTo(rhs.details.name.toLowerCase());
+                boolean onlineLeft = lhs.details.state == ComputerDetails.State.ONLINE;
+                boolean onlineRight = rhs.details.state == ComputerDetails.State.ONLINE;
+                if (onlineLeft != onlineRight) return onlineLeft ? -1 : 1;
+                return lhs.details.name.compareToIgnoreCase(rhs.details.name);
             }
         });
     }
@@ -150,11 +156,20 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
             invite.setContentDescription(hasInvite ? context.getString(R.string.open_invite_named, obj.details.name) : null);
             invite.setOnClickListener(hasInvite ? v -> openInvite.accept(obj.details) : null);
             // A single local illustration keeps additional computers in a compact list.
-            parentView.findViewById(R.id.pcLunarCover).setVisibility(
-                    !itemList.isEmpty() && itemList.get(0) == obj ? View.VISIBLE : View.GONE);
+            ImageView cover = parentView.findViewById(R.id.pcLunarCover);
+            boolean first = !itemList.isEmpty() && itemList.get(0) == obj;
+            cover.setVisibility(first ? View.VISIBLE : View.GONE);
+            if (first) com.limelight.piulink.DesktopCover.bind(context, obj.details.uuid, cover);
+            cover.setOnClickListener(canTryDesktop ? v -> openDesktop.accept(obj.details) :
+                    obj.details.state == ComputerDetails.State.ONLINE ? v -> openDesktop.accept(obj.details) : null);
+            cover.setClickable(canTryDesktop || obj.details.state == ComputerDetails.State.ONLINE);
+            cover.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            cover.setContentDescription(context.getString(R.string.pc_open_desktop_named, obj.details.name));
+            View more = parentView.findViewById(R.id.pcDeviceActions);
+            if (more != null) more.setOnClickListener(v -> { if (deviceActions != null) deviceActions.accept(v, obj); });
             parentView.findViewById(R.id.grid_image_layout).setVisibility(available ? View.GONE : View.VISIBLE);
             parentView.setActivated(available);
-            txtView.setTextColor(getColorCompat(available ? android.R.color.white : R.color.home_ink));
+            txtView.setTextColor(getColorCompat(R.color.home_ink));
             imgView.setColorFilter(getColorCompat(available ? R.color.home_device_action : R.color.home_muted));
             statusView.setCompoundDrawablesRelativeWithIntrinsicBounds(available ? R.drawable.pc_online_dot : 0, 0, 0, 0);
             parentView.findViewById(R.id.pcActions).setVisibility(canTryDesktop ? View.VISIBLE : View.GONE);

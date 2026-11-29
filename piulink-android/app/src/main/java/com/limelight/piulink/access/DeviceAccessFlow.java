@@ -1,0 +1,174 @@
+package com.limelight.piulink.access;
+
+import android.content.Context;
+import android.net.Network;
+import android.os.SystemClock;
+
+import com.limelight.binding.PlatformBinding;
+import com.limelight.utils.NetHelper;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.SocketException;
+import java.net.Socket;
+import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+
+public final class DeviceAccessFlow {
+    private static final int PORT = 48011;
+    private static final String PREFS = "piulink_access_hosts";
+    private static final ConcurrentHashMap<String, SavedPermit> permits = new ConcurrentHashMap<>();
+
+    public static final class ConfirmHost extends IOException {
+        public final String fingerprint;
+        public ConfirmHost(String fingerprint) { super("Confirm host identity"); this.fingerprint = fingerprint; }
+    }
+
+    public static String discoverKey(Context context, String address) throws IOException {
+        Network network = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(address));
+        try { return discoverAt(address, network); }
+        catch (IOException error) {
+            if (network == null || !NetHelper.isNetworkBindingDenied(error)) throw error;
+            return discoverAt(address, null);
+        }
+    }
+
+    private static String discoverAt(String address, Network network) throws IOException {
+        try (Socket socket = network == null ? new Socket() : network.getSocketFactory().createSocket()) {
+            socket.connect(new InetSocketAddress(address, PORT), 1500);
+            socket.setSoTimeout(1800);
+            socket.getOutputStream().write(2);
+            byte[] bytes = new byte[64];
+            new java.io.DataInputStream(socket.getInputStream()).readFully(bytes);
+            String key = new String(bytes, java.nio.charset.StandardCharsets.US_ASCII);
+            if (!key.matches("[A-F0-9]{64}")) throw new IOException("Invalid identity response");
+            return key;
+        }
+    }
+
+    public static final class AuthRequired extends IOException {
+        public final String status;
+        public AuthRequired(String status) {
+            super("PiuLink connection authorization " + status);
+            this.status = status;
+        }
+    }
+
+    private static final ConcurrentHashMap<String, String> sessionMethods = new ConcurrentHashMap<>();
+    public static String sessionMethod(String hostId) {
+        return hostId == null ? "" : sessionMethods.getOrDefault(key(hostId), "");
+    }
+
+    private static final class SavedPermit {
+        final String address;
+        final String value;
+        final long expires = SystemClock.elapsedRealtime() + 30000;
+
+        SavedPermit(String address, String value) {
+            this.address = address;
+            this.value = value;
+        }
+    }
+
+    private DeviceAccessFlow() { }
+
+    private static String key(String hostId) {
+        return hostId.toLowerCase(Locale.ROOT);
+    }
+
+    public static String pinnedKey(Context context, String hostId) {
+        return hostId == null ? null : context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(key(hostId), null);
+    }
+
+    public static void remember(Context context, String hostId, String hostKey, String address, String permit, String method) {
+        sessionMethods.put(key(hostId), method);
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(key(hostId), hostKey).apply();
+        permits.put(key(hostId), new SavedPermit(address, permit));
+    }
+
+    public static void forget(Context context, String hostId) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(key(hostId)).apply();
+        permits.remove(key(hostId));
+        sessionMethods.remove(key(hostId));
+    }
+
+    public static DeviceAccessClient.Result authorize(Context context, String address, String pin,
+                                                      String password, byte[] invitation) throws Exception {
+        return authorize(context, address, pin, password, invitation, false, false);
+    }
+
+    public static DeviceAccessClient.Result authorize(Context context, String address, String pin,
+            String password, byte[] invitation, boolean askOwner, boolean directAddress) throws Exception {
+        DeviceAccessKey identity = DeviceAccessKey.openOrCreate();
+        Network network = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(address));
+        try {
+            return authorizeAt(context, address, pin, password, invitation, identity, network, askOwner, directAddress);
+        } catch (Exception error) {
+            if (network == null || !NetHelper.isNetworkBindingDenied(error)) throw error;
+            NetHelper.noteDirectNetworkBindingDenied(network);
+            return authorizeAt(context, address, pin, password, invitation, identity, null, askOwner, directAddress);
+        }
+    }
+
+    private static DeviceAccessClient.Result authorizeAt(Context context, String address, String pin,
+                                                         String password, byte[] invitation, DeviceAccessKey identity,
+                                                         Network network, boolean askOwner, boolean directAddress) throws Exception {
+        try (Socket socket = network == null ? new Socket() : network.getSocketFactory().createSocket()) {
+            socket.connect(new InetSocketAddress(address, PORT), 3000);
+            if (localApprovalRoute(socket)) {
+                if (invitation == null) directAddress = true;
+                askOwner |= password == null;
+            }
+            DeviceAccessClient.Result result = DeviceAccessClient.authorize(socket, pin, PlatformBinding.getCryptoProvider(context),
+                    identity, android.os.Build.MODEL, password, invitation, askOwner, directAddress);
+            if (!"Authorized".equals(result.status)) throw new AuthRequired(result.status);
+            return result;
+        }
+    }
+
+    private static boolean localApprovalRoute(Socket socket) {
+        try {
+            InetAddress source = socket.getLocalAddress();
+            NetworkInterface adapter = NetworkInterface.getByInetAddress(source);
+            if (adapter != null) {
+                for (InterfaceAddress link : adapter.getInterfaceAddresses()) {
+                    if (source.equals(link.getAddress()) && samePrivateLan(source.getAddress(),
+                            socket.getInetAddress().getAddress(), link.getNetworkPrefixLength())) return true;
+                }
+            }
+        } catch (SocketException | SecurityException unavailable) {
+            // The password and explicit approval choices are still available.
+        }
+        return false;
+    }
+
+    static boolean samePrivateLan(byte[] local, byte[] peer, int prefix) {
+        if (local.length != 4 || peer.length != 4 || prefix < 0 || prefix > 32 ||
+                (local[0] & 255) != 192 || (local[1] & 255) != 168 ||
+                (peer[0] & 255) != 192 || (peer[1] & 255) != 168) return false;
+        for (int i = 0; i < 4; i++) {
+            int bits = Math.max(0, Math.min(8, prefix - 8 * i));
+            if (((local[i] ^ peer[i]) & (0xff << (8 - bits)) & 0xff) != 0) return false;
+        }
+        return true;
+    }
+
+    public static String launchPermit(Context context, String hostId, String address, String password) throws Exception {
+        return launchPermit(context, hostId, address, password, false);
+    }
+
+    public static String launchPermit(Context context, String hostId, String address, String password, boolean askOwner) throws Exception {
+        String pin = pinnedKey(context, hostId);
+        if (pin == null) return null;
+        SavedPermit saved = permits.remove(key(hostId));
+        if (saved != null && saved.address.equalsIgnoreCase(address) && SystemClock.elapsedRealtime() < saved.expires)
+            return saved.value;
+        DeviceAccessClient.Result result = authorize(context, address, pin, password, null, askOwner, false);
+        sessionMethods.put(key(hostId), result.method);
+        return result.launchPermit;
+    }
+}

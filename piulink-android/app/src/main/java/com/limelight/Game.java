@@ -34,6 +34,7 @@ import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.piulink.AutoBitrateManager;
 import com.limelight.piulink.AutoCodecPolicy;
 import com.limelight.piulink.StreamViewport;
+import com.limelight.piulink.StreamLayout;
 import com.limelight.piulink.NetworkPathClassifier;
 import com.limelight.piulink.P2pReconnectPolicy;
 import com.limelight.piulink.ShortcutRailConfiguration;
@@ -134,6 +135,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private ControllerHandler controllerHandler;
     private KeyboardTranslator keyboardTranslator;
+    private com.limelight.piulink.KeyboardCustomization keySettings;
+    private final com.limelight.piulink.HeldRemoteKeys keyOwners = new com.limelight.piulink.HeldRemoteKeys();
+    private static final int BOTTOM_KEYS = Integer.MIN_VALUE, RAIL_KEYS = Integer.MIN_VALUE + 1;
     private VirtualController virtualController;
 
     private PreferenceConfiguration prefConfig;
@@ -206,6 +210,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     };
     private boolean pinching, pendingPinch;
     private float pinchSpan, pinchMidX, pinchMidY;
+    private double pinchWheelRemainder;
     private boolean softwareKeyboardVisible;
     private com.limelight.piulink.SessionInputHints inputHints;
     private boolean hostUsingMicrophone, demandMuted, demandCapture;
@@ -227,10 +232,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private TextView notificationOverlayView;
     private int requestedNotificationOverlayVisibility = View.GONE;
     private TextView performanceOverlayView;
-    private View bottomShortcutBar;
-    private String bottomShortcutMode;
-    private boolean physicalKeyboard;
-    private InputManager.InputDeviceListener shortcutDeviceListener;
     private ScrollView shortcutRail;
     private GridLayout shortcutRailItems;
     private View shortcutRailHandle;
@@ -411,6 +412,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        keySettings = new com.limelight.piulink.KeyboardCustomization(android.preference.PreferenceManager.getDefaultSharedPreferences(this));
         television = UiHelper.isTelevision(this);
 
         UiHelper.setLocale(this);
@@ -479,6 +481,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         // Listen for non-touch events on the game surface
         streamView = findViewById(R.id.surfaceView);
         touchCursor = findViewById(R.id.touchpadLocalCursor);
+        layoutPrefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+        applyCursorSize(StreamLayout.CURSOR_SIZE.read(layoutPrefs));
         streamView.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> drawTouchPointer());
         streamView.setOnGenericMotionListener(this);
         streamView.setOnKeyListener(this);
@@ -488,7 +492,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         // focus, so keep implicit soft-input display disabled until the user asks for it.
         streamView.setTextInputEnabled(false);
 
-        setupBottomShortcuts();
         setupShortcutRail();
         setupStreamMenu();
         getWindow().getDecorView().post(this::applyResponsiveStreamOverlayLayout);
@@ -918,6 +921,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (isInPictureInPictureMode()) {
                 isHidingOverlays = true;
+                hidePcKeyboard();
+                updateBottomShortcuts();
 
                 if (virtualController != null) {
                     virtualController.hide();
@@ -946,6 +951,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
             else {
                 isHidingOverlays = false;
+                updateBottomShortcuts();
 
                 // Restore overlays to previous state when leaving PiP
 
@@ -974,7 +980,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 UiHelper.notifyStreamExitingPiP(this);
             }
         }
-        refreshShortcutKeyboard();
+
     }
 
     @TargetApi(Build.VERSION_CODES.O)
@@ -1434,9 +1440,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         autoBitrateHandler.removeCallbacks(contentAdaptiveControlRetry);
         reconnectHandler.removeCallbacksAndMessages(null);
 
-        if (shortcutDeviceListener != null) {
-            ((InputManager)getSystemService(INPUT_SERVICE)).unregisterInputDeviceListener(shortcutDeviceListener);
-        }
         if (keyboardLayoutRoot != null && keyboardLayoutListener != null) {
             keyboardLayoutRoot.getViewTreeObserver()
                     .removeOnGlobalLayoutListener(keyboardLayoutListener);
@@ -1485,7 +1488,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onResume() {
         super.onResume();
-        refreshShortcutKeyboard();
+
         activityResumed = true;
         updateInputHints();
         startGrantedMicrophone();
@@ -1509,6 +1512,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onPause() {
         activityResumed = false;
+        hidePcKeyboard();
         updateInputHints();
         if (remoteMic != null) stopRemoteMicrophone();
         else updateMicControls();
@@ -1781,24 +1785,29 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private byte getModifierState(KeyEvent event) {
         // Start with the global modifier state to ensure we cover the case
         // detailed in https://github.com/moonlight-stream/moonlight-android/issues/840
-        byte modifier = getModifierState();
-        if (event.isShiftPressed()) {
-            modifier |= KeyboardPacket.MODIFIER_SHIFT;
-        }
-        if (event.isCtrlPressed()) {
-            modifier |= KeyboardPacket.MODIFIER_CTRL;
-        }
-        if (event.isAltPressed()) {
-            modifier |= KeyboardPacket.MODIFIER_ALT;
-        }
-        if (event.isMetaPressed()) {
-            modifier |= KeyboardPacket.MODIFIER_META;
-        }
-        return modifier;
+        byte modifiers = keyOwners.modifiers();
+        int meta = event.getMetaState();
+        if (event.isCtrlPressed()) modifiers |= mappedMeta(meta, KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT, KeyEvent.META_CTRL_LEFT_ON, KeyEvent.META_CTRL_RIGHT_ON);
+        if (event.isShiftPressed()) modifiers |= mappedMeta(meta, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT, KeyEvent.META_SHIFT_LEFT_ON, KeyEvent.META_SHIFT_RIGHT_ON);
+        if (event.isAltPressed()) modifiers |= mappedMeta(meta, KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT, KeyEvent.META_ALT_LEFT_ON, KeyEvent.META_ALT_RIGHT_ON);
+        if (event.isMetaPressed()) modifiers |= mappedMeta(meta, KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT, KeyEvent.META_META_LEFT_ON, KeyEvent.META_META_RIGHT_ON);
+        return modifiers;
     }
 
-    private byte getModifierState() {
-        return (byte) modifierFlags;
+    private byte mappedMeta(int meta, int left, int right, int leftMask, int rightMask) {
+        byte mask = 0;
+        if ((meta & leftMask) != 0 || (meta & (leftMask | rightMask)) == 0)
+            mask |= com.limelight.piulink.KeyboardCustomization.modifier(keySettings.target(left));
+        if ((meta & rightMask) != 0)
+            mask |= com.limelight.piulink.KeyboardCustomization.modifier(keySettings.target(right));
+        return mask;
+    }
+
+    private synchronized void sendOwnedKey(int device, int source, int target, short wire, boolean down, byte flags, KeyEvent event) {
+        byte mod = com.limelight.piulink.KeyboardCustomization.modifier(target);
+        boolean send = down ? keyOwners.press(device, source, wire, mod) : keyOwners.release(device, source, wire);
+        if (send) sendTrackedKeyboardInput(wire, down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP,
+                event == null ? keyOwners.modifiers() : getModifierState(event), flags);
     }
 
     public boolean isInputGrabbed() {
@@ -1825,6 +1834,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             for (java.util.Map.Entry<Short, Byte> key : releases.entrySet())
                 conn.sendKeyboardInput(key.getKey(), KeyboardPacket.KEY_UP, (byte) 0, key.getValue());
         }
+        keyOwners.clear();
         modifierFlags = 0;
     }
 
@@ -1835,8 +1845,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private boolean canSendRemoteText() {
+        return !streamMenuOpen && streamInputAvailable();
+    }
+
+    private boolean streamInputAvailable() {
         return conn != null && connected && activityResumed && hasWindowFocus()
-                && !streamMenuOpen && !shortcutRailOpen && !leavingStream
+                && !shortcutRailOpen && !leavingStream
                 && !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode());
     }
 
@@ -2031,7 +2045,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
             // We'll send it as a raw key event if we have a key mapping, otherwise we'll send it
             // as UTF-8 text (if it's a printable character).
-            short translated = keyboardTranslator.translate(event.getKeyCode(), event.getDeviceId());
+            int source = event.getKeyCode();
+            int target = keySettings.target(source);
+            int layoutDevice = target == source ? event.getDeviceId() : -1;
+            short translated = keyboardTranslator.translate(target, layoutDevice);
+            byte flags = target != source || keyboardTranslator.hasNormalizedMapping(source, layoutDevice) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED;
             if (translated == 0) {
                 // Make sure it has a valid Unicode representation and it's not a dead character
                 // (which we don't support). If those are true, we can send it as UTF-8 text.
@@ -2055,20 +2073,19 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // while Alt remains down is what advances the Windows task switcher.
             if (event.getRepeatCount() > 0) {
                 byte modifiers = getModifierState(event);
-                if (event.getKeyCode() == KeyEvent.KEYCODE_TAB &&
+                if (target == KeyEvent.KEYCODE_TAB &&
                         (modifiers & KeyboardPacket.MODIFIER_ALT) != 0 &&
                         conn != null) {
                     sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_UP, modifiers,
-                            keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                            flags);
                     sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_DOWN, modifiers,
-                            keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                            flags);
                 }
                 return true;
             }
 
             if (conn != null) {
-                sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_DOWN, getModifierState(event),
-                        keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                sendOwnedKey(event.getDeviceId(), source, target, translated, true, flags, event);
             }
         }
 
@@ -2126,7 +2143,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 return false;
             }
 
-            short translated = keyboardTranslator.translate(event.getKeyCode(), event.getDeviceId());
+            int source = event.getKeyCode();
+            int target = keySettings.target(source);
+            int layoutDevice = target == source ? event.getDeviceId() : -1;
+            short translated = keyboardTranslator.translate(target, layoutDevice);
+            byte flags = target != source || keyboardTranslator.hasNormalizedMapping(source, layoutDevice) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED;
             if (translated == 0) {
                 // If we sent this event as UTF-8 on key down, also report that it was handled
                 // when we get the key up event for it.
@@ -2135,8 +2156,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
 
             if (conn != null) {
-                sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
-                        keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                sendOwnedKey(event.getDeviceId(), source, target, translated, false, flags, event);
             }
         }
 
@@ -2307,6 +2327,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         setShortcutRailOpen(false, false);
         updateSoftwareKeyboardState();
         if (automatic && (softwareKeyboardVisible || !canAutoShowKeyboard())) return;
+        if (usePcKeyboard) {
+            if (pcKeyboardVisible()) {
+                if (!automatic) hidePcKeyboard();
+            } else if (canSendRemoteText()) showPcKeyboard();
+            return;
+        }
         LimeLog.info(softwareKeyboardVisible ? "Hiding software keyboard" : "Showing software keyboard");
         // Release pointer capture before opening the IME. On some Android 16 devices, the
         // first IME window is visible but cannot receive touch while capture is still active.
@@ -2340,75 +2366,145 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }, 100);
     }
 
-    private void setupBottomShortcuts() {
-        if (television || !UiHelper.isTouchscreenClient(this)) return;
-        bottomShortcutBar = findViewById(R.id.bottomShortcutBar);
-        if (bottomShortcutBar == null) return;
-        LinearLayout keys = findViewById(R.id.bottomShortcutKeys);
-        addBottomShortcut(keys, "Ctrl+C", ShortcutRailConfiguration.COPY);
-        addBottomShortcut(keys, "Ctrl+V", ShortcutRailConfiguration.PASTE);
-        addBottomShortcut(keys, "Alt+Tab", ShortcutRailConfiguration.WINDOW_NEXT);
-        addBottomShortcut(keys, "Ctrl+Tab", "next_tab");
-        addBottomShortcut(keys, "Alt+F4", ShortcutRailConfiguration.CLOSE_WINDOW);
-        addBottomShortcut(keys, "Ctrl+Z", ShortcutRailConfiguration.UNDO);
-        addBottomShortcut(keys, "Ctrl+A", "select_all");
-        addBottomShortcut(keys, "Ctrl+X", "cut");
-        addBottomShortcut(keys, "Ctrl+F", "find");
-        addBottomShortcut(keys, "Ctrl+S", "save");
-        addBottomShortcut(keys, "Esc", ShortcutRailConfiguration.ESCAPE);
-        shortcutDeviceListener = new InputManager.InputDeviceListener() {
-            public void onInputDeviceAdded(int id) { refreshShortcutKeyboard(); }
-            public void onInputDeviceChanged(int id) { refreshShortcutKeyboard(); }
-            public void onInputDeviceRemoved(int id) { refreshShortcutKeyboard(); }
-        };
-        ((InputManager)getSystemService(INPUT_SERVICE)).registerInputDeviceListener(shortcutDeviceListener, null);
-        refreshShortcutKeyboard();
+    private boolean usesBottomShortcuts() {
+        return !television && UiHelper.isTouchscreenClient(this);
     }
 
-    private void addBottomShortcut(LinearLayout keys, String label, String action) {
+    private void setupBottomShortcuts() {
+        SharedPreferences prefs = layoutPrefs;
+        android.widget.Switch toggle = addStreamSwitch(R.string.drawer_shortcuts, StreamLayout.barEnabled(prefs));
+        boolean twoRows = prefs.getBoolean(StreamLayout.TWO_ROWS, false);
+        usePcKeyboard = prefs.getBoolean(StreamLayout.PC, false);
+        android.widget.Switch keyboard = addStreamSwitch(R.string.use_pc_keyboard, usePcKeyboard);
+        keyboard.setOnCheckedChangeListener((button, enabled) -> {
+            usePcKeyboard = enabled;
+            prefs.edit().putBoolean(StreamLayout.PC, enabled).apply();
+        });
+        bottomShortcutBar = findViewById(R.id.bottomShortcutBar);
+        bottomShortcutBar.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (bottom - top != oldBottom - oldTop) updateBottomShortcuts();
+        });
+        bottomShortcutBar.removeAllViews();
+        List<String> actions = keySettings.shortcutOrder();
+        int perRow = twoRows ? (actions.size() + 1) / 2 : actions.size();
+        for (int first = 0; first < actions.size(); first += perRow) {
+            LinearLayout row = new LinearLayout(this);
+            bottomShortcutBar.addView(row, LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            for (int i = first; i < Math.min(first + perRow, actions.size()); i++) {
+                addBottomKey(row, actions.get(i), twoRows);
+            }
+        }
+        bottomShortcutsEnabled = toggle.isChecked();
+        updateBottomShortcuts();
+        toggle.setOnCheckedChangeListener((button, enabled) -> {
+            prefs.edit().putBoolean(StreamLayout.BAR, enabled).apply();
+            bottomShortcutsEnabled = enabled;
+            updateBottomShortcuts();
+        });
+    }
+
+    private android.widget.Switch addStreamSwitch(int label, boolean checked) {
+        android.widget.Switch toggle = new android.widget.Switch(this);
+        toggle.setText(label);
+        toggle.setTextColor(android.graphics.Color.WHITE);
+        toggle.setTextSize(16);
+        toggle.setMinHeight(dpToPixels(48));
+        toggle.setChecked(checked);
+        streamMenuItems.addView(toggle);
+        return toggle;
+    }
+
+    private SharedPreferences layoutPrefs;
+    private LinearLayout bottomShortcutBar;
+    private boolean usePcKeyboard;
+    private com.limelight.piulink.PcKeyboardView pcKeyboard;
+
+    private boolean pcKeyboardVisible() {
+        return pcKeyboard != null && pcKeyboard.getVisibility() == View.VISIBLE;
+    }
+
+    private void hidePcKeyboard() {
+        if (!pcKeyboardVisible()) return;
+        pcKeyboard.clearModifiers();
+        pcKeyboard.setVisibility(View.GONE);
+        updateSoftwareKeyboardState();
+        if (activityResumed && grabbedInput && !softwareKeyboardVisible) inputCaptureProvider.enableCapture();
+    }
+
+    private void showPcKeyboard() {
+        if (pcKeyboard == null) {
+            pcKeyboard = (com.limelight.piulink.PcKeyboardView) ((android.view.ViewStub) findViewById(R.id.pcKeyboardStub)).inflate();
+            pcKeyboard.bind(this::sendTouchChord, this::hidePcKeyboard);
+        }
+        streamView.setTextInputEnabled(false);
+        ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(streamView.getWindowToken(), 0);
+        inputCaptureProvider.disableCapture();
+        sizePcKeyboard(getWindow().getDecorView().getWidth());
+        pcKeyboard.setVisibility(View.VISIBLE);
+        pcKeyboard.post(this::updateSoftwareKeyboardState);
+    }
+
+    private boolean bottomShortcutsEnabled;
+
+    private void updateBottomShortcuts() {
+        if (bottomShortcutBar != null) {
+            boolean visible = bottomShortcutsEnabled && !isHidingOverlays &&
+                    !(layoutPrefs.getBoolean(StreamLayout.HIDE_BAR, false) && (softwareKeyboardVisible || pcKeyboardVisible()));
+            bottomShortcutBar.setVisibility(visible ? View.VISIBLE : View.GONE);
+            if (micBadge != null && !prefConfig.onscreenController) {
+                android.widget.FrameLayout.LayoutParams badge = (android.widget.FrameLayout.LayoutParams) micBadge.getLayoutParams();
+                int margin = dpToPixels(12) + (visible ? bottomShortcutBar.getHeight() + dpToPixels(StreamLayout.BAR_BOTTOM.read(layoutPrefs)) : 0);
+                if (badge.bottomMargin != margin) {
+                    badge.bottomMargin = margin;
+                    micBadge.setLayoutParams(badge);
+                }
+            }
+        }
+    }
+
+    private void addBottomKey(LinearLayout keys, String action, boolean twoRows) {
         android.widget.Button key = new android.widget.Button(this);
         key.setAllCaps(false);
+        ShortcutChord configured = keySettings.chord(action);
+        String full = com.limelight.piulink.KeyboardCustomization.label(configured);
+        String label = full.replace("ESCAPE", "Esc").replace("TAB", "Tab");
         key.setText(label);
-        key.setTextSize(14);
+        key.setContentDescription(full);
+        key.setTextSize((twoRows ? StreamLayout.DOUBLE_FONT : StreamLayout.BAR_FONT).read(layoutPrefs));
+        key.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        key.setLetterSpacing(0f);
         key.setTextColor(android.graphics.Color.WHITE);
         key.setSingleLine(true);
-        key.setMinWidth(dpToPixels(52));
-        key.setMinimumWidth(dpToPixels(52));
-        key.setPadding(dpToPixels(9), 0, dpToPixels(9), 0);
-        key.setFocusable(false); // Keep the stream's IME input connection across taps.
-        key.setBackgroundResource(R.drawable.bg_shortcut_rail_button);
-        key.setOnClickListener(v -> {
-            if (!canSendRemoteText() || keyboardTranslator == null) return;
-            ShortcutChord chord = ShortcutChord.forAction(action);
-            short translated = keyboardTranslator.translate(chord.getKeyCode(), -1);
-            if (translated == 0 || forwardedKeys.isPressed(translated)) return;
-            byte held = getModifierState();
-            byte extra = (byte)(chord.getModifiers() & ~held);
-            byte combined = (byte)(chord.getModifiers() | held);
-            sendShortcutModifiers(extra, true);
-            sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_DOWN, combined, (byte)0);
-            sendTrackedKeyboardInput(translated, KeyboardPacket.KEY_UP, combined, (byte)0);
-            sendShortcutModifiers(extra, false);
+        key.setMinWidth(0);
+        key.setMinimumWidth(0);
+        key.setPadding(dpToPixels(3), 0, dpToPixels(3), 0);
+        key.setFocusable(false);
+        key.setBackgroundTintList(null);
+        key.setBackgroundResource(R.drawable.bg_bottom_shortcut_key);
+        key.setOnClickListener(v -> sendTouchChord(configured.getKeyCode(), configured.getModifiers()));
+        float naturalText = key.getPaint().measureText(label);
+        int width = Math.max(dpToPixels(30), (int) Math.ceil(naturalText) + dpToPixels(10));
+        // Distribute any width deficit across the keys in proportion to their labels.
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(width, dpToPixels((twoRows ? StreamLayout.DOUBLE_HEIGHT : StreamLayout.SINGLE_HEIGHT).read(layoutPrefs)), width);
+        int margin = dpToPixels(StreamLayout.BAR_GAP.read(layoutPrefs));
+        size.setMargins(margin, margin, margin, margin);
+        key.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            float available = Math.max(1, r - l - key.getPaddingLeft() - key.getPaddingRight());
+            float scale = Math.min(1f, available / Math.max(naturalText, 1f));
+            if (key.getTextScaleX() != scale) key.setTextScaleX(scale);
         });
-        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-2, dpToPixels(48));
-        size.setMargins(dpToPixels(2), 0, dpToPixels(2), 0);
         keys.addView(key, size);
     }
 
-    private void refreshShortcutKeyboard() {
-        if (bottomShortcutBar == null) return;
-        physicalKeyboard = hasPhysicalKeyboard();
-        bottomShortcutMode = android.preference.PreferenceManager.getDefaultSharedPreferences(this)
-                .getString("bottom_shortcut_mode", "auto");
-        updateBottomShortcutVisibility();
-    }
 
-    private void updateBottomShortcutVisibility() {
-        if (bottomShortcutBar == null) return;
-        boolean enabled = "always".equals(bottomShortcutMode) ||
-                ("auto".equals(bottomShortcutMode) && !physicalKeyboard);
-        bottomShortcutBar.setVisibility(enabled && connected && !leavingStream && !isHidingOverlays &&
-                !streamMenuOpen && !shortcutRailOpen ? View.VISIBLE : View.GONE);
+    private void sendTouchChord(int keyCode, byte modifiers) {
+        if (!canSendRemoteText() || keyboardTranslator == null) return;
+        short translated = keyboardTranslator.translate(keyCode, -1);
+        if (translated == 0 || forwardedKeys.isPressed(translated)) return;
+        sendShortcutModifiers(BOTTOM_KEYS, modifiers, true);
+        sendTranslatedShortcutKey(BOTTOM_KEYS, keyCode, KeyboardPacket.KEY_DOWN);
+        sendTranslatedShortcutKey(BOTTOM_KEYS, keyCode, KeyboardPacket.KEY_UP);
+        sendShortcutModifiers(BOTTOM_KEYS, modifiers, false);
     }
 
     private void setupSoftwareKeyboardTracking() {
@@ -2453,34 +2549,85 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         View parent = (View)streamView.getParent();
         int[] origin = new int[2];
         parent.getLocationOnScreen(origin);
-        if (bottomShortcutBar != null) {
-            int covered = Math.max(0, origin[1] + parent.getHeight() - visibleFrame.bottom);
-            android.widget.FrameLayout.LayoutParams layout =
-                    (android.widget.FrameLayout.LayoutParams)bottomShortcutBar.getLayoutParams();
-            if (layout.bottomMargin != covered) {
-                layout.bottomMargin = covered;
-                bottomShortcutBar.setLayoutParams(layout);
-            }
-        }
         int left = -streamView.getLeft(), top = -streamView.getTop();
         int bottom = parent.getHeight() + top;
         if (nowVisible) {
             bottom = Math.min(bottom, visibleFrame.bottom - origin[1] + top);
-            if (bottomShortcutBar != null && bottomShortcutBar.isShown()) bottom -= bottomShortcutBar.getHeight();
+        }
+        int keyboardHeight = nowVisible ? Math.max(0, origin[1] + parent.getHeight() - visibleFrame.bottom) : 0;
+        if (pcKeyboardVisible()) {
+            keyboardHeight = Math.max(keyboardHeight, pcKeyboard.getHeight());
+            bottom = Math.min(bottom, parent.getHeight() + top - keyboardHeight);
+        }
+        if (bottomShortcutBar != null) {
+            bottomShortcutBar.setTranslationY(-keyboardHeight);
+            updateBottomShortcuts();
         }
         viewport.layout(streamView.getWidth(), streamView.getHeight(), left, top,
-                parent.getWidth() + left, bottom, nowVisible);
+                parent.getWidth() + left, bottom, nowVisible || pcKeyboardVisible());
         applyViewport();
         if (!changed) return;
         if (!nowVisible) {
             streamView.setTextInputEnabled(false);
             if (grabbedInput) {
                 streamView.postDelayed(() -> {
-                    if (grabbedInput && !softwareKeyboardVisible && activityResumed && !leavingStream) inputCaptureProvider.enableCapture();
+                    if (grabbedInput && !softwareKeyboardVisible && !pcKeyboardVisible() && activityResumed && !leavingStream) inputCaptureProvider.enableCapture();
                 }, 150);
             }
         }
         getWindow().getDecorView().post(this::applyResponsiveStreamOverlayLayout);
+    }
+
+    private void sizePcKeyboard(int width) {
+        if (pcKeyboard == null || width <= 0) return;
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) pcKeyboard.getLayoutParams();
+        int desired = width * StreamLayout.KB_WIDTH.read(layoutPrefs) / 100;
+        if (params.width != desired) {
+            params.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
+            params.width = desired;
+            pcKeyboard.setLayoutParams(params);
+        }
+    }
+
+    private void sizeEdgeControl(View view, int width, int height, int y, int inset, boolean right, int windowHeight) {
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) view.getLayoutParams();
+        params.width = dpToPixels(width);
+        params.height = dpToPixels(height);
+        params.gravity = android.view.Gravity.TOP | (right ? android.view.Gravity.END : android.view.Gravity.START);
+        params.topMargin = Math.max(0, windowHeight - params.height) * y / 100;
+        if (right) params.setMarginEnd(dpToPixels(inset));
+        else params.setMarginStart(dpToPixels(inset));
+        view.setLayoutParams(params);
+    }
+
+    private void applyTouchLayout(int width, int height) {
+        if (bottomShortcutBar == null) return;
+        sizePcKeyboard(width);
+        FrameLayout.LayoutParams bar = (FrameLayout.LayoutParams) bottomShortcutBar.getLayoutParams();
+        int margin = dpToPixels(4) + (width - dpToPixels(8)) * (100 - StreamLayout.BAR_WIDTH.read(layoutPrefs)) / 200;
+        bar.leftMargin = bar.rightMargin = margin;
+        bar.bottomMargin = dpToPixels(StreamLayout.BAR_BOTTOM.read(layoutPrefs));
+        bottomShortcutBar.setLayoutParams(bar);
+        sizeEdgeControl(streamMenuHandle, StreamLayout.LEFT_WIDTH.read(layoutPrefs), StreamLayout.LEFT_HEIGHT.read(layoutPrefs),
+                StreamLayout.LEFT_Y.read(layoutPrefs), StreamLayout.LEFT_INSET.read(layoutPrefs), false, height);
+        LinearLayout dock = findViewById(R.id.streamQuickDock);
+        if (dock == null) return;
+        int buttonHeight = StreamLayout.RIGHT_HEIGHT.read(layoutPrefs);
+        int buttonWidth = StreamLayout.RIGHT_WIDTH.read(layoutPrefs);
+        sizeEdgeControl(dock, buttonWidth, buttonHeight * 2, StreamLayout.RIGHT_Y.read(layoutPrefs),
+                StreamLayout.RIGHT_INSET.read(layoutPrefs), true, height);
+        View display = findViewById(R.id.quickStreamDisplay);
+        View keyboard = findViewById(R.id.quickStreamKeyboard);
+        for (View button : new View[]{display, keyboard}) {
+            button.setLayoutParams(new LinearLayout.LayoutParams(-1, dpToPixels(buttonHeight)));
+            int padding = dpToPixels(Math.min(buttonHeight, buttonWidth) / 4);
+            button.setPadding(padding, padding, padding, padding);
+        }
+        View first = layoutPrefs.getBoolean(StreamLayout.REVERSE_DOCK, false) ? display : keyboard;
+        if (dock.indexOfChild(first) > 0) {
+            dock.removeView(first);
+            dock.addView(first, 0);
+        }
     }
 
     private void applyResponsiveStreamOverlayLayout() {
@@ -2489,6 +2636,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         int windowWidth = decor.getWidth();
         int windowHeight = decor.getHeight();
         if (windowWidth <= 0 || windowHeight <= 0) return;
+        applyTouchLayout(windowWidth, windowHeight);
 
         if (performanceOverlayView != null) {
             // Anchor to the window, not the video frame. A wide, content-height
@@ -2718,6 +2866,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         mx += view.getX() - streamView.getLeft();
         my += view.getY() - streamView.getTop();
         if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            pinchWheelRemainder = 0;
             pendingPinch = true; pinchSpan = span; pinchMidX = mx; pinchMidY = my;
         } else if (action == MotionEvent.ACTION_MOVE && (pendingPinch || pinching)) {
             if (pendingPinch) {
@@ -2733,9 +2882,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     ctx.cancelTouch(); ctx.setPointerCount(0);
                 }
             }
-            if (pinchSpan > 0 && span > 0) viewport.pinch(span / pinchSpan, mx, my);
+            if (pinchSpan > 0 && span > 0) {
+                if (prefConfig.remotePinchScroll) {
+                    // Six wheel detents per doubling. Retain small moves between touch events.
+                    pinchWheelRemainder += 6 * Math.log(span / pinchSpan) / Math.log(2);
+                    int whole = (int) pinchWheelRemainder;
+                    if (whole != 0) {
+                        conn.sendMouseScroll((byte) Math.max(-3, Math.min(3, whole)));
+                        pinchWheelRemainder -= whole;
+                    }
+                } else {
+                    viewport.pinch(span / pinchSpan, mx, my);
+                    applyViewport();
+                }
+            }
             pinchSpan = span;
-            applyViewport();
         }
         return pinching;
     }
@@ -2787,6 +2948,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             });
         }
 
+        if (usesBottomShortcuts()) {
+            shortcutRail.setVisibility(View.GONE);
+            shortcutRailTrigger.setVisibility(View.GONE);
+            if (dock != null) dock.setVisibility(View.VISIBLE);
+            return;
+        }
+
         java.util.Set<String> migratedActions = ShortcutRailConfiguration
                 .migrateLegacyDefaults(prefConfig.shortcutRailActions);
         if (!migratedActions.equals(prefConfig.shortcutRailActions)) {
@@ -2824,6 +2992,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                                     }
                             : null,
                     false);
+            ShortcutChord custom = keySettings.chord(action), original = ShortcutChord.forAction(action);
+            if (custom != null && (custom.getKeyCode() != original.getKeyCode() || custom.getModifiers() != original.getModifiers())) {
+                String label = com.limelight.piulink.KeyboardCustomization.label(custom);
+                button.setText(label);
+                button.setContentDescription(label);
+            }
             if (!ShortcutRailConfiguration.KEYBOARD.equals(action) &&
                     !ShortcutRailConfiguration.VOICE_INPUT.equals(action)) {
                 button.setOnClickListener(view -> {
@@ -3003,7 +3177,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (micButton == null) return;
         int label = micPermissionPending ? R.string.mic_wait_permission : remoteMic == null ? R.string.mic_enable
                 : micDevice == null ? R.string.mic_connecting : R.string.mic_mute;
-        micButton.setText(label);
+        if (micButton instanceof android.widget.Switch) {
+            ((android.widget.Switch)micButton).setChecked(remoteMic != null || micPermissionPending);
+        } else micButton.setText(label);
         micButton.setContentDescription(getString(label));
         micButton.setSelected(micDevice != null);
         micDetail.setText(micMessage);
@@ -3041,7 +3217,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             setStreamMenuOpen(false, true);
             streamView.requestFocus();
         });
-        micButton = addStreamMenuButton(R.drawable.ic_stream_mic, R.string.mic_enable, view -> clickMicrophone());
+        if (usesBottomShortcuts()) {
+            micButton = addStreamSwitch(R.string.stream_mic_toggle, false);
+            micButton.setOnClickListener(v -> { clickMicrophone(); updateMicControls(); });
+        } else micButton = addStreamMenuButton(R.drawable.ic_stream_mic, R.string.mic_enable, view -> clickMicrophone());
         View dock = findViewById(R.id.streamQuickDock);
         if (dock == null || dock.getVisibility() != View.VISIBLE) {
             addStreamMenuButton(R.drawable.ic_computer, R.string.monitor_select_title,
@@ -3055,23 +3234,38 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     v -> com.limelight.piulink.InviteVpnChoice.choose(this, () ->
                             Toast.makeText(this, R.string.invite_vpn_next_session, Toast.LENGTH_LONG).show()));
         }
-        localCursorMenuButton = addStreamMenuButton(R.drawable.ic_stream_cursor, R.string.title_checkbox_local_cursor, view ->
+        if (usesBottomShortcuts()) {
+            localCursorMenuButton = addStreamSwitch(R.string.title_checkbox_local_cursor, prefConfig.localCursor);
+            localCursorMenuButton.setOnClickListener(v -> setLocalCursorEnabled(!prefConfig.localCursor));
+        } else localCursorMenuButton = addStreamMenuButton(R.drawable.ic_stream_cursor, R.string.title_checkbox_local_cursor, view ->
                 setLocalCursorEnabled(!prefConfig.localCursor));
-        if (prefConfig.touchscreenTrackpad && getPackageManager().hasSystemFeature(
-                android.content.pm.PackageManager.FEATURE_TOUCHSCREEN)) {
-            addStreamMenuButton(R.drawable.ic_stream_cursor, R.string.touchpad_pointer_speed,
-                    view -> showTouchpadSpeedDialog());
+        if (usesBottomShortcuts()) {
+            setupBottomShortcuts();
+            TextView hint = new TextView(this);
+            hint.setText(R.string.stream_layout_hint);
+            hint.setTextColor(0xFFCCD5D9);
+            hint.setTextSize(13);
+            hint.setPadding(dpToPixels(8), dpToPixels(4), dpToPixels(8), dpToPixels(8));
+            streamMenuItems.addView(hint);
+            View more = findViewById(R.id.streamSessionActions);
+            more.setVisibility(View.VISIBLE);
+            more.setOnClickListener(this::showTouchSessionActions);
+        } else {
+            if (prefConfig.touchscreenTrackpad && getPackageManager().hasSystemFeature(
+                    android.content.pm.PackageManager.FEATURE_TOUCHSCREEN)) {
+                addStreamMenuButton(R.drawable.ic_stream_cursor, R.string.touchpad_pointer_speed, view -> showTouchpadSpeedDialog());
+            }
+            performanceMenuButton = addStreamMenuButton(R.drawable.ic_stream_stats, R.string.title_enable_perf_overlay, view ->
+                    setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay));
+            pipMenuButton = addStreamMenuButton(R.drawable.ic_stream_pip, R.string.menu_auto_pip, view ->
+                    setPipEnabled(!prefConfig.enablePip));
+            backgroundDurationMenuButton = addStreamMenuButton(R.drawable.ic_stream_clock, R.string.background_stream_duration,
+                    view -> showBackgroundDurationDialog());
+            addStreamMenuButton(R.drawable.ic_stream_minimize, R.string.menu_enter_pip, view -> {
+                setStreamMenuOpen(false, false);
+                enterBackgroundFromMenu();
+            });
         }
-        performanceMenuButton = addStreamMenuButton(R.drawable.ic_stream_stats, R.string.title_enable_perf_overlay, view ->
-                setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay));
-        pipMenuButton = addStreamMenuButton(R.drawable.ic_stream_pip, R.string.menu_auto_pip, view ->
-                setPipEnabled(!prefConfig.enablePip));
-        backgroundDurationMenuButton = addStreamMenuButton(R.drawable.ic_stream_clock, R.string.background_stream_duration,
-                view -> showBackgroundDurationDialog());
-        addStreamMenuButton(R.drawable.ic_stream_minimize, R.string.menu_enter_pip, view -> {
-            setStreamMenuOpen(false, false);
-            enterBackgroundFromMenu();
-        });
         addStreamMenuButton(R.drawable.ic_stream_disconnect, R.string.stream_disconnect, view -> {
             setStreamMenuOpen(false, false);
             if (television) confirmTvLeave();
@@ -3082,6 +3276,26 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         streamMenuPanel.setVisibility(View.GONE);
         streamMenuHandle.setVisibility(View.VISIBLE);
         streamMenuHandle.setOnClickListener(view -> setStreamMenuOpen(!streamMenuOpen, true));
+    }
+
+    private void showTouchSessionActions(View anchor) {
+        android.widget.PopupMenu menu = new android.widget.PopupMenu(this, anchor);
+        menu.getMenu().add(R.string.save_desktop_cover).setOnMenuItemClickListener(item -> {
+            setStreamMenuOpen(false, false);
+            com.limelight.piulink.DesktopCover.save(this, getIntent().getStringExtra(EXTRA_PC_UUID), streamView);
+            return true;
+        });
+        menu.getMenu().add(R.string.shortcut_action_voice_input).setOnMenuItemClickListener(item -> {
+            setStreamMenuOpen(false, false);
+            startVoiceInput();
+            return true;
+        });
+        menu.getMenu().add(R.string.menu_enter_pip).setOnMenuItemClickListener(item -> {
+            setStreamMenuOpen(false, false);
+            enterBackgroundFromMenu();
+            return true;
+        });
+        menu.show();
     }
 
     private void showStreamMenu() {
@@ -3288,7 +3502,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void updateStreamMenuSettingStates() {
-        updateBooleanMenuButton(localCursorMenuButton,
+        if (localCursorMenuButton instanceof android.widget.Switch)
+            ((android.widget.Switch)localCursorMenuButton).setChecked(prefConfig.localCursor);
+        else updateBooleanMenuButton(localCursorMenuButton,
                 R.string.title_checkbox_local_cursor, prefConfig.localCursor);
         updateBooleanMenuButton(performanceMenuButton,
                 R.string.title_enable_perf_overlay, prefConfig.enablePerfOverlay);
@@ -3319,6 +3535,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (isHidingOverlays || streamMenuPanel == null || streamMenuHandle == null) return;
         streamMenuPanel.animate().cancel();
         streamMenuOpen = open;
+        if (open) hidePcKeyboard();
         if (open) { releaseForwardedKeys(); streamView.invalidateInputSession(); }
         syncKeyboardOwner();
         int travel = streamMenuPanel.getWidth() > 0 ? streamMenuPanel.getWidth() : dpToPixels(300);
@@ -3402,6 +3619,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (session != null && game != null && session.equals(game.backgroundSession)) {
             game.disconnectFromStreamMenu();
         }
+    }
+
+    private void applyCursorSize(int percent) {
+        if (touchCursor == null) return;
+        touchCursor.setPivotX(0);
+        touchCursor.setPivotY(0);
+        touchCursor.setScaleX(percent / 100f);
+        touchCursor.setScaleY(percent / 100f);
     }
 
     private void showTouchpadSpeedDialog() {
@@ -3660,12 +3885,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private int getShortcutRailKeyCode(String action) {
-        ShortcutChord chord = ShortcutChord.forAction(action);
+        ShortcutChord chord = keySettings.chord(action);
         return chord == null ? KeyEvent.KEYCODE_UNKNOWN : chord.getKeyCode();
     }
 
     private byte getShortcutRailModifiers(String action) {
-        ShortcutChord chord = ShortcutChord.forAction(action);
+        ShortcutChord chord = keySettings.chord(action);
         return chord == null ? 0 : chord.getModifiers();
     }
 
@@ -3678,9 +3903,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         byte modifiers = getShortcutRailModifiers(action);
-        sendShortcutModifiers(modifiers, true);
-        if (!sendTranslatedShortcutKey(keyCode, KeyboardPacket.KEY_DOWN, modifiers)) {
-            sendShortcutModifiers(modifiers, false);
+        sendShortcutModifiers(RAIL_KEYS, modifiers, true);
+        if (!sendTranslatedShortcutKey(RAIL_KEYS, keyCode, KeyboardPacket.KEY_DOWN)) {
+            sendShortcutModifiers(RAIL_KEYS, modifiers, false);
             return;
         }
 
@@ -3701,17 +3926,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         if (conn != null && keyboardTranslator != null) {
-            sendTranslatedShortcutKey(activeShortcutRailKeyCode, KeyboardPacket.KEY_UP,
-                    activeShortcutRailModifiers);
-            sendShortcutModifiers(activeShortcutRailModifiers, false);
+            sendTranslatedShortcutKey(RAIL_KEYS, activeShortcutRailKeyCode, KeyboardPacket.KEY_UP);
+            sendShortcutModifiers(RAIL_KEYS, activeShortcutRailModifiers, false);
         }
         activeShortcutRailAction = null;
         activeShortcutRailKeyCode = KeyEvent.KEYCODE_UNKNOWN;
         activeShortcutRailModifiers = 0;
     }
 
-    private void sendShortcutModifiers(byte modifiers, boolean down) {
-        byte state = down ? 0 : modifiers;
+    private void sendShortcutModifiers(int owner, byte modifiers, boolean down) {
         int[] keyCodes = {
                 KeyEvent.KEYCODE_CTRL_LEFT,
                 KeyEvent.KEYCODE_SHIFT_LEFT,
@@ -3728,28 +3951,26 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (down) {
             for (int index = 0; index < keyCodes.length; index++) {
                 if ((modifiers & masks[index]) != 0) {
-                    state |= masks[index];
-                    sendTranslatedShortcutKey(keyCodes[index], KeyboardPacket.KEY_DOWN, state);
+                    sendTranslatedShortcutKey(owner, keyCodes[index], KeyboardPacket.KEY_DOWN);
                 }
             }
         }
         else {
             for (int index = keyCodes.length - 1; index >= 0; index--) {
                 if ((modifiers & masks[index]) != 0) {
-                    state &= ~masks[index];
-                    sendTranslatedShortcutKey(keyCodes[index], KeyboardPacket.KEY_UP, state);
+                    sendTranslatedShortcutKey(owner, keyCodes[index], KeyboardPacket.KEY_UP);
                 }
             }
         }
     }
 
-    private boolean sendTranslatedShortcutKey(int androidKeyCode, byte direction, byte modifiers) {
+    private boolean sendTranslatedShortcutKey(int owner, int androidKeyCode, byte direction) {
         short translated = keyboardTranslator.translate(androidKeyCode, -1);
         if (translated == 0) {
             LimeLog.warning("Unable to map shortcut key: " + androidKeyCode);
             return false;
         }
-        sendTrackedKeyboardInput(translated, direction, modifiers, (byte)0);
+        sendOwnedKey(owner, androidKeyCode, androidKeyCode, translated, direction == KeyboardPacket.KEY_DOWN, (byte)0, null);
         return true;
     }
 
@@ -3813,6 +4034,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void setShortcutRailOpen(boolean open, boolean animate) {
+        if (usesBottomShortcuts()) return;
         if (!prefConfig.shortcutRailEnabled || isHidingOverlays ||
                 shortcutRail == null || shortcutRailHandle == null) {
             return;
@@ -3858,7 +4080,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void updateStreamOverlayScrim() {
-        updateBottomShortcutVisibility();
+
         updateMicControls();
         if (streamOverlayScrim != null) {
             streamOverlayScrim.setVisibility(streamMenuOpen || shortcutRailOpen
@@ -3867,6 +4089,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void restoreShortcutRailVisibility() {
+        if (usesBottomShortcuts()) {
+            View dock = findViewById(R.id.streamQuickDock);
+            if (dock != null) dock.setVisibility(View.VISIBLE);
+            return;
+        }
         if (shortcutRail == null || shortcutRailHandle == null ||
                 !prefConfig.shortcutRailEnabled ||
                 ShortcutRailConfiguration.orderedSelection(prefConfig.shortcutRailActions).isEmpty()) {
@@ -4747,6 +4974,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void onBackPressed() {
+        if (pcKeyboardVisible()) {
+            hidePcKeyboard();
+            return;
+        }
         if (streamMenuOpen) {
             setStreamMenuOpen(false, true);
             streamView.requestFocus();
@@ -4792,7 +5023,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             releaseForwardedKeys();
             if (streamView != null) streamView.invalidateInputSession();
             connecting = connected = false;
-            runOnUiThread(() -> { syncKeyboardOwner(); updateInputHints(); updateBottomShortcutVisibility(); });
+            runOnUiThread(() -> { syncKeyboardOwner(); updateInputHints(); });
             autoBitrateHandler.removeCallbacks(contentAdaptiveControlRetry);
             updatePipAutoEnter();
 
@@ -5028,6 +5259,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void connectionStarted() {
+        String peer = com.limelight.piulink.access.DeviceAccessFlow.pinnedKey(this, getIntent().getStringExtra(EXTRA_PC_UUID));
+        String label = (pcName == null ? "PiuLink" : pcName) + (peer == null ? "" : " · " + peer.substring(0, Math.min(12, peer.length())));
+        String method = com.limelight.piulink.access.DeviceAccessFlow.sessionMethod(getIntent().getStringExtra(EXTRA_PC_UUID));
+        int methodLabel = "trusted".equals(method) ? R.string.device_trusted_session : "once".equals(method) ?
+                R.string.device_once_session : "password".equals(method) ? R.string.device_password_session : 0;
+        String connection = methodLabel == 0 ? label : label + " · " + getString(methodLabel);
+        runOnUiThread(() -> android.widget.Toast.makeText(this, connection + "\n" + getString(R.string.device_connection_warning),
+                android.widget.Toast.LENGTH_LONG).show());
         LimeLog.info("PiuLink stream connected in " +
                 (connectionStartedAt == 0 ? 0 : SystemClock.elapsedRealtime() - connectionStartedAt) + " ms");
         runOnUiThread(new Runnable() {
@@ -5046,7 +5285,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     return;
                 }
                 connected = true; syncKeyboardOwner();
-                updateBottomShortcutVisibility();
+
                 if (television) TvLastSession.connected(Game.this, getIntent());
                 updateInputHints();
                 updateMicControls();
@@ -5283,19 +5522,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void keyboardEvent(boolean buttonDown, short keyCode) {
-        short keyMap = keyboardTranslator.translate(keyCode, -1);
+        int target = keySettings.target(keyCode);
+        short keyMap = keyboardTranslator.translate(target, -1);
         if (keyMap != 0) {
             // handleSpecialKeys() takes the Android keycode
             if (handleSpecialKeys(keyCode, buttonDown)) {
                 return;
             }
 
-            if (buttonDown) {
-                sendTrackedKeyboardInput(keyMap, KeyboardPacket.KEY_DOWN, getModifierState(), (byte)0);
-            }
-            else {
-                sendTrackedKeyboardInput(keyMap, KeyboardPacket.KEY_UP, getModifierState(), (byte)0);
-            }
+            sendOwnedKey(-1, keyCode, target, keyMap, buttonDown, (byte)0, null);
         }
     }
 

@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
+    <FileVersion>1.0.2.0</FileVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
@@ -8,7 +9,10 @@
     <RootNamespace>PiuLink.Client.Core</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="PiuLink.Host.Core.Tests" />
     <InternalsVisibleTo Include="PiuLink.Client.Core.Tests" />
+    <Compile Include="../../../rendezvous/DeviceProof.cs" Link="Rendezvous/DeviceProof.cs" />
+    <Compile Include="../../../rendezvous/DeviceAccessProtocol.cs" Link="Rendezvous/DeviceAccessProtocol.cs" />
     <Compile Include="../../../rendezvous/HostInvite.cs" Link="Rendezvous/HostInvite.cs" />
   </ItemGroup>
 </Project>

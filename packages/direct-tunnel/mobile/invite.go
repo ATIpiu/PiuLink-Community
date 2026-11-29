@@ -55,8 +55,9 @@ func inviteRequest(ctx context.Context, base, method, room string, body []byte, 
 func StartInvite(link string, certPEM, keyPEM, pinnedDER []byte) (*Session, error) {
 	prefix, fragment, found := strings.Cut(link, "join#")
 	base, err := tunnel.ServiceBase(prefix)
-	match := invitation.FindStringSubmatch(fragment)
-	if !found || prefix == "" || err != nil || match == nil {
+	details, parseError := ParseAccessInvite(link)
+	pieces := strings.SplitN(fragment, ".", 2)
+	if !found || prefix == "" || err != nil || parseError != nil {
 		return nil, errors.New("invalid PiuLink invitation")
 	}
 	identity, err := tls.X509KeyPair(certPEM, keyPEM)
@@ -70,7 +71,7 @@ func StartInvite(link string, certPEM, keyPEM, pinnedDER []byte) (*Session, erro
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	var peer struct{ Cert []byte }
-	if err = inviteRequest(ctx, base, "identity", match[1], nil, &peer); err != nil {
+	if err = inviteRequest(ctx, base, "identity", pieces[0], nil, &peer); err != nil {
 		return nil, err
 	}
 	if len(pinnedDER) > 0 && !bytes.Equal(pinnedDER, peer.Cert) {
@@ -79,6 +80,9 @@ func StartInvite(link string, certPEM, keyPEM, pinnedDER []byte) (*Session, erro
 	cert, err := x509.ParseCertificate(peer.Cert)
 	if err != nil {
 		return nil, errors.New("invalid Host certificate")
+	}
+	if details.HostKey != "" && fingerprint(cert.RawSubjectPublicKeyInfo) != details.HostKey {
+		return nil, errors.New("Host certificate differs from the invitation")
 	}
 	pub, ok := cert.PublicKey.(*rsa.PublicKey)
 	if !ok || pub.N.BitLen() < 2048 {
@@ -99,7 +103,7 @@ func StartInvite(link string, certPEM, keyPEM, pinnedDER []byte) (*Session, erro
 	}
 	requestID := hex.EncodeToString(id)
 	now := time.Now().Unix()
-	hash := sha256.Sum256(fmt.Appendf(nil, "piulink-punch-v2\n%s\n%s\n%d\n%s", match[1], requestID, now, base64.StdEncoding.EncodeToString(wrapped)))
+	hash := sha256.Sum256(fmt.Appendf(nil, "piulink-punch-v2\n%s\n%s\n%d\n%s", pieces[0], requestID, now, base64.StdEncoding.EncodeToString(wrapped)))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, signer, crypto.SHA256, hash[:])
 	if err != nil {
 		return nil, err
@@ -109,7 +113,7 @@ func StartInvite(link string, certPEM, keyPEM, pinnedDER []byte) (*Session, erro
 		return nil, err
 	}
 	var reply struct{ Ticket string }
-	if err = inviteRequest(ctx, base, "open", match[1], offer, &reply); err != nil {
+	if err = inviteRequest(ctx, base, "open", pieces[0], offer, &reply); err != nil {
 		return nil, err
 	}
 	session, err := tunnel.Start(context.Background(), tunnel.Config{Role: tunnel.RoleSource, ClientID: "source", ListenHost: "127.0.0.1",

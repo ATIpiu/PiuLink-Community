@@ -465,8 +465,13 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
 
         pcGridAdapter = new PcGridAdapter(this, PreferenceConfiguration.readPreferences(this),
                 UiHelper.isTouchscreenClient(this) ? this::autoOpenDesktop : null, this::openHost,
-                computer -> doAppList(computer, false, false, true, 0, true),
+                computer -> new TouchDialog(this).setTitle(R.string.pc_super_screen)
+                        .setMessage(getString(R.string.privacy_screen_prompt, computer.name))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.pc_super_screen, (dialog, which) ->
+                                doAppList(computer, false, false, true, 0, true)).show(),
                 computer -> openSavedDesktop(computer, true));
+        pcGridAdapter.setDeviceActions(this::showComputerActions);
 
         initializeViews();
         android.content.SharedPreferences setup = getSharedPreferences("connection_setup", MODE_PRIVATE);
@@ -610,7 +615,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
         populateComputerMenu(menu, computer);
         com.limelight.utils.TouchActions.show(this, computerMenuTitle(computer), menu, this::computerActionIcon,
                 DELETE_ID, this::startComputerUpdates, CONNECTION_METHODS_ID, TERMINAL_ID, TEST_NETWORK_ID,
-                WOL_ID, RESUME_ID);
+                WOL_ID, RESUME_ID, DELETE_ID);
     }
 
     private int computerActionIcon(int id) {
@@ -686,6 +691,16 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
     }
 
     private void doPair(final ComputerDetails computer, boolean announcePairing) {
+        if (computer.deviceAccessRequired) {
+            if (computer.state != ComputerDetails.State.ONLINE || computer.activeAddress == null) {
+                showConnectionAssistant(computer);
+                return;
+            }
+            startActivityForResult(new Intent(this, AddComputerManually.class)
+                    .putExtra(AddComputerManually.EXTRA_AUTO_ADD_HOST, computer.activeAddress.toString())
+                    .putExtra(AddComputerManually.EXTRA_EXPECTED_HOST, computer.uuid), REQUEST_DESKTOP_ROUTE);
+            return;
+        }
         if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null) {
             Toast.makeText(PcView.this, getResources().getString(R.string.pair_pc_offline), Toast.LENGTH_SHORT).show();
             return;
@@ -800,6 +815,8 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                     message = getResources().getString(R.string.error_unknown_host);
                 } catch (FileNotFoundException e) {
                     message = getResources().getString(R.string.error_404);
+                } catch (com.limelight.nvstream.http.HostHttpResponseException e) {
+                    message = e.getErrorCode() == 429 ? getString(R.string.pair_busy_retry) : e.getLocalizedMessage();
                 } catch (XmlPullParserException | IOException e) {
                     message = e.getLocalizedMessage();
                 } catch (RuntimeException invalidReply) {
@@ -1189,6 +1206,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
     
     private void removeComputer(ComputerDetails details) {
         managerBinder.removeComputer(details);
+        com.limelight.piulink.DesktopCover.remove(this, details.uuid);
 
         new DiskAssetLoader(this).deleteAssetsForComputer(details.uuid);
 
@@ -1250,6 +1268,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
         if (existingEntry != null) {
             // Replace the information in the existing entry
             existingEntry.details = details;
+            pcGridAdapter.sortList();
         }
         else {
             // Add a new entry
