@@ -1,0 +1,194 @@
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::{
+    mem::size_of,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Devices::DeviceAndDriverInstallation::{CM_Get_Device_IDW, CM_Locate_DevNodeW},
+    Graphics::Gdi::{
+        EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
+        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, ENUM_CURRENT_SETTINGS,
+    },
+    System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY},
+};
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+fn text(buf: &[u16]) -> String {
+    String::from_utf16_lossy(&buf[..buf.iter().position(|&v| v == 0).unwrap_or(buf.len())])
+}
+
+fn instance_and_edid(path: &str) -> Option<(String, Vec<u8>)> {
+    let (instance, _) = path.strip_prefix(r"\\?\")?.rsplit_once("#{")?;
+    let id = wide(&instance.replace('#', r"\"));
+    let mut dev = 0;
+    let mut canonical = [0u16; 256];
+    if unsafe { CM_Locate_DevNodeW(&mut dev, id.as_ptr(), 0) } != 0
+        || unsafe { CM_Get_Device_IDW(dev, canonical.as_mut_ptr(), canonical.len() as u32, 0) } != 0
+    {
+        return None;
+    }
+    let name = text(&canonical);
+    let subkey = wide(&format!(
+        r"SYSTEM\CurrentControlSet\Enum\{name}\Device Parameters"
+    ));
+    let mut bytes = vec![0u8; 32768];
+    let mut len = bytes.len() as u32;
+    if unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            wide("EDID").as_ptr(),
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+        )
+    } != 0
+        || len == 0
+    {
+        return None;
+    }
+    bytes.truncate(len as usize);
+    Some((name, bytes))
+}
+
+fn display_id(path: &str, metadata: Option<&(String, Vec<u8>)>) -> String {
+    // Preserve saved display selections using the original UUIDv5 identity.
+    let mut name = Vec::new();
+    if let Some((instance, edid)) = metadata {
+        let mut separators = instance.match_indices('&').map(|(i, _)| i);
+        if let (Some(second), Some(third)) = (separators.nth(1), separators.next()) {
+            name.extend_from_slice(edid);
+            for ch in instance[..second]
+                .encode_utf16()
+                .chain(instance[third..].encode_utf16())
+                // The existing SetupAPI identity includes the UTF-16 terminator.
+                .chain(Some(0))
+            {
+                name.extend_from_slice(&ch.to_le_bytes());
+            }
+        }
+    }
+    if name.is_empty() {
+        for ch in path.encode_utf16() {
+            name.extend_from_slice(&ch.to_le_bytes());
+        }
+    }
+    let mut hash = Sha1::new();
+    hash.update([0u8; 16]);
+    hash.update(name);
+    let mut bytes: [u8; 16] = hash.finalize()[..16].try_into().unwrap();
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).braced().to_string()
+}
+
+fn device(parent: *const u16, index: u32, flags: u32) -> Option<DISPLAY_DEVICEW> {
+    let mut info = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    (unsafe { EnumDisplayDevicesW(parent, index, &mut info, flags) } != 0).then_some(info)
+}
+
+pub fn active_displays() -> Vec<Value> {
+    let mut result = Vec::new();
+    for adapter in (0..).map_while(|i| device(null(), i, 0)) {
+        if adapter.StateFlags & DISPLAY_DEVICE_ACTIVE == 0 {
+            continue;
+        }
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if unsafe {
+            EnumDisplaySettingsW(
+                adapter.DeviceName.as_ptr(),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+        } == 0
+        {
+            continue;
+        }
+        let origin = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
+        for monitor in (0..).map_while(|i| device(adapter.DeviceName.as_ptr(), i, 1)) {
+            if monitor.StateFlags & DISPLAY_DEVICE_ACTIVE == 0 {
+                continue;
+            }
+            let path = text(&monitor.DeviceID);
+            if path.is_empty() {
+                continue;
+            }
+            let data = instance_and_edid(&path);
+            let friendly = data
+                .as_ref()
+                .and_then(|(_, edid)| edid.get(54..126))
+                .and_then(|d| d.chunks_exact(18).find(|b| b[..5] == [0, 0, 0, 0xfc, 0]))
+                .map(|d| {
+                    String::from_utf8_lossy(&d[5..])
+                        .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+                        .to_string()
+                })
+                .unwrap_or_else(|| text(&monitor.DeviceString));
+            result.push(json!({"device_id":display_id(&path,data.as_ref()),"display_name":text(&adapter.DeviceName),
+                "friendly_name":friendly,"info":{"primary":adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE!=0,
+                "resolution":{"width":mode.dmPelsWidth,"height":mode.dmPelsHeight},
+                "refresh_rate":{"value":{"numerator":mode.dmDisplayFrequency,"denominator":1}},
+                "origin_point":{"x":origin.x,"y":origin.y}}}));
+        }
+    }
+    result
+}
+
+/// Resolve the saved identity to a Desktop Duplication output on FFmpeg's default adapter.
+pub fn output_index(id: &str) -> anyhow::Result<u32> {
+    use anyhow::{ensure, Context};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ERROR_NOT_FOUND};
+    let wanted = uuid::Uuid::parse_str(id)?;
+    let rows = active_displays();
+    let name = rows
+        .iter()
+        .find(|d| {
+            d["device_id"]
+                .as_str()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                == Some(wanted)
+        })
+        .and_then(|d| d["display_name"].as_str())
+        .context("selected display is not active")?;
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+    let adapter = unsafe { factory.EnumAdapters1(0) }?;
+    for index in 0.. {
+        let output = match unsafe { adapter.EnumOutputs(index) } {
+            Ok(output) => output,
+            Err(err) => {
+                ensure!(
+                    err.code() == DXGI_ERROR_NOT_FOUND,
+                    "failed to enumerate capture outputs"
+                );
+                break;
+            }
+        };
+        let desc = unsafe { output.GetDesc() }?;
+        if desc.AttachedToDesktop.as_bool() && name.eq_ignore_ascii_case(&text(&desc.DeviceName)) {
+            return Ok(index);
+        }
+    }
+    anyhow::bail!("selected display is not on the capture adapter")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn display_uuid_preserves_existing_saved_monitor_id() {
+        let monitor = (r"DISPLAY\QA0001\5&111&0&UID7".into(), (0..128).collect());
+        assert_eq!(
+            display_id("", Some(&monitor)),
+            "{432e2277-2aae-58bc-8b2a-b12aa31946f1}"
+        );
+    }
+}

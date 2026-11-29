@@ -4,6 +4,7 @@ mod app_id;
 mod audio;
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;
+mod display;
 mod enrollment;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;
@@ -154,12 +155,12 @@ impl Host {
             }
             "/launch" => {
                 let client = owner.context("unpaired launch")?;
-                let start = || self.sessions.launch(client, &q, ip);
+                let start = |output| self.sessions.launch(client, &q, ip, output);
                 let result = match &self.gate {
                     Some(gate) => {
                         gate.launch(q.get("piulinkprepared"), client, ip, q.get("mode"), start)
                     }
-                    None => Some(start()),
+                    None => Some(start(None)),
                 };
                 match result {
                     None => (403, String::new()),

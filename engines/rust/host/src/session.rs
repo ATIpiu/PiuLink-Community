@@ -19,6 +19,7 @@ pub fn desktop_id() -> i32 {
 }
 
 struct Active {
+    playing: Arc<AtomicBool>,
     owner: Vec<u8>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -47,14 +48,27 @@ impl Sessions {
     }
 
     pub fn busy(&self) -> bool {
-        self.registry
-            .lock()
-            .unwrap()
+        self.status().0
+    }
+
+    pub fn status(&self) -> (bool, bool) {
+        let registry = self.registry.lock().unwrap();
+        match registry
             .active
             .as_ref()
-            .is_some_and(|s| !s.done.load(Ordering::Acquire))
+            .filter(|s| !s.done.load(Ordering::Acquire))
+        {
+            Some(s) => (true, s.playing.load(Ordering::Acquire)),
+            None => (false, false),
+        }
     }
-    pub fn launch(&self, owner: &[u8], q: &Query, peer: IpAddr) -> Result<(u16, bool)> {
+    pub fn launch(
+        &self,
+        owner: &[u8],
+        q: &Query,
+        peer: IpAddr,
+        output: Option<String>,
+    ) -> Result<(u16, bool)> {
         ensure!(
             q.get("appid").and_then(|s| s.parse().ok()) == Some(desktop_id()),
             "unknown application"
@@ -90,15 +104,26 @@ impl Sessions {
         );
         let listener = self.rtsp.try_clone()?;
         let port = listener.local_addr()?.port();
-        let transport = Transport::new(self.bind, Some(self.base))?;
+        let mut transport = Transport::new(self.bind, Some(self.base))?;
+        transport.output = output;
+        transport.requested_mode = q.get("mode").cloned();
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        let playing = Arc::new(AtomicBool::new(false));
+        let worker_playing = playing.clone();
         let worker_stop = stop.clone();
         let worker_done = done.clone();
         thread::Builder::new()
             .name("piulink-session".into())
             .spawn(move || {
-                let result = transport.run(listener, peer, &key, key_id as u32, &worker_stop);
+                let result = transport.run(
+                    listener,
+                    peer,
+                    &key,
+                    key_id as u32,
+                    &worker_stop,
+                    &worker_playing,
+                );
                 if let Err(e) = result {
                     eprintln!("Session ended: {e}");
                 }
@@ -106,6 +131,7 @@ impl Sessions {
             })?;
         registry.used_keys.insert(fingerprint);
         registry.active = Some(Active {
+            playing,
             owner: owner.to_vec(),
             stop,
             done,
@@ -129,6 +155,8 @@ impl Sessions {
 }
 
 struct Transport {
+    requested_mode: Option<String>,
+    output: Option<String>,
     audio: UdpSocket,
     video: UdpSocket,
     control: UdpSocket,
@@ -140,6 +168,8 @@ impl Transport {
     fn new(bind: IpAddr, base: Option<u16>) -> Result<Self> {
         let bind = |offset| UdpSocket::bind((bind, base.map_or(0, |p| p + offset)));
         Ok(Self {
+            requested_mode: None,
+            output: None,
             audio: bind(11)?,
             video: bind(9)?,
             control: bind(10)?,
@@ -155,6 +185,7 @@ impl Transport {
         key: &[u8; 16],
         key_id: u32,
         stop: &AtomicBool,
+        playing: &AtomicBool,
     ) -> Result<()> {
         listener.set_nonblocking(true)?;
         let until = Instant::now() + Duration::from_secs(35);
@@ -243,7 +274,9 @@ impl Transport {
                     );
                     200
                 }
-                "ANNOUNCE" if setup == 7 => match media::Mode::from_sdp(body) {
+                "ANNOUNCE" if setup == 7 => match media::Mode::from_sdp(body)
+                    .and_then(|m| m.check_launch(self.requested_mode.as_deref()))
+                {
                     Ok(m) => {
                         mode = Some(m);
                         200
@@ -277,6 +310,7 @@ impl Transport {
             socket.write_all(&record)?;
             drop(socket);
             if play {
+                playing.store(true, Ordering::Release);
                 return media::stream(
                     peer,
                     self.audio,
@@ -287,6 +321,7 @@ impl Transport {
                     self.ping.as_bytes(),
                     key,
                     mode.unwrap(),
+                    self.output.as_deref(),
                     stop,
                 );
             }
@@ -344,7 +379,14 @@ mod tests {
             scope.spawn(|| {
                 Transport::new(Ipv4Addr::LOCALHOST.into(), None)
                     .unwrap()
-                    .run(listener, Ipv4Addr::LOCALHOST.into(), &key, 0, &stop)
+                    .run(
+                        listener,
+                        Ipv4Addr::LOCALHOST.into(),
+                        &key,
+                        0,
+                        &stop,
+                        &AtomicBool::new(false),
+                    )
                     .unwrap()
             });
             let result = std::panic::catch_unwind(|| {
