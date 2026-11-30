@@ -94,7 +94,7 @@ public final class AutoBitrateManager {
         private final boolean vpnInvite;
         private final int downstreamEstimateKbps;
         private final ThroughputHistory throughputHistory = new ThroughputHistory();
-        private final AutoBitratePolicy.Feedback feedback;
+        private final byte[] feedbackState;
 
         private Session(StreamPath path, int budgetKbps, int selectedKbps, boolean holdQuality) {
             this.route = path.route;
@@ -102,7 +102,11 @@ public final class AutoBitrateManager {
             this.ceilingKbps = budgetKbps;
             this.selectedKbps = selectedKbps;
             this.downstreamEstimateKbps = path.downstreamKbps;
-            this.feedback = new AutoBitratePolicy.Feedback(path.vpnTransport, selectedKbps, ceilingKbps, holdQuality);
+            this.feedbackState = new byte[88];
+            if (!MoonBridge.rustAutoBitrateFeedbackInit(feedbackState, path.vpnTransport,
+                    selectedKbps, ceilingKbps, holdQuality)) {
+                throw new IllegalStateException("Could not initialize Rust bitrate feedback state");
+            }
         }
 
         public int getSelectedKbps() { return selectedKbps; }
@@ -125,8 +129,8 @@ public final class AutoBitrateManager {
             throughputHistory.add(nowMs, receivedKbps);
         }
 
-        public int nextEncoderTarget(int applied, int received, int lost, int frames, int rttMs, long nowMs) {
-            return feedback.nextEncoderTarget(applied, received, lost, frames, rttMs, nowMs);
+        public synchronized int nextEncoderTarget(int applied, int received, int lost, int frames, int rttMs, long nowMs) {
+            return MoonBridge.rustAutoBitrateFeedbackStep(feedbackState, applied, received, lost, frames, rttMs, nowMs);
         }
     }
 }

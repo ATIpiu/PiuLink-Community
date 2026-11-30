@@ -149,3 +149,20 @@ RustAnything matched 28 Java subprocess fixtures, and all 86 wire tests
 passed. The 0.3.322 (342) `nonRootRelease` APK built for all four ABIs with
 application ID `labs.atipiu.piulink`. It is unsigned, and full app playback
 on the physical tablet remains pending.
+
+Android's per-session adaptive feedback also runs through Rust. It uses
+the Host-confirmed encoder rate, estimates queue delay against the
+session's own RTT baseline, and preserves Android's loss, cooldown,
+quality-hold and probing behavior. The Java session owns the feedback
+state's lifetime. Its JNI call serializes updates to that state.
+
+An ART probe on M367FC compared 15,360 observations with the pinned Java
+feedback controller using the production JNI adapter linked to the
+0.3.323 ARM64 Rust archive. All recommendations matched, including 184
+reductions and 234 increases. The cases included sparse loss, a quiet
+desktop, sustained VPN delay, high stable RTT, and resumed traffic.
+RustAnything also matched seven exact-Java state trajectories, totaling
+275 observations. All 91 Rust wire tests and the Android Java tests
+passed. The universal `nonRootRelease` 0.3.323 (343) APK built with the
+normal `labs.atipiu.piulink` application ID and all four native ABIs.
+Its signing verification still requires a formally signed APK.

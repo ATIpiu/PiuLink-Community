@@ -47,6 +47,12 @@ mod android_video_final_gate;
 mod android_video_reassembly;
 #[cfg(any(target_os = "android", test))]
 mod android_auto_bitrate;
+#[cfg(any(target_os = "android", test))]
+pub use android_auto_bitrate::{
+    pl_android_auto_bitrate_feedback_init,
+    pl_android_auto_bitrate_feedback_step,
+    pl_android_auto_bitrate_startup,
+};
 mod decode_unit;
 mod display_queue;
 mod feedback;

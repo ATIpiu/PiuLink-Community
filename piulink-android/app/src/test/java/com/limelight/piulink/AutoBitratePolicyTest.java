@@ -7,55 +7,10 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class AutoBitratePolicyTest {
-    @Test public void frameLossHoldsQualityThroughRecoveryOnVpnAndLan() {
-        for (boolean vpn : new boolean[] {true, false}) {
-            AutoBitratePolicy.Feedback f = new AutoBitratePolicy.Feedback(vpn, 4000, 14000, true);
-            for (int i = 0; i < 30; i++)
-                assertEquals(0, f.nextEncoderTarget(2708, 800, 16, 60, 180, i * 1000L));
-            for (int i = 30; i < 42; i++)
-                assertEquals(0, f.nextEncoderTarget(2708, 2600, 0, 60, 30, i * 1000L));
-            org.junit.Assert.assertTrue(f.nextEncoderTarget(2708, 2600, 0, 60, 30, 42000) > 2708);
-        }
-    }
     @Test public void physicalInviteUsesItsOwnBudgetWhileVpnIsActive() {
         assertFalse(AutoBitrateManager.usesVpnTransport(true, true));
         assertTrue(AutoBitrateManager.usesVpnTransport(true, false));
         assertFalse(AutoBitrateManager.usesVpnTransport(false, false));
-    }
-
-    @Test public void healthyVpnInviteProbesUpToItsOriginalVideoShare() {
-        AutoBitratePolicy.Feedback f = new AutoBitratePolicy.Feedback(true, 4000, 14000);
-        int applied = 3000;
-        for (int sec = 0; sec < 30; sec++) {
-            int next = f.nextEncoderTarget(applied, applied, 0, 60, 25, sec * 1000L);
-            if (next > 0) applied = next;
-            if (sec == 3) assertEquals(4000, applied);
-        }
-        assertEquals(10500, applied);
-    }
-
-    @Test public void sparseLostFramesCutVpnRateAndStopFastProbing() {
-        AutoBitratePolicy.Feedback f = new AutoBitratePolicy.Feedback(true, 4000, 14000);
-        assertEquals(0, f.nextEncoderTarget(3000, 200, 0, 3, 50, 0));
-        int reduced = f.nextEncoderTarget(3000, 200, 3, 7, 180, 1000);
-        assertEquals(1650, reduced);
-        for (int sec = 2; sec < 11; sec++)
-            assertEquals(0, f.nextEncoderTarget(reduced, reduced, 0, 60, 50, sec * 1000L));
-        assertEquals(1925, f.nextEncoderTarget(reduced, reduced, 0, 60, 50, 11000));
-    }
-
-    @Test public void slowIdleOrInterruptedSamplesDoNotTriggerFastProbes() {
-        for (int rtt : new int[]{0, 220}) {
-            AutoBitratePolicy.Feedback f = new AutoBitratePolicy.Feedback(true, 4000, 14000);
-            for (int sec = 0; sec < 9; sec++)
-                assertEquals(0, f.nextEncoderTarget(3000, 3000, 0, 60, rtt, sec * 1000L));
-        }
-        AutoBitratePolicy.Feedback f = new AutoBitratePolicy.Feedback(true, 4000, 14000);
-        for (int sec = 0; sec < 20; sec++)
-            assertEquals(0, f.nextEncoderTarget(3000, 90, 0, 60, 20, sec * 1000L));
-        for (int sec : new int[]{20, 21, 22, 30, 31, 32})
-            assertEquals(0, f.nextEncoderTarget(3000, 3000, 0, 60, 20, sec * 1000L));
-        assertEquals(4000, f.nextEncoderTarget(3000, 3000, 0, 60, 20, 33000));
     }
 
     @Test public void tvKeepsFrameRateWithinSupportedOutputModes() {
@@ -97,24 +52,6 @@ public class AutoBitratePolicyTest {
         assertEquals(fps, result.fps);
     }
 
-    @Test public void screenshotLossReducesConfirmedEncoderRateAndThenRecoversOnlyWithDemand() {
-        AutoBitratePolicy.Feedback feedback = new AutoBitratePolicy.Feedback();
-        int applied = 6000;
-        for (int second = 0; second < 20; second++) {
-            int requested = feedback.nextEncoderTarget(applied, 1200, 11, 63, 301, second * 1000L);
-            if (requested > 0) applied = requested;
-        }
-        assertEquals(750, applied);
-        for (int second = 20; second < 80; second++)
-            assertEquals(0, feedback.nextEncoderTarget(applied, 80, 0, 30, 301, second * 1000L));
-        for (int second = 80; second < 140; second++) {
-            int target = feedback.nextEncoderTarget(applied, applied, 0, 30, 50, second * 1000L);
-            if (target > 0) applied = target;
-        }
-        org.junit.Assert.assertTrue(applied > 750 && applied <= 6000);
-        assertEquals(0, feedback.nextEncoderTarget(0, 1200, 11, 63, 301, 200000));
-    }
-
     @Test public void localTargetWinsEvenWhenTailscaleVpnIsActive() {
         assertEquals("local", AutoBitrateManager.classifyRoute(
                 "192.168.1.8", true, false, true));
@@ -127,36 +64,4 @@ public class AutoBitratePolicyTest {
         assertEquals("private", route);
     }
 
-    @Test public void vpnQueueReducesBeforeLossAndRecoversAfterDelayClears() {
-        AutoBitratePolicy.Feedback feedback = new AutoBitratePolicy.Feedback(true);
-        for (int i = 0; i < 3; i++) assertEquals(0, feedback.nextEncoderTarget(8000, 7500, 0, 60, 40, i * 1000));
-        assertEquals(0, feedback.nextEncoderTarget(8000, 7500, 0, 60, 120, 3000));
-        assertEquals(0, feedback.nextEncoderTarget(8000, 7500, 0, 60, 130, 4000));
-        assertEquals(6400, feedback.nextEncoderTarget(8000, 7500, 0, 60, 125, 5000));
-        for (int i = 6; i < 21; i++) assertEquals(0, feedback.nextEncoderTarget(6400, 6000, 0, 60, 127, i * 1000));
-        for (int i = 21; i < 30; i++) assertEquals(0, feedback.nextEncoderTarget(6400, 6000, 0, 60, 40, i * 1000));
-        org.junit.Assert.assertTrue(feedback.nextEncoderTarget(6400, 6000, 0, 60, 40, 30000) > 6400);
-    }
-
-    @Test public void quietDesktopAndStableHighLatencyDoNotTriggerDelayCuts() {
-        AutoBitratePolicy.Feedback feedback = new AutoBitratePolicy.Feedback(true);
-        for (int i = 0; i < 15; i++) {
-            int rtt = (i == 0 || i == 7) ? 1 : 220;
-            assertEquals(0, feedback.nextEncoderTarget(14000, 13500, 0, 60, rtt, i * 1000));
-        }
-        for (int i = 15; i < 30; i++) assertEquals(0, feedback.nextEncoderTarget(14000, 400, 0, 60, 400, i * 1000));
-    }
-
-    @Test public void aFailedIncreaseWaitsForALongerCleanRun() {
-        AutoBitratePolicy.Feedback feedback = new AutoBitratePolicy.Feedback();
-        int reduced = feedback.nextEncoderTarget(6000, 1200, 6, 30, 170, 0);
-        int probe = 0;
-        for (int i = 1; i <= 10; i++)
-            probe = feedback.nextEncoderTarget(reduced, reduced, 0, 30, 170, 1000L * i);
-        org.junit.Assert.assertTrue(probe > reduced);
-        reduced = feedback.nextEncoderTarget(probe, 1200, 5, 30, 170, 14000);
-        for (int i = 15; i < 34; i++)
-            assertEquals(0, feedback.nextEncoderTarget(reduced, reduced, 0, 30, 170, i * 1000L));
-        org.junit.Assert.assertTrue(feedback.nextEncoderTarget(reduced, reduced, 0, 30, 170, 34000) > reduced);
-    }
 }

@@ -11,6 +11,14 @@ def integrate(project, core):
         if code.count(anchor) != 1:
             raise RuntimeError("Unexpected MoonBridge native declaration layout")
         code = code.replace(anchor, anchor + "\n" + method)
+    feedback_methods = "    public static native boolean rustAutoBitrateFeedbackInit(byte[] state, boolean vpn, int startup, int bandwidth, boolean hold);\n" \
+                       "    public static native int rustAutoBitrateFeedbackStep(byte[] state, int applied, int received, int lost, int frames, int rtt, long now);"
+    if "rustAutoBitrateFeedbackStep(" not in code:
+        anchor = "    public static native void stopConnection();"
+        if code.count(anchor) != 1:
+            raise RuntimeError("Unexpected MoonBridge native declaration layout")
+        code = code.replace(anchor, anchor + "\n" + feedback_methods)
+    if code != bridge.read_text():
         bridge.write_text(code)
 
     native = core / "callbacks.c"
@@ -18,4 +26,7 @@ def integrate(project, core):
     entry = "Java_com_limelight_nvstream_jni_MoonBridge_rustAutoBitrateStartup"
     if entry not in code:
         code = code.rstrip() + "\n\n" + Path(__file__).with_suffix(".inc").read_text().rstrip() + "\n"
+        native.write_text(code)
+    if "rustAutoBitrateFeedbackStep" not in code:
+        code = code.rstrip() + "\n\n" + Path(__file__).with_name("auto_bitrate_feedback.inc").read_text().rstrip() + "\n"
         native.write_text(code)
