@@ -282,6 +282,11 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
     private void ShowAddHost_Click(object sender, RoutedEventArgs e)
     {
+        if (AddHostPanel.Visibility == Visibility.Visible)
+        {
+            HostNameInput.Focus();
+            return;
+        }
         AddHostPanel.Visibility = Visibility.Visible;
         AddHostError.Visibility = Visibility.Collapsed;
         HostNameInput.Text = string.Empty;
@@ -292,19 +297,28 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     private void CancelAddHost_Click(object sender, RoutedEventArgs e)
     {
         AddHostPanel.Visibility = Visibility.Collapsed;
+        AddDeviceButton.Focus();
     }
 
     private async void DiscoverHosts_Click(object sender, RoutedEventArgs e)
     {
         DiscoverHostsButton.IsEnabled = false;
         DiscoverHostsButton.Content = "扫描中…";
+        ShowDiscoveryStatus("正在查找局域网中的电脑…");
         try
         {
             var discovered = await _discoveryService.DiscoverAsync();
             await MergeDiscoveredHostsAsync(discovered);
         }
-        catch (Exception exception) { ScreenStatusText.Text = "局域网发现失败：" + exception.Message; }
-        finally { DiscoverHostsButton.Content = "发现"; DiscoverHostsButton.IsEnabled = true; }
+        catch (Exception exception) { if (!_closed) ShowDiscoveryStatus("局域网发现失败：" + exception.Message, error: true); }
+        finally { DiscoverHostsButton.Content = "发现设备"; DiscoverHostsButton.IsEnabled = true; }
+    }
+
+    private void ShowDiscoveryStatus(string message, bool error = false)
+    {
+        DeviceDiscoveryStatus.Text = message;
+        DeviceDiscoveryStatus.SetResourceReference(TextBlock.ForegroundProperty, error ? "ErrorBrush" : "MutedBrush");
+        DeviceDiscoveryStatus.Visibility = Visibility.Visible;
     }
 
     private async Task MergeDiscoveredHostsAsync(IReadOnlyList<DiscoveredHost> discovered)
@@ -316,8 +330,13 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (_closed) return;
             if (!_hostsLoaded)
                 throw new InvalidOperationException("主机列表尚未成功读取，请恢复原列表后再保存发现结果。");
-            additions = discovered.Where(item => !Hosts.Any(host =>
-                string.Equals(HostEndpoint.Parse(host.Address).Host, item.Address, StringComparison.OrdinalIgnoreCase)))
+            var knownAddresses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var host in Hosts)
+            {
+                try { knownAddresses.Add(HostEndpoint.Parse(host.Address).MoonlightTarget); }
+                catch (FormatException) { continue; }
+            }
+            additions = discovered.Where(item => knownAddresses.Add(item.Address))
                 .Select(item => new HostProfile(Guid.NewGuid(), item.Name, item.Address, DateTimeOffset.UtcNow)).ToArray();
             if (additions.Length > 0)
             {
@@ -327,12 +346,16 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             }
         }
         finally { _hostMutation.Release(); }
-        ScreenStatusText.Text = discovered.Count == 0 ? "附近没有找到可连接的电脑。" :
-            additions.Length == 0 ? $"发现 {discovered.Count} 台电脑，均已在列表中。" : $"已发现并添加 {additions.Length} 台电脑。";
+        if (!_closed)
+            ShowDiscoveryStatus(discovered.Count == 0 ? "附近没有找到可连接的电脑。" :
+                additions.Length == 0 ? "发现的电脑已在列表中。" : $"已发现并添加 {additions.Length} 台电脑。");
     }
 
     private async void SaveHost_Click(object sender, RoutedEventArgs e)
     {
+        if (!SaveHostButton.IsEnabled) return;
+        AddHostError.Visibility = Visibility.Collapsed;
+        SaveHostButton.IsEnabled = CancelAddHostButton.IsEnabled = false;
         try
         {
             if (OpenPresentation(HostAddressInput.Text.Trim()))
@@ -353,6 +376,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (!_closed && error is PublicConnectionException)
                 PiuLink.Desktop.DesktopDialog.Show(this, error.Message, "跨网连接失败", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
+        finally { SaveHostButton.IsEnabled = CancelAddHostButton.IsEnabled = true; }
     }
 
     private async Task<HostProfile?> SaveAddressAsync(string input, string name, bool allowExisting)

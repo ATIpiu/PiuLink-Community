@@ -152,6 +152,59 @@ internal static class Program
         File.WriteAllBytes(hostFile, savedBytes);
         Set("_hostsLoaded", true);
 
+        Set("_updatingMetadata", true);
+        window.OpenSection("Devices");
+        void Click(string name) => Control<Button>(name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        async Task WaitForAsync(Func<bool> ready)
+        {
+            while (!ready()) await Task.Delay(10);
+        }
+        Click("AddDeviceButton");
+        var form = Control<Border>("AddHostPanel");
+        var nameInput = Control<TextBox>("HostNameInput");
+        var hostInput = Control<TextBox>("HostAddressInput");
+        var formError = Control<TextBlock>("AddHostError");
+        nameInput.Text = "待保存";
+        Click("AddDeviceButton");
+        Check(form.Visibility == Visibility.Visible && nameInput.Text == "待保存",
+            "opening the add form again preserves the draft");
+        Click("SaveHostButton");
+        Pump(WaitForAsync(() => formError.Visibility == Visibility.Visible));
+        Check(form.Visibility == Visibility.Visible && window.Hosts.Count == 2,
+            "saving a blank address keeps the form open and shows the error");
+        Click("CancelAddHostButton");
+        Check(form.Visibility == Visibility.Collapsed, "cancel closes the add form");
+        Click("AddDeviceButton");
+        Check(nameInput.Text.Length == 0 && formError.Visibility == Visibility.Collapsed,
+            "opening a new form clears the canceled draft and its error");
+        nameInput.Text = "  本地测试设备  ";
+        hostInput.Text = "127.0.0.7";
+        Click("SaveHostButton");
+        Pump(WaitForAsync(() => formError.Visibility == Visibility.Visible));
+        Check(formError.Text.Contains("正在使用的这台电脑") && form.Visibility == Visibility.Visible,
+            "the add form rejects the local computer and leaves the address editable");
+        hostInput.Text = "192.0.2.7:48000";
+        Click("SaveHostButton");
+        Pump(WaitForAsync(() => form.Visibility == Visibility.Collapsed || formError.Visibility == Visibility.Visible));
+        Check(form.Visibility == Visibility.Collapsed, "valid address saves and closes the form");
+        Check(repository.LoadAsync().GetAwaiter().GetResult().Any(host => host.Name == "本地测试设备" &&
+              host.Address == "192.0.2.7:48000"), "save adds the normalized device to the repository");
+        var screenStatus = Control<TextBlock>("ScreenStatusText").Text;
+        Pump((Task)Invoke("MergeDiscoveredHostsAsync", (object)new[] {
+            new DiscoveredHost("Default port", "192.0.2.7"),
+            new DiscoveredHost("Duplicate result", "192.0.2.7"),
+            new DiscoveredHost("Already present", "127.0.0.1"),
+        })!);
+        var discoveryStatus = Control<TextBlock>("DeviceDiscoveryStatus");
+        Check(discoveryStatus.Visibility == Visibility.Visible && discoveryStatus.Text.Contains("添加 1 台") &&
+              window.Hosts.Count(host => host.Address == "192.0.2.7") == 1 &&
+              Control<TextBlock>("ScreenStatusText").Text == screenStatus,
+            "discovery deduplicates its results, preserves distinct ports and reports on the devices page");
+        Pump((Task)Invoke("MergeDiscoveredHostsAsync", (object)Array.Empty<DiscoveredHost>())!);
+        Check(discoveryStatus.Text.Contains("没有找到"), "an empty discovery result is shown on the devices page");
+        Set("_updatingMetadata", false);
+        window.OpenSection("Home");
+
         window.WindowStyle = WindowStyle.SingleBorderWindow;
         window.WindowState = WindowState.Maximized;
         Set("_qtMoonlight", new PiuLink.Client.Core.Streaming.MoonlightQtCommandService(Environment.ProcessPath!));
@@ -211,6 +264,24 @@ internal static class Program
         var bitmap = new RenderTargetBitmap(964, 710, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
         using (var file = File.Create(Path.Combine(directory, "client-980.png"))) encoder.Save(file);
+        Set("_updatingMetadata", true);
+        Set("_hostsLoaded", false);
+        window.Hosts.Clear();
+        window.ShowActivated = false;
+        window.WindowState = WindowState.Normal;
+        window.Show();
+        Pump(WaitForAsync(() => window.IsLoaded && (bool)type.GetField("_hostsLoaded",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!));
+        foreach (var route in new[] { "Devices", "Picture", "Input", "Access", "Screen", "Network", "Service", "Appearance", "Support" })
+        {
+            var option = Control<RadioButton>(route + "Tab");
+            option.IsChecked = true;
+            Check(Control<ScrollViewer>("SettingsScroll").IsVisible &&
+                  Equals(Control<TextBlock>("SectionHeading").Text, option.Content),
+                "loaded Client navigation opens " + route);
+        }
+        Control<RadioButton>("HomeNav").IsChecked = true;
+        Check(Control<ScrollViewer>("HomePage").IsVisible, "loaded Client navigation returns home");
         Set("_closed", true); Set("_closingAfterSave", true); window.Close();
         var local = new LocalSections();
         var shell = new MainWindow(local);

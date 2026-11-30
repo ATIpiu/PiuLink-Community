@@ -492,9 +492,12 @@
 <DockPanel Margin="0,4,0,12">
   <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
     <Button x:Name="DiscoverHostsButton" Content="发现设备" Click="DiscoverHosts_Click"/>
-    <Button Content="添加设备" Click="ShowAddHost_Click" Margin="8,0,0,0"/>
+    <Button x:Name="AddDeviceButton" Content="添加设备" Click="ShowAddHost_Click" Margin="8,0,0,0"/>
   </StackPanel>
 </DockPanel>
+<TextBlock x:Name="DeviceDiscoveryStatus" Visibility="Collapsed" TextWrapping="Wrap"
+           Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,12"
+           AutomationProperties.LiveSetting="Polite"/>
 <ListBox x:Name="HostsList" ItemsSource="{Binding Hosts}" SelectionChanged="HostsList_SelectionChanged"
          ItemTemplate="{StaticResource RemoteDeviceFace}" AutomationProperties.Name="选择要管理的电脑"
          Background="Transparent" BorderThickness="0" Padding="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
@@ -528,8 +531,8 @@
               <TextBox x:Name="HostAddressInput" ToolTip="粘贴邀请链接，或输入对方电脑的地址" />
               <TextBlock x:Name="AddHostError" Foreground="{DynamicResource ErrorBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,7,0,0" Visibility="Collapsed" />
               <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
-                <Button Content="取消" Padding="12,6" MinHeight="32" Click="CancelAddHost_Click" Margin="0,0,6,0" />
-                <Button Content="保存" Style="{StaticResource PrimaryButtonStyle}" Padding="12,6" MinHeight="32" Click="SaveHost_Click" />
+                <Button x:Name="CancelAddHostButton" Content="取消" Padding="12,6" MinHeight="32" Click="CancelAddHost_Click" Margin="0,0,6,0" />
+                <Button x:Name="SaveHostButton" Content="保存" Style="{StaticResource PrimaryButtonStyle}" Padding="12,6" MinHeight="32" Click="SaveHost_Click" />
               </StackPanel>
             </StackPanel>
           </Border>

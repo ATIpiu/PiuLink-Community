@@ -25,7 +25,7 @@ android {
     sourceSets.main.assets.srcDir('../../packages/direct-tunnel/licenses')
     sourceSets.main.assets.srcDir('../../sites/downloads/static/help')
     ndkVersion "27.0.12077973"
-    testBuildType "release"
+    testBuildType (project.hasProperty('piulinkDebugDeviceTests') ? "debug" : "release")
 
     compileSdk 36
 

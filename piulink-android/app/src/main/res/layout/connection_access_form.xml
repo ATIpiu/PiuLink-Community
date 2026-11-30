@@ -42,6 +42,15 @@
         <requestFocus />
     </EditText>
     <TextView
+        android:id="@+id/connectionAddressError"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:accessibilityLiveRegion="polite"
+        android:textColor="@color/piulink_danger"
+        android:textSize="14sp"
+        android:visibility="gone" />
+    <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="@string/device_access_password"
@@ -65,7 +74,6 @@
             android:layout_height="56dp"
             android:imeOptions="actionDone"
             android:background="@android:color/transparent"
-            android:hint="@string/access_password_hint"
             android:importantForAutofill="no"
             android:inputType="textPassword"
             android:maxLength="128"
@@ -86,6 +94,15 @@
             android:textAllCaps="false"
             android:textColor="@color/piulink_text_primary" />
     </LinearLayout>
+    <TextView
+        android:id="@+id/connectionPasswordHelp"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:accessibilityLiveRegion="polite"
+        android:text="@string/access_password_hint"
+        android:textColor="@color/piulink_text_secondary"
+        android:textSize="14sp" />
     <Button
         android:id="@+id/addPcButton"
         android:layout_width="match_parent"
