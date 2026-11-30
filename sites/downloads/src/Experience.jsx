@@ -102,6 +102,7 @@ function Hero({ selected, setSystem, playFilm }) {
     >
       <div className="hero-atmosphere" />
       {stars}
+      <Announcements />
       <div className="wrap hero-layout">
         <div className="sky-motion">
           <LunarStage selected={selected} paused={paused} />
@@ -776,7 +777,6 @@ export function Experience() {
         </div>
       </header>
       <main>
-        <Announcements />
         <Hero selected={selected} setSystem={setSystem} playFilm={playFilm} />
         <Downloads selected={selected} setSystem={setSystem} />
         <ProductFilm player={player} />
