@@ -52,13 +52,13 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
         return subprocess.Popen([host, profile, str(args.port), "PairingAudit"], env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def request(client, port, route, headers, body=None):
+    def request(client, port, route, headers, body=None, method=None):
         tls = ssl.create_default_context(cafile=str(profile / "host.pem"))
         if client:
             tls.load_cert_chain(profile / (client + ".pem"), profile / (client + "-key.pem"))
         conn = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=3)
         try:
-            conn.request("POST" if body is not None else "GET", route, body=body, headers=headers)
+            conn.request(method or ("POST" if body is not None else "GET"), route, body=body, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.read()
         finally:

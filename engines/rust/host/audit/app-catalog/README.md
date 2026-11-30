@@ -15,3 +15,15 @@ The profile test queries the actual management endpoint and paired GameStream en
 
 
 The replay also compares the effective `stream_audio` flag from the original Windows `parse_config` and `bool_f` implementations against the setting used by the Rust media worker. The 22 additional profiles cover explicit true and false values, legacy strings containing `1`, mixed case, unrecognized values, an empty setting, a comment and conflicting duplicates. A missing setting enables streaming audio. The original comparison is case-sensitive (for example, `on` enables audio and `ON` disables it).
+
+## Application changes
+
+The local authenticated management endpoint accepts `POST /api/apps` to add or replace an entry and `DELETE /api/apps/{index}` to remove one. Saves sort entries by name and omit empty command lists. Rust checks the resulting launch definitions before atomically replacing the catalog. Updates serialize against other API writers and preserve the order of environment assignments, which can refer to earlier variables. An invalid index or command returns an error with the original catalog intact. The original Sunshine save can report success for an out-of-range update. Rust returns 400 for that case.
+
+```powershell
+python verify_changes.py --source PATCHED_SUNSHINE --json-include NLOHMANN_INCLUDE --cxx G++.EXE --cargo CARGO.EXE --rust-anything RUST-ANYTHING.EXE --output SCRATCH
+```
+
+RustAnything matched all 23 recorded catalog changes and rejections using the original release-mode handlers as the reference for entry transforms. The existing `--check-catalog` profile test also checks basic authentication, cross-origin rejection, malformed launch fields, concurrent additions, and the paired client's immediate list readback. Use a staged Host with the codec runtime so the legacy Desktop launch in that test can start a session.
+
+A Windows receiver using its existing pairing launched a newly added entry at 720p60. An edit during playback preserved the active application ID. After restarting the isolated Rust Host, the same saved pairing listed and launched the edited entry. Deleting it during playback preserved that session until disconnect and removed the entry from subsequent reads. The receiver reported 59.7 and 59.8 rendered FPS. Both disconnects returned to idle.

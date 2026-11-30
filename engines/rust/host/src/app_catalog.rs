@@ -12,6 +12,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "app_catalog/changes.rs"]
+pub mod changes;
+
 const BOX_IMAGE: &[u8] = include_bytes!("../assets/box.png");
 const DEFAULT_APPS: &[u8] = include_bytes!("../assets/apps.json");
 
@@ -188,6 +191,19 @@ impl Catalog {
 
     pub fn management(&self) -> Result<Value> {
         normalise_settings(serde_json::from_slice(&fs::read(&self.path)?)?)
+    }
+
+    pub fn change(&self, change: changes::Change) -> Result<()> {
+        let mut cached = self.cached.lock().unwrap();
+        let updated = change.apply(&fs::read(&self.path)?)?;
+        let profile = self.path.parent().context("missing application profile")?;
+        let apps = parse(&updated, profile, &self.engine, &self.global)?;
+        let mut file = tempfile::NamedTempFile::new_in(profile)?;
+        file.write_all(&updated)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path)?;
+        *cached = (updated, Arc::new(apps));
+        Ok(())
     }
 
     pub fn applications(&self) -> Arc<Vec<Application>> {

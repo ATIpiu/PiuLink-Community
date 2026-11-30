@@ -1,4 +1,4 @@
-use crate::{identity::certificate, Host};
+use crate::{app_catalog::changes::Change, identity::certificate, Host};
 use anyhow::{ensure, Context, Result};
 use base64ct::{Base64, Encoding};
 use rustls::{ServerConnection, StreamOwned};
@@ -258,6 +258,10 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             .transpose()?
             .map(str::trim))
     };
+    let save_app = req.method == Some("POST") && req.path == Some("/api/apps");
+    // Consume a bounded save request before closing its connection, including rejections.
+    let save_body = save_app
+        .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
     let state = host.identity.state()?;
     if !authenticated(field("Authorization")?.unwrap_or(""), &state) {
         return Ok((401, json!({"status":false})));
@@ -289,11 +293,19 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             _ => (404, json!({"status":false})),
         });
     }
-    if req.method == Some("POST") && req.path == Some("/api/apps/close") {
-        let length = field("Content-Length")?;
-        let encoding = field("Transfer-Encoding")?;
-        if length.is_some() || encoding.is_some() {
-            read_body(r, length, encoding)?;
+    let close_app = req.method == Some("POST") && req.path == Some("/api/apps/close");
+    let delete_app = req
+        .path
+        .filter(|_| req.method == Some("DELETE"))
+        .and_then(|path| path.strip_prefix("/api/apps/"))
+        .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()));
+    if close_app || save_app || delete_app.is_some() {
+        if close_app {
+            let length = field("Content-Length")?;
+            let encoding = field("Transfer-Encoding")?;
+            if length.is_some() || encoding.is_some() {
+                read_body(r, length, encoding)?;
+            }
         }
         let port = host.port + 1;
         let local = [format!("https://localhost:{port}"), format!("https://127.0.0.1:{port}")];
@@ -304,9 +316,32 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
                 }
             }
         }
-        return Ok(if host.sessions.close_retained() {
-            (200, json!({"status":true}))
-        } else { (409, json!({"status":false})) });
+        if close_app {
+            return Ok(if host.sessions.close_retained() {
+                (200, json!({"status":true}))
+            } else { (409, json!({"status":false})) });
+        }
+        let result = (|| -> Result<Value> {
+            if let Some(index) = delete_app {
+                let index = index.parse::<i32>().context("invalid application index")? as usize;
+                host.catalog.change(Change::Delete(index))?;
+                Ok(json!({"status":true,"result":format!("application {index} deleted")}))
+            } else {
+                ensure!(
+                    field("Content-Type")?
+                        .and_then(|value| value.split(';').next())
+                        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")),
+                    "expected application/json"
+                );
+                let body = save_body.context("missing application request")??;
+                host.catalog.change(Change::Save(serde_json::from_slice(&body)?))?;
+                Ok(json!({"status":true}))
+            }
+        })();
+        return Ok(match result {
+            Ok(response) => (200, response),
+            Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
+        });
     }
     if req.method != Some("POST")
         || !matches!(

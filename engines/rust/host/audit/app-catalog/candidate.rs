@@ -2,6 +2,17 @@ mod app_catalog;
 mod app_id;
 mod engine_config;
 
+// The catalog replay does not open Windows input devices.
+mod input {
+    pub struct Settings;
+
+    impl Settings {
+        pub fn read(_: &str) -> Self {
+            Self
+        }
+    }
+}
+
 use anyhow::{Context, Result};
 use serde_json::json;
 use sha2::{Digest, Sha256};
