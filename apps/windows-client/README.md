@@ -231,6 +231,14 @@ trials and RTSP took 42 and 57 ms. The first video packet arrived after
 1.975 and 1.773 seconds from process start. These were direct Qt
 loopback trials with existing display leases.
 
+The .50 receiver activates its streaming page immediately after finding
+the requested app. In two trials with the same original pairing, that
+step took 10 and 7 ms, down from 214 and 227 ms. The first video packet
+arrived in 1.808 and 1.628 seconds from process start. Both HEVC streams
+rendered at approximately 60 FPS and decoded both stereo markers.
+The application's full WPF preflight and latency to another computer over
+LAN were outside these loopback measurements.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
