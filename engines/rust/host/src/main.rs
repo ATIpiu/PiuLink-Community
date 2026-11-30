@@ -41,6 +41,7 @@ mod frame_rate;
 mod fec;
 mod gamepad;
 mod gamepad_report;
+mod gamestream_warning;
 mod identity;
 mod input;
 mod unicode_input;
@@ -614,6 +615,7 @@ fn main() -> Result<()> {
         };
         startup.sessions.diagnostics().record(event);
     });
+    gamestream_warning::warn_if_enabled_on_default_port(port);
     println!("PiuLink Rust Host listening on {bind} port {port}");
     if let Some(event) = stop_event {
         use std::os::windows::io::AsRawHandle;
