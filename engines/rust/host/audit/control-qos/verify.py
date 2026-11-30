@@ -12,7 +12,7 @@ ENET = "c7353c059373f8d3fc83d451f8f1a477be3dc94e"
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("enet", "cargo", "rust-anything", "output"):
+    for name in ("enet", "rustc", "rust-anything", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
@@ -37,19 +37,11 @@ def main():
 
     write("fallback.inc", original[start:end] + "\n")
     run(cl, "/nologo", "/TC", "/MD", "/I", work, "/Feoriginal.exe", here / "original.c")
-    source = (host / "src/control_transport.rs").as_posix()
-    qos = (host / "src/traffic_qos.rs").as_posix()
+    source = (host / "src/control_transport/qos.rs").as_posix()
     candidate = (here / "candidate.rs").as_posix()
-    write("main.rs", f'#![allow(dead_code)]\n#[path = r"{qos}"] mod traffic_qos;\n'
-          f'mod control {{ include!(r"{source}"); include!(r"{candidate}"); }}\n'
+    write("main.rs", f'mod control {{ include!(r"{source}"); include!(r"{candidate}"); }}\n'
           "fn main() { control::replay(); }\n")
-    manifest = (host / "Cargo.toml").read_text(encoding="utf-8")
-    dependencies = "\n".join(line for line in manifest.splitlines()
-                             if line.startswith(("rusty_enet =", "windows-sys =")))
-    write("Cargo.toml", '[package]\nname = "candidate"\nversion = "0.1.0"\nedition = "2021"\n'
-          '[[bin]]\nname = "candidate"\npath = "main.rs"\n[dependencies]\n' + dependencies + "\n")
-    run(args.cargo.resolve(), "build", "--offline", "--release")
-    shutil.copy2(work / "target/release/candidate.exe", work)
+    run(args.rustc.resolve(), "--edition=2021", "-O", "main.rs", "-o", "candidate.exe")
 
     fixtures = sorted({before + "V" * lost + after
                        for before, lost, after in product(

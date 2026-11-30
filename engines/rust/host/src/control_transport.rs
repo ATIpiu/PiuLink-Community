@@ -4,49 +4,8 @@ use std::{
     io,
     net::{IpAddr, SocketAddr, UdpSocket},
 };
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Handshake {
-    Starting,
-    Probing(u8),
-    Confirmed,
-    Untagged,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Decision {
-    Register,
-    Keep,
-    Remove,
-}
-
-impl Handshake {
-    fn before_verification(&mut self) -> Decision {
-        match self {
-            Self::Starting => {
-                *self = Self::Probing(0);
-                Decision::Register
-            }
-            Self::Probing(3) => {
-                *self = Self::Untagged;
-                Decision::Remove
-            }
-            _ => Decision::Keep,
-        }
-    }
-
-    fn sent(&mut self) {
-        if let Self::Probing(transmissions) = self {
-            *transmissions += 1;
-        }
-    }
-
-    fn accept(&mut self) {
-        if *self != Self::Untagged {
-            *self = Self::Confirmed;
-        }
-    }
-}
+mod qos;
+use qos::{Decision, Handshake};
 
 pub(super) struct ControlSocket<'a> {
     socket: &'a UdpSocket,
