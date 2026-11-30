@@ -10,6 +10,13 @@ python verify.py --source PATCHED_SUNSHINE --cxx G++.EXE --rustc RUSTC.EXE --rus
 
 The speaker test sends a tone on one input at a time, passes the Host's actual DESCRIBE through the receiver parser, encodes with the production Host encoder, and decodes with the bundled Opus multistream decoder. It checks energy on the intended channel and a power ratio above 10 against every other channel. It covers normal and high quality, 5 and 10 ms, stereo, 5.1, 7.1 and reversed custom surround maps. It also checks constant compressed packet size across changing speakers for audio FEC.
 
+The wire parser accepts the range-checked layouts recognized by pinned Sunshine. Before advertising a custom layout, the Host also checks that each coded channel has an input and that coupled streams fit within the total stream count. The bundled Opus encoder returned `-1` when asked to initialize a repeated-index 5.1 layout. The Host selects its standard advertised layout for such offers, which preserves usable audio. The bundled-opus speaker test passed for the standard layouts and reversed, unique custom 5.1 and 7.1 mappings.
+
+RustAnything matched the pinned `cmd_announce` parser in ten cases, including
+repeated indices, invalid bounds and length, mismatched channel counts, and
+coupled counts above the stream count. The Opus capability guard applies during
+layout selection after wire parsing.
+
 The shipping receiver accepts datagrams up to 1,400 bytes. After the 24-byte repair header and AES padding, the largest usable Opus packet is 1,375 bytes. An unconstrained high-quality target at 10 ms could starve the last coded stream. The Host caps the encoder's bitrate to fit the negotiated duration before encoding.
 
 ```powershell
