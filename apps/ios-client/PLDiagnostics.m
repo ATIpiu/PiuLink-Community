@@ -70,19 +70,37 @@ void PLStartDiagnostics(void) {
     appendEvents(@[@{@"time":@(nowSeconds()), @"code":@"app.start"}]);
 }
 
-void PLConfirmDiagnosticUpload(UIViewController *owner) {
+static void showUploadForm(UIViewController *owner, NSString *draft) {
     UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"上传诊断日志？"
-        message:@"发送应用版本、连接失败阶段和系统提供的崩溃位置。单次最多 16 KiB。" preferredStyle:UIAlertControllerStyleAlert];
+        message:@"用了什么设备和功能？当时做了什么？遇到了什么？\n例如：iPad 打开 P2P 邀请，切换网络后提示连接超时。\n描述随日志摘要发送，请勿填写密码、配对码或私人邀请链接。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [confirm addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"问题描述（可选，最多 500 字）";
+        field.accessibilityLabel = @"问题描述";
+        field.text = draft;
+    }];
+    __weak UIAlertController *form = confirm;
     [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [confirm addAction:[UIAlertAction actionWithTitle:@"上传" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *entered = form.textFields.firstObject.text ?: @"";
+        NSString *description = [entered stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         NSArray *events = [NSUserDefaults.standardUserDefaults arrayForKey:EventsKey] ?: @[];
         NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-        NSDictionary *payload = @{@"schema":@1, @"platform":@"ios", @"version":version, @"events":events};
+        NSMutableDictionary *payload = [@{@"schema":@1, @"platform":@"ios", @"version":version, @"events":events} mutableCopy];
+        if (description.length != 0) payload[@"description"] = description;
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
             [NSURL URLWithString:@"https://atipiu.org:8443/piulink/v1/diagnostics"]];
         req.HTTPMethod = @"POST";
         req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-        if (req.HTTPBody.length > 16384) return;
+        if (description.length > 500 || !req.HTTPBody || req.HTTPBody.length > 16384) {
+            UIAlertController *tooLong = [UIAlertController alertControllerWithTitle:@"无法上传"
+                message:@"请将描述控制在 500 字以内，并缩短描述以符合报告大小限制。" preferredStyle:UIAlertControllerStyleAlert];
+            [tooLong addAction:[UIAlertAction actionWithTitle:@"返回编辑" style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
+                showUploadForm(owner, entered);
+            }]];
+            dispatch_async(dispatch_get_main_queue(), ^{ if (owner.view.window) [owner presentViewController:tooLong animated:YES completion:nil]; });
+            return;
+        }
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
         NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
         cfg.HTTPShouldSetCookies = NO;
@@ -97,11 +115,20 @@ void PLConfirmDiagnosticUpload(UIViewController *owner) {
                 UIAlertController *result = [UIAlertController alertControllerWithTitle:accepted ? @"上传成功" : @"上传失败"
                     message:accepted ? [@"报告编号  " stringByAppendingString:idText] : @"请稍后重试，本机记录已保留。"
                     preferredStyle:UIAlertControllerStyleAlert];
-                [result addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                [result addAction:[UIAlertAction actionWithTitle:accepted ? @"好" : @"关闭" style:UIAlertActionStyleCancel handler:nil]];
+                if (!accepted) {
+                    [result addAction:[UIAlertAction actionWithTitle:@"返回重试" style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
+                        showUploadForm(owner, entered);
+                    }]];
+                }
                 if (owner.view.window) [owner presentViewController:result animated:YES completion:nil];
             });
         }] resume];
         [session finishTasksAndInvalidate];
     }]];
     [owner presentViewController:confirm animated:YES completion:nil];
+}
+
+void PLConfirmDiagnosticUpload(UIViewController *owner) {
+    showUploadForm(owner, @"");
 }

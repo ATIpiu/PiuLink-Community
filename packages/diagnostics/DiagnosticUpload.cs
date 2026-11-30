@@ -170,11 +170,19 @@ internal static class DiagnosticUpload
         return events;
     }
 
-    public static async Task<string> SendAsync()
+    internal const int MaxDescriptionLength = 500;
+
+    public static async Task<string> SendAsync(string? description = null)
     {
+        description = description?.ReplaceLineEndings("\n").Trim();
+        if (description?.Length > MaxDescriptionLength ||
+            description?.Any(c => char.IsControl(c) && c is not ('\n' or '\t')) == true)
+            throw new ArgumentException("请将问题描述控制在 500 字以内，并删除不可显示的控制字符。");
+        if (string.IsNullOrEmpty(description)) description = null;
+
         var events = await Task.Run(Collect).ConfigureAwait(false);
         if (events.Count == 0) throw new InvalidOperationException("没有可上传的诊断记录。");
-        var payload = JsonSerializer.SerializeToUtf8Bytes(new { schema = 1, platform, version = Version, events }, Json);
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new { schema = 1, platform, version = Version, description, events }, Json);
         if (payload.Length > 16384) throw new IOException("摘要超出上传大小限制。");
         using var body = new ByteArrayContent(payload);
         body.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");

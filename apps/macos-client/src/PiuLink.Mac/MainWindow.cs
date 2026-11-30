@@ -518,16 +518,11 @@ public sealed class MainWindow : Window
         var refresh = new Button { Content = "刷新" };
         refresh.Click += (_, _) => text.Text = LocalLog.ReadAll();
         var upload = new Button { Content = "上传连接与崩溃日志" };
-        var feedback = new TextBlock { Text = "发送连接与崩溃摘要，最多 16 KiB。", TextWrapping = TextWrapping.Wrap };
-        upload.Click += async (_, _) => {
-            upload.IsEnabled = false;
-            try { feedback.Text = "报告编号  " + await PiuLink.Diagnostics.DiagnosticUpload.SendAsync(); }
-            catch (Exception error) { feedback.Text = "上传失败：" + error.Message; }
-            finally { upload.IsEnabled = true; }
-        };
+        Window? window = null;
+        upload.Click += async (_, _) => { if (window != null) await ShowDiagnosticUpload(window); };
         var clear = new Button { Content = "清空" };
         clear.Click += (_, _) => { LocalLog.Clear(); text.Text = "暂时没有日志。"; };
-        var window = new Window
+        window = new Window
         {
             Title = "PiuLink 日志", Width = 860, Height = 600,
             Content = new Grid
@@ -535,7 +530,7 @@ public sealed class MainWindow : Window
                 Margin = new Thickness(20), RowDefinitions = RowDefinitions.Parse("Auto,*"),
                 Children =
                 {
-                    new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { refresh, clear, upload, feedback } },
+                    new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { refresh, clear, upload } },
                     text
                 }
             }
@@ -543,5 +538,65 @@ public sealed class MainWindow : Window
         Grid.SetRow(text, 1);
         window.Show(this);
         return Task.CompletedTask;
+    }
+
+    private static Task ShowDiagnosticUpload(Window owner)
+    {
+        var description = new TextBox
+        {
+            Watermark = "问题描述（可选）", MinHeight = 100, AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap, MaxLength = PiuLink.Diagnostics.DiagnosticUpload.MaxDescriptionLength
+        };
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var cancel = new Button { Content = "取消", IsCancel = true };
+        var send = new Button { Content = "上传" };
+        var dialog = new Window
+        {
+            Title = "上传诊断日志", Width = 520, SizeToContent = SizeToContent.Height,
+            CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new StackPanel
+            {
+                Margin = new Thickness(22), Spacing = 12, Children =
+                {
+                    new TextBlock { Text = "描述遇到的问题", FontSize = 22 },
+                    new TextBlock
+                    {
+                        Text = "用了什么设备和功能？当时做了什么？遇到了什么？\n例如：Linux 笔记本打开 P2P 邀请，切换网络后提示连接超时。",
+                        TextWrapping = TextWrapping.Wrap
+                    },
+                    description,
+                    new TextBlock { Text = "描述随日志摘要发送。请勿填写密码、配对码或私人邀请链接。", TextWrapping = TextWrapping.Wrap },
+                    status,
+                    new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, HorizontalAlignment = HorizontalAlignment.Right,
+                        Children = { cancel, send } }
+                }
+            }
+        };
+        bool sending = false;
+        dialog.Closing += (_, e) => e.Cancel = sending;
+        cancel.Click += (_, _) => dialog.Close();
+        send.Click += async (_, _) =>
+        {
+            sending = true;
+            send.IsEnabled = cancel.IsEnabled = description.IsEnabled = false;
+            status.Text = "上传中…";
+            try
+            {
+                status.Text = "报告编号  " + await PiuLink.Diagnostics.DiagnosticUpload.SendAsync(description.Text);
+                cancel.Content = "关闭";
+                send.IsVisible = false;
+            }
+            catch (Exception error)
+            {
+                status.Text = "上传失败。" + error.Message;
+                send.IsEnabled = description.IsEnabled = true;
+            }
+            finally
+            {
+                sending = false;
+                cancel.IsEnabled = true;
+            }
+        };
+        return dialog.ShowDialog(owner);
     }
 }

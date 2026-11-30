@@ -3,4 +3,8 @@
     <Compile Include="$(MSBuildThisFileDirectory)DiagnosticUpload.cs" Link="Diagnostics/DiagnosticUpload.cs" />
     <EmbeddedResource Include="$(MSBuildThisFileDirectory)../../services/diagnostics/events.txt" LogicalName="PiuLink.DiagnosticEvents" />
   </ItemGroup>
+  <ItemGroup Condition="'$(UseWPF)' == 'true'">
+    <Page Include="$(MSBuildThisFileDirectory)DiagnosticUploadDialog.xaml" Link="Diagnostics/DiagnosticUploadDialog.xaml" />
+    <Compile Include="$(MSBuildThisFileDirectory)DiagnosticUploadDialog.xaml.cs" Link="Diagnostics/DiagnosticUploadDialog.xaml.cs" />
+  </ItemGroup>
 </Project>

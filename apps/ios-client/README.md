@@ -1,4 +1,4 @@
-# PiuLink iPhone / iPad 控制端 0.1.7
+# PiuLink iPhone / iPad 控制端 0.1.8
 
 公开预览附带未签名的 ARM64 IPA，适用于 iOS / iPadOS 15 及以上。在设备上安装时需自行签名。尚未在 iPhone 或 iPad 真机上验收。
 

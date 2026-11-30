@@ -13,9 +13,9 @@ python3 apps/linux-client/build-engine.py /path/to/moonlight-qt /tmp/piulink-qt-
 在 Debian 或 Ubuntu 上，先运行 `dpkg --print-architecture` 确认架构。在下载目录执行与设备匹配的一条命令。
 
 ```sh
-sudo apt install ./piulink-client_0.1.15-1_amd64.deb
+sudo apt install ./piulink-client_0.1.16-1_amd64.deb
 # ARM64 设备
-sudo apt install ./piulink-client_0.1.15-1_arm64.deb
+sudo apt install ./piulink-client_0.1.16-1_arm64.deb
 ```
 
 安装后从应用菜单打开 PiuLink，也可以运行 `piulink-client`。串流引擎 Moonlight Qt 需单独安装。其他发行版可使用下载页的便携压缩包。
