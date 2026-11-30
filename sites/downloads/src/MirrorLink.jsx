@@ -7,6 +7,7 @@ export function MirrorLink({ file, children, ...props }) {
   const origin = file.url;
   const checksum = integrity[origin];
   const mirror = "https://gh-proxy.org/" + origin;
+  const cdnOnly = window.location.hostname === "piulink.atipiu.org";
 
   async function download(event) {
     if (!checksum || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -61,8 +62,12 @@ export function MirrorLink({ file, children, ...props }) {
       setMessage("文件已校验，已交给浏览器下载。");
     } catch {
       controller.abort();
-      setMessage("镜像未能完成校验，正在从 GitHub 下载。");
-      window.location.assign(origin);
+      if (cdnOnly) {
+        setMessage("CDN 下载未完成或校验失败，请重新点击下载。");
+      } else {
+        setMessage("镜像未能完成校验，正在从 GitHub 下载。");
+        window.location.assign(origin);
+      }
     } finally {
       clearTimeout(idleTimer);
       active.current = false;
@@ -71,8 +76,8 @@ export function MirrorLink({ file, children, ...props }) {
 
   return (
     <span className="download-route">
-      <a {...props} href={checksum ? mirror : origin} onClick={download} referrerPolicy="no-referrer">{children}</a>
-      {checksum && <a className="download-origin" href={origin} aria-label={file.format + " GitHub 原始下载"}>GitHub 原始下载</a>}
+      <a {...props} href={checksum || cdnOnly ? mirror : origin} onClick={download} referrerPolicy="no-referrer">{children}</a>
+      {checksum && !cdnOnly && <a className="download-origin" href={origin} aria-label={file.format + " GitHub 原始下载"}>GitHub 原始下载</a>}
       <small role="status" className="download-status">{message}</small>
     </span>
   );
