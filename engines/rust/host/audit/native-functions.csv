@@ -1014,8 +1014,8 @@ src/upnp.cpp,38,51,status_string,unreviewed
 src/upnp.cpp,57,63,UPNP_GetValidIGDStatus,unreviewed
 src/upnp.cpp,67,92,deinit_t,unreviewed
 src/upnp.cpp,94,96,~deinit_t,unreviewed
-src/upnp.cpp,103,163,create_ipv6_pinholes,unreviewed
-src/upnp.cpp,173,274,map_upnp_port,unreviewed
+src/upnp.cpp,103,163,create_ipv6_pinholes,policy replayed and Windows loopback tested; physical router open (audit/upnp)
+src/upnp.cpp,173,274,map_upnp_port,policy replayed and Windows loopback tested; physical router open (audit/upnp)
 src/upnp.cpp,281,297,unmap_all_upnp_ports,unreviewed
 src/upnp.cpp,302,364,upnp_thread_proc,unreviewed
 src/upnp.cpp,370,376,start,unreviewed

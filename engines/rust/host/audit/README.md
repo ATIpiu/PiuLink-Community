@@ -21,6 +21,8 @@
 
 隔离构建的 0.2.185.48 包含文件浏览、mDNS 和 IPv4 UPnP。离线媒体校验、原配对授权失败及恢复、Windows 接收器的 56 次灰阶采样均已复测。实际安装升级、重启和平板实播仍待验收。[0.2.185.48 候选验证](windows-suite18548.md) · [上一候选的解包实播](windows-suite18547.md)
 
+候选包构建后的分支追加了诊断日志、CSRF 和 IPv6 UPnP。组合开发构建通过 62 项 Host 测试，另过 2 项采集助手测试及双栈 TLS、Windows DNS-SD 两项单独测试。原配对 Windows 客户端在隔离回环会话显示两次灰阶变化，管理接口也按顺序记录协商、首帧和退出。新功能尚需套件升级和实机网络验收。[诊断实播](admin-logs/README.md) · [IPv6 UPnP 验证](upnp/README.md)
+
 2026-11-29 在 Windows 上使用 RustAnything 5.0.2 对原始 C++ 行为进行录制和回放。
 
 | 比较边界 | 回放结果 | 复现入口 |
@@ -55,6 +57,7 @@
 | Windows 双栈监听和会话端点 | 46/46，覆盖默认监听、显式地址、IPv4 映射和 IPv6 作用域。真实套接字验证同端口 HTTP、配对 HTTPS、RTSP 和三路 UDP 的源端点。 | [dual-stack](dual-stack/README.md) |
 | Windows mDNS 发现 | 156/156，覆盖实例名、端口、TXT 和注销。Windows 实测可解析临时服务，停服后可确认记录移除。 | [mdns](mdns/README.md) |
 | Windows IPv4 UPnP | 72/72，覆盖协议端口、租期和回退。实际 SSDP/SOAP 回环网关验证续租和归属清理。 | [upnp](upnp/README.md) |
+| Windows IPv6 UPnP | 54/54，另有一项主动收紧的防火墙状态。Windows 回环网关验证续租、拒绝与超时恢复，物理路由器待测。 | [upnp](upnp/README.md) |
 | RTSP ANNOUNCE、视频带宽预留和音频质量 | 96/96，覆盖 2、6、8 声道，与原 .21 DLL 和音频码率表比对 | [announce](announce/README.md) |
 | 整数和分数刷新率（含 59.94 Hz） | 70/70，与原视频接口和编解码库比对 | [frame-rate](frame-rate/README.md) |
 
