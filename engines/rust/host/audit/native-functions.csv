@@ -695,7 +695,7 @@ src/platform/windows/misc.cpp,1370,1471,send_batch,unreviewed
 src/platform/windows/misc.cpp,1473,1551,send,unreviewed
 src/platform/windows/misc.cpp,1555,1557,qos_t,media registration replayed (audit/traffic-qos)
 src/platform/windows/misc.cpp,1559,1564,~qos_t,media removal replayed and LAN tested (audit/traffic-qos)
-src/platform/windows/misc.cpp,1578,1685,enable_socket_qos,same-family media flows replayed; IPv4-mapped workaround open (audit/traffic-qos)
+src/platform/windows/misc.cpp,1578,1685,enable_socket_qos,same-family and mapped media flows replayed and UDP recovery tested (audit/traffic-qos)
 src/platform/windows/misc.cpp,1687,1693,qpc_counter,unreviewed
 src/platform/windows/misc.cpp,1695,1707,qpc_time_difference,unreviewed
 src/platform/windows/misc.cpp,1709,1716,get_host_name,unreviewed

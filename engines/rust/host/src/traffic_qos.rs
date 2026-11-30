@@ -1,5 +1,6 @@
 use std::{
     io,
+    mem::size_of,
     net::{SocketAddr, UdpSocket},
     os::windows::io::AsRawSocket,
     ptr,
@@ -13,8 +14,8 @@ use windows_sys::{
             QOS_NON_ADAPTIVE_FLOW, QOS_TRAFFIC_TYPE, QOS_VERSION,
         },
         Networking::WinSock::{
-            AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR, SOCKADDR_IN,
-            SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKET,
+            connect, WSAGetLastError, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0,
+            SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKET,
         },
         System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     },
@@ -147,17 +148,24 @@ impl<'a> Flow<'a> {
             Traffic::Control => QOSTrafficTypeControl,
         };
         let mut id = 0;
-        let add = |address, id| unsafe {
-            (api.add)(
-                api.handle,
-                socket.as_raw_socket() as SOCKET,
-                address,
-                class,
-                QOS_NON_ADAPTIVE_FLOW,
-                id,
-            )
+        let add = |address, id| {
+            let result = unsafe {
+                (api.add)(
+                    api.handle,
+                    socket.as_raw_socket() as SOCKET,
+                    address,
+                    class,
+                    QOS_NON_ADAPTIVE_FLOW,
+                    id,
+                )
+            };
+            if result == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         };
-        let result = match peer {
+        match peer {
             SocketAddr::V4(peer) => {
                 let address = SOCKADDR_IN {
                     sin_family: AF_INET,
@@ -169,7 +177,7 @@ impl<'a> Flow<'a> {
                     },
                     ..Default::default()
                 };
-                add(ptr::from_ref(&address).cast(), &mut id)
+                add(ptr::from_ref(&address).cast(), &mut id)?;
             }
             SocketAddr::V6(peer) => {
                 let address = SOCKADDR_IN6 {
@@ -185,11 +193,48 @@ impl<'a> Flow<'a> {
                         sin6_scope_id: peer.scope_id(),
                     },
                 };
-                add(ptr::from_ref(&address).cast(), &mut id)
+                let mut destination = ptr::from_ref(&address).cast();
+                let mut restore_connectionless = false;
+                if peer.ip().to_ipv4_mapped().is_some() {
+                    // qWAVE rejects a mapped destination address. On a dual-mode UDP
+                    // socket it can use the default peer while the socket is connected.
+                    match socket.peer_addr() {
+                        Ok(current) if current == peer.into() => destination = ptr::null(),
+                        Ok(_) => {} // Preserve another caller's existing UDP connection.
+                        Err(_) => match socket.connect(peer) {
+                            Ok(()) => {
+                                destination = ptr::null();
+                                restore_connectionless = true;
+                            }
+                            Err(error) => eprintln!("qWAVE mapped-peer connect failed: {error}"),
+                        },
+                    }
+                }
+
+                // Save the qWAVE error before Winsock can overwrite the thread's error.
+                let registration = add(destination, &mut id);
+                if restore_connectionless {
+                    let empty = SOCKADDR_IN6 {
+                        sin6_family: AF_INET6,
+                        ..Default::default()
+                    };
+                    let restored = unsafe {
+                        connect(
+                            socket.as_raw_socket() as SOCKET,
+                            ptr::from_ref(&empty).cast(),
+                            size_of::<SOCKADDR_IN6>() as i32,
+                        )
+                    };
+                    if restored != 0 {
+                        let error = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+                        return Err(io::Error::new(
+                            error.kind(),
+                            format!("restoring UDP: {error}"),
+                        ));
+                    }
+                }
+                registration?;
             }
-        };
-        if result == 0 {
-            return Err(io::Error::last_os_error());
         }
         Ok(Self {
             _socket: socket,

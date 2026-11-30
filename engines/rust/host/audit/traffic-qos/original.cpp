@@ -70,7 +70,31 @@ int main(int argc, char **argv) {
     }
     auto type = std::string_view(argv[1]) == "audio" ? qos_data_type_e::audio : qos_data_type_e::video;
     assert(SetEnvironmentVariableA("PIULINK_QWAVE_FIXTURE", argv[6]));
-    auto active = enable_socket_qos(123, peer, static_cast<uint16_t>(atoi(argv[4])), type, atoi(argv[5]) != 0);
+    const bool mapped = peer.ipv6 && peer.v6.is_v4_mapped();
+    SOCKET sock = 123;
+    if (mapped) {
+        WSADATA data {};
+        assert(WSAStartup(MAKEWORD(2, 2), &data) == 0);
+        sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        assert(sock != INVALID_SOCKET);
+        DWORD only = std::string_view(argv[6]) == "connect";
+        assert(setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&only, sizeof(only)) == 0);
+        SOCKADDR_IN6 local {};
+        local.sin6_family = AF_INET6;
+        assert(bind(sock, (const SOCKADDR *)&local, sizeof(local)) == 0);
+    }
+    auto active = enable_socket_qos(sock, peer, static_cast<uint16_t>(atoi(argv[4])), type, atoi(argv[5]) != 0);
+    if (mapped) {
+        SOCKADDR_STORAGE sender {};
+        int size = sizeof(sender);
+        assert(getpeername(sock, (SOCKADDR *)&sender, &size) == SOCKET_ERROR);
+        assert(WSAGetLastError() == WSAENOTCONN);
+        std::cout << "connectionless=1" << std::endl;
+    }
     std::cout << "active=" << bool(active) << std::endl;
     active.reset();
+    if (mapped) {
+        closesocket(sock);
+        WSACleanup();
+    }
 }

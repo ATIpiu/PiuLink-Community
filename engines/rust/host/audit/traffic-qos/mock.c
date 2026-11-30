@@ -35,6 +35,13 @@ BOOL WINAPI FixtureAdd(HANDLE handle, SOCKET socket,
     char addr[INET6_ADDRSTRLEN] = {0};
     USHORT port;
     ULONG scope = 0;
+    SOCKADDR_STORAGE peer;
+    if (!dest) {
+        int len = sizeof(peer);
+        assert(getpeername(socket, (SOCKADDR *)&peer, &len) == 0);
+        printf("qwave default peer\n");
+        dest = (SOCKADDR *)&peer;
+    }
     if (dest->sa_family == AF_INET) {
         SOCKADDR_IN *v4 = (SOCKADDR_IN *)dest;
         assert(InetNtopA(AF_INET, &v4->sin_addr, addr, sizeof(addr)));

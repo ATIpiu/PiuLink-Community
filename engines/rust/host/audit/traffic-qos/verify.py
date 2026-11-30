@@ -56,13 +56,17 @@ windows-sys = { version = "=0.61.2", features = ["Win32_NetworkManagement_QoS", 
     run(args.cargo.resolve(), "build", "--offline", "--release")
     shutil.copy2(work / "target/release/candidate.exe", work)
 
+    scenarios = ((0, "none"), (1, "none"), (1, "create"), (1, "add"), (1, "remove"))
     rows = [{"name": f"{media}-{label}-{requested}-{failure}",
              "args": [media, ip, str(scope), port, str(requested), failure]}
             for media, (label, ip, scope, port), (requested, failure) in product(
                 ("audio", "video"),
                 (("ipv4", "192.0.2.10", 0, "40123"),
                  ("ipv6", "2001:db8::34", 0, "50234"), ("link-local", "fe80::10", 7, "65432")),
-                ((0, "none"), (1, "none"), (1, "create"), (1, "add"), (1, "remove")))]
+                scenarios)]
+    rows.extend({"name": f"{media}-mapped-{requested}-{failure}",
+                 "args": [media, "::ffff:127.0.0.1", "0", "40123", str(requested), failure]}
+                for media, (requested, failure) in product(("audio", "video"), scenarios + ((1, "connect"),)))
     write("inputs.jsonl", "".join(json.dumps(row) + "\n" for row in rows))
     # On this recorder version, stderr is part of the comparison. Suppress the
     # candidate's extra close diagnostics for replay and check them separately.
@@ -80,6 +84,18 @@ windows-sys = { version = "=0.61.2", features = ["Win32_NetworkManagement_QoS", 
         request, failure = row["args"][-2:]
         result = run(work / "candidate.exe", *row["args"], text=True, capture_output=True)
         assert result.stderr.splitlines().count("closed") == (request == "1" and failure != "create")
+        if "-mapped-" in row["name"]:
+            assert "connectionless=1" in result.stdout
+            uses_connected_peer = request == "1" and failure not in ("create", "connect")
+            assert ("qwave default peer" in result.stdout) == uses_connected_peer
+            if failure == "connect":
+                assert "qWAVE mapped-peer connect failed:" in result.stderr
+    native = {}
+    for media in ("audio", "video"):
+        result = run(work / "candidate.exe", media, "::ffff:127.0.0.1", "0", "0", "1", "recovery",
+                     text=True, capture_output=True)
+        native[media] = {"stdout": result.stdout, "stderr": result.stderr}
+    write("mapped-recovery.json", json.dumps(native, indent=2) + "\n")
     print(f"{len(rows)} matching media QoS traces and handle cleanup checks: {report}")
 
 
