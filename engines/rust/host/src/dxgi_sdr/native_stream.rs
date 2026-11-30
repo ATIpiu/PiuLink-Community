@@ -198,12 +198,13 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
     }
     let frame = capture.source.first_frame(output.desc.Monitor)?;
     let (texture, slice) = frame.texture()?;
-    let publisher = Published::new(&texture)?;
-    ensure!(publisher.publish(&texture, slice, 100)?, "initial shared capture busy");
+    let mut publisher = Published::new(&texture)?;
+    ensure!(publisher.publish(&texture, slice)?, "initial shared capture busy");
     drop(texture);
     drop(frame);
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{}", publisher.handle())?;
+    let [metadata, first, second, third] = publisher.handles();
+    writeln!(stdout, "{metadata} {first} {second} {third}")?;
     stdout.flush()?;
     eprintln!("Shared capture opened: {method} output {index}, pid {}", std::process::id());
     while active.load(Ordering::Acquire) {
@@ -215,7 +216,7 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
         }
         if let Some(frame) = capture.source.next_before(Instant::now() + Duration::from_millis(16))? {
             let (texture, slice) = frame.texture()?;
-            publisher.publish(&texture, slice, 1)?;
+            publisher.publish(&texture, slice)?;
         }
     }
     Ok(())
@@ -230,8 +231,14 @@ impl Input {
     fn open(method: &str, output: &crate::capture_topology::CaptureOutput) -> Result<Self> {
         if let Some(token) = std::env::var_os("PIULINK_CAPTURE_FEED") {
             let token = token.to_str().context("invalid shared capture token")?;
-            let (pid, handle) = token.split_once(' ').context("invalid shared capture token")?;
-            return Ok(Self::Shared(Reader::open(&output.adapter, pid.parse()?, handle.parse()?)?));
+            let (pid, handles) = token.split_once(' ').context("invalid shared capture token")?;
+            let handles = handles
+                .split_ascii_whitespace()
+                .map(str::parse)
+                .collect::<std::result::Result<Vec<usize>, _>>()?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid shared capture handles"))?;
+            return Ok(Self::Shared(Reader::open(&output.adapter, pid.parse()?, handles)?));
         }
         Ok(Self::Local(LocalCapture::open(
             method, output, super::capture::initial_cursor_visibility(),
@@ -307,7 +314,7 @@ pub fn stream(args: &[String]) -> Result<()> {
     let mut input = Input::open(source, &output)?;
     let first_frame = input.first_frame(output.desc.Monitor)?;
     let (first, slice) = match (&input, &first_frame) {
-        (Input::Shared(reader), _) => (reader.texture().clone(), 0),
+        (Input::Shared(reader), _) => (reader.textures()[0].clone(), 0),
         (Input::Local(_), Some(frame)) => frame.texture()?,
         _ => anyhow::bail!("missing native capture frame"),
     };
@@ -334,19 +341,14 @@ pub fn stream(args: &[String]) -> Result<()> {
         )?;
     }
     let surface = surface.context("allocate hardware encoder surface")?;
-    let create_converter = match input {
-        Input::Local(_) => Converter::with_texture,
-        Input::Shared(_) => Converter::with_shared_texture,
+    let converter = match &input {
+        Input::Local(_) => Converter::with_texture(
+            &first, settings.width, settings.height, color, white, rotation, Some(&surface),
+        )?,
+        Input::Shared(reader) => Converter::with_shared_textures(
+            reader.textures(), settings.width, settings.height, color, white, rotation, Some(&surface),
+        )?,
     };
-    let converter = create_converter(
-        &first,
-        settings.width,
-        settings.height,
-        color,
-        white,
-        rotation,
-        Some(&surface),
-    )?;
     let mut encoder = Encoder::open(&surface, &settings)?;
     if adaptive {
         ensure!(
@@ -369,10 +371,13 @@ pub fn stream(args: &[String]) -> Result<()> {
     let mut frame = 1u64;
     match &input {
         Input::Local(_) => converter.render(&first, slice)?,
-        Input::Shared(reader) => ensure!(
-            reader.read(100, |_| converter.render_shared())?.is_some(),
-            "initial shared capture read timed out"
-        ),
+        Input::Shared(reader) => {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while reader.read(1, |slot| converter.render_shared(slot))?.is_none() {
+                ensure!(Instant::now() < deadline, "initial shared capture read timed out");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
     drop(first);
     drop(first_frame);
@@ -466,7 +471,7 @@ pub fn stream(args: &[String]) -> Result<()> {
             }
             Input::Shared(reader) => {
                 timer.wait_until(due - Duration::from_millis(2))?;
-                reader.read(1, |_| converter.render_shared())?;
+                reader.read(1, |slot| converter.render_shared(slot))?;
             }
         }
         let now = Instant::now();

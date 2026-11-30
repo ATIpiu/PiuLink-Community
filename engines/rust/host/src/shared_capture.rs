@@ -66,16 +66,20 @@ impl Publisher {
         thread::spawn(move || {
             let mut line = String::new();
             let result = (|| {
-                BufReader::new(stdout.take(64)).read_line(&mut line)?;
-                ensure!(line.ends_with('\n'), "capture publisher did not produce a handle");
-                let handle = line.trim().parse::<usize>()?;
-                ensure!(handle != 0 && handle != usize::MAX, "invalid capture publisher handle");
-                Ok::<_, anyhow::Error>(handle)
+                BufReader::new(stdout.take(128)).read_line(&mut line)?;
+                ensure!(line.ends_with('\n'), "capture publisher did not produce handles");
+                let mut handles = line.split_ascii_whitespace();
+                for _ in 0..4 {
+                    let handle = handles.next().context("missing capture publisher handle")?.parse::<usize>()?;
+                    ensure!(handle != 0 && handle != usize::MAX, "invalid capture publisher handle");
+                }
+                ensure!(handles.next().is_none(), "unexpected capture publisher handle");
+                Ok::<_, anyhow::Error>(line.trim().to_owned())
             })();
             let _ = send.send(result);
         });
-        let handle = ready.recv_timeout(Duration::from_secs(3)).context("shared capture startup")??;
-        publisher.token = format!("{pid} {handle}");
+        let handles = ready.recv_timeout(Duration::from_secs(3)).context("shared capture startup")??;
+        publisher.token = format!("{pid} {handles}");
         Ok(publisher)
     }
 

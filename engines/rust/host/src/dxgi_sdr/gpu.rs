@@ -164,7 +164,7 @@ impl Plane {
 pub struct Converter {
     ctx: ID3D11DeviceContext,
     copy_target: Option<ID3D11Texture2D>,
-    srv: ID3D11ShaderResourceView,
+    sources: Vec<ID3D11ShaderResourceView>,
     vertex: ID3D11VertexShader,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
@@ -183,7 +183,7 @@ impl Converter {
         chroma444: bool,
     ) -> Result<Self> {
         Self::create(
-            input, width, height, color, white, rotation, None, chroma444, false,
+            input, width, height, color, white, rotation, None, chroma444, &[],
         )
     }
     pub fn with_texture(
@@ -196,12 +196,12 @@ impl Converter {
         planar: Option<&ID3D11Texture2D>,
     ) -> Result<Self> {
         Self::create(
-            input, width, height, color, white, rotation, planar, false, false,
+            input, width, height, color, white, rotation, planar, false, &[],
         )
     }
 
-    pub fn with_shared_texture(
-        input: &ID3D11Texture2D,
+    pub fn with_shared_textures(
+        inputs: &[ID3D11Texture2D],
         width: u32,
         height: u32,
         color: Colorspace,
@@ -210,7 +210,8 @@ impl Converter {
         planar: Option<&ID3D11Texture2D>,
     ) -> Result<Self> {
         Self::create(
-            input, width, height, color, white, rotation, planar, false, true,
+            inputs.first().context("missing shared capture texture")?,
+            width, height, color, white, rotation, planar, false, inputs,
         )
     }
 
@@ -223,7 +224,7 @@ impl Converter {
         rotation: u32,
         planar: Option<&ID3D11Texture2D>,
         raw444: bool,
-        shared_source: bool,
+        shared_inputs: &[ID3D11Texture2D],
     ) -> Result<Self> {
         unsafe {
             let device = input.GetDevice()?;
@@ -260,16 +261,7 @@ impl Converter {
                 );
             }
             let input_size = (desc.Width, desc.Height);
-            let copy_target = if shared_source {
-                ensure!(
-                    desc.ArraySize == 1
-                        && desc.MipLevels == 1
-                        && desc.SampleDesc.Count == 1
-                        && desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0,
-                    "shared desktop texture must be a single shader-readable subresource"
-                );
-                None
-            } else {
+            let copy_target = if shared_inputs.is_empty() {
                 Some(texture(
                     &device,
                     &D3D11_TEXTURE2D_DESC {
@@ -286,13 +278,18 @@ impl Converter {
                         ..Default::default()
                     },
                 )?)
+            } else {
+                None
             };
-            let mut srv = None;
-            device.CreateShaderResourceView(
-                copy_target.as_ref().unwrap_or(input),
-                None,
-                Some(&mut srv),
-            )?;
+            let textures = copy_target.as_ref().map(std::slice::from_ref).unwrap_or(shared_inputs);
+            let sources = textures
+                .iter()
+                .map(|texture| {
+                    let mut view = None;
+                    device.CreateShaderResourceView(texture, None, Some(&mut view))?;
+                    view.context("creating desktop texture view")
+                })
+                .collect::<Result<Vec<_>>>()?;
             let (sw, sh) = if rotation % 2 == 0 {
                 input_size
             } else {
@@ -444,7 +441,7 @@ impl Converter {
             Ok(Self {
                 ctx,
                 copy_target,
-                srv: srv.context("creating scRGB view")?,
+                sources,
                 sampler: sampler.context("creating linear sampler")?,
                 vertex: vertex.context("creating desktop vertex shader")?,
                 constants: constants.context("creating color constants")?,
@@ -477,22 +474,22 @@ impl Converter {
             self.ctx
                 .CopySubresourceRegion(target, 0, 0, 0, 0, input, slice * d.MipLevels, None);
         }
-        self.draw();
+        self.draw(&self.sources[0]);
         Ok(())
     }
 
     /// Queues conversion directly from the bound shared input. The caller holds
     /// the reader lock until the queued GPU reads can safely be released.
-    pub fn render_shared(&self) -> Result<()> {
+    pub fn render_shared(&self, slot: usize) -> Result<()> {
         ensure!(
             self.copy_target.is_none(),
             "private converter requires a capture texture"
         );
-        self.draw();
+        self.draw(self.sources.get(slot).context("missing shared capture view")?);
         Ok(())
     }
 
-    fn draw(&self) {
+    fn draw(&self, source: &ID3D11ShaderResourceView) {
         let ctx = &self.ctx;
         unsafe {
             // DDA draws the hardware pointer on this immediate context between frames.
@@ -502,7 +499,7 @@ impl Converter {
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            ctx.PSSetShaderResources(0, Some(&[Some(self.srv.clone())]));
+            ctx.PSSetShaderResources(0, Some(&[Some(source.clone())]));
             for plane in &self.planes {
                 ctx.OMSetRenderTargets(Some(&[Some(plane.view.clone())]), None);
                 ctx.PSSetShader(&plane.shader, None);
