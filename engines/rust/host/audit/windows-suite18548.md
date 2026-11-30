@@ -16,3 +16,15 @@ The combined Windows build passed 56 default tests. The native DNS-SD test ran s
 The original Windows pairing used a copy of its existing certificate and a private temporary Host profile. An otherwise valid launch with no display lease returned protocol status 403 and left the Host idle. The same pairing received a lease through pinned local TLS and displayed the desktop in 1.960 seconds from receiver startup. The separate grayscale session displayed its first marker in 1.940 seconds. All 56 sample groups across eight SDR levels were accepted. The largest median error and sampled spread were each one color code. The short session reported 60.1 rendered FPS. Both streams returned to idle.
 
 These tests used an isolated loopback Host and the production packaged authorization marker. The computer still runs the previously installed 0.2.185.46 suite. Full installation, restart after Windows boot, discovery and playback from another device, and real-router UPnP or IPv6 pinhole validation remain open.
+
+## Installed upgrade evidence
+
+`apps/windows-suite/Test-WindowsUpgrade.ps1` records a baseline before installing a validated suite. It reads the expected versions and executables from the offline suite check. The installed phase compares those versions and binaries with the running service and confirms that the pairing and profile fingerprints match. The reboot phase also requires a Windows boot later than the installed phase. Each phase uses the same Windows account and a shared evidence file. This tool records results without changing either installation.
+
+```powershell
+./apps/windows-suite/Test-WindowsUpgrade.ps1 -Phase Baseline -SuiteCheckDirectory <suite-check-output> -StatePath <evidence.json>
+./apps/windows-suite/Test-WindowsUpgrade.ps1 -Phase Upgraded -StatePath <evidence.json>
+./apps/windows-suite/Test-WindowsUpgrade.ps1 -Phase Rebooted -StatePath <evidence.json>
+```
+
+On the physical machine the baseline confirmed installed 0.2.185.46, an automatic Rust service supervising its worker, and eight paired devices. The installed-phase probe correctly rejected that unchanged installation against candidate 0.2.185.48 and left the baseline evidence intact. Paired rendering after an actual OS reboot is still a separate test.
