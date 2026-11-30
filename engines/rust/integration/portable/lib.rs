@@ -13,7 +13,12 @@ mod loss;
 #[path = "../wire/frame.rs"]
 mod frame;
 #[cfg(any(target_os = "windows", test))]
+#[path = "../wire/block.rs"]
+mod block;
+#[cfg(any(target_os = "windows", test))]
 mod client_audio;
+#[cfg(any(target_os = "windows", test))]
+mod client_audio_sync;
 #[cfg(any(target_os = "windows", test))]
 mod client_auto_bitrate;
 #[cfg(any(target_os = "windows", test))]

@@ -5,6 +5,7 @@ import shutil
 import sys
 
 from nal_adapter import convert_payload
+from windows_audio_sync_adapter import audio_sync
 
 
 def once(text, old, new):
@@ -386,10 +387,15 @@ def integrate(src, platform):
     if platform == "windows":
         wire = here.parent / "wire"
         sys.path.insert(0, str(wire))
+        sys.path.insert(0, str(here.parent / "android"))
+        from block import block_header, block_queue
         from input_adapter import client_inputs, client_keyboard
         from media_crypto_adapter import client_audio
         from pointer_adapter import client as client_pointer
 
+        replacements["RtpVideoQueue.h"] = lambda text: frame_header(block_header(text))
+        replacements["RtpVideoQueue.c"] = lambda text: video(block_queue(text))
+        shutil.copy2(wire / "block.h", src / "piulink_block.h")
         audio_bridge = (here.parent / "android" / "audio_queue.c").read_text()
         replacements["RtpAudioQueue.c"] = lambda _: audio_bridge
         replacements["RtpAudioQueue.h"] = audio_queue_header
@@ -399,12 +405,13 @@ def integrate(src, platform):
         replacements["RtspConnection.c"] = windows_rtsp
         replacements["SdpGenerator.c"] = lambda _: '#include "piulink_sdp_offer.inc"\n'
         replacements["ControlStream.c"] = lambda text: control_cipher(control_interrupt(text))
-        replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + client_audio(text)
+        replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + audio_sync(client_audio(text))
         replacements["Limelight-internal.h"] = lambda text: once(
             text, "extern volatile bool ConnectionInterrupted;",
             '#include "piulink_client_termination.h"\n#define ConnectionInterrupted (pl_client_termination_interrupted())',
         )
         shutil.copy2(here / "client_connection.inc", src / "piulink_connection.inc")
+        shutil.copy2(here / "piulink_client_audio_sync.h", src)
         shutil.copy2(here / "piulink_client_connection.h", src)
         shutil.copy2(here / "piulink_client_termination.h", src)
         shutil.copy2(here / "piulink_client_control_cipher.h", src)

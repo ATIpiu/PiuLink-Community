@@ -19,12 +19,19 @@ project_leaf = $$basename(_PRO_FILE_)
 equals(TEMPLATE, app):equals(project_leaf, app.pro) {
     win32 {
         rustlib = $$PIULINK_STAGE/target/release/piulink_stream_core.lib
+        CONFIG(debug, debug|release): common_config = debug
+        else: common_config = release
+        PRE_TARGETDEPS += "$$OUT_PWD/../moonlight-common-c/$$common_config/moonlight-common-c.lib"
         INCLUDEPATH += "$$PIULINK_STAGE"
+        QMAKE_LFLAGS += /EXPORT:pl_block_reset /EXPORT:pl_block_accept /EXPORT:pl_block_entry
         QMAKE_LFLAGS += /EXPORT:pl_client_pacer_vsync_target /EXPORT:pl_client_pacer_render_target
         QMAKE_LFLAGS += /EXPORT:pl_client_auto_bitrate_startup /EXPORT:pl_client_auto_bitrate_new
         QMAKE_LFLAGS += /EXPORT:pl_client_auto_bitrate_observe /EXPORT:pl_client_auto_bitrate_free
         QMAKE_LFLAGS += /EXPORT:pl_client_decoder_observe /EXPORT:pl_client_decoder_decoded
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_begin /EXPORT:pl_client_audio_sdl_submit
+        QMAKE_LFLAGS += /EXPORT:pl_client_audio_sync_new /EXPORT:pl_client_audio_sync_first_packet
+        QMAKE_LFLAGS += /EXPORT:pl_client_audio_sync_timeout /EXPORT:pl_client_audio_sync_should_drop
+        QMAKE_LFLAGS += /EXPORT:pl_client_audio_sync_pending_packets /EXPORT:pl_client_audio_sync_free
         QMAKE_LFLAGS += /EXPORT:pl_audio_queue_new /EXPORT:pl_audio_queue_add
         QMAKE_LFLAGS += /EXPORT:pl_audio_queue_pop /EXPORT:pl_audio_queue_free
         QMAKE_LFLAGS += /EXPORT:pl_client_soundio_score /EXPORT:pl_client_soundio_write

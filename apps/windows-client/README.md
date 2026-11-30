@@ -79,6 +79,15 @@ bitrate command and reported the Host's 4,600 kbps acknowledgement. Duplicate-va
 trailing-comma commands produced no acknowledgement. The Windows package contains the tested
 Qt receiver.
 
+The .36 Windows receiver uses the shared Rust video shard index for duplicate
+and out-of-order packets, including the placement of recovered data shards.
+Rust also controls the initial audio discard and synchronization window.
+The release build rendered a paired 720p60 HEVC session. Its audio queue
+restored 30 of 30 omitted datagrams, decoded both stereo markers and restored
+the Windows audio outputs after disconnect. A separate trace build matched
+both deliberately dropped video shards to successful reconstruction and insertion,
+including the first frame. This video trial also exercised reordering and duplicates.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
