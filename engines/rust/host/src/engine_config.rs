@@ -182,6 +182,15 @@ pub fn stream_audio(config: &str) -> bool {
     enabled(config, "stream_audio")
 }
 
+/// Sunshine accepts fec_percentage values from 1 through 255 and defaults to 20.
+/// Invalid or out-of-range values retain that default.
+pub fn fec_percentage(config: &str) -> u32 {
+    option(config, "fec_percentage")
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| (1..=255).contains(value))
+        .unwrap_or(20)
+}
+
 pub fn upnp_enabled(config: &str) -> bool {
     option(config, "upnp").is_some_and(|value| {
         matches!(
@@ -377,6 +386,18 @@ mod display_config_tests {
         assert_eq!(mapped.resolution, Some([1600, 900]));
         assert!(rules.resolve_launch(Some("1920x1080"), true).is_err());
         assert!(rules.resolve_launch(Some("1920x1080x60x1"), true).is_err());
+    }
+
+    #[test]
+    fn fec_percentage_matches_sunshine_range_and_default() {
+        assert_eq!(fec_percentage(""), 20);
+        assert_eq!(fec_percentage("fec_percentage=1"), 1);
+        assert_eq!(fec_percentage("fec_percentage=80"), 80);
+        assert_eq!(fec_percentage("fec_percentage=81"), 81);
+        assert_eq!(fec_percentage("fec_percentage=255"), 255);
+        for value in ["0", "256", "-1", "invalid"] {
+            assert_eq!(fec_percentage(&format!("fec_percentage={value}")), 20, "{value}");
+        }
     }
 }
 

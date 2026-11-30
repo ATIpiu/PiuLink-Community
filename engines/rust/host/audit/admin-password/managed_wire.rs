@@ -20,6 +20,7 @@ fn host(directory: &Path, admin_port: u16) -> Host {
                 bind,
                 port - 21,
                 None,
+                catalog.fec_percentage,
                 catalog.input,
                 crate::diagnostics::Diagnostics::default(),
             )

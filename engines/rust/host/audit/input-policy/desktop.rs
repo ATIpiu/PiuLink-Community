@@ -18,7 +18,7 @@ thread_local! { static EVENTS: RefCell<Vec<(u32, i16)>> = const { RefCell::new(V
 unsafe extern "system" fn messages(window: HWND, event: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let value = match event {
         WM_KEYDOWN | WM_KEYUP if matches!(w.0, 0x10 | 0x86 | 0x87) => w.0 as i16, // Shift, F23, F24
-        WM_CHAR if w.0 == 0x2603 => w.0 as i16,
+        WM_CHAR => w.0 as i16,
         WM_LBUTTONDOWN | WM_LBUTTONUP => 0,
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => (w.0 >> 16) as i16,
         _ => return unsafe { DefWindowProcW(window, event, w, l) },
@@ -185,6 +185,19 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
     ];
     expected.sort_unstable();
     assert_eq!(observed, expected);
+
+    let text = "汉🚀e\u{301}";
+    let body = packet(0x17, text.as_bytes(), 8 + text.len());
+    let invalid = packet(0x17, b"X\xED\xA0\x80Y", 13);
+    let mut text_session = SessionInput::new(Settings::read(""));
+    send(&mut text_session, &body);
+    send(&mut text_session, &invalid);
+    let visible: Vec<_> = collect()
+        .into_iter()
+        .filter_map(|(event, unit)| (event == WM_CHAR).then_some(unit as u16))
+        .collect();
+    assert_eq!(visible, text.encode_utf16().collect::<Vec<_>>());
+    drop(text_session);
 
     let low_resolution = Settings::read("high_resolution_scrolling=off");
     let mut low = SessionInput::new(low_resolution);

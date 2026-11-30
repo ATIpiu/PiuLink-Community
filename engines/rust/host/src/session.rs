@@ -38,6 +38,7 @@ pub struct Sessions {
     rtsp: TcpListener,
     base: u16,
     audio_sinks: Option<AudioSinks>,
+    fec_percentage: u32,
     input: crate::input::Settings,
     windows: Arc<WindowsSessionSettings>,
 }
@@ -134,6 +135,7 @@ impl Sessions {
         bind: Bind,
         base: u16,
         audio_sinks: Option<AudioSinks>,
+        fec_percentage: u32,
         input: crate::input::Settings,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
@@ -143,6 +145,7 @@ impl Sessions {
             rtsp: bind.tcp(base.checked_add(21).context("invalid RTSP port")?)?,
             base,
             audio_sinks,
+            fec_percentage,
             input,
             windows: Arc::new(WindowsSessionSettings { nvidia: None }),
         })
@@ -245,6 +248,7 @@ impl Sessions {
         let listener = self.rtsp.try_clone()?;
         let port = listener.local_addr()?.port();
         let mut transport = Transport::new(local, Some(self.base), encoder)?;
+        transport.fec_percentage = self.fec_percentage;
         transport.windows = Some(self.windows.clone());
         transport.output = output;
         transport.prepared_display = prepared_display;
@@ -503,6 +507,7 @@ struct Transport {
     input: crate::input::Settings,
     audio_route: Option<Route>,
     surround: Option<crate::stream_budget::AudioLayout>,
+    fec_percentage: u32,
     requested_mode: Option<String>,
     output: Option<String>,
     prepared_display: bool,
@@ -531,6 +536,7 @@ impl Transport {
             audio_route: None,
             requested_mode: None,
             surround: None,
+            fec_percentage: crate::stream_budget::DEFAULT_FEC_PERCENT,
             output: None,
             prepared_display: false,
             windows: None,
@@ -637,7 +643,13 @@ impl Transport {
                     }
                 }
                 "ANNOUNCE" if setup == 7 => {
-                    match media::Mode::negotiate(body, host, self.surround, self.encoder)
+                    match media::Mode::negotiate(
+                        body,
+                        host,
+                        self.surround,
+                        self.encoder,
+                        self.fec_percentage,
+                    )
                         .and_then(|m| m.check_launch(self.requested_mode.as_deref()))
                     {
                         Ok(m) => {

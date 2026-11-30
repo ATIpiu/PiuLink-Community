@@ -267,6 +267,38 @@ fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
     Ok(())
 }
 
+fn send_unicode(bytes: &[u8]) -> Result<()> {
+    let events: Vec<_> = crate::unicode_input::events(bytes)
+        .map(|(unit, up)| {
+            let flags = if up {
+                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+            } else {
+                KEYEVENTF_UNICODE
+            };
+            keyboard_input(0, unit, flags)
+        })
+        .collect();
+    submit_unicode(&events, inject)
+}
+
+fn submit_unicode(events: &[INPUT], mut submit: impl FnMut(&[INPUT]) -> usize) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let delivered = submit(events);
+    if delivered == events.len() {
+        return Ok(());
+    }
+
+    let units = events.len() / 2;
+    let first_pending_release = units.max(delivered);
+    let last_pressed_release = units + units.min(delivered);
+    if first_pending_release < last_pressed_release {
+        let _ = submit(&events[first_pending_release..last_pressed_release]);
+    }
+    Err(InputRejected.into())
+}
+
 fn next_input(queue: &mut VecDeque<Vec<u8>>) -> Option<Vec<u8>> {
     let mut first = queue.pop_front()?;
     let mut index = 0;
@@ -486,14 +518,7 @@ impl SessionInput {
                     send(mouse(flags, 0, 0, delta as u32))?;
                 }
             }
-            0x17 => {
-                if let Ok(text) = std::str::from_utf8(&body[8..]) {
-                    for unit in text.encode_utf16() {
-                        send(keyboard_input(0, unit, KEYEVENTF_UNICODE))?;
-                        send(keyboard_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))?;
-                    }
-                }
-            }
+            0x17 => send_unicode(&body[8..])?,
             pointer_packet::TOUCH | pointer_packet::PEN => {
                 if let (Some(pointers), Some(packet)) = (&mut self.pointers, pointer_packet::Packet::decode(body)) {
                     if let Some(target) = &self.target {
@@ -533,6 +558,51 @@ mod policy_desktop;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_unicode_submission_releases_only_delivered_key_downs() {
+        let text = "A🚀";
+        let events: Vec<_> = crate::unicode_input::events(text.as_bytes())
+            .map(|(unit, up)| {
+                let flags = if up {
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                } else {
+                    KEYEVENTF_UNICODE
+                };
+                keyboard_input(0, unit, flags)
+            })
+            .collect();
+        let units: Vec<_> = text.encode_utf16().collect();
+        let released = |events: &[INPUT]| -> Vec<u16> {
+            events
+                .iter()
+                .map(|event| {
+                    let keyboard = unsafe { event.Anonymous.ki };
+                    assert_eq!(keyboard.dwFlags, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+                    keyboard.wScan
+                })
+                .collect()
+        };
+        for delivered in 0..=events.len() {
+            let mut attempt = 0;
+            let mut recovery = Vec::new();
+            let result = submit_unicode(&events, |batch| {
+                attempt += 1;
+                if attempt == 1 {
+                    assert_eq!(batch.len(), events.len());
+                    delivered
+                } else {
+                    recovery = released(batch);
+                    batch.len()
+                }
+            });
+            assert_eq!(result.is_ok(), delivered == events.len());
+            assert_eq!(
+                recovery,
+                units[delivered.saturating_sub(units.len())..delivered.min(units.len())]
+            );
+        }
+    }
 
     #[test]
     fn coalescing_preserves_other_touch_contacts_and_state_edges() {

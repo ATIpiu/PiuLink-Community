@@ -1,7 +1,7 @@
 use crate::announce::{pl_announced_bitrate, Offer};
 use std::fmt::Write;
 
-pub const FEC_PERCENT: i32 = 20;
+pub const DEFAULT_FEC_PERCENT: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioLayout {
@@ -155,7 +155,11 @@ impl StreamBudget {
         offer: &Offer,
         host: Option<&str>,
         custom: Option<AudioLayout>,
+        fec_percentage: u32,
     ) -> Option<Self> {
+        if !(1..=255).contains(&fec_percentage) {
+            return None;
+        }
         let channels = u8::try_from(offer.channels).ok()?;
         let high = if channels == 2 {
             host.map_or(offer.quality != 0, |h| !h.contains("0.0.0.0"))
@@ -171,7 +175,7 @@ impl StreamBudget {
         } else {
             i64::from(pl_announced_bitrate(
                 offer.configured,
-                FEC_PERCENT,
+                fec_percentage as i32,
                 high,
                 i32::from(channels),
             ))

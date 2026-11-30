@@ -41,6 +41,7 @@ pub struct Mode {
     rate: crate::frame_rate::FrameRate,
     packet: usize,
     min_fec: u32,
+    fec_percentage: u32,
     reference_limit: u32,
     csc: u32,
     main10: bool,
@@ -61,8 +62,10 @@ impl Mode {
 
     fn set_bitrate(&mut self, kbps: u32) {
         self.bitrate_kbps = kbps;
-        self.link_kbps = kbps * (100 + crate::stream_budget::FEC_PERCENT as u32) / 100
-            + (self.audio_bps as u32).div_ceil(1000);
+        let with_fec = (u64::from(kbps) * u64::from(100 + self.fec_percentage)) / 100;
+        self.link_kbps = u32::try_from(with_fec)
+            .unwrap_or(u32::MAX)
+            .saturating_add((self.audio_bps as u32).div_ceil(1000));
     }
     pub fn check_launch(self, requested: Option<&str>) -> Result<Self> {
         if let Some(mode) = requested {
@@ -78,6 +81,7 @@ impl Mode {
         host: Option<&str>,
         custom: Option<crate::stream_budget::AudioLayout>,
         encoder: Selection,
+        fec_percentage: u32,
     ) -> Result<Self> {
         let offer = crate::announce::parse(s.as_bytes()).context("invalid RTSP announcement")?;
         ensure!(
@@ -108,8 +112,14 @@ impl Mode {
             encryption & 7 == 7,
             "encrypted control, video and audio required"
         );
-        let budget = crate::stream_budget::StreamBudget::from_offer(&offer, host, custom)
-            .context("unsupported audio channel count")?;
+        ensure!((1..=255).contains(&fec_percentage), "invalid FEC percentage");
+        let budget = crate::stream_budget::StreamBudget::from_offer(
+            &offer,
+            host,
+            custom,
+            fec_percentage,
+        )
+        .context("unsupported audio channel count")?;
         let m = Self {
             control_v13: offer.control == 13,
             adaptive: false,
@@ -128,7 +138,9 @@ impl Mode {
             link_kbps: if offer.configured > 0 {
                 offer.configured.try_into()?
             } else {
-                u32::try_from(budget.video_kbps)?.saturating_mul(120) / 100
+                u32::try_from(
+                    u64::try_from(budget.video_kbps)? * u64::from(100 + fec_percentage) / 100,
+                )?
             },
             audio_bps: budget.audio_bps,
             audio_layout: budget.layout,
@@ -139,6 +151,7 @@ impl Mode {
             chroma444: offer.chroma == 1,
             packet: offer.packet_size.try_into()?,
             min_fec: offer.fec_min.try_into()?,
+            fec_percentage,
             reference_limit: offer.refs.try_into()?,
         };
         ensure!(
@@ -174,6 +187,7 @@ impl Mode {
                     invalidate: true,
                 },
             },
+            crate::stream_budget::DEFAULT_FEC_PERCENT,
         )
     }
 }
@@ -893,7 +907,7 @@ impl Sender {
         let layout = crate::video_fec::FrameLayout::new(
             data.len() + 32 * packets,
             capacity + 32,
-            crate::stream_budget::FEC_PERCENT as u32,
+            m.fec_percentage,
         )
         .context("encoded frame exceeds GameStream limit")?;
         let blocks = layout.blocks;
@@ -1719,12 +1733,33 @@ mod tests {
             },
         };
         let hevc = SDP.replace("Format:0", "Format:1");
-        let selected = Mode::negotiate(&hevc, None, None, software_sdr).unwrap();
+        let selected = Mode::negotiate(
+            &hevc,
+            None,
+            None,
+            software_sdr,
+            crate::stream_budget::DEFAULT_FEC_PERCENT,
+        )
+        .unwrap();
         assert_eq!(selected.encoder, Backend::Software);
         let hdr_hevc = hdr_avc.replace("Format:0", "Format:1");
-        assert!(Mode::negotiate(&hdr_hevc, None, None, software_sdr).is_err());
+        assert!(Mode::negotiate(
+            &hdr_hevc,
+            None,
+            None,
+            software_sdr,
+            crate::stream_budget::DEFAULT_FEC_PERCENT,
+        )
+        .is_err());
         let av1 = SDP.replace("Format:0", "Format:2");
-        assert!(Mode::negotiate(&av1, None, None, software_sdr).is_err());
+        assert!(Mode::negotiate(
+            &av1,
+            None,
+            None,
+            software_sdr,
+            crate::stream_budget::DEFAULT_FEC_PERCENT,
+        )
+        .is_err());
         let invalid_chroma = format!("{SDP}a=x-ss-video[0].chromaSamplingType:2\r\n");
         assert!(Mode::from_sdp(&invalid_chroma, None, None).is_err());
         let negotiated = format!("{SDP}a=x-nv-vqos[0].fec.minRequiredFecPackets:2\r\n");
@@ -1746,6 +1781,57 @@ mod tests {
             ("maxFPS", "missing"),
         ] {
             assert!(Mode::from_sdp(&SDP.replace(from, to), None, None).is_err());
+        }
+    }
+
+    #[test]
+    fn configured_fec_percentage_drives_repair_and_live_link_budget() {
+        let encoder = || Selection {
+            backend: Backend::Nvenc,
+            support: crate::codec_support::CodecSupport::AVC_ONLY,
+        };
+        let default = Mode::negotiate(
+            SDP,
+            None,
+            None,
+            encoder(),
+            crate::stream_budget::DEFAULT_FEC_PERCENT,
+        )
+        .unwrap();
+        assert_eq!(default.fec_percentage, 20);
+
+        let configured = format!("{SDP}a=x-ml-video.configuredBitrateKbps:45000\r\n");
+        for (percentage, expected_link) in [(80, 18_096), (81, 18_196), (255, 35_596)] {
+            let mut mode = Mode::negotiate(SDP, None, None, encoder(), percentage).unwrap();
+            assert_eq!(mode.fec_percentage, percentage);
+            let layout = crate::video_fec::FrameLayout::new(
+                10 * 1024,
+                1024,
+                mode.fec_percentage,
+            )
+                .expect("configured percentage is supported");
+            assert_eq!(layout.percent, percentage);
+            assert_eq!(
+                layout.repair(10, 0),
+                ((10 * mode.fec_percentage).div_ceil(100), mode.fec_percentage)
+            );
+            mode.set_bitrate(10_000);
+            assert_eq!(mode.link_kbps, expected_link);
+
+            let negotiated = Mode::negotiate(
+                &configured,
+                None,
+                None,
+                encoder(),
+                percentage,
+            )
+            .unwrap();
+            let expected = crate::announce::pl_announced_bitrate(45_000, percentage as i32, false, 2);
+            assert_eq!(negotiated.bitrate_kbps, expected as u32);
+        }
+
+        for invalid in [0, 256] {
+            assert!(Mode::negotiate(SDP, None, None, encoder(), invalid).is_err());
         }
     }
 }

@@ -89,7 +89,15 @@ fn paired_and_unpaired_https_over_both_families() {
             let rtsp = bind.tcp(0).unwrap();
             let base = rtsp.local_addr().unwrap().port() - 21;
             drop(rtsp);
-            session::Sessions::new(bind, base, None, catalog.input, diagnostics::Diagnostics::default()).ok()
+            session::Sessions::new(
+                bind,
+                base,
+                None,
+                catalog.fec_percentage,
+                catalog.input,
+                diagnostics::Diagnostics::default(),
+            )
+            .ok()
         })
         .unwrap();
     let host = Host {

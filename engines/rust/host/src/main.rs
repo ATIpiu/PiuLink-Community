@@ -41,6 +41,7 @@ mod gamepad;
 mod gamepad_report;
 mod identity;
 mod input;
+mod unicode_input;
 mod native_pointer;
 mod nvprefs;
 mod pointer_geometry;
@@ -526,6 +527,7 @@ fn main() -> Result<()> {
         bind,
         port,
         catalog.stream_audio.then(|| catalog.sinks.clone()),
+        catalog.fec_percentage,
         catalog.input,
         diagnostics_history::open(&profile),
     )?;
