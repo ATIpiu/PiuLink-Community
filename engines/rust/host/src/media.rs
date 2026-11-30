@@ -46,6 +46,8 @@ pub struct Mode {
     audio_ms: u32,
     audio_bps: i32,
     audio_layout: crate::stream_budget::AudioLayout,
+    video_qos: bool,
+    audio_qos: bool,
 }
 impl Mode {
     fn set_bitrate(&mut self, kbps: u32) {
@@ -120,6 +122,8 @@ impl Mode {
             },
             audio_bps: budget.audio_bps,
             audio_layout: budget.layout,
+            video_qos: offer.video_qos != 0,
+            audio_qos: offer.audio_qos != 0,
             csc: offer.colorspace.try_into()?,
             main10: offer.hdr == 1,
             chroma444: offer.chroma == 1,
@@ -1012,6 +1016,7 @@ pub fn stream(
     let mut refresh = Refresh::default();
     let mut rates = rate_control::RateControl::default();
     let mut dest = None;
+    let mut _video_qos = None;
     let mut last = Instant::now();
     let mut received_frame = Instant::now();
     let epoch = Instant::now();
@@ -1080,6 +1085,11 @@ pub fn stream(
                     && &msg[..16] == ping
                     && dest.is_none_or(|d| d == addr) =>
             {
+                if dest.is_none() {
+                    _video_qos = crate::traffic_qos::Flow::enable(
+                        &video, addr, crate::traffic_qos::Media::Video, mode.video_qos,
+                    );
+                }
                 dest = Some(addr);
                 last = Instant::now();
             }
@@ -1108,6 +1118,7 @@ pub fn stream(
                         mode.audio_bps,
                         mode.audio_layout,
                         route,
+                        mode.audio_qos,
                     )
                     .map_err(|e| eprintln!("Audio: worker could not start: {e}"))
                     .ok();

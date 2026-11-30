@@ -41,6 +41,7 @@ mod input_batch;
 mod keyboard;
 mod media;
 mod network_send;
+mod traffic_qos;
 mod windows_timer;
 #[path = "../../integration/sunshine/udp.rs"]
 mod udp;

@@ -38,6 +38,7 @@ impl Worker {
         bitrate: i32,
         layout: AudioLayout,
         route: crate::audio_route::Route,
+        qos: bool,
     ) -> Result<Self> {
         let cookie: [u8; 16] = ping.try_into()?;
         let secret = Zeroizing::new(*key);
@@ -65,6 +66,9 @@ impl Worker {
                         Err(e) => return Err(e.into()),
                     }
                 };
+                let _flow = crate::traffic_qos::Flow::enable(
+                    &socket, addr, crate::traffic_qos::Media::Audio, qos,
+                );
                 transmit(
                     &socket,
                     addr,

@@ -1,0 +1,214 @@
+use std::{
+    io,
+    net::{SocketAddr, UdpSocket},
+    os::windows::io::AsRawSocket,
+    ptr,
+};
+use windows_sys::{
+    core::BOOL,
+    Win32::{
+        Foundation::{FreeLibrary, HANDLE, HMODULE},
+        NetworkManagement::QoS::{
+            QOSTrafficTypeAudioVideo, QOSTrafficTypeVoice, QOS_NON_ADAPTIVE_FLOW, QOS_TRAFFIC_TYPE,
+            QOS_VERSION,
+        },
+        Networking::WinSock::{
+            AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR, SOCKADDR_IN,
+            SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKET,
+        },
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    },
+};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Media {
+    Audio,
+    Video,
+}
+
+type Create = unsafe extern "system" fn(*const QOS_VERSION, *mut HANDLE) -> BOOL;
+type Close = unsafe extern "system" fn(HANDLE) -> BOOL;
+type Add = unsafe extern "system" fn(
+    HANDLE,
+    SOCKET,
+    *const SOCKADDR,
+    QOS_TRAFFIC_TYPE,
+    u32,
+    *mut u32,
+) -> BOOL;
+type Remove = unsafe extern "system" fn(HANDLE, SOCKET, u32, u32) -> BOOL;
+
+struct Library(HMODULE);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe { FreeLibrary(self.0) };
+    }
+}
+
+struct Qwave {
+    _library: Library,
+    close: Close,
+    add: Add,
+    remove: Remove,
+    handle: HANDLE,
+}
+
+impl Qwave {
+    fn open() -> io::Result<Self> {
+        // qWAVE is optional on Windows Server. Search the system directory only.
+        let module = unsafe {
+            LoadLibraryExW(
+                windows_sys::w!("qwave.dll"),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Self::from_library(Library(module))
+    }
+
+    fn from_library(library: Library) -> io::Result<Self> {
+        let symbol = |name: &std::ffi::CStr| {
+            unsafe { GetProcAddress(library.0, name.as_ptr().cast()) }
+                .ok_or_else(io::Error::last_os_error)
+        };
+        let create: Create = unsafe { std::mem::transmute(symbol(c"QOSCreateHandle")?) };
+        let close: Close = unsafe { std::mem::transmute(symbol(c"QOSCloseHandle")?) };
+        let add: Add = unsafe { std::mem::transmute(symbol(c"QOSAddSocketToFlow")?) };
+        let remove: Remove = unsafe { std::mem::transmute(symbol(c"QOSRemoveSocketFromFlow")?) };
+        let version = QOS_VERSION {
+            MajorVersion: 1,
+            MinorVersion: 0,
+        };
+        let mut handle = ptr::null_mut();
+        if unsafe { create(&version, &mut handle) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            _library: library,
+            close,
+            add,
+            remove,
+            handle,
+        })
+    }
+}
+
+impl Drop for Qwave {
+    fn drop(&mut self) {
+        if unsafe { (self.close)(self.handle) } == 0 {
+            eprintln!("qWAVE handle close failed: {}", io::Error::last_os_error());
+        }
+    }
+}
+
+pub struct Flow<'a> {
+    _socket: &'a UdpSocket,
+    api: Qwave,
+    id: u32,
+    media: Media,
+}
+
+impl<'a> Flow<'a> {
+    pub fn enable(
+        socket: &'a UdpSocket,
+        peer: SocketAddr,
+        media: Media,
+        requested: bool,
+    ) -> Option<Self> {
+        if !requested {
+            return None;
+        }
+        match Qwave::open().and_then(|api| Self::register(socket, peer, media, api)) {
+            Ok(flow) => {
+                eprintln!("qWAVE {media:?} flow registered");
+                Some(flow)
+            }
+            Err(error) => {
+                eprintln!("qWAVE {media:?} unavailable: {error}");
+                None
+            }
+        }
+    }
+
+    fn register(
+        socket: &'a UdpSocket,
+        peer: SocketAddr,
+        media: Media,
+        api: Qwave,
+    ) -> io::Result<Self> {
+        let class = match media {
+            Media::Audio => QOSTrafficTypeVoice,
+            Media::Video => QOSTrafficTypeAudioVideo,
+        };
+        let mut id = 0;
+        let add = |address, id| unsafe {
+            (api.add)(
+                api.handle,
+                socket.as_raw_socket() as SOCKET,
+                address,
+                class,
+                QOS_NON_ADAPTIVE_FLOW,
+                id,
+            )
+        };
+        let result = match peer {
+            SocketAddr::V4(peer) => {
+                let address = SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_port: peer.port().to_be(),
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_addr: u32::from_ne_bytes(peer.ip().octets()),
+                        },
+                    },
+                    ..Default::default()
+                };
+                add(ptr::from_ref(&address).cast(), &mut id)
+            }
+            SocketAddr::V6(peer) => {
+                let address = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_port: peer.port().to_be(),
+                    sin6_flowinfo: peer.flowinfo().to_be(),
+                    sin6_addr: IN6_ADDR {
+                        u: IN6_ADDR_0 {
+                            Byte: peer.ip().octets(),
+                        },
+                    },
+                    Anonymous: SOCKADDR_IN6_0 {
+                        sin6_scope_id: peer.scope_id(),
+                    },
+                };
+                add(ptr::from_ref(&address).cast(), &mut id)
+            }
+        };
+        if result == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            _socket: socket,
+            api,
+            id,
+            media,
+        })
+    }
+}
+
+impl Drop for Flow<'_> {
+    fn drop(&mut self) {
+        // Each flow belongs to one media socket. Zero removes the entire flow.
+        if unsafe { (self.api.remove)(self.api.handle, 0, self.id, 0) } == 0 {
+            eprintln!(
+                "qWAVE {:?} flow removal failed: {}",
+                self.media,
+                io::Error::last_os_error()
+            );
+        } else {
+            eprintln!("qWAVE {:?} flow removed", self.media);
+        }
+    }
+}

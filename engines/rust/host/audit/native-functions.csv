@@ -689,13 +689,13 @@ src/platform/windows/misc.cpp,1255,1257,unset_env,unreviewed
 src/platform/windows/misc.cpp,1264,1288,prgrp_enum_windows,unreviewed
 src/platform/windows/misc.cpp,1290,1329,request_process_group_exit,unreviewed
 src/platform/windows/misc.cpp,1331,1341,process_group_running,unreviewed
-src/platform/windows/misc.cpp,1343,1353,to_sockaddr,unreviewed
-src/platform/windows/misc.cpp,1355,1366,to_sockaddr,unreviewed
+src/platform/windows/misc.cpp,1343,1353,to_sockaddr,IPv4 media QoS replayed (audit/traffic-qos)
+src/platform/windows/misc.cpp,1355,1366,to_sockaddr,IPv6 and link-local media QoS replayed (audit/traffic-qos)
 src/platform/windows/misc.cpp,1370,1471,send_batch,unreviewed
 src/platform/windows/misc.cpp,1473,1551,send,unreviewed
-src/platform/windows/misc.cpp,1555,1557,qos_t,unreviewed
-src/platform/windows/misc.cpp,1559,1564,~qos_t,unreviewed
-src/platform/windows/misc.cpp,1578,1685,enable_socket_qos,unreviewed
+src/platform/windows/misc.cpp,1555,1557,qos_t,media registration replayed (audit/traffic-qos)
+src/platform/windows/misc.cpp,1559,1564,~qos_t,media removal replayed and LAN tested (audit/traffic-qos)
+src/platform/windows/misc.cpp,1578,1685,enable_socket_qos,same-family media flows replayed; IPv4-mapped workaround open (audit/traffic-qos)
 src/platform/windows/misc.cpp,1687,1693,qpc_counter,unreviewed
 src/platform/windows/misc.cpp,1695,1707,qpc_time_difference,unreviewed
 src/platform/windows/misc.cpp,1709,1716,get_host_name,unreviewed
