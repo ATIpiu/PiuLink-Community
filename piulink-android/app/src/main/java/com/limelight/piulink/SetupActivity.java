@@ -1,6 +1,6 @@
 package com.limelight.piulink;
 
-import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
@@ -16,7 +16,7 @@ import com.limelight.utils.TailscaleLauncher;
 import com.limelight.utils.UiHelper;
 
 /** Resumable preparation guide. Installation is never treated as proof of connectivity. */
-public final class SetupActivity extends Activity {
+public final class SetupActivity extends ThemedActivity {
     private static final int ADD_COMPUTER = 1;
     private SharedPreferences state;
     private int step;

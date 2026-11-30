@@ -2,7 +2,7 @@ package com.limelight.preferences;
 
 import com.limelight.utils.TouchDialog;
 
-import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.os.Bundle;
@@ -26,7 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 
-public final class LogActivity extends Activity {
+public final class LogActivity extends ThemedActivity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private TextView logText;
     private Button older, newer, refresh, copy, clear;

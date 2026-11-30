@@ -3,6 +3,7 @@ package com.limelight.piulink.ssh;
 import com.limelight.utils.TouchDialog;
 
 import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import com.limelight.R;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -34,7 +35,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** Android Sharesheet target using independently paired file transfer. */
-public final class TransferActivity extends Activity {
+public final class TransferActivity extends ThemedActivity {
     public static final String EXTRA_LIBRARY_HOST = "com.limelight.piulink.transfer.LIBRARY_HOST";
     private static final int REQUEST_PAIR_COMPUTER = 1;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();

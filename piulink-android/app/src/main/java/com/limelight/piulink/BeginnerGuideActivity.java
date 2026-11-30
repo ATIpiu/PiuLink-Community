@@ -1,12 +1,12 @@
 package com.limelight.piulink;
 
-import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.os.Bundle;
 import android.webkit.WebView;
 import com.limelight.R;
 import com.limelight.utils.UiHelper;
 
-public final class BeginnerGuideActivity extends Activity {
+public final class BeginnerGuideActivity extends ThemedActivity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         UiHelper.setLocale(this);

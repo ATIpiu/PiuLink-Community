@@ -20,7 +20,7 @@ import android.app.ProgressDialog;
 import com.limelight.utils.TailscaleLauncher;
 import com.limelight.utils.UiHelper;
 
-import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.app.Service;
 import android.content.ComponentName;
 import android.content.Context;
@@ -35,7 +35,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.TextView;
 import android.widget.Toast;
 
-public class AddComputerManually extends Activity {
+public class AddComputerManually extends ThemedActivity {
     public static final String EXTRA_EXPECTED_HOST = "labs.atipiu.piulink.EXPECTED_HOST";
     public static final String EXTRA_AUTO_ADD_HOST = "labs.atipiu.piulink.AUTO_ADD_HOST";
     public static final String EXTRA_ROUTE_HOST = "labs.atipiu.piulink.ROUTE_HOST";

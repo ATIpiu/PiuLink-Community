@@ -1,6 +1,6 @@
 package com.limelight.preferences;
 
-import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
@@ -17,7 +17,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.OutputStream;
 
-public class UpdateActivity extends Activity {
+public class UpdateActivity extends ThemedActivity {
     private TextView status;
     private Button action;
     private File verified;
