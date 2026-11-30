@@ -8,7 +8,7 @@ import tempfile
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ROOT = Path("/srv/piulink-update-catalog")
-CATALOG = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/channels.json"
+CATALOG = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/refs/heads/main/updates/channels.json"
 CDN = "https://gh-proxy.org/https://github.com/ATIpiu/PiuLink-Community/releases/download/"
 LIMIT = 16 << 10
 SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,150}")
