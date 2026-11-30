@@ -6,7 +6,7 @@ import sys
 
 from nal_adapter import convert_payload
 from windows_audio_sync_adapter import audio_sync
-from windows_video_receive_adapter import video_receive
+from windows_video_receive_adapter import control_video_loss, video_loss_complete, video_receive
 
 
 def once(text, old, new):
@@ -397,7 +397,7 @@ def integrate(src, platform):
         from pointer_adapter import client as client_pointer
 
         replacements["RtpVideoQueue.h"] = lambda text: frame_header(block_header(text))
-        replacements["RtpVideoQueue.c"] = lambda text: video(block_queue(text))
+        replacements["RtpVideoQueue.c"] = lambda text: video_loss_complete(video(block_queue(text)))
         replacements["VideoStream.c"] = video_receive
         shutil.copy2(wire / "block.h", src / "piulink_block.h")
         audio_bridge = (here.parent / "android" / "audio_queue.c").read_text()
@@ -410,7 +410,7 @@ def integrate(src, platform):
         replacements["SdpGenerator.c"] = lambda _: '#include "piulink_sdp_offer.inc"\n'
         replacements["ControlStream.c"] = lambda text: (
             '#include "piulink_android_control_poll.h"\n#include "piulink_android_feedback.h"\n'
-            + hdr_feedback(async_callbacks(control_poll(control_cipher(control_interrupt(text)))))
+            + hdr_feedback(async_callbacks(control_poll(control_cipher(control_interrupt(control_video_loss(text))))))
         )
         replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + audio_sync(client_audio(text))
         replacements["Limelight-internal.h"] = lambda text: once(
@@ -420,6 +420,7 @@ def integrate(src, platform):
         shutil.copy2(here / "client_connection.inc", src / "piulink_connection.inc")
         shutil.copy2(here / "piulink_client_audio_sync.h", src)
         shutil.copy2(here / "piulink_video_receive.h", src)
+        shutil.copy2(here / "piulink_client_video_loss.h", src)
         shutil.copy2(here / "piulink_client_connection.h", src)
         shutil.copy2(here / "piulink_client_termination.h", src)
         shutil.copy2(here / "piulink_client_control_cipher.h", src)

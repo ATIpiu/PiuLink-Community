@@ -1,0 +1,58 @@
+--- a/app/streaming/piulinkbridge.cpp
++++ b/app/streaming/piulinkbridge.cpp
+@@ -4,6 +4,7 @@
+ #include <Limelight.h>
+ #include <SDL.h>
+ #include "piulink_client_auto_bitrate.h"
++#include "piulink_client_video_loss.h"
+ 
+ #ifdef Q_OS_WIN32
+ #include <windows.h>
+@@ -139,6 +140,11 @@
+     const double receivedMbps = elapsedMs ? bytes * 8.0 / elapsedMs / 1000.0 : 0;
+     const int receivedKbps = static_cast<int>(receivedMbps * 1000.0 + 0.5);
+     const auto sampleTime = GetTickCount64();
++    const bool statsCurrent = stats.sampleTime != 0 && sampleTime - stats.sampleTime <= 2500;
++    const uint32_t lossBasisPoints = pl_client_video_loss_take();
++    const bool hasWireLoss = lossBasisPoints != UINT32_MAX;
++    const double lossPercent = hasWireLoss ? lossBasisPoints / 100.0 :
++        statsCurrent ? stats.networkDroppedPercent : 0;
+     while (!throughputHistory.empty() && sampleTime - throughputHistory.front().first >= 60000)
+         throughputHistory.pop_front();
+     if (receivedKbps > 0) throughputHistory.emplace_back(sampleTime, receivedKbps);
+@@ -173,16 +179,18 @@
+                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Automatic bitrate confirmed: %d kbps", bitrateAck);
+             }
+             lastConfirmedKbps = bitrateAck;
+-            if (stats.sampleTime > consumedStatsTime && sampleTime - stats.sampleTime <= 2500) {
+-                consumedStatsTime = stats.sampleTime;
++            const bool freshDecoderStats = statsCurrent && stats.sampleTime > consumedStatsTime;
++            if (freshDecoderStats || hasWireLoss) {
++                if (freshDecoderStats) consumedStatsTime = stats.sampleTime;
+                 const auto targetKbps = pl_client_auto_bitrate_observe(
+                     autoBitrateState, sampleTime, static_cast<uint32_t>(bitrateAck),
+-                    static_cast<uint32_t>((std::max)(0, receivedKbps)),
+-                    static_cast<float>(stats.fps),
+-                    static_cast<float>(stats.networkDroppedPercent),
+-                    static_cast<float>(stats.jitterDroppedPercent),
+-                    static_cast<float>(stats.decodeMs), static_cast<float>(stats.renderMs),
+-                    static_cast<uint32_t>((std::max)(0, stats.rtt)));
++                    freshDecoderStats ? static_cast<uint32_t>((std::max)(0, receivedKbps)) : 0,
++                    freshDecoderStats ? static_cast<float>(stats.fps) : 0,
++                    static_cast<float>(lossPercent),
++                    freshDecoderStats ? static_cast<float>(stats.jitterDroppedPercent) : 0,
++                    freshDecoderStats ? static_cast<float>(stats.decodeMs) : 0,
++                    freshDecoderStats ? static_cast<float>(stats.renderMs) : 0,
++                    freshDecoderStats ? static_cast<uint32_t>((std::max)(0, stats.rtt)) : 0);
+                 if (targetKbps >= 500 && targetKbps <= static_cast<uint32_t>(ceilingKbps) &&
+                     targetKbps != static_cast<uint32_t>(bitrateAck)) {
+                     autoTargetKbps = static_cast<int>(targetKbps);
+@@ -228,7 +236,7 @@
+         "\"roundTripVarianceMs\":%d,\"decodeTimeMs\":%.3f,\"renderTimeMs\":%.3f}\n",
+         ++sequence, stats.codec, ceilingKbps, autoTargetKbps, engineTarget, receivedMbps,
+         adaptiveRequested ? "true" : "false", adaptiveConfirmed ? "true" : "false", adaptiveState,
+-        stats.fps, stats.networkDroppedPercent, stats.jitterDroppedPercent, stats.rtt,
++        statsCurrent ? stats.fps : 0, lossPercent, statsCurrent ? stats.jitterDroppedPercent : 0, stats.rtt,
+         stats.rttVariance, stats.decodeMs, stats.renderMs);
+     if (pipeHandle != INVALID_HANDLE_VALUE && length > 0 && length < static_cast<int>(sizeof(json))) {
+         DWORD written;

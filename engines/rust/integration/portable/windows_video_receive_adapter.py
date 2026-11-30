@@ -63,3 +63,43 @@ def video_receive(text):
     text = once(text, "void stopVideoStream(void) {\n    if (!receivedDataFromPeer) {",
                 "void stopVideoStream(void) {\n    if (!pl_video_receive_has_first_packet(videoReceiveState)) {")
     return text
+
+
+def control_video_loss(text):
+    start = text.index("void connectionSawFrame(uint32_t frameIndex) {")
+    end = text.index("// Reads an NV control stream packet", start)
+    text = text[:start] + """void connectionSawFrame(uint32_t frameIndex) {
+    LC_ASSERT_VT(!isBefore16(frameIndex, lastSeenFrame));
+    int32_t status = pl_client_video_loss_seen(PltGetMillis(), lastSeenFrame, frameIndex);
+    if (status >= 0) {
+        ListenerCallbacks.connectionStatusUpdate(status);
+    }
+    lastSeenFrame = frameIndex;
+}
+
+""" + text[end:]
+    counters = (
+        "intervalGoodFrameCount", "intervalTotalFrameCount", "intervalStartTimeMs",
+        "firstFrameTimeMs", "lastIntervalLossPercentage", "lastConnectionStatusUpdate",
+    )
+    for name in counters:
+        text = once(text, next(line + "\n" for line in text.splitlines()
+                               if line.startswith("static ") and line.endswith(f" {name};")), "")
+        text = once(text, next(line + "\n" for line in text.splitlines()
+                               if line.startswith(f"    {name} = ") and line.endswith(";")), "")
+    text = once(text, "    lastSeenFrame = 0;", "    lastSeenFrame = 0;\n    pl_client_video_loss_reset();")
+    text = once(text, "    intervalGoodFrameCount++;", "    pl_client_video_loss_delivered();")
+    for name in ("CONN_IMMEDIATE_POOR_LOSS_RATE", "CONN_CONSECUTIVE_POOR_LOSS_RATE",
+                 "CONN_OKAY_LOSS_RATE", "CONN_STATUS_SAMPLE_PERIOD"):
+        definition = next(line for line in text.splitlines() if line.startswith(f"#define {name} "))
+        text = once(text, definition + "\n", "")
+    return '#include "piulink_client_video_loss.h"\n' + text
+
+
+def video_loss_complete(text):
+    return '#include "piulink_client_video_loss.h"\n' + once(
+        text, "            if (action == 0) {",
+        """            if (action > 0) {
+                pl_client_video_loss_complete(queue->currentFrameNumber);
+            }
+            if (action == 0) {""")

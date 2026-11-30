@@ -123,6 +123,20 @@ trial produced only one fresh loss window, so it did not meet the policy's
 threshold for a reduction. The 45 Mbps case still needs a test on the affected
 Windows receiver.
 
+The .40 receiver counts lost video frames in Rust at the RTP/FEC queue. The
+one-second bridge sampler can report confirmed frame gaps and unrecoverable
+frames while no decode unit is delivered. An idle receiver with no finalized
+frame yields no transport sample. The original connection warning transitions
+matched 28 RustAnything traces and 72 portable tests passed.
+
+With the original Windows pairing, routine HEVC 720p60 playback rendered at
+60.1 FPS and decoded both stereo markers. A bounded loopback experiment
+omitted four of every five frames before sending them. The receiver recorded
+successive 80% loss windows while no new decode unit was available. The
+encoder acknowledged 4,668 → 2,334 kbps and playback recovered to 59.8 FPS
+after delivery resumed. A complete transport outage supplies no loss sample
+until another frame arrives. This trial used a diagnostic sender on loopback.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
