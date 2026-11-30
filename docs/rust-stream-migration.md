@@ -106,3 +106,15 @@ Android's depacketizer now uses Rust to choose between waiting for an IDR and re
 The Android depacketizer also delegates modern frame-header recognition and the resulting IDR and reference-invalidation flag changes to Rust. The existing parser and C adapter retain the incoming header, logging, debug assertion and decoder callback. RustAnything ran 512 comparisons from the extracted C block against the generated adapter. The cases included unknown headers, both codec classes, existing wait flags, old servers and short headers. The same exact C adapter linked against the 0.3.318 (338) ARM64 wire archive matched all 512 traces on M367FC. The four-ABI native build and all 78 wire tests passed. The .318 APK is unsigned and full app playback still requires a formally signed candidate.
 
 The Android depacketizer now uses Rust to drop stale frames, detect corruption in the 24-bit stream sequence, and identify forward frame gaps. The native adapter still reads the packet fields, owns the buffers, applies state changes, and forwards the existing recovery callbacks. RustAnything ran the extracted pinned C sequence block and the generated adapter across 480 cases. These include packet and frame number wrap, corrupted continuations, start-of-frame exceptions, and the precedence of the three decisions. The same C adapter linked to the .319 ARM64 archive matched all 480 traces on M367FC. The four-ABI build, 80 wire tests and `assembleNonRootRelease` for 0.3.319 (339) passed. The normal package ID is `labs.atipiu.piulink`. The generated APK is unsigned and the tablet app remains on its formally signed baseline.
+
+The depacketizer delegates final-frame acceptance to Rust at the last packet
+of each frame. The gate preserves IDR priority over reference invalidation,
+delays the IDR request until a complete candidate frame arrives, and keeps
+an in-flight IDR when a pending drop would discard it. Native C applies the
+returned actions, retains ownership of NAL data, and invokes the existing
+callbacks. RustAnything matched 256 traces from the exact original C block
+against the current adapter, including non-final packets, frame-number
+overflow and the pending-drop branches. The same adapter linked to the
+0.3.320 (340) ARM64 archive matched all 256 on M367FC. All four native ABI
+builds, 82 wire tests and `assembleNonRootRelease` passed. The APK remains
+unsigned and the installed tablet app remains 0.3.314.
