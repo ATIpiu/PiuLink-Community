@@ -23,6 +23,8 @@ mod android_media;
 mod android_feedback;
 #[cfg(any(target_os = "android", test))]
 mod android_control_poll;
+#[cfg(any(target_os = "android", test))]
+mod android_audio_lifecycle;
 mod decode_unit;
 mod display_queue;
 mod feedback;

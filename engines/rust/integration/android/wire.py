@@ -93,6 +93,8 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_pair(project, core)
     from media import integrate as integrate_media
     integrate_media(native)
+    from audio_lifecycle import integrate as integrate_audio_lifecycle
+    integrate_audio_lifecycle(native)
     from feedback import integrate as integrate_feedback
     integrate_feedback(native)
     from async_feedback import integrate as integrate_async_feedback

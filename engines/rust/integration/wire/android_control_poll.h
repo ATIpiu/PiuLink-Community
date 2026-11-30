@@ -13,4 +13,5 @@ enum {
 int32_t pl_control_poll_plan(bool disconnect_pending, bool has_intercept);
 uint32_t pl_control_poll_timeout(int32_t plan);
 int32_t pl_control_timeout_result(int32_t plan, int32_t result);
+uint32_t pl_enet_wait(uint32_t next, uint32_t now, uint32_t ping);
 #endif

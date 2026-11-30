@@ -2,16 +2,7 @@ from pathlib import Path
 import shutil
 
 
-def integrate(native):
-    wire = Path(__file__).resolve().parents[1] / "wire"
-    shutil.copy2(wire / "android_control_poll.h", native / "piulink_android_control_poll.h")
-    path = native / "ControlStream.c"
-    code = path.read_text()
-    anchor = '#include "piulink_fec.h"'
-    if code.count(anchor) != 1:
-        raise RuntimeError("Unexpected ControlStream include layout")
-    if '#include "piulink_android_control_poll.h"' not in code:
-        code = code.replace(anchor, anchor + '\n#include "piulink_android_control_poll.h"')
+def control_poll(code):
     start_marker = "        // Poll for new packets and process retransmissions"
     start = code.index("        // Compute the next time", code.index(start_marker))
     end = code.index("\n\n        if (err < 0)", start)
@@ -48,4 +39,17 @@ def integrate(native):
             }
             PltUnlockMutex(&enetMutex);
         }"""
-    path.write_text(code[:start] + replacement + code[end:])
+    return code[:start] + replacement + code[end:]
+
+
+def integrate(native):
+    wire = Path(__file__).resolve().parents[1] / "wire"
+    shutil.copy2(wire / "android_control_poll.h", native / "piulink_android_control_poll.h")
+    path = native / "ControlStream.c"
+    code = path.read_text()
+    anchor = '#include "piulink_fec.h"'
+    if code.count(anchor) != 1:
+        raise RuntimeError("Unexpected ControlStream include layout")
+    if '#include "piulink_android_control_poll.h"' not in code:
+        code = code.replace(anchor, anchor + '\n#include "piulink_android_control_poll.h"')
+    path.write_text(control_poll(code))

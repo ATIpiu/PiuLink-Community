@@ -1,6 +1,7 @@
 #include "piulink_media.h"
 #include "piulink_fec.h"
 #include "Limelight-internal.h"
+#include "piulink_android_audio_lifecycle.h"
 
 static SOCKET rtpSocket = INVALID_SOCKET;
 
@@ -242,72 +243,78 @@ static void AudioDecoderThreadProc(void* context) {
     }
 }
 
+typedef struct {
+    void *audioContext;
+    int arFlags;
+    OPUS_MULTISTREAM_CONFIGURATION chosenConfig;
+} PlAudioLifecycleContext;
+
+static int32_t runAudioLifecycleStep(void *opaque, int32_t stage) {
+    PlAudioLifecycleContext *ctx = (PlAudioLifecycleContext *)opaque;
+    switch (stage) {
+    case PL_AUDIO_INIT:
+        return AudioCallbacks.init(StreamConfig.audioConfiguration, &ctx->chosenConfig,
+                                   ctx->audioContext, ctx->arFlags);
+    case PL_AUDIO_START_CALLBACK:
+        AudioCallbacks.start();
+        return 0;
+    case PL_AUDIO_START_RECEIVE:
+        return PltCreateThread("AudioRecv", AudioReceiveThreadProc, NULL, &receiveThread);
+    case PL_AUDIO_START_DECODER:
+        return PltCreateThread("AudioDec", AudioDecoderThreadProc, NULL, &decoderThread);
+    case PL_AUDIO_IS_DIRECT_SUBMIT:
+        return (AudioCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) != 0;
+    case PL_AUDIO_STOP_CALLBACK:
+        AudioCallbacks.stop();
+        return 0;
+    case PL_AUDIO_INTERRUPT_RECEIVE:
+        PltInterruptThread(&receiveThread);
+        return 0;
+    case PL_AUDIO_SIGNAL_QUEUE_SHUTDOWN:
+        LbqSignalQueueShutdown(&packetQueue);
+        return 0;
+    case PL_AUDIO_INTERRUPT_DECODER:
+        PltInterruptThread(&decoderThread);
+        return 0;
+    case PL_AUDIO_JOIN_RECEIVE:
+        PltJoinThread(&receiveThread);
+        return 0;
+    case PL_AUDIO_JOIN_DECODER:
+        PltJoinThread(&decoderThread);
+        return 0;
+    case PL_AUDIO_CLEANUP:
+        AudioCallbacks.cleanup();
+        return 0;
+    default:
+        LC_ASSERT(false);
+        return -1;
+    }
+}
+
 void stopAudioStream(void) {
     if (!pl_media_seen(false)) {
         Limelog("No audio traffic was ever received from the host!\n");
     }
-
-    AudioCallbacks.stop();
-
-    PltInterruptThread(&receiveThread);
-    if ((AudioCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) == 0) {        
-        // Signal threads waiting on the LBQ
-        LbqSignalQueueShutdown(&packetQueue);
-        PltInterruptThread(&decoderThread);
-    }
-    
-    PltJoinThread(&receiveThread);
-    if ((AudioCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) == 0) {
-        PltJoinThread(&decoderThread);
-    }
-
-    AudioCallbacks.cleanup();
+    pl_audio_stream_stop(NULL, runAudioLifecycleStep);
 }
 
 int startAudioStream(void* audioContext, int arFlags) {
-    int err;
-    OPUS_MULTISTREAM_CONFIGURATION chosenConfig;
-
+    PlAudioLifecycleContext ctx = {0};
     if (HighQualitySurroundEnabled) {
         LC_ASSERT(HighQualitySurroundSupported);
         LC_ASSERT(HighQualityOpusConfig.channelCount != 0);
         LC_ASSERT(HighQualityOpusConfig.streams != 0);
-        chosenConfig = HighQualityOpusConfig;
+        ctx.chosenConfig = HighQualityOpusConfig;
     }
     else {
         LC_ASSERT(NormalQualityOpusConfig.channelCount != 0);
         LC_ASSERT(NormalQualityOpusConfig.streams != 0);
-        chosenConfig = NormalQualityOpusConfig;
+        ctx.chosenConfig = NormalQualityOpusConfig;
     }
-
-    chosenConfig.samplesPerFrame = 48 * AudioPacketDuration;
-
-    err = AudioCallbacks.init(StreamConfig.audioConfiguration, &chosenConfig, audioContext, arFlags);
-    if (err != 0) {
-        return err;
-    }
-
-    AudioCallbacks.start();
-
-    err = PltCreateThread("AudioRecv", AudioReceiveThreadProc, NULL, &receiveThread);
-    if (err != 0) {
-        AudioCallbacks.stop();
-        AudioCallbacks.cleanup();
-        return err;
-    }
-
-    if ((AudioCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) == 0) {
-        err = PltCreateThread("AudioDec", AudioDecoderThreadProc, NULL, &decoderThread);
-        if (err != 0) {
-            AudioCallbacks.stop();
-            PltInterruptThread(&receiveThread);
-            PltJoinThread(&receiveThread);
-                AudioCallbacks.cleanup();
-            return err;
-        }
-    }
-
-    return 0;
+    ctx.chosenConfig.samplesPerFrame = 48 * AudioPacketDuration;
+    ctx.audioContext = audioContext;
+    ctx.arFlags = arFlags;
+    return pl_audio_stream_start(&ctx, runAudioLifecycleStep);
 }
 
 int LiGetPendingAudioFrames(void) {

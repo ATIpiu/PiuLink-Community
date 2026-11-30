@@ -5,6 +5,7 @@ const HDR: i32 = 8;
 const TRIGGER: i32 = 9;
 const MOTION: i32 = 10;
 const LED: i32 = 11;
+const HDR_FIELD_COUNT: usize = 13;
 
 #[repr(C)]
 #[derive(Default)]
@@ -108,9 +109,56 @@ pub unsafe extern "C" fn pl_feedback_parse(
     true
 }
 
+/// Older hosts may omit the trailing metadata fields. A null output means
+/// this host only sends the enable byte.
+#[no_mangle]
+pub unsafe extern "C" fn pl_feedback_hdr(
+    bytes: *const u8,
+    length: usize,
+    enabled: *mut bool,
+    metadata: *mut [u16; HDR_FIELD_COUNT],
+) -> bool {
+    if bytes.is_null() || length == 0 || enabled.is_null() {
+        return false;
+    }
+    let body = slice::from_raw_parts(bytes, length);
+    *enabled = body[0] != 0;
+    if let Some(metadata) = metadata.as_mut() {
+        metadata.fill(0);
+        for (field, pair) in metadata.iter_mut().zip(body[1..].chunks_exact(2)) {
+            *field = u16::from_le_bytes([pair[0], pair[1]]);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_accepts_legacy_partial_and_extended_metadata() {
+        let mut packet = [0; 31];
+        packet[0] = 1;
+        for (i, chunk) in packet[1..].chunks_exact_mut(2).enumerate() {
+            chunk.copy_from_slice(&(0x1200 + i as u16).to_le_bytes());
+        }
+        let mut enabled = false;
+        let mut metadata = [0xffff; HDR_FIELD_COUNT];
+        unsafe {
+            assert!(pl_feedback_hdr(packet.as_ptr(), 6, &mut enabled, &mut metadata));
+            assert!(enabled);
+            assert_eq!(&metadata[..2], &[0x1200, 0x1201]);
+            assert!(metadata[2..].iter().all(|&field| field == 0));
+            assert!(pl_feedback_hdr(packet.as_ptr(), packet.len(), &mut enabled, &mut metadata));
+            assert_eq!(metadata, core::array::from_fn(|i| 0x1200 + i as u16));
+            assert!(pl_feedback_hdr([0u8].as_ptr(), 1, &mut enabled, core::ptr::null_mut()));
+            assert!(!enabled);
+            assert!(!pl_feedback_hdr(packet.as_ptr(), 0, &mut enabled, &mut metadata));
+            assert!(!enabled);
+            assert_eq!(metadata[12], 0x120c);
+        }
+    }
 
     #[test]
     fn maps_runtime_packet_ids_and_parses_feedback() {

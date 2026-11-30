@@ -1172,31 +1172,22 @@ static void controlReceiveThreadFunc(void* context) {
             }
             // The actual client callback will be invoked in the async callback thread.
             if (ctlHdr->type == packetTypes[IDX_HDR_INFO]) {
-                BYTE_BUFFER bb;
-                uint8_t enableByte;
-
-                BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr), packetLength - sizeof(*ctlHdr), BYTE_ORDER_LITTLE);
-
-                BbGet8(&bb, &enableByte);
-                if (IS_SUNSHINE()) {
-                    // Zero the metadata buffer to properly handle older servers if we have to add new fields
-                    memset(&hdrMetadata, 0, sizeof(hdrMetadata));
-
-                    // Sunshine sends HDR metadata in this message too
-                    for (int i = 0; i < 3; i++) {
-                        BbGet16(&bb, &hdrMetadata.displayPrimaries[i].x);
-                        BbGet16(&bb, &hdrMetadata.displayPrimaries[i].y);
-                    }
-                    BbGet16(&bb, &hdrMetadata.whitePoint.x);
-                    BbGet16(&bb, &hdrMetadata.whitePoint.y);
-                    BbGet16(&bb, &hdrMetadata.maxDisplayLuminance);
-                    BbGet16(&bb, &hdrMetadata.minDisplayLuminance);
-                    BbGet16(&bb, &hdrMetadata.maxContentLightLevel);
-                    BbGet16(&bb, &hdrMetadata.maxFrameAverageLightLevel);
-                    BbGet16(&bb, &hdrMetadata.maxFullFrameLuminance);
+                typedef char PlHdrLayoutCheck[sizeof(SS_HDR_METADATA) ==
+                                              sizeof(uint16_t) * PL_HDR_FIELD_COUNT ? 1 : -1];
+                uint16_t metadata[PL_HDR_FIELD_COUNT];
+                bool enabled;
+                bool sunshine = IS_SUNSHINE();
+                if (packetLength <= (int)sizeof(*ctlHdr) ||
+                        !pl_feedback_hdr((const uint8_t *)(ctlHdr + 1),
+                                         (size_t)packetLength - sizeof(*ctlHdr),
+                                         &enabled, sunshine ? metadata : NULL)) {
+                    free(ctlHdr);
+                    continue;
                 }
-
-                hdrEnabled = (enableByte != 0);
+                if (sunshine) {
+                    memcpy(&hdrMetadata, metadata, sizeof(hdrMetadata));
+                }
+                hdrEnabled = enabled;
             }
 
             // Process client callbacks in a separate thread

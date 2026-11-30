@@ -88,6 +88,13 @@ the Windows audio outputs after disconnect. A separate trace build matched
 both deliberately dropped video shards to successful reconstruction and insertion,
 including the first frame. This video trial also exercised reordering and duplicates.
 
+The .37 Windows receiver uses the shared Rust ENet wait and disconnect policy,
+controller feedback parsing and coalescing, and HDR metadata parser. RustAnything
+matched 216 traces of the pinned ENet loop and 120 HDR wire cases. A separate
+empty-message test verified that the HDR state and metadata stay valid.
+Rust also owns the two startup video deadlines. The paired receiver used the
+distinct no-traffic and no-complete-frame exits after 10.07 and 10.00 seconds.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

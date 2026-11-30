@@ -39,6 +39,14 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_termination_signal /EXPORT:pl_client_termination_classify
         QMAKE_LFLAGS += /EXPORT:pl_write_key /EXPORT:pl_pointer_relative /EXPORT:pl_pad_write /EXPORT:pl_batch_input
         QMAKE_LFLAGS += /EXPORT:pl_client_control_seal /EXPORT:pl_client_control_open /EXPORT:pl_opus_crypt
+        QMAKE_LFLAGS += /EXPORT:pl_control_poll_plan /EXPORT:pl_control_poll_timeout
+        QMAKE_LFLAGS += /EXPORT:pl_control_timeout_result /EXPORT:pl_enet_wait
+        QMAKE_LFLAGS += /EXPORT:pl_feedback_kind /EXPORT:pl_feedback_parse /EXPORT:pl_feedback_can_collapse
+        QMAKE_LFLAGS += /EXPORT:pl_feedback_hdr
+        QMAKE_LFLAGS += /EXPORT:pl_video_receive_state_new /EXPORT:pl_video_receive_state_free
+        QMAKE_LFLAGS += /EXPORT:pl_video_receive_poll_timeout /EXPORT:pl_video_receive_first_packet
+        QMAKE_LFLAGS += /EXPORT:pl_video_receive_frame_complete /EXPORT:pl_video_receive_no_frame_expired
+        QMAKE_LFLAGS += /EXPORT:pl_video_receive_has_first_packet
         QMAKE_LFLAGS += /EXPORT:pl_client_opus_sdp
         QMAKE_LFLAGS += /EXPORT:pl_client_bridge_command
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_tcp

@@ -2,15 +2,7 @@ from pathlib import Path
 import shutil
 
 
-def integrate(native):
-    wire = Path(__file__).resolve().parents[1] / "wire"
-    shutil.copy2(wire / "android_feedback.h", native / "piulink_android_feedback.h")
-    path = native / "ControlStream.c"
-    code = path.read_text()
-    anchor = '#include "piulink_fec.h"'
-    if code.count(anchor) != 1:
-        raise RuntimeError("Unexpected ControlStream include layout")
-    code = code.replace(anchor, anchor + '\n#include "piulink_android_feedback.h"')
+def async_callbacks(code):
     code = code.replace(
         "static void asyncCallbackThreadFunc(void* context) {",
         "static bool canCollapseAsyncCallback(PQUEUED_ASYNC_CALLBACK, PQUEUED_ASYNC_CALLBACK);\n\n"
@@ -111,4 +103,41 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
     code = code.replace(
         "nextCb->typeIndex == queuedCb->typeIndex)",
         "canCollapseAsyncCallback(queuedCb, nextCb))")
-    path.write_text(code)
+    return code
+
+
+def hdr_feedback(code):
+    receive = code.index("static void controlReceiveThreadFunc(void* context) {")
+    start = code.index("            if (ctlHdr->type == packetTypes[IDX_HDR_INFO]) {", receive)
+    end = code.index("\n\n            // Process client callbacks", start)
+    replacement = """            if (ctlHdr->type == packetTypes[IDX_HDR_INFO]) {
+                typedef char PlHdrLayoutCheck[sizeof(SS_HDR_METADATA) ==
+                                              sizeof(uint16_t) * PL_HDR_FIELD_COUNT ? 1 : -1];
+                uint16_t metadata[PL_HDR_FIELD_COUNT];
+                bool enabled;
+                bool sunshine = IS_SUNSHINE();
+                if (packetLength <= (int)sizeof(*ctlHdr) ||
+                        !pl_feedback_hdr((const uint8_t *)(ctlHdr + 1),
+                                         (size_t)packetLength - sizeof(*ctlHdr),
+                                         &enabled, sunshine ? metadata : NULL)) {
+                    free(ctlHdr);
+                    continue;
+                }
+                if (sunshine) {
+                    memcpy(&hdrMetadata, metadata, sizeof(hdrMetadata));
+                }
+                hdrEnabled = enabled;
+            }"""
+    return code[:start] + replacement + code[end:]
+
+
+def integrate(native):
+    wire = Path(__file__).resolve().parents[1] / "wire"
+    shutil.copy2(wire / "android_feedback.h", native / "piulink_android_feedback.h")
+    path = native / "ControlStream.c"
+    code = path.read_text()
+    anchor = '#include "piulink_fec.h"'
+    if code.count(anchor) != 1:
+        raise RuntimeError("Unexpected ControlStream include layout")
+    code = code.replace(anchor, anchor + '\n#include "piulink_android_feedback.h"')
+    path.write_text(hdr_feedback(async_callbacks(code)))
