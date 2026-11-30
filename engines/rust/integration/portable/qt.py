@@ -25,6 +25,7 @@ def prepare(platform, source, build):
         shutil.copyfile(HERE / "piulink_client_audio.h", stage / "piulink_client_audio.h")
         shutil.copyfile(HERE / "piulink_client_pacer.h", stage / "piulink_client_pacer.h")
         shutil.copyfile(HERE / "piulink_client_decoder.h", stage / "piulink_client_decoder.h")
+        shutil.copyfile(HERE / "piulink_client_soundio.h", stage / "piulink_client_soundio.h")
     src = stage / "src"
     shutil.copytree(common / "src", src, dirs_exist_ok=True)
     integrate(src, platform)

@@ -18,6 +18,8 @@ mod client_audio;
 mod client_decoder;
 #[cfg(any(target_os = "windows", test))]
 mod client_pacer;
+#[cfg(any(target_os = "windows", test))]
+mod client_soundio;
 #[cfg(any(target_env = "ohos", test))]
 #[path = "../wire/audio_playout.rs"]
 mod audio_playout;

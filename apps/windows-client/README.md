@@ -23,13 +23,14 @@ and automation. See the [Windows CLI guide](../../docs/CLI.md) for usage and exa
   path while the Qt engine is the active end-to-end engine.
 - The Windows Qt engine uses the Rust core for video packet assembly, audio/video repair,
   RTSP parsing, decoder frame tracking and recovery, decoded-frame scheduling, audio device
-  recovery timing, and SDL audio queue control.
+  recovery timing, SDL audio queue control, and libsoundio channel and buffering policy.
   The Windows migration also covers the remaining session, media and input logic and the
   embedded compatibility engine. WPF and Qt provide the Windows interface. FFmpeg and
   Direct3D provide the codec and graphics APIs.
   [Frame pacing verification](engine/audit/frame-pacer/README.md) ·
   [Decoder state verification](engine/audit/decoder-state/README.md) ·
-  [Audio playback verification](engine/audit/audio-playback/README.md)
+  [Audio playback verification](engine/audit/audio-playback/README.md) ·
+  [libsoundio verification](engine/audit/soundio-playback/README.md)
 
 The source remains GPL-3.0-only because it incorporates Moonlight components. Corresponding license
 and notice files are installed beside the native library.
