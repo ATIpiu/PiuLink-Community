@@ -2,6 +2,7 @@
 #include "piulink_portable.h"
 #include "piulink_android_video_reconstruct.h"
 #include "piulink_android_video_transition.h"
+#include "piulink_android_video_rfi.h"
 #include "Limelight-internal.h"
 #include "rs.h"
 
@@ -129,23 +130,16 @@ static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_QUEUE_ENTRY newEntry, PRTP
     newEntry->next = NULL;
     newEntry->presentationTimeMs = packet->timestamp / PTS_DIVISOR;
 
-    // FEC recovery packets are synthesized by us, so don't use them to determine OOS data
-    if (!isFecRecovery) {
-        if (outOfSequence) {
-            // This packet was received after a higher sequence number packet, so note that we
-            // received an out of order packet to disable our speculative RFI recovery logic.
-            queue->lastOosFramePresentationTimestamp = newEntry->presentationTimeMs;
-            if (!queue->receivedOosData) {
-                Limelog("Leaving speculative RFI mode after OOS video data at frame %u\n",
-                        queue->currentFrameNumber);
-                queue->receivedOosData = true;
-            }
-        }
-        else if (queue->receivedOosData && newEntry->presentationTimeMs > queue->lastOosFramePresentationTimestamp + SPECULATIVE_RFI_COOLDOWN_PERIOD_MS) {
-            Limelog("Entering speculative RFI mode after sequenced video data at frame %u\n",
-                    queue->currentFrameNumber);
-            queue->receivedOosData = false;
-        }
+    int rfiEvent = pl_android_video_rfi_packet(&queue->receivedOosData,
+            &queue->lastOosFramePresentationTimestamp, newEntry->presentationTimeMs,
+            outOfSequence, isFecRecovery);
+    if (rfiEvent == PL_ANDROID_VIDEO_RFI_LEFT_SPECULATIVE) {
+        Limelog("Leaving speculative RFI mode after OOS video data at frame %u\n",
+                queue->currentFrameNumber);
+    }
+    else if (rfiEvent == PL_ANDROID_VIDEO_RFI_ENTERED_SPECULATIVE) {
+        Limelog("Entering speculative RFI mode after sequenced video data at frame %u\n",
+                queue->currentFrameNumber);
     }
 
     insertEntryIntoList(&queue->pendingFecBlockList, newEntry);
@@ -201,9 +195,10 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
     // to get unlucky and this particular frame happens to be the one with OOS data.
     LC_ASSERT(queue->missingPackets <= queue->bufferParityPackets);
     LC_ASSERT(!queue->reportedLostFrame || queue->receivedOosData);
-    if (queue->reportedLostFrame && !queue->receivedOosData) {
-        queue->receivedOosData = true;
-        queue->lastOosFramePresentationTimestamp = queue->pendingFecBlockList.head->presentationTimeMs;
+    if (pl_android_video_rfi_correct_prediction(queue->reportedLostFrame,
+            &queue->receivedOosData,
+            &queue->lastOosFramePresentationTimestamp,
+            queue->pendingFecBlockList.head->presentationTimeMs)) {
         Limelog("Leaving speculative RFI mode due to incorrect loss prediction of frame %u\n", queue->currentFrameNumber);
     }
 

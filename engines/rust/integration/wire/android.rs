@@ -33,6 +33,8 @@ mod android_audio_decode;
 mod android_video_reconstruct;
 #[cfg(any(target_os = "android", test))]
 mod android_video_transition;
+#[cfg(any(target_os = "android", test))]
+mod android_video_rfi;
 mod decode_unit;
 mod display_queue;
 mod feedback;

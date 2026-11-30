@@ -103,6 +103,8 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_video_reconstruct(native)
     from video_transition import integrate as integrate_video_transition
     integrate_video_transition(native)
+    from video_rfi import integrate as integrate_video_rfi
+    integrate_video_rfi(native)
     from feedback import integrate as integrate_feedback
     integrate_feedback(native)
     from async_feedback import integrate as integrate_async_feedback
