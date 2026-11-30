@@ -12,7 +12,7 @@ GET,/api/config,engine-config replay and Windows profile test
 POST,/api/config,engine-config replay and Windows profile test
 GET,/api/configLocale,admin-readonly response replay and authenticated Windows profile test
 GET,/api/covers/([0-9]+),app-cover replay and authenticated Windows profile test
-POST,/api/covers/upload,absent
+POST,/api/covers/upload,cover-upload response replay and authenticated Windows upload/rollback test; live IGDB transport parity open
 GET,/api/csrf-token,authenticated loopback HTTPS token issuance and lifecycle verified
 POST,/api/password,absent
 POST,/api/pin,absent

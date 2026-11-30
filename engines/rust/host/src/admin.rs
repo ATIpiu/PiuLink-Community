@@ -5,7 +5,7 @@ use rustls::{ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::TcpListener,
     sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
     thread,
@@ -208,32 +208,51 @@ fn read_body<R: BufRead>(
     length: Option<&str>,
     encoding: Option<&str>,
 ) -> Result<Vec<u8>> {
+    read_body_limited(input, length, encoding, LIMIT)
+}
+
+fn read_body_limited<R: BufRead>(
+    input: &mut R,
+    length: Option<&str>,
+    encoding: Option<&str>,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    transfer_body(input, length, encoding, limit, &mut body)?;
+    Ok(body)
+}
+
+fn transfer_body<R: BufRead>(
+    input: &mut R,
+    length: Option<&str>,
+    encoding: Option<&str>,
+    limit: usize,
+    destination: &mut impl Write,
+) -> Result<()> {
     if let Some(length) = length {
         ensure!(encoding.is_none(), "conflicting framing");
         let n = length.parse::<usize>()?;
-        ensure!(n <= LIMIT, "oversized request");
-        let mut body = vec![0; n];
-        input.read_exact(&mut body)?;
-        return Ok(body);
+        ensure!(n <= limit, "oversized request");
+        ensure!(io::copy(&mut input.take(n as u64), destination)? == n as u64, "incomplete body");
+        return Ok(());
     }
     ensure!(
         encoding.is_some_and(|v| v.eq_ignore_ascii_case("chunked")),
         "missing body length"
     );
-    let mut body = Vec::new();
-    let mut remaining = LIMIT * 2;
+    let mut written = 0;
+    let mut remaining = limit * 2;
     loop {
         let header = line(input, remaining.min(96))?;
         remaining -= header.len();
         let n = usize::from_str_radix(std::str::from_utf8(&header[..header.len() - 2])?, 16)?;
-        ensure!(n <= LIMIT - body.len(), "oversized request");
+        ensure!(n <= limit - written, "oversized request");
         if n == 0 {
             ensure!(line(input, 2)? == b"\r\n", "unexpected trailers");
-            return Ok(body);
+            return Ok(());
         }
-        let start = body.len();
-        body.resize(start + n, 0);
-        input.read_exact(&mut body[start..])?;
+        ensure!(io::copy(&mut input.take(n as u64), destination)? == n as u64, "incomplete chunk");
+        written += n;
         ensure!(line(input, 2)? == b"\r\n", "invalid chunk");
     }
 }
@@ -303,6 +322,13 @@ fn handle<R: BufRead>(
             .transpose()?
             .map(str::trim))
     };
+    let upload_cover = req.method == Some("POST") && req.path == Some("/api/covers/upload");
+    let cover_limit = crate::app_catalog::cover_upload::MAX_REQUEST;
+    let discard_cover_body = |input: &mut R| -> Result<()> {
+        // Drain valid framing before closing a rejected Windows TLS connection.
+        // The bounded discard does not retain unauthorized payloads in memory.
+        transfer_body(input, field("Content-Length")?, field("Transfer-Encoding")?, cover_limit, &mut io::sink())
+    };
     let save_app = req.method == Some("POST") && req.path == Some("/api/apps");
     let save_config = req.method == Some("POST") && req.path == Some("/api/config");
     let restart_route = req.method == Some("POST") && req.path == Some("/api/restart");
@@ -321,6 +347,9 @@ fn handle<R: BufRead>(
     });
     let state = host.identity.state()?;
     if !authenticated(field("Authorization")?.unwrap_or(""), &state) {
+        if upload_cover {
+            let _ = discard_cover_body(r);
+        }
         return Ok((401, json!({"status":false})).into());
     }
     let origins_allowed = || -> Result<bool> {
@@ -384,6 +413,34 @@ fn handle<R: BufRead>(
             Some("/api/clients/list") => (200, crate::paired_clients::list(&state)?),
             _ => (404, json!({"status":false})),
         }.into());
+    }
+    if upload_cover {
+        if let Some(rejection) = mutation_rejection()? {
+            let _ = discard_cover_body(r);
+            return Ok(rejection);
+        }
+        let result = (|| -> Result<Value> {
+            let body = read_body_limited(
+                r,
+                field("Content-Length")?,
+                field("Transfer-Encoding")?,
+                cover_limit,
+            )?;
+            ensure!(
+                field("Content-Type")?
+                    .and_then(|value| value.split(';').next())
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")),
+                "expected application/json"
+            );
+            let data = serde_json::from_slice(&body).context("Invalid cover request")?;
+            let path = host.catalog.upload_cover(&data)?;
+            Ok(json!({"status":true,"path":path}))
+        })();
+        let (status, value) = match result {
+            Ok(value) => (200, value),
+            Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
+        };
+        return Ok(Response(status, Body::Json { value, deny_frames: true }));
     }
     let close_app = req.method == Some("POST") && req.path == Some("/api/apps/close");
     let delete_app = req

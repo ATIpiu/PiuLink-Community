@@ -16,6 +16,8 @@ use std::{
 pub mod changes;
 #[path = "app_catalog/artwork.rs"]
 mod artwork;
+#[path = "app_catalog/cover_upload.rs"]
+pub(crate) mod cover_upload;
 
 use artwork::{stream_image, BOX_IMAGE};
 const DEFAULT_APPS: &[u8] = include_bytes!("../assets/apps.json");
@@ -263,6 +265,11 @@ impl Catalog {
     pub fn cover(&self, index: &str) -> Result<Option<Arc<[u8]>>> {
         let profile = self.path.parent().context("missing application profile")?;
         artwork::cover(&fs::read(&self.path)?, index, profile, &self.engine)
+    }
+
+    pub fn upload_cover(&self, data: &Value) -> Result<PathBuf> {
+        let profile = self.path.parent().context("missing application profile")?;
+        cover_upload::upload(profile, data)
     }
 }
 

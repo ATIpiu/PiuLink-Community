@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::{fs, path::Path, sync::Arc};
 
 pub const BOX_IMAGE: &[u8] = include_bytes!("../../assets/box.png");
+pub(super) const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 pub fn stream_image(path: &str, profile: &Path, engine: &Path) -> (Arc<[u8]>, bool) {
     match image(path, profile, engine) {
@@ -83,5 +84,5 @@ fn image(path: &str, profile: &Path, engine: &Path) -> Option<Arc<[u8]>> {
 
 fn read_image(path: &Path) -> Option<Arc<[u8]>> {
     let data = fs::read(path).ok()?;
-    data.starts_with(b"\x89PNG\r\n\x1a\n").then(|| data.into())
+    data.starts_with(PNG_SIGNATURE).then(|| data.into())
 }
