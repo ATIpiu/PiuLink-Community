@@ -21,16 +21,18 @@ and automation. See the [Windows CLI guide](../../docs/CLI.md) for usage and exa
   the Qt engine's native stream window, so a successful Qt PIN pairing is immediately usable for
   application launch. `PiuLink.Native.dll` remains packaged for the embedded-stream compatibility
   path while the Qt engine is the active end-to-end engine.
-- The Windows Qt engine uses the Rust core for video packet assembly, audio/video repair,
-  RTSP parsing, decoder frame tracking and recovery, decoded-frame scheduling, audio device
-  recovery timing, SDL audio queue control, and libsoundio channel and buffering policy.
+- The Windows Qt engine uses the Rust core for connection startup and rollback, RTSP parsing,
+  video packet assembly, audio/video repair, decoder frame tracking and recovery, decoded-frame
+  scheduling, audio device recovery timing, SDL audio queue control, and libsoundio channel and
+  buffering policy.
   The Windows migration also covers the remaining session, media and input logic and the
   embedded compatibility engine. WPF and Qt provide the Windows interface. FFmpeg and
   Direct3D provide the codec and graphics APIs.
   [Frame pacing verification](engine/audit/frame-pacer/README.md) ·
   [Decoder state verification](engine/audit/decoder-state/README.md) ·
   [Audio playback verification](engine/audit/audio-playback/README.md) ·
-  [libsoundio verification](engine/audit/soundio-playback/README.md)
+  [libsoundio verification](engine/audit/soundio-playback/README.md) ·
+  [Connection lifecycle verification](engine/audit/connection-lifecycle/README.md)
 
 The source remains GPL-3.0-only because it incorporates Moonlight components. Corresponding license
 and notice files are installed beside the native library.

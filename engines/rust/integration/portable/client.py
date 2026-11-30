@@ -137,6 +137,19 @@ def video_payload(text, platform):
     return '#include "piulink_frame_header.h"\n' + text
 
 
+def connection(text):
+    text = once(text, "// Stop the connection by undoing", '#include "piulink_connection.inc"\n\n// Stop the connection by undoing')
+    start = text.index("    if (stage == STAGE_INPUT_STREAM_START)")
+    end = text.index("    LC_ASSERT(stage == STAGE_NONE);", start)
+    text = text[:start] + "    pl_client_connection_unwind(&stage, plStopNativeStage);\n" + text[end:]
+    start = text.index('    Limelog("Initializing platform...");')
+    end = text.index("\nCleanup:", start)
+    # An earlier validation can jump directly to Cleanup, so keep this a C struct.
+    return text[:start] + """    NativeConnectionContext context = { serverInfo, renderContext, audioContext, drFlags, arFlags };
+    err = pl_client_connection_start(&stage, &plConnectionOps, &context);
+""" + text[end:]
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
@@ -144,6 +157,10 @@ def integrate(src, platform):
     # This fork marks duplicate RTSP fields and compares names case-insensitively.
     if platform != "harmony":
         replacements["RtspParser.c"] = parser
+    if platform == "windows":
+        replacements["Connection.c"] = connection
+        shutil.copy2(here / "client_connection.inc", src / "piulink_connection.inc")
+        shutil.copy2(here / "piulink_client_connection.h", src)
     updates = []
     for name, transform in replacements.items():
         path = src / name

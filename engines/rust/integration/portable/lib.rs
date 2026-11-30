@@ -15,6 +15,8 @@ mod frame;
 #[cfg(any(target_os = "windows", test))]
 mod client_audio;
 #[cfg(any(target_os = "windows", test))]
+mod client_connection;
+#[cfg(any(target_os = "windows", test))]
 mod client_decoder;
 #[cfg(any(target_os = "windows", test))]
 mod client_pacer;

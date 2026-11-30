@@ -24,6 +24,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_decoder_observe /EXPORT:pl_client_decoder_decoded
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_begin /EXPORT:pl_client_audio_sdl_submit
         QMAKE_LFLAGS += /EXPORT:pl_client_soundio_score /EXPORT:pl_client_soundio_write
+        QMAKE_LFLAGS += /EXPORT:pl_client_connection_start /EXPORT:pl_client_connection_unwind
         LIBS += "$$rustlib" ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib
     } else {
         rustlib = $$PIULINK_STAGE/target/release/libpiulink_stream_core.a
