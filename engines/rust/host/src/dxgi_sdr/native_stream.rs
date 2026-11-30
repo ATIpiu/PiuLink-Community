@@ -14,9 +14,74 @@ use std::{
     time::Instant,
 };
 use windows::Win32::Graphics::{
+    Direct3D::D3D_DRIVER_TYPE_HARDWARE,
     Direct3D11::*,
     Dxgi::{Common::*, CreateDXGIFactory1, IDXGIFactory1},
 };
+
+// DESCRIBE precedes codec negotiation. Check for a working native RFI path
+// on the default capture adapter; each live encoder checks its own codec caps.
+pub fn probe_invalidation() -> Result<()> {
+    let mut device = None;
+    let mut surface = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            Default::default(),
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )?;
+        device
+            .context("missing default D3D11 device")?
+            .CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: 320,
+                    Height: 240,
+                    ArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut surface),
+            )?;
+    }
+    let mut encoder = Encoder::open(
+        &surface.context("missing probe texture")?,
+        &Settings {
+            codec: 0,
+            width: 320,
+            height: 240,
+            numerator: 30,
+            denominator: 1,
+            kbps: 3000,
+            refs: 0,
+            color: Colorspace::from_client(2, 0, false).codec(),
+        },
+    )?;
+    ensure!(
+        encoder.supports_invalidation(),
+        "reference invalidation unsupported"
+    );
+    ensure!(encoder.encode(1, true)?.1, "missing probe IDR");
+    ensure!(!encoder.encode(2, false)?.1, "missing probe inter picture");
+    ensure!(
+        encoder.invalidate(2, 2) == Some(true),
+        "driver declined reference invalidation"
+    );
+    encoder.encode(3, false)?;
+    Ok(())
+}
 
 pub fn stream(args: &[String]) -> Result<()> {
     let adaptive = args.last().is_some_and(|s| s == "--adaptive");
@@ -121,13 +186,22 @@ pub fn stream(args: &[String]) -> Result<()> {
     });
     let mut stdout = std::io::stdout().lock();
     let epoch = Instant::now();
-    let mut frame = 0u64;
+    let mut frame = 1u64;
     converter.render(first, slice)?;
     loop {
-        let mut idr = frame == 0;
+        let mut idr = frame == 1;
+        let mut recovered = false;
         for cmd in commands.try_iter() {
             if cmd == "idr" {
                 idr = true;
+            } else if let Some(range) = cmd.strip_prefix("invalidate ") {
+                let parsed = range
+                    .split_once(' ')
+                    .and_then(|(f, l)| Some((f.parse().ok()?, l.parse().ok()?)));
+                match parsed.and_then(|(f, l)| encoder.invalidate(f, l)) {
+                    Some(changed) => recovered |= changed,
+                    None => idr = true,
+                }
             } else if matches!(cmd.as_str(), "adaptive 0" | "adaptive 1") {
                 let enabled = cmd == "adaptive 1";
                 let change = if enabled {
@@ -157,10 +231,17 @@ pub fn stream(args: &[String]) -> Result<()> {
             eprintln!("PLAUTORATE {target}");
         }
         eprintln!(
-            "PLFRAME {} {} {} 1/1000000",
+            "PLFRAME {} {} {} 1/1000000 {}",
             data.len(),
-            if key { "K" } else { "N" },
-            pts
+            if key {
+                "K"
+            } else if recovered {
+                "R"
+            } else {
+                "N"
+            },
+            pts,
+            frame
         );
         stdout.write_all(&data)?;
         stdout.flush()?;

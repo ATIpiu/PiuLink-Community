@@ -6,7 +6,7 @@
 
 对 Community 的 `apps/stream-engine/upstream.json` 固定的 Sunshine `14ffa6fdaa53f7b51512be2b3d24f3939695403c` 应用 18 个项目补丁，并在固定的 Simple-Web-Server 子模块上应用 2 个依赖补丁。该配方标记为 `2026.516.143833-piulink.20`。此前实际安装的套件 0.2.182 中的清单标记为 `piulink.21-device-access`，记录的 Rust 修订为 `f27fe66`。其额外二进制改动与该配方之间尚待逐项核对。
 
-已找回 `.21-device-access` Windows 最终链接产物和构建脚本。其 EXE 与原套件的 SHA-256 均为 `087d47de1038e37c8c730ed459dfe7d076e2058b1d702b80f1ab7343aef82a30`，配套 Rust DLL 为 `228054e8f51aa75b569548787838073c2b4b54168eabfe8b111f43e471d96d32`。最终链接替换了设备访问相关的 `nvhttp.cpp` 和 `confighttp.cpp` 对象，其他对象沿用前序构建。二十三组差分共 1,234 项，1,189 项一致；另有 3 项普通音质声道映射和 42 项鼠标在显示器边缘的落点按验证结果修正。原行为来自该本地构建所留的源码或随套件交付的 DLL。分块布局和发包节奏比较直接调用原套件 DLL。下面的 1,250 个函数仍是公开 .20 源码清单的口径。
+已找回 `.21-device-access` Windows 最终链接产物和构建脚本。其 EXE 与原套件的 SHA-256 均为 `087d47de1038e37c8c730ed459dfe7d076e2058b1d702b80f1ab7343aef82a30`，配套 Rust DLL 为 `228054e8f51aa75b569548787838073c2b4b54168eabfe8b111f43e471d96d32`。最终链接替换了设备访问相关的 `nvhttp.cpp` 和 `confighttp.cpp` 对象，其他对象沿用前序构建。二十四组差分共 1,282 项，1,237 项一致；另有 3 项普通音质声道映射和 42 项鼠标在显示器边缘的落点按验证结果修正。原行为来自该本地构建所留的源码或随套件交付的 DLL。分块布局和发包节奏比较直接调用原套件 DLL。下面的 1,250 个函数仍是公开 .20 源码清单的口径。
 
 | 核对项 | 已盘点 | 当前证据 |
 | --- | ---: | --- |
@@ -21,6 +21,7 @@
 
 | 比较边界 | 回放结果 | 复现入口 |
 | --- | ---: | --- |
+| NVENC 参考帧作废、重复请求和驱动失败重试 | 原 .21 DLL 录制的 48 条轨迹全部匹配，另测 9 组真实显卡编码和删帧解码 | [reference_loss.py](native-nvenc/reference_loss.py) |
 | NVENC 按帧大小、QP 和关键帧标记自动调整码率 | 三种编码各 1,080 帧，三条轨迹的每帧决策和有效码率均与原 .21 DLL 一致 | [adaptive_trace.py](native-nvenc/adaptive_trace.py) |
 | D3D11 NVENC 原地调码率与驱动拒绝后的恢复 | 24/24，原 C++ 请求与本机真实 NVENC 驱动对照 | [native-nvenc](native-nvenc/README.md) |
 | 会话内视频码率与内容自适应请求、拒绝 | 46/46，与原 .21 修改版控制回调比对 | [bitrate](bitrate/README.md) |

@@ -1,4 +1,6 @@
 mod live_rate;
+mod reference_frames;
+pub use reference_frames::invalidate_references;
 pub use live_rate::RateChange;
 
 /// Streaming encoder policy. The caller acknowledges only successful encoder changes.

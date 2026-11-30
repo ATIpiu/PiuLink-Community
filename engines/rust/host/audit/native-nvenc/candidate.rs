@@ -126,13 +126,20 @@ fn main() -> Result<()> {
         numerator: 60,
         denominator: 1,
         kbps: initial.parse()?,
-        refs: 1,
+        refs: if target == "invalidate" {
+            fail.parse()?
+        } else {
+            1
+        },
         color: colorspace::Colorspace::from_client(2, 0, false).codec(),
     };
     let texture = texture.context("NV12 QA texture")?;
     let mut enc = nvenc::Encoder::open(&texture, &settings)?;
     if target == "trace" {
         return trace(&mut enc, &texture, &mut pixels);
+    }
+    if target == "invalidate" {
+        return reference_loss(&mut enc, &texture, &mut pixels, settings.refs);
     }
     ensure!(enc.encode(0, true)?.1, "missing opening IDR");
     for (frame, (kbps, reject)) in [(target.parse()?, fail == "1"), (6000, false)]
@@ -143,6 +150,61 @@ fn main() -> Result<()> {
         let (au, idr, _) = enc.encode(frame as u64 + 1, false)?;
         ensure!(!au.is_empty(), "missing picture after rate request");
         println!("{} {} {} {}", u8::from(ok), bps, vbv, u8::from(ok && idr));
+    }
+    Ok(())
+}
+
+// Omit pictures 9 and 10 at the receiver. The complete and impaired decodes
+// must converge on the very first picture after the invalidation request.
+fn reference_loss(
+    enc: &mut nvenc::Encoder,
+    texture: &ID3D11Texture2D,
+    pixels: &mut [u8],
+    refs: u32,
+) -> Result<()> {
+    use std::io::Write;
+    let context = unsafe { texture.GetDevice()?.GetImmediateContext()? };
+    let mut output = std::io::stdout().lock();
+    for frame in 1..=22u64 {
+        for (offset, pixel) in pixels[..320 * 240].iter_mut().enumerate() {
+            let (x, y) = (offset % 320, offset / 320);
+            let offset = (frame as usize * 9 + y / 12) % 320;
+            *pixel = if (x + 320 - offset) % 320 < 56 {
+                200
+            } else {
+                32 + ((x / 9 + y / 7) % 64) as u8
+            };
+        }
+        unsafe { context.UpdateSubresource(texture, 0, None, pixels.as_ptr().cast(), 320, 0) };
+        let mut force_key = frame == 1;
+        let mut recovery = false;
+        if frame == 11 {
+            match enc.invalidate(9, 10) {
+                Some(true) => {
+                    recovery = true;
+                    ensure!(
+                        enc.invalidate(9, 10) == Some(false),
+                        "duplicate recovery resubmitted"
+                    );
+                }
+                None => force_key = true,
+                Some(false) => anyhow::bail!("new loss reported as duplicate"),
+            }
+            ensure!(
+                recovery == (refs != 1 && enc.supports_invalidation()),
+                "unexpected driver response"
+            );
+        }
+        if frame == 18 {
+            ensure!(enc.invalidate(3, 17).is_none(), "expired range accepted");
+            ensure!(enc.invalidate(17, 20).is_none(), "future range accepted");
+            force_key = true;
+        }
+        let (au, key, _) = enc.encode(frame, force_key)?;
+        ensure!(!force_key || key, "missing fallback IDR");
+        output.write_all(&(au.len() as u32).to_le_bytes())?;
+        output.write_all(&[key as u8, recovery as u8])?;
+        output.write_all(&au)?;
     }
     Ok(())
 }

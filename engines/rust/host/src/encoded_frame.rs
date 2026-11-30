@@ -6,6 +6,8 @@ use std::time::Duration;
 pub struct EncodedFrame {
     pub data: Vec<u8>,
     pub key: bool,
+    pub recovered: bool,
+    pub native_index: Option<u64>,
     pub skipped_before: u32,
     pub pts: Option<Duration>,
     pub rate_ack: Option<(RateRequest, u32)>,
@@ -80,12 +82,13 @@ impl EncodedFrame {
                 }
                 _ => anyhow::bail!("incomplete encoder timestamp"),
             };
+            let native_index = fields.next().map(str::parse::<u64>).transpose()?;
             ensure!(fields.next().is_none(), "unexpected encoder metadata");
             let size: usize = size.parse()?;
             ensure!(size != 0, "empty encoder packet");
             let key = match flag {
                 "K" => true,
-                "N" => false,
+                "N" | "R" => false,
                 _ => anyhow::bail!("unknown encoded packet flag"),
             };
             if size > max {
@@ -103,6 +106,8 @@ impl EncodedFrame {
             return Ok(Some(Self {
                 data,
                 key,
+                recovered: flag == "R",
+                native_index,
                 skipped_before: skipped,
                 rate_ack,
                 target_update,
@@ -115,6 +120,23 @@ impl EncodedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn associates_invalidation_with_its_exact_native_picture() {
+        let mut meta = &b"PLFRAME 1 R 12 1/1000000 20\nPLFRAME 2 R 13 1/1000000 21\nPLFRAME 1 N 14 1/1000000 22\n"[..];
+        let mut bytes = &b"abcd"[..];
+        let repaired = EncodedFrame::read(&mut meta, &mut bytes, 1)
+            .unwrap()
+            .unwrap();
+        assert!(repaired.recovered && !repaired.key);
+        assert_eq!(repaired.native_index, Some(20));
+        let next = EncodedFrame::read(&mut meta, &mut bytes, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.skipped_before, 1);
+        assert_eq!(next.native_index, Some(22));
+        assert!(!next.recovered);
+    }
+
     #[test]
     fn reports_only_confirmed_adaptive_targets_with_the_next_delivered_frame() {
         let mut meta = &b"PLADAPT 1 2 13000\nPLFRAME 4 K\nPLAUTORATE 7800\nPLFRAME 1 N\nPLADAPT 0 0 7800\nPLFRAME 1 N\nPLADAPT 0 1 13000\nPLFRAME 1 K\n"[..];

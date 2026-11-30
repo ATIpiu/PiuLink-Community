@@ -102,26 +102,14 @@ pub unsafe extern "C" fn pl_nv_invalidate(
     prev_end: &mut u64,
     pending: &mut bool,
 ) -> bool {
-    if first > last {
-        return false;
-    }
-    if first >= *prev_start && last <= *prev_end {
-        return true;
-    }
-    let Some(span) = encoded.checked_sub(first) else {
+    let mut previous = (*prev_start, *prev_end);
+    let Some(changed) = piulink_stream_rate::invalidate_references(
+        first, last, encoded, dpb, &mut previous, |i| call(encoder, i) == 0,
+    ) else {
         return false;
     };
-    if dpb <= 1 || span >= u64::from(dpb - 1) {
-        return false;
-    }
-    for i in first..=encoded {
-        if call(encoder, i) != 0 {
-            return false;
-        }
-    }
-    *prev_start = first;
-    *prev_end = encoded;
-    *pending = true;
+    (*prev_start, *prev_end) = previous;
+    *pending |= changed;
     true
 }
 #[cfg(test)]

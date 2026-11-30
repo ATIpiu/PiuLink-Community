@@ -251,6 +251,7 @@ impl Drop for DesktopWorker {
 
 struct Capture {
     child: Child,
+    last_sent: Option<crate::video_control::SentPictures>,
     rate_request: Option<(RateRequest, Instant, mpsc::Sender<Result<bool>>)>,
     _desktop: Option<DesktopWorker>,
     source: DesktopSource,
@@ -266,6 +267,11 @@ impl Drop for Capture {
     }
 }
 impl Capture {
+    fn sent(&mut self, frame: &EncodedFrame, next_wire: u32) {
+        self.last_sent = frame.native_index.map(|index| {
+            crate::video_control::SentPictures::record(self.last_sent, next_wire - 1, index)
+        });
+    }
     fn native_rate(&self) -> bool {
         matches!(self.source, DesktopSource::Native { .. })
     }
@@ -646,6 +652,7 @@ impl Capture {
         });
         Ok(Self {
             child,
+            last_sent: None,
             rate_request: None,
             _desktop: desktop,
             source: source.to_owned(),
@@ -675,8 +682,39 @@ struct Sender {
 struct Refresh {
     pending: Option<Capture>,
     attempted: Option<Instant>,
+    range: Option<(i64, i64)>,
+    last_invalidation: Option<u32>,
 }
 impl Refresh {
+    fn invalidate(&mut self, first: i64, last: i64) {
+        self.range = Some(match self.range {
+            Some((a, b)) if a <= b && first <= last => (a.min(first), b.max(last)),
+            Some(_) => (1, 0),
+            None => (first, last),
+        });
+    }
+
+    fn apply_range(&mut self, mode: Mode, active: &mut Capture) {
+        let Some((first, last)) = self.range else {
+            return;
+        };
+        if active.native_rate()
+            && active.last_sent.is_some()
+            && self.last_invalidation == active.last_sent.map(|p| p.wire)
+        {
+            return;
+        }
+        self.range = None;
+        if let Some((f, l)) = active.last_sent.and_then(|p| p.encoder_range(first, last)) {
+            if let Some(pipe) = active.child.stdin.as_mut() {
+                if writeln!(pipe, "invalidate {f} {l}").is_ok() {
+                    self.last_invalidation = active.last_sent.map(|p| p.wire);
+                    return;
+                }
+            }
+        }
+        self.client_request(mode, active);
+    }
     fn client_request(&mut self, mode: Mode, active: &mut Capture) {
         if !matches!(active.source, DesktopSource::Native { .. }) {
             self.request(mode, active);
@@ -751,7 +789,7 @@ impl Sender {
                 au.len(),
                 capacity as u32,
                 idr,
-                false,
+                frame.recovered,
                 captured.map_or(0, |t| t.elapsed().as_micros().min(i64::MAX as u128) as i64)
             ),
             "invalid header"
@@ -961,7 +999,10 @@ pub fn stream(
                                 rates.receive(operation, value, peer, key)?;
                             }
                         }
-                        Some(VideoRequest::Keyframe | VideoRequest::Invalidate { .. }) => {
+                        Some(VideoRequest::Invalidate { first, last }) => {
+                            refresh.invalidate(first, last)
+                        }
+                        Some(VideoRequest::Keyframe) => {
                             if let Some(active) = &mut capture {
                                 refresh.client_request(mode, active);
                             }
@@ -1033,6 +1074,7 @@ pub fn stream(
                     let keyframe = next.first.take().context("missing switch keyframe")?;
                     let captured = next.presentation_time(keyframe.pts);
                     sender.send(&video, addr, &keyframe, captured, next_mode)?;
+                    next.sent(&keyframe, sender.frame);
                     if let Some(kbps) = keyframe.target_update {
                         rates.reply(1, kbps, enet.peer_mut(peer_id.unwrap()), key)?;
                     }
@@ -1057,6 +1099,7 @@ pub fn stream(
                 refresh.request(mode, capture);
             }
             refresh.poll(capture);
+            refresh.apply_range(mode, capture);
             match capture
                 .first
                 .take()
@@ -1065,6 +1108,7 @@ pub fn stream(
                 Ok(frame) => {
                     let captured = capture.presentation_time(frame.pts);
                     sender.send(&video, addr, &frame, captured, mode)?;
+                    capture.sent(&frame, sender.frame);
                     if let Some(ack) = frame.rate_ack {
                         if capture.rate_request.is_some() {
                             capture.rate_applied(ack, &mut mode)?;

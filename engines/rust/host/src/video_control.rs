@@ -1,3 +1,54 @@
+// A replacement encoder restarts its timestamps, while RTP frame numbers
+// continue for the lifetime of the stream.
+#[derive(Clone, Copy, Debug)]
+pub struct SentPictures {
+    first_wire: u32,
+    pub wire: u32,
+    local: u64,
+}
+
+impl SentPictures {
+    pub fn record(previous: Option<Self>, wire: u32, local: u64) -> Self {
+        let first_wire = previous
+            .filter(|p| {
+                wire > p.wire && local.checked_sub(p.local) == Some(u64::from(wire - p.wire))
+            })
+            .map_or(wire, |p| p.first_wire);
+        Self {
+            first_wire,
+            wire,
+            local,
+        }
+    }
+    pub fn encoder_range(self, first: i64, last: i64) -> Option<(u64, u64)> {
+        let (first, last) = (u32::try_from(first).ok()?, u32::try_from(last).ok()?);
+        if first < self.first_wire || first > last || last > self.wire {
+            return None;
+        }
+        Some((
+            self.local - u64::from(self.wire - first),
+            self.local - u64::from(self.wire - last),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lost_ranges_cannot_cross_encoder_generations_or_unsent_pictures() {
+        let first = SentPictures::record(None, 101, 4);
+        let current = SentPictures::record(Some(first), 105, 8);
+        assert_eq!(current.encoder_range(101, 104), Some((4, 7)));
+        for (f, l) in [(-1, 104), (100, 103), (105, 104), (105, 106)] {
+            assert_eq!(current.encoder_range(f, l), None);
+        }
+        let next = SentPictures::record(Some(current), 106, 10);
+        assert_eq!(next.encoder_range(105, 106), None);
+        assert_eq!(next.encoder_range(106, 106), Some((10, 10)));
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VideoRequest {
     Keyframe,

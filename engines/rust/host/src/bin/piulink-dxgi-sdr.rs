@@ -16,6 +16,9 @@ mod white;
 mod native_stream;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["--probe-rfi"] {
+        return native_stream::probe_invalidation();
+    }
     if args.first().is_some_and(|s| s == "--nvenc") {
         return native_stream::stream(&args[1..]);
     }

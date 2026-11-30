@@ -36,6 +36,10 @@ pub struct Encoder {
     config: NV_ENC_CONFIG,
     version: NvencApiVersion,
     controller: Controller,
+    reference_buffer: u32,
+    last_picture: u64,
+    last_key: u64,
+    invalidated: (u64, u64),
     _texture: ID3D11Texture2D,
 }
 impl Drop for Encoder {
@@ -52,7 +56,7 @@ impl Drop for Encoder {
     }
 }
 
-fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings) {
+fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32) {
     let color = &settings.color;
     let primaries = NV_ENC_VUI_COLOR_PRIMARIES(color.primaries.into());
     let transfer = NV_ENC_VUI_TRANSFER_CHARACTERISTIC(color.transfer.into());
@@ -88,7 +92,7 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings) {
                 h.set_repeatSPSPPS(1);
                 h.set_outputAUD(1);
                 h.set_enableFillerDataInsertion(0);
-                h.maxNumRefFrames = settings.refs;
+                h.maxNumRefFrames = refs;
                 h.numRefL0 = NV_ENC_NUM_REF_FRAMES(1);
                 vui(&mut h.h264VUIParameters);
             }
@@ -99,7 +103,7 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings) {
                 h.set_repeatSPSPPS(1);
                 h.set_outputAUD(1);
                 h.set_enableFillerDataInsertion(0);
-                h.maxNumRefFramesInDPB = settings.refs;
+                h.maxNumRefFramesInDPB = refs;
                 h.numRefL0 = NV_ENC_NUM_REF_FRAMES(1);
                 vui(&mut h.hevcVUIParameters);
             }
@@ -108,7 +112,7 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings) {
                 a.idrPeriod = gop;
                 a.set_repeatSeqHdr(1);
                 a.set_enableBitstreamPadding(0);
-                a.maxNumRefFramesInDPB = settings.refs;
+                a.maxNumRefFramesInDPB = refs;
                 a.numFwdRefs = NV_ENC_NUM_REF_FRAMES(1);
                 a.colorPrimaries = primaries;
                 a.transferCharacteristics = transfer;
@@ -169,6 +173,10 @@ impl Encoder {
                 config: std::mem::zeroed(),
                 _texture: texture.clone(),
                 controller: Controller::new(s.kbps, s.numerator.div_ceil(s.denominator)),
+                reference_buffer: 0,
+                last_picture: 0,
+                last_key: 0,
+                invalidated: (0, 0),
             };
             let api = &encoder.api;
             let mut p: NV_ENC_PRESET_CONFIG = std::mem::zeroed();
@@ -179,7 +187,31 @@ impl Encoder {
                 "read low-latency preset",
             )?;
             encoder.config = p.presetCfg;
-            configure(&mut encoder.config, s);
+            let supported = |cap| {
+                let mut query: NV_ENC_CAPS_PARAM = std::mem::zeroed();
+                query.version = version.caps_param_ver();
+                query.capsToQuery = cap;
+                let mut value = 0;
+                api.nvEncGetEncodeCaps.is_some_and(|get| {
+                    get(session, codec, &mut query, &mut value) == NVENCSTATUS::SUCCESS
+                        && value != 0
+                })
+            };
+            let refs = if !supported(NV_ENC_CAPS::SUPPORT_MULTIPLE_REF_FRAMES) {
+                1
+            } else if s.refs != 0 {
+                s.refs
+            } else if s.codec == 2 {
+                8
+            } else {
+                5
+            };
+            if supported(NV_ENC_CAPS::SUPPORT_REF_PIC_INVALIDATION)
+                && api.nvEncInvalidateRefFrames.is_some()
+            {
+                encoder.reference_buffer = refs;
+            }
+            configure(&mut encoder.config, s, refs);
             let init = &mut encoder.init;
             init.version = version.initialize_params_ver();
             init.encodeGUID = codec;
@@ -253,6 +285,26 @@ impl Encoder {
         self.config.rcParams.averageBitRate / 1000
     }
 
+    pub fn supports_invalidation(&self) -> bool {
+        self.reference_buffer > 1
+    }
+
+    pub fn invalidate(&mut self, first: u64, last: u64) -> Option<bool> {
+        // Only timestamps from this encoder's current reference chain are valid.
+        if !self.supports_invalidation() || first <= self.last_key || last > self.last_picture {
+            return None;
+        }
+        let submit = self.api.nvEncInvalidateRefFrames?;
+        piulink_stream_rate::invalidate_references(
+            first,
+            last,
+            self.last_picture,
+            self.reference_buffer,
+            &mut self.invalidated,
+            |timestamp| unsafe { submit(self.session, timestamp) == NVENCSTATUS::SUCCESS },
+        )
+    }
+
     pub fn observe(&mut self, bytes: usize, qp: u32, idr: bool) -> Option<u32> {
         let target = self.controller.observe(bytes as u64, qp, idr)?;
         self.set_rate(RateChange::Adaptive(target))
@@ -317,9 +369,14 @@ impl Encoder {
             })();
             let unmapped =
                 (api.nvEncUnmapInputResource.unwrap())(self.session, mapped.mappedResource);
-            let frame = result?;
+            let encoded = result?;
             check(unmapped, "unmap NV12 texture")?;
-            Ok(frame)
+            self.last_picture = frame;
+            if encoded.1 {
+                self.last_key = frame;
+                self.invalidated = (0, 0);
+            }
+            Ok(encoded)
         }
     }
 }

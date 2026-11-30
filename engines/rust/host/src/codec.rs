@@ -48,13 +48,23 @@ pub fn capabilities() -> crate::codec_support::CodecSupport {
         hevc: if hevc_available() { 2 } else { 1 },
         av1: if av1_available() { 2 } else { 1 },
         yuv444: [false; 3],
-        invalidate: false,
+        invalidate: invalidation_available(),
     }
 }
 
 pub fn hevc_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| probe("libx265", &["-x265-params", "pools=1:frame-threads=1"]))
+}
+
+fn invalidation_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let Ok(path) = crate::media::encoder_path() else {
+            return false;
+        };
+        run_probe(Command::new(path.with_file_name("piulink-dxgi-sdr.exe")).arg("--probe-rfi"))
+    })
 }
 
 pub fn av1_available() -> bool {
@@ -68,22 +78,28 @@ fn probe(encoder: &str, options: &[&str]) -> bool {
     let Ok(path) = crate::media::encoder_path() else {
         return false;
     };
-    let Ok(mut probe) = Command::new(path)
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=320x240:rate=30",
-            "-frames:v",
-            "1",
-            "-c:v",
-            encoder,
-        ])
-        .args(options)
-        .args(["-f", "null", "-"])
+    run_probe(
+        Command::new(path)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=320x240:rate=30",
+                "-frames:v",
+                "1",
+                "-c:v",
+                encoder,
+            ])
+            .args(options)
+            .args(["-f", "null", "-"]),
+    )
+}
+
+fn run_probe(command: &mut Command) -> bool {
+    let Ok(mut probe) = command
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
