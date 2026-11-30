@@ -110,6 +110,16 @@ impl Bind {
         HostAddress::from(self.address).ip().is_loopback()
     }
 
+    pub fn upnp_ipv4(self) -> Option<Ipv4Addr> {
+        match HostAddress::from(self.address).ip() {
+            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast() => {
+                Some(ip)
+            }
+            IpAddr::V6(ip) if self.dual_stack && ip.is_unspecified() => Some(Ipv4Addr::UNSPECIFIED),
+            _ => None,
+        }
+    }
+
     pub fn tcp(self, port: u16) -> io::Result<TcpListener> {
         let mut address = self.address;
         address.set_port(port);
@@ -201,6 +211,24 @@ mod tests {
         .is_err());
         let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         assert_eq!(listener.accept().unwrap().1, client.local_addr().unwrap());
+    }
+
+    #[test]
+    fn upnp_only_uses_non_loopback_ipv4_listener_bindings() {
+        assert_eq!(
+            Bind::configured("").unwrap().upnp_ipv4(),
+            Some(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(
+            Bind::configured("address_family=both").unwrap().upnp_ipv4(),
+            Some(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(
+            Bind::development("192.0.2.2").unwrap().upnp_ipv4(),
+            Some(Ipv4Addr::new(192, 0, 2, 2))
+        );
+        assert_eq!(Bind::development("127.0.0.1").unwrap().upnp_ipv4(), None);
+        assert_eq!(Bind::development("2001:db8::2").unwrap().upnp_ipv4(), None);
     }
 
     #[test]

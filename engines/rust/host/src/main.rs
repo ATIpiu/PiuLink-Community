@@ -48,6 +48,9 @@ mod dual_stack_wire;
 mod media;
 mod network_send;
 mod traffic_qos;
+mod upnp_gateway;
+mod upnp_policy;
+mod upnp_worker;
 mod windows_timer;
 #[path = "../../integration/sunshine/udp.rs"]
 mod udp;
@@ -100,6 +103,7 @@ struct Host {
     port: u16,
     connections: AtomicUsize,
     gate: Option<admin::Gate>,
+    upnp: Option<upnp_worker::Worker>,
 }
 
 impl Host {
@@ -319,7 +323,13 @@ impl Host {
     }
 
     fn shutdown(&self) -> ! {
+        if let Some(upnp) = &self.upnp {
+            upnp.request_stop();
+        }
         self.sessions.shutdown();
+        if let Some(upnp) = &self.upnp {
+            upnp.stop();
+        }
         let status = if let Err(error) = audio_route::recover_on_start() {
             eprintln!("Audio restoration at service stop: {error}");
             1
@@ -435,25 +445,30 @@ fn main() -> Result<()> {
         Some(bind) => bind,
         None => catalog.configured_bind()?,
     };
+    let sessions = session::Sessions::new(
+        bind, port, catalog.stream_audio.then(|| catalog.sinks.clone()), catalog.input,
+    )?;
+    let http = bind.tcp(port)?;
+    let https = bind.tcp(port - 5)?;
+    let management = gated.then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1))).transpose()?;
+    let upnp = bind.upnp_ipv4().filter(|_| catalog.upnp && gated).and_then(|source| {
+        upnp_worker::Worker::start(source, port).map_err(|error| {
+            eprintln!("UPnP worker unavailable: {error}");
+        }).ok()
+    });
     let host = Arc::new(Host {
         identity,
-        sessions: session::Sessions::new(
-            bind, port, catalog.stream_audio.then(|| catalog.sinks.clone()), catalog.input,
-        )?,
+        sessions,
         catalog,
         enrollment: Enrollment::default(),
         name,
         port,
         connections: AtomicUsize::new(0),
         gate: gated.then(admin::Gate::default),
+        upnp,
     });
-    let http = bind.tcp(port)?;
-    let https = bind.tcp(port - 5)?;
-    if gated {
-        admin::start(
-            host.clone(),
-            TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1))?,
-        )?;
+    if let Some(management) = management {
+        admin::start(host.clone(), management)?;
     }
     let admin = host.clone();
     thread::spawn(move || {
@@ -492,5 +507,9 @@ fn main() -> Result<()> {
             managed.shutdown();
         })?;
     }
-    Ok(listen(host, http, false)?)
+    let result = listen(host.clone(), http, false);
+    if let Some(upnp) = &host.upnp {
+        upnp.stop();
+    }
+    Ok(result?)
 }

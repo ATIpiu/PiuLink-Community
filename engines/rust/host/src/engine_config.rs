@@ -143,11 +143,36 @@ mod tests {
         assert_eq!(options["dd_mode_remapping"], mapping);
         assert!(serialize(&json!({"encoder":"software\nport = 80"})).is_err());
     }
+
+    #[test]
+    fn upnp_requires_an_explicit_affirmative_option() {
+        for config in [
+            "",
+            "upnp=0",
+            "upnp=disabled",
+            "upnp=invalid1",
+            "upnp=0\nupnp=1",
+        ] {
+            assert!(!upnp_enabled(config));
+        }
+        for value in ["1", "true", "yes", "enable", "enabled", "on"] {
+            assert!(upnp_enabled(&format!("upnp = {value} # saved option")));
+        }
+    }
 }
 
 // Match bool_f for existing Sunshine profiles, including legacy values containing '1'.
 pub fn stream_audio(config: &str) -> bool {
     enabled(config, "stream_audio")
+}
+
+pub fn upnp_enabled(config: &str) -> bool {
+    option(config, "upnp").is_some_and(|value| {
+        matches!(
+            value.as_str(),
+            "1" | "true" | "yes" | "enable" | "enabled" | "on"
+        )
+    })
 }
 
 pub fn enabled(config: &str, key: &str) -> bool {
