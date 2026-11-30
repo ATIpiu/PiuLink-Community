@@ -64,12 +64,12 @@
     "mapSha256": "faddf10ff9584384094fa8e77dc4440cc83648797c89558da80891f34f5044a3"
   },
   "ios-client": {
-    "version": "0.1.8",
-    "tag": "ios-0.1.8",
-    "name": "PiuLink-iOS-0.1.8-arm64-unsigned.ipa",
-    "bytes": 7338926,
-    "sha256": "6c37217cb3cf788c246baab5376ec3fa9568fbe7809f77a76b8b9673c680834a",
-    "mapSha256": "f9af31e2e5ea7a5ca77e24bbbac7e636b8b5e563a7e8ee279e9a73483b1466f7"
+    "version": "0.1.9",
+    "tag": "ios-0.1.9",
+    "name": "PiuLink-iOS-0.1.9-arm64-unsigned.ipa",
+    "bytes": 7341559,
+    "sha256": "38a8c9ce97ac06c1b88a2ca24deacd4e80f87323fa33dcda1e2315b5c885d56f",
+    "mapSha256": "ed2d0d0cf8e625c8818459c4135dd443509e1960e5c6185d33536dd5a74cf427"
   },
   "linux-x64": {
     "version": "0.1.16",
