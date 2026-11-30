@@ -72,10 +72,11 @@ impl Sessions {
         base: u16,
         audio_sinks: Option<AudioSinks>,
         input: crate::input::Settings,
+        diagnostics: Diagnostics,
     ) -> Result<Self> {
         Ok(Self {
             registry: Mutex::default(),
-            diagnostics: Arc::default(),
+            diagnostics: Arc::new(diagnostics),
             rtsp: bind.tcp(base.checked_add(21).context("invalid RTSP port")?)?,
             base,
             audio_sinks,

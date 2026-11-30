@@ -25,6 +25,7 @@ mod encoder_policy;
 mod audio_sender;
 mod display;
 mod diagnostics;
+mod diagnostics_history;
 mod enrollment;
 mod engine_config;
 mod encoded_frame;
@@ -344,6 +345,7 @@ impl Host {
         } else {
             0
         };
+        self.sessions.diagnostics().flush(std::time::Duration::from_millis(500));
         std::process::exit(status);
     }
 
@@ -463,7 +465,11 @@ fn main() -> Result<()> {
         None => catalog.configured_bind()?,
     };
     let sessions = session::Sessions::new(
-        bind, port, catalog.stream_audio.then(|| catalog.sinks.clone()), catalog.input,
+        bind,
+        port,
+        catalog.stream_audio.then(|| catalog.sinks.clone()),
+        catalog.input,
+        diagnostics_history::open(&profile),
     )?;
     if audio_recovery.is_err() {
         sessions.diagnostics().record(diagnostics::Event::AudioRecoveryFailed);

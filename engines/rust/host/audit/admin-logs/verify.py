@@ -1,4 +1,4 @@
-"""Replay Windows Sunshine's log response over synthetic current-worker diagnostics."""
+"""Replay Windows Sunshine's log response over synthetic diagnostics."""
 import argparse
 import json
 import os
@@ -57,14 +57,16 @@ def main():
         "negotiation-ended": "rvns",
         "session-failed": "rvnpz",
         "bounded-window-full": "r" + "npfe" * 63 + "nfe",
+        "recovered-worker-history": "rvnpfe|rxn",
+        "rotated-worker-history": "rv" + "npfe" * 63 + "|rxnfe",
     }
     rows = []
     for name, events in cases.items():
         fixture = work / f"{name}.log"
         if name != "missing-log":
-            fixture.write_bytes("".join(
-                f"[+{i} ms] {messages[event]}\r\n" for i, event in enumerate(events)
-            ).encode())
+            lines = [f"[+{i} ms] {messages[event]}\r\n"
+                     for worker in events.split("|") for i, event in enumerate(worker)]
+            fixture.write_bytes("".join(lines[-256:]).encode())
         rows.append({"name": name, "args": [str(fixture), events]})
 
     write("inputs.jsonl", "".join(json.dumps(row) + "\n" for row in rows))
