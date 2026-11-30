@@ -22,4 +22,4 @@ fi
 install -m 0700 "$source/piulink-host" "$HOME/.local/bin/piulink-host"
 install -m 0644 "$source/piulink-host.service" "$units/piulink-host.service"
 systemctl --user daemon-reload
-echo 'PiuLink Host installed. Run piulink-host setup desktop|headless, then start piulink-host.service.'
+echo 'PiuLink Host installed. Run piulink-host setup desktop|niri|headless, then start piulink-host.service.'

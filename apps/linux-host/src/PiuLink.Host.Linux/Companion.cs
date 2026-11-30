@@ -111,7 +111,7 @@ internal sealed class Companion(HostState state)
             {
                 case "GET /v1/displays":
                 {
-                    var display = await X11Display.ReadAsync(token);
+                    var display = await LinuxDisplay.ReadAsync(token);
                     if (display is null) { await ReplyAsync(stream, 503, new { error = "display_unavailable" }, token); break; }
                     var mode = new { display.Width, display.Height };
                     await ReplyAsync(stream, 200, new
@@ -134,7 +134,7 @@ internal sealed class Companion(HostState state)
                 {
                     using var requestBody = await ReadBodyAsync(stream, headers, token);
                     var body = requestBody.RootElement;
-                    var display = await X11Display.ReadAsync(token);
+                    var display = await LinuxDisplay.ReadAsync(token);
                     var id = ReadString(body, "deviceId");
                     var requestId = ReadString(body, "requestId");
                     if (requestId is not null && !Guid.TryParseExact(requestId, "D", out _)) throw new InvalidDataException();

@@ -3,9 +3,18 @@
            Version="$(var.ClientVersion)" Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of PiuLink Client is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousClientInstallFolder" Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client"
+                      Name="InstallLocation" Type="raw" Bitness="always64" />
+    </Property>
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="CompanyFolder" Name="ATIPiu Labs">
         <Directory Id="INSTALLFOLDER" Name="PiuLink Client">
+          <Component Id="ClientInstallLocation" Guid="8D8401F8-FC14-4E5E-B21D-49203CEF425A">
+            <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client" Name="InstallLocation"
+                           Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+          </Component>
           <Files Include="$(var.PublishDir)\**" />
         </Directory>
       </Directory>

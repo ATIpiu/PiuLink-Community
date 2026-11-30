@@ -7,4 +7,4 @@ set_property(TARGET PiuLinkSuiteResume PROPERTY MSVC_RUNTIME_LIBRARY MultiThread
 target_include_directories(PiuLinkSuiteResume PRIVATE
     "${WIX_PACKAGES}/wixtoolset.bootstrapperapplicationapi/6.0.0/build/native/include"
     "${WIX_PACKAGES}/wixtoolset.wixstandardbootstrapperapplicationfunctionapi/6.0.0/lib/native/include")
-target_link_libraries(PiuLinkSuiteResume PRIVATE shell32 ole32 oleaut32 uuid comsuppw)
+target_link_libraries(PiuLinkSuiteResume PRIVATE advapi32 shell32 ole32 oleaut32 uuid comsuppw)

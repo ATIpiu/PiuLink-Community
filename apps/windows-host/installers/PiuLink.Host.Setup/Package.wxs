@@ -17,6 +17,11 @@
     <!-- Keep the Host and ShareTarget runtimes in the same cabinet so WiX can
          reuse identical file data while MSI tracks both installed paths. -->
     <MediaTemplate EmbedCab="yes" MaximumUncompressedMediaSize="1024" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousHostInstallFolder" Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host"
+                      Name="InstallLocation" Type="raw" Bitness="always64" />
+    </Property>
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
     <?if $(var.PublicPreview) = 1 ?>
     <Property Id="PIULINK_REGISTER_SHARE" Secure="yes" />
     <?endif?>
@@ -71,6 +76,10 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="CompanyFolder" Name="ATIPiu Labs">
         <Directory Id="INSTALLFOLDER" Name="PiuLink Host">
+          <Component Id="HostInstallLocation" Guid="1C8B6CFE-A211-409B-A5F0-B0766963ACED">
+            <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host" Name="InstallLocation"
+                           Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+          </Component>
           <Files Include="$(var.PublishDir)\**">
             <Exclude Files="$(var.PublishDir)\**\*.pdb" />
             <?if $(var.EmbeddedEngine) = 1 ?>

@@ -38,7 +38,7 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
         update check | update download [previous-installer]
         doctor | apps | clients | config | pin | peers | send <device-name-or-fingerprint> <file> [file ...]
         ssh-pending | ssh-approve <request-id> <ssh-key-fingerprint>
-        invite | invite-off | capture-index | serve
+        invite | invite-off | capture-output | capture-index | serve
         """);
     return 0;
 }
@@ -67,10 +67,12 @@ try
             invitations.Disable();
             Console.WriteLine("Registration stopped. The old invitation expires within 90 seconds.");
             break;
-        case ["capture-index"]:
-            var capture = await X11Display.ReadAsync(token)
-                ?? throw new IOException("No active X11 output matches the capture setting. Check xrandr --query and PIULINK_OUTPUT_INDEX.");
-            Console.WriteLine(capture.CaptureIndex);
+        case ["capture-index" or "capture-output"]:
+            var capture = await (args[0] == "capture-index" ? X11Display.ReadAsync(token) : LinuxDisplay.ReadAsync(token))
+                ?? throw new IOException(args[0] == "capture-output" && LinuxDisplay.IsNiri
+                    ? "No active niri output. Check NIRI_SOCKET and PIULINK_OUTPUT_NAME from the niri session."
+                    : "No active X11 output. Check xrandr --query and PIULINK_OUTPUT_INDEX.");
+            Console.WriteLine(capture.CaptureOutput);
             break;
         case ["serve"]:
             using (var identity = state.LoadCertificate()) { }
@@ -100,7 +102,7 @@ try
             }
             catch (Exception error) when (error is HttpRequestException or IOException or System.Security.Cryptography.CryptographicException)
             { webReady = false; }
-            var display = await X11Display.ReadAsync(token);
+            var display = await LinuxDisplay.ReadAsync(token);
             var uinput = WritableUinput();
             var headless = Environment.GetEnvironmentVariable("PIULINK_SESSION_MODE") == "headless";
             var inputBackend = headless
@@ -110,6 +112,7 @@ try
             {
                 host = Environment.MachineName, platform = "linux", engineReady = webReady, display,
                 encoder = Environment.GetEnvironmentVariable("PIULINK_ENCODER") ?? "auto",
+                captureBackend = LinuxDisplay.IsNiri ? "wlr" : "x11",
                 inputBackend, inputDeviceWritable = uinput,
                 ssh = new { username = Environment.UserName, port = state.SshPort },
                 network = state.NetworkStatus(), inbox = state.Inbox,
