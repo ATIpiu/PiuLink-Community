@@ -109,6 +109,7 @@ fn plan(input: &RenderColorInput) -> RenderColorPlan {
         return output;
     }
 
+    output.update_constants = 1;
     let Some(raw_matrix) = matrix_for(input.colorspace, full_range) else {
         return output;
     };
@@ -125,7 +126,6 @@ fn plan(input: &RenderColorInput) -> RenderColorPlan {
     } else {
         [16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0]
     };
-    output.update_constants = 1;
     output.matrix_valid = 1;
     output
 }

@@ -107,6 +107,22 @@ These color checks read the backbuffer before presentation. Desktop sampling
 could not verify the window that owned the sampled screen pixel, and the
 physical display's color response remains unverified.
 
+The .39 Windows receiver's Rust bitrate policy distinguishes idle desktop
+samples from slow decoding, rendering and network loss. The 45,000 kbps
+regression case with sustained decoder overload requests 10,000 kbps. The
+policy uses a different Host-confirmed rate when the encoder applies one.
+The renderer also retains the pinned diagnostic for an unknown color space.
+All 70 portable tests and all 13 RustAnything color cases passed.
+
+On Windows loopback, an existing pairing rendered encrypted HEVC 720p60 at
+60.4 FPS. Both stereo markers matched. A second run dropped eight successive
+video frames per second for a bounded interval at the sender. Automatic requests
+reduced the encoder target from 4,668 to 3,501 to 2,625 kbps, each confirmed by
+the Host. Playback recovered to 60.0 FPS after the drops ended. A heavier loss
+trial produced only one fresh loss window, so it did not meet the policy's
+threshold for a reduction. The 45 Mbps case still needs a test on the affected
+Windows receiver.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

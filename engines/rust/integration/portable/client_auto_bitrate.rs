@@ -6,6 +6,7 @@ const SAFE_FLOOR_KBPS: u32 = 8_000;
 const MAX_KBPS: u32 = 150_000;
 const PRESSURE_WINDOWS: usize = 3;
 const DOWNGRADE_COOLDOWN_MS: u64 = 5_000;
+const COMMAND_CONFIRMATION_MS: u64 = 8_000;
 const RECOVERY_WINDOWS: u32 = 15;
 const MAX_SAMPLE_GAP_MS: u64 = 2_500;
 const QUEUE_DELAY_WINDOWS: u32 = 3;
@@ -71,7 +72,7 @@ pub struct AutoBitrate {
     ceiling: u32,
     fps: u32,
     target: u32,
-    pending: Option<u32>,
+    pending: Option<(u32, u64)>,
     confirmed_startup: bool,
     pressure: VecDeque<bool>,
     queue_delay: QueueDelay,
@@ -156,34 +157,35 @@ impl AutoBitrate {
             self.confirmed_startup = true;
         }
 
-        if let Some(pending) = self.pending {
-            if acknowledged == pending {
-                self.target = pending;
-                self.pending = None;
-                self.last_change_ms = Some(now_ms);
-                self.pressure.clear();
-                self.healthy = 0;
-            } else {
-                // Do not stack commands while the Host is still applying one.
+        if let Some((requested, sent_ms)) = self.pending {
+            let waiting = acknowledged != requested && acknowledged == self.target;
+            if waiting && now_ms.saturating_sub(sent_ms) < COMMAND_CONFIRMATION_MS {
                 return 0;
             }
-        } else {
-            self.target = acknowledged;
+            // A changed acknowledgement is authoritative even when the encoder
+            // chose a different rate. A stale one must not freeze the policy.
+            self.pending = None;
+            self.last_change_ms = Some(now_ms);
+            self.pressure.clear();
+            self.healthy = 0;
         }
+        self.target = acknowledged;
 
         let frame_ms = 1000.0 / self.fps as f32;
-        let severe =
-            rendered_fps < self.fps as f32 * 0.35 || decode_ms + render_ms > frame_ms * 1.5;
-        let pressure = severe
-            || rendered_fps < self.fps as f32 * 0.88
-            || network_loss >= 2.0
-            || jitter_loss >= 2.0
-            || decode_ms + render_ms > frame_ms * 0.85;
+        let processing_ms = decode_ms + render_ms;
         // A static desktop may use only a fraction of its configured bitrate.
-        // Require meaningful video demand for delay-only cuts and recovery probes.
+        // A low render count alone is meaningful only with enough video demand.
         let carrying_video = received * 100 >= acknowledged * 55;
         let delayed = self.queue_delay.observe(rtt_ms, carrying_video);
         let queue_cut = self.queue_delay.should_reduce();
+        let transport_pressure = network_loss >= 2.0 || (delayed && carrying_video);
+        let emergency = processing_ms > frame_ms * 1.5
+            || (transport_pressure && rendered_fps < self.fps as f32 * 0.35);
+        let pressure = emergency
+            || (carrying_video && rendered_fps < self.fps as f32 * 0.88)
+            || network_loss >= 2.0
+            || jitter_loss >= 2.0
+            || processing_ms > frame_ms * 0.85;
         self.pressure.push_back(pressure);
         while self.pressure.len() > PRESSURE_WINDOWS {
             self.pressure.pop_front();
@@ -198,8 +200,7 @@ impl AutoBitrate {
                 return 0;
             }
             let floor = (self.initial / 2).clamp(MIN_KBPS, SAFE_FLOOR_KBPS);
-            let next = if severe {
-                // A collapsed renderer such as 1.2/60 FPS needs a decisive cut.
+            let next = if emergency {
                 (acknowledged / 4).min(10_000).max(floor.min(acknowledged))
             } else if queue_cut {
                 (acknowledged * 4 / 5).max(floor.min(acknowledged))
@@ -210,7 +211,7 @@ impl AutoBitrate {
                 if delayed {
                     self.queue_delay.rate_reduced = true;
                 }
-                self.pending = Some(next);
+                self.pending = Some((next, now_ms));
                 self.pressure.clear();
                 return next;
             }
@@ -229,7 +230,7 @@ impl AutoBitrate {
         {
             let next = (self.target + (self.target / 10).max(500)).min(self.ceiling);
             self.healthy = 0;
-            self.pending = Some(next);
+            self.pending = Some((next, now_ms));
             return next;
         }
         0
@@ -374,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_45mbps_session_downgrades_after_two_of_three_windows() {
+    fn collapsed_decoder_at_45mbps_gets_a_prompt_trial_at_10mbps() {
         let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
         assert_eq!(sample(&mut state, 0, 45000, 1.2, 0.0, 0.0, 40.0, 10.0), 0);
         let request = sample(&mut state, 1000, 45000, 1.2, 0.0, 0.0, 40.0, 10.0);
@@ -385,6 +386,52 @@ mod tests {
             0
         );
         assert_eq!(sample(&mut state, 3000, 10000, 58.0, 0.0, 0.0, 5.0, 3.0), 0);
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn low_render_rate_without_processing_or_transport_pressure_needs_demand() {
+        let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
+        for i in 0..4 {
+            assert_eq!(
+                state.observe(i * 1000, 45000, 300, 1.2, 0.0, 0.0, 2.0, 2.0, 20),
+                0
+            );
+        }
+        assert_eq!(sample(&mut state, 4000, 45000, 1.2, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 5000, 45000, 1.2, 0.0, 0.0, 2.0, 2.0), 33750);
+    }
+
+    #[test]
+    fn transport_evidence_allows_prompt_emergency_cut_from_45mbps() {
+        let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
+        assert_eq!(sample(&mut state, 0, 45000, 1.2, 5.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(
+            sample(&mut state, 1000, 45000, 1.2, 5.0, 0.0, 2.0, 2.0),
+            10000
+        );
+    }
+
+    #[test]
+    fn a_confirmed_encoder_rate_can_differ_from_the_request() {
+        let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
+        assert_eq!(sample(&mut state, 0, 45000, 1.2, 5.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 1000, 45000, 1.2, 5.0, 0.0, 2.0, 2.0), 10000);
+        assert_eq!(sample(&mut state, 2000, 12000, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(state.target, 12000);
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn a_stale_positive_acknowledgement_does_not_freeze_automatic_bitrate() {
+        let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
+        let mut observe = |time| sample(&mut state, time, 45000, 1.2, 5.0, 0.0, 2.0, 2.0);
+        assert_eq!(observe(0), 0);
+        assert_eq!(observe(1000), 10000);
+        for tick in 2..14 {
+            assert_eq!(observe(tick * 1000), 0);
+        }
+        assert_eq!(observe(14000), 10000);
     }
 
     #[test]
@@ -488,7 +535,7 @@ mod tests {
         assert_eq!(sample(&mut state, 5000, 10_000, 1.2, 0.0, 0.0, 2.0, 2.0), 0);
         assert_eq!(
             sample(&mut state, 6000, 10_000, 1.2, 0.0, 0.0, 2.0, 2.0),
-            5_000
+            7_500
         );
     }
 }
