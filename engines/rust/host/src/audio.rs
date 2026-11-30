@@ -4,7 +4,6 @@ use crate::{
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     ffi::c_void,
-    io::ErrorKind,
     net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -33,9 +32,7 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(
-        socket: UdpSocket,
-        peer: crate::listener::HostAddress,
-        ping: &[u8],
+        endpoint: crate::media_udp::Endpoint,
         key: &[u8; 16],
         key_id: u32,
         ms: u32,
@@ -45,14 +42,12 @@ impl Worker {
         qos: bool,
         deadline: crate::session_timeout::Deadline,
     ) -> Result<Self> {
-        let cookie: [u8; 16] = ping.try_into()?;
         let secret = Zeroizing::new(*key);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let handle = thread::Builder::new()
             .name("piulink-audio".into())
             .spawn(move || {
-                let mut msg = [0; 256];
                 let addr = loop {
                     if worker_stop.load(Ordering::Acquire) {
                         return Ok(());
@@ -60,30 +55,20 @@ impl Worker {
                     let Some(timeout) = endpoint_poll_timeout(deadline, Instant::now()) else {
                         bail!("audio endpoint timed out");
                     };
-                    socket.set_read_timeout(Some(timeout))?;
-                    match socket.recv_from(&mut msg) {
-                        Ok((size, addr)) => {
+                    match endpoint.wait(timeout)? {
+                        Some(addr) => {
                             ensure!(!deadline.expired(), "audio endpoint timed out");
-                            if size == 20
-                                && crate::listener::HostAddress::from(addr) == peer
-                                && msg[..16] == cookie
-                            {
-                                break addr;
-                            }
+                            break addr;
                         }
-                        Err(e)
-                            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                        {
-                            continue
-                        }
-                        Err(e) => return Err(e.into()),
+                        None => continue,
                     }
                 };
+                let socket = endpoint.socket();
                 let _flow = crate::traffic_qos::Flow::enable(
-                    &socket, addr, crate::traffic_qos::Traffic::Audio, qos,
+                    socket, addr, crate::traffic_qos::Traffic::Audio, qos,
                 );
                 transmit(
-                    &socket,
+                    socket,
                     addr,
                     &secret,
                     key_id,

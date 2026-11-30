@@ -59,6 +59,7 @@ mod listener;
 mod dual_stack_wire;
 mod mdns;
 mod media;
+mod media_udp;
 mod network_send;
 mod traffic_qos;
 mod upnp_gateway;

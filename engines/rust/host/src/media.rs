@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use rusty_enet::{Event, Host, HostSettings};
 use std::{
-    io::{self, BufReader, Write},
+    io::{BufReader, Write},
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -1074,13 +1074,12 @@ impl Sender {
 pub fn stream(
     client: crate::listener::HostAddress,
     local_ip: std::net::IpAddr,
-    audio: UdpSocket,
+    audio: crate::media_udp::Endpoint,
     mut audio_route: Option<crate::audio_route::Route>,
     key_id: u32,
     control: UdpSocket,
-    video: UdpSocket,
+    video: crate::media_udp::Endpoint,
     connect: u32,
-    ping: &[u8],
     key: &[u8; 16],
     mut mode: Mode,
     output: Option<&str>,
@@ -1094,7 +1093,7 @@ pub fn stream(
     diagnostics: &crate::diagnostics::Diagnostics,
     ping_timeout: Duration,
 ) -> Result<()> {
-    video.set_nonblocking(true)?;
+    let video_socket = video.socket();
     let mut enet = Host::new(
         ControlSocket::new(&control, client),
         HostSettings {
@@ -1215,24 +1214,14 @@ pub fn stream(
                 key,
             )?;
         }
-        let mut msg = [0u8; 256];
-        match video.recv_from(&mut msg) {
-            Ok((20, addr))
-                if crate::listener::HostAddress::from(addr) == client
-                    && &msg[..16] == ping
-                    && dest.is_none_or(|d| d == addr) =>
-            {
-                if dest.is_none() {
-                    _video_qos = crate::traffic_qos::Flow::enable(
-                        &video, addr, crate::traffic_qos::Traffic::Video, mode.video_qos,
-                    );
-                }
-                dest = Some(addr);
-                last = crate::session_timeout::Deadline::new(ping_timeout);
+        if let Some(addr) = video.poll()? {
+            if dest.is_none() {
+                _video_qos = crate::traffic_qos::Flow::enable(
+                    video_socket, addr, crate::traffic_qos::Traffic::Video, mode.video_qos,
+                );
             }
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
-            Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e.into()),
-            _ => {}
+            dest = Some(addr);
+            last = crate::session_timeout::Deadline::new(ping_timeout);
         }
         if let (Some(id), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
@@ -1248,8 +1237,6 @@ pub fn stream(
                 if let Some(route) = audio_route.take() {
                     sound = crate::audio::Worker::start(
                         audio_socket.take().context("missing audio socket")?,
-                        client,
-                        ping,
                         key,
                         key_id,
                         mode.audio_ms,
@@ -1284,7 +1271,7 @@ pub fn stream(
                         rates.hdr(next.hdr, enet.peer_mut(peer_id.unwrap()), key)?;
                         enet.flush();
                     }
-                    sender.send(&video, addr, &keyframe, captured, next_mode)?;
+                    sender.send(video_socket, addr, &keyframe, captured, next_mode)?;
                     next.sent(&keyframe, sender.frame);
                     if let Some(kbps) = keyframe.target_update {
                         rates.reply(1, kbps, enet.peer_mut(peer_id.unwrap()), key)?;
@@ -1322,7 +1309,7 @@ pub fn stream(
             {
                 Ok(frame) => {
                     let captured = capture.presentation_time(frame.pts);
-                    sender.send(&video, addr, &frame, captured, mode)?;
+                    sender.send(video_socket, addr, &frame, captured, mode)?;
                     capture.sent(&frame, sender.frame);
                     if let Some(ack) = frame.rate_ack {
                         if capture.rate_request.is_some() {

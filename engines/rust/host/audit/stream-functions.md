@@ -53,15 +53,15 @@
 | 898 `send_hdr_mode` | `RateControl::hdr`、`Capture::start_with_notice` | 部分核验 | 已确认头类型 `0x010e`、启用位和 13 个小端元数据字段的对应，且有原配对 HEVC/AV1 HDR 实播。字段极值、禁用和发送失败的直接差分仍需补齐。 |
 | 927 `send_piulink_ack` | `RateControl::reply` | 已核验 | 类型 `0x55a1`，8 字节小端操作和值，经受保护的通道发送。码率差分和实播验收见 [动态码率](bitrate/README.md)。 |
 | 938 `controlBroadcastThread` | `media.rs::stream`、`video_control.rs`、`media/rate_control.rs` | 确认差异 | 已验证 IDR、引用作废、码率调整、认证和主动终止的主要路径。原版旧式输入解密和多会话超时循环的全分支尚未覆盖。 |
-| 1234 `recvThread` | `media.rs` 与 `audio.rs` 的 UDP 接收 | 确认差异 | Rust 按会话套接字、来源地址和 20 字节报文内的 cookie 校验；原版另有按旧式 `PING` 和源地址进行分派的路径。实际双栈来源已测，旧式回退缺失。 |
-| 1887 `recv_ping` | `audio.rs::start`、`media.rs::stream` | 确认差异 | 当前两路均需固定长度和准确 cookie，等待上限为 12 秒。原版还允许旧客户端发送四字节 `PING`，等待使用 `ping_timeout` 配置。 |
+| 1234 `recvThread` | `media_udp.rs` 的共享 UDP 接收和分发 | 部分核验 | 按报文前 16 字节会话令牌分发，绑定已认证的地址及首个有效 UDP 来源端口。实体 Windows 客户端实播和同端口双客户端分发已测，旧式四字节回退仍缺。 |
+| 1887 `recv_ping` | `media_udp.rs`、`audio.rs::start`、`media.rs::stream` | 部分核验 | 音视频等待各自的有效令牌、复用发送端口并在最后一个会话释放。使用会话期限，连接地址回退尚待实现。 |
 
 ## 会话建立、关闭和恢复
 
 | Sunshine 行号和函数 | Rust 调用路径 | 核验 | 证据及剩余边界 |
 | --- | --- | --- | --- |
 | 261 `while_starting_do_nothing` | `session.rs::Sessions::launch`、`Transport::run` | 部分核验 | Rust 通过协商和启动完成信号控制进程顺序，RTSP 提前播放拒绝已有测试。启动尚未完成时停服及并发竞争仍需对照。 |
-| 1786 `start_broadcast` | `Transport::new`、`media.rs::stream` | 确认差异 | Rust 为单个协商会话绑定三路端口，原版用共享广播上下文服务会话集合。目前同时只接受一个活跃会话；多会话和共享端口压力未达到原版覆盖。 |
+| 1786 `start_broadcast` | `media_udp.rs`、`Transport::new` | 部分核验 | Rust 音频和视频现在按实际本地地址及固定端口共享套接字。会话准入、ENet 控制和桌面采集仍需共享化。 |
 | 1853 `end_broadcast` | `Sessions::shutdown`、`media.rs` 退出、`audio.rs::Drop` | 部分核验 | 同机客户端断开后可回到空闲，实机停服曾验证恢复音频及清理测试应用。最新候选的安装版重启和卡住线程等异常路径仍需测量。 |
 | 1940 `videoThread` | `media.rs::stream` 的 Cookie、qWAVE 与 `Capture::start_with_notice` | 部分核验 | 确认视频探测成功后才绑定输出及启动采集。qWAVE 拒绝时有原配对实播证据。缺少探测或协商超时时的完整 Windows 恢复矩阵待补。 |
 | 1962 `audioThread` | `audio.rs::start`、`transmit` | 部分核验 | 校验 Cookie 后开音频并注册 qWAVE，声音切换和断开恢复有实播。未收到探测、采集失败、并发关闭与原版的组合仍未完整对照。 |
@@ -70,3 +70,15 @@
 | 2002 `session::join` | `Sessions::shutdown`、`SessionInput::Drop`、服务停止及原生显示恢复 | 确认差异 | 原版有会话级 10 秒挂起看门狗。Rust 的已验证兜底是服务停止时的 20 秒监管，仅覆盖整服务停止。运行期单次会话卡死后的自恢复及显示恢复仍需核对。 |
 | 2056 `session::start` | `Sessions::launch`、`Transport::run`、`media.rs::stream` | 部分核验 | 原配对及授权拒绝、RTSP、三路绑定和画面已有证据。原版兼容客户端和首个/后续并发会话的回调差异待测。 |
 | 2098 `session::alloc` | `Sessions::launch`、`Transport::new`、`Sender` 与 `audio.rs::transmit` | 部分核验 | 核对了会话密钥、连接信息、探测 Cookie、音视频序号初值和 FEC 缓冲皆随会话创建。原版非加密和旧式初始化分支不具备等价验证。 |
+
+### 共享音视频 UDP 实测
+
+RustAnything 从原版 `recvThread` 提取新版 PING 的分流分支，核对长度、未知令牌、
+令牌偏移和不同注册组合，128 组全部匹配。Windows 的 IPv4 和 IPv6 实际 UDP
+测试验证了同一服务端口可分发来自同一 IP、不同端口的两路令牌，拒绝错误来源和
+端口迁移，关闭一路后另一路仍能收发。最后一路关闭后，同一端口可以重新绑定。
+
+原配对 Windows Client .50 对隔离 Release Host 完成两次 HEVC 串流，分别达到
+60.9 和 61.1 FPS，均匹配左右音频标记。停服回归还覆盖了不完整协商、播放中
+退出以及应用撤销，音频配置在完成后恢复。两个并发端点是底层真实 UDP 测试。
+通过两个已配对客户端同时实播的验收仍需接通控制和会话准入。

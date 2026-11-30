@@ -35,6 +35,7 @@ struct Active {
 pub struct Sessions {
     registry: Arc<Mutex<Registry>>,
     diagnostics: Arc<Diagnostics>,
+    media_udp: crate::media_udp::MediaUdp,
     base: u16,
     audio_sinks: Option<AudioSinks>,
     fec_percentage: u32,
@@ -181,6 +182,7 @@ impl Sessions {
                 ..Registry::default()
             })),
             diagnostics: Arc::new(diagnostics),
+            media_udp: crate::media_udp::MediaUdp::default(),
             base,
             audio_sinks,
             fec_percentage,
@@ -300,7 +302,7 @@ impl Sessions {
             .context("RTSP listener closed")?
             .try_clone()?;
         let port = listener.local_addr()?.port();
-        let mut transport = Transport::new(local, Some(self.base), encoder)?;
+        let mut transport = Transport::new(&self.media_udp, local, peer, Some(self.base), encoder)?;
         transport.fec_percentage = self.fec_percentage;
         transport.ping_timeout = self.ping_timeout;
         transport.windows = Some(self.windows.clone());
@@ -580,8 +582,8 @@ struct Transport {
     output: Option<String>,
     prepared_display: bool,
     windows: Option<Arc<WindowsSessionSettings>>,
-    audio: UdpSocket,
-    video: UdpSocket,
+    audio: crate::media_udp::Endpoint,
+    video: crate::media_udp::Endpoint,
     control: UdpSocket,
     ping: String,
     connect: u32,
@@ -589,10 +591,18 @@ struct Transport {
 }
 const MAX_RTSP_PAYLOAD_SIZE: u32 = 65_536;
 impl Transport {
-    fn new(local: HostAddress, base: Option<u16>, encoder: Selection) -> Result<Self> {
+    fn new(
+        media_udp: &crate::media_udp::MediaUdp,
+        local: HostAddress,
+        peer: HostAddress,
+        base: Option<u16>,
+        encoder: Selection,
+    ) -> Result<Self> {
         // The authenticated local endpoint supplies the UDP family and source address.
         // IPv4 tunnel connections use IPv4 loopback on every channel.
-        let bind = |offset| UdpSocket::bind(local.with_port(base.map_or(0, |p| p + offset)));
+        let address = |offset| local.with_port(base.map_or(0, |p| p + offset));
+        let ping = format!("{:016X}", OsRng.next_u64());
+        let cookie = ping.as_bytes().try_into()?;
         let (live, changes) = media::LiveCapture::channel();
         Ok(Self {
             live,
@@ -610,10 +620,10 @@ impl Transport {
             output: None,
             prepared_display: false,
             windows: None,
-            audio: bind(11)?,
-            video: bind(9)?,
-            control: bind(10)?,
-            ping: format!("{:016X}", OsRng.next_u64()),
+            audio: media_udp.subscribe(address(11), peer, cookie, false)?,
+            video: media_udp.subscribe(address(9), peer, cookie, true)?,
+            control: UdpSocket::bind(address(10))?,
+            ping,
             connect: OsRng.next_u32(),
             id: uuid::Uuid::new_v4().simple().to_string(),
         })
@@ -700,8 +710,8 @@ impl Transport {
                         .next()
                         .unwrap_or("");
                     let stream = match kind {
-                        "audio" => Some((1, &self.audio, format!("X-SS-Ping-Payload: {}", self.ping))),
-                        "video" => Some((2, &self.video, format!("X-SS-Ping-Payload: {}", self.ping))),
+                        "audio" => Some((1, self.audio.socket(), format!("X-SS-Ping-Payload: {}", self.ping))),
+                        "video" => Some((2, self.video.socket(), format!("X-SS-Ping-Payload: {}", self.ping))),
                         "control" => Some((
                             4,
                             &self.control,
@@ -778,14 +788,13 @@ impl Transport {
                 let ping_timeout = self.ping_timeout;
                 return media::stream(
                     peer,
-                    self.video.local_addr()?.ip(),
+                    self.video.socket().local_addr()?.ip(),
                     self.audio,
                     self.audio_route,
                     key_id,
                     self.control,
                     self.video,
                     self.connect,
-                    self.ping.as_bytes(),
                     key,
                     mode.unwrap(),
                     self.output.as_deref(),
@@ -960,6 +969,7 @@ mod tests {
                 ..Registry::default()
             })),
             diagnostics: Arc::new(Diagnostics::default()),
+            media_udp: crate::media_udp::MediaUdp::default(),
             base: 0,
             audio_sinks: None,
             fec_percentage: crate::stream_budget::DEFAULT_FEC_PERCENT,
@@ -1019,7 +1029,7 @@ mod tests {
                 .rtsp.as_ref().unwrap().try_clone().unwrap();
             let addr = listener.local_addr().unwrap();
             let registry = Arc::downgrade(&sessions.registry);
-            let transport = Transport::new(loopback(), None, encoder).unwrap();
+            let transport = test_transport(loopback(), encoder);
             let key = [0x37; 16];
             let worker = thread::spawn(move || {
                 let result = transport.run(
@@ -1090,6 +1100,11 @@ mod tests {
 
     fn loopback() -> HostAddress {
         "127.0.0.1".parse().unwrap()
+    }
+
+    fn test_transport(address: HostAddress, encoder: Selection) -> Transport {
+        Transport::new(&crate::media_udp::MediaUdp::default(), address, address, None, encoder)
+            .unwrap()
     }
 
     fn exchange(port: u16, key: &[u8; 16], seq: u32, method: &str) -> Option<String> {
@@ -1282,9 +1297,8 @@ mod tests {
         let stop = AtomicBool::new(false);
         let playing = AtomicBool::new(false);
         let key = [0x37; 16];
-        let transport = Transport::new(
+        let transport = test_transport(
             loopback(),
-            None,
             Selection {
                 backend: crate::encoder_policy::Backend::Nvenc,
                 support: crate::codec_support::CodecSupport {
@@ -1294,14 +1308,13 @@ mod tests {
                     ..crate::codec_support::CodecSupport::AVC_ONLY
                 },
             },
-        )
-        .unwrap();
+        );
         let session = transport.id.clone();
         let ping = transport.ping.clone();
         let connect = transport.connect;
         let ports = [
-            ("audio", transport.audio.local_addr().unwrap().port()),
-            ("video", transport.video.local_addr().unwrap().port()),
+            ("audio", transport.audio.socket().local_addr().unwrap().port()),
+            ("video", transport.video.socket().local_addr().unwrap().port()),
             ("control", transport.control.local_addr().unwrap().port()),
         ];
 
@@ -1451,8 +1464,7 @@ mod tests {
                     backend: crate::encoder_policy::Backend::Nvenc,
                     support: crate::codec_support::CodecSupport::AVC_ONLY,
                 };
-                Transport::new(loopback(), None, encoder)
-                    .unwrap()
+                test_transport(loopback(), encoder)
                     .run(
                         listener,
                         loopback(),
@@ -1499,13 +1511,13 @@ mod tests {
             support: crate::codec_support::CodecSupport::AVC_ONLY,
         };
         for address in [loopback(), "::1".parse().unwrap()] {
-            let transport = Transport::new(address, None, encoder).unwrap();
+            let transport = test_transport(address, encoder);
             let client = UdpSocket::bind(address.with_port(0)).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             for (socket, tag) in [
-                (&transport.video, b'V'),
+                (transport.video.socket(), b'V'),
                 (&transport.control, b'C'),
-                (&transport.audio, b'A'),
+                (transport.audio.socket(), b'A'),
             ] {
                 let bound = socket.local_addr().unwrap();
                 assert_eq!(HostAddress::from(bound), address);
