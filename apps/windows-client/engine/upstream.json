@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 23,
+  "piulinkRevision": 25,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [
@@ -21,7 +21,9 @@
     "patches/0010-rust-audio-playback.patch",
     "patches/0011-rust-soundio-playback.patch",
     "patches/0012-rust-session-termination.patch",
-    "patches/0013-windows-fullscreen-bar.patch"
+    "patches/0013-windows-fullscreen-bar.patch",
+    "patches/0014-nonblocking-mouse-advisory.patch",
+    "patches/0015-start-connection-without-segue-delay.patch"
   ],
   "dependencyPatches": [
     {
