@@ -37,6 +37,8 @@ mod android_video_transition;
 mod android_video_rfi;
 #[cfg(any(target_os = "android", test))]
 mod android_video_recovery;
+#[cfg(any(target_os = "android", test))]
+mod android_video_header_state;
 mod decode_unit;
 mod display_queue;
 mod feedback;
