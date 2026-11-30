@@ -1,6 +1,6 @@
 #[path = "../../src/video_control.rs"]
 mod video_control;
-use video_control::{extension, Extension, VideoRequest};
+use video_control::{extension, Extension, RateRequest, VideoRequest};
 fn main() {
     let args: Vec<u32> = std::env::args().skip(1).map(|s| s.parse().unwrap()).collect();
     let [protocol, op, value, length] = args[..] else { std::process::exit(2) };
@@ -13,7 +13,9 @@ fn main() {
         {
             match extension(operation, value) {
                 Some(Extension::Reply(result)) => println!("ack {operation} {result}"),
-                Some(Extension::Bitrate(target)) => println!("request {target}"),
+                Some(Extension::Capabilities) => println!("ack 0 5"),
+                Some(Extension::Change(RateRequest::Manual(target))) => println!("request {target}"),
+                Some(Extension::Change(RateRequest::Adaptive(on))) => println!("adaptive {}", u8::from(on)),
                 None => {}
             }
         }

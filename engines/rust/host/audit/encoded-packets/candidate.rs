@@ -1,3 +1,5 @@
+#[path = "../../src/video_control.rs"]
+mod video_control;
 #[path = "../../src/encoded_frame.rs"]
 mod encoded_frame;
 use anyhow::Result;

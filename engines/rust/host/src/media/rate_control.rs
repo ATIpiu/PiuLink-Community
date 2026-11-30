@@ -1,8 +1,9 @@
 use super::LiveCapture;
-use crate::video_control::{extension, Extension};
+use crate::video_control::{extension, Extension, RateRequest};
 use anyhow::{ensure, Context, Result};
 use rusty_enet::{Packet, Peer};
 use std::{
+    collections::VecDeque,
     net::UdpSocket,
     sync::{mpsc, Arc},
     thread,
@@ -11,8 +12,9 @@ use std::{
 #[derive(Default)]
 pub(super) struct RateControl {
     sequence: u64,
-    pending: Option<u32>,
-    applying: Option<mpsc::Receiver<u32>>,
+    capabilities_requested: bool,
+    pending: VecDeque<RateRequest>,
+    applying: Option<(u32, mpsc::Receiver<u32>)>,
 }
 
 impl RateControl {
@@ -25,7 +27,19 @@ impl RateControl {
     ) -> Result<()> {
         match extension(operation, value) {
             Some(Extension::Reply(value)) => self.reply(operation, value, peer, key)?,
-            Some(Extension::Bitrate(target)) => self.pending = Some(target),
+            Some(Extension::Capabilities) => self.capabilities_requested = true,
+            Some(Extension::Change(request)) => {
+                if matches!(
+                    (request, self.pending.back()),
+                    (RateRequest::Manual(_), Some(RateRequest::Manual(_)))
+                ) {
+                    *self.pending.back_mut().unwrap() = request;
+                } else if self.pending.len() < 16 {
+                    self.pending.push_back(request);
+                } else {
+                    self.reply(operation, 0, peer, key)?;
+                }
+            }
             None => {}
         }
         Ok(())
@@ -34,19 +48,26 @@ impl RateControl {
     pub(super) fn poll(
         &mut self,
         live: &Arc<LiveCapture>,
+        native: bool,
         peer: &mut Peer<UdpSocket>,
         key: &[u8; 16],
     ) -> Result<()> {
-        if let Some(result) = &self.applying {
+        if self.capabilities_requested {
+            self.reply(0, if native { 5 } else { 1 }, peer, key)?;
+            self.capabilities_requested = false;
+        }
+        if let Some((operation, result)) = &self.applying {
             let confirmed = match result.try_recv() {
                 Ok(value) => value,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => 0,
             };
+            let op = *operation;
             self.applying = None;
-            self.reply(1, confirmed, peer, key)?;
+            self.reply(op, confirmed, peer, key)?;
         }
-        if let Some(target) = self.pending.take() {
+        if let Some(request) = self.pending.pop_front() {
+            let op = request.operation();
             // The encoder replacement waits for this media thread to send its
             // first keyframe. Keep ENet, audio and the current picture moving.
             let live = live.clone();
@@ -54,25 +75,25 @@ impl RateControl {
             let started = thread::Builder::new()
                 .name("video-bitrate".into())
                 .spawn(move || {
-                    let applied = match live.set_bitrate(target) {
-                        Ok(()) => target,
+                    let applied = match live.change_rate(request) {
+                        Ok(()) => request.confirmed(),
                         Err(error) => {
-                            eprintln!("Encoder target {target} kbps declined: {error}");
+                            eprintln!("Encoder change {request:?} declined: {error}");
                             0
                         }
                     };
                     let _ = reply.send(applied);
                 });
             if started.is_ok() {
-                self.applying = Some(result);
+                self.applying = Some((op, result));
             } else {
-                self.reply(1, 0, peer, key)?;
+                self.reply(op, 0, peer, key)?;
             }
         }
         Ok(())
     }
 
-    fn reply(
+    pub(super) fn reply(
         &mut self,
         operation: u32,
         value: u32,
@@ -97,6 +118,8 @@ impl RateControl {
             .context("sending control reply")?;
         if operation == 1 {
             eprintln!("Live encoder bitrate ACK {value} kbps");
+        } else if operation == 3 {
+            eprintln!("Content-adaptive encoder ACK {value}");
         }
         Ok(())
     }

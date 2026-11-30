@@ -19,6 +19,12 @@ use windows::Win32::Graphics::{
 };
 
 pub fn stream(args: &[String]) -> Result<()> {
+    let adaptive = args.last().is_some_and(|s| s == "--adaptive");
+    let args = if adaptive {
+        &args[..args.len() - 1]
+    } else {
+        args
+    };
     let [source, index, monitor, width, height, rate, csc, codec, kbps, refs] = args else {
         anyhow::bail!("missing native capture or encoder settings");
     };
@@ -97,6 +103,13 @@ pub fn stream(args: &[String]) -> Result<()> {
         Some(&surface),
     )?;
     let mut encoder = Encoder::open(&surface, &settings)?;
+    if adaptive {
+        ensure!(
+            encoder.set_rate(RateChange::Enable),
+            "restore adaptive encoder mode"
+        );
+        eprintln!("PLAUTORATE {}", encoder.target_kbps());
+    }
     // Only this thread touches the D3D context and the NVENC session.
     let (send, commands) = mpsc::sync_channel(4);
     thread::spawn(move || {

@@ -2,6 +2,7 @@ use crate::{
     codec::Codec,
     encoded_frame::EncodedFrame,
     video_cipher::VideoCipher,
+    video_control::RateRequest,
     video_header::pl_write_header,
     video_sender::{pl_video_shard, pl_video_source},
 };
@@ -26,6 +27,7 @@ pub(crate) use live_capture::{Change, LiveCapture};
 #[derive(Clone, Copy)]
 pub struct Mode {
     control_v13: bool,
+    adaptive: bool,
     codec: Codec,
     width: u32,
     height: u32,
@@ -83,6 +85,7 @@ impl Mode {
             .context("unsupported audio channel count")?;
         let m = Self {
             control_v13: offer.control == 13,
+            adaptive: false,
             codec,
             width: offer.width.try_into()?,
             height: offer.height.try_into()?,
@@ -248,7 +251,7 @@ impl Drop for DesktopWorker {
 
 struct Capture {
     child: Child,
-    rate_request: Option<(u32, Instant, mpsc::Sender<Result<bool>>)>,
+    rate_request: Option<(RateRequest, Instant, mpsc::Sender<Result<bool>>)>,
     _desktop: Option<DesktopWorker>,
     source: DesktopSource,
     hardware: bool,
@@ -263,7 +266,10 @@ impl Drop for Capture {
     }
 }
 impl Capture {
-    fn request_rate(&mut self, target: u32, reply: mpsc::Sender<Result<bool>>) {
+    fn native_rate(&self) -> bool {
+        matches!(self.source, DesktopSource::Native { .. })
+    }
+    fn request_rate(&mut self, request: RateRequest, reply: mpsc::Sender<Result<bool>>) {
         if !matches!(self.source, DesktopSource::Native { .. }) {
             let _ = reply.send(Ok(false));
             return;
@@ -273,25 +279,33 @@ impl Capture {
             .stdin
             .as_mut()
             .context("missing NVENC control pipe")
-            .and_then(|pipe| Ok(writeln!(pipe, "rate {target}")?));
+            .and_then(|pipe| {
+                Ok(match request {
+                    RateRequest::Manual(target) => writeln!(pipe, "rate {target}")?,
+                    RateRequest::Adaptive(on) => writeln!(pipe, "adaptive {}", u8::from(on))?,
+                })
+            });
         match result {
-            Ok(()) => self.rate_request = Some((target, Instant::now(), reply)),
+            Ok(()) => self.rate_request = Some((request, Instant::now(), reply)),
             Err(err) => {
                 let _ = reply.send(Err(err));
             }
         }
     }
-    fn rate_applied(&mut self, ack: (u32, u32), mode: &mut Mode) -> Result<()> {
-        let (target, _, reply) = self
+    fn rate_applied(&mut self, ack: (RateRequest, u32), mode: &mut Mode) -> Result<()> {
+        let (request, _, reply) = self
             .rate_request
             .take()
             .context("unexpected NVENC rate reply")?;
         ensure!(
-            ack.0 == target && (ack.1 == 0 || ack.1 == target),
+            ack.0 == request && (ack.1 == 0 || ack.1 == request.confirmed()),
             "mismatched NVENC rate reply"
         );
-        if ack.1 == target {
-            mode.set_bitrate(target);
+        if ack.1 != 0 {
+            match request {
+                RateRequest::Manual(kbps) => mode.set_bitrate(kbps),
+                RateRequest::Adaptive(on) => mode.adaptive = on,
+            }
             let _ = reply.send(Ok(true));
         } else {
             let _ = reply.send(Err(anyhow::anyhow!("NVENC declined the target")));
@@ -390,6 +404,10 @@ impl Capture {
         deadline: Option<Instant>,
     ) -> Result<Self> {
         for &capture_source in sources {
+            // A live display change must preserve the client's confirmed encoder mode.
+            if m.adaptive && !matches!(capture_source, DesktopSource::Native { .. }) {
+                continue;
+            }
             for hardware in [true, false] {
                 if !hardware
                     && (m.codec == Codec::Av1
@@ -460,6 +478,9 @@ impl Capture {
                     &m.reference_limit.to_string(),
                 ])
                 .stdin(Stdio::piped());
+            if m.adaptive {
+                command.arg("--adaptive");
+            }
             return Self::launch(command, m, source, true, None);
         }
         // Both encoders currently consume an 8-bit SDR surface.
@@ -952,7 +973,12 @@ pub fn stream(
             }
         }
         if let Some(id) = peer_id.filter(|_| first_sent) {
-            rates.poll(&live, enet.peer_mut(id), key)?;
+            rates.poll(
+                &live,
+                capture.as_ref().is_some_and(Capture::native_rate),
+                enet.peer_mut(id),
+                key,
+            )?;
         }
         let mut msg = [0u8; 256];
         match video.recv_from(&mut msg) {
@@ -998,15 +1024,18 @@ pub fn stream(
             }
             let capture = capture.as_mut().unwrap();
             match changes.try_recv() {
-                Ok(Change::Bitrate { target, reply }) => {
+                Ok(Change::Rate { request, reply }) => {
                     refresh = Refresh::default();
-                    capture.request_rate(target, reply);
+                    capture.request_rate(request, reply);
                 }
                 Ok(Change::Replace(change)) => change.apply(|mut next, target, next_mode| {
                     ensure!(!stop.load(Ordering::Acquire), "session ended");
                     let keyframe = next.first.take().context("missing switch keyframe")?;
                     let captured = next.presentation_time(keyframe.pts);
                     sender.send(&video, addr, &keyframe, captured, next_mode)?;
+                    if let Some(kbps) = keyframe.target_update {
+                        rates.reply(1, kbps, enet.peer_mut(peer_id.unwrap()), key)?;
+                    }
                     mode = next_mode;
                     refresh = Refresh::default();
                     *capture = next;
@@ -1040,6 +1069,9 @@ pub fn stream(
                         if capture.rate_request.is_some() {
                             capture.rate_applied(ack, &mut mode)?;
                         }
+                    }
+                    if let Some(kbps) = frame.target_update {
+                        rates.reply(1, kbps, enet.peer_mut(peer_id.unwrap()), key)?;
                     }
                     if !first_sent {
                         live.initialized(output, mode, capture_method);
@@ -1285,7 +1317,11 @@ mod tests {
             mode,
             &exe,
             &[
-                &DesktopSource::Native { method: "wgc", index: 0, monitor: 0 },
+                &DesktopSource::Native {
+                    method: "wgc",
+                    index: 0,
+                    monitor: 0,
+                },
                 &DesktopSource::GraphicsCapture("unavailable_capture_filter".into()),
                 &DesktopSource::Gdi(output.DeviceName),
             ],

@@ -1,3 +1,4 @@
+use crate::video_control::RateRequest;
 use anyhow::{ensure, Context, Result};
 use std::io::{BufRead, Read};
 use std::time::Duration;
@@ -7,7 +8,8 @@ pub struct EncodedFrame {
     pub key: bool,
     pub skipped_before: u32,
     pub pts: Option<Duration>,
-    pub rate_ack: Option<(u32, u32)>,
+    pub rate_ack: Option<(RateRequest, u32)>,
+    pub target_update: Option<u32>,
 }
 
 impl EncodedFrame {
@@ -21,6 +23,7 @@ impl EncodedFrame {
         let mut line = String::new();
         let mut skipped = 0u32;
         let mut rate_ack = None;
+        let mut target_update = None;
         loop {
             line.clear();
             if meta.read_line(&mut line)? == 0 {
@@ -30,7 +33,27 @@ impl EncodedFrame {
                 let (requested, applied) = words
                     .split_once(' ')
                     .context("incomplete encoder rate reply")?;
-                rate_ack = Some((requested.parse()?, applied.parse()?));
+                rate_ack = Some((RateRequest::Manual(requested.parse()?), applied.parse()?));
+                continue;
+            }
+            if let Some(words) = line.trim_end().strip_prefix("PLADAPT ") {
+                let mut fields = words.split_ascii_whitespace();
+                let on = match fields.next() {
+                    Some("1") => true,
+                    Some("0") => false,
+                    _ => anyhow::bail!("invalid adaptive request"),
+                };
+                let state = fields.next().context("missing adaptive state")?.parse()?;
+                let target = fields.next().context("missing adaptive target")?.parse()?;
+                ensure!(fields.next().is_none(), "unexpected adaptive metadata");
+                rate_ack = Some((RateRequest::Adaptive(on), state));
+                if state != 0 {
+                    target_update = Some(target);
+                }
+                continue;
+            }
+            if let Some(kbps) = line.trim_end().strip_prefix("PLAUTORATE ") {
+                target_update = Some(kbps.parse()?);
                 continue;
             }
             let Some(fields) = line.trim_end().strip_prefix("PLFRAME ") else {
@@ -82,6 +105,7 @@ impl EncodedFrame {
                 key,
                 skipped_before: skipped,
                 rate_ack,
+                target_update,
                 pts,
             }));
         }
@@ -91,6 +115,27 @@ impl EncodedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reports_only_confirmed_adaptive_targets_with_the_next_delivered_frame() {
+        let mut meta = &b"PLADAPT 1 2 13000\nPLFRAME 4 K\nPLAUTORATE 7800\nPLFRAME 1 N\nPLADAPT 0 0 7800\nPLFRAME 1 N\nPLADAPT 0 1 13000\nPLFRAME 1 K\n"[..];
+        let mut bytes = &b"skipabc"[..];
+        let mut next = || {
+            EncodedFrame::read(&mut meta, &mut bytes, 1)
+                .unwrap()
+                .unwrap()
+        };
+        let applied = next();
+        assert_eq!(applied.skipped_before, 1);
+        assert_eq!(applied.rate_ack, Some((RateRequest::Adaptive(true), 2)));
+        assert_eq!(applied.target_update, Some(7800));
+        let declined = next();
+        assert_eq!(declined.rate_ack, Some((RateRequest::Adaptive(false), 0)));
+        assert_eq!(declined.target_update, None);
+        let restored = next();
+        assert_eq!(restored.rate_ack, Some((RateRequest::Adaptive(false), 1)));
+        assert_eq!(restored.target_update, Some(13000));
+    }
+
     #[test]
     fn preserves_time_gaps_and_checks_the_muxer_time_base() {
         let mut meta = &b"PLFRAME 1 K 0 1/90000\nPLFRAME 1 N 135000 1/90000\n"[..];

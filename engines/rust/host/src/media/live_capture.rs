@@ -1,4 +1,4 @@
-use super::{Capture, Mode};
+use super::{Capture, Mode, RateRequest};
 use crate::input::PointerTarget;
 use anyhow::{ensure, Context, Result};
 use std::sync::{mpsc, Arc, Mutex};
@@ -19,8 +19,8 @@ pub(crate) struct LiveCapture {
 
 pub(crate) enum Change {
     Replace(Replacement),
-    Bitrate {
-        target: u32,
+    Rate {
+        request: RateRequest,
         reply: mpsc::Sender<Result<bool>>,
     },
 }
@@ -107,27 +107,31 @@ impl LiveCapture {
         self.replace(opened, Duration::from_secs(4))
     }
 
-    pub(super) fn set_bitrate(&self, kbps: u32) -> Result<()> {
-        ensure!((500..=150_000).contains(&kbps), "invalid encoder bitrate");
+    pub(super) fn change_rate(&self, request: RateRequest) -> Result<()> {
         let _change = self
             .changing
             .try_lock()
             .map_err(|_| anyhow::anyhow!("capture change in progress"))?;
         let mut opened = self.current()?;
-        if opened.mode.bitrate_kbps != kbps {
-            let (reply, result) = mpsc::channel();
-            self.changes
-                .try_send(Change::Bitrate {
-                    target: kbps,
-                    reply,
-                })
-                .map_err(|_| anyhow::anyhow!("media session unavailable"))?;
-            opened.mode.set_bitrate(kbps);
-            if result.recv().context("encoder left the session")?? {
-                *self.opened.lock().unwrap() = Some(opened);
-            } else {
-                self.replace(opened, Duration::from_secs(5))?;
+        if !opened.mode.adaptive && request == RateRequest::Manual(opened.mode.bitrate_kbps) {
+            return Ok(());
+        }
+        let (reply, result) = mpsc::channel();
+        self.changes
+            .try_send(Change::Rate { request, reply })
+            .map_err(|_| anyhow::anyhow!("media session unavailable"))?;
+        let native = result.recv().context("encoder left the session")??;
+        match request {
+            RateRequest::Manual(kbps) => opened.mode.set_bitrate(kbps),
+            RateRequest::Adaptive(on) => {
+                ensure!(native, "encoder does not support content adaptation");
+                opened.mode.adaptive = on;
             }
+        }
+        if native {
+            *self.opened.lock().unwrap() = Some(opened);
+        } else {
+            self.replace(opened, Duration::from_secs(5))?;
         }
         Ok(())
     }

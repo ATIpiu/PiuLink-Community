@@ -6,10 +6,14 @@
 #include <string_view>
 
 struct Event {
-    void raise(uint32_t value) { std::cout << "request " << value << '\n'; }
+    const char* name{};
+    void raise(uint32_t value) {
+        std::cout << (std::string_view{name} == "piulink_content_adaptive" ? "adaptive " : "request ")
+                  << value << '\n';
+    }
 };
 struct Mail {
-    template<typename T> Event* event(const char*) { return &sink; }
+    template<typename T> Event* event(const char* name) { sink.name = name; return &sink; }
     Event sink;
 };
 struct session_t {
