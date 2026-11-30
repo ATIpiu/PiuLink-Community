@@ -132,9 +132,7 @@ fn run() -> Result<()> {
         source.set_cursor_visible(current_cursor);
         source
     };
-    let first_frame = desktop
-        .next_before(Instant::now() + Duration::from_secs(2))?
-        .context("capture did not deliver the initial frame")?;
+    let first_frame = desktop.first_frame(desc.Monitor)?;
     let (first, slice) = first_frame.texture()?;
     let color = colorspace::Colorspace::from_client(csc, i32::from(main10), pq);
     let converter = gpu::Converter::raw(&first, width, height, color, scale, rotation, chroma444)?;

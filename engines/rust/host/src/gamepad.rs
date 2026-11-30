@@ -21,6 +21,18 @@ enum Model {
     DualShock,
 }
 
+const SUPPORTED_MODELS: [(&str, Model); 3] = [
+    ("auto", Model::Auto),
+    ("x360", Model::Xbox),
+    ("ds4", Model::DualShock),
+];
+
+fn configured_model(name: Option<&str>) -> Model {
+    SUPPORTED_MODELS.iter()
+        .find_map(|&(option, model)| (Some(option) == name).then_some(model))
+        .unwrap_or(SUPPORTED_MODELS[0].1)
+}
+
 #[derive(Clone, Copy)]
 pub struct Settings {
     enabled: bool,
@@ -46,11 +58,7 @@ impl Settings {
         };
         Self {
             enabled: flag("controller"),
-            model: match option(config, "gamepad").as_deref() {
-                Some("x360") => Model::Xbox,
-                Some("ds4") => Model::DualShock,
-                _ => Model::Auto,
-            },
+            model: configured_model(option(config, "gamepad").as_deref()),
             motion_as_ds4: flag("motion_as_ds4"),
             touch_as_ds4: flag("touchpad_as_ds4"),
             back_as_touch: flag("ds4_back_as_touchpad_click"),
@@ -376,6 +384,17 @@ impl Pad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_gamepad_options_use_the_same_list_for_configuration() {
+        assert_eq!(SUPPORTED_MODELS.map(|(name, _)| name), ["auto", "x360", "ds4"]);
+        for (name, expected) in SUPPORTED_MODELS {
+            assert!(Settings::read(&format!("gamepad={name}")).model == expected);
+        }
+        for config in ["", "gamepad=X360", "gamepad=ds5", "gamepad=invalid"] {
+            assert!(Settings::read(config).model == Model::Auto);
+        }
+    }
 
     #[link(name = "xinput")]
     unsafe extern "system" {

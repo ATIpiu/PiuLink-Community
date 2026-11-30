@@ -131,3 +131,7 @@ Rust RTSP 已对未知方法及无效 SETUP 流类型返回 `404 NOT FOUND`，�
 ## Windows 切屏快捷键和光标采集
 
 输入快捷键和 WGC 光标设置两条从缺失转为部分验证。RustAnything 通过 42 个快捷键用例和 16 个 WGC SDK 用例。原配对 Windows 客户端用 WGC/NVENC、Desktop Duplication/NVENC 和 WGC/软件编码验证了切屏往返和两次光标开关。WGC、Desktop Duplication 和 GDI 的独立采集均验证了静止光标的实际像素变化。当前清单为 6 条已确认缺失、224 条部分验证、193 条有实现待直接验证、475 条待追踪。安装版、平板和多显卡输出顺序待单独验收。[切屏快捷键](input-policy/README.md#windows-切屏和光标快捷键) · [光标验证](wgc/README.md#cursor-visibility)
+
+## Windows 首帧唤醒、手柄型号和 NVENC 预设
+
+首帧唤醒、手柄型号表和 NVENC 预设名称三条由缺失转为部分验证，预设编号到 GUID 的记录也补上直接证据。RustAnything 对照手柄型号和 NVENC 表 20 项，原配对 Windows HEVC 实播验证 P1 与 P4 确实进入驱动，并在切屏后保留。首帧唤醒有定时分支测试和真实 Windows 光标读回，尚缺实际捕获迟迟不出首帧的复现。当前 3 条已确认缺失、228 条部分验证、192 条有实现待直接验证、475 条待追踪。3 条已确认缺失分别是 ViGEmBus 安装入口、独立扳机震动反馈、自适应扳机反馈。[首帧与预设验证](startup-options/README.md)

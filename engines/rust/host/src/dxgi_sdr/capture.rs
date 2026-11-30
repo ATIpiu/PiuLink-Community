@@ -19,6 +19,9 @@ use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
+#[path = "capture_wake.rs"]
+mod capture_wake;
+
 pub(super) fn initial_cursor_visibility() -> bool {
     std::env::var("PIULINK_CAPTURE_CURSOR").as_deref() != Ok("0")
 }
@@ -299,6 +302,18 @@ pub(super) enum Source {
 }
 
 impl Source {
+    pub(super) fn first_frame(&mut self, monitor: HMONITOR) -> Result<DesktopFrame> {
+        let wake = std::env::var("PIULINK_CAPTURE_WAKE").as_deref() == Ok("1");
+        capture_wake::first(
+            Instant::now(), wake, |deadline| self.next_before(deadline),
+            || {
+                if capture_wake::wake_cursor(monitor) {
+                    eprintln!("Desktop capture requested an initial cursor wake");
+                }
+            },
+        )?.context("capture did not deliver the initial desktop frame")
+    }
+
     pub(super) fn set_cursor_visible(&mut self, visible: bool) {
         match self {
             Self::Graphics(capture) => {

@@ -8,6 +8,24 @@ use windows::Win32::Graphics::{Direct3D11::ID3D11Texture2D, Dxgi::Common::*};
 #[path = "cuda.rs"]
 mod cuda;
 
+const PRESETS: [(GUID, &str); 7] = [
+    (NV_ENC_PRESET_P1_GUID, "P1"),
+    (NV_ENC_PRESET_P2_GUID, "P2"),
+    (NV_ENC_PRESET_P3_GUID, "P3"),
+    (NV_ENC_PRESET_P4_GUID, "P4"),
+    (NV_ENC_PRESET_P5_GUID, "P5"),
+    (NV_ENC_PRESET_P6_GUID, "P6"),
+    (NV_ENC_PRESET_P7_GUID, "P7"),
+];
+
+fn preset_guid(number: u32) -> GUID {
+    PRESETS[(number.clamp(1, PRESETS.len() as u32) - 1) as usize].0
+}
+
+fn preset_name(guid: GUID) -> &'static str {
+    PRESETS.iter().find_map(|&(value, name)| (guid == value).then_some(name)).unwrap_or("Unknown")
+}
+
 // These SDK structs contain only integer, nullable pointer and C-union fields.
 // Reserved bytes must start at zero. Each call sets the SDK version explicitly.
 fn check(status: NVENCSTATUS, action: &str) -> Result<()> {
@@ -33,13 +51,15 @@ pub struct Settings {
 
 #[derive(Default)]
 pub struct Tuning {
+    preset: Option<u8>,
     multipass: Option<NV_ENC_MULTI_PASS>,
     split: Option<u32>,
 }
 
 impl Tuning {
-    pub fn read(multipass: Option<&str>, split: Option<&str>) -> Self {
+    pub fn read(preset: Option<&str>, multipass: Option<&str>, split: Option<&str>) -> Self {
         Self {
+            preset: preset.and_then(|number| number.parse().ok()).filter(|value| (1..=7).contains(value)),
             multipass: multipass.map(|value| match value {
                 "disabled" => NV_ENC_MULTI_PASS::DISABLED,
                 "full_res" => NV_ENC_MULTI_PASS::TWO_PASS_FULL_RESOLUTION,
@@ -231,7 +251,7 @@ impl Encoder {
             NV_ENC_CODEC_HEVC_GUID,
             NV_ENC_CODEC_AV1_GUID,
         ][s.codec as usize];
-        let preset = NV_ENC_PRESET_P2_GUID;
+        let preset = preset_guid(u32::from(settings.options.preset.unwrap_or(2)));
         let tuning = NV_ENC_TUNING_INFO::ULTRA_LOW_LATENCY;
         unsafe {
             let device = texture.GetDevice()?;
@@ -362,6 +382,7 @@ impl Encoder {
                 "create output buffer",
             )?;
             encoder.output = buffer.bitstreamBuffer;
+            eprintln!("NVENC: created encoder preset {}", preset_name(encoder.init.presetGUID));
             Ok(encoder)
         }
     }
@@ -524,9 +545,9 @@ mod tuning_tests {
             ),
             ("full_res", NV_ENC_MULTI_PASS::TWO_PASS_FULL_RESOLUTION),
         ] {
-            assert_eq!(Tuning::read(Some(name), None).multipass, Some(code));
+            assert_eq!(Tuning::read(None, Some(name), None).multipass, Some(code));
         }
-        let split = Tuning::read(None, Some("enabled")).split;
+        let split = Tuning::read(None, None, Some("enabled")).split;
         assert_eq!(
             split_mode(0, |_| panic!("AVC has no split capability"), split),
             None

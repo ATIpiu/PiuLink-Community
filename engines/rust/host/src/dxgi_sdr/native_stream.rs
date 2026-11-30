@@ -90,7 +90,7 @@ fn probe(codec: u32, main10: bool, chroma444: bool, invalidation: bool) -> Resul
             kbps: 3000,
             refs: 0,
             color: Colorspace::from_client(2, i32::from(main10), main10).codec(),
-            options: Default::default(),
+            options: configured_tuning(),
         },
     )?;
     if !invalidation {
@@ -109,6 +109,14 @@ fn probe(codec: u32, main10: bool, chroma444: bool, invalidation: bool) -> Resul
     );
     encoder.encode(3, false)?;
     Ok(())
+}
+
+fn configured_tuning() -> super::nvenc::Tuning {
+    super::nvenc::Tuning::read(
+        std::env::var("PIULINK_CAPTURE_NVENC_PRESET").ok().as_deref(),
+        std::env::var("PIULINK_CAPTURE_NVENC_MULTIPASS").ok().as_deref(),
+        std::env::var("PIULINK_CAPTURE_NVENC_SPLIT").ok().as_deref(),
+    )
 }
 
 pub fn stream(args: &[String]) -> Result<()> {
@@ -149,10 +157,7 @@ pub fn stream(args: &[String]) -> Result<()> {
         kbps: kbps.parse()?,
         refs: refs.parse()?,
         color: color.codec(),
-        options: super::nvenc::Tuning::read(
-            std::env::var("PIULINK_CAPTURE_NVENC_MULTIPASS").ok().as_deref(),
-            std::env::var("PIULINK_CAPTURE_NVENC_SPLIT").ok().as_deref(),
-        ),
+        options: configured_tuning(),
     };
     ensure!(
         settings.width % 2 == 0
@@ -208,9 +213,7 @@ pub fn stream(args: &[String]) -> Result<()> {
     if matches!(desktop, Source::Duplication(_)) {
         desktop.set_cursor_visible(cursor_visible);
     }
-    let first_frame = desktop
-        .next_before(Instant::now() + Duration::from_secs(2))?
-        .context("capture did not deliver the initial desktop frame")?;
+    let first_frame = desktop.first_frame(desc.Monitor)?;
     let (first, slice) = first_frame.texture()?;
     let device = unsafe { first.GetDevice()? };
     let (format, rows) = surface_format(main10, chroma444);

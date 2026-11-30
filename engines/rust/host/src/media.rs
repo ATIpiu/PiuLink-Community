@@ -226,6 +226,7 @@ impl DesktopSource {
         executable: &std::path::Path,
         metadata: &crate::colorspace::CodecColor,
         cursor_visible: bool,
+        wake_idle_desktop: bool,
     ) -> Result<DesktopWorker> {
         use std::os::windows::process::CommandExt;
         let mut helper = Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"));
@@ -273,6 +274,7 @@ impl DesktopSource {
             helper
                 .creation_flags(0x08000000)
                 .env("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" })
+                .env("PIULINK_CAPTURE_WAKE", if wake_idle_desktop { "1" } else { "0" })
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -421,7 +423,7 @@ impl Capture {
         capture: Option<&str>,
         deadline: Option<Instant>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
-        Self::start_with_notice(m, output, capture, deadline, |_| Ok(()))
+        Self::start_with_notice(m, output, capture, deadline, false, |_| Ok(()))
     }
 
     fn start_with_notice(
@@ -429,6 +431,7 @@ impl Capture {
         output: Option<&str>,
         capture: Option<&str>,
         deadline: Option<Instant>,
+        wake_idle_desktop: bool,
         notify_hdr: impl FnOnce(Option<[u16; 13]>) -> Result<()>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
         let index = output
@@ -531,7 +534,7 @@ impl Capture {
         } else {
             None
         };
-        let mut capture = Self::try_sources(m, &encoder_path()?, &ordered, deadline)?;
+        let mut capture = Self::try_sources(m, &encoder_path()?, &ordered, deadline, wake_idle_desktop)?;
         eprintln!("Video capture output: {index}");
         capture.hdr = metadata;
         Ok((
@@ -548,6 +551,7 @@ impl Capture {
         executable: &std::path::Path,
         sources: &[&DesktopSource],
         deadline: Option<Instant>,
+        wake_idle_desktop: bool,
     ) -> Result<Self> {
         for &capture_source in sources {
             // A live display change must preserve the client's confirmed encoder mode.
@@ -558,7 +562,7 @@ impl Capture {
                 deadline.is_none_or(|end| Instant::now() < end),
                 "capture request expired"
             );
-            let mut capture = match Self::spawn(m, executable, capture_source) {
+            let mut capture = match Self::spawn(m, executable, capture_source, wake_idle_desktop) {
                 Ok(capture) => capture,
                 Err(error) => {
                     eprintln!("Starting desktop encoder: {error}");
@@ -585,6 +589,7 @@ impl Capture {
         m: Mode,
         executable: &std::path::Path,
         source: &DesktopSource,
+        wake_idle_desktop: bool,
     ) -> Result<Self> {
         let cursor_visible = CURSOR_VISIBLE.load(Ordering::Relaxed);
         if let DesktopSource::Native {
@@ -615,7 +620,8 @@ impl Capture {
                     &m.reference_limit.to_string(),
                 ])
                 .stdin(Stdio::piped())
-                .env("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" });
+                .env("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" })
+                .env("PIULINK_CAPTURE_WAKE", if wake_idle_desktop { "1" } else { "0" });
             if m.main10 {
                 command.arg("--main10");
             }
@@ -625,18 +631,7 @@ impl Capture {
             if m.adaptive {
                 command.arg("--adaptive");
             }
-            const MULTIPASS_ENV: &str = "PIULINK_CAPTURE_NVENC_MULTIPASS";
-            const SPLIT_ENV: &str = "PIULINK_CAPTURE_NVENC_SPLIT";
-            if let Some(multipass) = m.encoder_options.nvenc.multipass {
-                command.env(MULTIPASS_ENV, multipass);
-            } else {
-                command.env_remove(MULTIPASS_ENV);
-            }
-            if let Some(split) = m.encoder_options.nvenc.split {
-                command.env(SPLIT_ENV, split);
-            } else {
-                command.env_remove(SPLIT_ENV);
-            }
+            crate::codec::configure_nvenc_worker(&mut command, m.encoder_options.nvenc);
             return Self::launch(command, m, source, None, cursor_visible);
         }
         let pq = matches!(source, DesktopSource::GraphicsCapture { pq: true, .. }
@@ -651,7 +646,7 @@ impl Capture {
         };
         let mut command = Command::new(executable);
         command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        let desktop = source.input(&mut command, m, executable, &metadata, cursor_visible)?;
+        let desktop = source.input(&mut command, m, executable, &metadata, cursor_visible, wake_idle_desktop)?;
         command.args([
             "-an",
             "-fps_mode",
@@ -834,7 +829,7 @@ impl Refresh {
         }
         self.attempted = Some(Instant::now());
         match encoder_path()
-            .and_then(|exe| Capture::spawn(mode, &exe, &active.source))
+            .and_then(|exe| Capture::spawn(mode, &exe, &active.source, false))
         {
             Ok(mut next) => {
                 next.hdr = active.hdr;
@@ -1185,7 +1180,7 @@ pub fn stream(
         if let (Some(id), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
                 let (started, target) =
-                    Capture::start_with_notice(mode, output, capture_method, None, |hdr| {
+                    Capture::start_with_notice(mode, output, capture_method, None, true, |hdr| {
                         rates.hdr(hdr, enet.peer_mut(id), key)?;
                         enet.flush();
                         Ok(())
@@ -1483,6 +1478,7 @@ mod tests {
                     monitor: output.Monitor.0 as usize,
                     pq: false,
                 },
+                false,
             )
             .unwrap();
             let first = capture.frames.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1584,6 +1580,7 @@ mod tests {
                 },
             ],
             None,
+            false,
         )
         .unwrap();
         assert!(matches!(capture.source, DesktopSource::Gdi { .. }));

@@ -97,7 +97,7 @@ impl Backend {
             Self::Nvenc => {
                 command.args([
                     "-preset",
-                    "p2",
+                    &format!("p{}", options.nvenc.preset.unwrap_or(2)),
                     "-tune",
                     "ull",
                     "-bf",
@@ -257,15 +257,32 @@ fn caps(backend: Backend, options: EncoderOptions) -> Probe {
     profile
 }
 
+pub(crate) fn configure_nvenc_worker(command: &mut Command, options: crate::engine_config::NvencOptions) {
+    const PRESET: &str = "PIULINK_CAPTURE_NVENC_PRESET";
+    if let Some(preset) = options.preset {
+        command.env(PRESET, preset.to_string());
+    } else {
+        command.env_remove(PRESET);
+    }
+    for (key, value) in [
+        ("PIULINK_CAPTURE_NVENC_MULTIPASS", options.multipass),
+        ("PIULINK_CAPTURE_NVENC_SPLIT", options.split),
+    ] {
+        if let Some(value) = value {
+            command.env(key, value);
+        } else {
+            command.env_remove(key);
+        }
+    }
+}
+
 fn probe_backend(backend: Backend, options: EncoderOptions) -> Probe {
     let native = |args: &[&str]| {
         backend == Backend::Nvenc
             && crate::media::encoder_path().is_ok_and(|path| {
-                run_probe(
-                    Command::new(path.with_file_name("piulink-dxgi-sdr.exe"))
-                        .args(args)
-                        .stdout(Stdio::null()),
-                )
+                let mut command = Command::new(path.with_file_name("piulink-dxgi-sdr.exe"));
+                configure_nvenc_worker(&mut command, options.nvenc);
+                run_probe(command.args(args).stdout(Stdio::null()))
             })
     };
     let check = |codec: Codec, main10, chroma444| {
@@ -391,6 +408,24 @@ fn run_probe(command: &mut Command) -> bool {
 #[cfg(test)]
 mod option_tests {
     use super::*;
+
+    #[test]
+    fn nvenc_preset_reaches_worker_and_ffmpeg_with_stable_fallback() {
+        for (value, expected) in [("1", Some(1)), ("7", Some(7)), ("0", None), ("8", None), ("bad", None)] {
+            let options = VideoSettings::read(&format!("nvenc_preset={value}")).encoder_options;
+            assert_eq!(options.nvenc.preset, expected);
+            let mut child = Command::new("worker");
+            configure_nvenc_worker(&mut child, options.nvenc);
+            let env = child.get_envs().find(|(key, _)| *key == "PIULINK_CAPTURE_NVENC_PRESET")
+                .unwrap().1;
+            assert_eq!(env.map(|s| s.to_string_lossy().into_owned()), expected.map(|p| p.to_string()));
+            let mut ffmpeg = Command::new("ffmpeg");
+            assert!(Backend::Nvenc.configure(&mut ffmpeg, Codec::Avc, 3000, 30, 0, options));
+            let args: Vec<_> = ffmpeg.get_args().collect();
+            let preset = format!("p{}", expected.unwrap_or(2));
+            assert!(args.windows(2).any(|pair| pair[0] == "-preset" && pair[1] == preset.as_str()));
+        }
+    }
 
     #[test]
     fn software_av1_requires_explicit_backend_and_mode() {

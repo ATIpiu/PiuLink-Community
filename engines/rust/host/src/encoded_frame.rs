@@ -31,6 +31,12 @@ impl EncodedFrame {
             if meta.read_line(&mut line)? == 0 {
                 return Ok(None);
             }
+            if line.starts_with("NVENC: created encoder preset ")
+                || line.starts_with("Desktop capture requested an initial cursor wake")
+            {
+                eprint!("{line}");
+                continue;
+            }
             if let Some(words) = line.trim_end().strip_prefix("PLRATE ") {
                 let (requested, applied) = words
                     .split_once(' ')

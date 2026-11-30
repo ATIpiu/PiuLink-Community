@@ -140,11 +140,11 @@ mod tests {
         assert_eq!(VideoSettings::read("").encoder_options.nvenc, NvencOptions::default());
         assert_eq!(
             VideoSettings::read("nvenc_twopass=full_res\nnvenc_split_encode=enabled").encoder_options.nvenc,
-            NvencOptions { multipass: Some("full_res"), split: Some("enabled") }
+            NvencOptions { preset: None, multipass: Some("full_res"), split: Some("enabled") }
         );
         assert_eq!(
             VideoSettings::read("nvenc_twopass=unknown\nnvenc_split_encode=unknown").encoder_options.nvenc,
-            NvencOptions { multipass: Some("quarter_res"), split: Some("driver_decides") }
+            NvencOptions { preset: None, multipass: Some("quarter_res"), split: Some("driver_decides") }
         );
     }
 
@@ -291,6 +291,7 @@ impl EncoderOptions {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NvencOptions {
+    pub preset: Option<u8>,
     pub multipass: Option<&'static str>,
     pub split: Option<&'static str>,
 }
@@ -298,6 +299,9 @@ pub struct NvencOptions {
 impl NvencOptions {
     fn read(config: &str) -> Self {
         Self {
+            preset: option(config, "nvenc_preset")
+                .and_then(|value| value.parse().ok())
+                .filter(|value| (1..=7).contains(value)),
             multipass: option(config, "nvenc_twopass").as_deref().map(|value| match value {
                 "disabled" => "disabled",
                 "full_res" => "full_res",
