@@ -75,7 +75,12 @@ function Get-LocalState {
     if (Get-Service -Name SunshineService -ErrorAction SilentlyContinue) { throw 'SunshineService is still registered.' }
     $hostRoot = Join-Path $programRoot 'PiuLink Host'
     $clientRoot = Join-Path $programRoot 'PiuLink Client'
-    if (Test-Path -LiteralPath (Join-Path $hostRoot 'engine/sunshine.exe')) { throw 'The installed Host still contains sunshine.exe.' }
+    $engineRoot = Join-Path $hostRoot 'engine'
+    $legacyFiles = 'sunshine.exe', 'PiuLink.Engine.exe', 'piulink_nvenc_rate.dll',
+        'tools/sunshinesvc.exe', 'tools/PiuLink.Engine.Service.exe'
+    foreach ($name in $legacyFiles) {
+        if (Test-Path -LiteralPath (Join-Path $engineRoot $name)) { throw "Legacy engine file still installed: $name." }
+    }
     $service = Get-CimInstance Win32_Service -Filter "Name='PiuLinkRustStream'"
     if ($null -eq $service -or $service.State -ne 'Running' -or $service.StartMode -ne 'Auto') {
         throw 'The Rust service must be running with automatic startup.'
