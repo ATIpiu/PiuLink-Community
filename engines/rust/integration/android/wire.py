@@ -87,6 +87,8 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_presentation(project, core)
     from decoder import integrate as integrate_decoder
     integrate_decoder(project, core)
+    from decoder_recovery import integrate as integrate_decoder_recovery
+    integrate_decoder_recovery(project, core)
     from enet import integrate as integrate_enet
     integrate_enet(native)
     from client_pair import integrate as integrate_pair
@@ -121,6 +123,8 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_feedback(native)
     from async_feedback import integrate as integrate_async_feedback
     integrate_async_feedback(native)
+    from control_route import integrate as integrate_control_route
+    integrate_control_route(native)
     from control_poll import integrate as integrate_control_poll
     integrate_control_poll(native)
     makefile = core / "Android.mk"

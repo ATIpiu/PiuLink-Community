@@ -23,18 +23,29 @@ pub unsafe extern "C" fn pl_feedback_kind(packet_type: u16, types: *const u16) -
     if types.is_null() {
         return -1;
     }
-    let types = slice::from_raw_parts(types, 5);
-    match types
-        .iter()
-        .position(|&t| t != u16::MAX && t == packet_type)
-    {
-        Some(0) => RUMBLE,
-        Some(1) => TRIGGER,
-        Some(2) => MOTION,
-        Some(3) => LED,
-        Some(4) => HDR,
-        _ => -1,
+    super::feedback::feedback_kind(packet_type, &*types.cast::<[u16; 5]>())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_android_control_route(
+    packet_type: u16,
+    types: *const u16,
+    termination_type: u16,
+    ack_type: u16,
+    out: *mut super::feedback::ControlRoute,
+) -> bool {
+    if types.is_null() || out.is_null() {
+        return false;
     }
+    let types = slice::from_raw_parts(types, 5);
+    let ids = [types[0], types[1], types[2], types[3], types[4]];
+    out.write(super::feedback::control_route(
+        packet_type,
+        &ids,
+        termination_type,
+        ack_type,
+    ));
+    true
 }
 
 #[no_mangle]
@@ -192,6 +203,37 @@ mod tests {
             assert!(pl_feedback_can_collapse(HDR, 0, HDR, 0xffff));
             assert!(!pl_feedback_can_collapse(MOTION, 2, MOTION, 2));
             assert!(!pl_feedback_can_collapse(RUMBLE, 2, TRIGGER, 2));
+        }
+    }
+
+    #[test]
+    fn android_dispatch_abi_returns_route_and_feedback_kind() {
+        let ids = [0x010b, u16::MAX, u16::MAX, u16::MAX, 0x010e];
+        let mut route = super::super::feedback::ControlRoute::default();
+        unsafe {
+            assert!(pl_android_control_route(
+                0x010e,
+                ids.as_ptr(),
+                0x0100,
+                0x55a1,
+                &mut route,
+            ));
+            assert_eq!(route.flags, 2 | 4);
+            assert_eq!(route.feedback_kind, HDR);
+            assert!(!pl_android_control_route(
+                0x010e,
+                core::ptr::null(),
+                0x0100,
+                0x55a1,
+                &mut route,
+            ));
+            assert!(!pl_android_control_route(
+                0x010e,
+                ids.as_ptr(),
+                0x0100,
+                0x55a1,
+                core::ptr::null_mut(),
+            ));
         }
     }
 

@@ -2,6 +2,7 @@
 #include "piulink_fec.h"
 #include "piulink_android_control_poll.h"
 #include "piulink_android_feedback.h"
+#include "piulink_android_control_route.h"
 #include <stdint.h>
 extern uint32_t pl_enet_wait(uint32_t,uint32_t,uint32_t);
 #include "Limelight-internal.h"
@@ -964,15 +965,6 @@ static void asyncCallbackThreadFunc(void* context) {
     }
 }
 
-static int asyncCallbackKind(unsigned short packetType) {
-    const uint16_t types[] = {
-        packetTypes[IDX_RUMBLE_DATA], packetTypes[IDX_RUMBLE_TRIGGER_DATA],
-        packetTypes[IDX_SET_MOTION_EVENT], packetTypes[IDX_SET_RGB_LED],
-        packetTypes[IDX_HDR_INFO]
-    };
-    return pl_feedback_kind(packetType, types);
-}
-
 static uint16_t asyncCallbackController(PQUEUED_ASYNC_CALLBACK cb) {
     switch (cb->typeIndex) {
     case IDX_RUMBLE_DATA: return cb->data.rumble.controllerNumber;
@@ -987,14 +979,9 @@ static bool canCollapseAsyncCallback(PQUEUED_ASYNC_CALLBACK current, PQUEUED_ASY
                                     next->typeIndex, asyncCallbackController(next));
 }
 
-static bool needsAsyncCallback(unsigned short packetType) {
-    return asyncCallbackKind(packetType) >= 0;
-}
-
-static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
+static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength, int kind) {
     PQUEUED_ASYNC_CALLBACK queuedCb;
     PlFeedback feedback = {0};
-    int kind = asyncCallbackKind(ctlHdr->type);
     LC_ASSERT(kind >= 0);
     if (kind < 0 || packetLength < (int)sizeof(*ctlHdr)) return;
     const uint8_t *body = (const uint8_t *)(ctlHdr + 1);
@@ -1163,15 +1150,29 @@ static void controlReceiveThreadFunc(void* context) {
 
             // All below codepaths must free ctlHdr!!!
 
+            const uint16_t feedbackTypes[] = {
+                (uint16_t)packetTypes[IDX_RUMBLE_DATA],
+                (uint16_t)packetTypes[IDX_RUMBLE_TRIGGER_DATA],
+                (uint16_t)packetTypes[IDX_SET_MOTION_EVENT],
+                (uint16_t)packetTypes[IDX_SET_RGB_LED],
+                (uint16_t)packetTypes[IDX_HDR_INFO]
+            };
+            PlAndroidControlRoute controlRoute = {0};
+            if (!pl_android_control_route(ctlHdr->type, feedbackTypes,
+                    (uint16_t)packetTypes[IDX_TERMINATION], 0x55A1, &controlRoute)) {
+                free(ctlHdr);
+                continue;
+            }
+
             // Process HDR data immediately to update global HDR enabled state and HDR metadata.
-            if (ctlHdr->type == 0x55A1 && packetLength == sizeof(*ctlHdr) + 8) {
+            if ((controlRoute.flags & PL_CONTROL_ROUTE_ACK) && packetLength == sizeof(*ctlHdr) + 8) {
                 uint32_t words[2];
                 memcpy(words, ctlHdr + 1, sizeof(words));
                 uint32_t operation = LE32(words[0]);
                 if (operation < 4) atomic_store(&piulinkAck[operation], (int)LE32(words[1]));
             }
             // The actual client callback will be invoked in the async callback thread.
-            if (ctlHdr->type == packetTypes[IDX_HDR_INFO]) {
+            if (controlRoute.flags & PL_CONTROL_ROUTE_HDR) {
                 typedef char PlHdrLayoutCheck[sizeof(SS_HDR_METADATA) ==
                                               sizeof(uint16_t) * PL_HDR_FIELD_COUNT ? 1 : -1];
                 uint16_t metadata[PL_HDR_FIELD_COUNT];
@@ -1191,10 +1192,10 @@ static void controlReceiveThreadFunc(void* context) {
             }
 
             // Process client callbacks in a separate thread
-            if (needsAsyncCallback(ctlHdr->type)) {
-                queueAsyncCallback(ctlHdr, packetLength);
+            if (controlRoute.flags & PL_CONTROL_ROUTE_ASYNC) {
+                queueAsyncCallback(ctlHdr, packetLength, controlRoute.feedback_kind);
             }
-            else if (ctlHdr->type == packetTypes[IDX_TERMINATION]) {
+            else if (controlRoute.flags & PL_CONTROL_ROUTE_TERMINATION) {
                 BYTE_BUFFER bb;
 
 

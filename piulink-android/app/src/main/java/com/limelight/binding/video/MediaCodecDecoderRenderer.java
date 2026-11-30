@@ -871,6 +871,38 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return true;
     }
 
+    private boolean scheduleDecoderRecovery(int exceptionKind, IllegalStateException e) {
+        while (true) {
+            int current = codecRecoveryType.get();
+            int next = MoonBridge.rustDecoderRecovery(current, exceptionKind);
+            if (next < 0) {
+                throw new IllegalStateException("Unexpected codec recovery type: " + current);
+            }
+            if (next == current) return false;
+            if (codecRecoveryType.compareAndSet(current, next)) {
+                if (exceptionKind == 1) {
+                    LimeLog.info(current == CR_RECOVERY_TYPE_FLUSH ?
+                            "Decoder flush promoted to restart for recoverable CodecException" :
+                            "Decoder requires restart for recoverable CodecException");
+                } else if (exceptionKind == 2) {
+                    LimeLog.info(current == CR_RECOVERY_TYPE_FLUSH ?
+                            "Decoder flush promoted to reset for non-recoverable CodecException" :
+                            current == CR_RECOVERY_TYPE_RESTART ?
+                                    "Decoder restart promoted to reset for non-recoverable CodecException" :
+                                    "Decoder requires reset for non-recoverable CodecException");
+                } else {
+                    LimeLog.info(current == CR_RECOVERY_TYPE_FLUSH ?
+                            "Decoder flush promoted to reset for IllegalStateException" :
+                            current == CR_RECOVERY_TYPE_RESTART ?
+                                    "Decoder restart promoted to reset for IllegalStateException" :
+                                    "Decoder requires reset for IllegalStateException");
+                }
+                e.printStackTrace();
+                return false;
+            }
+        }
+    }
+
     // Returns true if the exception is transient
     private boolean handleDecoderException(IllegalStateException e) {
         // Eat decoder exceptions if we're in the process of stopping
@@ -888,70 +920,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
 
             LimeLog.severe(codecExc.getDiagnosticInfo());
-
-            // We can attempt a recovery or reset at this stage to try to start decoding again
             if (codecRecoveryAttempts < CR_MAX_TRIES) {
-                // If the exception is non-recoverable or we already require a reset, perform a reset.
-                // If we have no prior unrecoverable failure, we will try a restart instead.
-                if (codecExc.isRecoverable()) {
-                    if (codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, CR_RECOVERY_TYPE_RESTART)) {
-                        LimeLog.info("Decoder requires restart for recoverable CodecException");
-                        e.printStackTrace();
-                    }
-                    else if (codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_FLUSH, CR_RECOVERY_TYPE_RESTART)) {
-                        LimeLog.info("Decoder flush promoted to restart for recoverable CodecException");
-                        e.printStackTrace();
-                    }
-                    else if (codecRecoveryType.get() != CR_RECOVERY_TYPE_RESET && codecRecoveryType.get() != CR_RECOVERY_TYPE_RESTART) {
-                        throw new IllegalStateException("Unexpected codec recovery type: " + codecRecoveryType.get());
-                    }
-                }
-                else if (!codecExc.isRecoverable()) {
-                    if (codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, CR_RECOVERY_TYPE_RESET)) {
-                        LimeLog.info("Decoder requires reset for non-recoverable CodecException");
-                        e.printStackTrace();
-                    }
-                    else if (codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_FLUSH, CR_RECOVERY_TYPE_RESET)) {
-                        LimeLog.info("Decoder flush promoted to reset for non-recoverable CodecException");
-                        e.printStackTrace();
-                    }
-                    else if (codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_RESTART, CR_RECOVERY_TYPE_RESET)) {
-                        LimeLog.info("Decoder restart promoted to reset for non-recoverable CodecException");
-                        e.printStackTrace();
-                    }
-                    else if (codecRecoveryType.get() != CR_RECOVERY_TYPE_RESET) {
-                        throw new IllegalStateException("Unexpected codec recovery type: " + codecRecoveryType.get());
-                    }
-                }
-
-                // The recovery will take place when all threads reach doCodecRecoveryIfRequired().
-                return false;
+                return scheduleDecoderRecovery(codecExc.isRecoverable() ? 1 : 2, e);
             }
-        }
-        else {
-            // IllegalStateException was primarily used prior to the introduction of CodecException.
-            // Recovery from this requires a full decoder reset.
-            //
-            // NB: CodecException is an IllegalStateException, so we must check for it first.
-            if (codecRecoveryAttempts < CR_MAX_TRIES) {
-                if (codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, CR_RECOVERY_TYPE_RESET)) {
-                    LimeLog.info("Decoder requires reset for IllegalStateException");
-                    e.printStackTrace();
-                }
-                else if (codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_FLUSH, CR_RECOVERY_TYPE_RESET)) {
-                    LimeLog.info("Decoder flush promoted to reset for IllegalStateException");
-                    e.printStackTrace();
-                }
-                else if (codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_RESTART, CR_RECOVERY_TYPE_RESET)) {
-                    LimeLog.info("Decoder restart promoted to reset for IllegalStateException");
-                    e.printStackTrace();
-                }
-                else if (codecRecoveryType.get() != CR_RECOVERY_TYPE_RESET) {
-                    throw new IllegalStateException("Unexpected codec recovery type: " + codecRecoveryType.get());
-                }
-
-                return false;
-            }
+        } else if (codecRecoveryAttempts < CR_MAX_TRIES) {
+            // CodecException is an IllegalStateException, so retain the legacy branch for all
+            // other failures and for Android versions without CodecException support.
+            return scheduleDecoderRecovery(0, e);
         }
 
         // Only throw if we're not in the middle of codec recovery

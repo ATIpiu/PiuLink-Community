@@ -48,6 +48,8 @@ mod android_video_reassembly;
 #[cfg(any(target_os = "android", test))]
 mod android_auto_bitrate;
 #[cfg(any(target_os = "android", test))]
+mod android_decoder_recovery;
+#[cfg(any(target_os = "android", test))]
 pub use android_auto_bitrate::{
     pl_android_auto_bitrate_feedback_init,
     pl_android_auto_bitrate_feedback_step,
