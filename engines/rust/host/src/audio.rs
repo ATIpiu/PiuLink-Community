@@ -127,6 +127,30 @@ fn packet_duration_samples(ms: u32) -> Result<usize> {
     Ok(ms as usize * 48)
 }
 
+struct AudioPacer {
+    next: Instant,
+    period: Duration,
+}
+
+impl AudioPacer {
+    fn new(start: Instant, period: Duration) -> Self {
+        Self { next: start, period }
+    }
+
+    fn delay(&self, now: Instant) -> Duration {
+        self.next.saturating_duration_since(now)
+    }
+
+    fn advance(&mut self, now: Instant) {
+        let next = self.next + self.period;
+        self.next = if next < now {
+            now + self.period
+        } else {
+            next
+        };
+    }
+}
+
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
@@ -155,6 +179,18 @@ mod timeout_tests {
             Some(Duration::from_millis(100))
         );
         assert_eq!(endpoint_poll_timeout(short, start + Duration::from_millis(1)), None);
+    }
+
+    #[test]
+    fn first_audio_capture_is_immediate_then_keeps_packet_pacing_without_catch_up() {
+        let start = Instant::now();
+        let period = Duration::from_millis(10);
+        let mut pacer = AudioPacer::new(start, period);
+        assert_eq!(pacer.delay(start), Duration::ZERO);
+        pacer.advance(start);
+        assert_eq!(pacer.delay(start), period);
+        pacer.advance(start + Duration::from_millis(35));
+        assert_eq!(pacer.delay(start + Duration::from_millis(35)), period);
     }
 }
 impl Drop for Worker {
@@ -301,15 +337,15 @@ fn transmit(
     let mut pts = 0u32;
     let mut shards = [[0u8; 1440]; 6];
     let period = Duration::from_millis(ms.into());
-    let mut next = Instant::now() + Duration::from_millis(20);
+    let mut pacer = AudioPacer::new(Instant::now(), period);
 
     eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
     while !stop.load(Ordering::Acquire) {
-        thread::sleep(next.saturating_duration_since(Instant::now()));
-        next += period;
-        if next < Instant::now() {
-            next = Instant::now() + period;
+        let delay = pacer.delay(Instant::now());
+        if !delay.is_zero() {
+            thread::sleep(delay);
         }
+        pacer.advance(Instant::now());
         if !capture.read(&mut pcm) {
             continue;
         }

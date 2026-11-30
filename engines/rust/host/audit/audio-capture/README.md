@@ -41,3 +41,17 @@ RustAnything compared 198 sample fixtures against the previous shipping DLL, inc
 The original paired Windows receiver .33 omitted the option and had no first audio packet during a 1.25-second quiet interval on the Steam virtual output. The .34 build requests continuous audio for compatible Hosts and received audio packets before any tone played. With a warm-up tone before the stereo channel test, both delivered the two independent markers and continuing desktop frames. Without warm-up, .33 captured fewer windows of the first tone in the same test. Moonlight's initial audio synchronization can drop the first frames when sound and network audio start together. The .34 request lets synchronization finish while the output is still quiet.
 
 Both sessions restored the original roles and endpoint format. The connected M367FC could reach the already installed Host over LAN but did not reach the isolated candidate's listening port. This run did not validate candidate playback on Android.
+
+## First capture attempt
+
+The Windows Rust worker attempts WASAPI capture immediately after route setup.
+Subsequent attempts keep the negotiated period and rebase an overdue deadline to
+avoid a catch-up burst. A RustAnything trace comparing the pinned Sunshine call
+sequence matched first-attempt timing for 5, 10, 20, 40 and 60 ms periods. The Opus
+fixture decoded stereo, 5.1 and 7.1 at all five periods.
+
+The Release Host and original paired Windows receiver .43 played HEVC 720p60 at
+60.1 FPS with a 5 ms Opus period. The receiver got continuous audio before the
+tone began, matched both stereo markers and exited with the original output
+roles and endpoint format restored. This run used an isolated Windows profile
+and loopback transport.
