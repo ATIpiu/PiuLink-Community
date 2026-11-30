@@ -1,0 +1,24 @@
+# Windows Graphics Capture
+
+Rust opens a WinRT capture session on the selected DXGI adapter and monitor. The capture pool provides BGRA surfaces for SDR and FP16 surfaces for HDR to the existing D3D11 converter and NVENC encoder. The capture callback signals the encoder worker, which uses the most recent available frame. Closing or resizing the output stops the worker so the Host can recover through its normal capture replacement path.
+
+Startup waits up to two seconds for the first actual desktop frame. Once streaming, the worker can encode the last converted surface if a static desktop supplies no new frame. It waits up to two negotiated frame periods between encode starts for a fresh WGC frame. The Host sends the display's HDR metadata as soon as the control peer and video endpoint are accepted, before starting the encoder. A live display change publishes new metadata when the new capture is ready.
+
+## RustAnything differential
+
+```powershell
+cargo build --locked --release --example wgc-replay
+python audit/wgc/verify.py --source $sunshine --cxx $cxx --candidate $candidate --rust-anything $rustAnything --output $scratch --outputs 0 1
+```
+
+The script compiles the retained PiuLink Sunshine `wgc_capture_t` from `src/platform/windows/display_wgc.cpp` and its declaration. The reference and candidate call the real Windows SDK on the active desktop. Both displays return matching texture dimensions and DXGI formats for SDR and HDR. An invalid monitor is rejected, and reopening a real monitor in the same process succeeds. All 12 cases matched on a 3840×2160 primary and 2560×1440 secondary monitor. The trace contains dimensions and format codes and captures no pixel data.
+
+## GPU and receiver results
+
+On a stationary 4K desktop, the native worker answered six IDR requests in 14–37 ms. Three used SDR HEVC and three used HDR AV1. The installed .40 worker returned four IDRs in 7–163 ms, with two requests exceeding the 300 ms observation window.
+
+The previously paired Windows receiver played HEVC Main 10 in an isolated session with the staged engine. That session switched from the primary HDR monitor to an SDR monitor and back, recovered after the GPU worker was terminated, then returned to idle when the receiver disconnected.
+
+Suite 0.2.185.41 upgraded the local Host to 0.2.218 and preserved all eight pairings and the Host identity. The Rust service was running, with Sunshine uninstalled. The M367FC tablet's previously paired LAN card rendered 3840×2160 AV1 HDR on all five attempts. From tap to first rendered frame the times were 1.332, 1.217, 1.153, 1.137, and 1.222 seconds. The Android compositor reported BT.2020 PQ in all five trials. The existing client reconfigured its decoder, then displayed a first frame in 96–137 ms.
+
+During a 60-second moving-photo workload at a negotiated 4K60 HDR, the tablet display averaged 58.37 presentations per second with a 25.01 ms P95 interval. A separate 12-second trace retained a 3.69-second buffer-history window for the video surface, with 212 unique buffers at 57.16 per second and a 25.06 ms P95 interval. Both sessions returned to idle after disconnect.

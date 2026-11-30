@@ -343,6 +343,16 @@ impl Capture {
         capture: Option<&str>,
         deadline: Option<Instant>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
+        Self::start_with_notice(m, output, capture, deadline, |_| Ok(()))
+    }
+
+    fn start_with_notice(
+        m: Mode,
+        output: Option<&str>,
+        capture: Option<&str>,
+        deadline: Option<Instant>,
+        notify_hdr: impl FnOnce(Option<[u16; 13]>) -> Result<()>,
+    ) -> Result<(Self, crate::input::PointerTarget)> {
         let index = output
             .map(crate::display::output_index)
             .transpose()?
@@ -420,9 +430,8 @@ impl Capture {
                 ordered.push(*source);
             }
         }
-        let mut capture = Self::try_sources(m, &encoder_path()?, &ordered, deadline)?;
-        if m.main10 {
-            capture.hdr = hdr.map(|desc| {
+        let metadata = if m.main10 {
+            let metadata = hdr.map(|desc| {
                 [
                     35400,
                     14600,
@@ -439,7 +448,15 @@ impl Capture {
                     desc.MaxFullFrameLuminance as u16,
                 ]
             });
-        }
+            // Publish display metadata over the authenticated control channel
+            // before opening the encoder, giving the receiver time to configure.
+            notify_hdr(metadata)?;
+            metadata
+        } else {
+            None
+        };
+        let mut capture = Self::try_sources(m, &encoder_path()?, &ordered, deadline)?;
+        capture.hdr = metadata;
         Ok((
             capture,
             crate::input::PointerTarget {
@@ -1096,9 +1113,14 @@ pub fn stream(
             Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e.into()),
             _ => {}
         }
-        if let (Some(_), Some(addr)) = (peer_id, dest) {
+        if let (Some(id), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
-                let (started, target) = Capture::start(mode, output, capture_method, None)?;
+                let (started, target) =
+                    Capture::start_with_notice(mode, output, capture_method, None, |hdr| {
+                        rates.hdr(hdr, enet.peer_mut(id), key)?;
+                        enet.flush();
+                        Ok(())
+                    })?;
                 input.select_target(target)?;
                 capture = Some(started);
                 if let Some(route) = audio_route.take() {
@@ -1172,10 +1194,6 @@ pub fn stream(
             {
                 Ok(frame) => {
                     let captured = capture.presentation_time(frame.pts);
-                    if mode.main10 && !first_sent {
-                        rates.hdr(capture.hdr, enet.peer_mut(peer_id.unwrap()), key)?;
-                        enet.flush();
-                    }
                     sender.send(&video, addr, &frame, captured, mode)?;
                     capture.sent(&frame, sender.frame);
                     if let Some(ack) = frame.rate_ack {

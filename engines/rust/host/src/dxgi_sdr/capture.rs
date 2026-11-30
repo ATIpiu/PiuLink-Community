@@ -56,13 +56,6 @@ impl Desktop {
             &format!("output_idx={index}:framerate={rate}:output_fmt=rgbaf16:force_fmt=1"),
         )
     }
-    pub fn graphics(monitor: usize, rate: &str, hdr: bool) -> Result<Self> {
-        let format = if hdr { "rgbaf16" } else { "bgra" };
-        Self::filter(
-            c"gfxcapture",
-            &format!("hmonitor={monitor}:max_framerate={rate}:output_fmt={format}"),
-        )
-    }
     fn filter(filter: &std::ffi::CStr, options: &str) -> Result<Self> {
         let mut desktop = unsafe {
             Self {

@@ -9,6 +9,8 @@ mod colorspace;
 mod gpu;
 #[path = "../dxgi_sdr/nvenc.rs"]
 mod nvenc;
+#[path = "../dxgi_sdr/wgc.rs"]
+mod wgc;
 #[path = "../dxgi_sdr/white.rs"]
 mod white;
 
