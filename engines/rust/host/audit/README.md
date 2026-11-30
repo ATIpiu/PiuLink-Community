@@ -19,6 +19,8 @@
 
 其余 1,161 个函数由 Codex CLI 指定 GPT-6 Luna 并行完成一次静态初审。每行均有原版职责和核验结论，已找到的实现、证据和待查分支登记在 [完整 CSV](luna-native-function-audit.csv)。[审查汇总](luna-native-function-audit.md) 记录通过边界和仍无法判定的项目。
 
+配置、输入和 RTSP 的 66 条未决项已做定向复查。47 条获得新的分类，全表待定位项降为 636 条。[定向复查](luna-native-function-audit.md#配置输入和-rtsp-的定向复查) 记录了未接通的编码器设置、显示映射和输入差异。
+
 ## 已知功能差距
 
 套件 0.2.185.46 原地升级、Rust 服务拉起新工作进程和原配对平板的局域网 4K HDR 实播见 [Windows 套件验收](windows-suite18546.md)。前一版的原配对 Windows 接收器两次画面测量见 [0.2.185.45 套件验收](windows-suite18545.md)。
