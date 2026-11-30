@@ -271,6 +271,94 @@ def rtsp_record(text):
     return text
 
 
+def rtsp_handshake(text):
+    text = once(text, "static char* controlStreamId;\n", "")
+    text = once(text, "static bool sendVideoAnnounce(PRTSP_MESSAGE response, int* error)",
+                "static bool sendVideoAnnounce(PRTSP_MESSAGE response, char* target, int* error)")
+    text = once(text, 'initializeRtspRequest(&request, "ANNOUNCE",\n'
+                '                                APP_VERSION_AT_LEAST(7, 1, 431) ? controlStreamId : "streamid=video")',
+                'initializeRtspRequest(&request, "ANNOUNCE", target)')
+    begin = text.index("// Perform RTSP Handshake")
+    native = text[begin:]
+
+    def take(start, end):
+        first = native.index(start)
+        return native[first:native.index(end, first)]
+
+    def response_part(start, end):
+        return take(start, end).replace("response.", "response->").replace("&response,", "response,")
+
+    target = take("        // If we have an RTSP URL", "    switch (AppVersionQuad[0])")
+    enet = take("        ENetAddress address;", "enet_host_flush(client);") + "enet_host_flush(client);\n"
+    cleanup = take("    // Cleanup the ENet stuff", "    return ret;")
+    describe = response_part("        // Look for the SDP attribute that indicates", "        // Parse the Opus surround parameters")
+    audio = response_part("        // Parse the audio port", "        hasSessionId = true;")
+    audio = once(audio, 'sessionIdString = strdup(strtok_r(sessionId, ";", &strtokCtx));',
+                 'char* token = strtok_r(sessionId, ";", &strtokCtx);\n'
+                 '        sessionIdString = token != NULL ? strdup(token) : NULL;')
+    audio = audio.replace("ret = -1;\n            goto Exit;", "return -1;")
+    video = response_part("        // Parse the Sunshine ping payload protocol extension if present\n"
+                          "        memset(&VideoPingPayload", "        freeMessage(&response);")
+    control = response_part("        // Parse the Sunshine control connect data extension", "        freeMessage(&response);")
+    return text[:begin] + """extern uint32_t pl_client_rtsp_video_format(uint32_t, uint32_t, bool, bool);
+
+static void rtspPrepare(void *context, bool enet, int32_t version, bool preferSessionUrl) {
+    PSERVER_INFORMATION serverInfo = context;
+    useEnet = enet;
+    currentSeqNumber = 1;
+    hasSessionId = false;
+    rtspClientVersion = version;
+    AudioEncryptionEnabled = false;
+    encryptedRtspEnabled = serverInfo->rtspSessionUrl && strstr(serverInfo->rtspSessionUrl, "rtspenc://");
+    if (preferSessionUrl) {
+""" + target + """}
+
+static int32_t rtspOpenEnet(void) {
+""" + enet + """    return 0;
+}
+
+static void rtspCleanup(void) {
+""" + cleanup + """}
+
+static int32_t rtspDescribeEffects(void *context, PRTSP_MESSAGE response) {
+    PSERVER_INFORMATION serverInfo = context;
+    if (response->payload == NULL || response->payloadLength == 0) {
+        Limelog("RTSP DESCRIBE is missing its SDP payload\\n");
+        return -1;
+    }
+    NegotiatedVideoFormat = pl_client_rtsp_video_format(
+        StreamConfig.supportedVideoFormats, serverInfo->serverCodecModeSupport,
+        strstr(response->payload, "AV1/90000") != NULL,
+        strstr(response->payload, "sprop-parameter-sets=AAAAAU") != NULL);
+    if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H264) &&
+            (StreamConfig.width > 4096 || StreamConfig.height > 4096)) {
+        Limelog("WARNING: Host PC doesn't support HEVC. Streaming at resolutions above 4K using H.264 will likely fail!\\n");
+    }
+""" + describe + """    return parseOpusConfigurations(response);
+}
+
+static int32_t rtspAudioEffects(PRTSP_MESSAGE response) {
+    char* sessionId;
+    char* pingPayload;
+    char* strtokCtx = NULL;
+""" + audio + """    hasSessionId = true;
+    return 0;
+}
+
+static int32_t rtspVideoEffects(PRTSP_MESSAGE response) {
+    char* pingPayload;
+""" + video + """    return 0;
+}
+
+static int32_t rtspControlEffects(PRTSP_MESSAGE response) {
+    char* connectData;
+""" + control + """    return 0;
+}
+
+#include "piulink_rtsp_handshake.inc"
+"""
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
@@ -288,7 +376,7 @@ def integrate(src, platform):
         replacements["InputStream.c"] = lambda text: client_inputs(client_pointer(client_keyboard(text)))
         shutil.copy2(wire / "fec.h", src / "piulink_fec.h")
         replacements["Connection.c"] = connection
-        replacements["RtspConnection.c"] = lambda text: rtsp_record(rtsp_tcp(opus_sdp(text)))
+        replacements["RtspConnection.c"] = lambda text: rtsp_handshake(rtsp_record(rtsp_tcp(opus_sdp(text))))
         replacements["ControlStream.c"] = lambda text: control_cipher(control_interrupt(text))
         replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + client_audio(text)
         replacements["Limelight-internal.h"] = lambda text: once(
@@ -301,6 +389,7 @@ def integrate(src, platform):
         shutil.copy2(here / "piulink_client_control_cipher.h", src)
         shutil.copy2(here / "client_rtsp_tcp.inc", src / "piulink_rtsp_tcp.inc")
         shutil.copy2(here / "client_rtsp_record.inc", src / "piulink_rtsp_record.inc")
+        shutil.copy2(here / "client_rtsp_handshake.inc", src / "piulink_rtsp_handshake.inc")
     updates = []
     for name, transform in replacements.items():
         path = src / name
