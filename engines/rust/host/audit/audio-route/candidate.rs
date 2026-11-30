@@ -1,5 +1,6 @@
 mod engine_config;
 mod audio_format;
+mod display_remap;
 mod audio_route {
     include!("audio_route.rs");
 

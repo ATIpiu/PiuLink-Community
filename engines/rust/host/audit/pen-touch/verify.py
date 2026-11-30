@@ -38,7 +38,7 @@ rows.extend(
 )
 (work / "inputs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
 tool = args.rust_anything.resolve()
-run(tool, "app", "record", ".", "--no-traps", "--name", "pen-touch", "--inputs", "inputs.jsonl", "--", "./original.exe")
+run(tool, "app", "record", ".", "--no-traps", "--name", "pen-touch", "--inputs", "inputs.jsonl", "--", str(work / "original.exe"))
 with (work / "replay.json").open("w", encoding="utf-8") as report:
     run(tool, "app", "replay", ".", "--build", "./candidate.exe", "--json", stdout=report)
 result = json.loads((work / "replay.json").read_text())

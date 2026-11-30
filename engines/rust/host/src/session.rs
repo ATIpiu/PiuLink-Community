@@ -669,12 +669,29 @@ mod tests {
         seq: u32,
         method: &str,
     ) -> Option<String> {
+        exchange_request(address, port, key, seq, method, "/", "")
+    }
+
+    fn exchange_request(
+        address: HostAddress,
+        port: u16,
+        key: &[u8; 16],
+        seq: u32,
+        method: &str,
+        target: &str,
+        body: &str,
+    ) -> Option<String> {
         let mut socket = TcpStream::connect(address.with_port(port)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut request = vec![0; 24];
-        write!(request, "{method} / RTSP/1.0\r\nCSeq: {seq}\r\n\r\n").unwrap();
+        write!(
+            request,
+            "{method} {target} RTSP/1.0\r\nCSeq: {seq}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
         assert!(rtsp_record::seal(key, false, seq, &mut request));
         socket.write_all(&request).unwrap();
         let mut record = vec![];
@@ -684,6 +701,110 @@ mod tests {
         }
         assert!(rtsp_record::open(key, true, &mut record));
         String::from_utf8(record.split_off(24)).ok()
+    }
+
+    #[test]
+    fn negotiated_rtsp_session_reports_capabilities_and_recovers_from_a_rejected_offer() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let playing = AtomicBool::new(false);
+        let key = [0x37; 16];
+        let transport = Transport::new(
+            loopback(),
+            None,
+            Selection {
+                backend: crate::encoder_policy::Backend::Nvenc,
+                support: crate::codec_support::CodecSupport {
+                    hevc: 3,
+                    av1: 3,
+                    invalidate: true,
+                    ..crate::codec_support::CodecSupport::AVC_ONLY
+                },
+            },
+        )
+        .unwrap();
+        let session = transport.id.clone();
+        let ping = transport.ping.clone();
+        let connect = transport.connect;
+        let ports = [
+            ("audio", transport.audio.local_addr().unwrap().port()),
+            ("video", transport.video.local_addr().unwrap().port()),
+            ("control", transport.control.local_addr().unwrap().port()),
+        ];
+
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                transport.run(
+                    listener,
+                    loopback(),
+                    &key,
+                    0,
+                    &stop,
+                    &playing,
+                    &Diagnostics::default(),
+                )
+            });
+            let result = std::panic::catch_unwind(|| {
+                let request = |seq, method: &str, target: &str, body: &str, code: &str| {
+                    let response = exchange_request(loopback(), port, &key, seq, method, target, body)
+                        .expect("authenticated RTSP response");
+                    let (headers, payload) = response.split_once("\r\n\r\n").unwrap();
+                    let status = headers.lines().next().unwrap();
+                    assert_eq!(status.split_whitespace().nth(1).unwrap(), code);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .unwrap();
+                    assert_eq!(length.parse::<usize>().unwrap(), payload.len());
+                    assert!(headers.lines().any(|line| line == format!("CSeq: {seq}")));
+                    response
+                };
+                request(1, "SETUP", "streamid=video", "", "455");
+                let description = request(2, "DESCRIBE", "/", "", "200");
+                for field in [
+                    "a=x-ss-general.featureFlags:",
+                    "a=x-ss-general.encryptionSupported:7",
+                    "a=x-ss-general.encryptionRequested:7",
+                    "a=x-nv-video[0].refPicInvalidation:1",
+                    "sprop-parameter-sets=AAAAAU",
+                    "a=rtpmap:98 AV1/90000",
+                    "a=fmtp:97 surround-params=",
+                ] {
+                    assert!(description.contains(field), "missing DESCRIBE field {field}");
+                }
+                for (i, (channel, udp_port)) in ports.into_iter().enumerate() {
+                    let reply = request(
+                        3 + i as u32,
+                        "SETUP",
+                        &format!("streamid={channel}"),
+                        "",
+                        "200",
+                    );
+                    assert!(reply.contains(&format!("\r\nSession: {session};timeout = 90\r\n")));
+                    assert!(reply.contains(&format!("\r\nTransport: server_port={udp_port}\r\n")));
+                    if channel == "control" {
+                        assert!(reply.contains(&format!("\r\nX-SS-Connect-Data: {connect}\r\n")));
+                    } else {
+                        assert!(reply.contains(&format!("\r\nX-SS-Ping-Payload: {ping}\r\n")));
+                    }
+                }
+                let sdp = crate::media::TEST_STEREO_SDP;
+                request(6, "ANNOUNCE", "/", sdp, "200");
+                let insufficient_encryption = sdp.replace("encryptionEnabled:7", "encryptionEnabled:6");
+                request(7, "ANNOUNCE", "/", &insufficient_encryption, "461");
+                request(8, "PLAY", "/", "", "455");
+                request(9, "ANNOUNCE", "/", sdp, "200");
+                let play = request(10, "PLAY", "/", "", "200");
+                assert!(play.starts_with("RTSP/1.0 200 OK\r\n"));
+            });
+            stop.store(true, Ordering::Release);
+            if let Err(failure) = result {
+                std::panic::resume_unwind(failure);
+            }
+            worker.join().unwrap().unwrap();
+            assert!(playing.load(Ordering::Acquire));
+        });
     }
 
     #[test]

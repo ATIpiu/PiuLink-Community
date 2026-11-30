@@ -25,6 +25,8 @@
 
 ## 已知功能差距
 
+按会话、媒体、输入、音频、应用和安装验收的当前结果见 [Windows Host 功能分组验收](functional-acceptance.md)。
+
 套件 0.2.185.46 原地升级、Rust 服务拉起新工作进程和原配对平板的局域网 4K HDR 实播见 [Windows 套件验收](windows-suite18546.md)。前一版的原配对 Windows 接收器两次画面测量见 [0.2.185.45 套件验收](windows-suite18545.md)。
 
 0.2.185.51 搭载 NVIDIA 全局设置恢复和 ViGEmBus 安装入口。已原地升级并保留八个配对，安装版 Windows 客户端和 M367FC 平板均原配对实播通过。Rust 服务成功重启工作进程且平板重连通过。30 色块对照中平板 SDR 最大单通道误差为 2，HDR 截图的亮部被压低。实际整机重启仍待验收。[0.2.185.51 证据](windows-suite18551.md)

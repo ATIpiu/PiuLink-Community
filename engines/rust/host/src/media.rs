@@ -1320,9 +1320,11 @@ pub fn stream(
 }
 
 #[cfg(test)]
+pub(crate) const TEST_STEREO_SDP: &str = "a=x-nv-audio.surround.channelMask:3\r\na=x-nv-audio.surround.AudioQuality:0\r\na=x-nv-video[0].maxNumReferenceFrames:1\r\na=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:8000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
+
+#[cfg(test)]
 mod tests {
-    use super::*;
-    const SDP: &str = "a=x-nv-audio.surround.channelMask:3\r\na=x-nv-audio.surround.AudioQuality:0\r\na=x-nv-video[0].maxNumReferenceFrames:1\r\na=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:8000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
+    use super::{TEST_STEREO_SDP as SDP, *};
     #[test]
     #[ignore = "requires a Windows desktop, NVENC and FFmpeg with trace_headers"]
     fn h264_sequence_respects_announced_reference_limit() {

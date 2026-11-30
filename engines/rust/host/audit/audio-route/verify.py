@@ -27,11 +27,12 @@ windows = (a.source / "src/platform/windows/audio.cpp").read_text(encoding="utf8
 run(a.cxx.resolve(), "-std=c++20", "-O1", "-static", "-iquote", work, audit/"original.cpp",
     "-lksuser", "-o", "original.exe")
 manifest = (host/"Cargo.toml").read_text().replace('default-run = "piulink-stream-host"', 'default-run = "route-audit"')
+manifest = manifest.replace('path = ".."', 'path = ' + json.dumps(host.parent.as_posix()))
 (work/"Cargo.toml").write_text(manifest+'\n[workspace]\n[[bin]]\nname="route-audit"\npath="src/main.rs"\n')
 shutil.copy(host/"Cargo.lock",work)
 (work/"src").mkdir()
 shutil.copy(audit/"candidate.rs",work/"src/main.rs")
-for name in ("audio_route","engine_config","audio_format"):
+for name in ("audio_route","engine_config","audio_format","display_remap"):
     shutil.copy(host/f"src/{name}.rs",work/"src")
 build = run(a.cargo.resolve(),"build","--locked","--bin","route-audit","--message-format=json",capture_output=True,text=True)
 exe = next(row["executable"] for row in map(json.loads,build.stdout.splitlines())
