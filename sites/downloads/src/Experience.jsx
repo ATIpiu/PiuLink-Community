@@ -360,6 +360,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "上传日志时可描述问题",
+    tag: "windows-0.2.198",
+    date: "2026-11-30",
+    changes: [
+      "Windows、Android、macOS、Linux 控制端和 iOS 可随诊断摘要附上问题描述。",
+      "填写时可参考设备与功能、操作步骤和遇到的现象。描述可选，最多 500 字。",
+    ],
+  },
+  {
     title: "公网邀请连接失败诊断",
     tag: "windows-0.2.196",
     date: "2026-11-30",
