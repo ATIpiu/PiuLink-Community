@@ -18,8 +18,8 @@ Windows 整合版在 `main` 上使用基于 Sunshine 的串流引擎，并保留
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版，小包或完整 EXE](https://atipiu.github.io/PiuLink-Community/?platform=windows#downloads) | [0.2.191](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.191) |
-| Android | [通用或 ARM64 APK](https://atipiu.github.io/PiuLink-Community/?platform=android#downloads) | [0.3.302](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.302) |
+| Windows x64 | [整合版，小包或完整 EXE](https://atipiu.github.io/PiuLink-Community/?platform=windows#downloads) | [0.2.192](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.192) |
+| Android | [通用或 ARM64 APK](https://atipiu.github.io/PiuLink-Community/?platform=android#downloads) | [0.3.304](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.304) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://atipiu.github.io/PiuLink-Community/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://atipiu.github.io/PiuLink-Community/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://atipiu.github.io/PiuLink-Community/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |

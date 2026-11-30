@@ -359,6 +359,18 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 整合版 0.2.192",
+    tag: "windows-0.2.192",
+    date: "2026-11-30",
+    changes: ["Windows Hello 可用时，通过 PIN 或生物识别授权信任。", "电脑不支持当前验证接口或未配置 Hello 时，主人可在本机核对设备后点击确认。"],
+  },
+  {
+    title: "Android 0.3.304",
+    tag: "android-0.3.304",
+    date: "2026-11-30",
+    changes: ["首页设备名和连接状态跟随所选主题，深色模式下刷新列表也能看清。", "内置电脑键盘加宽 Shift、回车、退格和空格，方向键按倒 T 形排列。"],
+  },
+  {
     title: "Windows 整合版 0.2.191",
     tag: "windows-0.2.191",
     date: "2026-11-29",
