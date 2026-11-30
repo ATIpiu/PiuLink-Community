@@ -13,3 +13,18 @@ git grep -n -E 'round_robin[.]h|make_round_robin|round_robin_util|it_wrap_t' -- 
 ## 音频样本队列和分片
 
 原版 `src/audio.cpp` 的采集、编码和包发送通过队列解耦。Rust 的 WASAPI、Opus、分片和 UDP 发送路径由同一个音频工作线程顺序执行。音频分片用固定数组索引替换了旧 `buffer_t` 指针表的索引。队列产消、满载时处理、有限等待和停止唤醒仍按各自调用点验收。已找到读写路径的通用函数更新在 [1,161 条核验表](luna-native-function-audit.csv)。
+
+编码队列的容量、正常消费、超时、满载及管道关闭证据见 [Windows 编码队列验证](queue-pressure/README.md)。Windows 手柄反馈的原版 `peek()` 后接 `pop()`，Rust 在单次 `try_recv()` 中检查并取值。其他调用点仍按对应子系统核对。
+
+## Windows DNS-SD 完成通知
+
+固定源码里 `alarm_raw_t` 或其别名的外部调用只出现在 Linux 音频和 Windows mDNS。Windows 构建包含 `src/platform/windows/publish.cpp`。该文件构造一个独立 alarm，注册 `DnsServiceRegister` 或 `DnsServiceDeRegister` 的回调，回调以左值调用 `ring`，主流程调用无参 `wait()` 后读取非 const `status()`。
+
+Rust `mdns::submit` 对每次注册或移除构造独立的回调上下文和完成信道。原生回调向接收者移交 SDK 状态和服务实例。接收端有明确超时并处理停止与晚到回调。四条有调用的定义对应这里的 Rust 替代路径。右值重载、带谓词的等待、限时及截止时间重载、const 读取与 reset 没有 Windows 调用，八条定义按 Windows 范围排除。
+
+在本机 Windows DNS-SD 上复跑 3 项测试，覆盖发布、解析、移除，以及取消后晚到回调和忽略回环地址。详见 [mDNS 验证](mdns/README.md)。
+
+```powershell
+git grep -n -E '\balarm_(raw_)?t\b|\bmake_alarm\b' -- ':!src/thread_safe.h'
+cargo test --locked --release --bin piulink-stream-host mdns -- --include-ignored
+```

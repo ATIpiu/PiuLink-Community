@@ -33,6 +33,7 @@ mod diagnostics_history;
 mod enrollment;
 mod engine_config;
 mod encoded_frame;
+mod capture_queue;
 mod frame_rate;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;

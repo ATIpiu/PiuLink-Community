@@ -323,6 +323,8 @@ impl Drop for DesktopWorker {
     }
 }
 
+const CAPTURE_START_TIMEOUT: Duration = Duration::from_secs(3);
+
 struct Capture {
     child: Child,
     last_sent: Option<crate::video_control::SentPictures>,
@@ -333,7 +335,7 @@ struct Capture {
     hdr: Option<[u16; 13]>,
     first: Option<EncodedFrame>,
     clock: Option<(Duration, Instant)>,
-    frames: mpsc::Receiver<EncodedFrame>,
+    frames: crate::capture_queue::Receiver,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -569,9 +571,8 @@ impl Capture {
                     continue;
                 }
             };
-            let timeout = Duration::from_secs(3);
-            let timeout = deadline.map_or(timeout, |end| {
-                timeout.min(end.saturating_duration_since(Instant::now()))
+            let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
+                CAPTURE_START_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
             });
             if let Ok(frame) = capture.frames.recv_timeout(timeout) {
                 capture.first = Some(frame);
@@ -722,13 +723,13 @@ impl Capture {
                 .take()
                 .context("capture metadata unavailable")?,
         );
-        let (tx, frames) = mpsc::sync_channel(3);
+        let (tx, frames) = crate::capture_queue::channel(3);
         thread::spawn(move || {
             let max = 4092 * (m.packet - 16) - 8;
             loop {
                 match EncodedFrame::read(&mut meta, &mut output, max) {
                     Ok(Some(frame)) => {
-                        if tx.send(frame).is_err() {
+                        if !tx.push(frame) {
                             break;
                         }
                     }
@@ -809,22 +810,19 @@ impl Refresh {
     fn client_request(&mut self, mode: Mode, active: &mut Capture) {
         if !matches!(active.source, DesktopSource::Native { .. }) {
             self.request(mode, active);
-        } else if !self
-            .attempted
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
-        {
+        } else if self.can_request() {
             self.attempted = Some(Instant::now());
             if let Some(pipe) = active.child.stdin.as_mut() {
                 let _ = writeln!(pipe, "idr");
             }
         }
     }
+    fn can_request(&self) -> bool {
+        self.pending.is_none()
+            && self.attempted.is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
+    }
     fn request(&mut self, mode: Mode, active: &Capture) {
-        if self.pending.is_some()
-            || self
-                .attempted
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
-        {
+        if !self.can_request() {
             return;
         }
         self.attempted = Some(Instant::now());
@@ -851,7 +849,7 @@ impl Refresh {
             Ok(_) | Err(mpsc::TryRecvError::Empty)
                 if self
                     .attempted
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2)) =>
+                    .is_some_and(|t| t.elapsed() < CAPTURE_START_TIMEOUT) =>
             {
                 return
             }
@@ -1253,6 +1251,9 @@ pub fn stream(
             refresh.poll(capture);
             capture.sync_cursor();
             refresh.apply_range(mode, capture);
+            if refresh.can_request() && capture.frames.take_keyframe_request() {
+                refresh.client_request(mode, capture);
+            }
             match capture
                 .first
                 .take()
@@ -1440,6 +1441,90 @@ mod tests {
         assert!(capture.first.take().unwrap().key);
         let next = capture.frames.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!next.key);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop, WGC and native NVENC"]
+    fn saturated_desktop_capture_resumes_with_an_independent_picture() {
+        for format in ["1", "2"] {
+            let mode = Mode::from_sdp(
+                &SDP.replace("bitStreamFormat:0", &format!("bitStreamFormat:{format}"))
+                    .replace("encoderCscMode:3", "encoderCscMode:2"),
+                None,
+                None,
+            )
+            .unwrap();
+            let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None).unwrap();
+            assert!(capture.native_rate());
+            let first = capture.first.take().unwrap();
+            assert!(first.key);
+
+            // Let the real encoder fill the queue without advancing the sender.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !capture.frames.take_keyframe_request() {
+                assert!(Instant::now() < deadline, "capture queue did not overflow");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let mut refresh = Refresh::default();
+            let requested = Instant::now();
+            refresh.client_request(mode, &mut capture);
+            let key = capture.frames.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(key.key);
+            assert!(key.skipped_before >= 4);
+            let following = capture.frames.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(!following.key && following.skipped_before == 0);
+            assert_eq!(
+                following.native_index,
+                key.native_index.map(|index| index + 1)
+            );
+            let recovery_ms = requested.elapsed().as_millis();
+
+            // A fresh decoder must decode both pictures without any of the discarded GOP.
+            let demuxer = if mode.codec == Codec::Av1 { "obu" } else { "hevc" };
+            let mut decoder = Command::new(encoder_path().unwrap())
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-f",
+                    demuxer,
+                    "-i",
+                    "pipe:0",
+                    "-frames:v",
+                    "2",
+                    "-f",
+                    "framemd5",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                let mut input = decoder.stdin.take().unwrap();
+                input.write_all(&key.data).unwrap();
+                input.write_all(&following.data).unwrap();
+            }
+            let decoded = decoder.wait_with_output().unwrap();
+            assert!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            let digest = String::from_utf8(decoded.stdout).unwrap();
+            assert!(digest.contains("1280x720"));
+            assert_eq!(
+                digest.lines().filter(|line| line.starts_with("0,")).count(),
+                2
+            );
+            eprintln!(
+                "{} recovered after {} discarded frames in {recovery_ms} ms",
+                mode.codec.format(),
+                key.skipped_before,
+            );
+        }
     }
 
     #[test]
