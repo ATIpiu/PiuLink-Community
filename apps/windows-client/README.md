@@ -32,7 +32,8 @@ and automation. See the [Windows CLI guide](../../docs/CLI.md) for usage and exa
   [Decoder state verification](engine/audit/decoder-state/README.md) ·
   [Audio playback verification](engine/audit/audio-playback/README.md) ·
   [libsoundio verification](engine/audit/soundio-playback/README.md) ·
-  [Connection lifecycle verification](engine/audit/connection-lifecycle/README.md)
+  [Connection lifecycle verification](engine/audit/connection-lifecycle/README.md) ·
+  [Session termination verification](engine/audit/session-termination/README.md)
 
 The source remains GPL-3.0-only because it incorporates Moonlight components. Corresponding license
 and notice files are installed beside the native library.

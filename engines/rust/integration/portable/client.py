@@ -141,13 +141,39 @@ def connection(text):
     text = once(text, "// Stop the connection by undoing", '#include "piulink_connection.inc"\n\n// Stop the connection by undoing')
     start = text.index("    if (stage == STAGE_INPUT_STREAM_START)")
     end = text.index("    LC_ASSERT(stage == STAGE_NONE);", start)
-    text = text[:start] + "    pl_client_connection_unwind(&stage, plStopNativeStage);\n" + text[end:]
+    text = text[:start] + "    pl_client_connection_unwind(&stage, plStopNativeStage);\n    pl_client_termination_drain();\n" + text[end:]
     start = text.index('    Limelog("Initializing platform...");')
     end = text.index("\nCleanup:", start)
     # An earlier validation can jump directly to Cleanup, so keep this a C struct.
-    return text[:start] + """    NativeConnectionContext context = { serverInfo, renderContext, audioContext, drFlags, arFlags };
+    text = text[:start] + """    NativeConnectionContext context = { serverInfo, renderContext, audioContext, drFlags, arFlags };
     err = pl_client_connection_start(&stage, &plConnectionOps, &context);
 """ + text[end:]
+    start = text.index("static ConnListenerConnectionTerminated originalTerminationCallback;")
+    end = text.index("// Common globals", start)
+    text = text[:start] + "\n" + text[end:]
+    text = once(text, "volatile bool ConnectionInterrupted;\n", "")
+    text = once(text, "    ConnectionInterrupted = true;", "    pl_client_termination_interrupt();")
+    text = once(text, "    // Disable termination callbacks now\n    alreadyTerminated = true;\n\n", "")
+    text = once(text, "    originalTerminationCallback = clCallbacks->connectionTerminated;\n", "")
+    text = once(text, "    alreadyTerminated = false;\n    ConnectionInterrupted = false;",
+                "    pl_client_termination_arm(clCallbacks->connectionTerminated);")
+    start = text.index("static void terminationCallbackThreadFunc(")
+    end = text.index("static bool parseRtspPortNumberFromUrl", start)
+    return text[:start] + """static void ClInternalConnectionTerminated(int errorCode)
+{
+    if (!pl_client_termination_signal(errorCode)) {
+        Limelog("Failed to create asynchronous termination thread\\n");
+    }
+}
+
+""" + text[end:]
+
+
+def control_interrupt(text):
+    marker = "ConnectionInterrupted = true;"
+    if text.count(marker) != 6:
+        raise ValueError("Unsupported Windows control-stream interruption paths")
+    return text.replace(marker, "LiInterruptConnection();")
 
 
 def integrate(src, platform):
@@ -159,8 +185,14 @@ def integrate(src, platform):
         replacements["RtspParser.c"] = parser
     if platform == "windows":
         replacements["Connection.c"] = connection
+        replacements["ControlStream.c"] = control_interrupt
+        replacements["Limelight-internal.h"] = lambda text: once(
+            text, "extern volatile bool ConnectionInterrupted;",
+            '#include "piulink_client_termination.h"\n#define ConnectionInterrupted (pl_client_termination_interrupted())',
+        )
         shutil.copy2(here / "client_connection.inc", src / "piulink_connection.inc")
         shutil.copy2(here / "piulink_client_connection.h", src)
+        shutil.copy2(here / "piulink_client_termination.h", src)
     updates = []
     for name, transform in replacements.items():
         path = src / name
