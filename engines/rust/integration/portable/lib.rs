@@ -25,6 +25,9 @@ mod client_control_route;
 #[path = "../wire/android_feedback.rs"]
 mod client_feedback;
 #[cfg(any(target_os = "windows", test))]
+#[path = "../wire/client_frame_feedback.rs"]
+mod client_frame_feedback;
+#[cfg(any(target_os = "windows", test))]
 #[path = "../wire/enet.rs"]
 mod enet;
 #[cfg(any(target_os = "windows", test))]

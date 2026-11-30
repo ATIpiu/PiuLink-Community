@@ -281,6 +281,14 @@ the Rust throughput history. The Rust parser accepts the version 1 commands
 sent by WPF, and the Host confirmed both manual rates and all three
 content-adaptive-off commands. These trials used the local Windows receiver.
 
+The .54 receiver uses the Android Rust policy for periodic loss and FEC
+feedback, keyframe requests, and reference invalidation. RustAnything matched
+134 traces from the pinned Windows C path. Two original-pairing HEVC streams
+rendered at 60.1 and 60.0 FPS and decoded both stereo markers. Under injected
+frame loss, the receiver sent both keyframe and reference-invalidation requests,
+confirmed a lower bitrate with the Host, and returned to 59.8 FPS. These were
+isolated loopback tests. [Frame feedback verification](engine/audit/frame-feedback/README.md)
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

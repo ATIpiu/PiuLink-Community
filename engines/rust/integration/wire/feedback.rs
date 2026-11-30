@@ -1,5 +1,9 @@
 use std::{ffi::c_void, sync::Mutex};
 
+use crate::client_frame_feedback::{
+    pl_client_loss_feedback, pl_client_request_idr, pl_client_request_invalidation, FeedbackOps,
+};
+
 #[derive(Default)]
 struct Health {
     seen: Option<u32>,
@@ -71,21 +75,10 @@ pub extern "C" fn pl_latest_frame() -> u32 {
     health().seen.unwrap_or(0)
 }
 
-fn legacy_report(good: u32) -> [u8; 32] {
-    let mut b = [0; 32];
-    b[4..8].copy_from_slice(&50u32.to_le_bytes());
-    b[8..12].copy_from_slice(&1000u32.to_le_bytes());
-    b[12..20].copy_from_slice(&u64::from(good).to_le_bytes());
-    b[28..].copy_from_slice(&20u32.to_le_bytes());
-    b
+extern "C" fn last_good_frame() -> u32 {
+    health().good
 }
-#[repr(C)]
-pub struct FeedbackOps {
-    stopped: extern "C" fn() -> bool,
-    fec: extern "C" fn() -> i32,
-    send: extern "C" fn(u16, *const u8, u16, bool) -> bool,
-    sleep: extern "C" fn(u32),
-}
+
 #[no_mangle]
 pub extern "C" fn pl_loss_feedback(
     periodic: bool,
@@ -93,36 +86,7 @@ pub extern "C" fn pl_loss_feedback(
     loss_type: u16,
     ops: &FeedbackOps,
 ) -> bool {
-    let ping = [4, 0, 0, 0, 0, 0, 0, 0];
-    while !(ops.stopped)() {
-        if periodic && sunshine {
-            loop {
-                match (ops.fec)() {
-                    0 => break,
-                    1 => (),
-                    _ => return false,
-                }
-            }
-        }
-        let sent = if periodic {
-            (ops.send)(0x0200, ping.as_ptr(), 8, true)
-        } else {
-            let report = legacy_report(health().good);
-            (ops.send)(loss_type, report.as_ptr(), 32, false)
-        };
-        if !sent {
-            return false;
-        }
-        (ops.sleep)(if periodic { 100 } else { 50 });
-    }
-    true
-}
-
-fn ref_range(first: u32, last: u32) -> [u8; 24] {
-    let mut b = [0; 24];
-    b[..8].copy_from_slice(&u64::from(first).to_le_bytes());
-    b[8..16].copy_from_slice(&u64::from(last).to_le_bytes());
-    b
+    pl_client_loss_feedback(periodic, sunshine, loss_type, ops, last_good_frame)
 }
 #[no_mangle]
 pub unsafe extern "C" fn pl_request_reference(
@@ -136,17 +100,12 @@ pub unsafe extern "C" fn pl_request_reference(
     payload_len: u16,
     send: extern "C" fn(u16, *const c_void, u16) -> bool,
 ) -> bool {
-    if idr && explicit {
-        return send(idr_type, payload, payload_len);
-    }
-    let (first, last) = if idr {
-        let last = pl_latest_frame();
-        (last.saturating_sub(32), last)
+    if idr {
+        let latest = if explicit { 0 } else { pl_latest_frame() };
+        pl_client_request_idr(explicit, latest, idr_type, inval_type, payload, payload_len, send)
     } else {
-        (first, last)
-    };
-    let bytes = ref_range(first, last);
-    send(inval_type, bytes.as_ptr().cast(), 24)
+        pl_client_request_invalidation(first, last, inval_type, send)
+    }
 }
 
 #[cfg(test)]
@@ -173,14 +132,5 @@ mod tests {
         h.expected = 100;
         h.received = 70;
         assert_eq!(h.observe(id + 4, 15100), 1);
-    }
-    #[test]
-    fn legacy_reports_are_little_endian_and_reserved_bytes_zero() {
-        let report = legacy_report(0xfedcba98);
-        assert_eq!(&report[12..20], &[0x98, 0xba, 0xdc, 0xfe, 0, 0, 0, 0]);
-        assert_eq!(&report[20..28], &[0; 8]);
-        let range = ref_range(21, 53);
-        assert_eq!((range[0], range[8]), (21, 53));
-        assert_eq!(&range[16..], &[0; 8]);
     }
 }

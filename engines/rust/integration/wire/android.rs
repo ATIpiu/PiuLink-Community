@@ -21,6 +21,7 @@ mod opus_stream;
 mod android_media;
 #[cfg(any(target_os = "android", test))]
 mod android_feedback;
+mod client_frame_feedback;
 #[cfg(any(target_os = "android", test))]
 mod android_control_poll;
 #[cfg(any(target_os = "android", test))]

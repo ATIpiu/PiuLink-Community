@@ -196,6 +196,12 @@ def control_interrupt(text):
     return text.replace(marker, "LiInterruptConnection();")
 
 
+def control_frame_feedback(text):
+    start = text.index("static void lossStatsThreadFunc(")
+    end = text.index("static void invalidateRefFramesFunc(", start)
+    return text[:start] + '#include "client_frame_feedback.inc"\n\n' + text[end:]
+
+
 def control_cipher(text):
     text = once(text, "static uint32_t currentEnetSequenceNumber;", "static uint64_t currentEnetSequenceNumber;")
     for context in ("encryptionCtx", "decryptionCtx"):
@@ -424,7 +430,9 @@ def integrate(src, platform):
         replacements["SdpGenerator.c"] = lambda _: '#include "piulink_sdp_offer.inc"\n'
         replacements["ControlStream.c"] = lambda text: windows_control_route(
             '#include "piulink_android_control_poll.h"\n#include "piulink_android_feedback.h"\n'
-            + hdr_feedback(async_callbacks(control_poll(control_cipher(control_interrupt(control_video_loss(text))))))
+            + control_frame_feedback(
+                hdr_feedback(async_callbacks(control_poll(control_cipher(control_interrupt(control_video_loss(text))))))
+            )
         )
         replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + audio_sync(client_audio(text))
         replacements["Limelight-internal.h"] = lambda text: once(
@@ -448,6 +456,7 @@ def integrate(src, platform):
         shutil.copy2(wire / "android_control_poll.h", src / "piulink_android_control_poll.h")
         shutil.copy2(wire / "android_feedback.h", src / "piulink_android_feedback.h")
         shutil.copy2(wire / "client_control_route.h", src / "piulink_client_control_route.h")
+        shutil.copy2(here / "client_frame_feedback.inc", src)
         shutil.copy2(here / "client_rtsp_tcp.inc", src / "piulink_rtsp_tcp.inc")
         shutil.copy2(here / "client_rtsp_record.inc", src / "piulink_rtsp_record.inc")
         shutil.copy2(here / "client_rtsp_handshake.inc", src / "piulink_rtsp_handshake.inc")
