@@ -12,6 +12,7 @@ from windows_video_transition_adapter import video_transition
 from windows_video_recovery_adapter import video_recovery
 from windows_video_header_state_adapter import video_header_state
 from windows_video_packet_sequence_adapter import video_packet_sequence
+from windows_video_final_gate_adapter import video_final_gate
 
 
 def once(text, old, new):
@@ -407,8 +408,8 @@ def integrate(src, platform):
         replacements["RtpVideoQueue.c"] = lambda text: video_loss_complete(
             video(block_queue(video_transition(video_reconstruct(text))), readiness_policy=False))
         replacements["VideoStream.c"] = video_receive
-        replacements["VideoDepacketizer.c"] = lambda text: video_packet_sequence(
-            video_header_state(video_recovery(video_payload(text, platform))))
+        replacements["VideoDepacketizer.c"] = lambda text: video_final_gate(video_packet_sequence(
+            video_header_state(video_recovery(video_payload(text, platform)))))
         shutil.copy2(wire / "block.h", src / "piulink_block.h")
         audio_bridge = (here.parent / "android" / "audio_queue.c").read_text()
         replacements["RtpAudioQueue.c"] = lambda _: audio_bridge
@@ -436,6 +437,7 @@ def integrate(src, platform):
         shutil.copy2(wire / "android_video_recovery.h", src / "piulink_android_video_recovery.h")
         shutil.copy2(wire / "android_video_header_state.h", src / "piulink_android_video_header_state.h")
         shutil.copy2(wire / "android_video_packet_sequence.h", src / "piulink_android_video_packet_sequence.h")
+        shutil.copy2(wire / "android_video_final_gate.h", src / "piulink_android_video_final_gate.h")
         shutil.copy2(here / "piulink_client_connection.h", src)
         shutil.copy2(here / "piulink_client_termination.h", src)
         shutil.copy2(here / "piulink_client_control_cipher.h", src)

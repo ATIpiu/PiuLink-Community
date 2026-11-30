@@ -55,6 +55,9 @@ mod client_video_header_state;
 #[cfg(any(target_os = "windows", test))]
 #[path = "../wire/android_video_packet_sequence.rs"]
 mod client_video_packet_sequence;
+#[cfg(any(target_os = "windows", test))]
+#[path = "../wire/android_video_final_gate.rs"]
+mod client_video_final_gate;
 #[cfg(target_os = "windows")]
 mod client_opus_sdp;
 #[cfg(any(target_os = "windows", test))]

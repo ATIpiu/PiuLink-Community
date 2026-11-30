@@ -190,6 +190,14 @@ and the start flag within a multi-block frame. The original pairing rendered
 HEVC at 60.0 FPS with both stereo markers against the rebuilt Rust Host.
 The controlled whole-frame loss trial recovered to 59.98 FPS.
 
+The .47 receiver uses the shared Rust final-frame policy to decide when
+to reassemble video, wait for an IDR, or recover invalidated references.
+The adapter runs at the last packet of a frame. All 128 RustAnything
+comparisons matched the pinned C behavior. The normal Windows Release
+receiver used its original pairing to render HEVC at 60.1 FPS with stereo
+audio. A separate trial with complete frames deliberately omitted lowered
+the live bitrate from 4,668 to 2,334 kbps and recovered to 59.64 FPS.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
