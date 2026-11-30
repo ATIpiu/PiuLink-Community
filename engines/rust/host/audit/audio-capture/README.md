@@ -30,4 +30,14 @@ The RustAnything replay against the original .21 shipping audio DLL matched all 
 
 An isolated Rust Host streamed to the original paired Windows Client .33. PCM captured by the receiver contained the three ordered markers at 719 Hz, 997 Hz and 1,433 Hz in the expected channels across a physical-output to Steam-output round trip. The Host attached three times, all three default output roles were restored, and the same video session rendered another gray value after the switch. In the 7.1 session, each of eight markers was received on the correct decoded speaker channel. Disconnect restored all three output roles and the original format without a pending journal. In a separate trial a configured but unavailable audio sink produced no audio packets, and the paired receiver still showed two desktop changes.
 
-The Host currently uses continuous audio. The original client's optional noncontinuous behavior and capture initialization failure injection remain separate coverage gaps. This candidate was exercised from an isolated directory.
+This candidate was exercised from an isolated directory. Capture initialization failure injection remains a separate coverage gap.
+
+## Client-selected continuous audio
+
+The Rust Host honors the original `continuousAudio` launch and resume query. Missing or zero selects noncontinuous audio, and nonzero signed decimal integers select continuous audio. Invalid values are rejected. In noncontinuous mode an incomplete frame is held until Windows supplies the rest. The sender emits no RTP or repair packets for that sampling period. In continuous mode it pads the missing samples with silence and keeps sending. WASAPI can also supply a real silent buffer, which is encoded in either mode.
+
+RustAnything compared 198 sample fixtures against the previous shipping DLL, including both modes over stereo, 5.1 and 7.1, with identical status, output samples and PCM remaining in the capture buffer. All 192 existing sink-selection and format comparisons also passed.
+
+The original paired Windows receiver .33 omitted the option and had no first audio packet during a 1.25-second quiet interval on the Steam virtual output. The .34 build requests continuous audio for compatible Hosts and received audio packets before any tone played. With a warm-up tone before the stereo channel test, both delivered the two independent markers and continuing desktop frames. Without warm-up, .33 captured fewer windows of the first tone in the same test. Moonlight's initial audio synchronization can drop the first frames when sound and network audio start together. The .34 request lets synchronization finish while the output is still quiet.
+
+Both sessions restored the original roles and endpoint format. The connected M367FC could reach the already installed Host over LAN but did not reach the isolated candidate's listening port. This run did not validate candidate playback on Android.
