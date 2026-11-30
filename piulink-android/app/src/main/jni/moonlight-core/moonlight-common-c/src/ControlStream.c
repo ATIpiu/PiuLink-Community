@@ -1,5 +1,6 @@
 #include "replay.h"
 #include "piulink_fec.h"
+#include "piulink_android_feedback.h"
 #include <stdint.h>
 extern uint32_t pl_enet_wait(uint32_t,uint32_t,uint32_t);
 #include "Limelight-internal.h"
@@ -855,6 +856,8 @@ static int ignoreDisconnectIntercept(ENetHost* host, ENetEvent* event) {
     return 0;
 }
 
+static bool canCollapseAsyncCallback(PQUEUED_ASYNC_CALLBACK, PQUEUED_ASYNC_CALLBACK);
+
 static void asyncCallbackThreadFunc(void* context) {
     PQUEUED_ASYNC_CALLBACK queuedCb, nextCb;
 
@@ -864,8 +867,7 @@ static void asyncCallbackThreadFunc(void* context) {
             // Look for another rumble packet to batch with
             while (LbqPeekQueueElement(&asyncCallbackQueue, (void**)&nextCb) == LBQ_SUCCESS) {
                 // Don't batch with the next packet if it is a different type or controller number
-                if (nextCb->typeIndex != queuedCb->typeIndex ||
-                        nextCb->data.rumble.controllerNumber != queuedCb->data.rumble.controllerNumber) {
+                if (!canCollapseAsyncCallback(queuedCb, nextCb)) {
                     break;
                 }
 
@@ -887,8 +889,7 @@ static void asyncCallbackThreadFunc(void* context) {
             // Look for another rumble triggers packet to batch with
             while (LbqPeekQueueElement(&asyncCallbackQueue, (void**)&nextCb) == LBQ_SUCCESS) {
                 // Don't batch with the next packet if it is a different type or controller number
-                if (nextCb->typeIndex != queuedCb->typeIndex ||
-                        nextCb->data.rumbleTriggers.controllerNumber != queuedCb->data.rumbleTriggers.controllerNumber) {
+                if (!canCollapseAsyncCallback(queuedCb, nextCb)) {
                     break;
                 }
 
@@ -910,8 +911,7 @@ static void asyncCallbackThreadFunc(void* context) {
             // Look for another controller LED packet to batch with
             while (LbqPeekQueueElement(&asyncCallbackQueue, (void**)&nextCb) == LBQ_SUCCESS) {
                 // Don't batch with the next packet if it is a different type or controller number
-                if (nextCb->typeIndex != queuedCb->typeIndex ||
-                        nextCb->data.setControllerLed.controllerNumber != queuedCb->data.setControllerLed.controllerNumber) {
+                if (!canCollapseAsyncCallback(queuedCb, nextCb)) {
                     break;
                 }
 
@@ -933,7 +933,7 @@ static void asyncCallbackThreadFunc(void* context) {
         case IDX_HDR_INFO:
             // HDR state is maintained globally, so we just invoke the client callback here.
             // These events are stateless, so we can consume all of them now.
-            while (LbqPeekQueueElement(&asyncCallbackQueue, (void**)&nextCb) == LBQ_SUCCESS && nextCb->typeIndex == queuedCb->typeIndex) {
+            while (LbqPeekQueueElement(&asyncCallbackQueue, (void**)&nextCb) == LBQ_SUCCESS && canCollapseAsyncCallback(queuedCb, nextCb)) {
                 // This entry is batchable, so pop it off the queue
                 if (LbqPollQueueElement(&asyncCallbackQueue, (void**)&nextCb) != LBQ_SUCCESS) {
                     break;
@@ -963,70 +963,79 @@ static void asyncCallbackThreadFunc(void* context) {
     }
 }
 
+static int asyncCallbackKind(unsigned short packetType) {
+    const uint16_t types[] = {
+        packetTypes[IDX_RUMBLE_DATA], packetTypes[IDX_RUMBLE_TRIGGER_DATA],
+        packetTypes[IDX_SET_MOTION_EVENT], packetTypes[IDX_SET_RGB_LED],
+        packetTypes[IDX_HDR_INFO]
+    };
+    return pl_feedback_kind(packetType, types);
+}
+
+static uint16_t asyncCallbackController(PQUEUED_ASYNC_CALLBACK cb) {
+    switch (cb->typeIndex) {
+    case IDX_RUMBLE_DATA: return cb->data.rumble.controllerNumber;
+    case IDX_RUMBLE_TRIGGER_DATA: return cb->data.rumbleTriggers.controllerNumber;
+    case IDX_SET_RGB_LED: return cb->data.setControllerLed.controllerNumber;
+    default: return 0;
+    }
+}
+
+static bool canCollapseAsyncCallback(PQUEUED_ASYNC_CALLBACK current, PQUEUED_ASYNC_CALLBACK next) {
+    return pl_feedback_can_collapse(current->typeIndex, asyncCallbackController(current),
+                                    next->typeIndex, asyncCallbackController(next));
+}
+
 static bool needsAsyncCallback(unsigned short packetType) {
-    return packetType == packetTypes[IDX_RUMBLE_DATA] ||
-           packetType == packetTypes[IDX_RUMBLE_TRIGGER_DATA] ||
-           packetType == packetTypes[IDX_SET_MOTION_EVENT] ||
-           packetType == packetTypes[IDX_SET_RGB_LED] ||
-           packetType == packetTypes[IDX_HDR_INFO];
+    return asyncCallbackKind(packetType) >= 0;
 }
 
 static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
-    BYTE_BUFFER bb;
     PQUEUED_ASYNC_CALLBACK queuedCb;
-    int err;
-
-    LC_ASSERT(needsAsyncCallback(ctlHdr->type));
-
-    queuedCb = malloc(sizeof(*queuedCb));
-    if (!queuedCb) {
+    PlFeedback feedback = {0};
+    int kind = asyncCallbackKind(ctlHdr->type);
+    LC_ASSERT(kind >= 0);
+    if (kind < 0 || packetLength < (int)sizeof(*ctlHdr)) return;
+    const uint8_t *body = (const uint8_t *)(ctlHdr + 1);
+    size_t bodyLength = (size_t)packetLength - sizeof(*ctlHdr);
+    if (!pl_feedback_parse(kind, body, bodyLength, &feedback)) {
+        Limelog("Malformed async control feedback kind=%d length=%d\n", kind, packetLength);
         return;
     }
-
-    BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr), packetLength - sizeof(*ctlHdr), BYTE_ORDER_LITTLE);
-
-    if (ctlHdr->type == packetTypes[IDX_RUMBLE_DATA]) {
-        BbAdvanceBuffer(&bb, 4);
-
-        BbGet16(&bb, &queuedCb->data.rumble.controllerNumber);
-        BbGet16(&bb, &queuedCb->data.rumble.lowFreqRumble);
-        BbGet16(&bb, &queuedCb->data.rumble.highFreqRumble);
-
-        queuedCb->typeIndex = IDX_RUMBLE_DATA;
-    }
-    else if (ctlHdr->type == packetTypes[IDX_RUMBLE_TRIGGER_DATA]) {
-        BbGet16(&bb, &queuedCb->data.rumbleTriggers.controllerNumber);
-        BbGet16(&bb, &queuedCb->data.rumbleTriggers.leftTriggerMotor);
-        BbGet16(&bb, &queuedCb->data.rumbleTriggers.rightTriggerMotor);
-
-        queuedCb->typeIndex = IDX_RUMBLE_TRIGGER_DATA;
-    }
-    else if (ctlHdr->type == packetTypes[IDX_SET_MOTION_EVENT]) {
-        BbGet16(&bb, &queuedCb->data.setMotionEventState.controllerNumber);
-        BbGet16(&bb, &queuedCb->data.setMotionEventState.reportRateHz);
-        BbGet8(&bb, &queuedCb->data.setMotionEventState.motionType);
-
-        queuedCb->typeIndex = IDX_SET_MOTION_EVENT;
-    }
-    else if (ctlHdr->type == packetTypes[IDX_SET_RGB_LED]) {
-        BbGet16(&bb, &queuedCb->data.setControllerLed.controllerNumber);
-        BbGet8(&bb, &queuedCb->data.setControllerLed.r);
-        BbGet8(&bb, &queuedCb->data.setControllerLed.g);
-        BbGet8(&bb, &queuedCb->data.setControllerLed.b);
-
-        queuedCb->typeIndex = IDX_SET_RGB_LED;
-    }
-    else if (ctlHdr->type == packetTypes[IDX_HDR_INFO]) {
-        queuedCb->typeIndex = IDX_HDR_INFO;
-    }
-    else {
-        // Unhandled packet type from needsAsyncCallback()
+    queuedCb = malloc(sizeof(*queuedCb));
+    if (!queuedCb) return;
+    memset(queuedCb, 0, sizeof(*queuedCb));
+    queuedCb->typeIndex = kind;
+    switch (kind) {
+    case IDX_RUMBLE_DATA:
+        queuedCb->data.rumble.controllerNumber = feedback.controller;
+        queuedCb->data.rumble.lowFreqRumble = feedback.first;
+        queuedCb->data.rumble.highFreqRumble = feedback.second;
+        break;
+    case IDX_RUMBLE_TRIGGER_DATA:
+        queuedCb->data.rumbleTriggers.controllerNumber = feedback.controller;
+        queuedCb->data.rumbleTriggers.leftTriggerMotor = feedback.first;
+        queuedCb->data.rumbleTriggers.rightTriggerMotor = feedback.second;
+        break;
+    case IDX_SET_MOTION_EVENT:
+        queuedCb->data.setMotionEventState.controllerNumber = feedback.controller;
+        queuedCb->data.setMotionEventState.reportRateHz = feedback.first;
+        queuedCb->data.setMotionEventState.motionType = feedback.motion_type;
+        break;
+    case IDX_SET_RGB_LED:
+        queuedCb->data.setControllerLed.controllerNumber = feedback.controller;
+        queuedCb->data.setControllerLed.r = feedback.rgb[0];
+        queuedCb->data.setControllerLed.g = feedback.rgb[1];
+        queuedCb->data.setControllerLed.b = feedback.rgb[2];
+        break;
+    case IDX_HDR_INFO:
+        break;
+    default:
         LC_ASSERT(false);
         free(queuedCb);
         return;
     }
-
-    err = LbqOfferQueueItem(&asyncCallbackQueue, queuedCb, &queuedCb->entry);
+    int err = LbqOfferQueueItem(&asyncCallbackQueue, queuedCb, &queuedCb->entry);
     if (err != LBQ_SUCCESS) {
         Limelog("Failed to queue async callback: %d\n", err);
         free(queuedCb);

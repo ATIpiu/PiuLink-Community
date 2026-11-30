@@ -95,6 +95,8 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_media(native)
     from feedback import integrate as integrate_feedback
     integrate_feedback(native)
+    from async_feedback import integrate as integrate_async_feedback
+    integrate_async_feedback(native)
     makefile = core / "Android.mk"
     source = native / "InputStream.c"
     import sys

@@ -19,6 +19,8 @@ mod connection;
 mod opus_stream;
 #[cfg(target_os = "android")]
 mod android_media;
+#[cfg(any(target_os = "android", test))]
+mod android_feedback;
 mod decode_unit;
 mod display_queue;
 mod feedback;
