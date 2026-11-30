@@ -403,13 +403,15 @@ def integrate(src, platform):
         from input_adapter import client_inputs, client_keyboard
         from media_crypto_adapter import client_audio
         from pointer_adapter import client as client_pointer
+        from video_reassembly import adapt as video_reassembly
 
         replacements["RtpVideoQueue.h"] = lambda text: frame_header(block_header(text))
         replacements["RtpVideoQueue.c"] = lambda text: video_loss_complete(
             video(block_queue(video_transition(video_reconstruct(text))), readiness_policy=False))
         replacements["VideoStream.c"] = video_receive
-        replacements["VideoDepacketizer.c"] = lambda text: video_final_gate(video_packet_sequence(
-            video_header_state(video_recovery(video_payload(text, platform)))))
+        replacements["VideoDepacketizer.c"] = lambda text: video_reassembly(video_final_gate(video_packet_sequence(
+            video_header_state(video_recovery(video_payload(text, platform))))),
+            guard_after_anchor='#include "Limelight-internal.h"')
         shutil.copy2(wire / "block.h", src / "piulink_block.h")
         audio_bridge = (here.parent / "android" / "audio_queue.c").read_text()
         replacements["RtpAudioQueue.c"] = lambda _: audio_bridge
@@ -438,6 +440,7 @@ def integrate(src, platform):
         shutil.copy2(wire / "android_video_header_state.h", src / "piulink_android_video_header_state.h")
         shutil.copy2(wire / "android_video_packet_sequence.h", src / "piulink_android_video_packet_sequence.h")
         shutil.copy2(wire / "android_video_final_gate.h", src / "piulink_android_video_final_gate.h")
+        shutil.copy2(wire / "android_video_reassembly.h", src / "piulink_android_video_reassembly.h")
         shutil.copy2(here / "piulink_client_connection.h", src)
         shutil.copy2(here / "piulink_client_termination.h", src)
         shutil.copy2(here / "piulink_client_control_cipher.h", src)

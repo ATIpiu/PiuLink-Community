@@ -2,12 +2,7 @@ from pathlib import Path
 import shutil
 
 
-def integrate(native):
-    wire = Path(__file__).resolve().parents[1] / "wire"
-    shutil.copy2(wire / "android_video_reassembly.h",
-                 native / "piulink_android_video_reassembly.h")
-    path = native / "VideoDepacketizer.c"
-    code = path.read_text()
+def adapt(code, guard_after_anchor=None):
     anchor = '#include "piulink_android_video_final_gate.h"'
     if code.count(anchor) != 1:
         raise RuntimeError("Unexpected Android final-gate include layout")
@@ -21,8 +16,10 @@ def integrate(native):
 #error "Rust decode-unit disposition codes must match LinkedBlockingQueue.h"
 #endif
 '''
-    guard_anchor = '#include "piulink_android_video_reassembly.h"'
+    guard_anchor = guard_after_anchor or include
     if guard not in code:
+        if code.count(guard_anchor) != 1:
+            raise RuntimeError("Unexpected decode-unit queue code-definition anchor")
         code = code.replace(guard_anchor, guard_anchor + "\n" + guard)
 
     old_branch = r'''            if ((VideoCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) == 0) {
@@ -98,4 +95,12 @@ def integrate(native):
         code = code.replace(old_branch, new_branch)
     else:
         raise RuntimeError("Unexpected Android decode-unit queue admission branch")
-    path.write_text(code)
+    return code
+
+
+def integrate(native):
+    wire = Path(__file__).resolve().parents[1] / "wire"
+    shutil.copy2(wire / "android_video_reassembly.h",
+                 native / "piulink_android_video_reassembly.h")
+    path = native / "VideoDepacketizer.c"
+    path.write_text(adapt(path.read_text()))

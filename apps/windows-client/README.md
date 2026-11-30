@@ -198,6 +198,23 @@ receiver used its original pairing to render HEVC at 60.1 FPS with stereo
 audio. A separate trial with complete frames deliberately omitted lowered
 the live bitrate from 4,668 to 2,334 kbps and recovered to 59.64 FPS.
 
+The .48 receiver shares Android's Rust decode-unit admission policy. If
+the queue has stopped accepting frames, the adapter releases the unqueued
+decode unit and its NAL buffers without publishing frame completion. The
+existing keyframe arrival signal remains tied to the media received on the
+wire. Direct decoder submission and queue-overflow recovery keep their
+pinned behavior. RustAnything matched six pinned direct, accepted and
+overflow cases. Two separate rejected-admission cases verified the
+ownership correction. All 88 portable Rust tests passed.
+
+Two original-pairing HEVC 720p60 streams carried stereo from the secondary
+SDR output and returned the Host to idle. The first video packet arrived
+1.86 and 2.02 seconds after process start, including 42 and 56 milliseconds
+for RTSP in those trials. These were direct Qt loopback sessions and
+exclude display preparation in the WPF client. A controlled whole-frame
+loss trial reduced the encoder from 4,668 to 2,334 kbps and recovered to
+60.10 FPS after delivery resumed.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
