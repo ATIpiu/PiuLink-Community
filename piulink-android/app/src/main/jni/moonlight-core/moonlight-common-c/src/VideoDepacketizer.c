@@ -1,5 +1,6 @@
 #include "piulink_fec.h"
 #include "Limelight-internal.h"
+#include "piulink_android_video_recovery.h"
 
 // Uncomment to test 3 byte Annex B start sequences with GFE
 //#define FORCE_3_BYTE_START_SEQUENCES
@@ -102,27 +103,17 @@ static void dropFrameState(void) {
     // We're dropping frame state now
     dropStatePending = false;
 
-    if (strictIdrFrameWait || !idrFrameProcessed || waitingForIdrFrame) {
-        // We'll need an IDR frame now if we're in non-RFI mode, if we've never
-        // received an IDR frame, or if we explicitly need an IDR frame.
+    uint32_t action = pl_android_video_drop_frame_policy(
+            strictIdrFrameWait, idrFrameProcessed, waitingForIdrFrame,
+            &consecutiveFrameDrops, CONSECUTIVE_DROP_LIMIT);
+    if (action & PL_ANDROID_VIDEO_WAIT_FOR_IDR) {
         waitingForIdrFrame = true;
     }
-    else {
+    if (action & PL_ANDROID_VIDEO_WAIT_FOR_RFI) {
         waitingForRefInvalFrame = true;
     }
-
-    // Count the number of consecutive frames dropped
-    consecutiveFrameDrops++;
-
-    // If we reach our limit, immediately request an IDR frame and reset
-    if (consecutiveFrameDrops == CONSECUTIVE_DROP_LIMIT) {
+    if (action & PL_ANDROID_VIDEO_REQUEST_IDR) {
         Limelog("Reached consecutive drop limit\n");
-
-        // Restart the count
-        consecutiveFrameDrops = 0;
-
-        // Request an IDR frame
-        waitingForIdrFrame = true;
         LiRequestIdrFrame();
     }
 
