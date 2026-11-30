@@ -66,6 +66,29 @@ pub fn control_route(
     }
 }
 
+/// C ABI used by the Windows and Android native adapters after the packet has
+/// been authenticated and converted to host byte order.
+///
+/// `types` must point to exactly five readable `u16` packet IDs and `out` must
+/// point to a writable `ControlRoute`. Native adapters retain payload parsing,
+/// callback invocation, and packet ownership.
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_control_route(
+    packet_type: u16,
+    types: *const u16,
+    termination_type: u16,
+    ack_type: u16,
+    out: *mut ControlRoute,
+) -> bool {
+    if types.is_null() || out.is_null() {
+        return false;
+    }
+    let types = std::slice::from_raw_parts(types, 5);
+    let ids = [types[0], types[1], types[2], types[3], types[4]];
+    out.write(control_route(packet_type, &ids, termination_type, ack_type));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +157,35 @@ mod tests {
             control_route(0x0100, &gen7, u16::MAX, 0x55a1),
             ControlRoute::default()
         );
+    }
+
+    #[test]
+    fn c_abi_returns_the_same_shared_route_and_guards_null_pointers() {
+        let types = [0x010b, 0x5500, 0x5501, 0x5502, 0x010e];
+        let mut out = ControlRoute::default();
+        unsafe {
+            assert!(pl_client_control_route(
+                0x5501,
+                types.as_ptr(),
+                0x0109,
+                0x55a1,
+                &mut out,
+            ));
+            assert_eq!(out, control_route(0x5501, &types, 0x0109, 0x55a1));
+            assert!(!pl_client_control_route(
+                0x5501,
+                std::ptr::null(),
+                0x0109,
+                0x55a1,
+                &mut out,
+            ));
+            assert!(!pl_client_control_route(
+                0x5501,
+                types.as_ptr(),
+                0x0109,
+                0x55a1,
+                std::ptr::null_mut(),
+            ));
+        }
     }
 }

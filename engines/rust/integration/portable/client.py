@@ -5,6 +5,7 @@ import shutil
 import sys
 
 from nal_adapter import convert_payload
+from client_control_route_adapter import windows_control_route
 from windows_audio_sync_adapter import audio_sync
 from windows_video_receive_adapter import control_video_loss, video_loss_complete, video_receive
 from windows_video_reconstruct_adapter import video_reconstruct
@@ -421,7 +422,7 @@ def integrate(src, platform):
         replacements["Connection.c"] = connection
         replacements["RtspConnection.c"] = windows_rtsp
         replacements["SdpGenerator.c"] = lambda _: '#include "piulink_sdp_offer.inc"\n'
-        replacements["ControlStream.c"] = lambda text: (
+        replacements["ControlStream.c"] = lambda text: windows_control_route(
             '#include "piulink_android_control_poll.h"\n#include "piulink_android_feedback.h"\n'
             + hdr_feedback(async_callbacks(control_poll(control_cipher(control_interrupt(control_video_loss(text))))))
         )
@@ -446,6 +447,7 @@ def integrate(src, platform):
         shutil.copy2(here / "piulink_client_control_cipher.h", src)
         shutil.copy2(wire / "android_control_poll.h", src / "piulink_android_control_poll.h")
         shutil.copy2(wire / "android_feedback.h", src / "piulink_android_feedback.h")
+        shutil.copy2(wire / "client_control_route.h", src / "piulink_client_control_route.h")
         shutil.copy2(here / "client_rtsp_tcp.inc", src / "piulink_rtsp_tcp.inc")
         shutil.copy2(here / "client_rtsp_record.inc", src / "piulink_rtsp_record.inc")
         shutil.copy2(here / "client_rtsp_handshake.inc", src / "piulink_rtsp_handshake.inc")

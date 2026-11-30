@@ -50,6 +50,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_control_timeout_result /EXPORT:pl_enet_wait
         QMAKE_LFLAGS += /EXPORT:pl_feedback_kind /EXPORT:pl_feedback_parse /EXPORT:pl_feedback_can_collapse
         QMAKE_LFLAGS += /EXPORT:pl_feedback_hdr
+        QMAKE_LFLAGS += /EXPORT:pl_client_control_route
         QMAKE_LFLAGS += /EXPORT:pl_video_receive_state_new /EXPORT:pl_video_receive_state_free
         QMAKE_LFLAGS += /EXPORT:pl_video_receive_poll_timeout /EXPORT:pl_video_receive_first_packet
         QMAKE_LFLAGS += /EXPORT:pl_video_receive_frame_complete /EXPORT:pl_video_receive_no_frame_expired

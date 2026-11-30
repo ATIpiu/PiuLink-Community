@@ -34,18 +34,13 @@ pub unsafe extern "C" fn pl_android_control_route(
     ack_type: u16,
     out: *mut super::client_control_route::ControlRoute,
 ) -> bool {
-    if types.is_null() || out.is_null() {
-        return false;
-    }
-    let types = slice::from_raw_parts(types, 5);
-    let ids = [types[0], types[1], types[2], types[3], types[4]];
-    out.write(super::client_control_route::control_route(
+    super::client_control_route::pl_client_control_route(
         packet_type,
-        &ids,
+        types,
         termination_type,
         ack_type,
-    ));
-    true
+        out,
+    )
 }
 
 #[no_mangle]

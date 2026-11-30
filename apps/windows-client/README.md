@@ -249,6 +249,14 @@ stayed below the recovery threshold in these sessions. Portable Rust
 tests exercised the rate increase after 15 healthy windows and the
 subsequent emergency reduction under poor delivery and low rendered FPS.
 
+The .52 receiver uses the shared Rust classifier for authenticated ACK,
+HDR, asynchronous feedback and termination messages. The native receiver
+still invokes its existing callbacks and owns the ENet connection. Two
+original-pairing Release loopback streams rendered HEVC at 60.9 and
+60.1 FPS, decoded both stereo markers, and confirmed a 4600 kbps
+encoder adjustment on the Host. The secure Host rejected requests without
+display preparation and returned to idle after each trial.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
