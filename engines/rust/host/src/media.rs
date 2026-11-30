@@ -480,8 +480,9 @@ impl Capture {
         capture: Option<&str>,
         adapter: Option<&str>,
         deadline: Option<Instant>,
+        feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
-        Self::start_with_notice(m, output, capture, adapter, deadline, false, None, |_| Ok(()))
+        Self::start_with_notice(m, output, capture, adapter, deadline, false, feeds, |_| Ok(()))
     }
 
     fn start_with_notice(
@@ -637,7 +638,9 @@ impl Capture {
                     deadline.is_none_or(|end| Instant::now() < end),
                     "capture request expired"
                 );
-                let mut capture = match Self::spawn(m, executable, capture_source, wake_idle_desktop, feed) {
+                let mut capture = match Self::spawn(
+                    m, executable, capture_source, wake_idle_desktop, feed, deadline,
+                ) {
                     Ok(capture) => capture,
                     Err(error) => {
                         eprintln!("Starting desktop encoder: {error}");
@@ -666,6 +669,7 @@ impl Capture {
         source: &DesktopSource,
         wake_idle_desktop: bool,
         feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
+        deadline: Option<Instant>,
     ) -> Result<Self> {
         let cursor_visible = CURSOR_VISIBLE.load(Ordering::Relaxed);
         if let DesktopSource::Native {
@@ -680,7 +684,10 @@ impl Capture {
             command.env_remove("PIULINK_CAPTURE_FEED");
             let shared = feeds.map(|registry| -> Result<_> {
                 let output = crate::shared_capture::Output { method, index: *index, monitor: *monitor };
-                let publisher = registry.acquire(&helper, output, cursor_visible, wake_idle_desktop)?;
+                let start_limit = Instant::now() + CAPTURE_START_TIMEOUT;
+                let deadline = deadline.map_or(start_limit, |end| end.min(start_limit));
+                let publisher =
+                    registry.acquire(&helper, output, cursor_visible, wake_idle_desktop, deadline)?;
                 command.env("PIULINK_CAPTURE_FEED", publisher.token());
                 Ok(NativeFeed { registry: registry.clone(), publisher })
             }).transpose()?;
@@ -916,7 +923,7 @@ impl Refresh {
         match encoder_path()
             .and_then(|exe| {
                 let feeds = active.shared.as_ref().map(|feed| &feed.registry);
-                Capture::spawn(mode, &exe, &active.source, false, feeds)
+                Capture::spawn(mode, &exe, &active.source, false, feeds, None)
             })
         {
             Ok(mut next) => {
@@ -1158,6 +1165,7 @@ pub fn stream(
         frame: 1,
         cipher: VideoCipher::new(key).context("invalid video key")?,
     };
+    let feeds = desktop.map(crate::session::DesktopLease::feeds);
     while !stop.load(Ordering::Acquire) && !last.expired() {
         while let Some(event) = control.poll() {
             match event {
@@ -1245,7 +1253,7 @@ pub fn stream(
                 let (started, target) =
                     Capture::start_with_notice(
                         mode, output, capture_method, capture_adapter, None, true,
-                        desktop.filter(|_| !prepared_display).map(|lease| lease.feeds()), |hdr| {
+                        feeds, |hdr| {
                         rates.hdr(hdr, &control, key)?;
                         control.flush();
                         Ok(())
@@ -1338,7 +1346,7 @@ pub fn stream(
                         rates.reply(1, kbps, &control, key)?;
                     }
                     if !first_sent {
-                        live.initialized(output, mode, capture_method, capture_adapter);
+                        live.initialized(output, mode, capture_method, capture_adapter, feeds);
                         first_sent = true;
                         diagnostics.record(crate::diagnostics::Event::FirstVideoFrameSent);
                     }
@@ -1410,7 +1418,7 @@ mod tests {
                 &format!("maxNumReferenceFrames:{limit}"),
             );
             let mode = Mode::from_sdp(&sdp, None, None).unwrap();
-            let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None, None).unwrap();
+            let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None, None, None).unwrap();
             assert!(matches!(capture.source, DesktopSource::Native { .. }));
             std::fs::write(&sample, capture.first.take().unwrap().data).unwrap();
             drop(capture);
@@ -1451,7 +1459,7 @@ mod tests {
                 .replace("encoderCscMode:3", &format!("encoderCscMode:{csc}"))
                 .replace("Format:0", "Format:2");
             let mode = Mode::from_sdp(&sdp, None, None).unwrap();
-            let (mut capture, _) = Capture::start(mode, None, Some("ddx"), None, None).unwrap();
+            let (mut capture, _) = Capture::start(mode, None, Some("ddx"), None, None, None).unwrap();
             assert!(matches!(
                 capture.source,
                 DesktopSource::Duplication { .. }
@@ -1500,7 +1508,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (mut capture, _) = Capture::start(mode, None, None, None, None).unwrap();
+        let (mut capture, _) = Capture::start(mode, None, None, None, None, None).unwrap();
         assert!(capture.first.take().unwrap().key);
         let old_pid = capture.child.id();
         let mut refresh = Refresh::default();
@@ -1530,7 +1538,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None, None).unwrap();
+            let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None, None, None).unwrap();
             assert!(capture.native_rate());
             let first = capture.first.take().unwrap();
             assert!(first.key);
@@ -1640,6 +1648,7 @@ mod tests {
                     pq: false,
                 },
                 false,
+                None,
                 None,
             )
             .unwrap();

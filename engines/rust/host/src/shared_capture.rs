@@ -5,7 +5,7 @@ use std::{
     os::windows::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{mpsc, Arc, Mutex, Weak},
+    sync::{mpsc, Arc, Mutex, TryLockError, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -22,16 +22,31 @@ pub(crate) struct CaptureFeeds(Mutex<HashMap<Output, Weak<Publisher>>>);
 
 impl CaptureFeeds {
     pub(crate) fn acquire(
-        &self, helper: &Path, output: Output, cursor: bool, wake: bool,
+        &self,
+        helper: &Path,
+        output: Output,
+        cursor: bool,
+        wake: bool,
+        deadline: Instant,
     ) -> Result<Arc<Publisher>> {
-        let mut feeds = self.0.lock().unwrap();
+        let mut feeds = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "shared capture startup expired");
+            match self.0.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::WouldBlock) => {
+                    thread::sleep(Duration::from_millis(5).min(remaining));
+                }
+                Err(TryLockError::Poisoned(_)) => anyhow::bail!("shared capture registry failed"),
+            }
+        };
         if let Some(publisher) = feeds.get(&output).and_then(Weak::upgrade) {
             if publisher.running()? {
                 return Ok(publisher);
             }
         }
         feeds.retain(|_, feed| feed.strong_count() != 0);
-        let publisher = Arc::new(Publisher::start(helper, output, cursor, wake)?);
+        let publisher = Arc::new(Publisher::start(helper, output, cursor, wake, deadline)?);
         feeds.insert(output, Arc::downgrade(&publisher));
         Ok(publisher)
     }
@@ -43,7 +58,8 @@ pub(crate) struct Publisher {
 }
 
 impl Publisher {
-    fn start(helper: &Path, output: Output, cursor: bool, wake: bool) -> Result<Self> {
+    fn start(helper: &Path, output: Output, cursor: bool, wake: bool, deadline: Instant) -> Result<Self> {
+        ensure!(Instant::now() < deadline, "shared capture startup expired");
         let child = Command::new(helper)
             .args([
                 "--publish-capture",
@@ -78,7 +94,9 @@ impl Publisher {
             })();
             let _ = send.send(result);
         });
-        let handles = ready.recv_timeout(Duration::from_secs(3)).context("shared capture startup")??;
+        let handles = ready
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .context("shared capture startup")??;
         publisher.token = format!("{pid} {handles}");
         Ok(publisher)
     }
@@ -116,4 +134,24 @@ pub(crate) fn stop_worker(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_for_another_publisher_counts_against_the_deadline() {
+        let feeds = CaptureFeeds::default();
+        let locked = feeds.0.lock().unwrap();
+        let result = feeds.acquire(
+            Path::new("unused.exe"),
+            Output { method: "ddx", index: 0, monitor: 1 },
+            true,
+            false,
+            Instant::now() + Duration::from_millis(10),
+        );
+        assert!(matches!(result, Err(error) if error.to_string() == "shared capture startup expired"));
+        assert!(locked.is_empty());
+    }
 }

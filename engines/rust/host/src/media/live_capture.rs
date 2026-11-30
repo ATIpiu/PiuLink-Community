@@ -10,6 +10,7 @@ struct Opened {
     mode: Mode,
     method: Option<String>,
     adapter: Option<String>,
+    feeds: Option<Arc<crate::shared_capture::CaptureFeeds>>,
 }
 
 pub(crate) struct LiveCapture {
@@ -53,12 +54,14 @@ impl LiveCapture {
         mode: Mode,
         method: Option<&str>,
         adapter: Option<&str>,
+        feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
     ) {
         *self.opened.lock().unwrap() = Some(Opened {
             output: output.map(str::to_owned),
             mode,
             method: method.map(str::to_owned),
             adapter: adapter.map(str::to_owned),
+            feeds: feeds.cloned(),
         });
     }
 
@@ -160,6 +163,7 @@ impl LiveCapture {
             opened.method.as_deref(),
             opened.adapter.as_deref(),
             Some(deadline),
+            opened.feeds.as_ref(),
         )?;
         ensure!(
             next.first.as_ref().is_some_and(|f| f.key),
