@@ -5,6 +5,24 @@ namespace PiuLink.Host.Linux;
 internal sealed class InviteRegistration(string directory)
 {
     private string SecretPath => Path.Combine(directory, "invite.key");
+    private string ServicePath => Path.Combine(directory, "invite-service");
+
+    internal string GetService()
+    {
+        try { return HostInvite.NormalizeService(File.ReadAllText(ServicePath).Trim()); }
+        catch (FileNotFoundException) { return HostInvite.Base; }
+        catch (DirectoryNotFoundException) { return HostInvite.Base; }
+    }
+
+    internal string SetService(string service)
+    {
+        var normalized = service == "official" ? HostInvite.Base : HostInvite.NormalizeService(service);
+        using var gate = LockSettings();
+        if (File.Exists(SecretPath))
+            throw new InvalidOperationException("Stop the active invitation before changing its service.");
+        WriteSettingsFile(ServicePath, normalized);
+        return normalized;
+    }
 
     internal bool ConfirmSharing()
     {
@@ -26,30 +44,48 @@ internal sealed class InviteRegistration(string directory)
 
     internal async Task<string> EnableAsync(CancellationToken token)
     {
-        Directory.CreateDirectory(directory);
-        if (!File.Exists(SecretPath))
+        string owner;
+        string service;
+        using (LockSettings())
         {
-            var temp = SecretPath + "." + Guid.NewGuid().ToString("N");
-            try
-            {
-                using (var file = new FileStream(temp, new FileStreamOptions {
-                    Mode = FileMode.CreateNew, Access = FileAccess.Write,
-                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
-                }))
-                using (var writer = new StreamWriter(file))
-                    writer.Write(InvitePublisher.NewOwner());
-                try { File.Move(temp, SecretPath); }
-                catch (IOException) when (File.Exists(SecretPath)) { }
-            }
-            finally { File.Delete(temp); }
+            service = GetService();
+            if (!File.Exists(SecretPath)) WriteSettingsFile(SecretPath, InvitePublisher.NewOwner());
+            owner = File.ReadAllText(SecretPath);
         }
-        return (await PublishAsync(token)).Link;
+        return (await InvitePublisher.PublishAsync(owner, token, service)).Link;
     }
 
-    public void Disable() => File.Delete(SecretPath);
+    public void Disable()
+    {
+        if (!Directory.Exists(directory)) return;
+        using var gate = LockSettings();
+        File.Delete(SecretPath);
+    }
 
-    private async Task<HostInvite> PublishAsync(CancellationToken token) =>
-        await InvitePublisher.PublishAsync(await File.ReadAllTextAsync(SecretPath, token), token);
+    private FileStream LockSettings()
+    {
+        Directory.CreateDirectory(directory);
+        return new FileStream(Path.Combine(directory, "invite.lock"), new FileStreamOptions {
+            Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None,
+            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+        });
+    }
+
+    private static void WriteSettingsFile(string path, string text)
+    {
+        var temp = path + "." + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var file = new FileStream(temp, new FileStreamOptions {
+                Mode = FileMode.CreateNew, Access = FileAccess.Write,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+            }))
+            using (var writer = new StreamWriter(file))
+                writer.Write(text);
+            File.Move(temp, path, overwrite: true);
+        }
+        finally { File.Delete(temp); }
+    }
 
     internal async Task MaintainAsync(CancellationToken token)
     {
@@ -57,7 +93,18 @@ internal sealed class InviteRegistration(string directory)
         {
             if (File.Exists(SecretPath))
             {
-                try { await PublishAsync(token); }
+                try
+                {
+                    string owner;
+                    string service;
+                    using (LockSettings())
+                    {
+                        if (!File.Exists(SecretPath)) continue;
+                        owner = File.ReadAllText(SecretPath);
+                        service = GetService();
+                    }
+                    await InvitePublisher.PublishAsync(owner, token, service);
+                }
                 catch (Exception) when (!token.IsCancellationRequested)
                 { Console.Error.WriteLine("Invite registration failed. Retrying in 30 seconds."); }
             }

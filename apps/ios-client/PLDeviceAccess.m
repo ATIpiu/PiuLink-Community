@@ -99,11 +99,26 @@
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:self.host.name
                 message:[NSString stringWithFormat:@"%@ · %@\n%@\n反诈骗提醒：请勿按陌生客服要求远程操作。", self.address, [self.pin substringToIndex:16], detail]
                 preferredStyle:UIAlertControllerStyleAlert];
-            [alert addTextFieldWithConfigurationHandler:^(UITextField *field){ field.secureTextEntry = YES; field.placeholder = @"连接密码"; }];
+            [alert addTextFieldWithConfigurationHandler:^(UITextField *field){
+                field.secureTextEntry = YES;
+                field.placeholder = @"连接密码";
+                field.accessibilityIdentifier = @"piulink.connectionPassword";
+            }];
             __weak UIAlertController *weakAlert = alert;
             [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){ self.done(nil); }]];
             [alert addAction:[UIAlertAction actionWithTitle:@"请求主机授权" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){ [self submit:nil once:YES]; }]];
-            [alert addAction:[UIAlertAction actionWithTitle:@"使用密码" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){ [self submit:weakAlert.textFields.firstObject.text once:NO]; }]];
+            UIAlertAction *usePassword = [UIAlertAction actionWithTitle:@"使用密码" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
+                NSString *password = weakAlert.textFields.firstObject.text;
+                if (password.length) [self submit:password once:NO];
+            }];
+            UITextField *passwordField = alert.textFields.firstObject;
+            usePassword.enabled = NO;
+            __weak UIAlertAction *weakUsePassword = usePassword;
+            __weak UITextField *weakPasswordField = passwordField;
+            [passwordField addAction:[UIAction actionWithHandler:^(__kindof UIAction *action){
+                weakUsePassword.enabled = weakPasswordField.text.length > 0;
+            }] forControlEvents:UIControlEventEditingChanged];
+            [alert addAction:usePassword];
             [self.presenter presentViewController:alert animated:YES completion:nil];
         });
     });

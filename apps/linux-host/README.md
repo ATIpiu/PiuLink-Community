@@ -4,7 +4,7 @@ Linux Host 由用户级 systemd 服务、命令行和 Sunshine 组成。现有 P
 
 ## 桌面模式
 
-使用 `piulink-host invite-service` 查看当前信令服务，关闭邀请后可用 `piulink-host invite-service https://connect.example.org/piulink/` 保存自建服务地址。此 Linux Host 提供地址登记。
+使用 `piulink-host invite-service` 查看当前信令服务。关闭邀请后，可用 `piulink-host invite-service https://connect.example.org/piulink/` 保存自建服务地址，或用 `piulink-host invite-service official` 恢复官方服务。新邀请及后续地址刷新都使用所选服务。
 
 运行中的 Host 可用 `piulink-host invite` 开启并打印直连邀请。多台客户端可以粘贴同一链接。
 运行 `piulink-host invite-off` 停止登记，原链接最多再保留 90 秒。参见[直连邀请](../../docs/rendezvous.md)。

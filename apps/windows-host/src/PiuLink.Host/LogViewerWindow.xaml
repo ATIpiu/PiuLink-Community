@@ -10,15 +10,19 @@
       <StackPanel>
         <TextBlock Text="Host logs" FontSize="22" FontWeight="SemiBold" />
         <TextBlock Text="Display, pairing, networking, and engine management events stored on this PC."
-                   Foreground="{DynamicResource MutedBrush}" Margin="0,4,0,14" />
+                   Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,4,0,14" />
       </StackPanel>
-      <WrapPanel Grid.Row="1" Margin="0,0,0,12">
-        <Button Content="Refresh" Click="Refresh_Click" Margin="0,0,8,0" />
-        <Button Content="Copy" Click="Copy_Click" Margin="0,0,8,0" />
-        <Button Content="Open folder" Click="OpenFolder_Click" Margin="0,0,8,0" />
-        <Button Content="上传连接与崩溃日志" Click="Upload_Click" Margin="0,0,8,0" />
-        <Button Content="Clear" Click="Clear_Click" />
-      </WrapPanel>
+      <StackPanel Grid.Row="1" Margin="0,0,0,4">
+        <WrapPanel>
+          <Button Content="Refresh" Click="Refresh_Click" Margin="0,0,8,8" />
+          <Button Content="Copy" Click="Copy_Click" Margin="0,0,8,8" />
+          <Button Content="Open folder" Click="OpenFolder_Click" Margin="0,0,8,8" />
+          <Button Content="上传连接与崩溃日志" Click="Upload_Click" Margin="0,0,8,8" />
+          <Button Content="Clear…" Click="Clear_Click" Style="{StaticResource DangerButton}" Margin="0,0,0,8" />
+        </WrapPanel>
+        <TextBlock x:Name="LogStatus" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"
+                   AutomationProperties.LiveSetting="Polite" Visibility="Collapsed" Margin="0,0,0,8"/>
+      </StackPanel>
     </Grid>
     <TextBox x:Name="LogText" Grid.Row="1" IsReadOnly="True" AcceptsReturn="True"
              TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"

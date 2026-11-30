@@ -38,6 +38,7 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
         update check | update download [previous-installer]
         doctor | apps | clients | config | pin | peers | send <device-name-or-fingerprint> <file> [file ...]
         ssh-pending | ssh-approve <request-id> <ssh-key-fingerprint>
+        invite-service [official|https://service.example/]
         invite | invite-off | capture-output | capture-index | serve
         """);
     return 0;
@@ -62,6 +63,12 @@ try
         case ["invite"]:
             if (!invitations.ConfirmSharing()) return 0;
             Console.WriteLine(await invitations.EnableAsync(token));
+            break;
+        case ["invite-service"]:
+            Console.WriteLine(invitations.GetService());
+            break;
+        case ["invite-service", var service]:
+            Console.WriteLine(invitations.SetService(service));
             break;
         case ["invite-off"]:
             invitations.Disable();

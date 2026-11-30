@@ -33,6 +33,6 @@ internal static class LocalLog
     public static void Clear()
     {
         Directory.CreateDirectory(DirectoryPath);
-        foreach (var path in Directory.GetFiles(DirectoryPath, "*.log")) try { File.Delete(path); } catch { }
+        foreach (var path in Directory.GetFiles(DirectoryPath, "*.log")) File.Delete(path);
     }
 }

@@ -29,6 +29,36 @@ final class ClientChecks: XCTestCase {
         XCTAssertFalse(app.alerts.firstMatch.exists)
     }
 
+    func testKeyMappingPickerBackAndDone() {
+        app.buttons["Settings"].tap()
+        let open = app.buttons["piulink.keyMappings.open"]
+        let drawer = app.scrollViews.containing(.button, identifier: "piulink.keyMappings.open").firstMatch
+        XCTAssertTrue(drawer.waitForExistence(timeout: 10))
+        for _ in 0..<12 where !open.isHittable { drawer.swipeUp() }
+        XCTAssertTrue(open.isHittable, app.debugDescription)
+        open.tap()
+
+        let editor = app.navigationBars["键盘按键映射"]
+        let addMapping = editor.buttons["piulink.keyMappings.add"]
+        XCTAssertTrue(addMapping.waitForExistence(timeout: 10))
+        addMapping.tap()
+        let sourcePicker = app.navigationBars["选择本地按键"]
+        XCTAssertTrue(sourcePicker.waitForExistence(timeout: 10))
+        let snapshot = XCTAttachment(screenshot: app.screenshot())
+        snapshot.name = "Hardware key source picker"
+        snapshot.lifetime = .keepAlways
+        add(snapshot)
+        let back = sourcePicker.buttons.firstMatch
+        XCTAssertTrue(back.isHittable)
+        back.tap()
+
+        let done = editor.buttons["piulink.keyMappings.done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 10))
+        done.tap()
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        XCTAssertFalse(editor.exists)
+    }
+
     func testSettingsPersist() {
         app.buttons["Settings"].tap()
         let p720 = app.buttons["720p"]

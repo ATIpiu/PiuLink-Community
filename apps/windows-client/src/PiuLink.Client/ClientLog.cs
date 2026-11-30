@@ -167,7 +167,14 @@ internal static class ClientLog
         return string.Join(Environment.NewLine, sections);
     }
 
-    public static void Clear() { Directory.CreateDirectory(DirectoryPath); foreach (var path in Directory.GetFiles(DirectoryPath, "*.jsonl")) try { File.Delete(path); } catch { } }
+    public static void Clear()
+    {
+        lock (FileWriteLock)
+        {
+            Directory.CreateDirectory(DirectoryPath);
+            foreach (var path in Directory.GetFiles(DirectoryPath, "*.jsonl")) File.Delete(path);
+        }
+    }
     private static string Sanitize(string value) => value.Replace("\r", "\\r").Replace("\n", "\\n");
     private static string Limit(string value, int max) => value.Length <= max ? value : value[..max] + "…";
 }

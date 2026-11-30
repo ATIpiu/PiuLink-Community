@@ -1,0 +1,52 @@
+# PiuLink 界面与功能审阅
+
+本轮覆盖 Windows Client、Windows Host、macOS Client、Linux Client、Linux Host 和 iOS Client。macOS 与 Linux 的控制端共享 Avalonia 实现。Windows 客户端和主机端也有各自的独立启动路径。平台原生设备、应用签名、系统权限与完整串流单独验收。
+
+## 设计风格
+
+| 检查项 | 本轮结果 | 后续验收 |
+| --- | --- | --- |
+| 信息层级 | 共享桌面端用固定导航区、滚动内容区和状态栏组织远程控制、设备、设置和更新。主操作用高亮按钮，次级操作按组放置。 | 对照 Windows 日间方案补系统主题切换，检查 macOS 和 Linux 的字体回退、系统缩放与键盘焦点。 |
+| 尺寸与对齐 | 桌面端按统一边距排布标题、输入标签和控件，设置和动作组允许换行。Windows 日志按钮组在窄窗允许换行，复制反馈在独立位置。 | 在 macOS Retina、Linux 100% 与 200% 缩放、iPhone 和 iPad 横竖屏逐页对照。 |
+| 弹窗 | 共享桌面端的配对、连接与移除确认使用统一标题、文字和操作区，默认取消。密码框空值禁用提交。Windows 清日志和 Tailscale 敏感操作使用主题确认。 | 走查其余弹窗的 Enter、Esc、关闭、取消、错误和重复提交，尤其是更新、上传、审批和系统原生选择器。 |
+| 可访问性 | 共享桌面端增加输入标签关系、可访问状态更新和导航焦点样式。iOS 硬件按键映射新增 XCTest 定位标识。 | 测试 VoiceOver、Narrator、Orca、放大文字和高对比模式。 |
+
+## 入口与按钮验收
+
+**通过**表示本轮有控件或运行时证据。**源码确认**表示代码入口存在，仍待实际依赖或原生运行时验证。
+
+| 端和页面 | 入口或按钮 | 验证结果 |
+| --- | --- | --- |
+| Windows Client 导航 | 远程控制、我的设备、画面声音、输入、允许连接、屏幕、网络、服务、外观、帮助 | 既有 WPF 导航、表单、布局与路由测试通过。 |
+| Windows Client 连接 | 地址输入、连接、最近记录、刷新应用、首次配对、授权、串流断开和重连 | 添加、取消、空地址、同机地址、保存和发现结果已有自动化。实际 Host 授权后串流、应用切换、断开及重连待测。 |
+| Windows Client 设备与设置 | 设备选择、唤醒、SSH、删除、模式、应用并重连、输入映射、屏幕和缩放 | 设备切换、默认和缺失屏幕选项与偏好保存已有自动化。SSH、唤醒、真实热切屏、键鼠接管待测。 |
+| Windows Client / Host 日志 | 打开、刷新、复制、清空、确认、取消、打开目录 | Client 和 Host 的窄窗布局、取消保留及确认删除隔离日志通过。真实上传和系统目录动作待测。 |
+| Windows Host 连接与邀请 | 打开邀请设置、启用、复制、二维码、收起、历史、撤销、文件发送 | 邀请确认和取消、二维码弹窗高度与按钮布局已有隔离验证。邀请服务、跨设备扫码、文件发送与保存回执待测。 |
+| Windows Host 设备及服务 | 设备授权、移除配对、应用管理、屏幕管理、SSH、Tailscale、服务、驱动、更新、Web 访问 | 源码确认。Tailscale 退出和阻止入站连接确认已设为默认取消，真实操作需隔离账户和原生设备。 |
+| Windows 安装与维护 | 组件选择、安装目录、前进、后退、取消、修复、卸载 | 安装器和维护流程位于 [Windows Suite](../apps/windows-suite/README.md)。本轮未执行系统级安装、升级或卸载。 |
+| macOS / Linux Client 导航 | 远程控制、我的设备、串流设置、帮助与更新 | 共享 Avalonia 控件四条路由通过，640 DIP 主操作可用。 |
+| macOS / Linux Client 设备 | 添加、邀请打洞、发现、选择、断开 P2P、移除、确认、取消 | 共享控件验证了地址添加、双页面选中同步、直连设备禁用断开 P2P、移除确认与取消。真实 LAN 发现、P2P 和连续连接待原生验收。 |
+| macOS / Linux Client 串流 | 应用选择、刷新、首次配对、开始串流、核对、密码、请求主机授权、取消 | 测试验证了载入最近主机及应用。内核启动、PIN、授权和视频输入链路待原生验收。 |
+| macOS / Linux Client 设置 | 分辨率、帧率、码率、窗口模式、编码、HDR、垂直同步、帧节奏、声道、主机播放、失焦静音、鼠标、手柄、按键映射、引擎路径、读取和选择主机屏幕、保存 | 共享控件测试覆盖已存配置恢复、单主机保存、切换主机隔离、保存屏幕标识和屏幕缺失提示。原生引擎、屏幕接口与硬件支持待验。 |
+| macOS / Linux Client 支持 | 检查和下载更新、选择旧包、查看和刷新日志、清空、取消、上传 | 源码确认；本轮新增清空确认。原生选择器、真实下载、上传回执和失败重试待测。 |
+| Linux Client 文件传输 | 刷新设备、发送、取消当前文件、继续发送、结束批次 | 源码确认。需要 Linux Host 与已配对设备测试接收回执、取消和续传。 |
+| Linux Host | 启停、诊断、PIN、邀请、信令服务配置、应用和设备列表、SSH 审批、文件传输、显示查询 | CLI 和 systemd，无主机 GUI。更换、恢复与锁定邀请服务已有隔离测试脚本；当前环境仅完成编译和 Shell 检查。 |
+| iOS Client | 首页、添加、设备授权、设置、按键映射、更新、日志、串流工具 | 见 [iOS 界面审阅](../apps/ios-client/UI-REVIEW.md)。 |
+
+## 对齐 Windows 的主要缺口
+
+- macOS Client 与 Linux Client 已有邀请、设备选择、配对和外部串流引擎，并新增连接前选屏。仍需移植 Windows 的串流中切换屏幕、显示缩放、窗口集中、唤醒和 SSH 入口、自动重连及相应反馈。Linux 客户端的发送文件依赖本机 Linux Host。macOS 缺同等接收端与文件服务。
+- Linux Host 需要主机端界面与服务集成，并补设备管理、屏幕租约与恢复、虚拟麦克风等功能。Wayland、X11 和 Windows 的显示驱动机制各不相同，验收以用户操作结果为准。
+- 目前仓库没有 macOS Host。若要在 macOS 被控，需要单独实现采集、编码、屏幕录制与辅助功能授权、输入注入和服务生命周期。控制端包装无法提供这些能力。
+- iOS 源码已包含客户端和有限接收能力，仍需原生检查桌面端对标能力，包括文件、SSH 和 Host 显示管理。
+
+## 可复现检查
+
+```text
+dotnet run -c Release --project apps/macos-client/tests/PiuLink.Desktop.Ui.Tests -- work/cross-desktop-review
+dotnet run -c Release --project apps/windows-client/tests/PiuLink.Client.Ui.Tests -- work/windows-ui-review
+dotnet build -c Release apps/linux-host/src/PiuLink.Host.Linux
+bash apps/linux-host/tests/invite-service.sh apps/linux-host/src/PiuLink.Host.Linux/bin/Release/net8.0/PiuLink.Host.Linux.dll
+```
+
+Avalonia 检查会打开窗口并输出截图，需要图形会话。Windows 留存的共享界面截图只能说明本次实际渲染的结果。macOS 原生运行需要 macOS 和 Xcode，iOS XCTest 需要 Apple 模拟器，Linux 原生主机与桌面测试需运行实际 Linux 图形会话。

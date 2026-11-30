@@ -82,8 +82,10 @@ void PLSendMappedKey(short key, char action, char modifiers) {
     self.title = @"键盘按键映射";
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(close)];
+    self.navigationItem.leftBarButtonItem.accessibilityIdentifier = @"piulink.keyMappings.done";
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
         target:self action:@selector(add)];
+    self.navigationItem.rightBarButtonItem.accessibilityIdentifier = @"piulink.keyMappings.add";
     self.mappings = [PLSavedMappings() mutableCopy];
     [self refresh];
 }

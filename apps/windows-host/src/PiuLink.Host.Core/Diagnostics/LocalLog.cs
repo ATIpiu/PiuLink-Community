@@ -171,7 +171,7 @@ public sealed class LocalLog : IDisposable
     public void Clear()
     {
         Directory.CreateDirectory(_directory);
-        foreach (var path in Directory.GetFiles(_directory, "*.jsonl")) try { File.Delete(path); } catch { }
+        foreach (var path in Directory.GetFiles(_directory, "*.jsonl")) File.Delete(path);
     }
 
     private static string ReadFile(string path) { try { return File.ReadAllText(path); } catch (Exception e) { return "Unable to read log: " + e.Message; } }

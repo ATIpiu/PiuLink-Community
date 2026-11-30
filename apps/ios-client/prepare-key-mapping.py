@@ -58,6 +58,7 @@ replace("ViewControllers/SettingsViewController.m", "    [super viewDidLoad];", 
 #if !TARGET_OS_TV
     _mappingButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [_mappingButton setTitle:@"键盘按键映射" forState:UIControlStateNormal];
+    _mappingButton.accessibilityIdentifier = @"piulink.keyMappings.open";
     [_mappingButton addTarget:self action:@selector(showHardwareKeyMappings) forControlEvents:UIControlEventTouchUpInside];
     [self.scrollView addSubview:_mappingButton];
 #endif""")

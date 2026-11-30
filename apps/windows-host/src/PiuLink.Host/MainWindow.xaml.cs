@@ -3681,12 +3681,12 @@ public partial class MainWindow : Window
         }
 
         if (TailscaleShieldsUpCheckBox.IsChecked == true &&
-            System.Windows.MessageBox.Show(
+            DesktopDialog.Show(InteractionWindow,
                 LocalizationService.Instance.TranslateLiteral(
                     "Shields up blocks incoming Tailscale connections, including PiuLink streaming. Save it anyway?"),
                 LocalizationService.Instance.TranslateLiteral("PiuLink Tailscale settings"),
                 MessageBoxButton.YesNo,
-                MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
         {
             return;
         }
@@ -3758,12 +3758,12 @@ public partial class MainWindow : Window
     private async void LogoutTailscale_Click(object sender, RoutedEventArgs e)
     {
         if (_tailscaleSettingsBusy ||
-            System.Windows.MessageBox.Show(
+            DesktopDialog.Show(InteractionWindow,
                 LocalizationService.Instance.TranslateLiteral(
                     "Sign this PC out of Tailscale? Remote clients will lose access until you sign in again."),
                 LocalizationService.Instance.TranslateLiteral("Sign out of Tailscale"),
                 MessageBoxButton.YesNo,
-                MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
         {
             return;
         }

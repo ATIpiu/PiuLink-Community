@@ -13,10 +13,11 @@ namespace PiuLink.Mac;
 
 public sealed class MainWindow : Window
 {
-    private readonly JsonHostRepository repository = new(Path.Combine(DesktopPlatform.Config, "hosts.json"));
+    private readonly JsonHostRepository repository;
     private readonly CancellationTokenSource lifetime = new();
     private readonly StackPanel controls = new() { Spacing = 14 };
     private readonly ComboBox hosts = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly ComboBox managedHosts = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox apps = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox name = new() { Watermark = "主机备注（可选）" };
     private readonly TextBox address = new() { Watermark = "Host 邀请链接、IP 或 Tailscale 地址" };
@@ -27,11 +28,25 @@ public sealed class MainWindow : Window
     private readonly ComboBox resolution = Options("1920x1080", "1280x720", "2560x1440", "3840x2160");
     private readonly ComboBox fps = Options("60", "30", "120");
     private readonly ComboBox bitrate = Options("20000", "10000", "40000", "80000");
-    private readonly CheckBox windowed = new() { Content = "窗口模式", IsChecked = true };
+    private readonly ComboBox displayMode = LabeledOptions(("windowed", "窗口"), ("fullscreen", "全屏"), ("borderless", "无边框窗口"));
+    private readonly ComboBox codec = LabeledOptions(("auto", "自动"), ("H.264", "H.264（兼容）"), ("HEVC", "HEVC"), ("AV1", "AV1"));
+    private readonly ComboBox audioMode = LabeledOptions(("stereo", "立体声"), ("5.1-surround", "5.1 环绕声"), ("7.1-surround", "7.1 环绕声"));
+    private readonly CheckBox hdr = new() { Content = "高动态范围画面（HDR）" };
+    private readonly CheckBox vsync = new() { Content = "减少画面撕裂" };
+    private readonly CheckBox framePacing = new() { Content = "减少画面抖动" };
+    private readonly CheckBox desktopMouse = new() { Content = "为桌面操作优化鼠标" };
+    private readonly CheckBox muteOnBlur = new() { Content = "切到其他窗口时静音" };
+    private readonly CheckBox multipleGamepads = new() { Content = "允许多个手柄" };
     private readonly CheckBox audioOnHost = new() { Content = "两端同时播放声音" };
+    private readonly ComboBox hostDisplay = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly TextBlock displayHint = new() { Classes = { "hint" } };
     private readonly Button connect;
     private readonly Button refreshApps;
     private readonly Button pair;
+    private readonly Button remove;
+    private readonly Button disconnectInvite;
+    private readonly Button saveSettings;
+    private readonly Button refreshDisplays;
 
     private List<HostProfile> saved = [];
     private (Guid HostId, HostEndpoint Endpoint, string Permit, long Issued)? pendingPermit;
@@ -39,49 +54,67 @@ public sealed class MainWindow : Window
     private bool busy;
     private bool closed;
     private LinuxFileSendWindow? fileWindow;
-
-    public MainWindow()
+    private HostDisplayInventory? displayInventory;
+    private sealed record DisplayChoice(string? Id, string Label)
     {
-        Title = $"PiuLink · {DesktopPlatform.Name}"; Width = 740; Height = 820; MinWidth = 520; MinHeight = 500;
-        var root = new StackPanel { Margin = new Thickness(28), Spacing = 14 };
-        root.Children.Add(new TextBlock { Text = "连接", FontSize = 28, FontWeight = FontWeight.SemiBold });
-        root.Children.Add(new TextBlock { Classes = { "hint" }, Text = $"PiuLink for {DesktopPlatform.Name} · {typeof(MainWindow).Assembly.GetName().Version?.ToString(3)} 预览版" });
-        root.Children.Add(controls);
+        public override string ToString() => Label;
+    }
+    private sealed record SettingChoice(string Value, string Label)
+    {
+        public override string ToString() => Label;
+    }
 
-        controls.Children.Add(Card("添加电脑", address, name,
-            Flow(Action("添加主机", () => AddHost(false), "resolve"),
+    public MainWindow() : this(new JsonHostRepository(Path.Combine(DesktopPlatform.Config, "hosts.json"))) { }
+
+    internal MainWindow(JsonHostRepository repository)
+    {
+        this.repository = repository;
+        Title = $"PiuLink · {DesktopPlatform.Name}"; Width = 980; Height = 720; MinWidth = 640; MinHeight = 500;
+        var home = Page("远程控制", "选择已保存的电脑和应用，开始远程连接。");
+        var devices = Page("我的设备", "添加主机、发现局域网设备或管理保存的记录。");
+        var settings = Page("画面、声音与输入", "为所选电脑选择串流参数。");
+        var support = Page("帮助与更新", $"PiuLink for {DesktopPlatform.Name} · {typeof(MainWindow).Assembly.GetName().Version?.ToString(3)} 预览版");
+        var deviceControls = new StackPanel { Spacing = 14 };
+
+        deviceControls.Children.Add(Card("添加电脑", Label("主机地址或邀请链接", address), Label("显示名称", name),
+            Flow(Action("添加主机", () => AddHost(false), "resolve", primary: true),
                 Action("用邀请链接打洞", () => AddHost(true), "p2p"))));
-        var manage = new Expander
+        remove = Action("移除所选主机", RemoveHost);
+        disconnectInvite = Action("断开 P2P 连接", async () =>
         {
-            Header = "管理已保存的电脑",
-            Content = Flow(Action("移除所选主机", RemoveHost),
-                Action("断开 P2P 连接", async () =>
-                {
-                    await HostEndpoint.DisconnectInviteAsync(SelectedHost().InviteLink);
-                    status.Text = "P2P 连接已关闭。";
-                }))
-        };
-        controls.Children.Add(Card("我的电脑", hosts, manage));
+            await HostEndpoint.DisconnectInviteAsync(SelectedHost().InviteLink);
+            status.Text = "P2P 连接已关闭。";
+        });
+        deviceControls.Children.Add(Card("设备管理", Label("已保存的电脑", managedHosts),
+            Flow(Action("发现设备", DiscoverHosts), disconnectInvite, remove)));
+        devices.Children.Add(deviceControls);
 
-        connect = Action("开始串流", Stream, "stream");
-        connect.Classes.Add("connect");
+        connect = Action("开始串流", Stream, "stream", primary: true);
         refreshApps = Action("刷新应用", RefreshApps, "host");
         pair = Action("首次配对", Pair, "pair");
-        controls.Children.Add(Card("桌面与应用", apps, Flow(connect, refreshApps, pair), accessNotice));
+        controls.Children.Add(Card("电脑与应用", Label("电脑", hosts), Label("应用", apps),
+            Flow(connect, refreshApps, pair), accessNotice));
+        home.Children.Add(controls);
         status.Classes.Add("hint");
-        root.Children.Add(status);
+        Avalonia.Automation.AutomationProperties.SetLiveSetting(status, Avalonia.Automation.AutomationLiveSetting.Polite);
         var updateButton = new Button { Content = "检查更新" };
         PiuLink.Updates.UpdateInfo? offeredUpdate = null;
         var chooseBase = new Button { Content = "选择旧安装包", IsVisible = false };
         string? previousInstaller = null;
         chooseBase.Click += async (_, _) => {
-            var files = await StorageProvider.OpenFilePickerAsync(new Avalonia.Platform.Storage.FilePickerOpenOptions {
-                Title = "选择以前下载的 PiuLink 安装包", AllowMultiple = false
-            });
-            if (files.Count == 1 && files[0].Path.IsFile) {
-                previousInstaller = files[0].Path.LocalPath;
-                status.Text = $"将复用 {System.IO.Path.GetFileName(previousInstaller)}。";
+            chooseBase.IsEnabled = updateButton.IsEnabled = false;
+            try
+            {
+                var files = await StorageProvider.OpenFilePickerAsync(new Avalonia.Platform.Storage.FilePickerOpenOptions {
+                    Title = "选择以前下载的 PiuLink 安装包", AllowMultiple = false
+                });
+                if (!closed && files.Count == 1 && files[0].Path.IsFile) {
+                    previousInstaller = files[0].Path.LocalPath;
+                    status.Text = $"将复用 {System.IO.Path.GetFileName(previousInstaller)}。";
+                }
             }
+            catch (Exception error) { if (!closed) status.Text = "无法选择旧安装包：" + error.Message; }
+            finally { chooseBase.IsEnabled = updateButton.IsEnabled = true; }
         };
         updateButton.Click += async (_, _) => {
             updateButton.IsEnabled = false;
@@ -121,7 +154,7 @@ public sealed class MainWindow : Window
             try { await Engine().OpenKeyboardMappingsAsync(); }
             catch (Exception error) { status.Text = error.Message; }
         };
-        root.Children.Add(Flow(updateButton, chooseBase));
+        support.Children.Add(Card("软件更新", Flow(updateButton, chooseBase)));
         if (OperatingSystem.IsLinux())
         {
             var fileButton = new Button { Content = "发送文件" };
@@ -141,33 +174,46 @@ public sealed class MainWindow : Window
             };
             CheckLocalHost();
             Activated += (_, _) => CheckLocalHost();
-            root.Children.Add(Card("文件传输", fileHint, fileButton));
+            home.Children.Add(Card("文件传输", fileHint, fileButton));
         }
 
         var options = new StackPanel { Spacing = 12 };
-        options.Children.Add(Row(Label("分辨率", resolution), Label("帧率", fps), Label("码率 kbps", bitrate)));
-        options.Children.Add(windowed);
-        options.Children.Add(audioOnHost);
+        saveSettings = Action("保存到所选电脑", SaveStreamSettings, primary: true);
+        refreshDisplays = Action("读取主机屏幕", RefreshDisplays, "host");
+        options.Children.Add(Flow(Label("分辨率", resolution), Label("帧率", fps), Label("码率 kbps", bitrate)));
+        options.Children.Add(Flow(Label("窗口模式", displayMode), Label("视频编解码器", codec)));
+        options.Children.Add(Flow(hdr, vsync, framePacing));
+        options.Children.Add(Label("声道", audioMode));
+        options.Children.Add(Flow(audioOnHost, muteOnBlur));
+        options.Children.Add(Flow(desktopMouse, multipleGamepads));
         options.Children.Add(Flow(keyMappingsButton));
         options.Children.Add(new TextBlock { Text = $"{EngineName}路径", FontWeight = FontWeight.SemiBold });
         options.Children.Add(new TextBlock { Classes = { "hint" }, Text = OperatingSystem.IsLinux()
             ? "整合版默认使用随包安装的接收引擎，也可填写其他兼容引擎的绝对路径。"
             : "可使用随包引擎或“应用程序”中的 Moonlight，也可指定可执行文件。" });
         options.Children.Add(engine);
-        options.Children.Add(Action("查看日志", ShowLogs));
-        var settings = new Expander { Header = "串流设置", Content = options, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        root.Children.Add(settings);
+        settings.Children.Add(Card("串流设置", options));
+        var displays = Card("主机屏幕", Label("连接时使用的屏幕", hostDisplay), displayHint, Flow(refreshDisplays));
+        settings.Children.Add(displays);
+        settings.Children.Add(Flow(saveSettings));
+        support.Children.Add(Card("诊断", Action("查看日志", ShowLogs)));
         // Engine path and format controls must share the connection's busy state.
         controls.PropertyChanged += (_, change) =>
         {
-            if (change.Property == IsEnabledProperty) settings.IsEnabled = controls.IsEnabled;
+            if (change.Property == IsEnabledProperty)
+                options.IsEnabled = displays.IsEnabled = deviceControls.IsEnabled = controls.IsEnabled;
         };
-        Content = new ScrollViewer { Content = root };
+        Content = Workspace(("远程控制", home), ("我的设备", devices), ("串流设置", settings), ("帮助与更新", support));
 
         hosts.SelectionChanged += (_, _) =>
         {
+            managedHosts.SelectedIndex = hosts.SelectedIndex;
             accessNotice.IsVisible = false;
             apps.ItemsSource = null; apps.SelectedIndex = -1;
+            var profile = hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count ? SelectedHost().StreamSettings : null;
+            ApplyStreamSettings(profile);
+            displayInventory = null;
+            SetDisplayChoices(hosts.SelectedIndex >= 0 ? SelectedHost().DisplayId : null);
             if (hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count)
             {
                 var host = SelectedHost();
@@ -176,14 +222,12 @@ public sealed class MainWindow : Window
                 apps.ItemsSource = recent;
                 apps.SelectedIndex = recent.Length > 0 ? 0 : -1;
                 status.Text = recent.Length > 0 ? "已选中上次使用的应用，可直接开始串流。" : "刷新应用后即可连接。";
-                var profile = host.StreamSettings;
-                SelectOption(resolution, profile?.Resolution ?? "1920x1080");
-                SelectOption(fps, (profile?.FramesPerSecond ?? 60).ToString());
-                SelectOption(bitrate, (profile?.BitrateKbps ?? 20000).ToString());
-                windowed.IsChecked = profile == null || profile.DisplayMode == "windowed";
-                audioOnHost.IsChecked = profile?.PlayAudioOnHost ?? false;
             }
             UpdateControls();
+        };
+        managedHosts.SelectionChanged += (_, _) =>
+        {
+            if (managedHosts.SelectedIndex >= 0) hosts.SelectedIndex = managedHosts.SelectedIndex;
         };
         apps.SelectionChanged += (_, _) => UpdateControls();
         Opened += async (_, _) => await Run(async () =>
@@ -194,7 +238,47 @@ public sealed class MainWindow : Window
             if (saved.Count == 0) status.Text = "添加主机后点击“首次配对”。已配对的主机可直接刷新应用。";
         });
         Closed += (_, _) => { closed = true; lifetime.Cancel(); };
+        SetDisplayChoices(null);
         UpdateControls();
+    }
+
+    private static StackPanel Page(string title, string description) => new()
+    {
+        MaxWidth = 820, Margin = new Thickness(26, 24, 26, 20), Spacing = 16,
+        Children = {
+            new TextBlock { Text = title, Classes = { "page-title" } },
+            new TextBlock { Text = description, Classes = { "hint" } }
+        }
+    };
+
+    private Control Workspace(params (string Label, Control Page)[] pages)
+    {
+        var viewport = new ScrollViewer { Content = pages[0].Page };
+        var panel = new Grid { ColumnDefinitions = new ColumnDefinitions("172,*"), RowDefinitions = new RowDefinitions("*,Auto") };
+        var nav = new StackPanel { Spacing = 7 };
+        nav.Children.Add(new TextBlock { Text = "PiuLink", Classes = { "brand" } });
+        var sidebar = new Border { Classes = { "sidebar" }, Child = nav };
+        Grid.SetRowSpan(sidebar, 2);
+        panel.Children.Add(sidebar);
+        foreach (var (label, page) in pages)
+        {
+            var item = new RadioButton { Classes = { "route" }, Content = label, GroupName = "Workspace",
+                IsChecked = ReferenceEquals(page, pages[0].Page) };
+            item.IsCheckedChanged += (_, _) =>
+            {
+                if (item.IsChecked != true) return;
+                viewport.Content = page;
+                viewport.Offset = default;
+            };
+            nav.Children.Add(item);
+        }
+        Grid.SetColumn(viewport, 1);
+        panel.Children.Add(viewport);
+        var footer = new Border { Classes = { "status" }, Child = new ScrollViewer { MaxHeight = 96, Content = status } };
+        Grid.SetColumn(footer, 1);
+        Grid.SetRow(footer, 1);
+        panel.Children.Add(footer);
+        return panel;
     }
 
     private static Border Card(string title, params Control[] children)
@@ -214,15 +298,19 @@ public sealed class MainWindow : Window
     }
     private static void SelectOption(ComboBox box, string value)
     {
-        if (!box.Items.Contains(value)) box.Items.Add(value);
-        box.SelectedItem = value;
+        var item = box.Items.FirstOrDefault(item => OptionValue(item) == value);
+        if (item == null) box.Items.Add(item = value);
+        box.SelectedItem = item;
     }
-    private static StackPanel Row(params Control[] children)
+    private static ComboBox LabeledOptions(params (string Value, string Label)[] choices)
     {
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
-        foreach (var child in children) row.Children.Add(child);
-        return row;
+        var box = new ComboBox { MinWidth = 100 };
+        foreach (var choice in choices) box.Items.Add(new SettingChoice(choice.Value, choice.Label));
+        box.SelectedIndex = 0;
+        return box;
     }
+
+    private static string? OptionValue(object? item) => item is SettingChoice option ? option.Value : item as string;
     private static WrapPanel Flow(params Control[] children)
     {
         var panel = new WrapPanel();
@@ -234,41 +322,27 @@ public sealed class MainWindow : Window
         return panel;
     }
 
-    private async Task<bool> ConfirmPeer(bool pairing, string? compare = null)
+    private Task<bool> ConfirmPeer(bool pairing, string? compare = null)
     {
         var host = SelectedHost();
-        var prompt = new Window
-        {
-            Title = pairing ? "核对配对设备" : "核对本次连接",
-            SizeToContent = SizeToContent.Height, Width = 420, CanResize = false,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner
-        };
-        var cancel = new Button { Content = "取消", IsCancel = true };
-        var proceed = new Button { Content = pairing ? "确认配对" : "连接此电脑" };
-        cancel.Click += (_, _) => prompt.Close(false);
-        proceed.Click += (_, _) => prompt.Close(true);
-        prompt.Content = new StackPanel
-        {
-            Margin = new Thickness(24), Spacing = 12,
-            Children =
-            {
-                new TextBlock { Text = host.Name, FontSize = 20, TextWrapping = TextWrapping.Wrap },
-                new TextBlock { Text = compare == null ? host.Address : $"请与主机首页核对设备标识 {compare}，一致后再继续。", TextWrapping = TextWrapping.Wrap },
-                new TextBlock { Text = pairing
-                    ? "反诈骗提醒：配对会保存设备关系。请通过熟悉的联系方式核对电脑主人，只与自己或认识的人配对。"
-                    : "反诈骗提醒：请核对目标电脑。有人以退款、贷款或办案为由要求远程操作时，请取消连接。",
-                    TextWrapping = TextWrapping.Wrap },
-                Flow(cancel, proceed)
-            }
-        };
-        return await prompt.ShowDialog<bool>(this);
+        var address = compare == null ? host.Address : $"请与主机首页核对设备标识 {compare}，一致后再继续。";
+        var warning = pairing
+            ? "反诈骗提醒：配对会保存设备关系。请通过熟悉的联系方式核对电脑主人，只与自己或认识的人配对。"
+            : "反诈骗提醒：请核对目标电脑。有人以退款、贷款或办案为由要求远程操作时，请取消连接。";
+        return ConfirmAsync(this, pairing ? "核对配对设备" : "核对本次连接",
+            $"{host.Name}\n{address}\n\n{warning}", pairing ? "确认配对" : "连接此电脑");
     }
 
-    private static StackPanel Label(string text, Control control) => new()
-    { Spacing = 6, Children = { new TextBlock { Text = text }, control } };
-    private Button Action(string text, Func<Task> action, string? stage = null)
+    private static StackPanel Label(string text, Control control)
+    {
+        var label = new TextBlock { Text = text };
+        Avalonia.Automation.AutomationProperties.SetLabeledBy(control, label);
+        return new StackPanel { Spacing = 6, Children = { label, control } };
+    }
+    private Button Action(string text, Func<Task> action, string? stage = null, bool primary = false)
     {
         var button = new Button { Content = text, MinHeight = 40 };
+        if (primary) button.Classes.Add("connect");
         button.Click += async (_, _) => await Run(action, stage);
         return button;
     }
@@ -276,7 +350,9 @@ public sealed class MainWindow : Window
     {
         controls.IsEnabled = loaded && !busy;
         bool selected = hosts.SelectedIndex >= 0;
-        pair.IsEnabled = refreshApps.IsEnabled = selected;
+        pair.IsEnabled = refreshApps.IsEnabled = remove.IsEnabled = refreshDisplays.IsEnabled = selected;
+        saveSettings.IsEnabled = selected && loaded && !busy;
+        disconnectInvite.IsEnabled = selected && SelectedHost().InviteLink != null;
         connect.IsEnabled = selected && apps.SelectedItem is string;
     }
     private async Task Run(Func<Task> action, string? stage = null)
@@ -316,8 +392,29 @@ public sealed class MainWindow : Window
     }
     private void RenderHosts(Guid? selected = null)
     {
-        hosts.ItemsSource = saved.Select(h => $"{h.Name} · {h.Address}").ToArray();
+        var names = saved.Select(h => $"{h.Name} · {h.Address}").ToArray();
+        hosts.ItemsSource = managedHosts.ItemsSource = names;
         hosts.SelectedIndex = selected.HasValue ? saved.FindIndex(h => h.Id == selected) : saved.Count > 0 ? 0 : -1;
+        managedHosts.SelectedIndex = hosts.SelectedIndex;
+        UpdateControls();
+    }
+
+    private async Task DiscoverHosts()
+    {
+        status.Text = "正在查找局域网中的电脑…";
+        var found = await new LanHostDiscoveryService().DiscoverAsync(lifetime.Token);
+        var known = new HashSet<string>(saved.Select(host => host.Address), StringComparer.OrdinalIgnoreCase);
+        var additions = found.Where(host => known.Add(host.Address))
+            .Select(host => new HostProfile(Guid.NewGuid(), host.Name, host.Address, DateTimeOffset.UtcNow)).ToArray();
+        if (additions.Length != 0)
+        {
+            var next = saved.Concat(additions).ToList();
+            await repository.SaveAsync(next, lifetime.Token);
+            saved = next;
+            RenderHosts(additions[0].Id);
+        }
+        status.Text = found.Count == 0 ? "附近没有找到可连接的电脑。" :
+            additions.Length == 0 ? "发现的电脑已在列表中。" : $"已发现并添加 {additions.Length} 台电脑。";
     }
     private async Task AddHost(bool useP2p)
     {
@@ -354,10 +451,32 @@ public sealed class MainWindow : Window
     private async Task RemoveHost()
     {
         var host = SelectedHost();
+        if (!await ConfirmAsync(this, "移除电脑", $"移除「{host.Name}」在这台设备上的已保存记录？", "移除记录")) return;
         await HostEndpoint.DisconnectInviteAsync(host.InviteLink);
         var next = saved.Where(h => h.Id != host.Id).ToList();
         await repository.SaveAsync(next, lifetime.Token);
         saved = next; RenderHosts(); status.Text = "已移除本机的主机记录。";
+    }
+
+    private static async Task<bool> ConfirmAsync(Window owner, string title, string message, string action)
+    {
+        var dialog = new Window { Title = title, Width = 440, SizeToContent = SizeToContent.Height,
+            CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var cancel = new Button { Content = "取消", IsCancel = true, IsDefault = true };
+        var proceed = new Button { Content = action, Classes = { "connect" } };
+        cancel.Click += (_, _) => dialog.Close(false);
+        proceed.Click += (_, _) => dialog.Close(true);
+        dialog.Opened += (_, _) => cancel.Focus();
+        dialog.Content = new Border { Classes = { "dialog" }, Child = new StackPanel
+        {
+            Spacing = 16, Children =
+            {
+                new TextBlock { Text = title, Classes = { "dialog-title" } },
+                new TextBlock { Text = message, Classes = { "hint" } },
+                Flow(cancel, proceed),
+            }
+        }};
+        return await dialog.ShowDialog<bool>(owner);
     }
     private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, string status)
     {
@@ -367,7 +486,7 @@ public sealed class MainWindow : Window
             WindowStartupLocation = WindowStartupLocation.CenterOwner
         };
         var password = new TextBox { PasswordChar = '●', MaxLength = 128, Watermark = "连接密码" };
-        var submit = new Button { Content = "使用密码", IsEnabled = false };
+        var submit = new Button { Content = "使用密码", IsEnabled = false, Classes = { "connect" } };
         var once = new Button { Content = "请求主机授权" };
         var cancel = new Button { Content = "取消", IsCancel = true };
         password.TextChanged += (_, _) => submit.IsEnabled = !string.IsNullOrEmpty(password.Text);
@@ -381,16 +500,19 @@ public sealed class MainWindow : Window
             "ApprovalInterrupted" => "未收到主机的授权回复。可输入连接密码继续，也可以再次请求主机授权。",
             _ => "输入连接密码，或请电脑主人授权。"
         };
-        dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 12, Children =
+        dialog.Content = new Border { Classes = { "dialog" }, Child = new StackPanel { Spacing = 14, Children =
         {
-            new TextBlock { Text = $"{SelectedHost().Name} · {target.Fingerprint[..16]}", TextWrapping = TextWrapping.Wrap },
+            new TextBlock { Text = $"{SelectedHost().Name} · {target.Fingerprint[..16]}", Classes = { "dialog-title" } },
             new TextBlock { Text = prompt,
-                TextWrapping = TextWrapping.Wrap }, password, Flow(cancel, submit, once)
-        }};
-        int choice = await dialog.ShowDialog<int>(this);
-        string? value = choice == 1 ? password.Text : null;
-        password.Text = "";
-        return choice == 0 ? null : (value, choice == 2);
+                Classes = { "hint" } }, Label("连接密码", password), Flow(cancel, once, submit)
+        }}};
+        dialog.Opened += (_, _) => password.Focus();
+        try
+        {
+            int choice = await dialog.ShowDialog<int>(this);
+            return choice == 0 ? null : (choice == 1 ? password.Text : null, choice == 2);
+        }
+        finally { password.Text = ""; }
     }
 
     private async Task<string?> RequestPermit(HostEndpoint endpoint)
@@ -463,24 +585,25 @@ public sealed class MainWindow : Window
         var endpoint = await ResolveSelectedAsync();
         var app = apps.SelectedItem as string ?? throw new InvalidOperationException("请先刷新并选择应用。");
         var host = SelectedHost();
-        var profile = (host.StreamSettings ?? StreamProfile.Default) with
-        {
-            Resolution = (string)resolution.SelectedItem!, FramesPerSecond = int.Parse((string)fps.SelectedItem!),
-            BitrateKbps = int.Parse((string)bitrate.SelectedItem!), PlayAudioOnHost = audioOnHost.IsChecked == true,
-            DisplayMode = windowed.IsChecked == true ? "windowed" :
-                host.StreamSettings?.DisplayMode == "borderless" ? "borderless" : "fullscreen"
-        };
-        profile.Validate();
+        var profile = ReadStreamSettings(host);
         if (string.IsNullOrWhiteSpace(app) || app.StartsWith("-", StringComparison.Ordinal))
             throw new ArgumentException("请选择有效的应用。");
         using var companion = new HostCompanionClient();
         string? permit = await RequestPermit(endpoint);
-        if (permit != null) await companion.PrepareAsync(endpoint, null, profile, lifetime.Token, permit);
+        var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
+        HostDisplay? display = null;
+        if (displayId != null)
+        {
+            var currentDisplays = await companion.GetInventoryAsync(endpoint, lifetime.Token);
+            display = HostCompanionClient.ResolveStreamDisplay(currentDisplays, displayId, profile);
+        }
+        bool prepared = permit != null || display != null;
+        if (prepared) await companion.PrepareAsync(endpoint, display, profile, lifetime.Token, permit);
         Process launched;
         try { launched = Engine().LaunchExternalStream(endpoint, app, profile); }
         catch
         {
-            if (permit != null) await companion.AbortAsync(endpoint);
+            if (prepared) await companion.AbortAsync(endpoint);
             throw;
         }
         using var process = launched;
@@ -488,12 +611,13 @@ public sealed class MainWindow : Window
         var exit = process.WaitForExitAsync(lifetime.Token);
         if (await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit) {
             await exit;
-            if (permit != null) await companion.AbortAsync(endpoint);
+            if (prepared) await companion.AbortAsync(endpoint);
             throw new IOException($"{EngineName} 启动后立即退出（{process.ExitCode}）。请检查引擎路径、配对和串流参数。");
         }
         status.Text = $"{EngineName} 正在运行。";
         var next = saved.Select(h => h.Id == host.Id ? h with {
-            StreamSettings = profile, RecentApplications = [app], LastConnectedAt = DateTimeOffset.UtcNow, Address = endpoint.MoonlightTarget
+            StreamSettings = profile, DisplayId = displayId, RecentApplications = [app],
+            LastConnectedAt = DateTimeOffset.UtcNow, Address = endpoint.MoonlightTarget
         } : h).ToList();
         try { await repository.SaveAsync(next, lifetime.Token); saved = next; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -504,6 +628,81 @@ public sealed class MainWindow : Window
         await exit;
         if (process.ExitCode != 0) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:process.ExitCode);
         status.Text = process.ExitCode == 0 ? "串流已结束。" : "串流未正常结束，请检查主机和网络后重试。";
+    }
+
+    private async Task RefreshDisplays()
+    {
+        var endpoint = await ResolveSelectedAsync();
+        status.Text = "正在读取主机屏幕…";
+        using var companion = new HostCompanionClient();
+        var selected = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
+        displayInventory = await companion.GetInventoryAsync(endpoint, lifetime.Token);
+        SetDisplayChoices(selected);
+        status.Text = $"已读取 {displayInventory.Displays.Length} 块屏幕。";
+    }
+
+    private void SetDisplayChoices(string? selected)
+    {
+        var choices = new List<DisplayChoice> { new(null, "主机自动选择") };
+        if (displayInventory != null)
+            choices.AddRange(displayInventory.Displays.Select(display => new DisplayChoice(display.DeviceId, display.Label)));
+        if (!string.IsNullOrEmpty(selected) && !choices.Any(choice => string.Equals(choice.Id, selected, StringComparison.OrdinalIgnoreCase)))
+            choices.Add(new DisplayChoice(selected, displayInventory == null ? "上次保存的屏幕" : "上次保存的屏幕已断开"));
+        hostDisplay.ItemsSource = choices;
+        hostDisplay.SelectedItem = choices.FirstOrDefault(choice => string.Equals(choice.Id, selected, StringComparison.OrdinalIgnoreCase)) ?? choices[0];
+        hostDisplay.IsEnabled = displayInventory != null;
+        displayHint.Text = displayInventory == null ? "配对后读取主机屏幕，再选择具体屏幕。" : "将使用所选屏幕建立下次连接。";
+    }
+
+    private void ApplyStreamSettings(StreamProfile? savedProfile)
+    {
+        var profile = savedProfile ?? StreamProfile.Default with { Resolution = "1920x1080", DisplayMode = "windowed" };
+        SelectOption(resolution, profile.Resolution);
+        SelectOption(fps, profile.FramesPerSecond.ToString());
+        SelectOption(bitrate, profile.BitrateKbps.ToString());
+        SelectOption(displayMode, profile.DisplayMode);
+        SelectOption(codec, profile.VideoCodec);
+        SelectOption(audioMode, profile.AudioConfiguration);
+        hdr.IsChecked = profile.EnableHdr;
+        vsync.IsChecked = profile.EnableVsync;
+        framePacing.IsChecked = profile.FramePacing;
+        desktopMouse.IsChecked = profile.DesktopMouseMode;
+        audioOnHost.IsChecked = profile.PlayAudioOnHost;
+        muteOnBlur.IsChecked = profile.MuteOnFocusLoss;
+        multipleGamepads.IsChecked = profile.MultiController;
+    }
+
+    private StreamProfile ReadStreamSettings(HostProfile host)
+    {
+        var profile = (host.StreamSettings ?? StreamProfile.Default) with
+        {
+            Resolution = (string)resolution.SelectedItem!,
+            FramesPerSecond = int.Parse((string)fps.SelectedItem!),
+            BitrateKbps = int.Parse((string)bitrate.SelectedItem!),
+            DisplayMode = OptionValue(displayMode.SelectedItem)!,
+            VideoCodec = OptionValue(codec.SelectedItem)!,
+            AudioConfiguration = OptionValue(audioMode.SelectedItem)!,
+            EnableHdr = hdr.IsChecked == true,
+            EnableVsync = vsync.IsChecked == true,
+            FramePacing = framePacing.IsChecked == true,
+            DesktopMouseMode = desktopMouse.IsChecked == true,
+            PlayAudioOnHost = audioOnHost.IsChecked == true,
+            MuteOnFocusLoss = muteOnBlur.IsChecked == true,
+            MultiController = multipleGamepads.IsChecked == true
+        };
+        profile.Validate();
+        return profile;
+    }
+
+    private async Task SaveStreamSettings()
+    {
+        var host = SelectedHost();
+        var profile = ReadStreamSettings(host);
+        var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
+        var next = saved.Select(item => item.Id == host.Id ? item with { StreamSettings = profile, DisplayId = displayId } : item).ToList();
+        await repository.SaveAsync(next, lifetime.Token);
+        saved = next;
+        status.Text = $"已保存「{host.Name}」的串流设置，下次连接生效。";
     }
 
     private Task<HostEndpoint> ResolveSelectedAsync()
@@ -531,8 +730,13 @@ public sealed class MainWindow : Window
         var upload = new Button { Content = "上传连接与崩溃日志" };
         Window? window = null;
         upload.Click += async (_, _) => { if (window != null) await ShowDiagnosticUpload(window); };
-        var clear = new Button { Content = "清空" };
-        clear.Click += (_, _) => { LocalLog.Clear(); text.Text = "暂时没有日志。"; };
+        var clear = new Button { Content = "清空日志…" };
+        clear.Click += async (_, _) =>
+        {
+            if (window == null || !await ConfirmAsync(window, "清空日志", "要删除这台设备上保存的 PiuLink 日志吗？", "清空日志")) return;
+            try { LocalLog.Clear(); text.Text = "暂时没有日志。"; }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { text.Text = "无法清空日志：" + error.Message; }
+        };
         window = new Window
         {
             Title = "PiuLink 日志", Width = 860, Height = 600,
@@ -541,7 +745,7 @@ public sealed class MainWindow : Window
                 Margin = new Thickness(20), RowDefinitions = RowDefinitions.Parse("Auto,*"),
                 Children =
                 {
-                    new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { refresh, clear, upload } },
+                    Flow(refresh, clear, upload),
                     text
                 }
             }

@@ -345,6 +345,39 @@ internal static class Program
         }
         if (!SystemParameters.HighContrast)
         {
+            int clearCount = 0;
+            var logs = (LogViewerWindow)Activator.CreateInstance(typeof(LogViewerWindow), BindingFlags.Instance | BindingFlags.NonPublic,
+                null, [new Action(() => clearCount++)], null)!;
+            var logContent = (FrameworkElement)logs.Content;
+            logContent.Measure(new Size(320, 380));
+            logContent.Arrange(new Rect(0, 0, 320, 380));
+            logContent.UpdateLayout();
+            var toolbar = (WrapPanel)logs.FindName("LogActions");
+            var buttons = toolbar.Children.OfType<Button>().ToArray();
+            var buttonBounds = buttons.Select(button => new Rect(button.TranslatePoint(new Point(), toolbar), button.RenderSize)).ToArray();
+            Check(buttonBounds.Length == 5 && buttonBounds.All(bounds => bounds.Width > 0 && bounds.Right <= toolbar.ActualWidth) &&
+                  buttonBounds.Select(bounds => bounds.Y).Distinct().Count() > 1, "all log actions fit a narrow embedded log panel");
+            foreach (bool accept in new[] { false, true })
+            {
+                var verifyClear = Dispatcher.CurrentDispatcher.InvokeAsync(() =>
+                {
+                    var modal = app.Windows.OfType<Window>().Single(item => item.IsVisible);
+                    try
+                    {
+                        var confirmGrid = (Grid)((Border)modal.Content).Child;
+                        var actions = confirmGrid.Children.OfType<WrapPanel>().Single().Children.OfType<Button>().ToArray();
+                        Check(modal.Title == "清空客户端日志？" && actions[0].IsDefault && actions[0].IsCancel,
+                            "clearing local logs prompts with cancel as the default");
+                        if (accept) actions[1].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    }
+                    finally { if (modal.IsVisible) modal.Close(); }
+                }, DispatcherPriority.ApplicationIdle);
+                ((Button)logs.FindName("ClearLogsButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                verifyClear.Task.GetAwaiter().GetResult();
+                Check(clearCount == (accept ? 1 : 0), accept ? "confirm clears logs once" : "close preserves existing logs");
+            }
+            Pump(WaitForAsync(() => ((TextBlock)logs.FindName("LogStatus")).Visibility == Visibility.Visible));
+            logs.Close();
             var showDialog = type.Assembly.GetType("PiuLink.Desktop.DesktopDialog")!
                 .GetMethod("Show", BindingFlags.Static | BindingFlags.NonPublic)!;
             foreach (bool accept in new[] { false, true })
