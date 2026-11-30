@@ -1,5 +1,6 @@
 /// Encoder probe results used by GameStream discovery and RTSP DESCRIBE.
 /// Sunshine mode 1 disables a codec, mode 2 enables 8-bit, and mode 3 adds 10-bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodecSupport {
     pub hevc: i32,
     pub av1: i32,
@@ -8,6 +9,13 @@ pub struct CodecSupport {
 }
 
 impl CodecSupport {
+    pub const AVC_ONLY: Self = Self {
+        hevc: 1,
+        av1: 1,
+        yuv444: [false; 3],
+        invalidate: false,
+    };
+
     pub fn flags(&self) -> u32 {
         let mut mask = 1;
         if self.yuv444[0] {

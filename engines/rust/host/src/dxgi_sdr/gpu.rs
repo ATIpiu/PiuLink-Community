@@ -17,7 +17,7 @@ struct Constants {
     pq: u32,
     ten_bit: u32,
     plane_height: u32,
-    padding: u32,
+    pixel_shift: u32,
     fit: [f32; 4],
 }
 
@@ -80,6 +80,7 @@ struct Plane {
     shader: ID3D11PixelShader,
     viewport: D3D11_VIEWPORT,
     rows: usize,
+    row_bytes: usize,
 }
 impl Plane {
     fn new(
@@ -130,10 +131,15 @@ impl Plane {
                 shader: shader.context("creating plane pixel shader")?,
                 viewport,
                 rows: desc.Height as usize,
+                row_bytes: desc.Width as usize * match desc.Format {
+                    DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R8_UINT => 1,
+                    DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_UINT => 2,
+                    _ => 4,
+                },
             })
         }
     }
-    fn write(&self, ctx: &ID3D11DeviceContext, width: usize, dst: &mut impl Write) -> Result<()> {
+    fn write(&self, ctx: &ID3D11DeviceContext, dst: &mut impl Write) -> Result<()> {
         unsafe {
             let mut m = Default::default();
             let staging = self
@@ -143,11 +149,11 @@ impl Plane {
             ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
             let stride = m.RowPitch as usize;
             let data = std::slice::from_raw_parts(m.pData.cast::<u8>(), stride * self.rows);
-            let result = if stride == width {
+            let result = if stride == self.row_bytes {
                 dst.write_all(data)
             } else {
                 data.chunks_exact(stride)
-                    .try_for_each(|row| dst.write_all(&row[..width]))
+                    .try_for_each(|row| dst.write_all(&row[..self.row_bytes]))
             };
             ctx.Unmap(staging, 0);
             result?;
@@ -164,27 +170,19 @@ pub struct Converter {
     constants: ID3D11Buffer,
     planes: Vec<Plane>,
     input_size: (u32, u32),
-    width: usize,
     format: DXGI_FORMAT,
 }
 impl Converter {
-    pub fn new(
+    pub fn raw(
         input: &ID3D11Texture2D,
         width: u32,
         height: u32,
-        csc: i32,
+        color: Colorspace,
         white: f32,
         rotation: u32,
+        chroma444: bool,
     ) -> Result<Self> {
-        Self::with_texture(
-            input,
-            width,
-            height,
-            Colorspace::from_client(csc, 0, false),
-            white,
-            rotation,
-            None,
-        )
+        Self::create(input, width, height, color, white, rotation, None, chroma444)
     }
     pub fn with_texture(
         input: &ID3D11Texture2D,
@@ -194,6 +192,19 @@ impl Converter {
         white: f32,
         rotation: u32,
         planar: Option<&ID3D11Texture2D>,
+    ) -> Result<Self> {
+        Self::create(input, width, height, color, white, rotation, planar, false)
+    }
+
+    fn create(
+        input: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        color: Colorspace,
+        white: f32,
+        rotation: u32,
+        planar: Option<&ID3D11Texture2D>,
+        raw444: bool,
     ) -> Result<Self> {
         unsafe {
             let device = input.GetDevice()?;
@@ -213,7 +224,7 @@ impl Converter {
                 !color.is_hdr() || desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
                 "HDR conversion requires linear FP16 capture"
             );
-            let mut yuv444 = false;
+            let mut yuv444 = raw444;
             if let Some(target) = planar {
                 let mut target_desc = Default::default();
                 target.GetDesc(&mut target_desc);
@@ -256,7 +267,7 @@ impl Converter {
                 pq: color.is_hdr() as u32,
                 ten_bit: ten_bit as u32,
                 plane_height: height,
-                padding: 0,
+                pixel_shift: if planar.is_some() && ten_bit && yuv444 { 6 } else { 0 },
                 fit: [
                     (width as f32 - fw) * 0.5,
                     (height as f32 - fh) * 0.5,
@@ -306,24 +317,25 @@ impl Converter {
                 },
                 Some(&mut sampler),
             )?;
+            let plane_desc = |width, height, format| D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                Format: format,
+                MipLevels: 1,
+                ArraySize: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
             let plane = |div: u32, fmt, entry, black| {
                 let d = div as f32;
                 Plane::new(
                     &device,
                     &ctx,
-                    D3D11_TEXTURE2D_DESC {
-                        Width: width / div,
-                        Height: height / div,
-                        Format: fmt,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                        ..Default::default()
-                    },
+                    plane_desc(width / div, height / div, fmt),
                     entry,
                     D3D11_VIEWPORT {
                         TopLeftX: (width as f32 - fw) / (2. * d),
@@ -340,18 +352,15 @@ impl Converter {
             let planes = if yuv444 {
                 let (format, rows, shader) = if ten_bit {
                     (DXGI_FORMAT_R16_UINT, height * 3, s!("planar444"))
+                } else if raw444 {
+                    (DXGI_FORMAT_R8_UINT, height * 3, s!("planar444"))
                 } else {
                     (DXGI_FORMAT_R8G8B8A8_UINT, height, s!("ayuv"))
                 };
                 vec![Plane::new(
                     &device,
                     &ctx,
-                    D3D11_TEXTURE2D_DESC {
-                        Format: format,
-                        Width: width,
-                        Height: rows,
-                        ..Default::default()
-                    },
+                    plane_desc(width, rows, format),
                     shader,
                     D3D11_VIEWPORT {
                         Width: width as f32,
@@ -404,14 +413,13 @@ impl Converter {
                 constants: constants.context("creating color constants")?,
                 planes,
                 input_size,
-                width: width as usize * if ten_bit { 2 } else { 1 },
                 format: desc.Format,
             })
         }
     }
     pub fn read(&self, dst: &mut impl Write) -> Result<()> {
         for plane in &self.planes {
-            plane.write(&self.ctx, self.width, dst)?;
+            plane.write(&self.ctx, dst)?;
         }
         Ok(())
     }

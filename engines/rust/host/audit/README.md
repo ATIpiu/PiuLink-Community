@@ -42,6 +42,7 @@
 | 关键帧请求和参考帧失效事件 | 26/26 | [video-control](video-control/README.md) |
 | 分块和纠错包数量 | 108/108，覆盖 2,448 种帧布局 | [video-fec](video-fec/README.md) |
 | 编码能力通告和 RTSP 描述 | 25/25，覆盖 400 组能力组合 | [codec-support](codec-support/README.md) |
+| Windows 编码器选择、配置约束和回退 | 672/672。隔离 Host 使用本机驱动校验自动选择、显式软件及 Media Foundation、AMD/Intel 缺失时的回退。 | [encoder-policy](encoder-policy/README.md) |
 | 编码输出的帧边界、关键帧标记和有效负载 | 6/6，覆盖 42 个实际编码包 | [encoded-packets](encoded-packets/README.md) |
 | Windows 视频分批发送和等待时间 | 28/28，与原 .21 DLL 比对 | [pacing](pacing/README.md) |
 | RTSP ANNOUNCE、视频带宽预留和音频质量 | 96/96，覆盖 2、6、8 声道，与原 .21 DLL 和音频码率表比对 | [announce](announce/README.md) |

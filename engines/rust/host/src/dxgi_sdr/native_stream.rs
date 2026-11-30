@@ -22,12 +22,17 @@ use windows::Win32::Graphics::{
 // DESCRIBE precedes codec negotiation. Check for a working native RFI path
 // on the default capture adapter; each live encoder checks its own codec caps.
 pub fn probe_invalidation() -> Result<()> {
-    probe(0, false, false)
+    probe(0, false, false, true)
+}
+
+pub fn probe_encoder(codec: u32) -> Result<()> {
+    ensure!(codec <= 2, "unsupported video codec");
+    probe(codec, false, false, false)
 }
 
 pub fn probe_main10(codec: u32) -> Result<()> {
     ensure!(matches!(codec, 1 | 2), "unsupported 10-bit codec");
-    probe(codec, true, false)
+    probe(codec, true, false, false)
 }
 
 pub fn probe_444(codec: u32, depth: u32) -> Result<()> {
@@ -35,10 +40,10 @@ pub fn probe_444(codec: u32, depth: u32) -> Result<()> {
         (codec <= 2 && depth == 8) || (matches!(codec, 1 | 2) && depth == 10),
         "unsupported 4:4:4 probe"
     );
-    probe(codec, depth == 10, true)
+    probe(codec, depth == 10, true, false)
 }
 
-fn probe(codec: u32, main10: bool, chroma444: bool) -> Result<()> {
+fn probe(codec: u32, main10: bool, chroma444: bool, invalidation: bool) -> Result<()> {
     let (format, rows) = surface_format(main10, chroma444);
     let mut device = None;
     let mut surface = None;
@@ -87,7 +92,7 @@ fn probe(codec: u32, main10: bool, chroma444: bool) -> Result<()> {
             color: Colorspace::from_client(2, i32::from(main10), main10).codec(),
         },
     )?;
-    if main10 || chroma444 {
+    if !invalidation {
         ensure!(encoder.encode(1, true)?.1, "missing probe keyframe");
         return Ok(());
     }

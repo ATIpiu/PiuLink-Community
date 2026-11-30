@@ -73,7 +73,11 @@ fn main() -> Result<()> {
     );
     let color = colorspace::Colorspace::from_client(csc, i32::from(ten_bit), hdr);
     let mut pixels = vec![];
-    if yuv444 || env::var_os("PIULINK_AUDIT_NV12").is_some() {
+    if env::var_os("PIULINK_AUDIT_RAW").is_some() {
+        let converter = gpu::Converter::raw(&input, w, h, color, scale, rotation, yuv444)?;
+        converter.render(&input, 0)?;
+        converter.read(&mut pixels)?;
+    } else if yuv444 || env::var_os("PIULINK_AUDIT_NV12").is_some() {
         let mut dst = None;
         let (format, rows) = gpu::surface_format(ten_bit, yuv444);
         let mut desc = D3D11_TEXTURE2D_DESC {

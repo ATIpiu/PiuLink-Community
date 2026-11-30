@@ -70,6 +70,31 @@ pub fn stream_audio(config: &str) -> bool {
     })
 }
 
+#[derive(Default)]
+pub struct VideoSettings {
+    pub capture: Option<String>,
+    pub encoder: Option<String>,
+    pub hevc: i32,
+    pub av1: i32,
+}
+
+impl VideoSettings {
+    pub fn read(config: &str) -> Self {
+        let mode = |key| {
+            option(config, key)
+                .and_then(|value| value.parse().ok())
+                .filter(|value| (0..=3).contains(value))
+                .unwrap_or(0)
+        };
+        Self {
+            capture: option(config, "capture"),
+            encoder: option(config, "encoder"),
+            hevc: mode("hevc_mode"),
+            av1: mode("av1_mode"),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct AudioSinks {
     pub physical: Option<String>,

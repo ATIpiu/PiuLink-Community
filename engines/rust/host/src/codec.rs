@@ -1,10 +1,15 @@
+use crate::{
+    encoder_policy::{self, Backend, Probe, Selection},
+    engine_config::VideoSettings,
+};
 use std::os::windows::process::CommandExt;
 use std::{
     process::{Command, Stdio},
-    sync::OnceLock,
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
@@ -21,14 +26,13 @@ impl Codec {
             Self::Av1 => "av1",
         }
     }
-    pub fn encoder(self, hardware: bool) -> &'static str {
-        match (self, hardware) {
-            (Self::Avc, true) => "h264_nvenc",
-            (Self::Avc, false) => "libx264",
-            (Self::Hevc, true) => "hevc_nvenc",
-            (Self::Hevc, false) => "libx265",
-            (Self::Av1, true) => "av1_nvenc",
-            (Self::Av1, false) => "libsvtav1",
+    pub const ALL: [Self; 3] = [Self::Avc, Self::Hevc, Self::Av1];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Avc => 0,
+            Self::Hevc => 1,
+            Self::Av1 => 2,
         }
     }
     #[cfg(test)]
@@ -41,114 +45,285 @@ impl Codec {
     }
 }
 
-// Probe SDR and 10-bit support independently on the shipped encoder runtime.
-pub fn capabilities() -> crate::codec_support::CodecSupport {
-    crate::codec_support::CodecSupport {
-        hevc: if main10_available(Codec::Hevc) {
-            3
-        } else if hevc_available() {
-            2
-        } else {
-            1
-        },
-        av1: if main10_available(Codec::Av1) {
-            3
-        } else if av1_available() {
-            2
-        } else {
-            1
-        },
-        yuv444: [Codec::Avc, Codec::Hevc, Codec::Av1].map(chroma444_available),
-        invalidate: invalidation_available(),
+pub fn pixel_format(main10: bool, chroma444: bool) -> &'static str {
+    match (main10, chroma444) {
+        (false, false) => "nv12",
+        (true, false) => "p010le",
+        (false, true) => "yuv444p",
+        (true, true) => "yuv444p10le",
     }
 }
 
-pub fn hevc_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| probe("libx265", &["-x265-params", "pools=1:frame-threads=1"]))
+impl Backend {
+    pub fn encoder(self, codec: Codec) -> Option<&'static str> {
+        let encoders = match self {
+            Self::Nvenc => ["h264_nvenc", "hevc_nvenc", "av1_nvenc"],
+            Self::QuickSync => ["h264_qsv", "hevc_qsv", "av1_qsv"],
+            Self::AmdVce => ["h264_amf", "hevc_amf", "av1_amf"],
+            Self::MediaFoundation => ["h264_mf", "hevc_mf", "av1_mf"],
+            // Sunshine disables software AV1 in the normal Windows build.
+            Self::Software => ["libx264", "libx265", ""],
+        };
+        let name = encoders[codec.index()];
+        (!name.is_empty()).then_some(name)
+    }
+
+    pub fn configure(
+        self,
+        command: &mut Command,
+        codec: Codec,
+        kbps: u32,
+        fps: u32,
+        refs: u32,
+    ) -> bool {
+        let Some(name) = self.encoder(codec) else {
+            return false;
+        };
+        command.args(["-c:v", name]);
+        match self {
+            Self::Nvenc => {
+                command.args([
+                    "-preset",
+                    "p2",
+                    "-tune",
+                    "ull",
+                    "-bf",
+                    "0",
+                    "-delay",
+                    "0",
+                    "-zerolatency",
+                    "1",
+                    "-rc",
+                    "cbr",
+                    "-bufsize",
+                    &format!("{}k", (kbps / fps).max(1)),
+                    "-refs",
+                    "1",
+                ]);
+                if refs != 0 {
+                    command.args(["-dpb_size", &refs.to_string()]);
+                }
+                match codec {
+                    Codec::Avc => {
+                        command.args(["-aud", "1", "-bsf:v", "filter_units=remove_types=12"])
+                    }
+                    Codec::Hevc => {
+                        command.args(["-aud", "1", "-bsf:v", "filter_units=remove_types=38"])
+                    }
+                    Codec::Av1 => command,
+                };
+            }
+            Self::QuickSync => {
+                command.args([
+                    "-preset",
+                    "medium",
+                    "-async_depth",
+                    "1",
+                    "-forced_idr",
+                    "1",
+                    "-low_delay_brc",
+                    "1",
+                    "-bf",
+                    "0",
+                ]);
+            }
+            Self::AmdVce => {
+                command.args(["-usage", "lowlatency", "-forced_idr", "1", "-rc", "cbr"]);
+                if codec == Codec::Hevc {
+                    command.args(["-header_insertion_mode", "idr"]);
+                }
+            }
+            Self::MediaFoundation => {
+                command.args([
+                    "-hw_encoding",
+                    "1",
+                    "-rate_control",
+                    "cbr",
+                    "-scenario",
+                    "display_remoting",
+                ]);
+            }
+            Self::Software => {
+                command.args([
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-bufsize",
+                    &format!("{kbps}k"),
+                ]);
+                if refs != 0 {
+                    command.args(["-refs", &refs.to_string()]);
+                }
+                match codec {
+                    Codec::Avc => {
+                        command.args(["-x264-params", "aud=1:repeat-headers=1:scenecut=0"])
+                    }
+                    Codec::Hevc => command.args([
+                        "-x265-params",
+                        "info=0:aud=1:repeat-headers=1:scenecut=0:open-gop=0",
+                    ]),
+                    Codec::Av1 => unreachable!("software AV1 is not selected"),
+                };
+            }
+        }
+        true
+    }
 }
 
-pub fn main10_available(codec: Codec) -> bool {
-    static HEVC: OnceLock<bool> = OnceLock::new();
-    static AV1: OnceLock<bool> = OnceLock::new();
-    let (cache, id) = match codec {
-        Codec::Avc => return false,
-        Codec::Hevc => (&HEVC, "1"),
-        Codec::Av1 => (&AV1, "2"),
+pub fn select(settings: &VideoSettings) -> Option<Selection> {
+    encoder_policy::select(
+        settings.encoder.as_deref(),
+        settings.hevc,
+        settings.av1,
+        caps,
+    )
+}
+
+struct ProbedBackend {
+    factory: Option<IDXGIFactory1>,
+    checked: Instant,
+    profile: Probe,
+}
+
+fn caps(backend: Backend) -> Probe {
+    static CACHE: [Mutex<Option<ProbedBackend>>; 5] = [const { Mutex::new(None) }; 5];
+    let index = Backend::ORDER
+        .iter()
+        .position(|&item| item == backend)
+        .unwrap();
+    let mut cache = CACHE[index].lock().unwrap();
+    if let Some(probed) = cache.as_ref() {
+        let topology_current = probed.factory.as_ref().map_or_else(
+            || probed.checked.elapsed() < Duration::from_secs(60),
+            |factory| unsafe { factory.IsCurrent().as_bool() },
+        );
+        if topology_current
+            && (probed.profile.avc || probed.checked.elapsed() < Duration::from_secs(8))
+        {
+            return probed.profile;
+        }
+    }
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+    let profile = probe_backend(backend);
+    *cache = Some(ProbedBackend {
+        factory,
+        checked: Instant::now(),
+        profile,
+    });
+    profile
+}
+
+fn probe_backend(backend: Backend) -> Probe {
+    let native = |args: &[&str]| {
+        backend == Backend::Nvenc
+            && crate::media::encoder_path().is_ok_and(|path| {
+                run_probe(
+                    Command::new(path.with_file_name("piulink-dxgi-sdr.exe"))
+                        .args(args)
+                        .stdout(Stdio::null()),
+                )
+            })
     };
-    *cache.get_or_init(|| {
-        let Ok(path) = crate::media::encoder_path() else {
-            return false;
+    let check = |codec: Codec, main10, chroma444| {
+        let id = &codec.index().to_string();
+        let supported = if chroma444 {
+            native(&["--probe-444", id, if main10 { "10" } else { "8" }])
+        } else if main10 {
+            native(&["--probe-main10", id])
+        } else {
+            native(&["--probe-encoder", id])
         };
-        run_probe(
-            Command::new(path.with_file_name("piulink-dxgi-sdr.exe")).args(["--probe-main10", id]),
-        )
-    })
-}
-
-pub fn chroma444_available(codec: Codec) -> bool {
-    static SUPPORT: [OnceLock<bool>; 3] = [const { OnceLock::new() }; 3];
-    let (index, id) = match codec {
-        Codec::Avc => (0, "0"),
-        Codec::Hevc => (1, "1"),
-        Codec::Av1 => (2, "2"),
+        supported
+            || (!(backend == Backend::Nvenc && (chroma444 || main10))
+                && probe_ffmpeg(backend, codec, main10, chroma444))
     };
-    *SUPPORT[index].get_or_init(|| {
-        let Ok(path) = crate::media::encoder_path() else {
-            return false;
-        };
-        let helper = path.with_file_name("piulink-dxgi-sdr.exe");
-        let probe = |depth| run_probe(Command::new(&helper).args(["--probe-444", id, depth]));
-        probe("8") && (codec == Codec::Avc || probe("10"))
-    })
+    if !check(Codec::Avc, false, false) {
+        return Probe::default();
+    }
+    let mut probe = Probe {
+        avc: true,
+        invalidate: native(&["--probe-rfi"]),
+        ..Probe::default()
+    };
+    let support = |codec| {
+        if !check(codec, false, false) {
+            1
+        } else if check(codec, true, false) {
+            3
+        } else {
+            2
+        }
+    };
+    probe.hevc = support(Codec::Hevc);
+    probe.av1 = support(Codec::Av1);
+    for (codec, mode) in Codec::ALL.into_iter().zip([2, probe.hevc, probe.av1]) {
+        if mode >= 2 {
+            probe.yuv444[codec.index()] = check(codec, false, true);
+            probe.yuv444_10[codec.index()] =
+                mode == 3 && probe.yuv444[codec.index()] && check(codec, true, true);
+        }
+    }
+    probe
 }
 
-fn invalidation_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let Ok(path) = crate::media::encoder_path() else {
-            return false;
-        };
-        run_probe(Command::new(path.with_file_name("piulink-dxgi-sdr.exe")).arg("--probe-rfi"))
-    })
-}
-
-pub fn av1_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    // Sunshine keeps software AV1 out of automatic selection. Prove an actual
-    // hardware encode before clients can select it through serverinfo/DESCRIBE.
-    *AVAILABLE.get_or_init(|| probe("av1_nvenc", &["-preset", "p2", "-tune", "ull"]))
-}
-
-fn probe(encoder: &str, options: &[&str]) -> bool {
+fn probe_ffmpeg(backend: Backend, codec: Codec, main10: bool, chroma444: bool) -> bool {
     let Ok(path) = crate::media::encoder_path() else {
         return false;
     };
-    run_probe(
-        Command::new(path)
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=size=320x240:rate=30",
-                "-frames:v",
-                "1",
-                "-c:v",
-                encoder,
-            ])
-            .args(options)
-            .args(["-f", "null", "-"]),
-    )
+    if backend == Backend::MediaFoundation && (main10 || chroma444)
+        || backend == Backend::AmdVce && chroma444
+    {
+        return false;
+    }
+    let Ok(output) = tempfile::tempfile() else {
+        return false;
+    };
+    let Ok(writer) = output.try_clone() else {
+        return false;
+    };
+    let format = match (backend, main10, chroma444) {
+        (Backend::Software, false, false) => "yuv420p",
+        (Backend::Software, true, false) => "yuv420p10le",
+        _ => pixel_format(main10, chroma444),
+    };
+    let mut command = Command::new(path);
+    command.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("color=size=320x240:rate=30,format={format}"),
+        // An implicit conversion could make a codec pass with lower bit depth or chroma.
+        "-pix_fmt",
+        &format!("+{format}"),
+        "-frames:v",
+        "1",
+        "-g",
+        "30",
+        "-b:v",
+        "3000k",
+        "-maxrate",
+        "3000k",
+    ]);
+    if !backend.configure(&mut command, codec, 3000, 30, 0) {
+        return false;
+    }
+    let mux = if codec == Codec::Av1 {
+        "obu"
+    } else {
+        codec.format()
+    };
+    run_probe(command.args(["-f", mux, "pipe:1"]).stdout(writer))
+        && output.metadata().is_ok_and(|info| info.len() > 0)
 }
 
 fn run_probe(command: &mut Command) -> bool {
     let Ok(mut probe) = command
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
     else {

@@ -1,6 +1,7 @@
 use crate::{
     codec::Codec,
     encoded_frame::EncodedFrame,
+    encoder_policy::{Backend, Selection},
     video_cipher::VideoCipher,
     video_control::RateRequest,
     video_header::pl_write_header,
@@ -29,6 +30,7 @@ pub struct Mode {
     control_v13: bool,
     adaptive: bool,
     codec: Codec,
+    encoder: Backend,
     width: u32,
     height: u32,
     fps: u32,
@@ -60,10 +62,11 @@ impl Mode {
         }
         Ok(self)
     }
-    pub fn from_sdp(
+    pub fn negotiate(
         s: &str,
         host: Option<&str>,
         custom: Option<crate::stream_budget::AudioLayout>,
+        encoder: Selection,
     ) -> Result<Self> {
         let offer = crate::announce::parse(s.as_bytes()).context("invalid RTSP announcement")?;
         ensure!(
@@ -72,17 +75,21 @@ impl Mode {
         );
         let codec = match offer.codec {
             0 => Codec::Avc,
-            1 if offer.hdr == 1 || crate::codec::hevc_available() => Codec::Hevc,
-            2 if offer.hdr == 1 || crate::codec::av1_available() => Codec::Av1,
+            1 if encoder.support.hevc >= 2 => Codec::Hevc,
+            2 if encoder.support.av1 >= 2 => Codec::Av1,
             _ => anyhow::bail!("unsupported video codec"),
         };
+        let main10 = match codec {
+            Codec::Avc => false,
+            Codec::Hevc => encoder.support.hevc >= 3,
+            Codec::Av1 => encoder.support.av1 >= 3,
+        };
         ensure!(
-            offer.hdr == 0
-                || (offer.hdr == 1 && offer.control == 13 && crate::codec::main10_available(codec)),
+            offer.hdr == 0 || (offer.hdr == 1 && offer.control == 13 && main10),
             "unsupported 10-bit video mode"
         );
         ensure!(
-            offer.chroma == 0 || (offer.chroma == 1 && crate::codec::chroma444_available(codec)),
+            offer.chroma == 0 || (offer.chroma == 1 && encoder.support.yuv444[codec.index()]),
             "unsupported chroma sampling mode"
         );
         let encryption = offer.encryption | if offer.nv_flags & 0x20 != 0 { 4 } else { 0 };
@@ -96,6 +103,7 @@ impl Mode {
             control_v13: offer.control == 13,
             adaptive: false,
             codec,
+            encoder: encoder.backend,
             width: offer.width.try_into()?,
             height: offer.height.try_into()?,
             fps: offer.fps.try_into()?,
@@ -132,6 +140,28 @@ impl Mode {
         );
         Ok(m)
     }
+
+    #[cfg(test)]
+    fn from_sdp(
+        s: &str,
+        host: Option<&str>,
+        custom: Option<crate::stream_budget::AudioLayout>,
+    ) -> Result<Self> {
+        Self::negotiate(
+            s,
+            host,
+            custom,
+            Selection {
+                backend: Backend::Nvenc,
+                support: crate::codec_support::CodecSupport {
+                    hevc: 3,
+                    av1: 3,
+                    yuv444: [true; 3],
+                    invalidate: true,
+                },
+            },
+        )
+    }
 }
 
 pub fn encoder_path() -> Result<PathBuf> {
@@ -160,11 +190,13 @@ enum DesktopSource {
     GraphicsCapture {
         index: u32,
         monitor: usize,
+        pq: bool,
     },
     Duplication {
         index: u32,
         monitor: usize,
         scrgb: bool,
+        pq: bool,
     },
     Gdi {
         monitor: usize,
@@ -184,7 +216,7 @@ impl DesktopSource {
         let mut helper = Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"));
         let (format, width, height) = match self {
             Self::Native { .. } => anyhow::bail!("native NVENC owns its capture surface"),
-            Self::GraphicsCapture { index, monitor } | Self::Duplication { index, monitor, .. } => {
+            Self::GraphicsCapture { index, monitor, .. } | Self::Duplication { index, monitor, .. } => {
                 helper.args([
                     index.to_string(),
                     mode.width.to_string(),
@@ -193,12 +225,21 @@ impl DesktopSource {
                     mode.csc.to_string(),
                     monitor.to_string(),
                 ]);
-                if matches!(self, Self::GraphicsCapture { .. }) {
-                    helper.arg("--wgc");
-                } else if matches!(self, Self::Duplication { scrgb: false, .. }) {
-                    helper.arg("--bgra");
+                match self {
+                    Self::GraphicsCapture { pq, .. } => {
+                        helper.arg(if *pq { "--wgc-pq" } else { "--wgc" });
+                    }
+                    Self::Duplication { pq: true, .. } => { helper.arg("--scrgb-pq"); }
+                    Self::Duplication { scrgb: false, .. } => { helper.arg("--bgra"); }
+                    _ => {}
                 }
-                ("nv12", mode.width, mode.height)
+                if mode.main10 {
+                    helper.arg("--main10");
+                }
+                if mode.chroma444 {
+                    helper.arg("--444");
+                }
+                (crate::codec::pixel_format(mode.main10, mode.chroma444), mode.width, mode.height)
             }
             Self::Gdi { monitor, name } => {
                 let display =
@@ -238,8 +279,8 @@ impl DesktopSource {
             "-framerate",
             &mode.rate.to_string(),
         ]);
-        if format == "nv12" {
-            // The encoder needs explicit metadata on the raw NV12 input.
+        if format != "bgra" {
+            // The encoder needs explicit metadata on the raw YUV input.
             command.args([
                 "-color_range",
                 &metadata.range.to_string(),
@@ -271,7 +312,6 @@ struct Capture {
     _desktop: Option<DesktopWorker>,
     source: DesktopSource,
     hdr: Option<[u16; 13]>,
-    hardware: bool,
     first: Option<EncodedFrame>,
     clock: Option<(Duration, Instant)>,
     frames: mpsc::Receiver<EncodedFrame>,
@@ -369,15 +409,13 @@ impl Capture {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
         let output = unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)? };
         let desc = unsafe { output.GetDesc()? };
-        let primary = DesktopSource::GraphicsCapture {
-            index,
-            monitor: desc.Monitor.0 as usize,
-        };
         let space = output
             .cast::<IDXGIOutput6>()
             .and_then(|o| unsafe { o.GetDesc1() })
             .ok();
         let hdr = space.filter(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        let pq = m.main10 && hdr.is_some();
+        let primary = DesktopSource::GraphicsCapture { index, monitor: desc.Monitor.0 as usize, pq };
         ensure!(
             !m.main10 || space.is_some(),
             "display color space unavailable"
@@ -386,6 +424,7 @@ impl Capture {
             index,
             monitor: desc.Monitor.0 as usize,
             scrgb: hdr.is_some(),
+            pq,
         };
         let gdi = DesktopSource::Gdi {
             monitor: desc.Monitor.0 as usize,
@@ -422,12 +461,16 @@ impl Capture {
         };
         let mut ordered = Vec::new();
         for source in sources {
-            match source {
-                DesktopSource::GraphicsCapture { .. } => ordered.push(&native_wgc),
-                DesktopSource::Duplication { .. } => ordered.push(&native_duplication),
-                _ => {}
+            if m.encoder == Backend::Nvenc {
+                match source {
+                    DesktopSource::GraphicsCapture { .. } => ordered.push(&native_wgc),
+                    DesktopSource::Duplication { .. } => ordered.push(&native_duplication),
+                    _ => {}
+                }
             }
-            if !m.main10 && !m.chroma444 {
+            if !(m.main10 || m.chroma444)
+                || (m.encoder != Backend::Nvenc && !matches!(source, DesktopSource::Gdi { .. }))
+            {
                 ordered.push(*source);
             }
         }
@@ -478,35 +521,25 @@ impl Capture {
             if m.adaptive && !matches!(capture_source, DesktopSource::Native { .. }) {
                 continue;
             }
-            for hardware in [true, false] {
-                if !hardware
-                    && (m.codec == Codec::Av1
-                        || matches!(capture_source, DesktopSource::Native { .. }))
-                {
+            ensure!(
+                deadline.is_none_or(|end| Instant::now() < end),
+                "capture request expired"
+            );
+            let mut capture = match Self::spawn(m, executable, capture_source) {
+                Ok(capture) => capture,
+                Err(error) => {
+                    eprintln!("Starting desktop encoder: {error}");
                     continue;
                 }
-                ensure!(
-                    deadline.is_none_or(|end| Instant::now() < end),
-                    "capture request expired"
-                );
-                let mut capture = match Self::spawn(m, executable, capture_source, hardware) {
-                    Ok(capture) => capture,
-                    Err(error) => {
-                        eprintln!("Starting desktop encoder: {error}");
-                        continue;
-                    }
-                };
-                let timeout = Duration::from_secs(3);
-                let timeout = deadline.map_or(timeout, |end| {
-                    timeout.min(end.saturating_duration_since(Instant::now()))
-                });
-                match capture.frames.recv_timeout(timeout) {
-                    Ok(frame) => {
-                        capture.first = Some(frame);
-                        return Ok(capture);
-                    }
-                    Err(_) => continue,
-                }
+            };
+            let timeout = Duration::from_secs(3);
+            let timeout = deadline.map_or(timeout, |end| {
+                timeout.min(end.saturating_duration_since(Instant::now()))
+            });
+            if let Ok(frame) = capture.frames.recv_timeout(timeout) {
+                capture.first = Some(frame);
+                eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
+                return Ok(capture);
             }
         }
         anyhow::bail!(
@@ -519,7 +552,6 @@ impl Capture {
         m: Mode,
         executable: &std::path::Path,
         source: &DesktopSource,
-        hardware: bool,
     ) -> Result<Self> {
         if let DesktopSource::Native {
             method,
@@ -527,6 +559,7 @@ impl Capture {
             monitor,
         } = source
         {
+            ensure!(m.encoder == Backend::Nvenc, "native capture requires NVENC");
             let mut command = Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"));
             let format = match m.codec {
                 Codec::Avc => "0",
@@ -557,10 +590,11 @@ impl Capture {
             if m.adaptive {
                 command.arg("--adaptive");
             }
-            return Self::launch(command, m, source, true, None);
+            return Self::launch(command, m, source, None);
         }
-        // Both encoders currently consume an 8-bit SDR surface.
-        let color = crate::colorspace::Colorspace::from_client(m.csc as i32, 0, false);
+        let pq = matches!(source, DesktopSource::GraphicsCapture { pq: true, .. }
+                            | DesktopSource::Duplication { pq: true, .. });
+        let color = crate::colorspace::Colorspace::from_client(m.csc as i32, i32::from(m.main10), pq);
         let metadata = color.codec();
         let range = if color.full_range { "pc" } else { "tv" };
         let matrix = if metadata.swscale == 1 {
@@ -601,68 +635,10 @@ impl Capture {
             "-maxrate",
             &format!("{}k", m.bitrate_kbps),
         ]);
-        if hardware {
-            command.args([
-                "-c:v",
-                m.codec.encoder(true),
-                "-preset",
-                "p2",
-                "-tune",
-                "ull",
-                "-bf",
-                "0",
-                "-delay",
-                "0",
-                "-zerolatency",
-                "1",
-                "-rc",
-                "cbr",
-                "-bufsize",
-                &format!("{}k", (m.bitrate_kbps / m.fps).max(1)),
-            ]);
-            // NVENC's per-picture prediction count and its decoded picture
-            // buffer are separate. A client with a one-picture DPB needs both.
-            command.args(["-refs", "1"]);
-            if m.reference_limit != 0 {
-                command.args(["-dpb_size", &m.reference_limit.to_string()]);
-            }
-            // The NVENC defaults disable filler. Some drivers emit filler
-            // NALs in CBR mode; remove only the codec's filler type.
-            match m.codec {
-                Codec::Avc => {
-                    command.args(["-aud", "1", "-bsf:v", "filter_units=remove_types=12"]);
-                }
-                Codec::Hevc => {
-                    command.args(["-aud", "1", "-bsf:v", "filter_units=remove_types=38"]);
-                }
-                Codec::Av1 => {}
-            }
-        } else {
-            command.args([
-                "-c:v",
-                m.codec.encoder(false),
-                "-preset",
-                "ultrafast",
-                "-tune",
-                "zerolatency",
-                "-bufsize",
-                &format!("{}k", m.bitrate_kbps),
-            ]);
-            if m.reference_limit != 0 {
-                command.args(["-refs", &m.reference_limit.to_string()]);
-            }
-            command.args(match m.codec {
-                Codec::Avc => ["-x264-params", "aud=1:repeat-headers=1:scenecut=0"],
-                Codec::Hevc => [
-                    "-x265-params",
-                    // The receiver finds the first IDR slice in the first RTP
-                    // payload. The optional encoder-info SEI can fill that payload
-                    // before the slice, so disable it as Sunshine does.
-                    "info=0:aud=1:repeat-headers=1:scenecut=0:open-gop=0",
-                ],
-                Codec::Av1 => anyhow::bail!("software AV1 is disabled in automatic selection"),
-            });
-        }
+        ensure!(
+            m.encoder.configure(&mut command, m.codec, m.bitrate_kbps, m.fps, m.reference_limit),
+            "selected encoder does not support the requested codec"
+        );
         command.args([
             "-map",
             "0:v:0",
@@ -676,13 +652,12 @@ impl Capture {
             "data",
             "pipe:1",
         ]);
-        Self::launch(command, m, source, hardware, Some(desktop))
+        Self::launch(command, m, source, Some(desktop))
     }
     fn launch(
         mut command: Command,
         m: Mode,
         source: &DesktopSource,
-        hardware: bool,
         desktop: Option<DesktopWorker>,
     ) -> Result<Self> {
         command.stderr(Stdio::piped()).stdout(Stdio::piped());
@@ -724,7 +699,6 @@ impl Capture {
             _desktop: desktop,
             source: source.to_owned(),
             hdr: None,
-            hardware,
             frames,
             first: None,
             clock: None,
@@ -806,7 +780,7 @@ impl Refresh {
         }
         self.attempted = Some(Instant::now());
         match encoder_path()
-            .and_then(|exe| Capture::spawn(mode, &exe, &active.source, active.hardware))
+            .and_then(|exe| Capture::spawn(mode, &exe, &active.source))
         {
             Ok(mut next) => {
                 next.hdr = active.hdr;
@@ -1257,7 +1231,7 @@ mod tests {
             );
             let mode = Mode::from_sdp(&sdp, None, None).unwrap();
             let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None).unwrap();
-            assert!(capture.hardware);
+            assert!(matches!(capture.source, DesktopSource::Native { .. }));
             std::fs::write(&sample, capture.first.take().unwrap().data).unwrap();
             drop(capture);
             let result = Command::new(encoder_path().unwrap())
@@ -1382,20 +1356,30 @@ mod tests {
                 .GetDesc()
         }
         .unwrap();
-        for hardware in [true, false] {
+        for (encoder, main10, chroma444) in [
+            (Backend::Nvenc, false, false),
+            (Backend::Software, false, false),
+            (Backend::Software, false, true),
+            (Backend::Software, true, false),
+            (Backend::Software, true, true),
+        ] {
+            let mut mode = mode;
+            mode.encoder = encoder;
+            mode.main10 = main10;
+            mode.chroma444 = chroma444;
             let capture = Capture::spawn(
                 mode,
                 &exe,
                 &DesktopSource::GraphicsCapture {
                     index: 0,
                     monitor: output.Monitor.0 as usize,
+                    pq: false,
                 },
-                hardware,
             )
             .unwrap();
             let first = capture.frames.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(first.key && mode.codec.random_access(&first.data));
-            if !hardware {
+            if encoder == Backend::Software && !chroma444 && !main10 {
                 let first_payload = &first.data[..first.data.len().min(mode.packet as usize - 24)];
                 assert!(
                     first_payload.windows(5).any(|nal| {
@@ -1438,7 +1422,14 @@ mod tests {
             assert!(result.status.success());
             let frames = String::from_utf8(result.stdout).unwrap();
             assert!(frames.contains("1280x720"));
-            assert_eq!(frames.lines().filter(|s| s.starts_with("0,")).count(), 2);
+            let sizes: Vec<_> = frames
+                .lines()
+                .filter(|s| s.starts_with("0,"))
+                .map(|line| line.split(',').nth(4).unwrap().trim().parse::<u32>().unwrap())
+                .collect();
+            let size = mode.width * mode.height * 3 / if chroma444 { 1 } else { 2 };
+            let size = if main10 { size * 2 } else { size };
+            assert_eq!(sizes, [size, size]);
         }
     }
 
@@ -1477,6 +1468,7 @@ mod tests {
                 &DesktopSource::GraphicsCapture {
                     index: 0,
                     monitor: 0,
+                    pq: false,
                 },
                 &DesktopSource::Gdi {
                     monitor: output.Monitor.0 as usize,
@@ -1486,7 +1478,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(matches!(capture.source, DesktopSource::Gdi { .. }) && capture.hardware);
+        assert!(matches!(capture.source, DesktopSource::Gdi { .. }));
         let first = capture.first.take().unwrap();
         assert!(first.key);
         let mut decoder = Command::new(exe)
@@ -1527,6 +1519,20 @@ mod tests {
         assert_eq!(mode.min_fec, 0);
         let hdr_avc = format!("{SDP}a=x-nv-video[0].dynamicRangeMode:1\r\n");
         assert!(Mode::from_sdp(&hdr_avc, None, None).is_err());
+        let software_sdr = Selection {
+            backend: Backend::Software,
+            support: crate::codec_support::CodecSupport {
+                hevc: 2,
+                ..crate::codec_support::CodecSupport::AVC_ONLY
+            },
+        };
+        let hevc = SDP.replace("Format:0", "Format:1");
+        let selected = Mode::negotiate(&hevc, None, None, software_sdr).unwrap();
+        assert_eq!(selected.encoder, Backend::Software);
+        let hdr_hevc = hdr_avc.replace("Format:0", "Format:1");
+        assert!(Mode::negotiate(&hdr_hevc, None, None, software_sdr).is_err());
+        let av1 = SDP.replace("Format:0", "Format:2");
+        assert!(Mode::negotiate(&av1, None, None, software_sdr).is_err());
         let invalid_chroma = format!("{SDP}a=x-ss-video[0].chromaSamplingType:2\r\n");
         assert!(Mode::from_sdp(&invalid_chroma, None, None).is_err());
         let negotiated = format!("{SDP}a=x-nv-vqos[0].fec.minRequiredFecPackets:2\r\n");

@@ -18,6 +18,7 @@ mod audio_route;
 mod colorspace;
 mod codec;
 mod codec_support;
+mod encoder_policy;
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;
 mod display;
@@ -90,10 +91,21 @@ struct Host {
 }
 
 impl Host {
-    fn server_info(&self, paired: bool, local: IpAddr) -> String {
+    fn video_selection(&self) -> Result<Option<encoder_policy::Selection>> {
+        if let Some(encoder) = self.sessions.active_encoder() {
+            return Ok(Some(encoder));
+        }
+        Ok(codec::select(&self.catalog.video_settings()?))
+    }
+
+    fn video_support(&self) -> Result<codec_support::CodecSupport> {
+        Ok(self.video_selection()?.map_or(codec_support::CodecSupport::AVC_ONLY, |selection| selection.support))
+    }
+
+    fn server_info(&self, paired: bool, local: IpAddr) -> Result<String> {
         let (current_app, _) = self.sessions.status();
-        let codecs = codec::capabilities();
-        format!(
+        let codecs = self.video_support()?;
+        Ok(format!(
             concat!(
                 "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
                 "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
@@ -115,7 +127,7 @@ impl Host {
                 "SUNSHINE_SERVER_FREE"
             },
             codecs.flags(), codecs.max_hevc_luma()
-        )
+        ))
     }
 
     fn request(
@@ -157,7 +169,7 @@ impl Host {
         let (code, body) = match path {
             "/serverinfo" => (
                 200,
-                self.server_info(authenticated && q.contains_key("uniqueid"), local),
+                self.server_info(authenticated && q.contains_key("uniqueid"), local)?,
             ),
             "/pair" if self.gate.is_some() => (403, "<paired>0</paired>".into()),
             "/pair" if !authenticated => match self.enrollment.handle(&self.identity, ip, &q) {
@@ -178,7 +190,7 @@ impl Host {
             }
             "/applist" if authenticated => {
                 let mut body = String::new();
-                let hdr = u8::from(codec::main10_available(codec::Codec::Hevc));
+                let hdr = u8::from(self.video_support()?.hevc >= 3);
                 for app in self.catalog.applications().iter() {
                     body.push_str(&format!("<App><IsHdrSupported>{hdr}</IsHdrSupported><AppTitle>{}</AppTitle><ID>{}</ID></App>", escape(&app.name), app.id));
                 }
@@ -200,9 +212,10 @@ impl Host {
                 let client = owner.context("unpaired launch")?;
                 let resume = path == "/resume";
                 let start = |output| {
-                    let capture = self.catalog.capture_method()?;
+                    let settings = self.catalog.video_settings()?;
+                    let encoder = codec::select(&settings).context("no working Windows video encoder")?;
                     if resume {
-                        return self.sessions.launch(client, None, &q, ip, output, capture.as_deref());
+                        return self.sessions.launch(client, None, &q, ip, output, settings.capture.as_deref(), encoder);
                     }
                     let id = q
                         .get("appid")
@@ -222,7 +235,7 @@ impl Host {
                                 .flatten()
                         })
                         .context("unknown application")?;
-                    self.sessions.launch(client, Some(app), &q, ip, output, capture.as_deref())
+                    self.sessions.launch(client, Some(app), &q, ip, output, settings.capture.as_deref(), encoder)
                 };
                 let result = match &self.gate {
                     Some(gate) => {
@@ -431,6 +444,12 @@ fn main() -> Result<()> {
     });
     let secure = host.clone();
     thread::spawn(move || listen(secure, https, true));
+    let startup = host.clone();
+    thread::spawn(move || {
+        if let Err(error) = startup.video_selection() {
+            eprintln!("Video encoder discovery at startup: {error}");
+        }
+    });
     println!("PiuLink Rust Host listening on {bind} port {port}");
     if let Some(event) = stop_event {
         use std::os::windows::io::AsRawHandle;

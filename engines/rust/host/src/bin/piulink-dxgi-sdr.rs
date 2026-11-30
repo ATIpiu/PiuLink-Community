@@ -43,6 +43,9 @@ fn run() -> Result<()> {
         return native_stream::probe_invalidation();
     }
     if let [flag, codec] = args.as_slice() {
+        if flag == "--probe-encoder" {
+            return native_stream::probe_encoder(codec.parse()?);
+        }
         if flag == "--probe-main10" {
             return native_stream::probe_main10(codec.parse()?);
         }
@@ -66,10 +69,16 @@ fn run() -> Result<()> {
             return stream_gdi(&mut desktop, frame_period(rate)?);
         }
     }
-    let (values, wgc, scrgb) = match args.last().map(String::as_str) {
-        Some("--wgc") => (&args[..args.len() - 1], true, false),
-        Some("--bgra") => (&args[..args.len() - 1], false, false),
-        _ => (args.as_slice(), false, true),
+    let chroma444 = args.last().is_some_and(|arg| arg == "--444");
+    let args = &args[..args.len() - usize::from(chroma444)];
+    let main10 = args.last().is_some_and(|arg| arg == "--main10");
+    let args = &args[..args.len() - usize::from(main10)];
+    let (values, wgc, scrgb, pq) = match args.last().map(String::as_str) {
+        Some("--wgc-pq") => (&args[..args.len() - 1], true, false, true),
+        Some("--wgc") => (&args[..args.len() - 1], true, false, false),
+        Some("--scrgb-pq") => (&args[..args.len() - 1], false, true, true),
+        Some("--bgra") => (&args[..args.len() - 1], false, false, false),
+        _ => (args, false, true, false),
     };
     let [index, width, height, rate, csc, monitor] = values else {
         anyhow::bail!("expected output, width, height, refresh fraction, CSC mode and monitor")
@@ -86,7 +95,8 @@ fn run() -> Result<()> {
             && (64..=2160).contains(&height)
             && width % 2 == 0
             && height % 2 == 0
-            && (0..=3).contains(&csc),
+            && (!pq || main10)
+            && (0..=if main10 { 5 } else { 3 }).contains(&csc),
         "unsupported capture parameters"
     );
     let _apartment = wgc.then(wgc::Apartment::initialize).transpose()?;
@@ -98,7 +108,7 @@ fn run() -> Result<()> {
         desc.Monitor.0 as usize == monitor.parse::<usize>()?,
         "capture output was replaced"
     );
-    let scale = if scrgb {
+    let scale = if scrgb && !pq {
         white::white_scale(&desc.DeviceName).context("SDR white unavailable for selected output")?
     } else {
         1.0
@@ -109,15 +119,16 @@ fn run() -> Result<()> {
         (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32
     };
     let mut desktop = if wgc {
-        capture::Source::Graphics(wgc::Capture::open(&adapter, desc.Monitor, false)?)
+        capture::Source::Graphics(wgc::Capture::open(&adapter, desc.Monitor, pq)?)
     } else {
-        capture::Source::Duplication(capture::Desktop::open(&adapter, &output, scrgb, false)?)
+        capture::Source::Duplication(capture::Desktop::open(&adapter, &output, scrgb, pq)?)
     };
     let first_frame = desktop
         .next_before(Instant::now() + Duration::from_secs(2))?
         .context("capture did not deliver the initial frame")?;
     let (first, slice) = first_frame.texture()?;
-    let converter = gpu::Converter::new(&first, width, height, csc, scale, rotation)?;
+    let color = colorspace::Colorspace::from_client(csc, i32::from(main10), pq);
+    let converter = gpu::Converter::raw(&first, width, height, color, scale, rotation, chroma444)?;
     let mut out = std::io::stdout().lock();
     converter.render(&first, slice)?;
     drop(first_frame);

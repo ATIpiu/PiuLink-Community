@@ -284,6 +284,22 @@ for case in cases:
     size = w * h * {8: 4, 10: 6}[a.chroma444] if a.chroma444 else w * h * 3 // 2 * (2 if a.hdr else 1)
     if any(len(frame) != size for frame in frames):
         raise RuntimeError("Incomplete planes: " + case["name"])
+    if a.chroma444:
+        output = work / "planar.raw"
+        output.unlink(missing_ok=True)
+        run(
+            work / "candidate.exe",
+            *case["args"],
+            env=dict(os.environ, PIULINK_AUDIT_RAW="1", PIULINK_REPLAY_PIXELS=str(output)),
+            capture_output=True,
+        )
+        if a.chroma444 == 8:
+            planar = b"".join(frames[0][channel::4] for channel in (2, 1, 0))
+        else:
+            planar = b"".join(struct.pack("<H", word >> 6)
+                             for (word,) in struct.iter_unpack("<H", frames[0]))
+        if output.read_bytes() != planar:
+            raise RuntimeError("4:4:4 CPU plane mismatch: " + case["name"])
     if frames[0] != frames[1]:
         if a.chroma444:
             raise RuntimeError("4:4:4 pixel mismatch: " + case["name"])

@@ -1,5 +1,5 @@
 use crate::{
-    app_catalog::Application, app_lifecycle::ApplicationSession, enrollment::Query, media,
+    app_catalog::Application, app_lifecycle::ApplicationSession, encoder_policy::Selection, enrollment::Query, media,
     rtsp_record,
 };
 use crate::{audio_route::Route, engine_config::AudioSinks};
@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 
 struct Active {
     lease: Option<String>,
+    encoder: Selection,
     live: Arc<media::LiveCapture>,
     app_id: i32,
     playing: Arc<AtomicBool>,
@@ -95,6 +96,12 @@ impl Sessions {
             ),
         }
     }
+    pub fn active_encoder(&self) -> Option<Selection> {
+        self.registry.lock().unwrap().active.as_ref()
+            .filter(|s| !s.done.load(Ordering::Acquire))
+            .map(|s| s.encoder)
+    }
+
     pub fn launch(
         &self,
         owner: &[u8],
@@ -103,6 +110,7 @@ impl Sessions {
         peer: IpAddr,
         output: Option<String>,
         capture: Option<&str>,
+        encoder: Selection,
     ) -> Result<Option<Launch>> {
         ensure!(
             q.get("corever")
@@ -149,7 +157,7 @@ impl Sessions {
         );
         let listener = self.rtsp.try_clone()?;
         let port = listener.local_addr()?.port();
-        let mut transport = Transport::new(self.bind, Some(self.base))?;
+        let mut transport = Transport::new(self.bind, Some(self.base), encoder)?;
         transport.output = output;
         transport.capture = capture.map(str::to_owned);
         transport.gamepads = self.gamepads;
@@ -185,6 +193,7 @@ impl Sessions {
         registry.used_keys.insert(fingerprint);
         registry.active = Some(Active {
             lease: q.get("piulinkprepared").cloned(),
+            encoder,
             live: transport.live.clone(),
             app_id,
             playing,
@@ -343,6 +352,7 @@ impl Sessions {
 
 struct Transport {
     live: Arc<media::LiveCapture>,
+    encoder: Selection,
     changes: std::sync::mpsc::Receiver<media::Change>,
     capture: Option<String>,
     gamepads: crate::gamepad::Settings,
@@ -358,11 +368,12 @@ struct Transport {
     id: String,
 }
 impl Transport {
-    fn new(bind: IpAddr, base: Option<u16>) -> Result<Self> {
+    fn new(bind: IpAddr, base: Option<u16>, encoder: Selection) -> Result<Self> {
         let bind = |offset| UdpSocket::bind((bind, base.map_or(0, |p| p + offset)));
         let (live, changes) = media::LiveCapture::channel();
         Ok(Self {
             live,
+            encoder,
             changes,
             capture: None,
             gamepads: crate::gamepad::Settings::default(),
@@ -447,7 +458,7 @@ impl Transport {
                 "DESCRIBE" => {
                     described = true;
                     payload.push_str(&format!("a=x-ss-general.featureFlags:{}\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\n", self.gamepads.feature_flags()));
-                    crate::codec::capabilities().describe(&mut payload);
+                    self.encoder.support.describe(&mut payload);
                     crate::stream_budget::AudioLayout::describe_all(self.surround, &mut payload);
                     200
                 }
@@ -477,7 +488,7 @@ impl Transport {
                     200
                 }
                 "ANNOUNCE" if setup == 7 => {
-                    match media::Mode::from_sdp(body, field("Host"), self.surround)
+                    match media::Mode::negotiate(body, field("Host"), self.surround, self.encoder)
                         .and_then(|m| m.check_launch(self.requested_mode.as_deref()))
                     {
                         Ok(m) => {
@@ -599,7 +610,11 @@ mod tests {
         let key = [0x41; 16];
         thread::scope(|scope| {
             scope.spawn(|| {
-                Transport::new(Ipv4Addr::LOCALHOST.into(), None)
+                let encoder = Selection {
+                    backend: crate::encoder_policy::Backend::Nvenc,
+                    support: crate::codec_support::CodecSupport::AVC_ONLY,
+                };
+                Transport::new(Ipv4Addr::LOCALHOST.into(), None, encoder)
                     .unwrap()
                     .run(
                         listener,

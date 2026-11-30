@@ -10,7 +10,7 @@ cbuffer Conversion : register(b0) {
     uint use_pq;
     uint ten_bit;
     uint plane_height;
-    uint padding;
+    uint pixel_shift;
     float4 fit;
 };
 struct Vertex {
@@ -101,7 +101,7 @@ uint planar444(Vertex v) : SV_Target {
     uint plane = uint(v.position.y) / plane_height;
     float3 rgb = full_chroma(float2(v.position.x, v.position.y - plane * plane_height));
     float4 coeff = plane == 0 ? y_coeff : (plane == 1 ? u_coeff : v_coeff);
-    return uint(min(dot(coeff.xyz,rgb)+coeff.w, 1023.0)) << 6;
+    return uint(clamp(dot(coeff.xyz,rgb)+coeff.w, 0, ten_bit ? 1023.0 : 255.0)) << pixel_shift;
 }
 
 Texture2D<float4> pointer_image : register(t1);
