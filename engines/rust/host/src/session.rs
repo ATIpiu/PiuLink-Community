@@ -8,7 +8,7 @@ use crate::{
     engine_config::AudioSinks,
     listener::{Bind, HostAddress},
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
     io::{Read, Write},
@@ -519,23 +519,27 @@ impl Transport {
                         .split('/')
                         .next()
                         .unwrap_or("");
-                    let (bit, sock, hdr) = match kind {
-                        "audio" => (1, &self.audio, format!("X-SS-Ping-Payload: {}", self.ping)),
-                        "video" => (2, &self.video, format!("X-SS-Ping-Payload: {}", self.ping)),
-                        "control" => (
+                    let stream = match kind {
+                        "audio" => Some((1, &self.audio, format!("X-SS-Ping-Payload: {}", self.ping))),
+                        "video" => Some((2, &self.video, format!("X-SS-Ping-Payload: {}", self.ping))),
+                        "control" => Some((
                             4,
                             &self.control,
                             format!("X-SS-Connect-Data: {}", self.connect),
-                        ),
-                        _ => bail!("unknown SETUP stream"),
+                        )),
+                        _ => None,
                     };
-                    setup |= bit;
-                    extra = format!(
-                        "Session: {};timeout = 90\r\nTransport: server_port={}\r\n{hdr}\r\n",
-                        self.id,
-                        sock.local_addr()?.port()
-                    );
-                    200
+                    if let Some((bit, sock, hdr)) = stream {
+                        setup |= bit;
+                        extra = format!(
+                            "Session: {};timeout = 90\r\nTransport: server_port={}\r\n{hdr}\r\n",
+                            self.id,
+                            sock.local_addr()?.port()
+                        );
+                        200
+                    } else {
+                        404
+                    }
                 }
                 "ANNOUNCE" if setup == 7 => {
                     match media::Mode::negotiate(body, field("Host"), self.surround, self.encoder)
@@ -556,13 +560,14 @@ impl Transport {
                     play = true;
                     200
                 }
-                _ => 455,
+                "SETUP" | "ANNOUNCE" | "PLAY" => 455,
+                _ => 404,
             };
             eprintln!("RTSP {method} {code} CSeq={cseq}");
-            let reason = if code == 200 {
-                "OK"
-            } else {
-                "Unsupported stream configuration"
+            let reason = match code {
+                200 => "OK",
+                404 => "NOT FOUND",
+                _ => "Unsupported stream configuration",
             };
             let response=format!("RTSP/1.0 {code} {reason}\r\nCSeq: {cseq}\r\n{extra}Content-Length: {}\r\n\r\n{payload}",payload.len());
             outgoing = outgoing.checked_add(1).context("RTSP sequence exhausted")?;
@@ -698,9 +703,18 @@ mod tests {
                     .unwrap()
                     .starts_with("RTSP/1.0 455"));
                 assert!(exchange(port, &key, 1, "OPTIONS").is_none());
-                let reply = exchange(port, &key, 2, "OPTIONS").unwrap();
+                let unknown = exchange(port, &key, 2, "UNKNOWN").unwrap();
+                assert!(unknown.starts_with("RTSP/1.0 404 NOT FOUND\r\n"));
+                assert!(unknown.contains("\r\nCSeq: 2\r\n"));
+                assert!(exchange(port, &key, 3, "DESCRIBE")
+                    .unwrap()
+                    .starts_with("RTSP/1.0 200"));
+                assert!(exchange(port, &key, 4, "SETUP")
+                    .unwrap()
+                    .starts_with("RTSP/1.0 404 NOT FOUND"));
+                let reply = exchange(port, &key, 5, "OPTIONS").unwrap();
                 assert!(reply.starts_with("RTSP/1.0 200"));
-                assert!(reply.contains("\r\nCSeq: 2\r\n"));
+                assert!(reply.contains("\r\nCSeq: 5\r\n"));
             });
             stop.store(true, Ordering::Release);
             if let Err(failure) = result {
