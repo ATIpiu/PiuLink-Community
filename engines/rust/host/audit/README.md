@@ -54,6 +54,7 @@
 | 编码能力通告和 RTSP 描述 | 25/25，覆盖 400 组能力组合 | [codec-support](codec-support/README.md) |
 | Windows 编码器选择、配置约束和回退 | 672/672。隔离 Host 使用本机驱动校验自动选择、显式软件及 Media Foundation、AMD/Intel 缺失时的回退。 | [encoder-policy](encoder-policy/README.md) |
 | Windows 原生触摸与笔 | 141/141。副屏真实窗口验证两指接触、持续刷新、释放、笔压、笔倾斜及侧键。 | [pen-touch](pen-touch/README.md) |
+| Windows 键鼠开关与滚轮 | 96/96。加密控制包通过真实窗口验证拒绝、按键与文本、两轴高精度和低精度余量。原配对 Windows 客户端在默认和关闭键鼠的配置均显示桌面。 | [input-policy](input-policy/README.md) |
 | 编码输出的帧边界、关键帧标记和有效负载 | 6/6，覆盖 42 个实际编码包 | [encoded-packets](encoded-packets/README.md) |
 | Windows 视频分批发送和等待时间 | 28/28，与原 .21 DLL 比对 | [pacing](pacing/README.md) |
 | Windows 音视频 UDP 优先级 | 42/42，覆盖 IPv4 映射地址、协商关闭、注册、系统拒绝和清理。真实 LAN 验证 qWAVE 注册与移除，原配对 Windows 实播验证回环失败后的继续发送。 | [traffic-qos](traffic-qos/README.md) |

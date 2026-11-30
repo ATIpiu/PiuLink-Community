@@ -1,0 +1,194 @@
+use super::{keyboard, media_crypto, SessionInput, Settings, HORIZONTAL_WHEEL, VERTICAL_WHEEL};
+use std::{
+    cell::RefCell,
+    thread,
+    time::{Duration, Instant},
+};
+use windows::{
+    core::w,
+    Win32::{
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::*,
+    },
+};
+
+thread_local! { static EVENTS: RefCell<Vec<(u32, i16)>> = const { RefCell::new(Vec::new()) }; }
+
+unsafe extern "system" fn messages(window: HWND, event: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let value = match event {
+        WM_KEYDOWN | WM_KEYUP if w.0 == 0x87 => w.0 as i16, // F24
+        WM_CHAR if w.0 == 0x2603 => w.0 as i16,
+        WM_LBUTTONDOWN | WM_LBUTTONUP => 0,
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => (w.0 >> 16) as i16,
+        _ => return unsafe { DefWindowProcW(window, event, w, l) },
+    };
+    EVENTS.with_borrow_mut(|events| events.push((event, value)));
+    LRESULT(0)
+}
+
+struct Window {
+    handle: HWND,
+    previous: HWND,
+    cursor: POINT,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.handle);
+            if !self.previous.0.is_null() {
+                let _ = SetForegroundWindow(self.previous);
+            }
+            let _ = SetCursorPos(self.cursor.x, self.cursor.y);
+        }
+    }
+}
+
+fn collect() -> Vec<(u32, i16)> {
+    let until = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < until {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    EVENTS.with_borrow_mut(std::mem::take)
+}
+
+fn packet(magic: u32, payload: &[u8], len: usize) -> Vec<u8> {
+    let mut body = vec![0; len];
+    body[..4].copy_from_slice(&((len - 4) as u32).to_be_bytes());
+    body[4..8].copy_from_slice(&magic.to_le_bytes());
+    body[8..8 + payload.len()].copy_from_slice(payload);
+    body
+}
+
+#[test]
+#[ignore = "opens a foreground Windows fixture and restores the cursor afterward"]
+fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
+    let previous = unsafe { GetForegroundWindow() };
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) }.unwrap();
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.unwrap().0);
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(messages),
+        hInstance: instance,
+        lpszClassName: w!("PiuLinkInputPolicyValidation"),
+        ..Default::default()
+    };
+    assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+    let handle = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            class.lpszClassName,
+            w!("PiuLink input policy validation"),
+            WS_POPUP | WS_VISIBLE,
+            100,
+            100,
+            300,
+            220,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }
+    .unwrap();
+    let _window = Window {
+        handle,
+        previous,
+        cursor,
+    };
+    unsafe {
+        let _ = SetForegroundWindow(handle);
+        SetCursorPos(160, 160).unwrap();
+    }
+    collect();
+    assert_eq!(
+        unsafe { GetForegroundWindow() },
+        handle,
+        "fixture must own the foreground"
+    );
+    assert_eq!(unsafe { WindowFromPoint(POINT { x: 160, y: 160 }) }, handle);
+
+    let key = [29; 16];
+    let mut sequence = 0;
+    let mut send = |input: &mut SessionInput, body: &[u8]| {
+        let mut wire = vec![0; 28 + body.len()];
+        wire[24..26].copy_from_slice(&0x0206u16.to_le_bytes());
+        wire[26..28].copy_from_slice(&(body.len() as u16).to_le_bytes());
+        wire[28..].copy_from_slice(body);
+        assert!(media_crypto::control(
+            &key, false, true, sequence, &mut wire
+        ));
+        sequence += 1;
+        assert_eq!(input.receive(&key, &wire).unwrap(), None);
+    };
+    let keyboard = |release| {
+        let mut body = [0; 14];
+        keyboard::pl_write_key(&mut body, 0x87, if release { 4 } else { 3 }, 0, 0, true);
+        body
+    };
+    let unicode = packet(0x17, "☃".as_bytes(), 11);
+    let click = |release| packet(if release { 9 } else { 8 }, &[1], 9);
+    let wheel = |magic, delta: i16| {
+        packet(
+            magic,
+            &delta.to_be_bytes(),
+            if magic == VERTICAL_WHEEL { 14 } else { 10 },
+        )
+    };
+
+    let mut disabled = SessionInput::new(Settings::read("keyboard=off\nmouse=off"));
+    send(&mut disabled, &keyboard(false));
+    send(&mut disabled, &unicode);
+    send(&mut disabled, &click(false));
+    send(&mut disabled, &wheel(VERTICAL_WHEEL, 120));
+    send(&mut disabled, &wheel(HORIZONTAL_WHEEL, -120));
+    drop(disabled);
+    assert!(collect().is_empty());
+
+    let mut enabled = SessionInput::new(Settings::read(""));
+    send(&mut enabled, &keyboard(false));
+    send(&mut enabled, &unicode);
+    send(&mut enabled, &click(false));
+    send(&mut enabled, &click(true));
+    send(&mut enabled, &wheel(VERTICAL_WHEEL, 30));
+    send(&mut enabled, &wheel(HORIZONTAL_WHEEL, -40));
+    drop(enabled);
+    let mut observed = collect();
+    observed.sort_unstable();
+    let mut expected = vec![
+        (WM_KEYDOWN, 0x87),
+        (WM_KEYUP, 0x87),
+        (WM_CHAR, 0x2603),
+        (WM_LBUTTONDOWN, 0),
+        (WM_LBUTTONUP, 0),
+        (WM_MOUSEWHEEL, 30),
+        (WM_MOUSEHWHEEL, -40),
+    ];
+    expected.sort_unstable();
+    assert_eq!(observed, expected);
+
+    let low_resolution = Settings::read("high_resolution_scrolling=off");
+    let mut low = SessionInput::new(low_resolution);
+    send(&mut low, &wheel(VERTICAL_WHEEL, 119));
+    send(&mut low, &wheel(HORIZONTAL_WHEEL, -119));
+    assert!(collect().is_empty());
+    send(&mut low, &wheel(HORIZONTAL_WHEEL, -1));
+    send(&mut low, &wheel(VERTICAL_WHEEL, 1));
+    assert_eq!(collect(), [(WM_MOUSEHWHEEL, -120), (WM_MOUSEWHEEL, 120)]);
+
+    send(&mut low, &wheel(VERTICAL_WHEEL, 119));
+    send(&mut low, &wheel(HORIZONTAL_WHEEL, -119));
+    drop(low);
+    let mut reconnected = SessionInput::new(low_resolution);
+    send(&mut reconnected, &wheel(VERTICAL_WHEEL, 1));
+    send(&mut reconnected, &wheel(HORIZONTAL_WHEEL, -1));
+    assert!(collect().is_empty());
+}

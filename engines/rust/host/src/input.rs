@@ -3,6 +3,10 @@ use anyhow::{ensure, Result};
 use std::collections::BTreeSet;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+#[path = "input_policy.rs"]
+mod policy;
+use policy::{HORIZONTAL_WHEEL, VERTICAL_WHEEL};
+
 #[derive(Default)]
 struct Sequences {
     newest: u32,
@@ -29,6 +33,7 @@ impl Sequences {
 #[derive(Default)]
 pub struct SessionInput {
     replay: Sequences,
+    policy: policy::Policy,
     keys: BTreeSet<u8>,
     buttons: BTreeSet<u8>,
     target: Option<PointerTarget>,
@@ -41,16 +46,23 @@ pub struct SessionInput {
 pub struct Settings {
     gamepads: crate::gamepad::Settings,
     native_pointer: bool,
+    controls: policy::Settings,
 }
 
 impl Settings {
     pub fn read(config: &str) -> Self {
         use crate::engine_config::enabled;
+        let mouse = enabled(config, "mouse");
         Self {
             gamepads: crate::gamepad::Settings::read(config),
             native_pointer: enabled(config, "native_pen_touch")
-                && enabled(config, "mouse")
+                && mouse
                 && native_pointer::available(),
+            controls: policy::Settings {
+                keyboard: enabled(config, "keyboard"),
+                mouse,
+                high_resolution_scrolling: enabled(config, "high_resolution_scrolling"),
+            },
         }
     }
 
@@ -177,6 +189,7 @@ fn send(event: INPUT) -> Result<()> {
 impl SessionInput {
     pub fn new(settings: Settings) -> Self {
         let mut input = Self::default();
+        input.policy = policy::Policy::new(settings.controls);
         input.gamepads = crate::gamepad::Gamepads::new(settings.gamepads);
         input.pointers = settings.native_pointer.then(native_pointer::Pointers::default);
         input
@@ -230,6 +243,9 @@ impl SessionInput {
             return Ok(());
         }
         let magic = u32::from_le_bytes(body[4..8].try_into()?);
+        if !self.policy.allows(magic) {
+            return Ok(());
+        }
         let short = |i| i32::from(i16::from_be_bytes([body[i], body[i + 1]]));
         match magic {
             3 | 4 => {
@@ -281,16 +297,14 @@ impl SessionInput {
                     }
                 }
             }
-            10 | 0x55000001 => send(mouse(
-                if magic == 10 {
-                    MOUSEEVENTF_WHEEL
-                } else {
-                    MOUSEEVENTF_HWHEEL
-                },
-                0,
-                0,
-                short(8) as u32,
-            ))?,
+            VERTICAL_WHEEL | HORIZONTAL_WHEEL => {
+                let horizontal = magic == HORIZONTAL_WHEEL;
+                let delta = i16::from_be_bytes([body[8], body[9]]);
+                if let Some(delta) = self.policy.wheel_distance(horizontal, delta) {
+                    let flags = if horizontal { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL };
+                    send(mouse(flags, 0, 0, delta as u32))?;
+                }
+            }
             0x17 => {
                 if let Ok(text) = std::str::from_utf8(&body[8..]) {
                     for unit in text.encode_utf16() {
@@ -330,6 +344,10 @@ impl Drop for SessionInput {
 #[cfg(test)]
 #[path = "../audit/pen-touch/desktop.rs"]
 mod pointer_desktop;
+
+#[cfg(test)]
+#[path = "../audit/input-policy/desktop.rs"]
+mod policy_desktop;
 
 #[cfg(test)]
 mod tests {
