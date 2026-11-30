@@ -52,7 +52,7 @@ internal static class X11Display
                 var name = output.Groups[1].Value;
                 var width = int.Parse(geometry.Groups[1].Value);
                 var height = int.Parse(geometry.Groups[2].Value);
-                displays.Add(new(index.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                displays.Add(new(index, index.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     "linux-x11-" + name, headless ? "PiuLink Headless Desktop" : name,
                     headless || properties.Contains(" primary "), headless, width, height, 60,
                     new(int.Parse(geometry.Groups[3].Value), int.Parse(geometry.Groups[4].Value), width, height)));

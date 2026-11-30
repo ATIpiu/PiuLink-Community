@@ -60,7 +60,8 @@ internal static class NiriDisplay
         var mode = modes[index];
         var rotated = logical.Transform is "90" or "270" or "Flipped90" or "Flipped270";
         var (width, height) = rotated ? (mode.Height, mode.Width) : (mode.Width, mode.Height);
-        return new(output.Name, "linux-niri-" + output.Name, output.Name, focused, false,
+        // Companion presents a single fixed display, while Sunshine identifies it by connector name.
+        return new(0, output.Name, "linux-niri-" + output.Name, output.Name, focused, false,
             width, height, (int)Math.Round(mode.RefreshRate / 1000.0),
             new(logical.X, logical.Y, logical.Width, logical.Height));
     }
