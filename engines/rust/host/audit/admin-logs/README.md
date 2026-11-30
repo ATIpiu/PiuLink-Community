@@ -22,6 +22,8 @@ Windows 单元测试验证文件大小上限、未知事件编号、截断记录
 
 此前组合本接口与 CSRF 及 IPv6 UPnP 后，用已有 Windows 配对身份完成两轮隔离回环串流。获得显示租约后，WGC 接收窗口分别在启动接收程序约 3.0 秒和 1.9 秒后显示首个实测灰阶，每轮都匹配随后两次切换。断开后 Host 恢复空闲。管理 HTTPS 确认 RTSP 开始、协商通过、首帧发送和会话结束事件依次出现。
 
+接入持久历史后，已有配对的 Windows 客户端在隔离 Host 再次显示桌面并匹配两次灰阶切换。断开后，通过认证 HTTPS 让工作进程正常退出，并用同一临时配置启动新进程。新进程返回原有的完整记录前缀，其中恰好各有一条 RTSP 开始、协商通过、首帧发送和会话结束事件，再追加本次启动事件。当前安装版的服务重启与系统重启仍需验收。
+
 ```powershell
 python engines/rust/host/audit/paired-clients/profile_test.py --host <带访问控制标记的隔离Host.exe> --openssl <openssl.exe> --port <空闲基准端口> --check-logs
 ```
