@@ -100,27 +100,59 @@ impl RateControl {
         peer: &mut Peer<UdpSocket>,
         key: &[u8; 16],
     ) -> Result<()> {
-        let seq = self
-            .sequence
-            .try_into()
-            .context("outgoing control sequence exhausted")?;
-        self.sequence += 1;
-        let mut record = vec![0; 36];
-        record[24..26].copy_from_slice(&0x55a1u16.to_le_bytes());
-        record[26..28].copy_from_slice(&8u16.to_le_bytes());
-        record[28..32].copy_from_slice(&operation.to_le_bytes());
-        record[32..].copy_from_slice(&value.to_le_bytes());
-        ensure!(
-            crate::media_crypto::control(key, true, true, seq, &mut record),
-            "encoding control reply"
-        );
-        peer.send(0, &Packet::reliable(record))
-            .context("sending control reply")?;
+        let mut payload = [0; 8];
+        payload[..4].copy_from_slice(&operation.to_le_bytes());
+        payload[4..].copy_from_slice(&value.to_le_bytes());
+        self.send(0x55a1, &payload, peer, key)?;
         if operation == 1 {
             eprintln!("Live encoder bitrate ACK {value} kbps");
         } else if operation == 3 {
             eprintln!("Content-adaptive encoder ACK {value}");
         }
         Ok(())
+    }
+
+    pub(super) fn hdr(
+        &mut self,
+        metadata: Option<[u16; 13]>,
+        peer: &mut Peer<UdpSocket>,
+        key: &[u8; 16],
+    ) -> Result<()> {
+        let mut payload = [0; 27];
+        if let Some(metadata) = metadata {
+            payload[0] = 1;
+            for (field, value) in payload[1..].chunks_exact_mut(2).zip(metadata) {
+                field.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        self.send(0x010e, &payload, peer, key)?;
+        eprintln!("HDR display mode: {}", metadata.is_some());
+        Ok(())
+    }
+
+    fn send(
+        &mut self,
+        kind: u16,
+        payload: &[u8],
+        peer: &mut Peer<UdpSocket>,
+        key: &[u8; 16],
+    ) -> Result<()> {
+        let seq = self
+            .sequence
+            .try_into()
+            .context("outgoing control sequence exhausted")?;
+        self.sequence += 1;
+        let size = u16::try_from(payload.len())?;
+        let mut record = vec![0; 28 + payload.len()];
+        record[24..26].copy_from_slice(&kind.to_le_bytes());
+        record[26..28].copy_from_slice(&size.to_le_bytes());
+        record[28..].copy_from_slice(payload);
+        ensure!(
+            crate::media_crypto::control(key, true, true, seq, &mut record),
+            "encoding control reply"
+        );
+        peer.send(0, &Packet::reliable(record))
+            .context("sending control reply")
+            .map(|_| ())
     }
 }

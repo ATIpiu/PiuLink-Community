@@ -13,6 +13,8 @@ import tempfile
 p = argparse.ArgumentParser()
 for arg in ("source", "ffmpeg-include", "candidate", "rust-anything", "output"):
     p.add_argument("--" + arg, type=Path, required=True)
+p.add_argument("--hdr", action="store_true", help="Compare P010 against the original PQ shaders")
+p.add_argument("--ffmpeg", type=Path, help="Also decode HDR samples captured through NVENC")
 a = p.parse_args()
 a.output.mkdir(parents=True, exist_ok=True)
 work = Path(tempfile.mkdtemp(prefix="desktop-sdr-", dir=a.output)).resolve()
@@ -32,7 +34,7 @@ for prefix in (
     "convert_yuv420_packed_uv_type0",
     "convert_yuv420_packed_uv_type0s",
 ):
-    for suffix in ("_vs.hlsl", "_ps_linear.hlsl"):
+    for suffix in ("_vs.hlsl", "_ps_perceptual_quantizer.hlsl" if a.hdr else "_ps_linear.hlsl"):
         name = prefix + suffix
         (work / "shaders" / name).write_text(expand(name))
 for name in ("video_colorspace.h", "video_colorspace.cpp"):
@@ -121,6 +123,7 @@ for pattern in ("patches", "edges"):
                     args=[
                         str(work / (pattern + ".rgba16f")),
                         *map(str, (width, height, w, h, csc, white, rotation)),
+                        *(["pq"] if a.hdr else []),
                     ],
                 )
             )
@@ -133,7 +136,7 @@ run(
     ".",
     "--no-traps",
     "--name",
-    "desktop-sdr",
+    "desktop-hdr" if a.hdr else "desktop-sdr",
     "--inputs",
     "inputs.jsonl",
     "--",
@@ -156,14 +159,66 @@ with (work / "replay.json").open("w") as report:
     )
 result = json.loads((work / "replay.json").read_text())
 print(work, result["passed"], result["total"], result["skipped"], flush=True)
-if proc.returncode or result["passed"] != len(cases) or result["skipped"]:
+if result["total"] != len(cases) or result["skipped"]:
     raise SystemExit(1)
+if proc.returncode or result["passed"] != len(cases):
+    # The original writes R16_UNORM and the encoder reads its upper ten bits.
+    # Rust rounds once to P010. Only a stdout hash difference is eligible
+    # for a per-sample comparison; crashes and stderr changes are failures.
+    if not a.hdr or not result["failures"] or any(
+        p["field"] != "stdout" for f in result["failures"] for p in f["problems"]
+    ):
+        raise SystemExit(1)
+
+if a.hdr:
+    # Uniform scRGB luminance patches provide an independent absolute-luminance check.
+    levels = (0.0, 0.01, 0.1, 1.0, 2.5, 5.0, 12.5, 125.0)
+    path = work / "nits.rgba16f"
+    path.write_bytes(b"".join(struct.pack("<4e", *([levels[x // 8]] * 3), 1)
+                              for y in range(height) for x in range(width)))
+    for full in (0, 1):
+        output = work / f"ramp-{full}.p010"
+        run(work / "candidate.exe", path, "64", "48", "64", "48", str(full), "1", "0", "pq",
+            env=dict(os.environ, PIULINK_REPLAY_PIXELS=str(output)), capture_output=True)
+        frame = output.read_bytes()
+        codes = [struct.unpack_from("<H", frame, 2 * (8 * i + 4))[0] >> 6 for i in range(len(levels))]
+        for level, code in zip(levels, codes):
+            p = (level * 80 / 10000) ** (2610 / 16384)
+            pq = ((3424 / 4096 + 2413 / 128 * p) / (1 + 2392 / 128 * p)) ** (2523 / 32)
+            expected = round(pq * (1023 if full else 876) + (0 if full else 64))
+            if abs(code - expected) > 1:
+                raise RuntimeError(f"{level * 80:g}-nit patch: expected {expected}, got {code}")
+        if any(word & 63 for (word,) in struct.iter_unpack("<H", frame)):
+            raise RuntimeError("Nonzero P010 padding")
+        print(f"scRGB 0 to 10000 nits, full_range={full}, 10-bit luma={codes}")
+
+    if a.ffmpeg:
+        w, h = 320, 240
+        patch = w // len(levels)
+        path.write_bytes(b"".join(struct.pack("<4e", *([levels[x // patch]] * 3), 1)
+                                  for y in range(h) for x in range(w)))
+        for codec, format_name in ((1, "hevc"), (2, "obu")):
+            bitstream = work / f"ramp.{format_name}"
+            run(work / "candidate.exe", path, str(w), str(h), str(w), str(h), "1", "1", "0", "pq",
+                env=dict(os.environ, PIULINK_AUDIT_NV12="1", PIULINK_AUDIT_BITSTREAM=str(bitstream),
+                         PIULINK_AUDIT_CODEC=str(codec)), capture_output=True)
+            decoded = run(a.ffmpeg.resolve(), "-v", "error", "-xerror", "-f", format_name,
+                          "-i", bitstream, "-frames:v", "1", "-pix_fmt", "yuv420p10le",
+                          "-f", "rawvideo", "pipe:1", capture_output=True).stdout
+            if len(decoded) != w * h * 3:
+                raise RuntimeError(f"{format_name}: incomplete decoded 10-bit frame")
+            samples = [struct.unpack_from("<H", decoded, 2 * (h // 2 * w + patch * i + patch // 2))[0]
+                       for i in range(len(levels))]
+            if any(abs(actual - ideal) > 3 for actual, ideal in zip(samples, codes)):
+                raise RuntimeError(f"{format_name}: HDR grayscale changed: {samples}, reference {codes}")
+            print(f"NVENC {format_name} decoded 10-bit luma={samples}")
 
 checked_bytes = 0
+changed_samples = 0
 for case in cases:
     frames = []
     for binary in ("original", "candidate"):
-        output = work / (binary + ".nv12")
+        output = work / (binary + (".p010" if a.hdr else ".nv12"))
         output.unlink(missing_ok=True)
         run(
             work / (binary + ".exe"),
@@ -173,7 +228,15 @@ for case in cases:
         )
         frames.append(output.read_bytes())
     w, h = map(int, case["args"][3:5])
-    if len(frames[0]) != w * h * 3 // 2 or frames[0] != frames[1]:
-        raise RuntimeError("NV12 pixel mismatch: " + case["name"])
+    if any(len(frame) != w * h * 3 // 2 * (2 if a.hdr else 1) for frame in frames):
+        raise RuntimeError("Incomplete planes: " + case["name"])
+    if frames[0] != frames[1]:
+        if not a.hdr:
+            raise RuntimeError("NV12 pixel mismatch: " + case["name"])
+        for (old,), (new,) in zip(*(struct.iter_unpack("<H", frame) for frame in frames)):
+            if new & 63 or abs(new - old) > 64:
+                raise RuntimeError(f"{case['name']}: P010 word {old} became {new}")
+            changed_samples += old != new
     checked_bytes += len(frames[0])
-print(f"{len(cases)} complete NV12 frames, {checked_bytes} matching bytes")
+print(f"{len(cases)} complete frames, {checked_bytes} bytes compared, "
+      f"{changed_samples} P010 samples differ by one code")

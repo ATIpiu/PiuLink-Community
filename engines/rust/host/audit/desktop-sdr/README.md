@@ -12,6 +12,20 @@ python audit/desktop-sdr/verify.py --source $patchedSunshine --ffmpeg-include $a
 
 原端编译修改版 Sunshine 的六个顶点和像素着色器入口及 `video_colorspace.cpp`，与 Rust 端在同一 GPU 上处理相同的 FP16 纹理。64 个用例覆盖色块、细密边缘、旋转、缩放、补边，以及 BT.601 和 BT.709 的全范围和限幅范围。RustAnything 回放 64 项全部通过，另行导出完整 NV12 帧逐字节比较，397,440 字节全部相同。
 
+## HDR 与 10 位编码
+
+给同一验证命令加上 `--hdr`，即可录制原 Sunshine 的 PQ 着色器输出并逐样本比较 R16 读回。用 `$env:PIULINK_AUDIT_NV12 = '1'` 可让 Rust 输出经过实际编码器使用的双平面 D3D11 纹理。SDR 仍逐字节接受或拒绝。HDR 每个样本容差为一个 10 位码值，因为原着色器写入 R16_UNORM 后交给编码器读取高十位，Rust 直接量化到 10 位并清零 P010 的保留位。亮度测试另行用 SMPTE ST 2084 计算 0 至 10000 尼特八级灰的参考码值。
+
+Windows HDR 输出的 WGC 和 Desktop Duplication 使用 FP16 scRGB，转换为 Rec.2020 PQ P010，再由 NVENC 生成 HEVC Main 10 或 AV1 10 位码流。10 位客户端连接 SDR 显示器时保留 10 位并使用协商的 SDR 色彩。ENet 的 HDR 状态和编码器码率回复共享加密序号。
+
+附加 `--ffmpeg $ffmpegExe` 时，验证工具会再用 NVENC 编码 HEVC 和 AV1，解码后读取八级灰对应的 10 位数值。
+
+### 套件 0.2.185.38 的验证
+
+* SDR 的 64 个用例哈希和 397,440 字节像素均与原实现相同。HDR 的 64 个用例经逐样本验证通过。397,440 个 10 位样本中有 31,762 个与原实现相差一码，其余相同。HEVC 和 AV1 的首帧解码均保留八级绝对亮度样本的全部码值。
+* Windows 已配对客户端在回环隔离端口实际呈现 HEVC HDR、AV1 HDR 和 HEVC 10 位 SDR。同一 HEVC 会话在两个物理显示器间切换 HDR → SDR → HDR，并在采集子进程结束后恢复。
+* 套件保留八个配对和主机身份并启用 Rust 服务。原配对 M367FC 在局域网两次呈现 3840×2160 AV1 10 位 HDR。SurfaceFlinger 报告 BT.2020/PQ。点击到首帧分别为 1.353 和 1.124 秒。平板保留原有 HDR 设置。
+
 ## 安装版 0.2.185.22 的结果
 
 * 本机独立 4K AV1 编码测量为 300 帧、60.55 fps。M367FC 原卡在局域网内播放动态桌面时，收到 814 个呈现时间戳，15.54 秒平均 52.31 fps，P95 间隔 25.01 ms。两个测试的计时终点不同。

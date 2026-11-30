@@ -4,7 +4,7 @@ use mini_nvcodec::{guids::*, nvenc_sys::*, NvencApiVersion};
 use piulink_stream_rate::{Controller, RateChange};
 use std::{ffi::c_void, ptr::null_mut};
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::{Direct3D11::ID3D11Texture2D, Dxgi::Common::*};
 
 // These SDK structs contain only integer, nullable pointer and C-union fields.
 // Reserved bytes must start at zero. Each call sets the SDK version explicitly.
@@ -56,7 +56,12 @@ impl Drop for Encoder {
     }
 }
 
-fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32) {
+fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32, ten_bit: bool) {
+    let depth = if ten_bit {
+        NV_ENC_BIT_DEPTH::DEPTH_10
+    } else {
+        NV_ENC_BIT_DEPTH::DEPTH_8
+    };
     let color = &settings.color;
     let primaries = NV_ENC_VUI_COLOR_PRIMARIES(color.primaries.into());
     let transfer = NV_ENC_VUI_TRANSFER_CHARACTERISTIC(color.transfer.into());
@@ -97,8 +102,14 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32) {
                 vui(&mut h.h264VUIParameters);
             }
             1 => {
-                config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+                config.profileGUID = if ten_bit {
+                    NV_ENC_HEVC_PROFILE_MAIN10_GUID
+                } else {
+                    NV_ENC_HEVC_PROFILE_MAIN_GUID
+                };
                 let h = &mut config.encodeCodecConfig.hevcConfig;
+                h.inputBitDepth = depth;
+                h.outputBitDepth = depth;
                 h.idrPeriod = gop;
                 h.set_repeatSPSPPS(1);
                 h.set_outputAUD(1);
@@ -109,6 +120,8 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32) {
             }
             _ => {
                 let a = &mut config.encodeCodecConfig.av1Config;
+                a.inputBitDepth = depth;
+                a.outputBitDepth = depth;
                 a.idrPeriod = gop;
                 a.set_repeatSeqHdr(1);
                 a.set_enableBitstreamPadding(0);
@@ -126,6 +139,18 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32) {
 impl Encoder {
     pub fn open(texture: &ID3D11Texture2D, settings: &Settings) -> Result<Self> {
         let s = settings;
+        let mut desc = Default::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let (format, ten_bit) = match desc.Format {
+            DXGI_FORMAT_NV12 => (NV_ENC_BUFFER_FORMAT::NV12, false),
+            DXGI_FORMAT_P010 => (NV_ENC_BUFFER_FORMAT::YUV420_10BIT, true),
+            _ => anyhow::bail!("unsupported NVENC desktop surface"),
+        };
+        ensure!(!ten_bit || s.codec != 0, "10-bit AVC is unsupported");
+        ensure!(
+            (desc.Width, desc.Height) == (s.width, s.height),
+            "NVENC surface size mismatch"
+        );
         ensure!(
             s.codec <= 2
                 && s.denominator > 0
@@ -211,7 +236,11 @@ impl Encoder {
             {
                 encoder.reference_buffer = refs;
             }
-            configure(&mut encoder.config, s, refs);
+            ensure!(
+                !ten_bit || supported(NV_ENC_CAPS::SUPPORT_10BIT_ENCODE),
+                "NVENC 10-bit encoding unsupported"
+            );
+            configure(&mut encoder.config, s, refs, ten_bit);
             let init = &mut encoder.init;
             init.version = version.initialize_params_ver();
             init.encodeGUID = codec;
@@ -235,10 +264,10 @@ impl Encoder {
             reg.width = s.width;
             reg.height = s.height;
             reg.resourceToRegister = texture.as_raw();
-            reg.bufferFormat = NV_ENC_BUFFER_FORMAT::NV12;
+            reg.bufferFormat = format;
             check(
                 (api.nvEncRegisterResource.unwrap())(session, &mut reg),
-                "register NV12 texture",
+                "register encoder texture",
             )?;
             encoder.registered = reg.registeredResource;
             let mut buffer: NV_ENC_CREATE_BITSTREAM_BUFFER = std::mem::zeroed();
@@ -319,7 +348,7 @@ impl Encoder {
             mapped.registeredResource = self.registered;
             check(
                 (api.nvEncMapInputResource.unwrap())(self.session, &mut mapped),
-                "map NV12 texture",
+                "map encoder texture",
             )?;
             let mut pic: NV_ENC_PIC_PARAMS = std::mem::zeroed();
             pic.version = self.version.pic_params_ver();
@@ -370,7 +399,7 @@ impl Encoder {
             let unmapped =
                 (api.nvEncUnmapInputResource.unwrap())(self.session, mapped.mappedResource);
             let encoded = result?;
-            check(unmapped, "unmap NV12 texture")?;
+            check(unmapped, "unmap encoder texture")?;
             self.last_picture = frame;
             if encoded.1 {
                 self.last_key = frame;

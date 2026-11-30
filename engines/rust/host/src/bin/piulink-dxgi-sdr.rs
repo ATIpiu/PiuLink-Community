@@ -19,6 +19,11 @@ fn main() -> Result<()> {
     if args.as_slice() == ["--probe-rfi"] {
         return native_stream::probe_invalidation();
     }
+    if let [flag, codec] = args.as_slice() {
+        if flag == "--probe-main10" {
+            return native_stream::probe_main10(codec.parse()?);
+        }
+    }
     if args.first().is_some_and(|s| s == "--nvenc") {
         return native_stream::stream(&args[1..]);
     }

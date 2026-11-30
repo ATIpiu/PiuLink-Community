@@ -41,12 +41,23 @@ impl Codec {
     }
 }
 
-// Advertise HEVC only when the shipped codec runtime can actually create a
-// Main-profile SDR stream. Software availability also covers a later GPU failure.
+// Probe SDR and 10-bit support independently on the shipped encoder runtime.
 pub fn capabilities() -> crate::codec_support::CodecSupport {
     crate::codec_support::CodecSupport {
-        hevc: if hevc_available() { 2 } else { 1 },
-        av1: if av1_available() { 2 } else { 1 },
+        hevc: if main10_available(Codec::Hevc) {
+            3
+        } else if hevc_available() {
+            2
+        } else {
+            1
+        },
+        av1: if main10_available(Codec::Av1) {
+            3
+        } else if av1_available() {
+            2
+        } else {
+            1
+        },
         yuv444: [false; 3],
         invalidate: invalidation_available(),
     }
@@ -55,6 +66,24 @@ pub fn capabilities() -> crate::codec_support::CodecSupport {
 pub fn hevc_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| probe("libx265", &["-x265-params", "pools=1:frame-threads=1"]))
+}
+
+pub fn main10_available(codec: Codec) -> bool {
+    static HEVC: OnceLock<bool> = OnceLock::new();
+    static AV1: OnceLock<bool> = OnceLock::new();
+    let (cache, id) = match codec {
+        Codec::Avc => return false,
+        Codec::Hevc => (&HEVC, "1"),
+        Codec::Av1 => (&AV1, "2"),
+    };
+    *cache.get_or_init(|| {
+        let Ok(path) = crate::media::encoder_path() else {
+            return false;
+        };
+        run_probe(
+            Command::new(path.with_file_name("piulink-dxgi-sdr.exe")).args(["--probe-main10", id]),
+        )
+    })
 }
 
 fn invalidation_available() -> bool {

@@ -14,6 +14,9 @@ struct Constants {
     offset: [f32; 2],
     rotation: u32,
     white: f32,
+    pq: u32,
+    ten_bit: u32,
+    padding: [u32; 2],
 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
@@ -159,16 +162,24 @@ impl Converter {
         white: f32,
         rotation: u32,
     ) -> Result<Self> {
-        Self::with_texture(input, width, height, csc, white, rotation, None)
+        Self::with_texture(
+            input,
+            width,
+            height,
+            Colorspace::from_client(csc, 0, false),
+            white,
+            rotation,
+            None,
+        )
     }
     pub fn with_texture(
         input: &ID3D11Texture2D,
         width: u32,
         height: u32,
-        csc: i32,
+        color: Colorspace,
         white: f32,
         rotation: u32,
-        nv12: Option<&ID3D11Texture2D>,
+        planar: Option<&ID3D11Texture2D>,
     ) -> Result<Self> {
         unsafe {
             let device = input.GetDevice()?;
@@ -183,6 +194,26 @@ impl Converter {
                     && desc.Height > 0,
                 "unsupported desktop texture format"
             );
+            let ten_bit = color.bit_depth == 10;
+            ensure!(
+                !color.is_hdr() || desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+                "HDR conversion requires linear FP16 capture"
+            );
+            if let Some(target) = planar {
+                let mut target_desc = Default::default();
+                target.GetDesc(&mut target_desc);
+                let format = if ten_bit {
+                    DXGI_FORMAT_P010
+                } else {
+                    DXGI_FORMAT_NV12
+                };
+                ensure!(
+                    target_desc.Format == format
+                        && target_desc.Width == width
+                        && target_desc.Height == height,
+                    "encoder surface does not match conversion format"
+                );
+            }
             let input_size = (desc.Width, desc.Height);
             let source = texture(
                 &device,
@@ -209,8 +240,10 @@ impl Converter {
             };
             let k = (width as f32 / sw as f32).min(height as f32 / sh as f32);
             let (fw, fh) = (sw as f32 * k, sh as f32 * k);
-            let color = Colorspace::from_client(csc, 0, false);
             let data = Constants {
+                pq: color.is_hdr() as u32,
+                ten_bit: ten_bit as u32,
+                padding: [0; 2],
                 colors: color.vectors(true),
                 offset: [1. / fw, 1. / fh],
                 rotation,
@@ -282,24 +315,38 @@ impl Converter {
                         ..Default::default()
                     },
                     black,
-                    nv12,
+                    planar,
                 )
+            };
+            let black = if ten_bit { 4096. / 65535. } else { 16. / 255. };
+            let neutral = if ten_bit {
+                32768. / 65535.
+            } else {
+                128. / 255.
             };
             let y = plane(
                 1,
-                DXGI_FORMAT_R8_UNORM,
+                if ten_bit {
+                    DXGI_FORMAT_R16_UNORM
+                } else {
+                    DXGI_FORMAT_R8_UNORM
+                },
                 s!("luma"),
-                [if color.full_range { 0. } else { 16. / 255. }, 0., 0., 0.],
+                [if color.full_range { 0. } else { black }, 0., 0., 0.],
             )?;
             let uv = plane(
                 2,
-                DXGI_FORMAT_R8G8_UNORM,
+                if ten_bit {
+                    DXGI_FORMAT_R16G16_UNORM
+                } else {
+                    DXGI_FORMAT_R8G8_UNORM
+                },
                 if sw > width || sh > height {
                     s!("chroma_downscaled")
                 } else {
                     s!("chroma_native")
                 },
-                [128. / 255., 128. / 255., 0., 0.],
+                [neutral, neutral, 0., 0.],
             )?;
             Ok(Self {
                 ctx,
@@ -310,7 +357,7 @@ impl Converter {
                 constants: constants.context("creating color constants")?,
                 planes: [y, uv],
                 input_size,
-                width: width as usize,
+                width: width as usize * if ten_bit { 2 } else { 1 },
                 format: desc.Format,
             })
         }

@@ -45,14 +45,16 @@ ComPtr<ID3DBlob> shader(const std::string &name, bool vertex) {
 }
 int main(int argc, char **argv) try {
   _setmode(_fileno(stdout), _O_BINARY);
-  if (argc != 9)
+  const bool hdr = argc == 10 && std::string(argv[9]) == "pq";
+  if (argc != 9 && !hdr)
     return 2;
   UINT sw = std::stoul(argv[2]), sh = std::stoul(argv[3]),
        w = std::stoul(argv[4]), h = std::stoul(argv[5]);
   int rotation = std::stoi(argv[8]);
   video::config_t config{};
   config.encoderCscMode = std::stoi(argv[6]);
-  auto c = video::colorspace_from_client_config(config, false);
+  config.dynamicRange = hdr;
+  auto c = video::colorspace_from_client_config(config, hdr);
   const auto &colors = *video::color_vectors_from_colorspace(c, true);
   std::ifstream file(argv[1], std::ios::binary);
   std::vector<char> input((std::istreambuf_iterator<char>(file)), {});
@@ -120,7 +122,7 @@ int main(int argc, char **argv) try {
                                   : "convert_yuv420_packed_uv_type0")
               : "convert_yuv420_planar_y";
     auto v = shader(prefix + "_vs", true),
-         p = shader(prefix + "_ps_linear", false);
+         p = shader(prefix + (hdr ? "_ps_perceptual_quantizer" : "_ps_linear"), false);
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     check(dev->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(),
@@ -129,13 +131,15 @@ int main(int argc, char **argv) try {
                                  nullptr, &ps));
     ctx->VSSetShader(vs.Get(), nullptr, 0);
     ctx->PSSetShader(ps.Get(), nullptr, 0);
-    auto format = plane ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
+    auto format = hdr ? (plane ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16_UNORM)
+                      : (plane ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM);
     auto target = texture(w / div, h / div, format, D3D11_BIND_RENDER_TARGET),
          readback = texture(w / div, h / div, format, 0);
     ComPtr<ID3D11RenderTargetView> rtv;
     check(dev->CreateRenderTargetView(target.Get(), nullptr, &rtv));
-    float black[]{plane ? 128.f / 255 : (c.full_range ? 0.f : 16.f / 255),
-                  128.f / 255, 0, 0};
+    float neutral = hdr ? 512.f / 1023 : 128.f / 255;
+    float pedestal = hdr ? 64.f / 1023 : 16.f / 255;
+    float black[]{plane ? neutral : (c.full_range ? 0.f : pedestal), neutral, 0, 0};
     ctx->ClearRenderTargetView(rtv.Get(), black);
     ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
     D3D11_VIEWPORT viewport{
@@ -148,7 +152,15 @@ int main(int argc, char **argv) try {
     for (UINT y = 0; y < h / div; y++) {
       auto row =
           static_cast<unsigned char *>(mapped.pData) + y * mapped.RowPitch;
-      pixels.insert(pixels.end(), row, row + w);
+      if (hdr) {
+        // Compare the ten significant bits of the original UNORM plane.
+        for (UINT x = 0; x < w; ++x) {
+          pixels.push_back(row[x * 2] & 0xc0);
+          pixels.push_back(row[x * 2 + 1]);
+        }
+      } else {
+        pixels.insert(pixels.end(), row, row + w);
+      }
     }
     ctx->Unmap(readback.Get(), 0);
   }

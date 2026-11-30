@@ -176,8 +176,9 @@ impl Host {
             }
             "/applist" if authenticated => {
                 let mut body = String::new();
+                let hdr = u8::from(codec::main10_available(codec::Codec::Hevc));
                 for app in self.catalog.applications().iter() {
-                    body.push_str(&format!("<App><IsHdrSupported>0</IsHdrSupported><AppTitle>{}</AppTitle><ID>{}</ID></App>", escape(&app.name), app.id));
+                    body.push_str(&format!("<App><IsHdrSupported>{hdr}</IsHdrSupported><AppTitle>{}</AppTitle><ID>{}</ID></App>", escape(&app.name), app.id));
                 }
                 (200, body)
             }

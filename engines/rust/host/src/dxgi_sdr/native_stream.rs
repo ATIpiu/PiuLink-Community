@@ -22,6 +22,15 @@ use windows::Win32::Graphics::{
 // DESCRIBE precedes codec negotiation. Check for a working native RFI path
 // on the default capture adapter; each live encoder checks its own codec caps.
 pub fn probe_invalidation() -> Result<()> {
+    probe(0, false)
+}
+
+pub fn probe_main10(codec: u32) -> Result<()> {
+    ensure!(matches!(codec, 1 | 2), "unsupported 10-bit codec");
+    probe(codec, true)
+}
+
+fn probe(codec: u32, main10: bool) -> Result<()> {
     let mut device = None;
     let mut surface = None;
     unsafe {
@@ -44,7 +53,11 @@ pub fn probe_invalidation() -> Result<()> {
                     Height: 240,
                     ArraySize: 1,
                     MipLevels: 1,
-                    Format: DXGI_FORMAT_NV12,
+                    Format: if main10 {
+                        DXGI_FORMAT_P010
+                    } else {
+                        DXGI_FORMAT_NV12
+                    },
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
@@ -59,16 +72,20 @@ pub fn probe_invalidation() -> Result<()> {
     let mut encoder = Encoder::open(
         &surface.context("missing probe texture")?,
         &Settings {
-            codec: 0,
+            codec,
             width: 320,
             height: 240,
             numerator: 30,
             denominator: 1,
             kbps: 3000,
             refs: 0,
-            color: Colorspace::from_client(2, 0, false).codec(),
+            color: Colorspace::from_client(2, i32::from(main10), main10).codec(),
         },
     )?;
+    if main10 {
+        ensure!(encoder.encode(1, true)?.1, "missing 10-bit probe keyframe");
+        return Ok(());
+    }
     ensure!(
         encoder.supports_invalidation(),
         "reference invalidation unsupported"
@@ -90,6 +107,12 @@ pub fn stream(args: &[String]) -> Result<()> {
     } else {
         args
     };
+    let main10 = args.last().is_some_and(|s| s == "--main10");
+    let args = if main10 {
+        &args[..args.len() - 1]
+    } else {
+        args
+    };
     let [source, index, monitor, width, height, rate, csc, codec, kbps, refs] = args else {
         anyhow::bail!("missing native capture or encoder settings");
     };
@@ -97,6 +120,9 @@ pub fn stream(args: &[String]) -> Result<()> {
     let monitor = monitor.parse::<usize>()?;
     let (n, d) = rate.split_once('/').context("invalid frame rate")?;
     let csc = csc.parse::<i32>()?;
+    let pq = source == "scrgb-pq" || source == "wgc-pq";
+    ensure!(!pq || main10, "PQ capture requires 10-bit encoding");
+    let color = Colorspace::from_client(csc, i32::from(main10), pq);
     let settings = Settings {
         codec: codec.parse()?,
         width: width.parse()?,
@@ -105,7 +131,7 @@ pub fn stream(args: &[String]) -> Result<()> {
         denominator: d.parse()?,
         kbps: kbps.parse()?,
         refs: refs.parse()?,
-        color: Colorspace::from_client(csc, 0, false).codec(),
+        color: color.codec(),
     };
     ensure!(
         settings.width % 2 == 0
@@ -115,7 +141,7 @@ pub fn stream(args: &[String]) -> Result<()> {
             && settings.denominator > 0
             && settings.numerator >= settings.denominator
             && u64::from(settings.numerator) <= 240 * u64::from(settings.denominator)
-            && (0..=3).contains(&csc),
+            && (0..=if main10 { 5 } else { 3 }).contains(&csc),
         "invalid native desktop parameters"
     );
     let driver = mini_nvcodec::require_nvenc().context("loading NVIDIA driver")?;
@@ -127,7 +153,12 @@ pub fn stream(args: &[String]) -> Result<()> {
     let desc = unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)?.GetDesc()? };
     ensure!(desc.Monitor.0 as usize == monitor, "capture output changed");
     let (mut desktop, white, rotation) = match source.as_str() {
-        "wgc" => (Desktop::graphics(monitor, rate)?, 1.0, 0),
+        "wgc" | "wgc-pq" => (Desktop::graphics(monitor, rate, pq)?, 1.0, 0),
+        "scrgb-pq" => (
+            Desktop::open(index, rate)?,
+            1.0,
+            desc.Rotation.0.saturating_sub(1) as u32,
+        ),
         "scrgb" => (
             Desktop::open(index, rate)?,
             white::white_scale(&desc.DeviceName).context("SDR white unavailable")?,
@@ -145,7 +176,11 @@ pub fn stream(args: &[String]) -> Result<()> {
                 Height: settings.height,
                 ArraySize: 1,
                 MipLevels: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: if main10 {
+                    DXGI_FORMAT_P010
+                } else {
+                    DXGI_FORMAT_NV12
+                },
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -162,7 +197,7 @@ pub fn stream(args: &[String]) -> Result<()> {
         first,
         settings.width,
         settings.height,
-        csc,
+        color,
         white,
         rotation,
         Some(&surface),

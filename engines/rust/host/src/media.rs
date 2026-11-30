@@ -37,6 +37,7 @@ pub struct Mode {
     min_fec: u32,
     reference_limit: u32,
     csc: u32,
+    main10: bool,
     bitrate_kbps: u32,
     link_kbps: u32,
     audio_ms: u32,
@@ -70,11 +71,15 @@ impl Mode {
         );
         let codec = match offer.codec {
             0 => Codec::Avc,
-            1 if crate::codec::hevc_available() => Codec::Hevc,
-            2 if crate::codec::av1_available() => Codec::Av1,
+            1 if offer.hdr == 1 || crate::codec::hevc_available() => Codec::Hevc,
+            2 if offer.hdr == 1 || crate::codec::av1_available() => Codec::Av1,
             _ => anyhow::bail!("unsupported video codec"),
         };
-        ensure!(offer.hdr == 0, "capture requires SDR");
+        ensure!(
+            offer.hdr == 0
+                || (offer.hdr == 1 && offer.control == 13 && crate::codec::main10_available(codec)),
+            "unsupported 10-bit video mode"
+        );
         ensure!(offer.chroma == 0, "capture requires 4:2:0 chroma");
         let encryption = offer.encryption | if offer.nv_flags & 0x20 != 0 { 4 } else { 0 };
         ensure!(
@@ -104,6 +109,7 @@ impl Mode {
             audio_bps: budget.audio_bps,
             audio_layout: budget.layout,
             csc: offer.colorspace.try_into()?,
+            main10: offer.hdr == 1,
             packet: offer.packet_size.try_into()?,
             min_fec: offer.fec_min.try_into()?,
             reference_limit: offer.refs.try_into()?,
@@ -113,7 +119,7 @@ impl Mode {
                 && (64..=2160).contains(&m.height)
                 && matches!(m.audio_ms, 5 | 10)
                 && (100..=500_000).contains(&m.bitrate_kbps)
-                && m.csc <= 3
+                && m.csc <= if m.main10 { 5 } else { 3 }
                 && m.width % 2 == 0
                 && m.height % 2 == 0
                 && (256..=1472).contains(&m.packet),
@@ -255,6 +261,7 @@ struct Capture {
     rate_request: Option<(RateRequest, Instant, mpsc::Sender<Result<bool>>)>,
     _desktop: Option<DesktopWorker>,
     source: DesktopSource,
+    hdr: Option<[u16; 13]>,
     hardware: bool,
     first: Option<EncodedFrame>,
     clock: Option<(Duration, Instant)>,
@@ -350,15 +357,17 @@ impl Capture {
         let space = output
             .cast::<IDXGIOutput6>()
             .and_then(|o| unsafe { o.GetDesc1() })
-            .ok()
-            .map(|d| d.ColorSpace);
-        let duplication = match space {
-            Some(space) if space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => {
-                DesktopSource::ScRgb {
-                    index,
-                    monitor: desc.Monitor.0 as usize,
-                }
-            }
+            .ok();
+        let hdr = space.filter(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        ensure!(
+            !m.main10 || space.is_some(),
+            "display color space unavailable"
+        );
+        let duplication = match hdr {
+            Some(_) => DesktopSource::ScRgb {
+                index,
+                monitor: desc.Monitor.0 as usize,
+            },
             _ => DesktopSource::Duplication(format!(
                 "ddagrab=output_idx={index}:framerate={}:output_fmt=bgra",
                 m.rate
@@ -375,12 +384,20 @@ impl Capture {
             Some(other) => anyhow::bail!("unsupported Windows capture setting: {other}"),
         };
         let native_wgc = DesktopSource::Native {
-            method: "wgc",
+            method: if m.main10 && hdr.is_some() {
+                "wgc-pq"
+            } else {
+                "wgc"
+            },
             index,
             monitor: desc.Monitor.0 as usize,
         };
         let native_scrgb = DesktopSource::Native {
-            method: "scrgb",
+            method: if m.main10 && hdr.is_some() {
+                "scrgb-pq"
+            } else {
+                "scrgb"
+            },
             index,
             monitor: desc.Monitor.0 as usize,
         };
@@ -389,11 +406,33 @@ impl Capture {
             match source {
                 DesktopSource::GraphicsCapture(_) => ordered.push(&native_wgc),
                 DesktopSource::ScRgb { .. } => ordered.push(&native_scrgb),
+                DesktopSource::Duplication(_) if m.main10 => ordered.push(&native_scrgb),
                 _ => {}
             }
-            ordered.push(*source);
+            if !m.main10 {
+                ordered.push(*source);
+            }
         }
-        let capture = Self::try_sources(m, &encoder_path()?, &ordered, deadline)?;
+        let mut capture = Self::try_sources(m, &encoder_path()?, &ordered, deadline)?;
+        if m.main10 {
+            capture.hdr = hdr.map(|desc| {
+                [
+                    35400,
+                    14600,
+                    8500,
+                    39850,
+                    6550,
+                    2300,
+                    15635,
+                    16450,
+                    desc.MaxLuminance as u16,
+                    (desc.MinLuminance * 10000.) as u16,
+                    0,
+                    0,
+                    desc.MaxFullFrameLuminance as u16,
+                ]
+            });
+        }
         Ok((
             capture,
             crate::input::PointerTarget {
@@ -484,6 +523,9 @@ impl Capture {
                     &m.reference_limit.to_string(),
                 ])
                 .stdin(Stdio::piped());
+            if m.main10 {
+                command.arg("--main10");
+            }
             if m.adaptive {
                 command.arg("--adaptive");
             }
@@ -656,6 +698,7 @@ impl Capture {
             rate_request: None,
             _desktop: desktop,
             source: source.to_owned(),
+            hdr: None,
             hardware,
             frames,
             first: None,
@@ -740,7 +783,10 @@ impl Refresh {
         match encoder_path()
             .and_then(|exe| Capture::spawn(mode, &exe, &active.source, active.hardware))
         {
-            Ok(next) => self.pending = Some(next),
+            Ok(mut next) => {
+                next.hdr = active.hdr;
+                self.pending = Some(next);
+            }
             Err(err) => eprintln!("Starting keyframe encoder: {err}"),
         }
     }
@@ -1073,6 +1119,10 @@ pub fn stream(
                     ensure!(!stop.load(Ordering::Acquire), "session ended");
                     let keyframe = next.first.take().context("missing switch keyframe")?;
                     let captured = next.presentation_time(keyframe.pts);
+                    if next_mode.main10 && next.hdr != capture.hdr {
+                        rates.hdr(next.hdr, enet.peer_mut(peer_id.unwrap()), key)?;
+                        enet.flush();
+                    }
                     sender.send(&video, addr, &keyframe, captured, next_mode)?;
                     next.sent(&keyframe, sender.frame);
                     if let Some(kbps) = keyframe.target_update {
@@ -1107,6 +1157,10 @@ pub fn stream(
             {
                 Ok(frame) => {
                     let captured = capture.presentation_time(frame.pts);
+                    if mode.main10 && !first_sent {
+                        rates.hdr(capture.hdr, enet.peer_mut(peer_id.unwrap()), key)?;
+                        enet.flush();
+                    }
                     sender.send(&video, addr, &frame, captured, mode)?;
                     capture.sent(&frame, sender.frame);
                     if let Some(ack) = frame.rate_ack {
