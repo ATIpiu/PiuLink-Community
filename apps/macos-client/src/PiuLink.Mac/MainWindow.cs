@@ -93,9 +93,10 @@ public sealed class MainWindow : Window
                     status.Text = offeredUpdate == null ? "当前已是最新版本。" : $"发现 {offeredUpdate.Version} 版，可复用本机旧安装包。";
                 } else {
                     var prepared = await PiuLink.Updates.ReleaseDownload.PrepareAsync(channel, offeredUpdate, previousInstaller);
+                    string preparedVersion = offeredUpdate.Version;
                     offeredUpdate = null;
                     previousInstaller = null;
-                    status.Text = $"已校验安装包，下载 {prepared.Downloaded / 1048576.0:F1} MiB，复用 {prepared.Reused / 1048576.0:F1} MiB。文件位于 {prepared.Path}";
+                    status.Text = $"已校验 {preparedVersion} 安装包，下载 {prepared.Downloaded / 1048576.0:F1} MiB，复用 {prepared.Reused / 1048576.0:F1} MiB。文件位于 {prepared.Path}";
                     try {
                         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
                             System.IO.Path.GetDirectoryName(prepared.Path)!) { UseShellExecute = true });
@@ -103,7 +104,10 @@ public sealed class MainWindow : Window
                         status.Text += " 请手动打开上述路径。";
                     }
                 }
-            } catch (Exception error) { status.Text = "更新未完成：" + error.Message; }
+            } catch (Exception error) {
+                offeredUpdate = null;
+                status.Text = "更新未完成：" + error.Message;
+            }
             finally {
                 chooseBase.IsVisible = offeredUpdate != null;
                 chooseBase.IsEnabled = true;

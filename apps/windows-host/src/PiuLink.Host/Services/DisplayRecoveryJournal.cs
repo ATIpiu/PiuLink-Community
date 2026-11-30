@@ -45,7 +45,7 @@ internal static class DisplayRecoveryJournal
                 var current = Read();
                 if (current is null) return true;
                 if (current.Owner != owner || current.RequestId != requestId) return false;
-                if (current.Phase is "Ready" or "Preparing" or "Streaming")
+                if (current.Phase is "Ready" or "Preparing" or "Streaming" or "Switching")
                     Save(current with { Phase = "Aborted", ExpiresAt = DateTimeOffset.UtcNow });
                 return true;
             }
@@ -303,9 +303,9 @@ internal static class DisplayRecoveryJournal
     public static async Task<bool> RestoreAsync(bool engineDead = false, Entry? observed = null, bool requireIdleApplication = false)
     {
         if (!await Gate.WaitAsync(0)) return false;
-        Directory.CreateDirectory(DirectoryPath);
         FileStream? recoveryLock = null;
         try {
+            Directory.CreateDirectory(DirectoryPath);
             try { recoveryLock = new FileStream(Path.Combine(DirectoryPath, "recovery.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
             catch (IOException) { return false; }
             var entry = Read(); if (entry is null) return true;
@@ -377,7 +377,10 @@ internal static class DisplayRecoveryJournal
                 Save(entry with { Phase = "Fault", Fault = error.Message });
                 return false;
             }
-        } finally { recoveryLock?.Dispose(); Gate.Release(); }
+        } finally {
+            try { recoveryLock?.Dispose(); }
+            finally { Gate.Release(); }
+        }
     }
 
     public static async Task<string> RepairDesktopAsync()

@@ -32,8 +32,15 @@ func TestOpeningRetryKeepsOriginalRoleTicket(t *testing.T) {
 		return w.Body.String()
 	}
 	first := send(room, o, 200)
+	state.hosts[room] = hostPoll{until: until, busy: true}
 	if second := send(room, o, 200); second != first || len(state.calls) != 1 {
 		t.Fatal("identical opening request allocated twice")
+	}
+	newOffer := o
+	newOffer.ID = strings.Repeat("e", 32)
+	send(room, newOffer, 429)
+	if len(state.calls) != 1 {
+		t.Fatal("A busy Host allocated an additional call")
 	}
 	send(other, o, 409)
 	o.Signature = "different"
@@ -51,9 +58,12 @@ func TestHostRecoversMissingPollReply(t *testing.T) {
 	state := punchState{calls: map[string]*call{pending.offer.ID: pending}, hosts: map[string]hostPoll{}}
 	d := directory{now: func() time.Time { return now }, rooms: map[string]entry{room: {until: now.Add(time.Minute)}}}
 	body, _ := json.Marshal(map[string]string{"hostId": hostID, "cert": base64.StdEncoding.EncodeToString(server.Certificate().Raw)})
-	poll := func(want int) string {
+	poll := func(want int, busy bool) string {
 		t.Helper()
 		req := httptest.NewRequest("POST", prefix+"v2/host", bytes.NewReader(body))
+		if busy {
+			req.Header.Set("X-PiuLink-Host-Busy", "1")
+		}
 		w := httptest.NewRecorder()
 		state.serve(w, req, owner, &d)
 		if w.Code != want {
@@ -61,15 +71,19 @@ func TestHostRecoversMissingPollReply(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	first := poll(200)
-	poll(204)
+	first := poll(200, false)
+	poll(204, false)
 	now = now.Add(5 * time.Second)
-	if retry := poll(200); retry != first {
+	poll(204, true)
+	if host := state.hosts[room]; !host.busy || !host.until.Equal(now.Add(15*time.Second)) {
+		t.Fatal("Busy heartbeat did not refresh the Host registration")
+	}
+	if retry := poll(200, false); retry != first {
 		t.Fatal("redelivery changed the signed offer or ticket")
 	}
 	pending.ice[1] = &iceInfo{}
 	now = now.Add(5 * time.Second)
-	poll(204)
+	poll(204, false)
 }
 
 func TestInvitationIdentityReportsOnlyCurrentHostPublicPreference(t *testing.T) {

@@ -55,7 +55,14 @@ func run() error {
 			}
 			return json.NewEncoder(os.Stdout).Encode(r)
 		}
-		return errors.New("usage: update check CHANNEL VERSION | update prepare CHANNEL VERSION CACHE BASE")
+		if len(args) == 7 && args[0] == "prepare-confirmed" {
+			r, e := updates.PrepareConfirmed(args[1], args[2], args[3], args[4], args[5], args[6])
+			if e != nil {
+				return e
+			}
+			return json.NewEncoder(os.Stdout).Encode(r)
+		}
+		return errors.New("usage: update check CHANNEL INSTALLED | update prepare CHANNEL INSTALLED CACHE BASE | update prepare-confirmed CHANNEL INSTALLED CACHE BASE VERSION SHA256")
 	}
 	decoder := json.NewDecoder(io.LimitReader(os.Stdin, 64<<10))
 	decoder.DisallowUnknownFields()

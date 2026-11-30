@@ -254,6 +254,12 @@ tracker.Observe(true, "physical-original", 0);
 Require(tracker.Observe(true, "physical-original", 3000) == DesktopRecoveryAction.Restore,
     "Changing client mode must retain recovery for the original desktop");
 Require(tracker.CaptureBaseline("new-idle-layout"), "Completed recovery must allow a new baseline");
+Require(tracker.Observe(true, "new-idle-layout", 20_000) == DesktopRecoveryAction.Wait,
+    "A manually captured baseline must start a fresh idle observation");
+Require(tracker.Observe(true, "new-idle-layout", 22_999) == DesktopRecoveryAction.Wait,
+    "The idle layout must settle for the full interval");
+Require(tracker.Observe(true, "new-idle-layout", 23_000) == DesktopRecoveryAction.Capture,
+    "A settled idle layout must be eligible for capture");
 Console.WriteLine("PASS client preparation preserves the baseline across reconnect and mode changes");
 
 var actual = ReadActive();

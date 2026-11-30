@@ -25,7 +25,7 @@ internal sealed class DesktopRecoveryTracker
         // windows that Windows has already shrunk to fit the streaming display.
         if (Pending) return false;
         _baseline = layout;
-        _idleLayout = layout;
+        _idleLayout = null;
         _settlingLayout = null;
         Pending = false;
         Waiting = false;

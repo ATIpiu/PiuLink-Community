@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -24,7 +23,7 @@ internal sealed class FileTransferServer : IDisposable
     private readonly bool _useIpv6;
     private readonly LocalLog _log;
     private readonly CancellationTokenSource _shutdown = new();
-    private readonly ConcurrentDictionary<TcpClient, byte> _clients = new();
+    private readonly Dictionary<TcpClient, (IPAddress Address, bool Authenticated)> _clients = new();
     private readonly object _lifecycle = new();
     private TcpListener? _listener;
     private bool _disposed;
@@ -69,13 +68,24 @@ internal sealed class FileTransferServer : IDisposable
             try
             {
                 var client = await listener.AcceptTcpClientAsync(shutdown).ConfigureAwait(false);
+                IPAddress address;
                 lock (_lifecycle)
                 {
-                    // Bound unauthenticated connections as well as active uploads.
-                    if (_disposed || _clients.Count >= 4) { client.Dispose(); continue; }
-                    _clients.TryAdd(client, 0);
+                    if (_disposed || client.Client.RemoteEndPoint is not IPEndPoint endpoint)
+                    {
+                        client.Dispose();
+                        continue;
+                    }
+                    address = endpoint.Address.IsIPv4MappedToIPv6 ? endpoint.Address.MapToIPv4() : endpoint.Address;
+                    if (_clients.Values.Count(connection => !connection.Authenticated) >= 8 ||
+                        _clients.Values.Count(connection => !connection.Authenticated && connection.Address.Equals(address)) >= 2)
+                    {
+                        client.Dispose();
+                        continue;
+                    }
+                    _clients.Add(client, (address, false));
                 }
-                _ = HandleAsync(client, shutdown);
+                _ = HandleAsync(client, address, shutdown);
             }
             catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { return; }
             catch (ObjectDisposedException) when (shutdown.IsCancellationRequested) { return; }
@@ -89,7 +99,7 @@ internal sealed class FileTransferServer : IDisposable
         }
     }
 
-    private async Task HandleAsync(TcpClient client, CancellationToken shutdown)
+    private async Task HandleAsync(TcpClient client, IPAddress address, CancellationToken shutdown)
     {
         string? temporary = null;
         bool committed = false;
@@ -99,7 +109,7 @@ internal sealed class FileTransferServer : IDisposable
         long expectedBytes = 0;
         long receivedBytes = 0;
         _ = _log.InfoAsync("transfer.host.accepted", "file-transfer", "incoming file transfer accepted", operationId,
-            fields: new Dictionary<string, object?> { ["remote_family"] = client.Client.RemoteEndPoint is IPEndPoint ep ? ep.AddressFamily.ToString() : null });
+            fields: new Dictionary<string, object?> { ["remote_family"] = address.AddressFamily.ToString() });
         using (client)
         using (var total = CancellationTokenSource.CreateLinkedTokenSource(shutdown))
         using (var idle = CancellationTokenSource.CreateLinkedTokenSource(total.Token))
@@ -114,6 +124,12 @@ internal sealed class FileTransferServer : IDisposable
                 stream = FileTransferTls.Create(client.GetStream(), null, _isPaired);
                 using var identity = _loadIdentity();
                 await FileTransferTls.AcceptAsync(stream, identity, idle.Token).ConfigureAwait(false);
+                lock (_lifecycle)
+                {
+                    if (_disposed || _clients.Values.Count(connection => connection.Authenticated) >= 4)
+                        return;
+                    _clients[client] = (_clients[client].Address, true);
+                }
                 var certificateFingerprint = FileTransferTls.Fingerprint(stream.RemoteCertificate!);
                 stage = "header";
                 // ReceiveTimeout does not govern ReadAsync. Bound the complete unauthenticated header.
@@ -195,8 +211,8 @@ internal sealed class FileTransferServer : IDisposable
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                     { _ = _log.ErrorAsync("transfer.host.temp_cleanup_failed", "file-transfer", "temporary file cleanup failed", error, operationId); }
                 }
-                stream?.Dispose();
-                _clients.TryRemove(client, out _);
+                try { stream?.Dispose(); }
+                finally { lock (_lifecycle) _clients.Remove(client); }
             }
         }
     }

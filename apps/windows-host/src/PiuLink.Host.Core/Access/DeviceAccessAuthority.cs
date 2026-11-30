@@ -170,27 +170,32 @@ public sealed class DeviceAccessAuthority
 
     public DeviceAccessResult Authorize(DeviceAccessChannel channel, byte[] key, byte[] signature,
         string? name, string? password, byte[]? invitation, bool directAddress = false)
-        => AuthorizeCore(channel, key, signature, name, password, invitation, directAddress, false, OwnerDecision.Decline);
+        => Authorize(channel, key, signature, name, password, invitation, directAddress, deferEnrollment: false);
+
+    internal DeviceAccessResult Authorize(DeviceAccessChannel channel, byte[] key, byte[] signature,
+        string? name, string? password, byte[]? invitation, bool directAddress, bool deferEnrollment)
+        => AuthorizeCore(channel, key, signature, name, password, invitation, directAddress, false, OwnerDecision.Decline, deferEnrollment);
 
     internal async Task<DeviceAccessResult> RequestApprovalAsync(DeviceAccessChannel channel, byte[] key, byte[] signature,
         string? name, byte[]? invitation, bool directAddress, Func<string, string, CancellationToken, Task<OwnerDecision>> confirm,
-        CancellationToken token)
+        CancellationToken token, bool deferEnrollment)
     {
         try
         {
-            var check = AuthorizeCore(channel, key, signature, name, null, invitation, directAddress, true, OwnerDecision.Decline);
+            var check = AuthorizeCore(channel, key, signature, name, null, invitation, directAddress, true, OwnerDecision.Decline, deferEnrollment);
             if (check.Status != DeviceAccessStatus.PasswordRequired) return check;
             var decision = await confirm(DeviceName(name), DeviceProof.Fingerprint(key), token).ConfigureAwait(false);
             if (decision is not (OwnerDecision.AllowOnce or OwnerDecision.TrustDevice))
                 return new(DeviceAccessStatus.Declined);
             token.ThrowIfCancellationRequested();
-            return AuthorizeCore(channel, key, signature, name, null, invitation, directAddress, false, decision);
+            return AuthorizeCore(channel, key, signature, name, null, invitation, directAddress, false, decision, deferEnrollment);
         }
         finally { EndChallenge(channel.ConnectionId); }
     }
 
     private DeviceAccessResult AuthorizeCore(DeviceAccessChannel channel, byte[] key, byte[] signature,
-        string? name, string? password, byte[]? invitation, bool directAddress, bool awaitingOwner, OwnerDecision decision)
+        string? name, string? password, byte[]? invitation, bool directAddress, bool awaitingOwner, OwnerDecision decision,
+        bool deferEnrollment)
     {
         lock (_gate)
         {
@@ -210,8 +215,12 @@ public sealed class DeviceAccessAuthority
             if (device is null && _state.Devices.Any(item => item.StreamCertificate == channel.StreamCertificate))
                 return new(DeviceAccessStatus.ProofRejected);
 
-            if (device is null && !(directAddress && invitation is null) && !ValidInvitation(invitation)) return new(DeviceAccessStatus.InviteRequired);
-            if (device is null && _state.Devices.Length >= MaxDevices) return new(DeviceAccessStatus.DeviceLimit);
+            if (device is null && !(!channel.IsPublic && directAddress && invitation is null) && !ValidInvitation(invitation)) return new(DeviceAccessStatus.InviteRequired);
+            var pending = _permits.Values.Where(permit => permit.PendingDevice is not null).ToArray();
+            if (pending.Any(permit => permit.KeyFingerprint == keyFingerprint || permit.StreamCertificate == channel.StreamCertificate))
+                return new(DeviceAccessStatus.Unavailable);
+            if (device is null && _state.Devices.Length + pending.Count(permit => permit.IsNewDevice) >= MaxDevices)
+                return new(DeviceAccessStatus.DeviceLimit);
             if (device?.Trusted != true && decision == OwnerDecision.Decline)
             {
                 if (password is null) return new(DeviceAccessStatus.PasswordRequired);
@@ -226,10 +235,46 @@ public sealed class DeviceAccessAuthority
             if (_permits.Count >= MaxPending) return new(DeviceAccessStatus.RateLimited);
             var connected = device ?? new(keyFingerprint, channel.StreamCertificate, DeviceName(name), default, false);
             var trusted = connected.Trusted || decision == OwnerDecision.TrustDevice;
-            SaveDevice(connected with { LastConnected = _clock.GetUtcNow(), Trusted = trusted });
+            var updated = connected with { LastConnected = _clock.GetUtcNow(), Trusted = trusted };
+            if (!deferEnrollment) SaveDevice(updated);
             var permit = RandomToken();
-            _permits.Add(permit, new(keyFingerprint, channel.StreamCertificate, channel.RouteId, channel.IsPublic, now));
+            _permits.Add(permit, new(keyFingerprint, channel.StreamCertificate, channel.RouteId, channel.IsPublic, now,
+                PendingDevice: deferEnrollment ? updated : null, IsNewDevice: deferEnrollment && device is null));
             return new(DeviceAccessStatus.Authorized, permit, trusted ? "trusted" : decision == OwnerDecision.AllowOnce ? "once" : "password");
+        }
+    }
+
+    internal bool CanEnroll(string token)
+    {
+        lock (_gate)
+        {
+            PurgeExpired(_clock.GetTimestamp());
+            return _permits.TryGetValue(token, out var permit) && permit.PendingDevice is not null;
+        }
+    }
+
+    internal bool CompleteEnrollment(string token)
+    {
+        lock (_gate)
+        {
+            if (!CanEnroll(token) || _permits[token].PendingDevice is not { } device) return false;
+            SaveDevice(device);
+            _permits[token] = _permits[token] with
+            {
+                PendingDevice = null,
+                IsNewDevice = false,
+                Issued = _clock.GetTimestamp()
+            };
+            return true;
+        }
+    }
+
+    internal void DiscardEnrollment(string token)
+    {
+        lock (_gate)
+        {
+            if (_permits.TryGetValue(token, out var permit) && permit.PendingDevice is not null)
+                _permits.Remove(token);
         }
     }
 
@@ -246,6 +291,7 @@ public sealed class DeviceAccessAuthority
         {
             PurgeExpired(_clock.GetTimestamp());
             if (!_permits.TryGetValue(token!, out var permit) ||
+                permit.PendingDevice is not null ||
                 permit.StreamCertificate != streamCertificate || permit.RouteId != routeId ||
                 (permit.IsPublic && !_state.PublicEnabled)) return false;
 
@@ -317,5 +363,6 @@ public sealed class DeviceAccessAuthority
     private static string RandomToken() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 
     private sealed record Challenge(DeviceAccessChannel Channel, string Nonce, long Issued);
-    private sealed record Permit(string KeyFingerprint, string StreamCertificate, Guid RouteId, bool IsPublic, long Issued, string? RequestId = null);
+    private sealed record Permit(string KeyFingerprint, string StreamCertificate, Guid RouteId, bool IsPublic, long Issued,
+        string? RequestId = null, ConnectedDevice? PendingDevice = null, bool IsNewDevice = false);
 }

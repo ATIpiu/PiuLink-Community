@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
@@ -11,7 +13,7 @@ using Microsoft.Win32;
 namespace PiuLink.Updates;
 
 internal sealed record UpdateChannel(string Id, string Installed, string? OriginalInstaller = null);
-internal sealed record UpdateInfo([property: JsonPropertyName("version")] string Version, [property: JsonPropertyName("name")] string Name, [property: JsonPropertyName("bytes")] long Bytes);
+internal sealed record UpdateInfo([property: JsonPropertyName("version")] string Version, [property: JsonPropertyName("name")] string Name, [property: JsonPropertyName("bytes")] long Bytes, [property: JsonPropertyName("sha256")] string Sha256);
 internal sealed record DownloadResult([property: JsonPropertyName("path")] string Path, [property: JsonPropertyName("downloaded")] long Downloaded, [property: JsonPropertyName("reused")] long Reused);
 
 internal static class ReleaseDownload
@@ -20,25 +22,7 @@ internal static class ReleaseDownload
     {
         string version = Assembly.GetEntryAssembly()!.GetName().Version!.ToString(3);
         if (OperatingSystem.IsWindows())
-        {
-            foreach (var view in new[] { RegistryView.Registry32, RegistryView.Registry64 })
-            {
-                using var hive = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
-                using var products = hive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
-                if (products == null) continue;
-                foreach (string id in products.GetSubKeyNames())
-                {
-                    using var product = products.OpenSubKey(id);
-                    if (product?.GetValue("DisplayName") as string == "PiuLink Windows" &&
-                        product.GetValue("DisplayVersion") is string suiteVersion)
-                    {
-                        using var variables = product.OpenSubKey("variables");
-                        return new("win-suite", suiteVersion, variables?.GetValue("WixBundleOriginalSource") as string);
-                    }
-                }
-            }
-            return new(host ? "win-host" : "win-client", version);
-        }
+            return FindWindowsSuite(host) ?? new(host ? "win-host" : "win-client", version);
         string arch = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "arm64" : "x64";
         if (OperatingSystem.IsMacOS())
         {
@@ -60,6 +44,66 @@ internal static class ReleaseDownload
             return new("linux-suite", suite);
         }
         return new(channel, version);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static UpdateChannel? FindWindowsSuite(bool host)
+    {
+        const string uninstall = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+        const string suiteUpgradeCode = "{F64CE4C2-4931-47CE-91CA-4E3760AA1CA5}";
+        string role = host ? "PiuLink Host" : "PiuLink Client";
+        string currentPath = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+        var views = new[] { RegistryView.Registry64, RegistryView.Registry32 };
+        var bundleProviders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var view in views)
+        {
+            using var hive = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+            using var installed = hive.OpenSubKey(uninstall);
+            using var dependencies = hive.OpenSubKey(@"SOFTWARE\Classes\Installer\Dependencies");
+            if (installed == null || dependencies == null) continue;
+            foreach (string id in installed.GetSubKeyNames())
+            {
+                if (!Guid.TryParseExact(id, "B", out _)) continue;
+                using var product = installed.OpenSubKey(id);
+                if (product?.GetValue("DisplayName") as string != role ||
+                    product.GetValue("Publisher") as string != "ATIPiu Labs" ||
+                    product.GetValue("InstallLocation") is not string location ||
+                    !string.Equals(Path.TrimEndingDirectorySeparator(location), currentPath, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // Burn registers the bundle as a dependent of the specific MSI product.
+                // Recent WiX versions include the MSI version in the generated provider key.
+                string? productVersion = product.GetValue("DisplayVersion") as string;
+                foreach (var key in new[] { id, id + "_v" + productVersion })
+                {
+                    using var dependents = dependencies.OpenSubKey(key + @"\Dependents");
+                    if (dependents != null) bundleProviders.UnionWith(dependents.GetSubKeyNames());
+                }
+            }
+        }
+
+        if (bundleProviders.Count == 0) return null;
+        foreach (var view in views)
+        {
+            using var hive = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+            using var installed = hive.OpenSubKey(uninstall);
+            if (installed == null) continue;
+            foreach (string id in installed.GetSubKeyNames())
+            {
+                using var bundle = installed.OpenSubKey(id);
+                if (bundle?.GetValue("DisplayName") as string != "PiuLink Windows" ||
+                    bundle.GetValue("Publisher") as string != "ATIPiu Labs" ||
+                    bundle.GetValue("BundleUpgradeCode") is not string[] upgradeCodes ||
+                    !Array.Exists(upgradeCodes, code => code.Equals(suiteUpgradeCode, StringComparison.OrdinalIgnoreCase)) ||
+                    bundle.GetValue("BundleProviderKey") is not string provider ||
+                    !bundleProviders.Contains(provider) || bundle.GetValue("DisplayVersion") is not string version)
+                    continue;
+                using var variables = bundle.OpenSubKey("variables");
+                return new("win-suite", version, variables?.GetValue("WixBundleOriginalSource") as string);
+            }
+        }
+        return null;
     }
 
     internal static async Task<UpdateInfo?> CheckAsync(UpdateChannel channel) =>
@@ -89,7 +133,7 @@ internal static class ReleaseDownload
                 if (File.Exists(aptArchive)) seed = aptArchive;
             }
         }
-        return JsonSerializer.Deserialize<DownloadResult>(await RunAsync("prepare", channel.Id, channel.Installed, cache, seed))
+        return JsonSerializer.Deserialize<DownloadResult>(await RunAsync("prepare-confirmed", channel.Id, channel.Installed, cache, seed, update.Version, update.Sha256))
             ?? throw new IOException("更新包未就绪。");
     }
 
