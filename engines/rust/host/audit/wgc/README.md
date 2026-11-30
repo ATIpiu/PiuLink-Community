@@ -2,7 +2,7 @@
 
 Rust opens a WinRT capture session on the selected DXGI adapter and monitor. The capture pool provides BGRA surfaces for SDR and FP16 surfaces for HDR to the existing D3D11 converter and NVENC encoder. The capture callback signals the encoder worker, which uses the most recent available frame. Closing or resizing the output stops the worker so the Host can recover through its normal capture replacement path.
 
-Startup waits up to two seconds for the first actual desktop frame. Once streaming, the worker can encode the last converted surface if a static desktop supplies no new frame. It waits up to two negotiated frame periods between encode starts for a fresh WGC frame. The Host sends the display's HDR metadata as soon as the control peer and video endpoint are accepted, before starting the encoder. A live display change publishes new metadata when the new capture is ready.
+Startup waits up to two seconds for the first actual desktop frame. Once streaming, a Windows event wakes the worker when WGC delivers or closes a frame stream. A high-resolution timer limits that wait to the next negotiated frame deadline. A stationary desktop reuses the last converted surface at the deadline. The Host sends the display's HDR metadata as soon as the control peer and video endpoint are accepted, before starting the encoder. A live display change publishes new metadata when the new capture is ready.
 
 ## RustAnything differential
 

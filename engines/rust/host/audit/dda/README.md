@@ -26,6 +26,18 @@ The paired tablet displayed a rising gray chart followed by the same chart in re
 
 The first DDA motion test produced 45.95 video-layer buffers per second at a negotiated 4K60. A host-only repeat on the same moving scene measured 47.87 frames per second for DDA and 58.30 for WGC. Moving the next capture and conversion ahead of the pacing wait lets that work use the remaining time in the negotiated period. With that change, both workers produced 450 frames in the same 7.5-second 4K HDR AV1 measurement. DDA P95 frame interval was 17.61 ms.
 
+### Stationary desktop cadence
+
+The negotiated rate is the default output cadence for NVENC. WGC waits for a frame event or that deadline. Desktop Duplication polls two milliseconds before the deadline to allow for conversion. The same Windows high-resolution timer schedules both paths. If the display supplies no new frame, the worker encodes the previous surface. Compatibility captures using the raw D3D11 pipeline also use these waits.
+
+```powershell
+python audit/dda/cadence.py $priorWorker $candidateWorker $jsonReport --index 1 --point -1280 1099
+```
+
+The side-by-side run used 720p HEVC at 60 FPS and 8 Mbps on the same secondary monitor. The stationary WGC result went from 21.41 to 60.00 FPS and P95 from 47.74 to 17.06 ms. Stationary DDA went from 22.12 to 60.00 FPS and P95 from 47.37 to 17.03 ms. Both sources still encoded about 60 FPS on the moving scene.
+
+Three isolated loopback sessions used the previous Windows pairing. WGC received 60.1 FPS and rendered 59.9 FPS in both trials. Desktop Duplication received 60.4 FPS and rendered 59.9 FPS. All three had zero reported network drops, displayed the desktop and disconnected normally. The WGC RustAnything SDK replay matched all 12 start, reject and reopen cases.
+
 Suite 0.2.185.43 upgraded the installed Host to 0.2.220 and preserved the same eight pairings. The previously paired Windows receiver repeated the monitor-switch and worker-recovery test. The tablet used DDA to render the 4K HDR desktop in 0.917 and 1.047 seconds on the original LAN card. The updated worker also answered six stationary-desktop keyframe requests in 9–31 ms.
 
 The updated DDA motion trial ran for 12 seconds at 4K60 HDR. The retained 3.55-second video-layer window contained 214 distinct buffers, or 60.06 per second, with a 25.08 ms P95 interval and a 33.33 ms maximum. The tablet's rising and falling gray charts reproduced the previous DDA luma values and matched WGC on the same display. The temporary capture setting was restored. The Host returned to zero active streams and applications with no pending display recovery.

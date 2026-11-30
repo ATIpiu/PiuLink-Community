@@ -19,6 +19,8 @@ mod gpu;
 mod nvenc;
 #[path = "../dxgi_sdr/wgc.rs"]
 mod wgc;
+#[path = "../windows_timer.rs"]
+mod windows_timer;
 #[path = "../dxgi_sdr/white.rs"]
 mod white;
 
@@ -133,12 +135,13 @@ fn run() -> Result<()> {
     converter.render(&first, slice)?;
     drop(first_frame);
     drop(first);
+    let timer = windows_timer::Timer::open().context("creating capture deadline timer")?;
     let mut due = Instant::now();
     loop {
         converter.read(&mut out)?;
         out.flush()?;
         due += period;
-        if let Some(frame) = desktop.next_before(due)? {
+        if let Some(frame) = desktop.next_for_encode(due, &timer)? {
             let (texture, slice) = frame.texture()?;
             converter.render(&texture, slice)?;
         }
@@ -146,7 +149,7 @@ fn run() -> Result<()> {
         if now >= due + period {
             due = now;
         }
-        std::thread::sleep(due.saturating_duration_since(now));
+        timer.wait_until(due)?;
     }
 }
 

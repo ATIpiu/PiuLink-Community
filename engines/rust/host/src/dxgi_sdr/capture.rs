@@ -1,5 +1,6 @@
 use super::cursor::{Cursor, Shape};
 use super::wgc;
+use super::windows_timer::Timer;
 use anyhow::{ensure, Context, Result};
 use std::{
     thread,
@@ -275,6 +276,18 @@ pub(super) enum Source {
 }
 
 impl Source {
+    pub(super) fn next_for_encode(&mut self, deadline: Instant, timer: &Timer) -> Result<Option<DesktopFrame>> {
+        let deadline = if matches!(self, Self::Duplication(_)) {
+            // DXGI's blocking millisecond wait can overrun an entire frame
+            // period. Take a nonblocking sample with time left for conversion.
+            timer.wait_until(deadline - Duration::from_millis(2))?;
+            Instant::now()
+        } else {
+            deadline
+        };
+        self.next_before(deadline)
+    }
+
     pub(super) fn next_before(&mut self, deadline: Instant) -> Result<Option<DesktopFrame>> {
         match self {
             Self::Graphics(capture) => {

@@ -259,6 +259,7 @@ pub fn stream(args: &[String]) -> Result<()> {
     let period = Duration::from_nanos(
         1_000_000_000 * u64::from(settings.denominator) / u64::from(settings.numerator),
     );
+    let timer = super::windows_timer::Timer::open().context("creating native encode deadline timer")?;
     let mut due = Instant::now();
     loop {
         let mut idr = frame == 1;
@@ -321,17 +322,16 @@ pub fn stream(args: &[String]) -> Result<()> {
         // Acquire and convert while waiting for the next encode deadline. Sleeping
         // first adds the capture and GPU copy time to every frame interval.
         due += period;
-        let capture_deadline = due + period;
-        // A stationary desktop stops delivering frames. Keep the last converted
-        // surface so startup, decoder refresh and reference recovery can still proceed.
-        if let Some(next) = desktop.next_before(capture_deadline)? {
+        // A stationary desktop may stop delivering frames. Reuse the last
+        // converted surface at the negotiated deadline.
+        if let Some(next) = desktop.next_for_encode(due, &timer)? {
             let (input, slice) = next.texture()?;
             converter.render(&input, slice)?;
         }
         let now = Instant::now();
-        if now >= capture_deadline {
+        if now >= due + period {
             due = now;
         }
-        thread::sleep(due.saturating_duration_since(now));
+        timer.wait_until(due)?;
     }
 }

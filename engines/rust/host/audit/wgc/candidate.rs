@@ -10,6 +10,8 @@ use windows::Win32::Graphics::{
 
 #[path = "../../src/dxgi_sdr/wgc.rs"]
 mod wgc;
+#[path = "../../src/windows_timer.rs"]
+mod windows_timer;
 
 fn main() -> Result<()> {
     let _apartment = wgc::Apartment::initialize()?;

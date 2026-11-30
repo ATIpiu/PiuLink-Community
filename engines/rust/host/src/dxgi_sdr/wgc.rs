@@ -1,12 +1,16 @@
+use crate::windows_timer::Timer;
 use anyhow::{ensure, Context, Result};
 use std::{
+    io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError},
         Arc,
     },
     time::Instant,
 };
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::{
     core::{factory, Error, IInspectable, Interface},
     Foundation::{TimeSpan, TypedEventHandler},
@@ -75,7 +79,8 @@ pub struct Capture {
     arrived: Option<i64>,
     closed: Option<i64>,
     ended: Arc<AtomicBool>,
-    ready: Receiver<()>,
+    ready: Arc<OwnedHandle>,
+    deadline: Timer,
     size: SizeInt32,
 }
 
@@ -115,7 +120,11 @@ impl Capture {
         };
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, format, BUFFERS, size)?;
         let session = pool.CreateCaptureSession(&item)?;
-        let (wake, ready) = mpsc::sync_channel(1);
+        let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error()).context("creating WGC frame event");
+        }
+        let ready = Arc::new(unsafe { OwnedHandle::from_raw_handle(event) });
         let ended = Arc::new(AtomicBool::new(false));
         let mut capture = Self {
             session,
@@ -125,22 +134,24 @@ impl Capture {
             closed: None,
             ended: ended.clone(),
             ready,
+            deadline: Timer::open().context("creating WGC deadline timer")?,
             size,
         };
-        let wake_frame = wake.clone();
+        let wake_frame = capture.ready.clone();
         capture.arrived = Some(capture.pool.FrameArrived(&TypedEventHandler::<
             Direct3D11CaptureFramePool,
             IInspectable,
         >::new(move |_, _| {
-            let _ = wake_frame.try_send(());
+            unsafe { SetEvent(wake_frame.as_raw_handle()) };
             Ok(())
         }))?);
+        let wake_closed = capture.ready.clone();
         capture.closed = Some(capture.item.Closed(&TypedEventHandler::<
             GraphicsCaptureItem,
             IInspectable,
         >::new(move |_, _| {
             ended.store(true, Ordering::Release);
-            let _ = wake.try_send(());
+            unsafe { SetEvent(wake_closed.as_raw_handle()) };
             Ok(())
         }))?);
         // These properties are version- and policy-dependent on Windows.
@@ -168,14 +179,8 @@ impl Capture {
                 ensure!(frame.0.ContentSize()? == self.size, "WGC output resized");
                 return Ok(Some(frame));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if !self.deadline.event_before(&self.ready, deadline)? {
                 return Ok(None);
-            }
-            match self.ready.recv_timeout(remaining) {
-                Ok(()) => {}
-                Err(RecvTimeoutError::Timeout) => return Ok(None),
-                Err(err) => return Err(err.into()),
             }
         }
     }
