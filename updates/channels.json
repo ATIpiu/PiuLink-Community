@@ -72,36 +72,36 @@
     "mapSha256": "e44eb794297c76210d288684903874060dd56c90808f20d73ae61b20c7cf0874"
   },
   "linux-x64": {
-    "version": "0.1.12",
-    "tag": "unix-harmony-updates-2026.11.27",
-    "name": "piulink-client_0.1.12-1_amd64.deb",
-    "bytes": 36764216,
-    "sha256": "041a3e1079931d3ce70d813a1ac005e29a10ab85c9ff95a39abaf3bd5dc4da5d",
-    "mapSha256": "30fbe5ce422ff7b52b5693b15f8a6acc65cdd2e6441cc118b51ec0ca7b031265"
+    "version": "0.1.15",
+    "tag": "linux-client-0.1.15",
+    "name": "piulink-client_0.1.15-1_amd64.deb",
+    "bytes": 36798932,
+    "sha256": "76b4f7b827e95c4e7d032414f87ce52a3fb2f556d89cc9c1b142d96910bd2727",
+    "mapSha256": "3f13d6a4ce0b5ad66965b7e4deb105a40eafe8fbf2594aa9cf925dcfad9fdaa0"
   },
   "linux-x64-portable": {
-    "version": "0.1.12",
-    "tag": "unix-harmony-updates-2026.11.27",
-    "name": "PiuLink-Client-0.1.12-linux-x64.tar.gz",
-    "bytes": 44535978,
-    "sha256": "be401272a9918031746738efe9af815f2534036bfe453d94bf0d4be67f49a894",
-    "mapSha256": "1b7b22aff31b13fd6c1c2f288e95fb8ef776903e0525b50c2809b6b57e467b19"
+    "version": "0.1.15",
+    "tag": "linux-client-0.1.15",
+    "name": "PiuLink-Client-0.1.15-linux-x64.tar.gz",
+    "bytes": 44542378,
+    "sha256": "aa26aeda3e7bfbd42e626eed26186ef84abcf8f9d6949b0fc03f7c184a4c1853",
+    "mapSha256": "5e1573f34b91d02cc513aaf2135ae39e374f37fcc6ff9a61b2801eba767b40a6"
   },
   "linux-arm64": {
-    "version": "0.1.12",
-    "tag": "unix-harmony-updates-2026.11.27",
-    "name": "piulink-client_0.1.12-1_arm64.deb",
-    "bytes": 33409432,
-    "sha256": "c437a9393fd72b403e413f33391dca95bb7ba74f496d82adfbfef2e615246e1d",
-    "mapSha256": "a969371752642c8241dac308fa2f1da06ce53255f717b0692b770dd93c2a0973"
+    "version": "0.1.15",
+    "tag": "linux-client-0.1.15",
+    "name": "piulink-client_0.1.15-1_arm64.deb",
+    "bytes": 33443044,
+    "sha256": "101326d7383516c78be60557b2f73cdbe7a516a5988beede53d851cf9d4096b0",
+    "mapSha256": "13ea01b9fa94213c9730a3da644fc58c505224f58ee05ae8a66779de64d7e541"
   },
   "linux-arm64-portable": {
-    "version": "0.1.12",
-    "tag": "unix-harmony-updates-2026.11.27",
-    "name": "PiuLink-Client-0.1.12-linux-arm64.tar.gz",
-    "bytes": 42137107,
-    "sha256": "24718dbb1b15bb9cfdc989c25753a5fef00b61caf69d9d0b0a7d83b9aa770ede",
-    "mapSha256": "780d58c79a3be7a2e9df51325434f740106ebb0011cdbbe8d959f688b9dc9a0d"
+    "version": "0.1.15",
+    "tag": "linux-client-0.1.15",
+    "name": "PiuLink-Client-0.1.15-linux-arm64.tar.gz",
+    "bytes": 42153455,
+    "sha256": "477abbe5be3ce1f2a35d70adbfed060a9500f7fe32b27b3fb496d098a48509f8",
+    "mapSha256": "eeabedfae2545468d152224b642e2d1aa1ad8af9ce59c9be4881fc235c947704"
   },
   "linux-host": {
     "version": "0.1.9",
@@ -120,12 +120,12 @@
     "mapSha256": "46b7616422c2b2a6bbc91f70b8deb276438e8c8d6a93ff477554e31dceba6a96"
   },
   "linux-universal": {
-    "version": "0.1.12",
-    "tag": "unix-harmony-updates-2026.11.27",
-    "name": "PiuLink-Client-0.1.12-linux-universal.tar.gz",
-    "bytes": 86671149,
-    "sha256": "05b2e1688e8fd42a22dca0be918303a8b09e7ecc2ed205de1e9ff8502a53fea1",
-    "mapSha256": "dff2a8bc376502d228b2bc0c5b2db908fa1f853d4fe9ff2d556d5828f17b95d2"
+    "version": "0.1.15",
+    "tag": "linux-client-0.1.15",
+    "name": "PiuLink-Client-0.1.15-linux-universal.tar.gz",
+    "bytes": 86700462,
+    "sha256": "c41b748d5105fdd9a0b70509b1040c18c20c6d62a64df5fd3391a569ff6ca7a8",
+    "mapSha256": "9e615a1218e4b04379f953a04fa6deb47baddbeb12be87e8b323252718243384"
   },
   "harmony-client": {
     "version": "0.1.12",
@@ -136,11 +136,11 @@
     "mapSha256": "bc05fd2907ba12e90bde0289b69fd613281b0ea036a791da085f0af6e8dd0b62"
   },
   "linux-suite": {
-    "version": "0.1.1",
-    "tag": "rust-2026.11.28",
-    "name": "piulink-suite_0.1.1-1_amd64.deb",
-    "bytes": 42049592,
-    "sha256": "625859923a62fd973bd3106585da0e4b9b3dc71485e589908f64780a3a032e23",
-    "mapSha256": "7be25da610219c8b2b4c3cbbd13bce21ef59450d2ad81ddbffd850f547c1b355"
+    "version": "0.1.4",
+    "tag": "linux-client-0.1.15",
+    "name": "piulink-suite_0.1.4-1_amd64.deb",
+    "bytes": 41220460,
+    "sha256": "daa2d830acb43127456be0450349c36d49ac79ac0db3bbc6f9f61741c8c0e2bf",
+    "mapSha256": "832f01db11cd3ce89aefa5b65eb5a8781f494c1048ef35cc9334b28a0c65e0ed"
   }
 }
