@@ -19,6 +19,8 @@ mod cursor;
 mod gdi;
 #[path = "../dxgi_sdr/gpu.rs"]
 mod gpu;
+#[path = "../dxgi_sdr/gpu_feed.rs"]
+mod gpu_feed;
 #[path = "../dxgi_sdr/nvenc.rs"]
 mod nvenc;
 #[path = "../dxgi_sdr/scheduling.rs"]
@@ -65,6 +67,11 @@ fn run() -> Result<()> {
     }
     if args.first().is_some_and(|s| s == "--nvenc") {
         return native_stream::stream(&args[1..]);
+    }
+    if let [flag, source, index, monitor] = args.as_slice() {
+        if flag == "--publish-capture" {
+            return native_stream::publish_capture(source, index.parse()?, monitor.parse()?);
+        }
     }
     if let [flag, monitor, width, height, rate] = args.as_slice() {
         if flag == "--gdi" {

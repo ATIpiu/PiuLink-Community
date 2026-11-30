@@ -2,6 +2,7 @@ use super::{
     capture::{Desktop, Source},
     colorspace::Colorspace,
     gpu::{surface_format, Converter},
+    gpu_feed::{Published, Reader},
     nvenc::{Encoder, Settings},
     wgc, white,
 };
@@ -9,7 +10,10 @@ use anyhow::{ensure, Context, Result};
 use piulink_stream_rate::RateChange;
 use std::{
     io::{BufRead, Write},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -17,6 +21,8 @@ use windows::Win32::Graphics::{
     Direct3D::D3D_DRIVER_TYPE_HARDWARE,
     Direct3D11::*,
     Dxgi::Common::*,
+    Dxgi::DXGI_OUTPUT_DESC,
+    Gdi::HMONITOR,
 };
 
 // DESCRIBE precedes codec negotiation. Check for a working native RFI path
@@ -126,6 +132,120 @@ fn apply_invalidation_result(result: Option<bool>, idr: &mut bool, recovered: &m
     }
 }
 
+struct LocalCapture {
+    source: Source,
+    _display: Option<crate::display_power::DisplayAwake>,
+    _apartment: Option<wgc::Apartment>,
+}
+
+impl LocalCapture {
+    fn open(
+        method: &str,
+        output: &crate::capture_topology::CaptureOutput,
+        cursor_visible: bool,
+    ) -> Result<Self> {
+        let apartment = matches!(method, "wgc" | "wgc-pq")
+            .then(wgc::Apartment::initialize)
+            .transpose()?;
+        let display = crate::display_power::DisplayAwake::acquire();
+        let mut source = match method {
+            "wgc" | "wgc-pq" => Source::Graphics(wgc::Capture::open(
+                &output.adapter, output.desc.Monitor, method == "wgc-pq", cursor_visible,
+            )?),
+            "scrgb-pq" | "scrgb" | "ddx" => Source::Duplication(Desktop::open(
+                &output.adapter, &output.output, method != "ddx", method == "scrgb-pq",
+            )?),
+            _ => anyhow::bail!("unsupported native capture method"),
+        };
+        if matches!(source, Source::Duplication(_)) {
+            source.set_cursor_visible(cursor_visible);
+        }
+        Ok(Self { source, _display: display, _apartment: apartment })
+    }
+}
+
+fn conversion_input(method: &str, desc: &DXGI_OUTPUT_DESC) -> Result<(f32, u32)> {
+    let rotation = if matches!(method, "wgc" | "wgc-pq") {
+        0
+    } else {
+        (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32
+    };
+    let white = if method == "scrgb" {
+        white::white_scale(&desc.DeviceName).context("SDR white unavailable")?
+    } else {
+        1.0
+    };
+    Ok((white, rotation))
+}
+
+pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Result<()> {
+    let output = crate::capture_topology::open_checked(index, monitor)?;
+    let cursor = Arc::new(AtomicBool::new(super::capture::initial_cursor_visibility()));
+    let active = Arc::new(AtomicBool::new(true));
+    let mut current_cursor = cursor.load(Ordering::Relaxed);
+    let mut capture = LocalCapture::open(method, &output, current_cursor)?;
+    {
+        let cursor = cursor.clone();
+        let active = active.clone();
+        thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if let Some(visible) = super::capture::cursor_command(&line) {
+                    cursor.store(visible, Ordering::Relaxed);
+                }
+            }
+            active.store(false, Ordering::Release);
+        });
+    }
+    let frame = capture.source.first_frame(output.desc.Monitor)?;
+    let (texture, slice) = frame.texture()?;
+    let publisher = Published::new(&texture)?;
+    ensure!(publisher.publish(&texture, slice, 100)?, "initial shared capture busy");
+    drop(texture);
+    drop(frame);
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{}", publisher.handle())?;
+    stdout.flush()?;
+    eprintln!("Shared capture opened: {method} output {index}, pid {}", std::process::id());
+    while active.load(Ordering::Acquire) {
+        crate::capture_topology::ensure_current(&output.factory)?;
+        let visible = cursor.load(Ordering::Relaxed);
+        if visible != current_cursor {
+            capture.source.set_cursor_visible(visible);
+            current_cursor = visible;
+        }
+        if let Some(frame) = capture.source.next_before(Instant::now() + Duration::from_millis(16))? {
+            let (texture, slice) = frame.texture()?;
+            publisher.publish(&texture, slice, 1)?;
+        }
+    }
+    Ok(())
+}
+
+enum Input {
+    Local(LocalCapture),
+    Shared(Reader),
+}
+
+impl Input {
+    fn open(method: &str, output: &crate::capture_topology::CaptureOutput) -> Result<Self> {
+        if let Some(token) = std::env::var_os("PIULINK_CAPTURE_FEED") {
+            let token = token.to_str().context("invalid shared capture token")?;
+            let (pid, handle) = token.split_once(' ').context("invalid shared capture token")?;
+            return Ok(Self::Shared(Reader::open(&output.adapter, pid.parse()?, handle.parse()?)?));
+        }
+        Ok(Self::Local(LocalCapture::open(
+            method, output, super::capture::initial_cursor_visibility(),
+        )?))
+    }
+
+    fn first_frame(&mut self, monitor: HMONITOR) -> Result<Option<super::capture::DesktopFrame>> {
+        match self {
+            Self::Local(capture) => Ok(Some(capture.source.first_frame(monitor)?)),
+            Self::Shared(_) => Ok(None),
+        }
+    }
+}
+
 pub fn stream(args: &[String]) -> Result<()> {
     let adaptive = args.last().is_some_and(|s| s == "--adaptive");
     let args = if adaptive {
@@ -182,44 +302,15 @@ pub fn stream(args: &[String]) -> Result<()> {
         mini_nvcodec::NvencApiVersion::V13_0.supported_by(driver.max_supported_version),
         "driver needs compatibility encoder"
     );
-    let _apartment = matches!(source.as_str(), "wgc" | "wgc-pq")
-        .then(wgc::Apartment::initialize)
-        .transpose()?;
-    let crate::capture_topology::CaptureOutput { factory, adapter, output, desc, .. } =
-        crate::capture_topology::open_checked(index, monitor)?;
-    let _display_awake = crate::display_power::DisplayAwake::acquire();
-    let inverse_rotation = (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32;
-    let cursor_visible = super::capture::initial_cursor_visibility();
-    let (mut desktop, white, rotation) = match source.as_str() {
-        "wgc" | "wgc-pq" => (
-            Source::Graphics(wgc::Capture::open(
-                &adapter, desc.Monitor, pq, cursor_visible,
-            )?),
-            1.0,
-            0,
-        ),
-        "scrgb-pq" => (
-            Source::Duplication(Desktop::open(&adapter, &output, true, true)?),
-            1.0,
-            inverse_rotation,
-        ),
-        "scrgb" => (
-            Source::Duplication(Desktop::open(&adapter, &output, true, false)?),
-            white::white_scale(&desc.DeviceName).context("SDR white unavailable")?,
-            inverse_rotation,
-        ),
-        "ddx" => (
-            Source::Duplication(Desktop::open(&adapter, &output, false, false)?),
-            1.0,
-            inverse_rotation,
-        ),
-        _ => anyhow::bail!("unsupported native capture method"),
+    let output = crate::capture_topology::open_checked(index, monitor)?;
+    let (white, rotation) = conversion_input(source, &output.desc)?;
+    let mut input = Input::open(source, &output)?;
+    let first_frame = input.first_frame(output.desc.Monitor)?;
+    let (first, slice) = match (&input, &first_frame) {
+        (Input::Shared(reader), _) => (reader.texture().clone(), 0),
+        (Input::Local(_), Some(frame)) => frame.texture()?,
+        _ => anyhow::bail!("missing native capture frame"),
     };
-    if matches!(desktop, Source::Duplication(_)) {
-        desktop.set_cursor_visible(cursor_visible);
-    }
-    let first_frame = desktop.first_frame(desc.Monitor)?;
-    let (first, slice) = first_frame.texture()?;
     let device = unsafe { first.GetDevice()? };
     let (format, rows) = surface_format(main10, chroma444);
     let mut surface = None;
@@ -243,7 +334,11 @@ pub fn stream(args: &[String]) -> Result<()> {
         )?;
     }
     let surface = surface.context("allocate hardware encoder surface")?;
-    let converter = Converter::with_texture(
+    let create_converter = match input {
+        Input::Local(_) => Converter::with_texture,
+        Input::Shared(_) => Converter::with_shared_texture,
+    };
+    let converter = create_converter(
         &first,
         settings.width,
         settings.height,
@@ -272,7 +367,13 @@ pub fn stream(args: &[String]) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     let epoch = Instant::now();
     let mut frame = 1u64;
-    converter.render(&first, slice)?;
+    match &input {
+        Input::Local(_) => converter.render(&first, slice)?,
+        Input::Shared(reader) => ensure!(
+            reader.read(100, |_| converter.render_shared())?.is_some(),
+            "initial shared capture read timed out"
+        ),
+    }
     drop(first);
     drop(first_frame);
     let period = Duration::from_nanos(
@@ -281,12 +382,21 @@ pub fn stream(args: &[String]) -> Result<()> {
     let timer = super::windows_timer::Timer::open().context("creating native encode deadline timer")?;
     let mut due = Instant::now();
     loop {
-        crate::capture_topology::ensure_current(&factory)?;
+        crate::capture_topology::ensure_current(&output.factory)?;
         let mut idr = frame == 1;
         let mut recovered = false;
-        for cmd in commands.try_iter() {
+        loop {
+            let cmd = match commands.try_recv() {
+                Ok(cmd) => cmd,
+                Err(mpsc::TryRecvError::Disconnected) if matches!(input, Input::Shared(_)) => {
+                    return Ok(());
+                }
+                Err(_) => break,
+            };
             if let Some(visible) = super::capture::cursor_command(&cmd) {
-                desktop.set_cursor_visible(visible);
+                if let Input::Local(capture) = &mut input {
+                    capture.source.set_cursor_visible(visible);
+                }
             } else if cmd == "idr" {
                 idr = true;
             } else if let Some(range) = cmd.strip_prefix("invalidate ") {
@@ -347,9 +457,17 @@ pub fn stream(args: &[String]) -> Result<()> {
         due += period;
         // A stationary desktop may stop delivering frames. Reuse the last
         // converted surface at the negotiated deadline.
-        if let Some(next) = desktop.next_for_encode(due, &timer)? {
-            let (input, slice) = next.texture()?;
-            converter.render(&input, slice)?;
+        match &mut input {
+            Input::Local(capture) => {
+                if let Some(next) = capture.source.next_for_encode(due, &timer)? {
+                    let (texture, slice) = next.texture()?;
+                    converter.render(&texture, slice)?;
+                }
+            }
+            Input::Shared(reader) => {
+                timer.wait_until(due - Duration::from_millis(2))?;
+                reader.read(1, |_| converter.render_shared())?;
+            }
         }
         let now = Instant::now();
         if now >= due + period {

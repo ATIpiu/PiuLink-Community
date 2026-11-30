@@ -365,11 +365,17 @@ impl Drop for DesktopWorker {
 
 const CAPTURE_START_TIMEOUT: Duration = Duration::from_secs(3);
 
+struct NativeFeed {
+    registry: Arc<crate::shared_capture::CaptureFeeds>,
+    publisher: Arc<crate::shared_capture::Publisher>,
+}
+
 struct Capture {
     child: Child,
     last_sent: Option<crate::video_control::SentPictures>,
     rate_request: Option<(RateRequest, Instant, mpsc::Sender<Result<bool>>)>,
     desktop: Option<DesktopWorker>,
+    shared: Option<NativeFeed>,
     cursor_visible: bool,
     source: DesktopSource,
     hdr: Option<[u16; 13]>,
@@ -379,14 +385,23 @@ struct Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if self.shared.is_some() {
+            crate::shared_capture::stop_worker(&mut self.child);
+        } else {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 impl Capture {
     fn sync_cursor(&mut self) {
         let visible = CURSOR_VISIBLE.load(Ordering::Relaxed);
         if visible == self.cursor_visible {
+            return;
+        }
+        if let Some(feed) = &self.shared {
+            feed.publisher.set_cursor(visible);
+            self.cursor_visible = visible;
             return;
         }
         let stdin = match &mut self.desktop {
@@ -466,7 +481,7 @@ impl Capture {
         adapter: Option<&str>,
         deadline: Option<Instant>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
-        Self::start_with_notice(m, output, capture, adapter, deadline, false, |_| Ok(()))
+        Self::start_with_notice(m, output, capture, adapter, deadline, false, None, |_| Ok(()))
     }
 
     fn start_with_notice(
@@ -476,6 +491,7 @@ impl Capture {
         adapter: Option<&str>,
         deadline: Option<Instant>,
         wake_idle_desktop: bool,
+        feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
         notify_hdr: impl FnOnce(Option<[u16; 13]>) -> Result<()>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
         use windows::core::Interface;
@@ -584,7 +600,9 @@ impl Capture {
         } else {
             None
         };
-        let mut capture = Self::try_sources(m, &encoder_path()?, &ordered, deadline, wake_idle_desktop)?;
+        let mut capture = Self::try_sources(
+            m, &encoder_path()?, &ordered, deadline, wake_idle_desktop, feeds,
+        )?;
         eprintln!("Video capture output: {index}");
         capture.hdr = metadata;
         Ok((
@@ -602,30 +620,38 @@ impl Capture {
         sources: &[&DesktopSource],
         deadline: Option<Instant>,
         wake_idle_desktop: bool,
+        feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
     ) -> Result<Self> {
         for &capture_source in sources {
             // A live display change must preserve the client's confirmed encoder mode.
             if m.adaptive && !matches!(capture_source, DesktopSource::Native { .. }) {
                 continue;
             }
-            ensure!(
-                deadline.is_none_or(|end| Instant::now() < end),
-                "capture request expired"
-            );
-            let mut capture = match Self::spawn(m, executable, capture_source, wake_idle_desktop) {
-                Ok(capture) => capture,
-                Err(error) => {
-                    eprintln!("Starting desktop encoder: {error}");
-                    continue;
-                }
+            let shared = if matches!(capture_source, DesktopSource::Native { .. }) {
+                feeds
+            } else {
+                None
             };
-            let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
-                CAPTURE_START_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
-            });
-            if let Ok(frame) = capture.frames.recv_timeout(timeout) {
-                capture.first = Some(frame);
-                eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
-                return Ok(capture);
+            for feed in shared.into_iter().map(Some).chain([None]) {
+                ensure!(
+                    deadline.is_none_or(|end| Instant::now() < end),
+                    "capture request expired"
+                );
+                let mut capture = match Self::spawn(m, executable, capture_source, wake_idle_desktop, feed) {
+                    Ok(capture) => capture,
+                    Err(error) => {
+                        eprintln!("Starting desktop encoder: {error}");
+                        continue;
+                    }
+                };
+                let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
+                    CAPTURE_START_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
+                });
+                if let Ok(frame) = capture.frames.recv_timeout(timeout) {
+                    capture.first = Some(frame);
+                    eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
+                    return Ok(capture);
+                }
             }
         }
         anyhow::bail!(
@@ -639,6 +665,7 @@ impl Capture {
         executable: &std::path::Path,
         source: &DesktopSource,
         wake_idle_desktop: bool,
+        feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
     ) -> Result<Self> {
         let cursor_visible = CURSOR_VISIBLE.load(Ordering::Relaxed);
         if let DesktopSource::Native {
@@ -648,7 +675,15 @@ impl Capture {
         } = source
         {
             ensure!(m.encoder == Backend::Nvenc, "native capture requires NVENC");
-            let mut command = Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"));
+            let helper = executable.with_file_name("piulink-dxgi-sdr.exe");
+            let mut command = Command::new(&helper);
+            command.env_remove("PIULINK_CAPTURE_FEED");
+            let shared = feeds.map(|registry| -> Result<_> {
+                let output = crate::shared_capture::Output { method, index: *index, monitor: *monitor };
+                let publisher = registry.acquire(&helper, output, cursor_visible, wake_idle_desktop)?;
+                command.env("PIULINK_CAPTURE_FEED", publisher.token());
+                Ok(NativeFeed { registry: registry.clone(), publisher })
+            }).transpose()?;
             let format = match m.codec {
                 Codec::Avc => "0",
                 Codec::Hevc => "1",
@@ -682,7 +717,9 @@ impl Capture {
                 command.arg("--adaptive");
             }
             crate::codec::configure_nvenc_worker(&mut command, m.encoder_options.nvenc);
-            return Self::launch(command, m, source, None, cursor_visible);
+            let mut capture = Self::launch(command, m, source, None, cursor_visible)?;
+            capture.shared = shared;
+            return Ok(capture);
         }
         let pq = matches!(source, DesktopSource::GraphicsCapture { pq: true, .. }
                             | DesktopSource::Duplication { pq: true, .. });
@@ -795,6 +832,7 @@ impl Capture {
             last_sent: None,
             rate_request: None,
             desktop,
+            shared: None,
             cursor_visible,
             source: source.to_owned(),
             hdr: None,
@@ -876,7 +914,10 @@ impl Refresh {
         }
         self.attempted = Some(Instant::now());
         match encoder_path()
-            .and_then(|exe| Capture::spawn(mode, &exe, &active.source, false))
+            .and_then(|exe| {
+                let feeds = active.shared.as_ref().map(|feed| &feed.registry);
+                Capture::spawn(mode, &exe, &active.source, false, feeds)
+            })
         {
             Ok(mut next) => {
                 next.hdr = active.hdr;
@@ -1203,7 +1244,8 @@ pub fn stream(
             if capture.is_none() {
                 let (started, target) =
                     Capture::start_with_notice(
-                        mode, output, capture_method, capture_adapter, None, true, |hdr| {
+                        mode, output, capture_method, capture_adapter, None, true,
+                        desktop.filter(|_| !prepared_display).map(|lease| lease.feeds()), |hdr| {
                         rates.hdr(hdr, &control, key)?;
                         control.flush();
                         Ok(())
@@ -1598,6 +1640,7 @@ mod tests {
                     pq: false,
                 },
                 false,
+                None,
             )
             .unwrap();
             let first = capture.frames.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1700,6 +1743,7 @@ mod tests {
             ],
             None,
             false,
+            None,
         )
         .unwrap();
         assert!(matches!(capture.source, DesktopSource::Gdi { .. }));

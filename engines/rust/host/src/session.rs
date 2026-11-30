@@ -44,6 +44,7 @@ struct DesktopRoute {
 struct SharedDesktop {
     route: DesktopRoute,
     access: Mutex<DesktopAccess>,
+    feeds: Arc<crate::shared_capture::CaptureFeeds>,
     _mode: Option<crate::display::ModeLease>,
 }
 
@@ -62,6 +63,7 @@ impl DesktopLease {
                 users: 1,
                 capture_changed: false,
             }),
+            feeds: Arc::default(),
             _mode: mode,
         }))
     }
@@ -84,6 +86,10 @@ impl DesktopLease {
         }
         access.capture_changed = true;
         true
+    }
+
+    pub(crate) fn feeds(&self) -> &Arc<crate::shared_capture::CaptureFeeds> {
+        &self.0.feeds
     }
 }
 

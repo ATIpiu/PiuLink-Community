@@ -36,6 +36,7 @@ mod engine_config;
 mod encoded_frame;
 mod capture_queue;
 mod capture_topology;
+mod shared_capture;
 mod frame_rate;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;
