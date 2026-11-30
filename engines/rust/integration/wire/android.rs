@@ -31,6 +31,8 @@ mod android_video_lifecycle;
 mod android_audio_decode;
 #[cfg(any(target_os = "android", test))]
 mod android_video_reconstruct;
+#[cfg(any(target_os = "android", test))]
+mod android_video_transition;
 mod decode_unit;
 mod display_queue;
 mod feedback;

@@ -96,3 +96,5 @@ RustAnything compared nine scenarios against the pinned C path. Sequential clear
 ## Android video FEC reconstruction
 
 Rust decides whether to wait for shards, predict loss, complete from received data, or attempt repair. The C adapter retains packet allocation and buffer ownership. RustAnything matched all 12 pinned policy traces, including out-of-order arrivals, extra validation parity and older server generations. The `nonRootRelease` native build linked the decision function for all four ABIs. The physical tablet still needs a formally signed candidate.
+
+Rust also selects the RTP frame and FEC block transition. It rejects stale blocks, advances into new frames or blocks, skips frames with missing blocks, and deduplicates speculative loss reports. The C adapter still applies the changes to native buffers and forwards notifications. All 12 transition traces matched the pinned C path, and both Rust functions linked into the four Android ABI builds.

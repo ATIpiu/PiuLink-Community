@@ -1,6 +1,7 @@
 #include "piulink_fec.h"
 #include "piulink_portable.h"
 #include "piulink_android_video_reconstruct.h"
+#include "piulink_android_video_transition.h"
 #include "Limelight-internal.h"
 #include "rs.h"
 
@@ -485,15 +486,17 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
     uint32_t fecIndex = fec.index;
     uint8_t fecCurrentBlockNumber = fec.current;
 
-    if (nvPacket->frameIndex == queue->currentFrameNumber && fecCurrentBlockNumber < queue->multiFecCurrentBlockNumber) {
-        // Reject FEC blocks behind our current block number
+    uint8_t expectedFecBlockNumber = (queue->currentFrameNumber == nvPacket->frameIndex ? queue->multiFecCurrentBlockNumber : 0);
+    int transition = pl_android_video_transition(queue->currentFrameNumber, nvPacket->frameIndex,
+            queue->multiFecCurrentBlockNumber, fecCurrentBlockNumber,
+            queue->pendingFecBlockList.count, queue->multiFecLastBlockNumber);
+    if (transition == PL_ANDROID_VIDEO_REJECT_OLD_BLOCK) {
         return RTPF_RET_REJECTED;
     }
 
     // Reinitialize the queue if it's empty after a frame delivery or
     // if we can't finish a frame before receiving the next one.
-    if (queue->pendingFecBlockList.count == 0 || queue->currentFrameNumber != nvPacket->frameIndex ||
-            queue->multiFecCurrentBlockNumber != fecCurrentBlockNumber) {
+    if (transition != PL_ANDROID_VIDEO_CONTINUE_BLOCK) {
         if (queue->pendingFecBlockList.count != 0) {
             // Report the final status of the FEC queue before dropping this frame
             reportFinalFrameFecStatus(queue);
@@ -510,7 +513,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
                 // If we just missed a block of this frame rather than the whole thing,
                 // we must manually advance the queue to the next frame. Parsing this
                 // frame further is not possible.
-                if (queue->currentFrameNumber == nvPacket->frameIndex) {
+                if (transition == PL_ANDROID_VIDEO_SKIP_MISSED_MULTI_BLOCK) {
                     // Discard any unsubmitted buffers from the previous frame
                     purgeListEntries(&queue->pendingFecBlockList);
                     pl_frame_discard(&queue->rustFrame, consumeBlock);
@@ -537,8 +540,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         
         // We must either start on the current FEC block number for the current frame,
         // or block 0 of a new frame.
-        uint8_t expectedFecBlockNumber = (queue->currentFrameNumber == nvPacket->frameIndex ? queue->multiFecCurrentBlockNumber : 0);
-        if (fecCurrentBlockNumber != expectedFecBlockNumber) {
+        if (transition == PL_ANDROID_VIDEO_SKIP_MISSING_BLOCKS) {
             // Report the final status of the FEC queue before dropping this frame
             reportFinalFrameFecStatus(queue);
 
@@ -579,7 +581,8 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
 
             // If the frame immediately preceding this one was lost, we may have already
             // reported it using our speculative RFI logic. Don't report it again.
-            if (queue->currentFrameNumber + 1 != nvPacket->frameIndex || !queue->reportedLostFrame) {
+            if (pl_android_video_should_report_gap(queue->currentFrameNumber,
+                    nvPacket->frameIndex, queue->reportedLostFrame)) {
                 // NB: We only have to notify for the most recent lost frame, since
                 // the depacketizer will report the RFI range starting at the last
                 // frame it saw.
