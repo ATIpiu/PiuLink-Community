@@ -257,7 +257,20 @@ fn change_clients(host: &Host, change: paired_clients::Change<'_>) -> Result<Val
     Ok(json!({"status":result.found}))
 }
 
-fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16, Value)> {
+enum Body {
+    Json(Value),
+    Png(Arc<[u8]>),
+}
+
+struct Response(u16, Body);
+
+impl From<(u16, Value)> for Response {
+    fn from((status, body): (u16, Value)) -> Self {
+        Self(status, Body::Json(body))
+    }
+}
+
+fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<Response> {
     let mut data = Zeroizing::new(Vec::new());
     loop {
         let next = line(r, 16384 - data.len())?;
@@ -299,9 +312,18 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16
     });
     let state = host.identity.state()?;
     if !authenticated(field("Authorization")?.unwrap_or(""), &state) {
-        return Ok((401, json!({"status":false})));
+        return Ok((401, json!({"status":false})).into());
     }
     if req.method == Some("GET") {
+        if let Some(index) = req.path.and_then(|path| path.strip_prefix("/api/covers/"))
+            .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return Ok(match host.catalog.cover(index) {
+                Ok(Some(bytes)) => Response(200, Body::Png(bytes)),
+                Ok(None) => (404, json!({"status":false,"status_code":404,"error":"Cover image not found"})).into(),
+                Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})).into(),
+            });
+        }
         return Ok(match req.path {
             Some("/api/piulink/state") => {
                 let (current_app, playing) = host.sessions.status();
@@ -318,7 +340,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16
             },
             Some("/api/clients/list") => (200, crate::paired_clients::list(&state)?),
             _ => (404, json!({"status":false})),
-        });
+        }.into());
     }
     let close_app = req.method == Some("POST") && req.path == Some("/api/apps/close");
     let delete_app = req
@@ -339,7 +361,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16
         for (name, allow_path) in [("Origin", false), ("Referer", true)] {
             if let Some(value) = field(name)? {
                 if !local.iter().any(|url| value == url || (allow_path && value.strip_prefix(url).is_some_and(|tail| tail.starts_with('/')))) {
-                    return Ok((403, json!({"status":false})));
+                    return Ok((403, json!({"status":false})).into());
                 }
             }
         }
@@ -352,12 +374,12 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16
                 (200, json!({"status":true}))
             } else {
                 (409, json!({"status":false}))
-            });
+            }.into());
         }
         if close_app {
             return Ok(if host.sessions.close_retained() {
                 (200, json!({"status":true}))
-            } else { (409, json!({"status":false})) });
+            } else { (409, json!({"status":false})) }.into());
         }
         let result = (|| -> Result<Value> {
             if clear_clients {
@@ -410,7 +432,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16
             Ok(response) if save_config && response["status"] == false => (409, response),
             Ok(response) => (200, response),
             Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
-        });
+        }.into());
     }
     if req.method != Some("POST")
         || !matches!(
@@ -418,7 +440,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16
             Some("/api/piulink/device-access" | "/api/piulink/prepared")
         )
     {
-        return Ok((404, json!({"status":false})));
+        return Ok((404, json!({"status":false})).into());
     }
     let obj: Value = serde_json::from_slice(&read_body(
         r,
@@ -432,7 +454,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16
         if obj["action"] == "check-live-session" {
             let id = get("requestId")?;
             let active = host.sessions.with_live_capture(id, &owner, |_| Ok(())).is_ok();
-            return Ok((if active { 200 } else { 409 }, json!({"status":active})));
+            return Ok((if active { 200 } else { 409 }, json!({"status":active})).into());
         }
         if matches!(obj["action"].as_str(), Some("video-size" | "resize-video")) {
             let id = get("requestId")?;
@@ -449,7 +471,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16
                     live.video_size()
                 }
             })?;
-            return Ok((200, json!({"status":true,"width":width,"height":height,"fps":fps})));
+            return Ok((200, json!({"status":true,"width":width,"height":height,"fps":fps})).into());
         }
         if obj["action"] == "capture" {
             let id = get("requestId")?;
@@ -468,7 +490,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16
         return Ok((
             200,
             json!({"status":true,"output":obj["output"].as_str().unwrap_or("")}),
-        ));
+        ).into());
     }
     match get("action")? {
         "arm" => gate.arm(
@@ -497,9 +519,9 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16
             );
             host.identity.authorize_named(pem, name)?;
         }
-        _ => return Ok((400, json!({"status":false}))),
+        _ => return Ok((400, json!({"status":false})).into()),
     }
-    Ok((200, json!({"status":true})))
+    Ok((200, json!({"status":true})).into())
 }
 
 pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
@@ -525,9 +547,8 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
                 socket.set_write_timeout(Some(Duration::from_secs(4)))?;
                 let connection = ServerConnection::new(tls)?;
                 let mut stream = StreamOwned::new(connection, socket);
-                let (code, response) = handle(&host, &mut BufReader::new(&mut stream), &mut restart)
-                    .unwrap_or_else(|_| (400, json!({"status": false})));
-                let body = response.to_string();
+                let Response(code, response) = handle(&host, &mut BufReader::new(&mut stream), &mut restart)
+                    .unwrap_or_else(|_| (400, json!({"status": false})).into());
                 let reason = match code {
                     200 => "OK",
                     401 => "Unauthorized",
@@ -536,8 +557,16 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
                     404 => "Not Found",
                     _ => "Bad Request",
                 };
-                let message = format!("HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
-                stream.write_all(message.as_bytes())?;
+                let json;
+                let (content_type, framing, body): (&str, &str, &[u8]) = match &response {
+                    Body::Json(value) => {
+                        json = value.to_string();
+                        ("application/json", "", json.as_bytes())
+                    }
+                    Body::Png(bytes) => ("image/png", "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none';\r\n", bytes),
+                };
+                write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n{framing}Cache-Control: no-store\r\nConnection: close\r\n\r\n", body.len())?;
+                stream.write_all(body)?;
                 stream.conn.send_close_notify();
                 stream.flush()?;
                 Ok(())

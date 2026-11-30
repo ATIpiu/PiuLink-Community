@@ -14,14 +14,16 @@ use std::{
 
 #[path = "app_catalog/changes.rs"]
 pub mod changes;
+#[path = "app_catalog/artwork.rs"]
+mod artwork;
 
-const BOX_IMAGE: &[u8] = include_bytes!("../assets/box.png");
+use artwork::{stream_image, BOX_IMAGE};
 const DEFAULT_APPS: &[u8] = include_bytes!("../assets/apps.json");
 
 pub struct Application {
     pub name: String,
     pub id: i32,
-    image: Arc<[u8]>,
+    image_path: String,
     pub desktop_only: bool,
     pub plan: LaunchPlan,
 }
@@ -241,11 +243,17 @@ impl Catalog {
     }
 
     pub fn artwork(&self, id: Option<i32>) -> Arc<[u8]> {
+        let profile = self.path.parent().unwrap();
         self.applications()
             .iter()
             .find(|app| Some(app.id) == id)
-            .map(|app| app.image.clone())
+            .map(|app| stream_image(&app.image_path, profile, &self.engine).0)
             .unwrap_or_else(|| BOX_IMAGE.into())
+    }
+
+    pub fn cover(&self, index: &str) -> Result<Option<Arc<[u8]>>> {
+        let profile = self.path.parent().context("missing application profile")?;
+        artwork::cover(&fs::read(&self.path)?, index, profile, &self.engine)
     }
 }
 
@@ -371,41 +379,6 @@ fn expand(value: &str, env: &HashMap<String, String>) -> Result<String> {
     Ok(out)
 }
 
-fn image(path: &str, profile: &Path, engine: &Path) -> (Arc<[u8]>, bool) {
-    let p = Path::new(path);
-    if !p
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-    {
-        return (BOX_IMAGE.into(), false);
-    }
-    for root in [profile.join("assets"), engine.join("assets")] {
-        let candidate = root.join(p);
-        if candidate.exists() {
-            return read_image(&candidate);
-        }
-    }
-    let bundled: Option<&[u8]> = match path {
-        "box.png" => Some(BOX_IMAGE),
-        "desktop.png" => Some(include_bytes!("../assets/desktop.png")),
-        "desktop-alt.png" => Some(include_bytes!("../assets/desktop-alt.png")),
-        "steam.png" | "./assets/steam.png" => Some(include_bytes!("../assets/steam.png")),
-        _ => None,
-    };
-    if let Some(bytes) = bundled {
-        // The Windows engine includes an explicitly selected box.png in the ID.
-        return (bytes.into(), true);
-    }
-    read_image(&engine.join(p))
-}
-
-fn read_image(path: &Path) -> (Arc<[u8]>, bool) {
-    match fs::read(path) {
-        Ok(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => (bytes.into(), true),
-        _ => (BOX_IMAGE.into(), false),
-    }
-}
-
 fn parse(
     data: &[u8],
     profile: &Path,
@@ -428,7 +401,7 @@ fn parse(
             &env,
         )?;
         let path = expand(entry["image-path"].as_str().unwrap_or(""), &env)?;
-        let (image, include_in_id) = image(&path, profile, engine);
+        let (image, include_in_id) = stream_image(&path, profile, engine);
         let mut input = name.as_bytes().to_vec();
         if include_in_id {
             input.extend(hex::encode(Sha256::digest(&image)).bytes());
@@ -446,7 +419,7 @@ fn parse(
         apps.push(Application {
             name,
             id,
-            image,
+            image_path: path,
             desktop_only,
             plan,
         });
