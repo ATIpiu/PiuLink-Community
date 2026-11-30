@@ -17,7 +17,7 @@
 
 ## 已知功能差距
 
-套件 0.2.185.45 原地升级、原配对 Windows 接收器两次实播、平板 4K HDR 重连与画面测量见 [Windows 套件验收](windows-suite18545.md)。
+套件 0.2.185.46 原地升级、Rust 服务拉起新工作进程和原配对平板的局域网 4K HDR 实播见 [Windows 套件验收](windows-suite18546.md)。前一版的原配对 Windows 接收器两次画面测量见 [0.2.185.45 套件验收](windows-suite18545.md)。
 
 2026-11-29 在 Windows 上使用 RustAnything 5.0.2 对原始 C++ 行为进行录制和回放。
 
