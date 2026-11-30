@@ -52,6 +52,9 @@ mod client_video_recovery;
 #[cfg(any(target_os = "windows", test))]
 #[path = "../wire/android_video_header_state.rs"]
 mod client_video_header_state;
+#[cfg(any(target_os = "windows", test))]
+#[path = "../wire/android_video_packet_sequence.rs"]
+mod client_video_packet_sequence;
 #[cfg(target_os = "windows")]
 mod client_opus_sdp;
 #[cfg(any(target_os = "windows", test))]

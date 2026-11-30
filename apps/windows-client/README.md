@@ -182,6 +182,14 @@ rendered a real AV1 720p60 stream at 60.1 FPS with the original Windows
 pairing and both stereo markers. The separate HEVC loss trial recovered
 to 59.94 FPS after the injected fault cleared.
 
+The .46 receiver uses the shared Rust packet sequence policy to reject
+stale frames, identify corruption in the 24-bit stream packet sequence,
+and detect gaps at the start of a frame. All 3,240 Windows RustAnything
+profiles matched the pinned C implementation, including wrap boundaries
+and the start flag within a multi-block frame. The original pairing rendered
+HEVC at 60.0 FPS with both stereo markers against the rebuilt Rust Host.
+The controlled whole-frame loss trial recovered to 59.98 FPS.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
