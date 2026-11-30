@@ -259,6 +259,18 @@ def rtsp_tcp(text):
     return text[:start] + '#include "piulink_rtsp_tcp.inc"\n\n' + text[end:]
 
 
+def rtsp_record(text):
+    start = text.index("#define ENCRYPTED_RTSP_BIT")
+    end = text.index("// Send RTSP message and get response over ENet", start)
+    text = text[:start] + '#include "piulink_rtsp_record.inc"\n\n' + text[end:]
+    for line in ("static PPLT_CRYPTO_CONTEXT encryptionCtx;", "static PPLT_CRYPTO_CONTEXT decryptionCtx;",
+                 "    encryptionCtx = PltCreateCryptoContext();", "    decryptionCtx = PltCreateCryptoContext();",
+                 "    PltDestroyCryptoContext(encryptionCtx);", "    PltDestroyCryptoContext(decryptionCtx);",
+                 "    decryptionCtx = encryptionCtx = NULL;"):
+        text = once(text, line + "\n", "")
+    return text
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
@@ -276,7 +288,7 @@ def integrate(src, platform):
         replacements["InputStream.c"] = lambda text: client_inputs(client_pointer(client_keyboard(text)))
         shutil.copy2(wire / "fec.h", src / "piulink_fec.h")
         replacements["Connection.c"] = connection
-        replacements["RtspConnection.c"] = lambda text: rtsp_tcp(opus_sdp(text))
+        replacements["RtspConnection.c"] = lambda text: rtsp_record(rtsp_tcp(opus_sdp(text)))
         replacements["ControlStream.c"] = lambda text: control_cipher(control_interrupt(text))
         replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + client_audio(text)
         replacements["Limelight-internal.h"] = lambda text: once(
@@ -288,6 +300,7 @@ def integrate(src, platform):
         shutil.copy2(here / "piulink_client_termination.h", src)
         shutil.copy2(here / "piulink_client_control_cipher.h", src)
         shutil.copy2(here / "client_rtsp_tcp.inc", src / "piulink_rtsp_tcp.inc")
+        shutil.copy2(here / "client_rtsp_record.inc", src / "piulink_rtsp_record.inc")
     updates = []
     for name, transform in replacements.items():
         path = src / name

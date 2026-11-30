@@ -25,6 +25,8 @@ mod client_opus_sdp;
 #[cfg(any(target_os = "windows", test))]
 mod client_pacer;
 #[cfg(target_os = "windows")]
+mod client_rtsp_record;
+#[cfg(target_os = "windows")]
 mod client_rtsp_tcp;
 #[cfg(any(target_os = "windows", test))]
 mod client_soundio;
@@ -45,6 +47,9 @@ mod pointer;
 #[cfg(target_os = "windows")]
 #[path = "../wire/media_crypto.rs"]
 mod media_crypto;
+#[cfg(target_os = "windows")]
+#[path = "../wire/rtsp_record.rs"]
+mod rtsp_record;
 #[cfg(any(target_env = "ohos", test))]
 #[path = "../wire/audio_playout.rs"]
 mod audio_playout;

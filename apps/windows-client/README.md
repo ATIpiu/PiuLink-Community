@@ -32,11 +32,11 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
   the Qt engine's native stream window, so a successful Qt PIN pairing is immediately usable for
   application launch. `PiuLink.Native.dll` remains packaged for the embedded-stream compatibility
   path while the Qt engine is the active end-to-end engine.
-- The Windows Qt engine uses the Rust core for connection startup and rollback, RTSP TCP transactions, RTSP parsing and Opus channel negotiation,
+- The Windows Qt engine uses the Rust core for connection startup and rollback, RTSP TCP transactions, RTSP record encryption and parsing, Opus channel negotiation,
   video packet assembly, audio/video repair, decoder frame tracking and recovery, decoded-frame
   scheduling, audio device recovery timing, SDL audio queue control, and libsoundio channel and
   buffering policy.
-  Moonlight C still drives RTSP handshake sequencing, encrypted record handling, legacy ENet RTSP and the native streaming workers, and C++ owns
+  Moonlight C still drives RTSP handshake sequencing, legacy ENet RTSP and the native streaming workers, and C++ owns
   Qt frame presentation and the embedded compatibility engine. WPF and Qt provide the
   Windows interface. FFmpeg and Direct3D provide the codec and graphics APIs.
   [Frame pacing verification](engine/audit/frame-pacer/README.md) ·
@@ -46,6 +46,7 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
   [Connection lifecycle verification](engine/audit/connection-lifecycle/README.md) ·
   [Session termination verification](engine/audit/session-termination/README.md) ·
   [RTSP TCP verification](engine/audit/rtsp-tcp/README.md) ·
+  [RTSP record verification](engine/audit/rtsp-record/README.md) ·
   [Opus negotiation verification](engine/audit/opus-sdp/README.md)
 
 The source remains GPL-3.0-only because it incorporates Moonlight components. Corresponding license
