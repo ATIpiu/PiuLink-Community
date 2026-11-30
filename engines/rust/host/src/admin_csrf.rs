@@ -65,29 +65,34 @@ impl Rejected {
     }
 }
 
-impl Tokens {
-    pub fn issue(&self, scope: [u8; 32]) -> io::Result<String> {
-        let mut random = Zeroizing::new([0u8; TOKEN_BYTES]);
-        let mut token = Zeroizing::new([0u8; TOKEN_BYTES]);
-        let limit = 256 - 256 % ALPHABET.len();
-        let mut next = 0;
-        // Reject values outside a whole multiple of the alphabet so the
-        // character distribution stays uniform.
-        while next < TOKEN_BYTES {
-            OsRng
-                .try_fill_bytes(&mut *random)
-                .map_err(io::Error::other)?;
-            for &byte in &*random {
-                let byte = usize::from(byte);
-                if byte < limit {
-                    token[next] = ALPHABET[byte % ALPHABET.len()];
-                    next += 1;
-                    if next == TOKEN_BYTES {
-                        break;
-                    }
+pub fn random_alphabet<const N: usize>() -> io::Result<Zeroizing<[u8; N]>> {
+    let mut random = Zeroizing::new([0u8; N]);
+    let mut output = Zeroizing::new([0u8; N]);
+    let limit = 256 - 256 % ALPHABET.len();
+    let mut next = 0;
+    // Reject values outside a whole multiple of the alphabet so the
+    // character distribution stays uniform.
+    while next < N {
+        OsRng
+            .try_fill_bytes(&mut *random)
+            .map_err(io::Error::other)?;
+        for &byte in &*random {
+            let byte = usize::from(byte);
+            if byte < limit {
+                output[next] = ALPHABET[byte % ALPHABET.len()];
+                next += 1;
+                if next == N {
+                    break;
                 }
             }
         }
+    }
+    Ok(output)
+}
+
+impl Tokens {
+    pub fn issue(&self, scope: [u8; 32]) -> io::Result<String> {
+        let token = random_alphabet::<TOKEN_BYTES>()?;
         let text = std::str::from_utf8(&*token).unwrap().to_owned();
         self.remember(scope, token, Instant::now());
         Ok(text)

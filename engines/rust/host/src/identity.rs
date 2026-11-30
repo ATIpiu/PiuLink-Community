@@ -17,6 +17,7 @@ use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
+use crate::admin_password;
 pub use crate::paired_clients::certificate;
 use crate::paired_clients::{self, enabled, migrate_legacy};
 
@@ -129,6 +130,21 @@ impl Identity {
     }
     pub fn authorized(&self, owner: &[u8]) -> Result<bool> {
         paired_clients::authorized(&self.state()?, owner)
+    }
+
+    pub fn change_password(&self, authenticated: &Value, change: &admin_password::Change, salt: &str) -> Result<()> {
+        let _writer = self.writer.lock().unwrap();
+        let mut state = read_profile(&self.path)?;
+        // The Basic and CSRF checks ran against an earlier snapshot. Refuse
+        // a second rotation authenticated with credentials already replaced.
+        ensure!(
+            admin_password::FIELDS.iter().all(|&field| state[field] == authenticated[field]),
+            "Invalid Current Credentials"
+        );
+        let (username, password) = change.replacement(&state)?;
+        let replacement = admin_password::verifier(username, password, salt);
+        admin_password::apply(&mut state, &replacement);
+        save(&self.path, &state).context("Could not save credentials")
     }
 
     pub fn change_clients(&self, change: paired_clients::Change<'_>) -> Result<paired_clients::ChangeResult> {

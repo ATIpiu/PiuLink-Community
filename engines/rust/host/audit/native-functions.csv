@@ -104,7 +104,7 @@ src/confighttp.cpp,1214,1229,managePiuLinkDeviceAccess,unreviewed
 src/confighttp.cpp,1231,1262,preparePiuLinkDisplay,unreviewed
 src/confighttp.cpp,1264,1280,getPiuLinkState,unreviewed
 src/confighttp.cpp,1282,1295,getLogs,headers and text replayed with paired history restart verified; legacy log path intentionally excluded (audit/admin-logs)
-src/confighttp.cpp,1314,1376,savePassword,unreviewed
+src/confighttp.cpp,1314,1376,savePassword,standalone Windows profile Rust replay and HTTPS test (installed vault synchronization deferred)
 src/confighttp.cpp,1392,1427,savePin,unreviewed
 src/confighttp.cpp,1436,1451,resetDisplayDevicePersistence,unreviewed
 src/confighttp.cpp,1460,1474,restart,unreviewed
@@ -205,9 +205,9 @@ src/file_handler.cpp,26,33,make_directory,unreviewed
 src/file_handler.cpp,35,43,read_file,unreviewed
 src/file_handler.cpp,45,55,write_file,unreviewed
 src/httpcommon.cpp,46,67,init,unreviewed
-src/httpcommon.cpp,69,94,save_user_creds,unreviewed
+src/httpcommon.cpp,69,94,save_user_creds,standalone authenticated verifier persistence replayed (managed vault write and original provisioning deferred)
 src/httpcommon.cpp,96,112,user_creds_exist,unreviewed
-src/httpcommon.cpp,114,126,reload_user_creds,unreviewed
+src/httpcommon.cpp,114,126,reload_user_creds,standalone per-request profile verifier readback and restart tested
 src/httpcommon.cpp,128,177,create_creds,unreviewed
 src/httpcommon.cpp,179,213,download_file,unreviewed
 src/httpcommon.cpp,215,220,url_escape,unreviewed

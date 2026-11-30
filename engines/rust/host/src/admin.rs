@@ -1,4 +1,4 @@
-use crate::{app_catalog::changes::Change, identity::certificate, listener::HostAddress, paired_clients, Host};
+use crate::{admin_password, app_catalog::changes::Change, identity::certificate, listener::HostAddress, paired_clients, Host};
 use anyhow::{ensure, Context, Result};
 use base64ct::{Base64, Encoding};
 use rustls::{ServerConnection, StreamOwned};
@@ -11,7 +11,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 #[path = "admin_csrf.rs"]
@@ -174,26 +173,7 @@ fn authenticated(header: &str, state: &Value) -> bool {
     else {
         return false;
     };
-    let (Some(name), Some(salt), Some(hash)) = (
-        state["username"].as_str(),
-        state["salt"].as_str(),
-        state["password"].as_str(),
-    ) else {
-        return false;
-    };
-    if name.is_empty() || pass.is_empty() || salt.is_empty() || !name.eq_ignore_ascii_case(user) {
-        return false;
-    }
-    let Ok(expected) = digest(hash) else {
-        return false;
-    };
-    // Sunshine's stored Hex<SHA256> uses reverse byte order.
-    let mut computed = Sha256::new()
-        .chain_update(pass.as_bytes())
-        .chain_update(salt.as_bytes())
-        .finalize();
-    computed.reverse();
-    bool::from(computed.as_slice().ct_eq(&expected))
+    admin_password::matches(state, user, pass)
 }
 
 const LIMIT: usize = 12288;
@@ -207,8 +187,10 @@ fn read_body<R: BufRead>(
     input: &mut R,
     length: Option<&str>,
     encoding: Option<&str>,
-) -> Result<Vec<u8>> {
-    read_body_limited(input, length, encoding, LIMIT)
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut body = Zeroizing::new(Vec::with_capacity(LIMIT));
+    transfer_body(input, length, encoding, LIMIT, &mut *body)?;
+    Ok(body)
 }
 
 fn read_body_limited<R: BufRead>(
@@ -298,6 +280,7 @@ fn handle<R: BufRead>(
     tokens: &csrf::Tokens,
     r: &mut R,
     restart: &mut bool,
+    allow_password_change: bool,
 ) -> Result<Response> {
     let mut data = Zeroizing::new(Vec::new());
     loop {
@@ -329,6 +312,9 @@ fn handle<R: BufRead>(
         // The bounded discard does not retain unauthorized payloads in memory.
         transfer_body(input, field("Content-Length")?, field("Transfer-Encoding")?, cover_limit, &mut io::sink())
     };
+    let change_password = req.method == Some("POST") && req.path == Some("/api/password");
+    let password_body = change_password
+        .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
     let save_app = req.method == Some("POST") && req.path == Some("/api/apps");
     let save_config = req.method == Some("POST") && req.path == Some("/api/config");
     let restart_route = req.method == Some("POST") && req.path == Some("/api/restart");
@@ -336,11 +322,11 @@ fn handle<R: BufRead>(
         matches!(*path, "/api/clients/update" | "/api/clients/unpair" | "/api/clients/unpair-all"));
     let clear_clients = client_change == Some("/api/clients/unpair-all");
     // Consume known, bounded management bodies before closing rejected connections.
-    let body = (save_app || save_config || restart_route || client_change.is_some()).then(|| -> Result<Vec<u8>> {
+    let body = (save_app || save_config || restart_route || client_change.is_some()).then(|| {
         let length = field("Content-Length")?;
         let encoding = field("Transfer-Encoding")?;
         if (clear_clients || restart_route) && length.is_none() && encoding.is_none() {
-            Ok(Vec::new())
+            Ok(Zeroizing::new(Vec::new()))
         } else {
             read_body(r, length, encoding)
         }
@@ -367,6 +353,28 @@ fn handle<R: BufRead>(
         }
         Ok(None)
     };
+    if let Some(body) = password_body {
+        if let Some(rejection) = mutation_rejection()? {
+            return Ok(rejection);
+        }
+        // The installed native UI and CLI share a Windows Credential Manager
+        // account. Until rotation coordinates both stores, keep it intact.
+        if !allow_password_change {
+            let value = json!({"status":false,"status_code":409,"error":"Managed credentials cannot be changed here"});
+            return Ok(Response(409, Body::Json { value, deny_frames: true }));
+        }
+        let result = (|| -> Result<()> {
+            admin_password::require_json(field("Content-Type")?)?;
+            let change = admin_password::Change::parse(&body?)?;
+            let salt = csrf::random_alphabet::<16>()?;
+            host.identity.change_password(&state, &change, std::str::from_utf8(&*salt)?)
+        })();
+        let (status, value) = match result {
+            Ok(()) => (200, json!({"status":true})),
+            Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
+        };
+        return Ok(Response(status, Body::Json { value, deny_frames: true }));
+    }
     if req.method == Some("GET") {
         let target = req.path.unwrap_or_default();
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -622,7 +630,7 @@ fn handle<R: BufRead>(
     Ok((200, json!({"status":true})).into())
 }
 
-pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
+pub fn start(host: Arc<Host>, listener: TcpListener, allow_password_change: bool) -> Result<()> {
     ensure!(
         listener.local_addr()?.ip() == std::net::Ipv4Addr::LOCALHOST,
         "management requires IPv4 loopback"
@@ -647,7 +655,7 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
                 socket.set_write_timeout(Some(Duration::from_secs(4)))?;
                 let connection = ServerConnection::new(tls)?;
                 let mut stream = StreamOwned::new(connection, socket);
-                let Response(code, response) = handle(&host, &tokens, &mut BufReader::new(&mut stream), &mut restart)
+                let Response(code, response) = handle(&host, &tokens, &mut BufReader::new(&mut stream), &mut restart, allow_password_change)
                     .unwrap_or_else(|_| (400, json!({"status": false})).into());
                 let reason = match code {
                     200 => "OK",
@@ -725,7 +733,7 @@ mod tests {
     #[test]
     fn accepts_chunked_dotnet_json_and_checks_body_limits() {
         assert_eq!(
-            read_body(&mut &b"2\r\n{}\r\n0\r\n\r\n"[..], None, Some("chunked")).unwrap(),
+            &*read_body(&mut &b"2\r\n{}\r\n0\r\n\r\n"[..], None, Some("chunked")).unwrap(),
             b"{}"
         );
         assert!(read_body(&mut &b""[..], Some("15000"), None).is_err());

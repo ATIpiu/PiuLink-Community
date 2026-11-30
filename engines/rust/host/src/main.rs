@@ -1,5 +1,6 @@
 mod admin;
 mod admin_browse;
+mod admin_password;
 mod app_catalog;
 mod app_lifecycle;
 mod app_process;
@@ -405,12 +406,10 @@ fn main() -> Result<()> {
         _ => None,
     };
     let installed = stop_event.is_some() || (args.len() == 2 && args[1] == "--installed");
+    let managed_profile = env::var_os("LOCALAPPDATA")
+        .map(|path| std::path::PathBuf::from(path).join("PiuLink").join("RustHost"));
     let (profile, port, name, standalone_bind, gated) = if installed {
-        let profile = std::path::PathBuf::from(
-            env::var_os("LOCALAPPDATA").context("missing Windows user profile")?,
-        )
-        .join("PiuLink")
-        .join("RustHost");
+        let profile = managed_profile.clone().context("missing Windows user profile")?;
         ensure!(
             profile.join("state.json").is_file()
                 && env::current_exe()?
@@ -511,7 +510,12 @@ fn main() -> Result<()> {
     });
     host.sessions.diagnostics().record(diagnostics::Event::ListenersReady);
     if let Some(management) = management {
-        admin::start(host.clone(), management)?;
+        // A managed profile also needs its vault credential when opened with
+        // the explicit development arguments.
+        let managed = installed || managed_profile
+            .and_then(|managed| managed.canonicalize().ok())
+            .is_some_and(|managed| profile.canonicalize().is_ok_and(|path| path == managed));
+        admin::start(host.clone(), management, !managed)?;
     }
     let admin = host.clone();
     thread::spawn(move || {

@@ -24,6 +24,7 @@ parser.add_argument("--check-lifecycle", action="store_true")
 parser.add_argument("--check-pairing-changes", action="store_true")
 parser.add_argument("--check-configuration", action="store_true")
 parser.add_argument("--check-csrf", action="store_true")
+parser.add_argument("--check-password", action="store_true")
 parser.add_argument("--check-readonly-management", action="store_true")
 parser.add_argument("--check-browse", action="store_true")
 parser.add_argument("--check-logs", action="store_true")
@@ -40,7 +41,8 @@ assert host.with_name("piulink-device-access.required").is_file()
 env = dict(os.environ, PIULINK_BIND_ADDRESS="127.0.0.1")
 with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
     profile = Path(tmp)
-    if args.check_readonly_management or args.check_browse or args.check_logs or args.check_cover_upload:
+    if any((args.check_readonly_management, args.check_browse, args.check_logs,
+            args.check_cover_upload, args.check_password)):
         env["LOCALAPPDATA"] = str(profile)
     (profile / "openssl.cnf").write_text("[req]\ndistinguished_name=dn\n[dn]\n")
     for name in ("host", "client", "held"):
@@ -58,8 +60,8 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
                       "named_devices": [{"name": "held", "uuid": "existing", "cert": held, "enabled": "false"}]}}
     path = profile / "state.json"
     path.write_text(json.dumps(state))
-    def launch():
-        return subprocess.Popen([host, profile, str(args.port), "PairingAudit"], env=env,
+    def launch(directory=profile):
+        return subprocess.Popen([host, directory, str(args.port), "PairingAudit"], env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def connection(client, port):
@@ -183,6 +185,9 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
         runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
     if args.check_cover_upload:
         script = Path(__file__).resolve().parents[1] / "cover-upload/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
+    if args.check_password:
+        script = Path(__file__).resolve().parents[1] / "admin-password/wire_test.py"
         runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
     if args.check_pairing_changes:
         script = Path(__file__).with_name("wire_test.py")
