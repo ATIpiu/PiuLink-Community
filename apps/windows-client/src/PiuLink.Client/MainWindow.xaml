@@ -406,6 +406,9 @@
       <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="为桌面操作优化鼠标" Tag="让鼠标更适合点击窗口和文字。需要连续转动视角的游戏可切换回游戏用的鼠标方式。">
         <CheckBox x:Name="DesktopMouseCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="为桌面操作优化鼠标"/>
       </HeaderedContentControl>
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="共享文本剪贴板" Tag="连接 Windows Host 后，在本机或远端复制的文本可以粘贴到另一端。">
+        <CheckBox x:Name="ShareClipboardCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="共享文本剪贴板"/>
+      </HeaderedContentControl>
       <TextBlock Text="手柄" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
       <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="允许多个手柄" Tag="多人同玩时，把多个手柄分别交给远端游戏识别。">
         <CheckBox x:Name="MultiControllerCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="允许多个手柄"/>

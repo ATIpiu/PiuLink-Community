@@ -166,6 +166,16 @@ public partial class MainWindow : Window
         _displayCompanion.MicrophoneInUse = DisplayRecoveryJournal.ProbeVirtualMicrophone;
         _displayCompanion.EnsureMicrophone = DisplayRecoveryJournal.EnsureSessionMicrophone;
         _displayCompanion.SessionDisplays = HandleSessionDisplaysAsync;
+        _displayCompanion.SessionClipboard = async (owner, sessionId, sequence, text, token) =>
+        {
+            var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+            if (credential == null || !await _sunshineApi.MatchesLiveSessionAsync(sessionId, owner,
+                    credential.Username, credential.Secret, token)) throw new UnauthorizedAccessException();
+            return await Dispatcher.InvokeAsync(() => DisplayRecoveryJournal.OwnsStream(owner, sessionId)
+                    ? DesktopClipboard.Exchange(new System.Windows.Interop.WindowInteropHelper(this).Handle, sequence, text)
+                    : throw new UnauthorizedAccessException(),
+                System.Windows.Threading.DispatcherPriority.Normal, token);
+        };
         if (DeviceAccessRequested())
         {
             _displayCompanion.DiscoverDeviceKey = (peer, local) => GetDeviceAccess().DiscoverKey(peer, local);

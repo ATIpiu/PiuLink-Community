@@ -27,7 +27,8 @@ public sealed record StreamProfile(
     bool ShowVirtualGamepad = false,
     string ColorRange = "auto",
     int GamepadDeadzonePercent = 7,
-    int DisplayScalePercent = 0)
+    int DisplayScalePercent = 0,
+    bool ShareClipboard = true)
 {
     private static readonly Regex ResolutionPattern = new(
         "^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}$",

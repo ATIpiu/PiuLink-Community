@@ -230,6 +230,41 @@ internal static class CompanionContractTests
             (await Request(physicalOnly, "POST", inputPath, Body("virtualMicrophoneUse"))).Body["active"]?.GetValue<bool>() != false || probes != 2)
             throw new Exception("Input status must be read only by the current paired stream.");
         Console.WriteLine("PASS paired stream input hints");
+        const string clipboardPath = "/v1/displays/clipboard";
+        uint revision = 42;
+        string? storedText = "initial private text";
+        int clipboardCalls = 0;
+        physicalOnly.SessionClipboard = (_, _, known, proposed, _) =>
+        {
+            clipboardCalls++;
+            if (known == revision && proposed is not null)
+            {
+                storedText = proposed;
+                return Task.FromResult<PiuLink.Desktop.DesktopClipboard.Snapshot?>(new(++revision, null, true));
+            }
+            return Task.FromResult<PiuLink.Desktop.DesktopClipboard.Snapshot?>(new(revision,
+                known is not null && known != revision ? storedText : null, false));
+        };
+        string ClipboardBody(uint? sequence = null, string? text = null, string? id = null) =>
+            System.Text.Json.JsonSerializer.Serialize(new { sessionId = id ?? session, sequence, text });
+        if ((await Request(physicalOnly, "POST", clipboardPath, ClipboardBody(), false)).Code != 403 ||
+            (await Request(physicalOnly, "POST", clipboardPath, ClipboardBody(id: Guid.NewGuid().ToString()))).Code != 403 ||
+            (await Request(physicalOnly, "POST", clipboardPath, ClipboardBody(text: "unconditional"))).Code != 400 ||
+            (await Request(physicalOnly, "POST", clipboardPath, ClipboardBody(42, "embedded\0nul"))).Code != 400 || clipboardCalls != 0)
+            throw new Exception("Clipboard must require paired TLS, a live session and a conditional write.");
+        var baseline = await Request(physicalOnly, "POST", clipboardPath, ClipboardBody());
+        if (baseline.Code != 200 || baseline.Body["sequence"]?.GetValue<uint>() != 42 || baseline.Body["text"] != null)
+            throw new Exception("Clipboard baseline must omit existing text.");
+        const string copy = "本机到远端 👋\r\n第二行";
+        var applied = await Request(physicalOnly, "POST", clipboardPath, ClipboardBody(42, copy));
+        var conflict = await Request(physicalOnly, "POST", clipboardPath, ClipboardBody(42, "stale"));
+        if (applied.Code != 200 || applied.Body["applied"]?.GetValue<bool>() != true || storedText != copy ||
+            conflict.Code != 200 || conflict.Body["applied"]?.GetValue<bool>() != false || conflict.Body["text"]?.GetValue<string>() != copy)
+            throw new Exception("Clipboard should exchange Unicode text without overwriting a newer copy.");
+        physicalOnly.OwnsActiveSession = (_, _, _) => Task.FromResult(false);
+        if ((await Request(physicalOnly, "POST", clipboardPath, ClipboardBody(43))).Code != 403)
+            throw new Exception("Closed streams must lose clipboard access.");
+        Console.WriteLine("PASS paired session clipboard baseline, Unicode exchange, stale write and teardown");
         var contract = new JsonObject {
             ["inventory"] = inventory.Body,
             ["selectionRequests"] = new JsonArray(requests.Select(x => JsonNode.Parse(x)).ToArray()),

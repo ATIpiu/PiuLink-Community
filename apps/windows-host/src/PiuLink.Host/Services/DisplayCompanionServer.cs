@@ -50,6 +50,7 @@ public sealed class DisplayCompanionServer : IDisposable
     internal sealed record SessionDisplayState(DisplayTopologyService.SessionOutput[] Outputs, int? VirtualCount,
         string CreateStatus, DisplayTopologyService.VirtualDesktopMode? VirtualDesktop = null, SunshineApiClient.VideoSize? EncodedVideo = null);
     internal Func<string, SessionDisplayCommand, CancellationToken, Task<SessionDisplayState>>? SessionDisplays { get; set; }
+    internal Func<string, string, uint?, string?, CancellationToken, Task<PiuLink.Desktop.DesktopClipboard.Snapshot?>>? SessionClipboard { get; set; }
     public Func<string, string, string, CancellationToken, Task<bool>>? UpdateLease { get; set; }
     internal Func<IPEndPoint, IPEndPoint, string?>? DiscoverDeviceKey { get; set; }
     internal Func<Stream, IPEndPoint, IPEndPoint, CancellationToken, Task>? AuthenticateDevice { get; set; }
@@ -312,6 +313,10 @@ public sealed class DisplayCompanionServer : IDisposable
                 await HandleInputStatusAsync(stream, headers, readTimeout.Token);
                 return;
             }
+            if (requestLine is "POST /v1/displays/clipboard HTTP/1.1" or "POST /v1/displays/clipboard HTTP/1.0") {
+                await HandleSessionClipboardAsync(stream, headers, readTimeout.Token, cancellationToken);
+                return;
+            }
             if (requestLine is "POST /v1/displays/session HTTP/1.1" or "POST /v1/displays/session HTTP/1.0") {
                 await HandleSessionDisplaysAsync(stream, headers, readTimeout.Token, cancellationToken);
                 return;
@@ -562,6 +567,48 @@ public sealed class DisplayCompanionServer : IDisposable
             await WriteResponseAsync(stream, 503, new { error = "output_unavailable" }, token);
         }
     }
+
+    private async Task HandleSessionClipboardAsync(Stream stream, Dictionary<string, string> headers,
+        CancellationToken readToken, CancellationToken token)
+    {
+        var clipboard = SessionClipboard;
+        if (clipboard == null) {
+            await WriteResponseAsync(stream, 404, new { error = "unsupported" }, token);
+            return;
+        }
+        const int maximum = PiuLink.Desktop.DesktopClipboard.MaximumStreamTextLength;
+        if (!TryReadContentLength(headers, 2, maximum * 6 + 256, out var length)) {
+            await WriteResponseAsync(stream, 400, new { error = "invalid_clipboard" }, token);
+            return;
+        }
+        var body = new byte[length];
+        await stream.ReadExactlyAsync(body, readToken);
+        try
+        {
+            using var json = JsonDocument.Parse(body);
+            var command = json.RootElement.Deserialize<ClipboardCommand>(ClipboardJson);
+            if (command == null || !Guid.TryParseExact(command.SessionId, "D", out _) ||
+                command.Text is { } text && (command.Sequence is null || text.Length > maximum || text.Contains('\0')))
+                throw new JsonException();
+
+            var owner = DisplayRequestContext.Owner.Value;
+            if (owner == null || !await OwnsActiveSession(owner, command.SessionId, token)) {
+                await WriteResponseAsync(stream, 403, new { error = "session_required" }, token);
+                return;
+            }
+            var result = await clipboard(owner, command.SessionId, command.Sequence, command.Text, token);
+            if (result == null) await WriteResponseAsync(stream, 409, new { error = "clipboard_busy" }, token);
+            else await WriteResponseAsync(stream, 200, result, token);
+        }
+        catch (JsonException) { await WriteResponseAsync(stream, 400, new { error = "invalid_clipboard" }, token); }
+        catch (UnauthorizedAccessException) { await WriteResponseAsync(stream, 403, new { error = "session_required" }, token); }
+        catch (Exception error) when (error is not OperationCanceledException) {
+            await WriteResponseAsync(stream, 503, new { error = "clipboard_unavailable" }, token);
+        }
+    }
+
+    private sealed record ClipboardCommand(string SessionId, uint? Sequence, string? Text);
+    private static readonly JsonSerializerOptions ClipboardJson = new(JsonSerializerDefaults.Web);
 
     private static async Task<string> ReadHttpLineAsync(Stream stream, CancellationToken token)
     {

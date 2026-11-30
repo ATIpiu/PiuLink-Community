@@ -325,6 +325,11 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
     let gate = host.gate.as_ref().context("device access is unavailable")?;
     if req.path == Some("/api/piulink/prepared") {
         let owner = digest(obj["owner"].as_str().context("missing owner")?)?;
+        if obj["action"] == "check-live-session" {
+            let id = get("requestId")?;
+            let active = host.sessions.with_live_capture(id, &owner, |_| Ok(())).is_ok();
+            return Ok((if active { 200 } else { 409 }, json!({"status":active})));
+        }
         if matches!(obj["action"].as_str(), Some("video-size" | "resize-video")) {
             let id = get("requestId")?;
             let number = |key: &str| -> Result<u32> {

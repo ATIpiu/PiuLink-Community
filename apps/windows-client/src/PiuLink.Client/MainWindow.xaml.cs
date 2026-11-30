@@ -119,7 +119,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             combo.SelectionChanged += StreamSetting_Changed;
         foreach (var check in new[] { GatherWindowsCheckBox, HdrCheckBox, DesktopMouseCheckBox, AutoBitrateCheckBox, ContentAdaptiveCheckBox, PerformanceOverlayCheckBox,
                      VsyncCheckBox, FramePacingCheckBox, MultiControllerCheckBox, PlayAudioOnHostCheckBox, MuteOnFocusLossCheckBox,
-                     BackgroundGamepadCheckBox, SwapGamepadFaceButtonsCheckBox, VirtualGamepadEnabledCheckBox, Yuv444CheckBox }) {
+                     BackgroundGamepadCheckBox, SwapGamepadFaceButtonsCheckBox, VirtualGamepadEnabledCheckBox, Yuv444CheckBox, ShareClipboardCheckBox }) {
             check.Checked += StreamSetting_Changed;
             check.Unchecked += StreamSetting_Changed;
         }
@@ -718,6 +718,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         using var launchCancellation = new CancellationTokenSource();
         _launchCancellation?.Cancel(); _launchCancellation = launchCancellation;
         var token = launchCancellation.Token;
+        using var clipboardCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        Task? clipboard = null;
         IStreamSession? launched = null;
         HostEndpoint? sessionEndpoint = null;
         bool scheduleReconnect = false;
@@ -784,6 +786,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 _activeEngineChannel = qtSession.Channel;
                 _lastEngineTelemetry = null;
                 _ = ReadEngineTelemetryAsync(qtSession.Channel, launchProfile.BitrateKbps, token);
+                if (profile.ShareClipboard)
+                    clipboard = SyncStreamClipboardAsync(endpoint, sessionId, clipboardCancellation.Token);
             }
             _activePrivacy = privacy;
             _activeStream = launched; _activeHost = host; _activeApp = appName;
@@ -850,6 +854,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (!_closed && _homeConnecting && exception is DeviceApprovalTimeoutException) HomeFeedback.Text = exception.Message;
         }
         finally {
+            clipboardCancellation.Cancel();
+            if (clipboard != null) await clipboard;
             if (_userRequestedDisconnect && launched != null)
             {
                 try
@@ -1000,6 +1006,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         SelectTag(ColorRangeCombo, profile.ColorRange);
         SelectTag(GamepadDeadzoneCombo, profile.GamepadDeadzonePercent.ToString());
         SelectTag(DisplayScaleCombo, profile.DisplayScalePercent.ToString());
+        ShareClipboardCheckBox.IsChecked = profile.ShareClipboard;
         } finally { _restoringProfile = false; }
         UpdateBitrateModeUi();
         UpdateCodecPolicyText();
@@ -1107,7 +1114,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         SwapGamepadFaceButtonsCheckBox.IsChecked == true, Yuv444CheckBox.IsChecked == true,
         GetSelectedTag(CaptureSystemKeysCombo), VirtualGamepadEnabledCheckBox.IsChecked == true,
         GetSelectedTag(ColorRangeCombo), int.Parse(GetSelectedTag(GamepadDeadzoneCombo)),
-        int.Parse(GetSelectedTag(DisplayScaleCombo)));
+        int.Parse(GetSelectedTag(DisplayScaleCombo)), ShareClipboardCheckBox.IsChecked == true);
 
     private async void StreamSetting_Changed(object sender, RoutedEventArgs e) {
         if (ReferenceEquals(sender, AutoBitrateCheckBox)) UpdateBitrateModeUi();

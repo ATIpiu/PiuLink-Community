@@ -165,6 +165,55 @@ public sealed class HostCompanionClient : IDisposable
             throw new IOException("Host 回读的虚拟屏分辨率与所选分辨率不一致。");
         return desktop;
     }
+
+    public async Task<ClipboardChannel> OpenClipboardAsync(HostEndpoint endpoint, string sessionId, CancellationToken token)
+    {
+        if (!Guid.TryParseExact(sessionId, "D", out _)) throw new ArgumentException("Invalid stream session ID.", nameof(sessionId));
+        var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
+        return new ClipboardChannel(paired ?? _http, paired is not null,
+            new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/clipboard").Uri, sessionId);
+    }
+
+    public sealed record ClipboardSnapshot(uint Sequence, string? Text, bool Applied);
+
+    public sealed class ClipboardChannel : IDisposable
+    {
+        private readonly HttpClient http;
+        private readonly bool ownsClient;
+        private readonly Uri endpoint;
+        private readonly string sessionId;
+        private const int MaximumText = 32 * 1024;
+
+        internal ClipboardChannel(HttpClient http, bool ownsClient, Uri endpoint, string sessionId)
+        {
+            this.http = http;
+            this.ownsClient = ownsClient;
+            this.endpoint = endpoint;
+            this.sessionId = sessionId;
+        }
+
+        public async Task<ClipboardSnapshot?> ExchangeAsync(uint? sequence, string? text, CancellationToken token)
+        {
+            if (text != null && (sequence == null || text.Length > MaximumText || text.Contains('\0')))
+                throw new ArgumentException("Invalid clipboard text or revision.", nameof(text));
+            using var request = new HttpRequestMessage(HttpMethod.Post, endpoint) {
+                Content = new StringContent(JsonSerializer.Serialize(new { sessionId, sequence, text }, Json), Encoding.UTF8, "application/json")
+            };
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            if (response.StatusCode == HttpStatusCode.Conflict) return null;
+            CheckResponse(response);
+            using var document = JsonDocument.Parse(await ReadBounded(response, MaximumText * 6 + 256, token));
+            if (!document.RootElement.TryGetProperty("sequence", out var received) || !received.TryGetUInt32(out _) ||
+                document.RootElement.Deserialize<ClipboardSnapshot>(Json) is not { } snapshot ||
+                snapshot.Text is { } value && (value.Length > MaximumText || value.Contains('\0')) ||
+                snapshot.Applied && (text == null || snapshot.Text != null))
+                throw new IOException("Host 剪贴板响应的格式无效。");
+            return snapshot;
+        }
+
+        public void Dispose() { if (ownsClient) http.Dispose(); }
+    }
+
     public async Task AbortAsync(HostEndpoint endpoint) {
         if (!Streaming.GameStreamHttpClient.PreparedRequests.TryRemove(endpoint.Host, out var id)) return;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));

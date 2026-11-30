@@ -190,6 +190,16 @@ public sealed class SunshineApiClient : IDisposable
 
     public sealed record VideoSize(int Width, int Height, int Fps = 0);
 
+    public async Task<bool> MatchesLiveSessionAsync(string sessionId, string owner, string username, string password, CancellationToken token)
+    {
+        using var request = CreateRequest(HttpMethod.Post, "api/piulink/prepared", username, password);
+        request.Content = JsonContent.Create(new { requestId = sessionId, owner, action = "check-live-session" });
+        using var response = await _httpClient.SendAsync(request, token);
+        if (!response.IsSuccessStatusCode) return false;
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        return json.RootElement.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.True;
+    }
+
     public async Task<VideoSize> LiveVideoModeAsync(string sessionId, string owner, string username, string password,
         VideoSize? desired, CancellationToken token)
     {

@@ -13,6 +13,11 @@ window without disconnecting. Relative mouse mode can release the pointer with `
 The Windows receiver was tested with its existing pairing in all three modes. Clicking the bar from
 exclusive and borderless full screen restored a decorated window while the original stream was active.
 
+**键盘与鼠标 → 共享文本剪贴板** enables normal copy and paste of newly copied Unicode text
+between the Windows client and an updated Windows Host. The choice is saved per Host for the next
+connection. Existing contents are left in place at connection time. The text channel closes with
+the paired stream and carries up to 32,768 UTF-16 code units per copy.
+
 ## Architecture
 
 - `PiuLink.Client` (WPF) owns profiles, display preparation, pairing UX and session lifecycle.
