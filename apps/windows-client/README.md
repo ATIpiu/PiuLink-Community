@@ -72,6 +72,13 @@ The Qt payload is written to `artifacts/windows-engine/PiuLink-Client-<version>-
 The Client MSI is written under
 `apps/windows-client/installers/PiuLink.Client.Setup/bin/x64/Release`.
 
+The Qt .35 receiver used an existing Windows pairing against an isolated Rust Host that omitted
+30 audio data datagrams. The Rust queue recovered all 30 and reported zero concealment. The
+receiver decoded both stereo markers. In the same session, the engine accepted a valid reordered
+bitrate command and reported the Host's 4,600 kbps acknowledgement. Duplicate-value and
+trailing-comma commands produced no acknowledgement. The Windows package contains the tested
+Qt receiver.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
