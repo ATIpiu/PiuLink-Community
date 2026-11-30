@@ -868,44 +868,44 @@ src/stat_trackers.cpp,10,12,one_digit_after_decimal,unreviewed
 src/stat_trackers.cpp,14,16,two_digits_after_decimal,unreviewed
 src/stat_trackers.h,26,37,collect_and_callback_on_interval,unreviewed
 src/stat_trackers.h,39,41,reset,unreviewed
-src/stream.cpp,91,93,payload,unreviewed
-src/stream.cpp,122,124,payload,unreviewed
-src/stream.cpp,146,148,payload,unreviewed
-src/stream.cpp,223,225,payload,unreviewed
-src/stream.cpp,237,239,round_to_pkcs7_padded,unreviewed
-src/stream.cpp,251,259,encode_audio,unreviewed
-src/stream.cpp,261,265,while_starting_do_nothing,unreviewed
-src/stream.cpp,269,273,bind,unreviewed
-src/stream.cpp,296,298,map,unreviewed
-src/stream.cpp,300,309,send,unreviewed
-src/stream.cpp,311,313,flush,unreviewed
-src/stream.cpp,427,475,encode_control,unreviewed
-src/stream.cpp,482,545,control_server_t::get_session,unreviewed
-src/stream.cpp,554,571,control_server_t::call,unreviewed
-src/stream.cpp,573,613,control_server_t::iterate,unreviewed
-src/stream.cpp,633,635,data,unreviewed
-src/stream.cpp,637,639,prefix,unreviewed
-src/stream.cpp,641,643,size,unreviewed
-src/stream.cpp,646,722,encode,unreviewed
-src/stream.cpp,732,768,concat_and_insert,unreviewed
-src/stream.cpp,770,785,replace,unreviewed
-src/stream.cpp,793,896,send_feedback_msg,unreviewed
-src/stream.cpp,898,925,send_hdr_mode,unreviewed
-src/stream.cpp,927,936,send_piulink_ack,unreviewed
-src/stream.cpp,938,1232,controlBroadcastThread,unreviewed
-src/stream.cpp,1234,1327,recvThread,unreviewed
-src/stream.cpp,1329,1679,videoBroadcastThread,unreviewed
-src/stream.cpp,1681,1784,audioBroadcastThread,unreviewed
-src/stream.cpp,1786,1851,start_broadcast,unreviewed
-src/stream.cpp,1853,1885,end_broadcast,unreviewed
-src/stream.cpp,1887,1938,recv_ping,unreviewed
-src/stream.cpp,1940,1960,videoThread,unreviewed
-src/stream.cpp,1962,1982,audioThread,unreviewed
-src/stream.cpp,1987,1989,state,unreviewed
-src/stream.cpp,1991,2000,stop,unreviewed
-src/stream.cpp,2002,2054,join,unreviewed
-src/stream.cpp,2056,2096,start,unreviewed
-src/stream.cpp,2098,2168,alloc,unreviewed
+src/stream.cpp,91,93,payload,verified (audit/stream-functions.md)
+src/stream.cpp,122,124,payload,verified (audit/stream-functions.md)
+src/stream.cpp,146,148,payload,verified (audit/stream-functions.md)
+src/stream.cpp,223,225,payload,verified (audit/stream-functions.md)
+src/stream.cpp,237,239,round_to_pkcs7_padded,partial (audit/stream-functions.md)
+src/stream.cpp,251,259,encode_audio,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,261,265,while_starting_do_nothing,partial (audit/stream-functions.md)
+src/stream.cpp,269,273,bind,partial (audit/stream-functions.md)
+src/stream.cpp,296,298,map,partial (audit/stream-functions.md)
+src/stream.cpp,300,309,send,partial (audit/stream-functions.md)
+src/stream.cpp,311,313,flush,partial (audit/stream-functions.md)
+src/stream.cpp,427,475,encode_control,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,482,545,control_server_t::get_session,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,554,571,control_server_t::call,partial (audit/stream-functions.md)
+src/stream.cpp,573,613,control_server_t::iterate,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,633,635,data,verified (audit/stream-functions.md)
+src/stream.cpp,637,639,prefix,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,641,643,size,verified (audit/stream-functions.md)
+src/stream.cpp,646,722,encode,partial (audit/stream-functions.md)
+src/stream.cpp,732,768,concat_and_insert,partial (audit/stream-functions.md)
+src/stream.cpp,770,785,replace,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,793,896,send_feedback_msg,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,898,925,send_hdr_mode,partial (audit/stream-functions.md)
+src/stream.cpp,927,936,send_piulink_ack,verified (audit/stream-functions.md)
+src/stream.cpp,938,1232,controlBroadcastThread,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,1234,1327,recvThread,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,1329,1679,videoBroadcastThread,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,1681,1784,audioBroadcastThread,partial (audit/stream-functions.md)
+src/stream.cpp,1786,1851,start_broadcast,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,1853,1885,end_broadcast,partial (audit/stream-functions.md)
+src/stream.cpp,1887,1938,recv_ping,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,1940,1960,videoThread,partial (audit/stream-functions.md)
+src/stream.cpp,1962,1982,audioThread,partial (audit/stream-functions.md)
+src/stream.cpp,1987,1989,state,partial (audit/stream-functions.md)
+src/stream.cpp,1991,2000,stop,partial (audit/stream-functions.md)
+src/stream.cpp,2002,2054,join,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,2056,2096,start,partial (audit/stream-functions.md)
+src/stream.cpp,2098,2168,alloc,partial (audit/stream-functions.md)
 src/sync.h,20,22,lock,unreviewed
 src/sync.h,25,27,sync_t,unreviewed
 src/sync.h,29,38,&operator=(sync_t &&other) noexcept,unreviewed
