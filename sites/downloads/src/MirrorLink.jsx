@@ -1,6 +1,6 @@
 import React, { useRef, useState } from "react";
 
-const official = "https://piulink.atipiu.org/updates/releases/";
+const official = "https://piulink.atipiu.org:8443/updates/releases/";
 
 export function MirrorLink({ file, children, ...props }) {
   const [message, setMessage] = useState("");

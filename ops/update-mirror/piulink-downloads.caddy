@@ -1,23 +1,11 @@
-https://piulink.atipiu.org {
-	handle_path /updates/* {
-		root * /srv/piulink-downloads/public
-		@catalog path /channels.json
-		header @catalog Cache-Control "no-cache"
-		@versioned path /maps/* /releases/*
-		header @versioned Cache-Control "public, max-age=86400, immutable"
-		@installer path /releases/*
-		header @installer Content-Disposition attachment
-		header Access-Control-Allow-Origin "*"
-		file_server
-	}
-	handle {
-		encode zstd gzip
-		root * /srv/piulink-website/current
-		file_server
-	}
-	header {
-		Strict-Transport-Security "max-age=31536000"
-		X-Content-Type-Options nosniff
-		-Server
-	}
+handle_path /updates/* {
+	root * /srv/piulink-downloads/public
+	@catalog path /channels.json
+	header @catalog Cache-Control "no-cache"
+	@versioned path /maps/* /releases/*
+	header @versioned Cache-Control "public, max-age=86400, immutable"
+	@installer path /releases/*
+	header @installer Content-Disposition attachment
+	header Access-Control-Allow-Origin "*"
+	file_server
 }

@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const official = "https://piulink.atipiu.org/updates/"
+const official = "https://piulink.atipiu.org:8443/updates/"
 const raw = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/"
 const release = "https://github.com/ATIpiu/PiuLink-Community/releases/download/"
 const maxSize = 1 << 30
@@ -33,7 +33,7 @@ var hashRE = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var httpClient = &http.Client{Timeout: 10 * time.Minute, Transport: downloadTransport(), CheckRedirect: func(r *http.Request, via []*http.Request) error {
 	h := r.URL.Hostname()
 	origin := via[0].URL.Hostname()
-	official := origin == "piulink.atipiu.org" && r.URL.Host == "piulink.atipiu.org"
+	official := origin == "piulink.atipiu.org" && r.URL.Host == "piulink.atipiu.org:8443"
 	github := origin != "piulink.atipiu.org" && (h == "github.com" || strings.HasSuffix(h, ".githubusercontent.com"))
 	if len(via) > 6 || r.URL.Scheme != "https" || (!official && !github) {
 		return errors.New("unexpected release redirect")

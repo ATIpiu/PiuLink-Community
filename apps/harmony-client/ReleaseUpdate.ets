@@ -5,7 +5,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { zlib } from '@kit.BasicServicesKit';
 
-const official = 'https://piulink.atipiu.org/updates/';
+const official = 'https://piulink.atipiu.org:8443/updates/';
 const raw = 'https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/';
 const assets = 'https://github.com/ATIpiu/PiuLink-Community/releases/download/';
 const maxBlock = 256 * 1024;
