@@ -38,8 +38,11 @@ internal static class PairedDisplaySecurity
         return PairedDeviceTrust.Read(state.RootElement.GetProperty("root"));
     }
 
-    public static List<string> PairingIds(string fingerprint) =>
-        ReadTrustedDevices().GetValueOrDefault(fingerprint) ?? [];
+    public static List<string> PairingIds(string fingerprint)
+    {
+        using var state = JsonDocument.Parse(File.ReadAllText(StateFile));
+        return PairedDeviceTrust.ReadIdsForRemoval(state.RootElement.GetProperty("root"), fingerprint);
+    }
 
     public static HashSet<string>? ReadPairedFingerprints()
     {

@@ -30,6 +30,7 @@ for filename, contents in {
     "types.inc": excerpt(nv, "struct named_cert_t {", "// uniqueID, session"),
     "load.inc": excerpt(nv, 'auto root = tree.get_child("root");\n    client_t client;', "// Empty certificate chain"),
     "list.inc": excerpt(nv, "nlohmann::json get_all_clients() {", "void applist("),
+    "changes.inc": excerpt(nv, "  void erase_all_clients() {", "  bool is_client_enabled("),
     "response.inc": excerpt(admin, "const nlohmann::json named_certs = nvhttp::get_all_clients();", "send_response(response, output_tree);"),
 }.items():
     (work / filename).write_text(contents, encoding="utf8")
@@ -37,7 +38,9 @@ run(args.cxx.resolve(), "-std=c++20", "-O1", "-static", "-I", args.json_include.
     "-iquote", work, audit / "original.cpp", "-o", "original.exe")
 
 # Use the exact Cargo-resolved crates and the production Rust functions.
-manifest = (host / "Cargo.toml").read_text().replace('default-run = "piulink-stream-host"', 'default-run = "pairing-audit"')
+manifest = (host / "Cargo.toml").read_text().split("[[example]]", 1)[0]
+manifest = manifest.replace('default-run = "piulink-stream-host"', 'default-run = "pairing-audit"')
+manifest = manifest.replace('path = ".."', 'path = ' + json.dumps(host.parent.as_posix()))
 (work / "Cargo.toml").write_text(manifest + '\n[workspace]\n[[bin]]\nname="pairing-audit"\npath="src/main.rs"\n')
 shutil.copy(host / "Cargo.lock", work)
 (work / "src").mkdir()
@@ -62,9 +65,12 @@ for number in range(3):
 def device(index, **fields):
     return {"uuid": f"named-{index}", "name": f"设备 {index}", "cert": certs[index], **fields}
 
-def fixture(name, root):
+def fixture(name, root, changes=None):
     path = work / (name + ".json")
-    path.write_text(json.dumps({"root": {"uniqueid": "qa", **root}}), encoding="utf8")
+    doc = {"root": {"uniqueid": "qa", **root}}
+    if changes is not None:
+        doc["changes"] = changes
+    path.write_text(json.dumps(doc), encoding="utf8")
     return path
 
 cases = {"empty": {}, "boost-empty": {"devices": "", "named_devices": ""},
@@ -75,6 +81,19 @@ cases = {"empty": {}, "boost-empty": {"devices": "", "named_devices": ""},
 for idx, value in enumerate((True, False, "true", "false", 1, 0, "1", "0")):
     cases[f"enabled-{idx}"] = {"named_devices": [device(0, enabled=value)]}
 rows = [{"name": name, "args": [str(fixture(name, root))]} for name, root in cases.items()]
+operations = {
+    "disable": [["enable", "named-0", False]],
+    "enable-again": [["enable", "named-0", False], ["enable", "named-0", True]],
+    "delete-first": [["remove", "named-2"]],
+    "delete-last": [["remove", "named-1"]],
+    "retry-delete": [["remove", "named-0"], ["remove", "named-0"]],
+    "invalid-exact-id": [["enable", "NAMED-0", False], ["remove", "missing"]],
+    "erase-all": [["clear"], ["clear"]],
+    "post-clear": [["clear"], ["enable", "named-2", True], ["remove", "named-0"]],
+    "edit-then-delete": [["enable", "named-1", False], ["remove", "named-1"], ["enable", "named-0", True]],
+}
+for name, changes in operations.items():
+    rows.append({"name": name, "args": [str(fixture(name, cases["named"], changes))]})
 for exe in ("original.exe", "candidate.exe"):
     output = run(work / exe, work / "mixed.json", capture_output=True).stdout
     rows_out = json.loads(output)["named_certs"]

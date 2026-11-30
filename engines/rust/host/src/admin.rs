@@ -1,4 +1,4 @@
-use crate::{app_catalog::changes::Change, identity::certificate, Host};
+use crate::{app_catalog::changes::Change, identity::certificate, paired_clients, Host};
 use anyhow::{ensure, Context, Result};
 use base64ct::{Base64, Encoding};
 use rustls::{ServerConnection, StreamOwned};
@@ -234,6 +234,29 @@ fn read_body<R: BufRead>(
         ensure!(line(input, 2)? == b"\r\n", "invalid chunk");
     }
 }
+
+fn change_clients(host: &Host, change: paired_clients::Change<'_>) -> Result<Value> {
+    let gate = host.gate.as_ref().context("device access is unavailable")?;
+    // Serialize revocation with launch's owner check and session registration.
+    let mut grants = gate.0.lock().unwrap();
+    let clear = matches!(change, paired_clients::Change::Clear);
+    let result = host.identity.change_clients(change)?;
+    if clear || !result.revoked.is_empty() {
+        let digests: Vec<[u8; 32]> = result.revoked.iter()
+            .map(|cert| Sha256::digest(cert.as_ref()).into())
+            .collect();
+        let revoked = |owner: &[u8; 32]| clear || digests.contains(owner);
+        if grants.permit.as_ref().is_some_and(|p| revoked(&p.owner)) {
+            grants.permit = None;
+        }
+        if grants.display.as_ref().is_some_and(|lease| revoked(&lease.owner)) {
+            grants.display = None;
+        }
+        host.sessions.stop_clients(|owner| clear || result.revoked.iter().any(|cert| cert.as_ref() == owner));
+    }
+    Ok(json!({"status":result.found}))
+}
+
 fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
     let mut data = Zeroizing::new(Vec::new());
     loop {
@@ -259,9 +282,19 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             .map(str::trim))
     };
     let save_app = req.method == Some("POST") && req.path == Some("/api/apps");
-    // Consume a bounded save request before closing its connection, including rejections.
-    let save_body = save_app
-        .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
+    let client_change = req.path.filter(|path| req.method == Some("POST") &&
+        matches!(*path, "/api/clients/update" | "/api/clients/unpair" | "/api/clients/unpair-all"));
+    let clear_clients = client_change == Some("/api/clients/unpair-all");
+    // Consume known, bounded management bodies before closing rejected connections.
+    let body = (save_app || client_change.is_some()).then(|| -> Result<Vec<u8>> {
+        let length = field("Content-Length")?;
+        let encoding = field("Transfer-Encoding")?;
+        if clear_clients && length.is_none() && encoding.is_none() {
+            Ok(Vec::new())
+        } else {
+            read_body(r, length, encoding)
+        }
+    });
     let state = host.identity.state()?;
     if !authenticated(field("Authorization")?.unwrap_or(""), &state) {
         return Ok((401, json!({"status":false})));
@@ -299,7 +332,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
         .filter(|_| req.method == Some("DELETE"))
         .and_then(|path| path.strip_prefix("/api/apps/"))
         .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()));
-    if close_app || save_app || delete_app.is_some() {
+    if close_app || save_app || delete_app.is_some() || client_change.is_some() {
         if close_app {
             let length = field("Content-Length")?;
             let encoding = field("Transfer-Encoding")?;
@@ -322,6 +355,10 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             } else { (409, json!({"status":false})) });
         }
         let result = (|| -> Result<Value> {
+            if clear_clients {
+                body.context("missing pairing request")??;
+                return change_clients(host, paired_clients::Change::Clear);
+            }
             if let Some(index) = delete_app {
                 let index = index.parse::<i32>().context("invalid application index")? as usize;
                 host.catalog.change(Change::Delete(index))?;
@@ -333,9 +370,27 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
                         .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")),
                     "expected application/json"
                 );
-                let body = save_body.context("missing application request")??;
-                host.catalog.change(Change::Save(serde_json::from_slice(&body)?))?;
-                Ok(json!({"status":true}))
+                let data: Value = serde_json::from_slice(&body.context("missing JSON request")??)?;
+                if let Some(path) = client_change {
+                    ensure!(data.is_object(), "expected a pairing request");
+                    let uuid = match data.get("uuid") {
+                        Some(value) => value.as_str().context("invalid pairing UUID")?,
+                        None => "",
+                    };
+                    let change = if path == "/api/clients/update" {
+                        let enable = match data.get("enabled") {
+                            Some(value) => value.as_bool().context("invalid enabled setting")?,
+                            None => true,
+                        };
+                        paired_clients::Change::Enable(uuid, enable)
+                    } else {
+                        paired_clients::Change::Remove(uuid)
+                    };
+                    change_clients(host, change)
+                } else {
+                    host.catalog.change(Change::Save(data))?;
+                    Ok(json!({"status":true}))
+                }
             }
         })();
         return Ok(match result {

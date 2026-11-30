@@ -21,6 +21,7 @@ parser.add_argument("--openssl", required=True, type=Path)
 parser.add_argument("--port", required=True, type=int)
 parser.add_argument("--check-catalog", action="store_true")
 parser.add_argument("--check-lifecycle", action="store_true")
+parser.add_argument("--check-pairing-changes", action="store_true")
 args = parser.parse_args()
 if args.check_catalog or args.check_lifecycle:
     # A launch binds the media sockets even when the test only requests negotiation.
@@ -52,11 +53,14 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
         return subprocess.Popen([host, profile, str(args.port), "PairingAudit"], env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def request(client, port, route, headers, body=None, method=None):
+    def connection(client, port):
         tls = ssl.create_default_context(cafile=str(profile / "host.pem"))
         if client:
             tls.load_cert_chain(profile / (client + ".pem"), profile / (client + "-key.pem"))
-        conn = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=3)
+        return http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=3)
+
+    def request(client, port, route, headers, body=None, method=None):
+        conn = connection(client, port)
         try:
             conn.request(method or ("POST" if body is not None else "GET"), route, body=body, headers=headers)
             resp = conn.getresponse()
@@ -150,4 +154,7 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
             proc.wait(timeout=10)
     path.write_bytes(saved)
     verify(imported_id)
+    if args.check_pairing_changes:
+        script = Path(__file__).with_name("wire_test.py")
+        runpy.run_path(str(script))["check"](profile, args.port, request, connection, launch, header, imported_id)
     print("Legacy import, authenticated list, paired TLS, restart, failed import and recovery passed.")

@@ -18,7 +18,7 @@ use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
 pub use crate::paired_clients::certificate;
-use crate::paired_clients::{enabled, migrate_legacy};
+use crate::paired_clients::{self, enabled, migrate_legacy};
 
 pub struct Identity {
     pub public_pem: Vec<u8>,
@@ -127,6 +127,20 @@ impl Identity {
         let _writer = self.writer.lock().unwrap();
         read_profile(&self.path)
     }
+    pub fn authorized(&self, owner: &[u8]) -> Result<bool> {
+        paired_clients::authorized(&self.state()?, owner)
+    }
+
+    pub fn change_clients(&self, change: paired_clients::Change<'_>) -> Result<paired_clients::ChangeResult> {
+        let _writer = self.writer.lock().unwrap();
+        let mut state = read_profile(&self.path)?;
+        let result = paired_clients::change(&mut state, change)?;
+        if result.found {
+            save(&self.path, &state)?;
+        }
+        Ok(result)
+    }
+
     pub fn tls(&self) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
         let state = self.state()?;
         let mut trusted = Vec::new();

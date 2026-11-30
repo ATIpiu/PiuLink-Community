@@ -1213,6 +1213,14 @@ pub fn stream(
             .timer
             .wait_until(Instant::now() + Duration::from_millis(1))?;
     }
+    if let Some(id) = peer_id.filter(|_| stop.load(Ordering::Acquire)) {
+        // GameStream's graceful termination reason is big endian inside the control record.
+        let reason = 0x80030023_u32.to_be_bytes();
+        if let Err(error) = rates.send(0x0109, &reason, enet.peer_mut(id), key) {
+            eprintln!("Control termination could not be sent: {error}");
+        }
+        enet.flush();
+    }
     Ok(())
 }
 

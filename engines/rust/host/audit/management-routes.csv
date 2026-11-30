@@ -5,9 +5,9 @@ POST,/api/apps,app-catalog changes replay and authenticated profile test
 DELETE,/api/apps/([0-9]+),app-catalog changes replay and authenticated profile test
 POST,/api/apps/close,Windows native management close; browser token parity open
 GET,/api/clients/list,paired-clients replay and Windows profile test
-POST,/api/clients/unpair,absent
-POST,/api/clients/unpair-all,absent
-POST,/api/clients/update,absent
+POST,/api/clients/unpair,paired-clients changes replay and Windows profile test
+POST,/api/clients/unpair-all,paired-clients changes replay and Windows profile test
+POST,/api/clients/update,paired-clients changes replay and Windows profile test
 GET,/api/config,present; equivalence open
 POST,/api/config,absent
 GET,/api/configLocale,absent

@@ -286,6 +286,16 @@ impl Sessions {
         }
         true
     }
+    pub fn stop_clients(&self, revoked: impl Fn(&[u8]) -> bool) {
+        let registry = self.registry.lock().unwrap();
+        if let Some(app) = registry.application.as_ref().filter(|app| revoked(&app.owner)) {
+            app.stop.store(true, Ordering::Release);
+        }
+        if let Some(active) = registry.active.as_ref().filter(|active| revoked(&active.owner)) {
+            active.stop.store(true, Ordering::Release);
+        }
+    }
+
     pub fn close_retained(&self) -> bool {
         let app = {
             let state = self.registry.lock().unwrap();

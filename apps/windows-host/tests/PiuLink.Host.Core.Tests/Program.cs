@@ -178,6 +178,8 @@ static Task TestPairedDeviceTrust()
         var disabled = new { uuid = "other", cert = pem, enabled = value };
         AssertEqual(0, PairedDeviceTrust.Read(Profile(defaultDevice, disabled)).Count);
         AssertEqual(0, PairedDeviceTrust.Read(Profile(disabled, defaultDevice)).Count);
+        AssertEqual("other", PairedDeviceTrust.ReadIdsForRemoval(Profile(disabled), fingerprint).Single());
+        AssertEqual("original,other", string.Join(",", PairedDeviceTrust.ReadIdsForRemoval(Profile(disabled, defaultDevice), fingerprint)));
     }
     return Task.CompletedTask;
 }

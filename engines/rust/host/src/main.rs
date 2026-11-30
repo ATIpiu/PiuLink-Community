@@ -168,7 +168,10 @@ impl Host {
                 "duplicate parameter"
             );
         }
-        let authenticated = owner.is_some();
+        let authenticated = match owner {
+            Some(owner) => self.identity.authorized(owner)?,
+            None => false,
+        };
         let (code, body) = match path {
             "/serverinfo" => (
                 200,
@@ -215,6 +218,7 @@ impl Host {
                 let client = owner.context("unpaired launch")?;
                 let resume = path == "/resume";
                 let start = |output| {
+                    ensure!(self.identity.authorized(client)?, "pairing revoked");
                     let settings = self.catalog.video_settings()?;
                     let encoder = codec::select(&settings).context("no working Windows video encoder")?;
                     if resume {
