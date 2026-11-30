@@ -334,6 +334,8 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<Resp
                 )
             }
             Some("/api/config") => (200, host.catalog.configuration()?),
+            Some("/api/configLocale") => (200, json!({"status":true,"locale":host.catalog.locale})),
+            Some("/api/vigembus/status") => (200, crate::vigembus_status::status()),
             Some("/api/apps") => match host.catalog.management() {
                 Ok(value) => (200, value),
                 Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),

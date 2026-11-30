@@ -157,6 +157,19 @@ pub fn enabled(config: &str, key: &str) -> bool {
     })
 }
 
+pub fn locale(config: &str) -> String {
+    const LOCALES: &[&str] = &[
+        "bg", "cs", "de", "en", "en_GB", "en_US", "es", "fr", "hu", "it", "ja", "ko", "pl", "pt",
+        "pt_BR", "ru", "sv", "tr", "uk", "vi", "zh", "zh_TW",
+    ];
+    // The original restricted option tests the untrimmed value before
+    // accepting a locale. In particular, "zh # comment" falls back to "en".
+    entries(config)
+        .find_map(|(key, value)| (key == "locale").then_some(value))
+        .filter(|value| LOCALES.contains(&value.as_str()))
+        .unwrap_or_else(|| "en".into())
+}
+
 #[derive(Default)]
 pub struct VideoSettings {
     pub capture: Option<String>,

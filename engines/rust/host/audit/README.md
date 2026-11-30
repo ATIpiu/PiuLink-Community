@@ -13,7 +13,7 @@
 | 固定主仓库文件、依赖引用及补丁新增文件 | 533 | 逐路径见 [source-files.csv](source-files.csv)。子模块引用不展开计入此数。 |
 | 共用和 Windows C/C++ 源码、头文件和工具 | 100 个文件 | 解析到 1,250 个函数定义，位置见 [native-functions.csv](native-functions.csv)。宏展开、声明、条件编译分支及依赖内部代码仍需人工核对。 |
 | Windows HLSL 着色器 | 34 个文件 | 与上述 100 个文件合计 39,050 个物理行，含空行和注释。着色器行为需单独验证。 |
-| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 15 个在 Rust 有入口，10 个缺少对应处理器。配置读写与工作进程重启见 [配置验收](engine-config/README.md)，封面读取见 [应用封面验收](app-cover/README.md)。 |
+| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 17 个在 Rust 有入口，8 个缺少对应处理器。配置读写与工作进程重启见 [配置验收](engine-config/README.md)，应用封面及只读状态见 [应用封面验收](app-cover/README.md) 和 [只读管理验收](admin-readonly/README.md)。 |
 
 ## 已知功能差距
 
