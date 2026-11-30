@@ -215,6 +215,12 @@ exclude display preparation in the WPF client. A controlled whole-frame
 loss trial reduced the encoder from 4,668 to 2,334 kbps and recovered to
 60.10 FPS after delivery resumed.
 
+The Windows launcher waits concurrently for the engine's control pipe
+and child-process exit. A failed engine now reports its exit code as soon
+as it exits. The regression helper exited after a 650 ms delay and the
+launcher reported it in 701 ms. The helper also exercised a connected
+pipe and cancellation while waiting for a missing pipe.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

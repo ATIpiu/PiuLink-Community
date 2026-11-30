@@ -99,19 +99,34 @@ public sealed class MoonlightQtCommandService
             var process = StartInteractiveProcess(arguments, channel.PipeName, profile, endpoint, codecPolicy,
                 GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""));
             session = new MoonlightQtStreamSession(process, channel);
-            // Give process startup failures a chance to surface before WPF
-            // reports the native stream window as launched.
-            await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
-            if (process.HasExited)
+            using var startupWaitCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var pipeWait = channel.WaitForConnectionAsync(TimeSpan.FromSeconds(10), startupWaitCancellation.Token);
+            var processExit = session.WaitForExitAsync(startupWaitCancellation.Token);
+            try
             {
-                await session.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-                throw new IOException($"PiuLink exited before opening the stream window ({session.ExitCode}).");
+                var completed = await Task.WhenAny(pipeWait, processExit).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (completed == processExit)
+                {
+                    await processExit.ConfigureAwait(false);
+                    throw new IOException($"PiuLink exited before opening the stream window ({session.ExitCode}).");
+                }
+
+                await pipeWait.ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (processExit.IsCompletedSuccessfully)
+                {
+                    await processExit.ConfigureAwait(false);
+                    throw new IOException($"PiuLink exited before opening the stream window ({session.ExitCode}).");
+                }
+            }
+            finally
+            {
+                startupWaitCancellation.Cancel();
+                await Task.WhenAll(pipeWait, processExit)
+                    .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
 
-            // The integrated Qt engine opens this pipe after its streaming
-            // session starts. WPF uses it for actual stats and adaptive bitrate,
-            // rather than presenting stale settings as if they were live.
-            await channel.WaitForConnectionAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
             return session;
         }
         catch
