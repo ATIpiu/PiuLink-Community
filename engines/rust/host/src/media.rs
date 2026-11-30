@@ -1001,7 +1001,7 @@ pub fn stream(
 ) -> Result<()> {
     video.set_nonblocking(true)?;
     let mut enet = Host::new(
-        ControlSocket::new(&control, client_ip),
+        ControlSocket::new(&control, client),
         HostSettings {
             peer_limit: 2,
             ..Default::default()

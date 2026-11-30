@@ -13,7 +13,7 @@
 | 固定主仓库文件、依赖引用及补丁新增文件 | 533 | 逐路径见 [source-files.csv](source-files.csv)。子模块引用不展开计入此数。 |
 | 共用和 Windows C/C++ 源码、头文件和工具 | 100 个文件 | 解析到 1,250 个函数定义，位置见 [native-functions.csv](native-functions.csv)。宏展开、声明、条件编译分支及依赖内部代码仍需人工核对。 |
 | Windows HLSL 着色器 | 34 个文件 | 与上述 100 个文件合计 39,050 个物理行，含空行和注释。着色器行为需单独验证。 |
-| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 17 个在 Rust 有入口，8 个缺少对应处理器。配置读写与工作进程重启见 [配置验收](engine-config/README.md)，应用封面及只读状态见 [应用封面验收](app-cover/README.md) 和 [只读管理验收](admin-readonly/README.md)。 |
+| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 13 个有通过记录，4 个有入口但完整等价验收仍待补齐，8 个缺处理器。配置读写与工作进程重启见 [配置验收](engine-config/README.md)，应用封面及只读状态见 [应用封面验收](app-cover/README.md) 和 [只读管理验收](admin-readonly/README.md)。 |
 
 ## 已知功能差距
 
@@ -50,6 +50,7 @@
 | Windows 视频分批发送和等待时间 | 28/28，与原 .21 DLL 比对 | [pacing](pacing/README.md) |
 | Windows 音视频 UDP 优先级 | 42/42，覆盖 IPv4 映射地址、协商关闭、注册、系统拒绝和清理。真实 LAN 验证 qWAVE 注册与移除，原配对 Windows 实播验证回环失败后的继续发送。 | [traffic-qos](traffic-qos/README.md) |
 | Windows ENet 控制通道优先级 | 161/161，覆盖连接确认与无回复退回普通 UDP。实际 ENet 丢弃三次握手回复后恢复，原配对 Windows 实播三次。 | [control-qos](control-qos/README.md) |
+| Windows 双栈监听和会话端点 | 46/46，覆盖默认监听、显式地址、IPv4 映射和 IPv6 作用域。真实套接字验证同端口 HTTP、配对 HTTPS、RTSP 和三路 UDP 的源端点。 | [dual-stack](dual-stack/README.md) |
 | RTSP ANNOUNCE、视频带宽预留和音频质量 | 96/96，覆盖 2、6、8 声道，与原 .21 DLL 和音频码率表比对 | [announce](announce/README.md) |
 | 整数和分数刷新率（含 59.94 Hz） | 70/70，与原视频接口和编解码库比对 | [frame-rate](frame-rate/README.md) |
 

@@ -1,22 +1,25 @@
-use crate::traffic_qos::{Flow, Traffic};
+use crate::{
+    listener::HostAddress,
+    traffic_qos::{Flow, Traffic},
+};
 use rusty_enet::{PacketReceived, Socket, SocketOptions, MTU_MAX};
 use std::{
     io,
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{SocketAddr, UdpSocket},
 };
 mod qos;
 use qos::{Decision, Handshake};
 
 pub(super) struct ControlSocket<'a> {
     socket: &'a UdpSocket,
-    client: IpAddr,
+    client: HostAddress,
     candidate: Option<SocketAddr>,
     handshake: Handshake,
     flow: Option<Flow<'a>>,
 }
 
 impl<'a> ControlSocket<'a> {
-    pub(super) fn new(socket: &'a UdpSocket, client: IpAddr) -> Self {
+    pub(super) fn new(socket: &'a UdpSocket, client: HostAddress) -> Self {
         Self {
             socket,
             client,
@@ -57,7 +60,7 @@ impl Socket for ControlSocket<'_> {
     }
 
     fn send(&mut self, peer: SocketAddr, packet: &[u8]) -> io::Result<usize> {
-        let verify = peer.ip() == self.client
+        let verify = HostAddress::from(peer) == self.client
             && self.candidate.is_none_or(|address| address == peer)
             && verification(packet);
         if verify {
@@ -145,7 +148,8 @@ mod tests {
                 ..Default::default()
             }
         };
-        let mut server = Host::new(ControlSocket::new(&socket, address.ip()), settings()).unwrap();
+        let mut server =
+            Host::new(ControlSocket::new(&socket, address.into()), settings()).unwrap();
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut client = Host::new(DropVerification(udp, 0), settings()).unwrap();
         client.connect(address, 1, 123).unwrap();
