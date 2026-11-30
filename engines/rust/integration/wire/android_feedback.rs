@@ -23,7 +23,7 @@ pub unsafe extern "C" fn pl_feedback_kind(packet_type: u16, types: *const u16) -
     if types.is_null() {
         return -1;
     }
-    super::feedback::feedback_kind(packet_type, &*types.cast::<[u16; 5]>())
+    super::client_control_route::feedback_kind(packet_type, &*types.cast::<[u16; 5]>())
 }
 
 #[no_mangle]
@@ -32,14 +32,14 @@ pub unsafe extern "C" fn pl_android_control_route(
     types: *const u16,
     termination_type: u16,
     ack_type: u16,
-    out: *mut super::feedback::ControlRoute,
+    out: *mut super::client_control_route::ControlRoute,
 ) -> bool {
     if types.is_null() || out.is_null() {
         return false;
     }
     let types = slice::from_raw_parts(types, 5);
     let ids = [types[0], types[1], types[2], types[3], types[4]];
-    out.write(super::feedback::control_route(
+    out.write(super::client_control_route::control_route(
         packet_type,
         &ids,
         termination_type,
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn android_dispatch_abi_returns_route_and_feedback_kind() {
         let ids = [0x010b, u16::MAX, u16::MAX, u16::MAX, 0x010e];
-        let mut route = super::super::feedback::ControlRoute::default();
+        let mut route = super::super::client_control_route::ControlRoute::default();
         unsafe {
             assert!(pl_android_control_route(
                 0x010e,

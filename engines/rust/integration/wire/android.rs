@@ -58,6 +58,7 @@ pub use android_auto_bitrate::{
 mod decode_unit;
 mod display_queue;
 mod feedback;
+mod client_control_route;
 mod rtsp_record;
 mod video_cipher;
 mod rtsp_tcp;

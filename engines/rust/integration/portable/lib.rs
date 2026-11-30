@@ -19,6 +19,9 @@ mod block;
 #[path = "../wire/android_control_poll.rs"]
 mod client_control_poll;
 #[cfg(any(target_os = "windows", test))]
+#[path = "../wire/client_control_route.rs"]
+mod client_control_route;
+#[cfg(any(target_os = "windows", test))]
 #[path = "../wire/android_feedback.rs"]
 mod client_feedback;
 #[cfg(any(target_os = "windows", test))]
