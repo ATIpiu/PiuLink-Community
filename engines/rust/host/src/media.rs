@@ -643,6 +643,9 @@ impl Capture {
                 w=m.width, h=m.height
             );
             command.args(["-vf", &filter, "-pix_fmt", "yuv420p"]);
+        } else if m.encoder == Backend::Software && m.codec == Codec::Av1 {
+            let format = if m.main10 { "yuv420p10le" } else { "yuv420p" };
+            command.args(["-pix_fmt", format]);
         }
         command.args([
             "-color_range",

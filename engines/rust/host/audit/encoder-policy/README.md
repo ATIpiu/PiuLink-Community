@@ -4,6 +4,12 @@ Host 读取现有 `sunshine.conf` 的 `encoder`、`hevc_mode`、`av1_mode` 和 `
 
 历史配置中的 NVENC 双遍选项会传到原生 SDK 和 FFmpeg 回退。分片编码选项传到原生 NVENC，仅在 HEVC 或 AV1 检出多个编码单元时应用；FFmpeg 回退继续由驱动决定分片。未显式配置这些键时沿用当前 Rust Host 的编码预设。AMD AMF 的质量、用法、码控和 AVC 熵编码，以及 Intel Quick Sync 的预设和 AVC 熵编码已接到实际编码命令；能力探测的 FFmpeg 路径与会话使用同一配置。自动测试核对参数和分支，真实 AMD、Intel、NVENC 参数接受与输出仍待验收。
 
+## 可选软件 AV1
+
+同时配置 `encoder=software` 和 `av1_mode=2` 或 `3` 后，Host 探测编解码包中的 SVT-AV1。自动选择仍保持原有行为。跟随 `sw_preset` 的原版转换表，采用低延迟 CBR 与有限长度的 GOP。当前 SVT-AV1 4.0.1 会拒绝旧版可选分支使用的低延迟 VBR 与无限 GOP 组合。
+
+RustAnything 对照锁定版 Sunshine 的预设函数，15 项全部匹配，覆盖九个预设、未设置及无效输入。按 Host 的管道与封包元数据参数回放 NV12 和 P010，分别在保持输入打开时获得首个码流包。两个 320×240/30 回放各编码并解码 95 帧，关键帧均在索引 0、30、60、90。SVT-AV1 4.0.1 会把低延迟模式下小于 7 的预设提升到 7。真实桌面帧率、丢包后的关键帧恢复和 HDR 画质仍待验收。
+
 同一次会话的发现、RTSP DESCRIBE/ANNOUNCE、首帧和采集恢复都使用同一个后端。启动时预探测当前配置。成功结果缓存至 DXGI 检测到适配器拓扑变更，失败结果短时缓存后允许重试。软件 HEVC 沿用 Rust Host 的自动通告行为，并依据实际测试通告 10 位和 4:4:4。FFmpeg 探测禁用隐式格式转换。
 
 ## 差分回放

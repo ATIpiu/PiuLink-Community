@@ -61,7 +61,7 @@ impl Backend {
             Self::QuickSync => ["h264_qsv", "hevc_qsv", "av1_qsv"],
             Self::AmdVce => ["h264_amf", "hevc_amf", "av1_amf"],
             Self::MediaFoundation => ["h264_mf", "hevc_mf", "av1_mf"],
-            // Sunshine disables software AV1 in the normal Windows build.
+            // The optional software AV1 path is configured separately.
             Self::Software => ["libx264", "libx265", ""],
         };
         let name = encoders[codec.index()];
@@ -77,6 +77,18 @@ impl Backend {
         refs: u32,
         options: EncoderOptions,
     ) -> bool {
+        if self == Self::Software && codec == Codec::Av1 {
+            let Some(preset) = options.software_av1_preset else {
+                return false;
+            };
+            command.args([
+                "-c:v", "libsvtav1",
+                "-preset", preset,
+                "-bufsize", &format!("{}k", (kbps / fps).max(1)),
+                "-svtav1-params", "pred-struct=1:lookahead=0:rtc=1",
+            ]);
+            return true;
+        }
         let Some(name) = self.encoder(codec) else {
             return false;
         };
@@ -304,6 +316,8 @@ fn probe_ffmpeg(backend: Backend, codec: Codec, main10: bool, chroma444: bool, o
     };
     if backend == Backend::MediaFoundation && (main10 || chroma444)
         || backend == Backend::AmdVce && chroma444
+        || backend == Backend::Software && codec == Codec::Av1
+            && (chroma444 || options.software_av1_preset.is_none())
     {
         return false;
     }
@@ -377,6 +391,34 @@ fn run_probe(command: &mut Command) -> bool {
 #[cfg(test)]
 mod option_tests {
     use super::*;
+
+    #[test]
+    fn software_av1_requires_explicit_backend_and_mode() {
+        for (configuration, expected_preset) in [
+            ("", None),
+            ("av1_mode=3", None),
+            ("encoder=software", None),
+            ("encoder=software\nav1_mode=1", None),
+            ("encoder=software\nav1_mode=2", Some("11")),
+            ("encoder=software\nav1_mode=3\nsw_preset=veryfast", Some("10")),
+            ("encoder=software\nav1_mode=2\nsw_preset=unknown", Some("11")),
+        ] {
+            let options = VideoSettings::read(configuration).encoder_options;
+            let mut command = Command::new("ffmpeg");
+            assert_eq!(
+                Backend::Software.configure(&mut command, Codec::Av1, 3000, 30, 0, options),
+                expected_preset.is_some(),
+            );
+            let args: Vec<_> = command.get_args().collect();
+            if let Some(preset) = expected_preset {
+                assert!(args.windows(2).any(|p| p == ["-c:v", "libsvtav1"]));
+                assert!(args.windows(2).any(|p| p == ["-preset", preset]));
+                assert!(args.windows(2).any(|p| p == ["-bufsize", "100k"]));
+            } else {
+                assert!(args.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn passes_vendor_options_only_to_the_configured_backend_and_codec() {

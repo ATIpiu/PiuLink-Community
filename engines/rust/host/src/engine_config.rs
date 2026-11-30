@@ -227,6 +227,7 @@ pub struct EncoderOptions {
     pub amf_coder: Option<&'static str>,
     pub qsv_preset: Option<&'static str>,
     pub qsv_cavlc: Option<bool>,
+    pub software_av1_preset: Option<&'static str>,
 }
 
 fn named_option(config: &str, key: &str, names: &[&'static str]) -> Option<&'static str> {
@@ -234,8 +235,22 @@ fn named_option(config: &str, key: &str, names: &[&'static str]) -> Option<&'sta
     names.iter().copied().find(|name| *name == value)
 }
 
+fn svtav1_preset(name: Option<&str>) -> &'static str {
+    match name {
+        Some("veryslow") => "1",
+        Some("slower") => "2",
+        Some("slow") => "4",
+        Some("medium") => "5",
+        Some("fast") => "7",
+        Some("faster") => "9",
+        Some("veryfast") => "10",
+        Some("ultrafast") => "12",
+        _ => "11",
+    }
+}
+
 impl EncoderOptions {
-    fn read(config: &str) -> Self {
+    fn read(config: &str, software_av1: bool) -> Self {
         let entropy = |key| match option(config, key).as_deref() {
             Some("cabac" | "ac") => Some(false),
             Some("cavlc" | "vlc") => Some(true),
@@ -264,6 +279,8 @@ impl EncoderOptions {
                 Some("auto") => Some(false),
                 _ => entropy("qsv_coder"),
             },
+            software_av1_preset: software_av1
+                .then(|| svtav1_preset(option(config, "sw_preset").as_deref())),
         }
     }
 }
@@ -299,13 +316,18 @@ impl VideoSettings {
                 .filter(|value| (0..=3).contains(value))
                 .unwrap_or(0)
         };
+        let encoder = option(config, "encoder");
+        let av1 = mode("av1_mode");
+        // Keep automatic fallback off the CPU AV1 encoder. An explicit AV1
+        // mode with the software backend opts into this experimental path.
+        let software_av1 = encoder.as_deref() == Some("software") && av1 >= 2;
         Self {
             capture: option(config, "capture"),
-            encoder: option(config, "encoder"),
+            encoder,
             output: option(config, "output_name"),
             hevc: mode("hevc_mode"),
-            av1: mode("av1_mode"),
-            encoder_options: EncoderOptions::read(config),
+            av1,
+            encoder_options: EncoderOptions::read(config, software_av1),
         }
     }
 }
