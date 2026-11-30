@@ -1,18 +1,21 @@
 use super::cursor::{Cursor, Shape};
 use super::wgc;
 use super::windows_timer::Timer;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::{
     thread,
     time::{Duration, Instant},
 };
 use windows::{
-    core::{IUnknown, Interface},
-    Win32::Graphics::{
-        Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
-        Direct3D11::*,
-        Dxgi::{Common::*, *},
-        Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
+    core::{IUnknown, Interface, HRESULT},
+    Win32::{
+        Foundation::{S_OK, WAIT_ABANDONED},
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+            Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
+        },
     },
 };
 use windows_sys::Win32::UI::HiDpi::{
@@ -77,6 +80,44 @@ pub struct Desktop {
     cursor_changed: bool,
     position: Option<[i32; 2]>,
     protected_notice: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Acquisition {
+    Frame,
+    Timeout,
+    Reinitialize,
+    Error,
+}
+
+const DUPLICATION_WAIT_ABANDONED: HRESULT = HRESULT(WAIT_ABANDONED.0 as i32);
+
+fn classify_acquisition(status: HRESULT) -> Acquisition {
+    match status {
+        S_OK => Acquisition::Frame,
+        DXGI_ERROR_WAIT_TIMEOUT => Acquisition::Timeout,
+        DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_ACCESS_DENIED | DUPLICATION_WAIT_ABANDONED => {
+            Acquisition::Reinitialize
+        }
+        _ => Acquisition::Error,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Release {
+    Released,
+    AlreadyReleased,
+    Reinitialize,
+    Error,
+}
+
+fn classify_release(status: HRESULT) -> Release {
+    match status {
+        S_OK => Release::Released,
+        DXGI_ERROR_INVALID_CALL => Release::AlreadyReleased,
+        DXGI_ERROR_ACCESS_LOST => Release::Reinitialize,
+        _ => Release::Error,
+    }
 }
 
 impl Desktop {
@@ -173,14 +214,25 @@ impl Desktop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout = remaining.as_millis().min(u32::MAX as u128) as u32;
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource = None;
-            match unsafe {
-                self.duplication
-                    .AcquireNextFrame(timeout, &mut info, &mut resource)
-            } {
-                Ok(()) => self.held = true,
-                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
-                Err(err) => return Err(err).context("acquiring DXGI desktop frame"),
+            let mut resource: Option<IDXGIResource> = None;
+            // Preserve nonnegative status values such as WAIT_ABANDONED.
+            // The generated Win32 Result wrapper maps them to Ok(()).
+            // The resource out parameter uses the binding's nullable COM handle layout.
+            let status = unsafe {
+                (self.duplication.vtable().AcquireNextFrame)(
+                    self.duplication.as_raw(),
+                    timeout,
+                    &mut info,
+                    std::ptr::from_mut(&mut resource).cast(),
+                )
+            };
+            match classify_acquisition(status) {
+                Acquisition::Frame => self.held = true,
+                Acquisition::Timeout => return Ok(None),
+                Acquisition::Reinitialize => {
+                    bail!("Desktop Duplication needs reopening (acquire: {status})")
+                }
+                Acquisition::Error => bail!("acquiring DXGI desktop frame: {status}"),
             }
             if info.ProtectedContentMaskedOut.as_bool()
                 && self
@@ -282,9 +334,16 @@ impl Desktop {
 
     fn release(&mut self) -> Result<()> {
         if std::mem::take(&mut self.held) {
-            let status = unsafe { self.duplication.ReleaseFrame() };
-            if !matches!(&status, Err(err) if err.code() == DXGI_ERROR_INVALID_CALL) {
-                status.context("releasing DXGI desktop frame")?;
+            let status = unsafe {
+                (self.duplication.vtable().ReleaseFrame)(self.duplication.as_raw())
+            };
+            match classify_release(status) {
+                Release::Released => {}
+                Release::AlreadyReleased => eprintln!("Desktop Duplication frame was already released"),
+                Release::Reinitialize => {
+                    bail!("Desktop Duplication needs reopening (release: {status})")
+                }
+                Release::Error => bail!("releasing DXGI desktop frame: {status}"),
             }
         }
         Ok(())
@@ -294,6 +353,19 @@ impl Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         let _ = self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abandoned_acquisition_does_not_own_a_frame() {
+        let status = DUPLICATION_WAIT_ABANDONED;
+        assert!(status.is_ok());
+        assert_eq!(classify_acquisition(status), Acquisition::Reinitialize);
+        assert_eq!(classify_acquisition(S_OK), Acquisition::Frame);
     }
 }
 

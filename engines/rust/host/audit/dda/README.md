@@ -89,3 +89,27 @@ function for seven boundary inputs, including the 100 ns timer resolution.
 The Windows timer tests verified both an immediate over-limit return and a
 short actual wait. With this build the paired receiver .44 rendered WGC
 HEVC 720p60 at 60.1 FPS, decoded both stereo markers and returned to idle.
+
+## Acquisition and release results
+
+Rust reads the raw DXGI results for frame acquisition and release. Only
+`S_OK` acquires ownership of a frame. Timeout leaves the existing capture
+open. Access loss, access denial, and the original abandoned-wait status
+are classified as requiring reopening. Release clears ownership before
+handling the result, including an already released frame. Other errors
+still enter the Host's bounded worker-failure recovery.
+
+RustAnything compiled the two pinned Sunshine functions and compared 256
+traces against the Rust classification. The traces include call order,
+whether a frame was owned, an already-released warning, and the distinction
+between timeout, reopening and failure. The Windows .44 receiver continued
+its paired session after the isolated Desktop Duplication worker was
+terminated. It reached 59.98 FPS again and decoded both stereo markers.
+
+On a physical secondary display, switching to portrait invalidated the
+capture and the new worker rendered all four chart quadrants in the correct
+orientation. The previous helper and candidate returned the same four
+luma values `16, 46, 92, 137` in that Windows display configuration. Both runs
+restored 2560×1440 at 180 Hz and the original monitor position. The candidate
+observed the stale factory during the physical change. The rare SDK status
+values were covered through replay.
