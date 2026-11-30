@@ -97,15 +97,10 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_feedback(native)
     makefile = core / "Android.mk"
     source = native / "InputStream.c"
-    text = source.read_text()
-    start = text.index("    // For proper behavior", text.index("int LiSendKeyboardEvent2"))
-    end = text.index("    err = LbqOfferQueueItem", start)
-    source.write_text('#include "piulink_fec.h"\n' + text[:start] + """    _Static_assert(sizeof(NV_KEYBOARD_PACKET) == 14, "Unexpected keyboard wire layout");
-    pl_write_key((uint8_t*)&holder->packet.keyboard, keyCode, keyAction, modifiers, flags, IS_SUNSHINE());
-
-""" + text[end:])
     import sys
     sys.path.insert(0, str(wire))
+    from input_adapter import client_inputs, client_keyboard
+    source.write_text(client_keyboard(source.read_text()))
     from record_adapter import client as integrate_rtsp_record
     integrate_rtsp_record(native, wire)
     from media_crypto_adapter import client as integrate_media_crypto
@@ -113,7 +108,6 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     from hardening import android as harden_android
     harden_android(project, native)
     from pointer_adapter import client
-    from input_adapter import client_inputs
     source.write_text(client_inputs(client(source.read_text())))
     code = makefile.read_text()
     lines = code.splitlines(keepends=True)

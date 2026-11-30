@@ -24,6 +24,18 @@ mod client_pacer;
 mod client_soundio;
 #[cfg(any(target_os = "windows", test))]
 mod client_termination;
+#[cfg(any(target_os = "windows", test))]
+#[path = "../wire/gamepad.rs"]
+mod gamepad;
+#[cfg(any(target_os = "windows", test))]
+#[path = "../wire/input_batch.rs"]
+mod input_batch;
+#[cfg(any(target_os = "windows", test))]
+#[path = "../wire/keyboard.rs"]
+mod keyboard;
+#[cfg(any(target_os = "windows", test))]
+#[path = "../wire/pointer.rs"]
+mod pointer;
 #[cfg(any(target_env = "ohos", test))]
 #[path = "../wire/audio_playout.rs"]
 mod audio_playout;

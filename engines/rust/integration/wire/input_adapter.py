@@ -1,5 +1,14 @@
 """Install the shared Rust gamepad codec and the Sunshine queue merge operation."""
 
+def client_keyboard(text):
+    start = text.index("    // For proper behavior", text.index("int LiSendKeyboardEvent2"))
+    end = text.index("    err = LbqOfferQueueItem", start)
+    return '#include "piulink_fec.h"\n' + text[:start] + """    typedef char PlKeyboardPacketSize[(sizeof(NV_KEYBOARD_PACKET) == 14) ? 1 : -1];
+    pl_write_key((uint8_t*)&holder->packet.keyboard, keyCode, keyAction, modifiers, flags, IS_SUNSHINE());
+
+""" + text[end:]
+
+
 def host_inputs(text):
     begin = text.index("  enum class batch_result_e")
     end = text.index("  /**\n   * @brief Called on a thread pool", begin)

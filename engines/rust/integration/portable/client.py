@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import shutil
+import sys
 
 from nal_adapter import convert_payload
 
@@ -184,6 +185,13 @@ def integrate(src, platform):
     if platform != "harmony":
         replacements["RtspParser.c"] = parser
     if platform == "windows":
+        wire = here.parent / "wire"
+        sys.path.insert(0, str(wire))
+        from input_adapter import client_inputs, client_keyboard
+        from pointer_adapter import client as client_pointer
+
+        replacements["InputStream.c"] = lambda text: client_inputs(client_pointer(client_keyboard(text)))
+        shutil.copy2(wire / "fec.h", src / "piulink_fec.h")
         replacements["Connection.c"] = connection
         replacements["ControlStream.c"] = control_interrupt
         replacements["Limelight-internal.h"] = lambda text: once(
