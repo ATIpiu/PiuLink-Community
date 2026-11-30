@@ -29,3 +29,18 @@ The installed H.264 Windows receiver used its existing pairing on the ordinary H
 The same Client 0.2.72 and the same desktop and scripts were used for both runs. These measurements cover this H.264 hardware-decoding case.
 
 On the same installed suite 0.2.185.32, the original M367FC card reached a rendered desktop over Ethernet/Wi-Fi in 1.068 seconds and reconnected in 0.926 seconds. The tablet kept one session through 4K → 1080p → 4K and frame-rate changes. With AV1 NVENC, 420 center samples across twelve changing gray-tile patterns matched the source. The 4K 30/60 FPS motion trials measured 29.47/58.39 actual presentations per second over approximately 15.5 seconds each. The 95th-percentile frame intervals were 50.01/24.99 ms. These were controlled desktop measurements; extended game sessions and other display modes still require coverage.
+
+## ANNOUNCE rejection and retry
+
+A malformed announcement returns RTSP 400. An offer missing mandatory media
+encryption returns 403. The standalone Rust Host also requires encrypted
+control and keeps 461 for unsupported codec or launch-mode proposals.
+RustAnything compared the two shared rejection branches from the pinned
+Sunshine handler.
+
+The authenticated RTSP integration test sends a valid offer, then malformed
+SDP and an under-encrypted offer. It confirms 400 and 403 and verifies that
+PLAY returns 455 after the rejected proposal. The same connection then
+accepts valid ANNOUNCE and PLAY. The normal .46 receiver used its original
+pairing to negotiate and render HEVC 720p60 at 60.0 FPS with both stereo
+markers.

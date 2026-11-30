@@ -26,6 +26,31 @@ mod live_capture;
 mod rate_control;
 pub(crate) use live_capture::{Change, LiveCapture};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnnounceFailure {
+    BadRequest,
+    Forbidden,
+}
+
+impl std::fmt::Display for AnnounceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BadRequest => "invalid RTSP announcement",
+            Self::Forbidden => "mandatory stream encryption missing",
+        })
+    }
+}
+
+impl std::error::Error for AnnounceFailure {}
+
+pub(crate) fn announce_failure_code(error: &anyhow::Error) -> u16 {
+    match error.downcast_ref::<AnnounceFailure>() {
+        Some(AnnounceFailure::BadRequest) => 400,
+        Some(AnnounceFailure::Forbidden) => 403,
+        None => 461,
+    }
+}
+
 static CURSOR_VISIBLE: AtomicBool = AtomicBool::new(true);
 
 #[derive(Clone, Copy)]
@@ -83,7 +108,8 @@ impl Mode {
         encoder: Selection,
         fec_percentage: u32,
     ) -> Result<Self> {
-        let offer = crate::announce::parse(s.as_bytes()).context("invalid RTSP announcement")?;
+        let offer = crate::announce::parse(s.as_bytes())
+            .context(AnnounceFailure::BadRequest)?;
         ensure!(
             (1..=120).contains(&offer.fps),
             "unsupported video frame rate"
@@ -108,10 +134,10 @@ impl Mode {
             "unsupported chroma sampling mode"
         );
         let encryption = offer.encryption | if offer.nv_flags & 0x20 != 0 { 4 } else { 0 };
-        ensure!(
-            encryption & 7 == 7,
-            "encrypted control, video and audio required"
-        );
+        if encryption & 7 != 7 {
+            return Err(anyhow::Error::new(AnnounceFailure::Forbidden)
+                .context("encrypted control, video and audio required"));
+        }
         ensure!((1..=255).contains(&fec_percentage), "invalid FEC percentage");
         let budget = crate::stream_budget::StreamBudget::from_offer(
             &offer,
@@ -1360,6 +1386,14 @@ pub(crate) const TEST_STEREO_SDP: &str = "a=x-nv-audio.surround.channelMask:3\r\
 #[cfg(test)]
 mod tests {
     use super::{TEST_STEREO_SDP as SDP, *};
+
+    #[test]
+    fn announce_failure_statuses_are_typed_and_keep_unsupported_at_461() {
+        assert_eq!(announce_failure_code(&anyhow::Error::new(AnnounceFailure::BadRequest)), 400);
+        assert_eq!(announce_failure_code(&anyhow::Error::new(AnnounceFailure::Forbidden)), 403);
+        assert_eq!(announce_failure_code(&anyhow::anyhow!("unsupported codec")), 461);
+    }
+
     #[test]
     #[ignore = "requires a Windows desktop, NVENC and FFmpeg with trace_headers"]
     fn h264_sequence_respects_announced_reference_limit() {

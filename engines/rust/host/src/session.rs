@@ -675,7 +675,7 @@ impl Transport {
                         Err(e) => {
                             mode = None;
                             eprintln!("ANNOUNCE rejected: {e}");
-                            461
+                            media::announce_failure_code(&e)
                         }
                     }
                 }
@@ -690,6 +690,8 @@ impl Transport {
             let reason = match code {
                 200 => "OK",
                 404 => "NOT FOUND",
+                400 => "BAD REQUEST",
+                403 => "Forbidden",
                 _ => "Unsupported stream configuration",
             };
             let response=format!("RTSP/1.0 {code} {reason}\r\nCSeq: {cseq}\r\n{extra}Content-Length: {}\r\n\r\n{payload}",payload.len());
@@ -1026,15 +1028,15 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             }
         });
-        let mut response = Vec::new();
-        client.read_to_end(&mut response).unwrap();
+        let expected = b"RTSP/1.0 400 BAD REQUEST\r\n\r\n";
+        let mut response = vec![0; rtsp_record::HEADER + expected.len()];
+        // The sender may still be writing as the server rejects the record.
+        // Read the response itself without requiring a clean TCP close.
+        client.read_exact(&mut response).unwrap();
         server.join().unwrap();
         let _ = writer.join();
         assert!(rtsp_record::open(&key, true, &mut response));
-        assert_eq!(
-            String::from_utf8(response.split_off(rtsp_record::HEADER)).unwrap(),
-            "RTSP/1.0 400 BAD REQUEST\r\n\r\n"
-        );
+        assert_eq!(&response[rtsp_record::HEADER..], expected);
     }
 
     #[test]
@@ -1152,11 +1154,15 @@ mod tests {
                 }
                 let sdp = crate::media::TEST_STEREO_SDP;
                 request(6, "ANNOUNCE", "/", sdp, "200");
-                let insufficient_encryption = sdp.replace("encryptionEnabled:7", "encryptionEnabled:6");
-                request(7, "ANNOUNCE", "/", &insufficient_encryption, "461");
-                request(8, "PLAY", "/", "", "455");
-                request(9, "ANNOUNCE", "/", sdp, "200");
-                let play = request(10, "PLAY", "/", "", "200");
+                let malformed = sdp.replace("a=x-nv-video[0].clientViewportWd:1280\r\n", "");
+                let bad_request = request(7, "ANNOUNCE", "/", &malformed, "400");
+                assert!(bad_request.starts_with("RTSP/1.0 400 BAD REQUEST\r\n"));
+                let insufficient_encryption = sdp.replace("encryptionEnabled:7", "encryptionEnabled:2");
+                let forbidden = request(8, "ANNOUNCE", "/", &insufficient_encryption, "403");
+                assert!(forbidden.starts_with("RTSP/1.0 403 Forbidden\r\n"));
+                request(9, "PLAY", "/", "", "455");
+                request(10, "ANNOUNCE", "/", sdp, "200");
+                let play = request(11, "PLAY", "/", "", "200");
                 assert!(play.starts_with("RTSP/1.0 200 OK\r\n"));
             });
             stop.store(true, Ordering::Release);
