@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 13,
+  "piulinkRevision": 14,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [
@@ -15,7 +15,8 @@
     "patches/0004-fetch-paired-app-list.patch",
     "patches/0005-piulink-display-name.patch",
     "patches/0006-piulink-window-icon.patch",
-    "patches/0007-live-decoder-size.patch"
+    "patches/0007-live-decoder-size.patch",
+    "patches/0008-rust-frame-pacer.patch"
   ],
   "dependencyPatches": [
     {

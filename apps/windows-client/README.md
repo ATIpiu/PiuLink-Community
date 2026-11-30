@@ -21,6 +21,10 @@ and automation. See the [Windows CLI guide](../../docs/CLI.md) for usage and exa
   the Qt engine's native stream window, so a successful Qt PIN pairing is immediately usable for
   application launch. `PiuLink.Native.dll` remains packaged for the embedded-stream compatibility
   path while the Qt engine is the active end-to-end engine.
+- The Windows Qt engine uses the Rust core for video packet assembly, audio/video repair,
+  RTSP parsing, and decoded-frame scheduling. The remaining streaming code includes session
+  orchestration, FFmpeg decoder control, Direct3D presentation, input, and the embedded
+  compatibility engine. [Frame pacing verification](engine/audit/frame-pacer/README.md)
 
 The source remains GPL-3.0-only because it incorporates Moonlight components. Corresponding license
 and notice files are installed beside the native library.

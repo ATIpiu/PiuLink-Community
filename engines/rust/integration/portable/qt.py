@@ -20,6 +20,9 @@ def prepare(platform, source, build):
         if revision != pin:
             raise ValueError(f"{directory}: expected {pin}, found {revision}")
     stage = build / "piulink-core"
+    stage.mkdir(parents=True, exist_ok=True)
+    if platform == "windows":
+        shutil.copyfile(HERE / "piulink_client_pacer.h", stage / "piulink_client_pacer.h")
     src = stage / "src"
     shutil.copytree(common / "src", src, dirs_exist_ok=True)
     integrate(src, platform)

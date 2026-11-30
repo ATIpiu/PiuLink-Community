@@ -19,6 +19,8 @@ project_leaf = $$basename(_PRO_FILE_)
 equals(TEMPLATE, app):equals(project_leaf, app.pro) {
     win32 {
         rustlib = $$PIULINK_STAGE/target/release/piulink_stream_core.lib
+        INCLUDEPATH += "$$PIULINK_STAGE"
+        QMAKE_LFLAGS += /EXPORT:pl_client_pacer_vsync_target /EXPORT:pl_client_pacer_render_target
         LIBS += "$$rustlib" ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib
     } else {
         rustlib = $$PIULINK_STAGE/target/release/libpiulink_stream_core.a
