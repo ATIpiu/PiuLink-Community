@@ -75,14 +75,20 @@ On the physical Ubuntu 26.10 dual-V100 machine, the same packaged sender and rec
 
 ### Distance to an independent Host
 
-The Windows candidate link response lists 44 Sunshine C/C++ translation units from its own `src` tree (24 top level, 15 Windows platform and 5 NVENC). Of those, 25 are rebuilt from the PiuLink overlay. The Linux candidate Ninja link rule also lists 44 application C/C++ units, counting the generated stream adapter. Neither build uses a standalone Rust Host entry point. Translation units vary in size and responsibility and may call substantial Rust code.
+The initial integrated Windows candidate link response listed 44 Sunshine C/C++ translation units from its own `src` tree (24 top level, 15 Windows platform and 5 NVENC). Of those, 25 were rebuilt from the PiuLink overlay. The Linux candidate Ninja link rule also listed 44 application C/C++ units, counting the generated stream adapter. Translation units vary in size and responsibility and may call substantial Rust code.
 
 An independent Host must own the process and authenticated host protocol, the path from capture and encoding to encrypted packet delivery, and session resources through disconnect, recovery and reconnect. It must also work through the installed Windows and Linux launchers with existing PiuLink pairing state and client features. Capture SDKs, codec libraries and native UI are external interfaces under this migration's scope.
 
 ## Remaining ownership
 
-- Windows Host uses the Sunshine runtime with Rust capture, NVENC input registration and live rate controls. Native session scheduling, remaining encoder orchestration, transport/control and platform paths require a call-site audit and migration.
+- The dedicated Windows migration branch has a standalone Rust Host that starts without the Sunshine process or service. The compatibility audit and real Windows and Android acceptance still track the remaining original Host behavior.
 - Linux suite Host uses Rust video FEC assembly. Its Sunshine capture, encoder, packetization, session and socket paths still need migration. The older standalone distribution can still use the upstream AppImage.
 - Desktop, Apple and Harmony receivers still use C for portions of frame lifecycle, queue ownership, timing, transport and disconnect/recovery. Android already has additional Rust modules for those paths. They must be compared against each client's pinned behavior before reuse.
 - Android still has JNI/native session and MediaCodec integration. Rust ownership of lifecycle, retries and packet delivery must be checked against the signed app's build, including reconnect tests.
 - The browser desktop path uses a separate WebRTC transport. Audit the project's capture, signaling and media decisions at its entry point. Browser APIs and external WebRTC implementation remain platform dependencies.
+
+## Android receiver audio packet delivery
+
+The Rust wire library handles the normalized RTP sequence, the Opus payload and its CBC IV, and packet-loss concealment through the existing audio callbacks. The C adapter supplies the current session fields, invokes the codec callbacks and reports diagnostics.
+
+RustAnything compared nine scenarios against the pinned C path. Sequential clear packets, gaps, sequence wrap, loss placeholders, valid ciphertext, invalid padding and short ciphertext matched. The two remaining cases intentionally reject header-only or shorter packets before generating a sample or modifying the sequence. Rust wire tests also cover an oversized packet. The `nonRootRelease` native build linked the Rust function for ARM64, ARMv7, x86 and x86-64. Playback of this exact revision in a signed app on the physical tablet remains open.

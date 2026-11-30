@@ -1,6 +1,7 @@
 #include "piulink_media.h"
 #include "piulink_fec.h"
 #include "Limelight-internal.h"
+#include "piulink_android_audio_decode.h"
 #include "piulink_android_audio_lifecycle.h"
 
 static SOCKET rtpSocket = INVALID_SOCKET;
@@ -136,74 +137,57 @@ static bool queuePacketToLbq(PQUEUED_AUDIO_PACKET* packet) {
     return err == LBQ_SUCCESS;
 }
 
-static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
-    // If the packet size is zero, this is a placeholder for a missing
-    // packet. Trigger packet loss concealment logic in libopus by
-    // invoking the decoder with a NULL buffer.
-    if (packet->header.size == 0) {
+static void deliverRustAudioSample(void *context, const uint8_t *data, size_t length,
+                                  bool plc, bool encrypted) {
+    (void)context;
+    if (plc) {
         AudioCallbacks.decodeAndPlaySample(NULL, 0);
         return;
     }
-
-    PRTP_PACKET rtp = (PRTP_PACKET)&packet->data[0];
-    if (lastSeq != 0 && (unsigned short)(lastSeq + 1) != rtp->sequenceNumber) {
-        Limelog("Network dropped audio data (expected %d, but received %d)\n", lastSeq + 1, rtp->sequenceNumber);
-    }
-
-    lastSeq = rtp->sequenceNumber;
-
-    if (AudioEncryptionEnabled) {
-        // We must have room for the AES padding which may be written to the buffer
-        unsigned char decryptedOpusData[ROUND_TO_PKCS7_PADDED_LEN(MAX_PACKET_SIZE)];
-        unsigned char iv[16] = { 0 };
-        int dataLength = packet->header.size - sizeof(*rtp);
-
-        LC_ASSERT(dataLength <= MAX_PACKET_SIZE);
-
-        // The IV is the avkeyid (equivalent to the rikeyid) +
-        // the RTP sequence number, in big endian.
-        pl_audio_iv(iv, avRiKeyId, rtp->sequenceNumber);
-
-        dataLength=pl_opus_crypt((const uint8_t*)StreamConfig.remoteInputAesKey,sizeof(StreamConfig.remoteInputAesKey),
-            iv,false,(const uint8_t*)(rtp+1),dataLength,decryptedOpusData,sizeof(decryptedOpusData));
-        if (dataLength<=0) {
-            Limelog("Failed to decrypt audio packet (sequence number: %u)\n", rtp->sequenceNumber);
-            LC_ASSERT_VT(false);
-            return;
-        }
-
 #ifdef LC_DEBUG
-        if (opusHeaderByte == INVALID_OPUS_HEADER) {
-            opusHeaderByte = decryptedOpusData[0];
-            LC_ASSERT_VT(opusHeaderByte != INVALID_OPUS_HEADER);
-        }
-        else {
-            // Opus header should stay constant for the entire stream.
-            // If it doesn't, it may indicate that the RtpAudioQueue
-            // incorrectly recovered a data shard or the decryption
-            // of the audio packet failed. Sunshine violates this for
-            // surround sound in some cases, so just ignore it.
-            LC_ASSERT_VT(decryptedOpusData[0] == opusHeaderByte || IS_SUNSHINE());
-        }
-#endif
-
-        AudioCallbacks.decodeAndPlaySample((char*)decryptedOpusData, dataLength);
+    if (opusHeaderByte == INVALID_OPUS_HEADER) {
+        opusHeaderByte = data[0];
+        LC_ASSERT_VT(opusHeaderByte != INVALID_OPUS_HEADER);
+    }
+    else if (encrypted) {
+        // Sunshine may vary this for surround audio; preserve its existing exception.
+        LC_ASSERT_VT(data[0] == opusHeaderByte || IS_SUNSHINE());
     }
     else {
-#ifdef LC_DEBUG
-        if (opusHeaderByte == INVALID_OPUS_HEADER) {
-            opusHeaderByte = ((uint8_t*)(rtp + 1))[0];
-            LC_ASSERT_VT(opusHeaderByte != INVALID_OPUS_HEADER);
-        }
-        else {
-            // Opus header should stay constant for the entire stream.
-            // If it doesn't, it may indicate that the RtpAudioQueue
-            // incorrectly recovered a data shard.
-            LC_ASSERT_VT(((uint8_t*)(rtp + 1))[0] == opusHeaderByte);
-        }
+        LC_ASSERT_VT(data[0] == opusHeaderByte);
+    }
+#else
+    (void)encrypted;
 #endif
+    AudioCallbacks.decodeAndPlaySample((char *)data, (int)length);
+}
 
-        AudioCallbacks.decodeAndPlaySample((char*)(rtp + 1), packet->header.size - sizeof(*rtp));
+static void reportRustAudioGap(void *context, uint16_t expected, uint16_t received) {
+    (void)context;
+    Limelog("Network dropped audio data (expected %d, but received %d)\n", expected, received);
+}
+
+static void reportRustAudioDecryptFailure(void *context, uint16_t sequence) {
+    (void)context;
+    Limelog("Failed to decrypt audio packet (sequence number: %u)\n", sequence);
+    LC_ASSERT_VT(false);
+}
+
+static const PlAudioDecodeOps audioDecodeOps = {
+    deliverRustAudioSample, reportRustAudioGap, reportRustAudioDecryptFailure
+};
+
+static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
+    if (packet->header.size < 0) {
+        Limelog("Discarding audio packet with invalid length: %d\n", packet->header.size);
+        return;
+    }
+    int status = pl_audio_decode_input(&lastSeq, (const uint8_t *)packet->data,
+            (size_t)packet->header.size, AudioEncryptionEnabled,
+            (const uint8_t *)StreamConfig.remoteInputAesKey,
+            sizeof(StreamConfig.remoteInputAesKey), avRiKeyId, NULL, &audioDecodeOps);
+    if (status != 0 && status != -2) {
+        Limelog("Discarding malformed audio packet: %d\n", status);
     }
 }
 
