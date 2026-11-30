@@ -34,26 +34,35 @@ RESOURCES += key-mapping/editor.qrc""")
         return plOpenKeyMappingEditor(app);""")
     header = app / "streaming/input/input.h"
     insert(header, "class SdlInputHandler\n", '#include "key-mapping/KeyMapping.h"\n\nclass SdlInputHandler\n')
-    insert(header, "    QSet<uint32_t> m_KeysDown;", """    QSet<uint32_t> m_KeysDown;
+    legacy = b"QSet<short> m_KeysDown;" in header.read_bytes()
+    key_state = "    QSet<short> m_KeysDown;" if legacy else "    QSet<uint32_t> m_KeysDown;"
+    insert(header, key_state, key_state + """
     PLKeyMapping m_PiuLinkMapping{};
     bool m_PiuLinkMappingLoaded = false;""")
     source = app / "streaming/input/keyboard.cpp"
     insert(source, '#include "streaming/session.h"', '#include "streaming/session.h"\n#include "key-mapping/KeyMappingEditor.h"')
-    insert(source, "    // Track the key state so we always know which keys are down", """    if (!m_PiuLinkMappingLoaded) {
+    input_flags = "0" if legacy else "flags"
+    mapped_key = "short(mapped.key)" if legacy else "short(0x8000 | mapped.key)"
+    mapped_flags = "" if legacy else "    flags = char(mapped.flags);\n"
+    mapped_modifiers = "char(mapped.modifiers & 0x0F)" if legacy else "char(mapped.modifiers)"
+    insert(source, "    // Track the key state so we always know which keys are down", f"""    if (!m_PiuLinkMappingLoaded) {{
         m_PiuLinkMapping = plLoadKeyMapping();
         m_PiuLinkMappingLoaded = true;
-    }
+    }}
     const auto mapped = pl_key_mapping_event(&m_PiuLinkMapping, uint8_t(keyCode),
-                                              event->state == SDL_PRESSED, modifiers, flags);
+                                              event->state == SDL_PRESSED, modifiers, {input_flags});
     if (!mapped.send) return;
-    keyCode = short(0x8000 | mapped.key);
-    modifiers = char(mapped.modifiers);
-    flags = char(mapped.flags);
-
+    keyCode = {mapped_key};
+    modifiers = {mapped_modifiers};
+{mapped_flags}
     // Track the key state so we always know which keys are down""")
-    insert(source, "void SdlInputHandler::raiseAllKeys()\n{", """void SdlInputHandler::raiseAllKeys()
+    cleanup = source.with_name("input.cpp") if legacy else source
+    insert(cleanup, "void SdlInputHandler::raiseAllKeys()\n{", """void SdlInputHandler::raiseAllKeys()
 {
     pl_key_mapping_clear_keys(&m_PiuLinkMapping);""")
+    if legacy:
+        insert(cleanup, "LiSendKeyboardEvent(keyDown, KEY_ACTION_UP, 0);",
+               "LiSendKeyboardEvent(0x8000 | keyDown, KEY_ACTION_UP, 0);")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

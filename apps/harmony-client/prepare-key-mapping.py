@@ -46,7 +46,7 @@ replace(session, "      await this.connectToServer();", """      this.keyboardMa
       if (this.userInitiatedStop) return;
       await this.connectToServer();""")
 replace(session, "        this.isRunning = false;", """        this.isRunning = false;
-        this.keyboardMapping.clearHeld();""")
+        this.keyboardMapping?.clearHeld();""")
 replace(session, "  sendKeyboardInput(keyCode: number, keyAction: number, modifiers: number = 0): void {", """  sendMappedKeyboardInput(keyCode: number, keyAction: number, modifiers: number = 0): void {
     if (!this.isRunning) return;
     const event = this.keyboardMapping.translate(keyCode, keyAction === KEY_ACTION_DOWN, modifiers);
@@ -56,3 +56,14 @@ replace(session, "  sendKeyboardInput(keyCode: number, keyAction: number, modifi
   sendKeyboardInput(keyCode: number, keyAction: number, modifiers: number = 0): void {""")
 replace(ets / "service/streaming/StreamInputHandler.ets", "session.sendKeyboardInput(vkCode,",
         "session.sendMappedKeyboardInput(vkCode,", 6)
+
+# The upstream Node harness strips ArkTS imports. Load the real mapping class with empty test preferences.
+helper = source.parents[2] / "scripts/test-helpers/load-arkts.cjs"
+replace(helper, "(?:class|interface|const|function|type|enum)", "(?:class|interface|const|(?:async\\s+)?function|type|enum)")
+replace(helper, "  const context = vm.createContext({", """  const mappingBindings = relativePath.endsWith('/StreamingSession.ets')
+    ? loadArkTsModule('entry/src/main/ets/service/KeyMappings.ets', {
+        PreferencesUtil: { get: async (_key, fallback) => fallback }
+      }, ['KeyboardMappingSession', 'loadKeyMappings'])
+    : {};
+  const context = vm.createContext({
+    ...mappingBindings,""")

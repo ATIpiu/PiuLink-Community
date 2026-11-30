@@ -3,13 +3,33 @@ import { PreferencesUtil } from '../utils/PreferencesUtil';
 const SETTINGS_KEY: string = 'piulink.hardware.keyboardMappings';
 
 export class KeyOption {
-  constructor(public code: number, public label: string) {}
+  code: number;
+  label: string;
+
+  constructor(code: number, label: string) {
+    this.code = code;
+    this.label = label;
+  }
 }
 export class KeyPair {
-  constructor(public from: number, public to: number) {}
+  from: number;
+  to: number;
+
+  constructor(from: number, to: number) {
+    this.from = from;
+    this.to = to;
+  }
 }
 export class MappedKeyboardEvent {
-  constructor(public key: number, public modifiers: number, public send: boolean) {}
+  key: number;
+  modifiers: number;
+  send: boolean;
+
+  constructor(key: number, modifiers: number, send: boolean) {
+    this.key = key;
+    this.modifiers = modifiers;
+    this.send = send;
+  }
 }
 
 export async function loadKeyMappings(): Promise<KeyPair[]> {

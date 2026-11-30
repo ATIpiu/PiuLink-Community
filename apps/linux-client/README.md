@@ -33,3 +33,5 @@ Linux 与 Mac 共用 Avalonia 桌面界面和 PiuLink.Client.Core。支持保存
 ```sh
 python3 apps/linux-client/build.py --output artifacts/linux-client
 ```
+
+键盘按键映射使用 PiuLink 接收引擎，设置入口在客户端的串流设置。便携版构建时可以通过 `--engine-payload /path/to/payload` 加入对应架构的接收引擎。
