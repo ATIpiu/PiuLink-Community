@@ -359,6 +359,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 整合版 0.2.193",
+    tag: "windows-0.2.193",
+    date: "2026-11-30",
+    changes: ["主机信息传输中断时提示重新连接，离线电脑在首页直接显示检查步骤。", "修正主机授权不可达时误走旧版配对码，以及中文配对提示识别。"],
+  },
+  {
     title: "Windows 整合版 0.2.192",
     tag: "windows-0.2.192",
     date: "2026-11-30",
