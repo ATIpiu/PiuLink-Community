@@ -262,6 +262,18 @@ impl Sessions {
         }
     }
 
+    pub fn begin_restart(&self) -> bool {
+        let mut registry = self.registry.lock().unwrap();
+        !std::mem::replace(&mut registry.stopping, true)
+    }
+
+    pub fn can_save_configuration(&self) -> bool {
+        let registry = self.registry.lock().unwrap();
+        !registry.stopping
+            && registry.active.as_ref().is_none_or(|s| s.done.load(Ordering::Acquire))
+            && registry.application.as_ref().is_none_or(|a| a.done.load(Ordering::Acquire))
+    }
+
     pub fn cancel(&self, owner: &[u8]) -> bool {
         let active = self.registry.lock().unwrap();
         if let Some(app) = active

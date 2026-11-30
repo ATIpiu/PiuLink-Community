@@ -22,6 +22,7 @@ parser.add_argument("--port", required=True, type=int)
 parser.add_argument("--check-catalog", action="store_true")
 parser.add_argument("--check-lifecycle", action="store_true")
 parser.add_argument("--check-pairing-changes", action="store_true")
+parser.add_argument("--check-configuration", action="store_true")
 args = parser.parse_args()
 if args.check_catalog or args.check_lifecycle:
     # A launch binds the media sockets even when the test only requests negotiation.
@@ -114,7 +115,7 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
                 runpy.run_path(str(script))["check"](profile, args.port, request, header)
             try:
                 status, _ = request("held", args.port-5, "/serverinfo?uniqueid=qa", {})
-            except (ssl.SSLError, ConnectionResetError, http.client.RemoteDisconnected):
+            except (ssl.SSLError, ConnectionResetError, ConnectionAbortedError, http.client.RemoteDisconnected):
                 pass
             else:
                 assert status in (401, 403)
@@ -154,6 +155,9 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
             proc.wait(timeout=10)
     path.write_bytes(saved)
     verify(imported_id)
+    if args.check_configuration:
+        script = Path(__file__).resolve().parents[1] / "engine-config/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
     if args.check_pairing_changes:
         script = Path(__file__).with_name("wire_test.py")
         runpy.run_path(str(script))["check"](profile, args.port, request, connection, launch, header, imported_id)

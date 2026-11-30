@@ -144,6 +144,19 @@ pub fn active_displays() -> Vec<Value> {
     result
 }
 
+pub fn configured_output(name: &str) -> Option<String> {
+    let id = uuid::Uuid::parse_str(name).ok();
+    active_displays().iter().find_map(|display| {
+        let device_id = display["device_id"].as_str()?;
+        let matches = if let Some(id) = id {
+            uuid::Uuid::parse_str(device_id).ok() == Some(id)
+        } else {
+            display["display_name"].as_str()?.eq_ignore_ascii_case(name)
+        };
+        matches.then(|| device_id.to_owned())
+    })
+}
+
 /// Resolve the saved identity to a Desktop Duplication output on FFmpeg's default adapter.
 pub fn output_index(id: &str) -> anyhow::Result<u32> {
     use anyhow::{ensure, Context};

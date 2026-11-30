@@ -29,7 +29,7 @@ def check(profile, port, request, connection, launch, authorization, client_id):
         try:
             code, xml = request(client, port - 5, "/serverinfo?uniqueid=qa", {})
             return code == 200 and b"<PairStatus>1</PairStatus>" in xml
-        except (ssl.SSLError, ConnectionResetError, http.client.RemoteDisconnected):
+        except (ssl.SSLError, ConnectionResetError, ConnectionAbortedError, http.client.RemoteDisconnected):
             return False
 
     def ready():

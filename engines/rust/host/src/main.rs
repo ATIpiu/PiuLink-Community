@@ -98,7 +98,7 @@ impl Host {
         if let Some(encoder) = self.sessions.active_encoder() {
             return Ok(Some(encoder));
         }
-        Ok(codec::select(&self.catalog.video_settings()?))
+        Ok(codec::select(&self.catalog.video))
     }
 
     fn video_support(&self) -> Result<codec_support::CodecSupport> {
@@ -217,10 +217,11 @@ impl Host {
             "/launch" | "/resume" => {
                 let client = owner.context("unpaired launch")?;
                 let resume = path == "/resume";
-                let start = |output| {
+                let start = |output: Option<String>| {
                     ensure!(self.identity.authorized(client)?, "pairing revoked");
-                    let settings = self.catalog.video_settings()?;
-                    let encoder = codec::select(&settings).context("no working Windows video encoder")?;
+                    let settings = &self.catalog.video;
+                    let encoder = codec::select(settings).context("no working Windows video encoder")?;
+                    let output = output.or_else(|| settings.output.as_deref().and_then(display::configured_output));
                     if resume {
                         return self.sessions.launch(client, None, &q, ip, output, settings.capture.as_deref(), encoder);
                     }
@@ -306,6 +307,17 @@ impl Host {
         tls_stream.conn.send_close_notify();
         tls_stream.flush()?;
         Ok(())
+    }
+
+    fn shutdown(&self) -> ! {
+        self.sessions.shutdown();
+        let status = if let Err(error) = audio_route::recover_on_start() {
+            eprintln!("Audio restoration at service stop: {error}");
+            1
+        } else {
+            0
+        };
+        std::process::exit(status);
     }
 }
 
@@ -468,13 +480,7 @@ fn main() -> Result<()> {
             if unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
                 std::process::exit(1);
             }
-            managed.sessions.shutdown();
-            // Retry any output restoration the audio worker could not finish.
-            let status = if let Err(error) = audio_route::recover_on_start() {
-                eprintln!("Audio restoration at service stop: {error}");
-                1
-            } else { 0 };
-            std::process::exit(status);
+            managed.shutdown();
         })?;
     }
     Ok(listen(host, http, false)?)

@@ -257,7 +257,7 @@ fn change_clients(host: &Host, change: paired_clients::Change<'_>) -> Result<Val
     Ok(json!({"status":result.found}))
 }
 
-fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
+fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<(u16, Value)> {
     let mut data = Zeroizing::new(Vec::new());
     loop {
         let next = line(r, 16384 - data.len())?;
@@ -282,14 +282,16 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             .map(str::trim))
     };
     let save_app = req.method == Some("POST") && req.path == Some("/api/apps");
+    let save_config = req.method == Some("POST") && req.path == Some("/api/config");
+    let restart_route = req.method == Some("POST") && req.path == Some("/api/restart");
     let client_change = req.path.filter(|path| req.method == Some("POST") &&
         matches!(*path, "/api/clients/update" | "/api/clients/unpair" | "/api/clients/unpair-all"));
     let clear_clients = client_change == Some("/api/clients/unpair-all");
     // Consume known, bounded management bodies before closing rejected connections.
-    let body = (save_app || client_change.is_some()).then(|| -> Result<Vec<u8>> {
+    let body = (save_app || save_config || restart_route || client_change.is_some()).then(|| -> Result<Vec<u8>> {
         let length = field("Content-Length")?;
         let encoding = field("Transfer-Encoding")?;
-        if clear_clients && length.is_none() && encoding.is_none() {
+        if (clear_clients || restart_route) && length.is_none() && encoding.is_none() {
             Ok(Vec::new())
         } else {
             read_body(r, length, encoding)
@@ -309,15 +311,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
                     "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
                 )
             }
-            Some("/api/config") => (
-                200,
-                json!({
-                    "encoder": host.video_selection()?.map(|s| s.backend.name()).unwrap_or_default(),
-                    "capture": host.catalog.video_settings()?.capture.unwrap_or_default(),
-                    "port": host.port,
-                    "sunshine_name": host.name
-                }),
-            ),
+            Some("/api/config") => (200, host.catalog.configuration()?),
             Some("/api/apps") => match host.catalog.management() {
                 Ok(value) => (200, value),
                 Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
@@ -332,7 +326,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
         .filter(|_| req.method == Some("DELETE"))
         .and_then(|path| path.strip_prefix("/api/apps/"))
         .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()));
-    if close_app || save_app || delete_app.is_some() || client_change.is_some() {
+    if close_app || save_app || save_config || restart_route || delete_app.is_some() || client_change.is_some() {
         if close_app {
             let length = field("Content-Length")?;
             let encoding = field("Transfer-Encoding")?;
@@ -348,6 +342,17 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
                     return Ok((403, json!({"status":false})));
                 }
             }
+        }
+        if restart_route {
+            body.context("missing restart request")??;
+            let gate = host.gate.as_ref().context("device access is unavailable")?;
+            let _grants = gate.0.lock().unwrap();
+            *restart = host.sessions.begin_restart();
+            return Ok(if *restart {
+                (200, json!({"status":true}))
+            } else {
+                (409, json!({"status":false}))
+            });
         }
         if close_app {
             return Ok(if host.sessions.close_retained() {
@@ -387,6 +392,14 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
                         paired_clients::Change::Remove(uuid)
                     };
                     change_clients(host, change)
+                } else if save_config {
+                    let gate = host.gate.as_ref().context("device access is unavailable")?;
+                    let _grants = gate.0.lock().unwrap();
+                    if !host.sessions.can_save_configuration() {
+                        return Ok(json!({"status":false}));
+                    }
+                    host.catalog.save_configuration(&data)?;
+                    Ok(json!({"status":true}))
                 } else {
                     host.catalog.change(Change::Save(data))?;
                     Ok(json!({"status":true}))
@@ -394,6 +407,7 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             }
         })();
         return Ok(match result {
+            Ok(response) if save_config && response["status"] == false => (409, response),
             Ok(response) => (200, response),
             Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
         });
@@ -505,12 +519,13 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
             let tls = tls.clone();
             let workers = workers.clone();
             thread::spawn(move || {
+            let mut restart = false;
             let result = (|| -> Result<()> {
                 socket.set_read_timeout(Some(Duration::from_secs(4)))?;
                 socket.set_write_timeout(Some(Duration::from_secs(4)))?;
                 let connection = ServerConnection::new(tls)?;
                 let mut stream = StreamOwned::new(connection, socket);
-                let (code, response) = handle(&host, &mut BufReader::new(&mut stream))
+                let (code, response) = handle(&host, &mut BufReader::new(&mut stream), &mut restart)
                     .unwrap_or_else(|_| (400, json!({"status": false})));
                 let body = response.to_string();
                 let reason = match code {
@@ -529,6 +544,7 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
             })();
             if result.is_err() {eprintln!("Local management connection closed");}
             workers.fetch_sub(1, Ordering::Relaxed);
+            if restart { host.shutdown(); }
             });
         }
     })?;

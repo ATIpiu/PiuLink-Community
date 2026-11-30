@@ -500,6 +500,7 @@ impl Capture {
             None
         };
         let mut capture = Self::try_sources(m, &encoder_path()?, &ordered, deadline)?;
+        eprintln!("Video capture output: {index}");
         capture.hdr = metadata;
         Ok((
             capture,

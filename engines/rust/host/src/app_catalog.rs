@@ -132,6 +132,7 @@ pub struct Catalog {
     pub stream_audio: bool,
     pub sinks: crate::engine_config::AudioSinks,
     pub input: crate::input::Settings,
+    pub video: crate::engine_config::VideoSettings,
     cached: Mutex<(Vec<u8>, Arc<Vec<Application>>)>,
 }
 
@@ -153,11 +154,7 @@ impl Catalog {
             file.as_file().sync_all()?;
             file.persist_noclobber(&config)?;
         }
-        let settings = if config.try_exists()? {
-            fs::read_to_string(&config)?
-        } else {
-            String::new()
-        };
+        let settings = read_settings(&config)?;
         if !path.try_exists()? {
             let legacy = engine.join("config/apps.json");
             let data = if installed && legacy.try_exists()? {
@@ -177,16 +174,33 @@ impl Catalog {
             sinks: crate::engine_config::AudioSinks::read(&settings),
             input: crate::input::Settings::read(&settings),
             stream_audio: crate::engine_config::stream_audio(&settings),
+            video: crate::engine_config::VideoSettings::read(&settings),
             cached: Mutex::default(),
         })
     }
 
-    pub fn video_settings(&self) -> Result<crate::engine_config::VideoSettings> {
-        match fs::read_to_string(self.path.with_file_name("sunshine.conf")) {
-            Ok(settings) => Ok(crate::engine_config::VideoSettings::read(&settings)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(error) => Err(error.into()),
+    pub fn configuration(&self) -> Result<Value> {
+        let data = read_settings(&self.path.with_file_name("sunshine.conf"))?;
+        let mut response = serde_json::to_value(crate::engine_config::options(&data))?;
+        response["status"] = json!(true);
+        response["platform"] = json!("windows");
+        response["version"] = json!(env!("CARGO_PKG_VERSION"));
+        Ok(response)
+    }
+
+    pub fn save_configuration(&self, data: &Value) -> Result<()> {
+        let settings = crate::engine_config::serialize(data)?;
+        global_preparation(&settings)?;
+        let video = crate::engine_config::VideoSettings::read(&settings);
+        if !matches!(video.capture.as_deref(), None | Some("wgc" | "ddx")) {
+            bail!("unsupported Windows capture method");
         }
+        let profile = self.path.parent().context("missing configuration profile")?;
+        let mut file = tempfile::NamedTempFile::new_in(profile)?;
+        file.write_all(settings.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(profile.join("sunshine.conf"))?;
+        Ok(())
     }
 
     pub fn management(&self) -> Result<Value> {
@@ -232,6 +246,14 @@ impl Catalog {
             .find(|app| Some(app.id) == id)
             .map(|app| app.image.clone())
             .unwrap_or_else(|| BOX_IMAGE.into())
+    }
+}
+
+fn read_settings(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(settings) => Ok(settings),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error.into()),
     }
 }
 
