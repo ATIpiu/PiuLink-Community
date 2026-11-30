@@ -27,6 +27,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_connection_start /EXPORT:pl_client_connection_unwind
         QMAKE_LFLAGS += /EXPORT:pl_client_termination_signal /EXPORT:pl_client_termination_classify
         QMAKE_LFLAGS += /EXPORT:pl_write_key /EXPORT:pl_pointer_relative /EXPORT:pl_pad_write /EXPORT:pl_batch_input
+        QMAKE_LFLAGS += /EXPORT:pl_client_control_seal /EXPORT:pl_client_control_open /EXPORT:pl_opus_crypt
         LIBS += "$$rustlib" ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib
     } else {
         rustlib = $$PIULINK_STAGE/target/release/libpiulink_stream_core.a

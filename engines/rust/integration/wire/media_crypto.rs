@@ -1,15 +1,48 @@
 use aes_gcm::{
-    aead::{AeadInPlace, KeyInit},
+    aead::{generic_array::ArrayLength, AeadInPlace, KeyInit},
     aes::{
         self,
         cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit},
     },
-    Aes128Gcm, Nonce, Tag,
+    AesGcm, Nonce, Tag,
 };
 use std::{ptr, slice};
 
 /// The outer four bytes count only the following sequence, tag and ciphertext.
 pub(crate) fn control(key: &[u8], host: bool, encrypt: bool, seq: u32, wire: &mut [u8]) -> bool {
+    control_packet(key, true, host, encrypt, seq, wire)
+}
+
+fn crypt_control<N: ArrayLength<u8>>(
+    key: &[u8],
+    nonce: &Nonce<N>,
+    body: &mut [u8],
+    tag: &mut [u8],
+    encrypt: bool,
+) -> bool {
+    let Ok(aes) = AesGcm::<aes::Aes128, N>::new_from_slice(key) else {
+        return false;
+    };
+    if encrypt {
+        let Ok(result) = aes.encrypt_in_place_detached(nonce, b"", body) else {
+            return false;
+        };
+        tag.copy_from_slice(&result);
+        true
+    } else {
+        aes.decrypt_in_place_detached(nonce, b"", body, Tag::from_slice(tag))
+            .is_ok()
+    }
+}
+
+pub(crate) fn control_packet(
+    key: &[u8],
+    modern: bool,
+    host: bool,
+    encrypt: bool,
+    seq: u32,
+    wire: &mut [u8],
+) -> bool {
     if !(28..=65539).contains(&wire.len()) {
         return false;
     }
@@ -23,35 +56,31 @@ pub(crate) fn control(key: &[u8], host: bool, encrypt: bool, seq: u32, wire: &mu
         }
         u32::from_le_bytes(hdr[4..8].try_into().unwrap())
     };
-    let mut nonce = [0; 12];
-    nonce[..4].copy_from_slice(&seq.to_le_bytes());
-    nonce[10] = if host { b'H' } else { b'C' };
-    nonce[11] = b'C';
-    let Ok(aes) = Aes128Gcm::new_from_slice(key) else {
+    let valid_payload =
+        |body: &[u8]| u16::from_le_bytes([body[2], body[3]]) as usize == body.len() - 4;
+    if encrypt && !valid_payload(body) {
         return false;
+    }
+    let sealed = if modern {
+        let mut nonce = [0; 12];
+        nonce[..4].copy_from_slice(&seq.to_le_bytes());
+        nonce[10] = if host { b'H' } else { b'C' };
+        nonce[11] = b'C';
+        crypt_control(key, (&nonce).into(), body, &mut hdr[8..], encrypt)
+    } else {
+        let mut nonce = [0; 16];
+        nonce[0] = seq as u8;
+        crypt_control(key, (&nonce).into(), body, &mut hdr[8..], encrypt)
     };
+    if !sealed {
+        return false;
+    }
     if encrypt {
-        if u16::from_le_bytes([body[2], body[3]]) as usize != body.len() - 4 {
-            return false;
-        }
-        let Ok(tag) = aes.encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", body) else {
-            return false;
-        };
         hdr[..2].copy_from_slice(&1u16.to_le_bytes());
         hdr[2..4].copy_from_slice(&length.to_le_bytes());
         hdr[4..8].copy_from_slice(&seq.to_le_bytes());
-        hdr[8..].copy_from_slice(&tag);
-        true
-    } else {
-        aes.decrypt_in_place_detached(
-            Nonce::from_slice(&nonce),
-            b"",
-            body,
-            Tag::from_slice(&hdr[8..]),
-        )
-        .is_ok()
-            && u16::from_le_bytes([body[2], body[3]]) as usize == body.len() - 4
     }
+    encrypt || valid_payload(body)
 }
 
 #[no_mangle]

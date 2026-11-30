@@ -16,6 +16,8 @@ mod frame;
 mod client_audio;
 #[cfg(any(target_os = "windows", test))]
 mod client_connection;
+#[cfg(target_os = "windows")]
+mod client_control_cipher;
 #[cfg(any(target_os = "windows", test))]
 mod client_decoder;
 #[cfg(any(target_os = "windows", test))]
@@ -36,6 +38,9 @@ mod keyboard;
 #[cfg(any(target_os = "windows", test))]
 #[path = "../wire/pointer.rs"]
 mod pointer;
+#[cfg(target_os = "windows")]
+#[path = "../wire/media_crypto.rs"]
+mod media_crypto;
 #[cfg(any(target_env = "ohos", test))]
 #[path = "../wire/audio_playout.rs"]
 mod audio_playout;

@@ -177,6 +177,59 @@ def control_interrupt(text):
     return text.replace(marker, "LiInterruptConnection();")
 
 
+def control_cipher(text):
+    text = once(text, "static uint32_t currentEnetSequenceNumber;", "static uint64_t currentEnetSequenceNumber;")
+    for context in ("encryptionCtx", "decryptionCtx"):
+        text = once(text, f"static PPLT_CRYPTO_CONTEXT {context};\n", "")
+        text = once(text, f"    {context} = PltCreateCryptoContext();\n", "")
+        text = once(text, f"    PltDestroyCryptoContext({context});\n", "")
+    start = text.index("typedef struct _NVCTL_ENET_PACKET_HEADER_V2")
+    end = text.index("typedef struct _QUEUED_FRAME_INVALIDATION_TUPLE", start)
+    text = text[:start] + text[end:]
+    start = text.index("static bool encryptControlMessage(")
+    end = text.index("static void enetPacketFreeCb(", start)
+    text = text[:start] + text[end:]
+    start = text.index("    if (encryptedControlStream) {", text.index("static bool sendMessageEnet("))
+    end = text.index("        // enetMutex still locked here", start)
+    text = text[:start] + """    if (paylen < 0 || (paylen && !payload)) {
+        return false;
+    }
+    if (encryptedControlStream) {
+        enetPacket = enet_packet_create(NULL, PL_CONTROL_HEADER + (size_t)paylen, flags);
+        if (enetPacket == NULL) {
+            return false;
+        }
+        if (paylen) {
+            memcpy(enetPacket->data + PL_CONTROL_HEADER, payload, paylen);
+        }
+        PltLockMutex(&enetMutex);
+        if (!pl_client_control_seal((const uint8_t*)StreamConfig.remoteInputAesKey,
+                                    (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0,
+                                    &currentEnetSequenceNumber, (uint16_t)ptype,
+                                    enetPacket->data, enetPacket->dataLength)) {
+            Limelog("Failed to encrypt control stream message\\n");
+            enet_packet_destroy(enetPacket);
+            PltUnlockMutex(&enetMutex);
+            return false;
+        }
+
+""" + text[end:]
+    start = text.index("                    PNVCTL_ENCRYPTED_PACKET_HEADER encHdr;")
+    end = text.index("                    // We need to byteswap", start)
+    return '#include "piulink_client_control_cipher.h"\n' + text[:start] + """                    size_t opened = pl_client_control_open((const uint8_t*)StreamConfig.remoteInputAesKey,
+                        (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0,
+                        event.packet->data, event.packet->dataLength);
+                    if (opened == 0 || (ctlHdr = malloc(opened)) == NULL) {
+                        Limelog("Failed to decrypt control packet of size %d\\n", (int)event.packet->dataLength);
+                        enet_packet_destroy(event.packet);
+                        continue;
+                    }
+                    memcpy(ctlHdr, event.packet->data + PL_CONTROL_V1_OFFSET, opened);
+                    packetLength = (int)opened;
+
+""" + text[end:]
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
@@ -188,12 +241,14 @@ def integrate(src, platform):
         wire = here.parent / "wire"
         sys.path.insert(0, str(wire))
         from input_adapter import client_inputs, client_keyboard
+        from media_crypto_adapter import client_audio
         from pointer_adapter import client as client_pointer
 
         replacements["InputStream.c"] = lambda text: client_inputs(client_pointer(client_keyboard(text)))
         shutil.copy2(wire / "fec.h", src / "piulink_fec.h")
         replacements["Connection.c"] = connection
-        replacements["ControlStream.c"] = control_interrupt
+        replacements["ControlStream.c"] = lambda text: control_cipher(control_interrupt(text))
+        replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + client_audio(text)
         replacements["Limelight-internal.h"] = lambda text: once(
             text, "extern volatile bool ConnectionInterrupted;",
             '#include "piulink_client_termination.h"\n#define ConnectionInterrupted (pl_client_termination_interrupted())',
@@ -201,6 +256,7 @@ def integrate(src, platform):
         shutil.copy2(here / "client_connection.inc", src / "piulink_connection.inc")
         shutil.copy2(here / "piulink_client_connection.h", src)
         shutil.copy2(here / "piulink_client_termination.h", src)
+        shutil.copy2(here / "piulink_client_control_cipher.h", src)
     updates = []
     for name, transform in replacements.items():
         path = src / name

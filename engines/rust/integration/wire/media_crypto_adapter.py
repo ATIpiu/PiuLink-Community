@@ -60,9 +60,7 @@ def host(code):
     return code
 
 
-def client(native):
-    path=native/"AudioStream.c"
-    code=path.read_text()
+def client_audio(code):
     start=code.index("        if (!PltDecryptMessage(audioDecryptionCtx")
     end=code.index('            Limelog("Failed to decrypt audio',start)
     code=code[:start]+"""        dataLength=pl_opus_crypt((const uint8_t*)StreamConfig.remoteInputAesKey,sizeof(StreamConfig.remoteInputAesKey),
@@ -71,7 +69,12 @@ def client(native):
 """+code[end:]
     for line in ["static PPLT_CRYPTO_CONTEXT audioDecryptionCtx;","    audioDecryptionCtx = PltCreateCryptoContext();","    PltDestroyCryptoContext(audioDecryptionCtx);"]:
         code=code.replace(line+"\n","")
-    path.write_text(code)
+    return code
+
+
+def client(native):
+    path=native/"AudioStream.c"
+    path.write_text(client_audio(path.read_text()))
     path=native/"ControlStream.c"
     code='#include "piulink_fec.h"\n'+path.read_text()
     code=code.replace("static uint32_t currentEnetSequenceNumber;","static uint64_t currentEnetSequenceNumber;")
