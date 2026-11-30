@@ -106,7 +106,7 @@ src/confighttp.cpp,1264,1280,getPiuLinkState,unreviewed
 src/confighttp.cpp,1282,1295,getLogs,headers and text replayed with paired history restart verified; legacy log path intentionally excluded (audit/admin-logs)
 src/confighttp.cpp,1314,1376,savePassword,Windows Rust replay and HTTPS tests with disposable vault and recovery; installed UI acceptance open (audit/admin-password)
 src/confighttp.cpp,1392,1427,savePin,replayed and Windows standalone HTTPS tested; gated refusal retained (audit/admin-pin)
-src/confighttp.cpp,1436,1451,resetDisplayDevicePersistence,unreviewed
+src/confighttp.cpp,1436,1451,resetDisplayDevicePersistence,replayed and isolated Windows HTTPS reset checked with retained lease (audit/reset-display-persistence)
 src/confighttp.cpp,1460,1474,restart,unreviewed
 src/confighttp.cpp,1483,1532,getViGEmBusStatus,driver metadata response replayed and Windows HTTPS tested (audit/admin-readonly)
 src/confighttp.cpp,1541,1602,installViGEmBus,unreviewed
@@ -180,7 +180,7 @@ src/display_device.cpp,748,758,map_output_name,unreviewed
 src/display_device.cpp,760,774,configure_display,unreviewed
 src/display_device.cpp,776,791,configure_display,unreviewed
 src/display_device.cpp,793,796,revert_configuration,unreviewed
-src/display_device.cpp,798,811,reset_persistence,unreviewed
+src/display_device.cpp,798,811,reset_persistence,pinned reset and file clear replayed; independent Rust recovery ownership preserved (audit/reset-display-persistence)
 src/display_device.cpp,813,823,enumerate_devices,unreviewed
 src/display_device.cpp,825,852,parse_configuration,unreviewed
 src/entry_handler.cpp,29,35,launch_ui,unreviewed

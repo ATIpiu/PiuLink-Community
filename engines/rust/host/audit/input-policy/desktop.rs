@@ -109,12 +109,19 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
         SetCursorPos(160, 160).unwrap();
     }
     collect();
+    assert_eq!(unsafe { WindowFromPoint(POINT { x: 160, y: 160 }) }, handle);
+    if unsafe { GetForegroundWindow() } != handle {
+        // Windows can deny activation from a background test runner. Activate
+        // only the fixture, after verifying that it owns the cursor position.
+        super::send(super::button(1, false).unwrap()).unwrap();
+        super::send(super::button(1, true).unwrap()).unwrap();
+        collect();
+    }
     assert_eq!(
         unsafe { GetForegroundWindow() },
         handle,
         "fixture must own the foreground"
     );
-    assert_eq!(unsafe { WindowFromPoint(POINT { x: 160, y: 160 }) }, handle);
 
     let key = [29; 16];
     let mut sequence = 0;
