@@ -13,8 +13,14 @@ const SLOW_OPUS: u32 = 0x08;
 const ARBITRARY_AUDIO_DURATION: u32 = 0x10;
 const HEVC_FORMATS: u32 = 0x0f00;
 const AV1_FORMATS: u32 = 0xf000;
-const HDR_FORMATS: u32 = 0xaa00;
 const YUV444_FORMATS: u32 = 0xcc04;
+
+#[derive(Clone, Copy)]
+enum OfferStyle {
+    Desktop,
+    #[cfg(any(target_os = "android", test))]
+    Android,
+}
 
 #[repr(C)]
 pub struct Configuration {
@@ -83,7 +89,7 @@ impl Sdp {
     }
 }
 
-fn build(c: &Configuration, address: &str) -> io::Result<(Sdp, Effects)> {
+fn build(c: &Configuration, address: &str, style: OfferStyle) -> io::Result<(Sdp, Effects)> {
     let version = (c.version[0], c.version[1], c.version[2]);
     let major = version.0;
     let sunshine = c.version[3] < 0;
@@ -122,10 +128,12 @@ fn build(c: &Configuration, address: &str) -> io::Result<(Sdp, Effects)> {
             }
         }
         sdp.attr("x-ss-general.encryptionEnabled", effects.encryption_enabled)?;
-        sdp.attr(
-            "x-ss-video[0].chromaSamplingType",
-            u8::from(c.video_format & YUV444_FORMATS != 0),
-        )?;
+        if matches!(style, OfferStyle::Desktop) {
+            sdp.attr(
+                "x-ss-video[0].chromaSamplingType",
+                u8::from(c.video_format & YUV444_FORMATS != 0),
+            )?;
+        }
     }
 
     if effects.encryption_enabled & VIDEO_ENCRYPTION != 0 {
@@ -260,9 +268,14 @@ fn build(c: &Configuration, address: &str) -> io::Result<(Sdp, Effects)> {
             sdp.attr("x-nv-vqos[0].bitStreamFormat", 0)?;
         }
         if major >= 7 {
+            let hdr_formats = match style {
+                OfferStyle::Desktop => 0xaa00,
+                #[cfg(any(target_os = "android", test))]
+                OfferStyle::Android => 0x2200,
+            };
             sdp.attr(
                 "x-nv-video[0].dynamicRangeMode",
-                u8::from(c.video_format & HDR_FORMATS != 0),
+                u8::from(c.video_format & hdr_formats != 0),
             )?;
             sdp.attr(
                 "x-nv-video[0].maxNumReferenceFrames",
@@ -311,13 +324,38 @@ pub unsafe extern "C" fn pl_client_sdp_offer(
     output: *mut Effects,
     allocate: unsafe extern "C" fn(usize) -> *mut c_void,
 ) -> *mut c_char {
+    offer(config, address, length, output, allocate, OfferStyle::Desktop)
+}
+
+/// Android's Moonlight baseline does not advertise the desktop YUV 4:4:4
+/// extension. Keep its ANNOUNCE wire format while sharing the SDP generator.
+#[cfg(any(target_os = "android", test))]
+#[no_mangle]
+pub unsafe extern "C" fn pl_android_sdp_offer(
+    config: &Configuration,
+    address: *const c_char,
+    length: &mut i32,
+    output: *mut Effects,
+    allocate: unsafe extern "C" fn(usize) -> *mut c_void,
+) -> *mut c_char {
+    offer(config, address, length, output, allocate, OfferStyle::Android)
+}
+
+unsafe fn offer(
+    config: &Configuration,
+    address: *const c_char,
+    length: &mut i32,
+    output: *mut Effects,
+    allocate: unsafe extern "C" fn(usize) -> *mut c_void,
+    style: OfferStyle,
+) -> *mut c_char {
     if address.is_null() || output.is_null() {
         return ptr::null_mut();
     }
     let Ok(address) = CStr::from_ptr(address).to_str() else {
         return ptr::null_mut();
     };
-    let Ok((sdp, effects)) = build(config, address) else {
+    let Ok((sdp, effects)) = build(config, address, style) else {
         return ptr::null_mut();
     };
     let data = allocate(sdp.0.len() + 1).cast::<u8>();

@@ -61,6 +61,12 @@ mod decode_unit;
 mod display_queue;
 mod feedback;
 mod client_control_route;
+#[cfg(target_os = "android")]
+#[path = "../portable/client_rtsp_enet.rs"]
+mod client_rtsp_enet;
+#[cfg(any(target_os = "android", test))]
+#[path = "../portable/client_sdp_offer.rs"]
+mod client_sdp_offer;
 mod rtsp_record;
 mod video_cipher;
 mod rtsp_tcp;

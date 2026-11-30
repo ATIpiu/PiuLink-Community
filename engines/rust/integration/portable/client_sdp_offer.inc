@@ -18,8 +18,11 @@ typedef struct {
     bool audioEncryption, highQualitySurround;
 } PlSdpEffects;
 
-extern char *pl_client_sdp_offer(const PlSdpConfiguration *, const char *, int32_t *,
-                                 PlSdpEffects *, void *(*)(size_t));
+#ifndef PIULINK_SDP_OFFER
+#define PIULINK_SDP_OFFER pl_client_sdp_offer
+#endif
+extern char *PIULINK_SDP_OFFER(const PlSdpConfiguration *, const char *, int32_t *,
+                               PlSdpEffects *, void *(*)(size_t));
 
 char *getSdpPayloadForStreamConfig(int rtspClientVersion, int *length) {
     LC_ASSERT(StreamConfig.streamingRemotely != STREAM_CFG_AUTO);
@@ -41,7 +44,7 @@ char *getSdpPayloadForStreamConfig(int rtspClientVersion, int *length) {
         HighQualitySurroundSupported, AppVersionQuad[0] >= 7 && isReferenceFrameInvalidationSupportedByDecoder(),
     };
     PlSdpEffects effects;
-    char *payload = pl_client_sdp_offer(&config, address, length, &effects, malloc);
+    char *payload = PIULINK_SDP_OFFER(&config, address, length, &effects, malloc);
     if (payload == NULL)
         return NULL;
     StreamConfig.packetSize = effects.packetSize;
