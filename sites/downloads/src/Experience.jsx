@@ -360,6 +360,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "公网邀请连接失败诊断",
+    tag: "windows-0.2.196",
+    date: "2026-11-30",
+    changes: [
+      "Windows 和 Android 的邀请失败弹窗会区分公网入口关闭与 P2P 打洞未成功。",
+      "新版 Windows Host 会保存公网入口设置，并在重启后恢复。",
+    ],
+  },
+  {
     title: "各平台串流更新与远程演示",
     tag: "windows-0.2.195",
     date: "2026-11-30",
