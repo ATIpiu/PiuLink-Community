@@ -115,16 +115,30 @@ fn matched<'a>(devices: &'a [[String; 4]], name: &str, adapter_only: bool) -> Op
     None
 }
 
+// Sunshine encodes a virtual endpoint's channel profile and endpoint ID in
+// the sink name. The Rust capture route uses the negotiated channel count.
+fn virtual_sink_id(sink: &str) -> Option<&str> {
+    let encoded = sink.strip_prefix("virtual-")?;
+    ["Stereo", "Surround 5.1", "Surround 7.1"]
+        .into_iter()
+        .find_map(|format| encoded.strip_prefix(format))
+}
+
 impl Route {
     fn select<'a>(&self, devices: &'a [[String; 4]], default: &'a str) -> Result<(&'a str, bool)> {
         let physical = self.sinks.physical.as_deref();
         if !self.local_playback || (physical.is_none() && default.is_empty()) {
-            let virtual_name = self.sinks.virtual_sink.as_deref();
-            if let Some(id) = matched(
-                devices,
-                virtual_name.unwrap_or("Steam Streaming Speakers"),
-                virtual_name.is_none(),
-            ) {
+            let virtual_id = match self.sinks.virtual_sink.as_deref() {
+                Some(name) => match virtual_sink_id(name) {
+                    Some(id) => devices
+                        .iter()
+                        .map(|device| device[0].as_str())
+                        .find(|device_id| *device_id == id),
+                    None => matched(devices, name, false),
+                },
+                None => matched(devices, "Steam Streaming Speakers", true),
+            };
+            if let Some(id) = virtual_id {
                 return Ok((id, true));
             }
         }
@@ -206,6 +220,55 @@ impl Route {
         );
         eprintln!("Audio: session output selected");
         Ok(lease)
+    }
+}
+
+#[cfg(test)]
+mod virtual_sink_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_supported_virtual_sink_profiles_and_preserves_endpoint_id() {
+        for input in [
+            "virtual-Stereo{0.0.0.00000000}.{ABC}",
+            "virtual-Surround 5.1{0.0.0.00000000}.{ABC}",
+            "virtual-Surround 7.1{0.0.0.00000000}.{ABC}",
+        ] {
+            assert_eq!(virtual_sink_id(input), Some("{0.0.0.00000000}.{ABC}"));
+        }
+    }
+
+    #[test]
+    fn preserves_sunshine_prefix_and_format_matching_rules() {
+        assert_eq!(virtual_sink_id("virtual-Stereo"), Some(""));
+        for input in [
+            "Virtual-Stereo{ID}",
+            "virtual-stereo{ID}",
+            "virtual-Surround 5{ID}",
+            "physical-Stereo{ID}",
+            "virtual-Unknown{ID}",
+        ] {
+            assert_eq!(virtual_sink_id(input), None, "{input}");
+        }
+        assert_eq!(virtual_sink_id("virtual-StereoX"), Some("X"));
+    }
+
+    #[test]
+    fn encoded_virtual_sink_routes_by_endpoint_id() {
+        let devices = vec![
+            ["{physical}", "Speakers", "speaker", "Physical"].map(str::to_owned),
+            ["{virtual}", "Virtual Speakers", "speaker", "Steam Streaming Speakers"]
+                .map(str::to_owned),
+        ];
+        let route = Route {
+            sinks: AudioSinks {
+                physical: None,
+                virtual_sink: Some("virtual-Surround 5.1{virtual}".into()),
+            },
+            local_playback: false,
+            continuous: false,
+        };
+        assert_eq!(route.select(&devices, "{physical}").unwrap(), ("{virtual}", true));
     }
 }
 
