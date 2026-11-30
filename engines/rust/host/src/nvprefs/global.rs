@@ -17,11 +17,44 @@ impl GlobalProfile {
         )
     }
 
+    /// Reconcile the process-wide NVIDIA setting at the start of a new stream.
+    /// Keep the first snapshot while our desired value is still live. If another
+    /// program changed it, conditionally restore/retire our prior journal first,
+    /// then take a fresh write-ahead snapshot before applying the setting again.
+    pub(crate) fn refresh(slot: &mut Option<Self>, enabled: bool) -> Result<()> {
+        if slot.is_some() {
+            let observed = {
+                let drs = Drs::open()?;
+                drs.setting(drs.base_profile()?, OPENGL_PRESENT)?
+            };
+            if still_ours(enabled, observed) {
+                return Ok(());
+            }
+
+            // A live non-owned value signals an external edit. The old journal's
+            // RestorePlan keeps that edit, and only then can its record be retired.
+            // Move the lease out so a failed restoration remains recoverable on disk.
+            let mut old = slot.take().expect("slot was observed as occupied");
+            old.finish()?;
+        }
+        *slot = GlobalProfile::start(enabled)?;
+        Ok(())
+    }
+
     pub(crate) fn finish(&mut self) -> Result<()> {
         self.0
             .take()
             .map_or(Ok(()), |journal| finish(journal, restore))
     }
+}
+
+fn still_ours(enabled: bool, observed: Option<Setting>) -> bool {
+    enabled
+        && observed
+            == Some(Setting {
+                value: PRESENT_PREFER_ENABLED,
+                local: true,
+            })
 }
 
 impl Drop for GlobalProfile {
@@ -230,6 +263,45 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn refresh_recheck_keeps_live_journal_and_new_snapshot_tracks_external_revision() {
+        assert!(still_ours(true, Some(APPLIED)));
+        assert!(!still_ours(false, Some(APPLIED)));
+        assert!(!still_ours(true, Some(ORIGINAL)));
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("undo.json");
+        let external = Setting { value: 2, local: true };
+        let value = Cell::new(Some(ORIGINAL));
+        let first = begin(
+            &path,
+            true,
+            || Ok(value.get()),
+            |_| { value.set(Some(APPLIED)); Ok(true) },
+            |_| unreachable!(),
+        ).unwrap().unwrap();
+        assert!(UndoJournal::open(&path).is_err());
+        assert!(still_ours(true, value.get())); // recheck makes no journal/write change
+
+        value.set(Some(external));
+        finish(first, |data| simulate_restore(data, &value)).unwrap();
+        assert_eq!(value.get(), Some(external));
+        let second = begin(
+            &path,
+            true,
+            || Ok(value.get()),
+            |observed| {
+                assert_eq!(observed, Some(external));
+                value.set(Some(APPLIED));
+                Ok(true)
+            },
+            |_| unreachable!(),
+        ).unwrap().unwrap();
+        assert_eq!(second.data().opengl_swapchain.as_ref().unwrap().undo_value, Some(external.value));
+        finish(second, |data| simulate_restore(data, &value)).unwrap();
+        assert_eq!(value.get(), Some(external));
     }
 
     #[test]

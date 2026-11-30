@@ -39,6 +39,7 @@ pub struct Sessions {
     base: u16,
     audio_sinks: Option<AudioSinks>,
     input: crate::input::Settings,
+    windows: Arc<WindowsSessionSettings>,
 }
 pub struct Launch(std::sync::mpsc::Receiver<Result<u16>>);
 impl Launch {
@@ -66,6 +67,61 @@ fn playback_mode(request: Option<&str>, retained: Option<bool>) -> Result<bool> 
     }
 }
 
+pub(crate) struct NvidiaProfiles {
+    high_power: bool,
+    global_dxgi: bool,
+    global: Mutex<Option<crate::nvprefs::GlobalProfile>>,
+}
+
+impl NvidiaProfiles {
+    pub(crate) fn start(high_power: bool, global_dxgi: bool) -> Self {
+        let profiles = Self {
+            high_power,
+            global_dxgi,
+            global: Mutex::new(None),
+        };
+        profiles.refresh();
+        profiles
+    }
+
+    fn refresh(&self) {
+        if let Err(error) = crate::nvprefs::configure_application(self.high_power) {
+            eprintln!("NVIDIA application profile: {error:#}");
+        }
+        if let Err(error) = crate::nvprefs::GlobalProfile::refresh(
+            &mut self.global.lock().unwrap(),
+            self.global_dxgi,
+        ) {
+            eprintln!("NVIDIA global profile: {error:#}");
+        }
+    }
+
+    fn restore(&self) -> Result<()> {
+        if let Some(mut profile) = self.global.lock().unwrap().take() {
+            profile.finish()?;
+        }
+        Ok(())
+    }
+}
+
+struct WindowsSessionSettings {
+    nvidia: Option<NvidiaProfiles>,
+}
+
+impl WindowsSessionSettings {
+    fn begin(&self) -> (crate::stream_platform::StreamPlatform, Option<crate::stream_mouse_keys::Lease>) {
+        let tuning = crate::stream_platform::StreamPlatform::start();
+        if let Some(nvidia) = &self.nvidia {
+            nvidia.refresh();
+        }
+        let mouse = crate::stream_mouse_keys::Lease::acquire().unwrap_or_else(|error| {
+            eprintln!("Session Mouse Keys: {error:#}");
+            None
+        });
+        (tuning, mouse)
+    }
+}
+
 impl Sessions {
     pub fn new(
         bind: Bind,
@@ -81,7 +137,18 @@ impl Sessions {
             base,
             audio_sinks,
             input,
+            windows: Arc::new(WindowsSessionSettings { nvidia: None }),
         })
+    }
+
+    pub(crate) fn configure_nvidia(&mut self, high_power: bool, global_dxgi: bool) {
+        self.windows = Arc::new(WindowsSessionSettings {
+            nvidia: Some(NvidiaProfiles::start(high_power, global_dxgi)),
+        });
+    }
+
+    pub(crate) fn restore_nvidia(&self) -> Result<()> {
+        self.windows.nvidia.as_ref().map_or(Ok(()), NvidiaProfiles::restore)
     }
 
     pub fn diagnostics(&self) -> &Diagnostics {
@@ -171,6 +238,7 @@ impl Sessions {
         let listener = self.rtsp.try_clone()?;
         let port = listener.local_addr()?.port();
         let mut transport = Transport::new(local, Some(self.base), encoder)?;
+        transport.windows = Some(self.windows.clone());
         transport.output = output;
         transport.prepared_display = prepared_display;
         transport.capture = capture.map(str::to_owned);
@@ -429,6 +497,7 @@ struct Transport {
     requested_mode: Option<String>,
     output: Option<String>,
     prepared_display: bool,
+    windows: Option<Arc<WindowsSessionSettings>>,
     audio: UdpSocket,
     video: UdpSocket,
     control: UdpSocket,
@@ -454,6 +523,7 @@ impl Transport {
             surround: None,
             output: None,
             prepared_display: false,
+            windows: None,
             audio: bind(11)?,
             video: bind(9)?,
             control: bind(10)?,
@@ -604,6 +674,10 @@ impl Transport {
             socket.write_all(&record)?;
             drop(socket);
             if play {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let _windows = self.windows.as_deref().map(WindowsSessionSettings::begin);
                 playing.store(true, Ordering::Release);
                 diagnostics.record(Event::SessionNegotiated);
                 return media::stream(

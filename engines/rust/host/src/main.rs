@@ -76,6 +76,8 @@ mod recovery;
 #[path = "../../integration/wire/rtsp_record.rs"]
 mod rtsp_record;
 mod session;
+mod stream_mouse_keys;
+mod stream_platform;
 mod paired_clients;
 mod video_control;
 mod video_fec;
@@ -119,7 +121,6 @@ struct Host {
     gate: Option<admin::Gate>,
     upnp: Vec<upnp_worker::Worker>,
     discovery: Mutex<Option<mdns::Publisher>>,
-    nvidia_global: Mutex<Option<nvprefs::GlobalProfile>>,
 }
 
 impl Host {
@@ -359,7 +360,11 @@ impl Host {
         } else {
             0
         };
-        if let Err(error) = self.restore_nvidia_global() {
+        if let Err(error) = stream_mouse_keys::recover() {
+            eprintln!("Mouse Keys restoration at service stop: {error:#}");
+            status = 1;
+        }
+        if let Err(error) = self.sessions.restore_nvidia() {
             eprintln!("NVIDIA global profile restoration at service stop: {error:#}");
             status = 1;
         }
@@ -375,13 +380,6 @@ impl Host {
         publisher
     }
 
-    fn restore_nvidia_global(&self) -> Result<()> {
-        let mut global = self.nvidia_global.lock().unwrap();
-        if let Some(mut profile) = global.take() {
-            profile.finish()?;
-        }
-        Ok(())
-    }
 }
 
 fn escape(s: &str) -> String {
@@ -430,13 +428,17 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[1] == "--recover-worker-state" {
         let audio = audio_route::recover_on_start();
         let graphics = nvprefs::restore_legacy_undo();
+        let mouse_keys = stream_mouse_keys::recover();
         if let Err(ref error) = audio {
             eprintln!("Audio worker recovery: {error:#}");
         }
         if let Err(ref error) = graphics {
             eprintln!("NVIDIA worker recovery: {error:#}");
         }
-        return audio.and(graphics);
+        if let Err(ref error) = mouse_keys {
+            eprintln!("Mouse Keys worker recovery: {error:#}");
+        }
+        return audio.and(graphics).and(mouse_keys);
     }
     let stop_event = match &args[1..] {
         [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
@@ -500,6 +502,9 @@ fn main() -> Result<()> {
     if let Err(error) = &audio_recovery {
         eprintln!("Audio: pending output restoration: {error}");
     }
+    if let Err(error) = stream_mouse_keys::recover() {
+        eprintln!("Mouse Keys: pending session restoration: {error:#}");
+    }
     let catalog = app_catalog::Catalog::open(
         &profile,
         env::current_exe()?
@@ -512,32 +517,24 @@ fn main() -> Result<()> {
         Some(bind) => bind,
         None => catalog.configured_bind()?,
     };
-    let sessions = session::Sessions::new(
+    let http = bind.tcp(port)?;
+    let https = bind.tcp(port - 5)?;
+    let management = (gated || standalone_pin_admin)
+        .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1)))
+        .transpose()?;
+    let mut sessions = session::Sessions::new(
         bind,
         port,
         catalog.stream_audio.then(|| catalog.sinks.clone()),
         catalog.input,
         diagnostics_history::open(&profile),
     )?;
+    if installed {
+        sessions.configure_nvidia(catalog.nvidia_high_power, catalog.nvidia_global_dxgi);
+    }
     if audio_recovery.is_err() {
         sessions.diagnostics().record(diagnostics::Event::AudioRecoveryFailed);
     }
-    let http = bind.tcp(port)?;
-    let https = bind.tcp(port - 5)?;
-    let management = (gated || standalone_pin_admin)
-        .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1)))
-        .transpose()?;
-    let nvidia_global = if installed {
-        if let Err(error) = nvprefs::configure_application(catalog.nvidia_high_power) {
-            eprintln!("NVIDIA application profile: {error:#}");
-        }
-        nvprefs::GlobalProfile::start(catalog.nvidia_global_dxgi).unwrap_or_else(|error| {
-            eprintln!("NVIDIA global profile: {error:#}");
-            None
-        })
-    } else {
-        None
-    };
     let mut upnp = Vec::new();
     if catalog.upnp && gated {
         for result in [
@@ -569,7 +566,6 @@ fn main() -> Result<()> {
         gate: gated.then(admin::Gate::default),
         upnp,
         discovery: Mutex::new(discovery),
-        nvidia_global: Mutex::new(nvidia_global),
     });
     host.sessions.diagnostics().record(diagnostics::Event::ListenersReady);
     if let Some(management) = management {
@@ -630,11 +626,14 @@ fn main() -> Result<()> {
     for upnp in &host.upnp {
         upnp.request_stop();
     }
-    drop(host.begin_discovery_shutdown());
+    let discovery = host.begin_discovery_shutdown();
+    host.sessions.shutdown();
+    drop(discovery);
     for upnp in &host.upnp {
         upnp.stop();
     }
-    let restored = host.restore_nvidia_global();
+    let restored = host.sessions.restore_nvidia();
+    let mouse_keys = stream_mouse_keys::recover();
     result?;
-    restored
+    restored.and(mouse_keys)
 }
