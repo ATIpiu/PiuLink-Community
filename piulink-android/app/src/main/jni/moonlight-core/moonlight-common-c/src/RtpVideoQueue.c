@@ -2,6 +2,7 @@
 #include "piulink_portable.h"
 #include "piulink_android_video_reconstruct.h"
 #include "piulink_android_video_transition.h"
+#include "piulink_android_video_packet_stats.h"
 #include "piulink_android_video_rfi.h"
 #include "Limelight-internal.h"
 #include "rs.h"
@@ -631,39 +632,42 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         return RTPF_RET_REJECTED;
     }
     else {
-        // Update total missing packet count
-        if (queue->pendingFecBlockList.count == 1) {
-            // Initialize counts and highest seqnum on the first packet
+        // Update total missing packet count with Rust's sequence-wrap-aware transition.
+        PlAndroidVideoPacketStats beforeStats = {
+            queue->receivedHighestSequenceNumber,
+            queue->missingPackets,
+            queue->receivedDataPackets,
+            queue->receivedParityPackets,
+        };
+        PlAndroidVideoPacketStats afterStats;
+        uint32_t statsAction = pl_android_video_packet_stats(packet->sequenceNumber,
+                queue->bufferLowestSequenceNumber, queue->bufferFirstParitySequenceNumber,
+                queue->pendingFecBlockList.count, &beforeStats, &afterStats);
+
+        if (statsAction & PL_ANDROID_VIDEO_STATS_FIRST_ACCEPTED_PACKET) {
+            // Initialize counts and highest seqnum on the first packet.
             LC_ASSERT(queue->missingPackets == 0);
             LC_ASSERT(queue->receivedHighestSequenceNumber == 0);
-            queue->missingPackets += U16(packet->sequenceNumber - queue->bufferLowestSequenceNumber);
-            queue->receivedHighestSequenceNumber = packet->sequenceNumber;
         }
-        else if (isBefore16(queue->receivedHighestSequenceNumber, packet->sequenceNumber)) {
-            // If we receive a packet above the highest sequence number,
-            // adjust our missing packets count based on that new sequence number.
-            queue->missingPackets += U16(packet->sequenceNumber - queue->receivedHighestSequenceNumber - 1);
-            queue->receivedHighestSequenceNumber = packet->sequenceNumber;
-        }
-        else {
-            // If we receive a packet behind the highest sequence number, but
-            // queuePacket() accepted it, we must have received a missing packet.
+        else if (!(statsAction & PL_ANDROID_VIDEO_STATS_NEW_HIGHEST_SEQUENCE)) {
+            // An accepted packet behind the high-water mark fills a previously missing slot.
             LC_ASSERT(queue->missingPackets > 0);
-            queue->missingPackets--;
         }
 
-        // We explicitly assert less-than because we know we received at least one packet (this one)
-        LC_ASSERT(queue->missingPackets < queue->bufferDataPackets + queue->bufferParityPackets);
-
-        if (isBefore16(packet->sequenceNumber, queue->bufferFirstParitySequenceNumber)) {
-            queue->receivedDataPackets++;
-            LC_ASSERT(queue->receivedDataPackets <= queue->bufferDataPackets);
+        // We explicitly assert less-than because this packet was admitted to the queue.
+        LC_ASSERT(afterStats.missing_packets < queue->bufferDataPackets + queue->bufferParityPackets);
+        if (statsAction & PL_ANDROID_VIDEO_STATS_DATA_PACKET) {
+            LC_ASSERT(afterStats.received_data_packets <= queue->bufferDataPackets);
         }
         else {
-            queue->receivedParityPackets++;
-            LC_ASSERT(queue->receivedParityPackets <= queue->bufferParityPackets);
+            LC_ASSERT(afterStats.received_parity_packets <= queue->bufferParityPackets);
         }
-        
+
+        queue->missingPackets = afterStats.missing_packets;
+        queue->receivedHighestSequenceNumber = afterStats.received_highest_sequence_number;
+        queue->receivedDataPackets = afterStats.received_data_packets;
+        queue->receivedParityPackets = afterStats.received_parity_packets;
+
         // Try to submit this frame. If we haven't received enough packets,
         // this will fail and we'll keep waiting.
         if (reconstructFrame(queue) == 0) {

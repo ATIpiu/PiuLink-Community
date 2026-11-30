@@ -113,6 +113,8 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_video_header_state(native)
     from video_packet_sequence import integrate as integrate_video_packet_sequence
     integrate_video_packet_sequence(native)
+    from video_packet_stats import integrate as integrate_video_packet_stats
+    integrate_video_packet_stats(native)
     from video_final_gate import integrate as integrate_video_final_gate
     integrate_video_final_gate(native)
     from video_reassembly import integrate as integrate_video_reassembly
