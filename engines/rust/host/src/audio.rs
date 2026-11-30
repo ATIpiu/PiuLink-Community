@@ -240,9 +240,10 @@ fn transmit(
     let channels = usize::from(layout.channels);
     let opus = unsafe { Opus::open(bitrate, layout, ms) }?;
     let samples = ms as usize * 48;
+    let continuous = route.continuous;
     let _output = route.acquire(layout.channels)?;
     let _pro_audio = ProAudio::attach();
-    let mut capture = crate::audio_capture::Loopback::new(layout.channels, samples);
+    let mut capture = crate::audio_capture::Loopback::new(layout.channels, samples, continuous);
     let mut pcm = vec![0f32; samples * channels];
     let mut enc = [0u8; MAX_OPUS_BYTES];
     let mut rtp = [0; 12];
@@ -252,14 +253,16 @@ fn transmit(
     let period = Duration::from_millis(ms.into());
     let mut next = Instant::now() + Duration::from_millis(20);
 
-    eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP", opus.bitrate);
+    eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
     while !stop.load(Ordering::Acquire) {
         thread::sleep(next.saturating_duration_since(Instant::now()));
         next += period;
         if next < Instant::now() {
             next = Instant::now() + period;
         }
-        capture.read(&mut pcm);
+        if !capture.read(&mut pcm) {
+            continue;
+        }
         let n = unsafe {
             (opus.encode)(
                 opus.state,

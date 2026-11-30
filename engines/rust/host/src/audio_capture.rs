@@ -186,15 +186,16 @@ impl Capture {
             event,
         })
     }
-    fn read(&mut self, channels: u8, frame: &mut [f32]) -> bool {
-        wasapi::read_continuous_frame(
+    fn read(&mut self, channels: u8, frame: &mut [f32], continuous: bool) -> i32 {
+        wasapi::read_frame(
             &self.input,
             self.event.0,
             channels.into(),
             &mut self.pcm,
             &mut self.used,
             frame,
-        ) == 0
+            continuous,
+        )
     }
 }
 impl Drop for Capture {
@@ -211,6 +212,7 @@ pub struct Loopback {
     retry_at: Instant,
     channels: u8,
     samples: usize,
+    continuous: bool,
     unavailable: bool,
 }
 
@@ -279,11 +281,11 @@ mod tests {
 
     #[test]
     fn unavailable_endpoint_supplies_silence_during_retry() {
-        let mut capture = Loopback::new(2, 240);
+        let mut capture = Loopback::new(2, 240, true);
         capture.invalidate();
         capture.retry_at = Instant::now() + Duration::from_secs(1);
         let mut frame = [1.; 480];
-        capture.read(&mut frame);
+        assert!(capture.read(&mut frame));
         assert_eq!(frame, [0.; 480]);
         assert!(capture.monitor.is_none() && capture.capture.is_none());
     }
@@ -295,7 +297,7 @@ mod tests {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
         }
         {
-            let mut capture = Loopback::new(2, 240);
+            let mut capture = Loopback::new(2, 240, true);
             let mut frame = [0.; 480];
             capture.read(&mut frame);
             let original = capture.capture.as_ref().unwrap().id.clone();
@@ -311,13 +313,14 @@ mod tests {
     }
 }
 impl Loopback {
-    pub fn new(channels: u8, samples: usize) -> Self {
+    pub fn new(channels: u8, samples: usize, continuous: bool) -> Self {
         Self {
             capture: None,
             monitor: None,
             retry_at: Instant::now(),
             channels,
             samples,
+            continuous,
             unavailable: false,
         }
     }
@@ -344,7 +347,7 @@ impl Loopback {
             self.unavailable = true;
         }
     }
-    pub fn read(&mut self, frame: &mut [f32]) {
+    pub fn read(&mut self, frame: &mut [f32]) -> bool {
         let changed = self
             .monitor
             .as_ref()
@@ -355,11 +358,15 @@ impl Loopback {
             self.invalidate();
         }
         if let Some(capture) = self.capture.as_mut() {
-            if capture.read(self.channels, frame) {
-                return;
+            match capture.read(self.channels, frame, self.continuous) {
+                wasapi::OK => return true,
+                wasapi::TIMEOUT => return false,
+                _ => self.invalidate(),
             }
-            self.invalidate();
         }
-        frame.fill(0.);
+        if self.continuous {
+            frame.fill(0.);
+        }
+        self.continuous
     }
 }

@@ -12,6 +12,7 @@ mod audio_route {
         }
         let route = Route {
             local_playback: args[4] == "1",
+            continuous: false,
             sinks: AudioSinks { physical: (args[2] != "-").then(|| args[2].clone()), virtual_sink: None },
         };
         println!("sink={}", route.select(&devices, current).unwrap().0);

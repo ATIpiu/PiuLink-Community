@@ -37,7 +37,7 @@ struct QueuedAudio : IAudioCaptureClient {
 };
 
 int main(int argc,char** argv) {
-    if (argc!=5) return 2;
+    if (argc!=6) return 2;
     auto dll=LoadLibraryExW(LIBRARY_PATH,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!dll) return 3;
     auto read=reinterpret_cast<decltype(&pl_wasapi_sample)>(GetProcAddress(dll,READ_SYMBOL));
@@ -51,7 +51,7 @@ int main(int argc,char** argv) {
     const std::string event(argv[3]);
     HANDLE signal = event == "wait-error" ? nullptr :
         CreateEventW(nullptr, FALSE, event != "unsignaled", nullptr);
-    PlWasapi cap{&audio,signal,channels,0,true,buffer.data(),8*channels,&used,nullptr,
+    PlWasapi cap{&audio,signal,channels,0,std::string(argv[5])=="1",buffer.data(),8*channels,&used,nullptr,
         [](void*){return false;},[](uint32_t){}};
     const auto length=4*channels;
     std::cout<<read(&cap,out.data(),length)<<' '<<used;

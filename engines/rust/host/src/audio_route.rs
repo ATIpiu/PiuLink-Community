@@ -20,6 +20,7 @@ use windows::{
 pub struct Route {
     pub sinks: AudioSinks,
     pub local_playback: bool,
+    pub continuous: bool,
 }
 
 // The Windows endpoint policy interface used by the original engine. Its methods

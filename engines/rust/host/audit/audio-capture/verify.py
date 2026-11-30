@@ -37,14 +37,17 @@ for name,library,symbol in [("original",a.shipping_dll.resolve(),"pl_wasapi_samp
     run(a.cxx.resolve(),"-std=c++20","-O2","-static","-iquote",shared,
         f'-DLIBRARY_PATH=L"{library.as_posix()}"',f'-DREAD_SYMBOL="{symbol}"',
         audit/"driver.cpp","-o",name+".exe")
-    assert run(work/(name+".exe"),"2","1","ok","2",capture_output=True,text=True).stdout.strip() == "0 0 -1 -2 1 2 3 4 0 0"
-    assert run(work/(name+".exe"),"2","1","invalidated","2",capture_output=True,text=True).stdout.split()[0] == "1"
+    driver = work/(name+".exe")
+    assert run(driver,"2","1","ok","2","1",capture_output=True,text=True).stdout.strip() == "0 0 -1 -2 1 2 3 4 0 0"
+    assert run(driver,"2","1","ok","2","0",capture_output=True,text=True).stdout.strip() == "2 6 -100 -100 -100 -100 -100 -100 -100 -100 -1 -2 1 2 3 4"
+    assert run(driver,"2","1","invalidated","2","1",capture_output=True,text=True).stdout.split()[0] == "1"
 cases=[]
-for ch,queued,(event,frames) in itertools.product((2,6,8),(0,1,5),(
+for ch,queued,(event,frames),continuous in itertools.product((2,6,8),(0,1,5),(
         ("ok",0),("ok",2),("ok",6),("silent",6),("empty",3),("invalidated",1),
         ("query-error",1),("read-error",1),("release-error",1),
-        ("unsignaled",4),("wait-error",4))):
-    cases.append({"name":f"{ch}-{queued}-{event}-{frames}","args":list(map(str,(ch,queued,event,frames)))})
+        ("unsignaled",4),("wait-error",4)), (0,1)):
+    cases.append({"name":f"{ch}-{queued}-{event}-{frames}-{continuous}",
+                  "args":list(map(str,(ch,queued,event,frames,continuous)))})
 (work/"inputs.jsonl").write_text("".join(json.dumps(row)+"\n" for row in cases))
 tool=a.rust_anything.resolve()
 run(tool,"app","record",".","--no-traps","--name","audio-capture","--inputs","inputs.jsonl","--","./original.exe")

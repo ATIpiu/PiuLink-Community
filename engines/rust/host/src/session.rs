@@ -67,6 +67,13 @@ fn playback_mode(request: Option<&str>, retained: Option<bool>) -> Result<bool> 
     }
 }
 
+fn continuous_audio(request: Option<&str>) -> Result<bool> {
+    request
+        .map(|value| value.parse::<i64>().context("invalid continuous audio mode"))
+        .transpose()
+        .map(|value| value.is_some_and(|value| value != 0))
+}
+
 pub(crate) struct NvidiaProfiles {
     high_power: bool,
     global_dxgi: bool,
@@ -248,9 +255,11 @@ impl Sessions {
             q.get("localaudioplaymode").map(String::as_str),
             launch.is_none().then_some(registry.local_playback),
         )?;
+        let continuous = continuous_audio(q.get("continuousaudio").map(String::as_str))?;
         transport.audio_route = self.audio_sinks.clone().map(|sinks| Route {
             sinks,
             local_playback,
+            continuous,
         });
         transport.requested_mode = q.get("mode").cloned();
         transport.surround = q
@@ -890,6 +899,24 @@ mod tests {
         assert!(!playback_mode(Some("0"), Some(true)).unwrap());
         assert!(playback_mode(Some("1"), Some(false)).unwrap());
         assert!(playback_mode(Some("invalid"), Some(true)).is_err());
+    }
+
+    #[test]
+    fn continuous_audio_defaults_to_off_and_accepts_signed_numeric_flags() {
+        for (input, expected) in [
+            (None, false),
+            (Some("0"), false),
+            (Some("000"), false),
+            (Some("-0"), false),
+            (Some("1"), true),
+            (Some("-1"), true),
+            (Some("2"), true),
+        ] {
+            assert_eq!(continuous_audio(input).unwrap(), expected, "{input:?}");
+        }
+        for input in ["", "on", "0x1", "9223372036854775808"] {
+            assert!(continuous_audio(Some(input)).is_err(), "{input}");
+        }
     }
 
     #[test]
