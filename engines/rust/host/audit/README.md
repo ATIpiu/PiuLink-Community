@@ -23,6 +23,8 @@
 
 候选包构建后的分支追加了诊断日志、CSRF 和 IPv6 UPnP。组合开发构建通过 62 项 Host 测试，另过 2 项采集助手测试及双栈 TLS、Windows DNS-SD 两项单独测试。原配对 Windows 客户端在隔离回环会话显示两次灰阶变化，管理接口也按顺序记录协商、首帧和退出。新功能尚需套件升级和实机网络验收。[诊断实播](admin-logs/README.md) · [IPv6 UPnP 验证](upnp/README.md)
 
+0.2.185.49 将上述三项打入同一个 Windows 套件。直接使用解包的 Host 和 Client，以已有 Windows 配对两次显示桌面。八级 SDR 灰阶的 56 组采样均匹配，实际安装升级、重启和平板实播待验收。[0.2.185.49 证据](windows-suite18549.md)
+
 2026-11-29 在 Windows 上使用 RustAnything 5.0.2 对原始 C++ 行为进行录制和回放。
 
 | 比较边界 | 回放结果 | 复现入口 |
