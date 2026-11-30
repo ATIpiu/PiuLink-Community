@@ -69,14 +69,16 @@ ApplicationWindow {
         modal: true
         title: rowIndex < 0 ? qsTr("新增映射") : qsTr("编辑映射")
         property int rowIndex: -1
+        property int fromCode: 0
+        property int toCode: 0
 
         function begin(index) {
             rowIndex = index
             error.text = ""
             sourceSearch.clear()
             targetSearch.clear()
-            sourceKey.currentIndex = index < 0 ? -1 : sourceKey.indexOfValue(window.rows[index].from)
-            targetKey.currentIndex = index < 0 ? -1 : targetKey.indexOfValue(window.rows[index].to)
+            fromCode = index < 0 ? 0 : window.rows[index].from
+            toCode = index < 0 ? 0 : window.rows[index].to
             open()
         }
 
@@ -94,6 +96,9 @@ ApplicationWindow {
                 textRole: "label"
                 valueRole: "code"
                 model: window.keys.filter(key => key.label.toLowerCase().includes(sourceSearch.text.trim().toLowerCase()))
+                currentIndex: model.findIndex(key => key.code === editor.fromCode)
+                displayText: window.label(editor.fromCode) || qsTr("选择按键")
+                onActivated: index => { editor.fromCode = valueAt(index) }
             }
             Label { text: qsTr("远端按键") }
             TextField {
@@ -107,6 +112,9 @@ ApplicationWindow {
                 textRole: "label"
                 valueRole: "code"
                 model: window.keys.filter(key => key.label.toLowerCase().includes(targetSearch.text.trim().toLowerCase()))
+                currentIndex: model.findIndex(key => key.code === editor.toCode)
+                displayText: window.label(editor.toCode) || qsTr("选择按键")
+                onActivated: index => { editor.toCode = valueAt(index) }
             }
             Label { id: error; wrapMode: Text.Wrap; Layout.fillWidth: true }
             RowLayout {
@@ -127,8 +135,8 @@ ApplicationWindow {
                     text: qsTr("保存")
                     highlighted: true
                     onClicked: {
-                        const from = sourceKey.currentValue
-                        const to = targetKey.currentValue
+                        const from = editor.fromCode
+                        const to = editor.toCode
                         if (!from || !to || from === to) {
                             error.text = qsTr("请选择两个不同的按键")
                             return
