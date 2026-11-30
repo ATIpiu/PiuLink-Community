@@ -33,6 +33,8 @@
     <string name="share_canceled_msg">Transfer canceled.</string>
     <string name="share_load_failure">Unable to read saved computers: %1$s</string>
     <string name="empty_no_computer">No computers found yet</string>
-    <string name="empty_discover_or_invite">On the same network, open PiuLink Host on your computer to discover it. To connect from elsewhere, paste its invitation.</string>
+    <string name="empty_discover_or_invite">Open PiuLink on the Windows PC. On the same network, select the PC when it appears or enter its local IP. Elsewhere, ask its owner for an invitation.</string>
     <string name="empty_add_invite_or_address">Enter an invitation or address</string>
+    <string name="beginner_guide">Getting started with PiuLink</string>
+    <string name="beginner_help_group">Help</string>
 </resources>

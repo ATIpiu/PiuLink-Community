@@ -2,13 +2,18 @@ package com.limelight.preferences;
 
 import com.limelight.utils.TouchDialog;
 
-import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.ViewGroup;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.widget.Button;
+import android.widget.EditText;
+
+import com.limelight.DiagnosticReport;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -26,12 +31,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 
-public final class LogActivity extends Activity {
+public final class LogActivity extends ThemedActivity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private TextView logText;
     private Button older, newer, refresh, copy, clear;
     private ScrollView scroll;
     private LogPages pages;
+    private String uploadDescription = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -90,25 +96,45 @@ public final class LogActivity extends Activity {
         root.addView(actions);
         Button upload = new Button(this);
         upload.setText(R.string.diag_upload);
-        upload.setOnClickListener(v -> new TouchDialog(this)
-                .setTitle(R.string.diag_upload_title)
-                .setMessage(R.string.diag_upload_body)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.diag_upload_confirm, (dialog, which) -> {
-                    upload.setEnabled(false);
-                    worker.execute(() -> {
-                        String msg;
-                        try { msg = getString(R.string.diag_receipt) + "  " + com.limelight.DiagnosticReport.upload(getApplicationContext()); }
-                        catch (Exception ex) { msg = getString(R.string.diag_upload_failed); }
-                        final String result = msg;
-                        runOnUiThread(() -> {
-                            if (isFinishing() || isDestroyed()) return;
-                            upload.setEnabled(true);
-                            summary.setText(result);
-                            summary.setTextIsSelectable(true);
+        upload.setOnClickListener(v -> {
+            TouchDialog builder = new TouchDialog(this);
+            EditText description = new EditText(builder.getContext());
+            description.setHint(R.string.diag_description_hint);
+            description.setContentDescription(getText(R.string.diag_description_hint));
+            description.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE |
+                    InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+            description.setGravity(Gravity.TOP | Gravity.START);
+            description.setMinLines(3);
+            description.setMaxLines(4);
+            description.setFilters(new InputFilter[]{new InputFilter.LengthFilter(DiagnosticReport.MAX_DESCRIPTION_LENGTH)});
+            description.setText(uploadDescription);
+            LinearLayout form = new LinearLayout(builder.getContext());
+            form.setPadding(pad, 0, pad, 0);
+            form.addView(description, new LinearLayout.LayoutParams(-1, -2));
+            builder.setTitle(R.string.diag_upload_title)
+                    .setMessage(R.string.diag_description_body)
+                    .setView(form)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(R.string.diag_upload_confirm, (dialog, which) -> {
+                        upload.setEnabled(false);
+                        String draft = description.getText().toString();
+                        uploadDescription = draft;
+                        worker.execute(() -> {
+                            String receipt;
+                            try { receipt = DiagnosticReport.upload(getApplicationContext(), draft); }
+                            catch (Exception ex) { receipt = null; }
+                            final String result = receipt;
+                            runOnUiThread(() -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                if (result != null) uploadDescription = "";
+                                upload.setEnabled(true);
+                                summary.setText(result == null ? getString(R.string.diag_upload_failed)
+                                        : getString(R.string.diag_receipt) + "  " + result);
+                                summary.setTextIsSelectable(true);
+                            });
                         });
-                    });
-                }).show());
+                    }).show();
+        });
         root.addView(upload);
         LinearLayout navigation = new LinearLayout(this);
         older = new Button(this);

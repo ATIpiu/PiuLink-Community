@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
+	"github.com/pion/ice/v4"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +20,40 @@ import (
 	"github.com/pion/stun/v4"
 	"github.com/pion/transport/v5/vnet"
 )
+
+func TestDirectCandidateBudgetKeepsDistinctPaths(t *testing.T) {
+	var candidates []ice.Candidate
+	add := func(line string) ice.Candidate {
+		t.Helper()
+		candidate, err := ice.UnmarshalCandidate(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidates = append(candidates, candidate)
+		return candidate
+	}
+	for i := 1; i <= maxDirectCandidates; i++ {
+		add(fmt.Sprintf("%d 1 udp %d 192.168.1.%d 50000 typ host", i, 2130706431-i, i))
+	}
+	add("25 1 udp 2130706400 fd00::1 50000 typ host")
+	publicIPv6 := add("26 1 udp 2130706399 2001:db8::1 50000 typ host")
+	mappedIPv4 := add("27 1 udp 1694498815 203.0.113.1 50001 typ srflx raddr 192.168.1.1 rport 50000")
+	highestPriority := add("28 1 udp 2130706431 192.168.1.100 50000 typ host")
+	relay := add("29 1 udp 16777215 203.0.113.2 50002 typ relay raddr 192.168.1.1 rport 50000")
+
+	lines := directCandidateLines(candidates)
+	if len(lines) != maxDirectCandidates {
+		t.Fatalf("got %d candidate lines, want %d", len(lines), maxDirectCandidates)
+	}
+	for _, candidate := range []ice.Candidate{publicIPv6, mappedIPv4, highestPriority} {
+		if !slices.Contains(lines, candidate.Marshal()) {
+			t.Errorf("missing candidate %s", candidate.Marshal())
+		}
+	}
+	if slices.Contains(lines, relay.Marshal()) {
+		t.Error("included a relay candidate in a direct-only exchange")
+	}
+}
 
 func TestExchangeRetriesSameDescription(t *testing.T) {
 	for _, mode := range []string{"gateway-unavailable", "lost-response"} {

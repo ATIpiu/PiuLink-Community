@@ -3,6 +3,7 @@ package updates
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,19 +21,33 @@ import (
 	"time"
 )
 
+const official = "https://piulink.atipiu.org:8443/updates/"
 const raw = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/"
 const release = "https://github.com/ATIpiu/PiuLink-Community/releases/download/"
+const cdn = "https://gh-proxy.org/"
 const maxSize = 1 << 30
+
+var errDownloadSource = errors.New("update download source failed")
 
 var safeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,150}$`)
 var hashRE = regexp.MustCompile(`^[a-f0-9]{64}$`)
-var httpClient = &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+var httpClient = &http.Client{Timeout: 10 * time.Minute, Transport: downloadTransport(), CheckRedirect: func(r *http.Request, via []*http.Request) error {
 	h := r.URL.Hostname()
-	if len(via) > 6 || r.URL.Scheme != "https" || (h != "github.com" && !strings.HasSuffix(h, ".githubusercontent.com")) {
+	origin := via[0].URL.Hostname()
+	official := origin == "piulink.atipiu.org" && r.URL.Host == "piulink.atipiu.org:8443"
+	github := origin != "piulink.atipiu.org" && (h == "github.com" || strings.HasSuffix(h, ".githubusercontent.com"))
+	cdnHost := origin == "gh-proxy.org" && r.URL.Host == "gh-proxy.org"
+	if len(via) > 6 || r.URL.Scheme != "https" || (!official && !github && !cdnHost) {
 		return errors.New("unexpected release redirect")
 	}
 	return nil
 }}
+
+func downloadTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 15 * time.Second
+	return transport
+}
 
 type Release struct {
 	Version   string `json:"version"`
@@ -41,6 +56,7 @@ type Release struct {
 	Bytes     int64  `json:"bytes"`
 	SHA256    string `json:"sha256"`
 	MapSHA256 string `json:"mapSha256"`
+	CDNURL    string `json:"cdnUrl,omitempty"`
 }
 type Result struct {
 	Path       string `json:"path"`
@@ -49,13 +65,19 @@ type Result struct {
 }
 
 func readURL(address string, limit int64) ([]byte, error) {
-	resp, err := httpClient.Get(address)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("update server HTTP %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if int64(len(data)) > limit {
@@ -81,7 +103,22 @@ func version(s string) ([3]int, bool) {
 	return v, true
 }
 func Check(channel, installed string) (*Release, error) {
-	data, err := readURL(raw+"channels.json", 256<<10)
+	if _, ok := version(installed); !ok || !safeName.MatchString(channel) {
+		return nil, errors.New("invalid installed version or update channel")
+	}
+	r, primary := checkCatalog(official, channel, installed)
+	if primary == nil {
+		return r, nil
+	}
+	r, backup := checkCatalog(raw, channel, installed)
+	if backup != nil {
+		return nil, errors.Join(primary, backup)
+	}
+	return r, nil
+}
+
+func checkCatalog(origin, channel, installed string) (*Release, error) {
+	data, err := readURL(origin+"channels.json", 256<<10)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +130,8 @@ func Check(channel, installed string) (*Release, error) {
 	a, valid := version(r.Version)
 	b, current := version(installed)
 	if !ok || !valid || !current || !safeName.MatchString(r.Tag) || !safeName.MatchString(r.Name) ||
-		!hashRE.MatchString(r.SHA256) || !hashRE.MatchString(r.MapSHA256) || r.Bytes < 1 || r.Bytes > maxSize {
+		!hashRE.MatchString(r.SHA256) || !hashRE.MatchString(r.MapSHA256) || r.Bytes < 1 || r.Bytes > maxSize ||
+		(r.CDNURL != "" && r.CDNURL != cdn+releasePath(release, r)) {
 		return nil, errors.New("invalid release or unsupported update channel")
 	}
 	for i := range a {
@@ -159,9 +197,68 @@ func Prepare(channel, installed, cache, seed string) (*Result, error) {
 	if r == nil {
 		return nil, errors.New("already up to date")
 	}
-	return prepare(*r, channel, cache, seed)
+	address := r.CDNURL
+	if address == "" {
+		address = cdn + releasePath(release, *r)
+	}
+	out, primary := prepare(*r, channel, cache, seed, address)
+	if primary == nil || !errors.Is(primary, errDownloadSource) {
+		return out, primary
+	}
+	out, backup := prepare(*r, channel, cache, seed, releasePath(release, *r))
+	if backup != nil {
+		return nil, errors.Join(primary, backup)
+	}
+	return out, nil
 }
-func prepare(r Release, channel, cache, seed string) (*Result, error) {
+
+func loadMap(r Release) ([]Block, error) {
+	primary, err := readMap(cdn+raw, r)
+	if err == nil {
+		return primary, nil
+	}
+	backup, secondary := readMap(raw, r)
+	if secondary != nil {
+		return nil, errors.Join(err, secondary)
+	}
+	return backup, nil
+}
+
+func readMap(origin string, r Release) ([]Block, error) {
+	rawMap, err := readURL(origin+"maps/"+r.MapSHA256+".gz", 2<<20)
+	if err != nil {
+		return nil, err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(rawMap)) != r.MapSHA256 {
+		return nil, errors.New("block map digest mismatch")
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(rawMap))
+	if err != nil {
+		return nil, err
+	}
+	defer gz.Close()
+	var blocks []Block
+	if err = json.NewDecoder(io.LimitReader(gz, 4<<20)).Decode(&blocks); err != nil {
+		return nil, err
+	}
+	var total int64
+	for _, b := range blocks {
+		if b.Size < 1 || b.Size > maxBlock || !hashRE.MatchString(b.Hash) {
+			return nil, errors.New("invalid block")
+		}
+		total += int64(b.Size)
+	}
+	if total != r.Bytes {
+		return nil, errors.New("invalid block map size")
+	}
+	return blocks, nil
+}
+
+func releasePath(origin string, r Release) string {
+	return origin + url.PathEscape(r.Tag) + "/" + url.PathEscape(r.Name)
+}
+
+func prepare(r Release, channel, cache, seed, address string) (*Result, error) {
 	dir := filepath.Join(cache, channel)
 	if !safeName.MatchString(channel) || !filepath.IsAbs(cache) {
 		return nil, errors.New("invalid update directory")
@@ -173,32 +270,9 @@ func prepare(r Release, channel, cache, seed string) (*Result, error) {
 	if digestFile(path) == r.SHA256 {
 		return &Result{path, 0, r.Bytes}, nil
 	}
-	rawMap, e := readURL(raw+"maps/"+r.MapSHA256+".gz", 2<<20)
+	blocks, e := loadMap(r)
 	if e != nil {
 		return nil, e
-	}
-	if fmt.Sprintf("%x", sha256.Sum256(rawMap)) != r.MapSHA256 {
-		return nil, errors.New("block map digest mismatch")
-	}
-	gz, e := gzip.NewReader(bytes.NewReader(rawMap))
-	if e != nil {
-		return nil, e
-	}
-	var blocks []Block
-	e = json.NewDecoder(io.LimitReader(gz, 4<<20)).Decode(&blocks)
-	gz.Close()
-	if e != nil {
-		return nil, e
-	}
-	var total int64
-	for _, b := range blocks {
-		if b.Size < 1 || b.Size > maxBlock || !hashRE.MatchString(b.Hash) {
-			return nil, errors.New("invalid block")
-		}
-		total += int64(b.Size)
-	}
-	if total != r.Bytes {
-		return nil, errors.New("invalid block map size")
 	}
 	if seed == "" {
 		// Only consider verified release outputs in this channel, never temporary downloads.
@@ -251,11 +325,10 @@ func prepare(r Release, channel, cache, seed string) (*Result, error) {
 		}
 		pos += int64(b.Size)
 	}
-	address := release + url.PathEscape(r.Tag) + "/" + url.PathEscape(r.Name)
 	for _, s := range spans {
 		full, err := fetchRange(address, tmp, s, r.Bytes)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", errDownloadSource, err)
 		}
 		if full {
 			network += r.Bytes
@@ -269,7 +342,7 @@ func prepare(r Release, channel, cache, seed string) (*Result, error) {
 		return nil, e
 	}
 	if digestFile(tmp.Name()) != r.SHA256 {
-		return nil, errors.New("installer SHA-256 mismatch")
+		return nil, fmt.Errorf("%w: installer SHA-256 mismatch", errDownloadSource)
 	}
 	if e = os.Rename(tmp.Name(), path); e != nil && digestFile(path) != r.SHA256 {
 		return nil, e
@@ -292,7 +365,7 @@ func fetchRange(address string, f *os.File, s section, total int64) (bool, error
 	if full {
 		s = section{0, total}
 	} else if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", s.start, s.end-1, total) {
-		return false, fmt.Errorf("invalid GitHub range response (%d)", resp.StatusCode)
+		return false, fmt.Errorf("invalid update range response (%d)", resp.StatusCode)
 	}
 	if _, e = f.Seek(s.start, io.SeekStart); e != nil {
 		return false, e

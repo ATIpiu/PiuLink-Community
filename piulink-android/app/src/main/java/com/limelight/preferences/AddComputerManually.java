@@ -20,7 +20,7 @@ import android.app.ProgressDialog;
 import com.limelight.utils.TailscaleLauncher;
 import com.limelight.utils.UiHelper;
 
-import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.app.Service;
 import android.content.ComponentName;
 import android.content.Context;
@@ -35,7 +35,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.TextView;
 import android.widget.Toast;
 
-public class AddComputerManually extends Activity {
+public class AddComputerManually extends ThemedActivity {
     public static final String EXTRA_EXPECTED_HOST = "labs.atipiu.piulink.EXPECTED_HOST";
     public static final String EXTRA_AUTO_ADD_HOST = "labs.atipiu.piulink.AUTO_ADD_HOST";
     public static final String EXTRA_ROUTE_HOST = "labs.atipiu.piulink.ROUTE_HOST";
@@ -135,6 +135,18 @@ public class AddComputerManually extends Activity {
 
     private void submitAddress(String raw, boolean punch, String expectedHostId) {
         if (pendingAddress != null || addThread != null) return;
+        URI presentation = com.limelight.computers.HostInvite.parsePresentation(raw.trim());
+        if (presentation != null) {
+            try {
+                Intent browser = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(presentation.toString()));
+                browser.addCategory(Intent.CATEGORY_BROWSABLE);
+                startActivity(browser);
+                hostText.setText("");
+            } catch (android.content.ActivityNotFoundException unavailable) {
+                hostText.setError(getString(R.string.no_presentation_browser));
+            }
+            return;
+        }
         URI parsed = com.limelight.computers.HostInvite.parseUri(raw.trim());
         if (parsed == null && !punch) parsed = parseRawUserInputToUri(raw);
         if (parsed == null) {
@@ -198,8 +210,7 @@ public class AddComputerManually extends Activity {
             } catch (RuntimeException unavailable) {
                 result = R.string.addpc_fail;
             }
-            if (result != R.string.addpc_success && result != R.string.device_access_password &&
-                    result != R.string.device_access_password_wrong && !request.isInterrupted()) {
+            if (result != R.string.addpc_success && !showsPasswordPrompt(result) && !request.isInterrupted()) {
                 boolean invite = "https".equals(address.getScheme());
                 String stage = result == R.string.invite_no_route || punch ? "p2p" : invite ? "signal" : "host";
                 String reason = result == R.string.invite_offline ? "offline" :
@@ -218,11 +229,14 @@ public class AddComputerManually extends Activity {
                         Toast.makeText(this, message, Toast.LENGTH_LONG).show();
                     }
                     finish();
-                } else if (message == R.string.device_access_password || message == R.string.device_access_password_wrong) {
+                } else if (showsPasswordPrompt(message)) {
                     requestOwnerButton.setVisibility(View.VISIBLE);
                     connectionPassword.setVisibility(View.VISIBLE);
                     connectionPassword.setText("");
                     connectionPassword.setError(message == R.string.device_access_password_wrong ? getString(message) : null);
+                    if (message == R.string.device_approval_timeout || message == R.string.device_approval_no_reply) {
+                        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                    }
                     connectionPassword.requestFocus();
                     connectionPassword.post(() -> {
                         if (visible && !isFinishing())
@@ -257,6 +271,15 @@ public class AddComputerManually extends Activity {
             catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired access) {
                 return accessMessage(access.status);
             }
+            catch (com.limelight.computers.DirectInviteTunnel.PublicDirectDisabled closed) {
+                return R.string.invite_public_entry_closed;
+            }
+            catch (com.limelight.computers.DirectInviteTunnel.PunchUnsuccessful failure) {
+                return failure.publicEntryReportedEnabled ? R.string.invite_punch_failed_entry_open : R.string.invite_punch_failed_entry_unknown;
+            }
+            catch (com.limelight.computers.DirectInviteTunnel.TunnelHostUnreachable failure) {
+                return R.string.invite_tunnel_host_unreachable;
+            }
             catch (java.io.FileNotFoundException offline) { return R.string.invite_offline; }
             catch (java.io.IOException unavailable) { return R.string.invite_unavailable; }
         }
@@ -283,16 +306,20 @@ public class AddComputerManually extends Activity {
     }
 
     private static int accessMessage(String status) {
+        int prompt = com.limelight.piulink.access.DeviceAccessFlow.passwordPrompt(status);
+        if (prompt != 0) return prompt;
         switch (status) {
-            case "PasswordRequired": return R.string.device_access_password;
-            case "PasswordRejected": return R.string.device_access_password_wrong;
             case "InviteRequired": return R.string.device_access_invite_first;
             case "RateLimited": return R.string.device_access_rate_limited;
             case "Declined": return R.string.device_owner_declined;
-            case "ApprovalTimedOut": return R.string.device_approval_timeout;
-            case "ApprovalInterrupted": return R.string.device_approval_no_reply;
+            case "RouteDisabled": return R.string.invite_public_entry_closed;
             default: return R.string.device_access_unavailable;
         }
+    }
+
+    private static boolean showsPasswordPrompt(int message) {
+        return message == R.string.device_access_password || message == R.string.device_access_password_wrong ||
+                message == R.string.device_approval_timeout || message == R.string.device_approval_no_reply;
     }
 
     private void dismissProgress() {
@@ -369,7 +396,9 @@ public class AddComputerManually extends Activity {
         super.onActivityResult(request, result, data);
         if (request != 4726 || result != RESULT_OK || data == null) return;
         String value = data.getStringExtra("SCAN_RESULT");
-        if (value == null || value.length() > 8192 || com.limelight.computers.HostInvite.parseUri(value) == null) {
+        if (value == null || value.length() > 8192 ||
+                (com.limelight.computers.HostInvite.parseUri(value) == null &&
+                 com.limelight.computers.HostInvite.parsePresentation(value) == null)) {
             hostText.setError(getString(R.string.invalid_invite_qr));
             return;
         }
@@ -512,6 +541,7 @@ public class AddComputerManually extends Activity {
     // Returns true if the event should be eaten
     private boolean handleDoneEvent() {
         if (!serviceBound) hostText.setError(getString(R.string.error_manager_not_running));
+        else if (connectionPassword.length() > 0) submitAddress(hostText.getText().toString(), forcePunch, pendingHostId);
         else submitAddress(hostText.getText().toString());
         return true;
     }

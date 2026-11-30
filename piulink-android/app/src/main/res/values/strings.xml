@@ -393,8 +393,8 @@
     <string name="category_host_settings">Host Settings</string>
     <string name="title_checkbox_enable_sops">Optimize game settings</string>
     <string name="summary_checkbox_enable_sops">Allow compatible hosts to adjust game settings for streaming.</string>
-    <string name="title_checkbox_host_audio">Play audio on PC</string>
-    <string name="summary_checkbox_host_audio">Play audio from the computer and this device</string>
+    <string name="title_checkbox_host_audio">Play audio on both devices</string>
+    <string name="summary_checkbox_host_audio">Play the host’s music and other audio on both the PC and this device</string>
 
     <string name="category_advanced_settings">Advanced Settings</string>
     <string name="title_unlock_fps">Unlock all possible frame rates</string>
@@ -501,7 +501,11 @@
     <string name="add_pc_card_description">If the PC is missing from your list, enter its local network address, Tailscale address or hostname.</string>
     <string name="host_address_label">Host address</string>
     <string name="host_address_hint">Host invite link, IP address or hostname</string>
-    <string name="invite_no_route">The Host is registered, but no direct route is reachable from this network.</string>
+    <string name="invite_no_route">No usable route was found for this invitation. Check that the Host is running and use its current invitation.</string>
+    <string name="invite_tunnel_host_unreachable">A P2P tunnel opened, but PiuLink could not verify the expected Host through it. Check that the Host is running and use its current invitation.</string>
+    <string name="invite_public_entry_closed">Public access is turned off on the Host. On the Host PC, open Settings, then Allow connections and pairing, and turn on Allow public direct connections. You can also connect on the same local network.</string>
+    <string name="invite_punch_failed_entry_open">The Host reported that public access is on, but P2P could not connect on this network. Try another Wi-Fi network or mobile data and check that UDP is allowed.</string>
+    <string name="invite_punch_failed_entry_unknown">P2P could not connect, and the Host’s public access setting could not be confirmed. Check Allow public direct connections on the Host PC. If it is already on, try another network.</string>
     <string name="invite_offline">The Host is offline or has closed this invitation.</string>
     <string name="invite_unavailable">Could not reach the invitation service. Check your network and try again.</string>
     <string name="host_address_example">Examples: 192.168.1.50, 100.64.0.8, gaming-pc, or gaming-pc:47989</string>
@@ -586,5 +590,6 @@
     <string name="remote_pinch_title">Pinch to scroll on the computer</string>
     <string name="remote_pinch_summary">Send mouse wheel input at the remote pointer.</string>
     <string name="remote_pinch_help">Place the pointer over a chart, then spread or pinch two fingers. Apps that zoom with the wheel will zoom. Turn this off to magnify the picture on this device.</string>
+    <string name="update_installed_version">Installed version %1$s</string>
 </resources>
 

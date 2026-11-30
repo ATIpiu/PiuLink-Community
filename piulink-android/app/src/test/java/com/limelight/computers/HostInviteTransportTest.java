@@ -12,6 +12,16 @@ import javax.net.ssl.SSLHandshakeException;
 import org.junit.Test;
 
 public class HostInviteTransportTest {
+    @Test public void presentationLinkUsesTheBrowserRouteOnly() {
+        String fragment = "a".repeat(64) + "." + "b".repeat(64) + ".present";
+        String link = "https://self.example:9443/piulink/web#" + fragment;
+        assertEquals(9443, HostInvite.parsePresentation(link).getPort());
+        assertNull(HostInvite.parsePresentation(link.replace("https:", "http:")));
+        assertNull(HostInvite.parsePresentation(link.replace("self.example", "user@self.example")));
+        assertNull(HostInvite.parsePresentation(link.replace("/web#", "/web?mode=1#")));
+        assertNull(HostInvite.parseUri(link));
+    }
+
     @Test public void customServiceComesFromTheInviteOrigin() {
         String fragment = "/piulink/join#" + new String(new char[64]).replace('\0','a') +
                 ".12345678-1234-1234-1234-123456789abc";

@@ -34,6 +34,7 @@
     <string name="monitor_exclusive_active_title">所有窗口已集中到虚拟显示器</string>
     <string name="monitor_exclusive_active">可从串流菜单打开“屏幕设置”，开启实体屏或切换串流屏幕。</string>
     <string name="p2p_reconnecting">点对点路径发生变化，正在自动重连…</string>
+    <string name="p2p_recovery_failed">未能恢复点对点连接。请检查网络后重试。</string>
     <string name="monitor_confirm_end_application">更换串流屏幕或独占模式需要结束当前串流应用。请先保存进度。</string>
     <string name="monitor_end_and_switch">结束应用并切换</string>
     <string name="screen_applying">正在等待电脑应用屏幕更改…</string>

@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.Network;
 import android.os.SystemClock;
 
+import com.limelight.R;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.utils.NetHelper;
 
@@ -54,6 +55,16 @@ public final class DeviceAccessFlow {
         public AuthRequired(String status) {
             super("PiuLink connection authorization " + status);
             this.status = status;
+        }
+    }
+
+    public static int passwordPrompt(String status) {
+        switch (status) {
+            case "PasswordRequired": return R.string.device_access_password;
+            case "PasswordRejected": return R.string.device_access_password_wrong;
+            case "ApprovalTimedOut": return R.string.device_approval_timeout;
+            case "ApprovalInterrupted": return R.string.device_approval_no_reply;
+            default: return 0;
         }
     }
 

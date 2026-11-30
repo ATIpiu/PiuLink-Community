@@ -12,6 +12,7 @@ import com.limelight.preferences.StreamSettings;
 public final class SettingsPanel extends LinearLayout {
     private final Activity activity;
     private final TextView title;
+    private final Button checkUpdates;
     private final View back;
     private final boolean touch;
     private final TextView displayHint;
@@ -75,6 +76,17 @@ public final class SettingsPanel extends LinearLayout {
         title.setTextColor(getResources().getColor(R.color.piulink_text_primary));
         title.setPadding(0, 0, 0, touch ? 0 : padding / 2);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        checkUpdates = new Button(activity);
+        checkUpdates.setText(R.string.check_for_update);
+        checkUpdates.setAllCaps(false);
+        checkUpdates.setTextSize(14);
+        checkUpdates.setTextColor(activity.getColor(R.color.home_ink));
+        checkUpdates.setBackgroundResource(R.drawable.bg_home_add);
+        checkUpdates.setMinHeight(dp(48));
+        checkUpdates.setPaddingRelative(dp(14), 0, dp(14), 0);
+        checkUpdates.setOnClickListener(v -> activity.startActivity(
+                new android.content.Intent(activity, com.limelight.preferences.UpdateActivity.class)));
+        header.addView(checkUpdates, new LayoutParams(-2, -2));
         if (touch) {
             title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
             header.setPadding(0, 0, 0, dp(12));
@@ -134,6 +146,8 @@ public final class SettingsPanel extends LinearLayout {
         hint.setTextColor(getResources().getColor(R.color.piulink_text_secondary));
         hint.setPaddingRelative(Math.round(16 * getResources().getDisplayMetrics().density), 0, 0, padding);
         rows.addView(hint);
+        row(rows, R.string.beginner_guide, () -> activity.startActivity(
+                new android.content.Intent(activity, BeginnerGuideActivity.class)));
         row(rows, R.string.setup_guide_title, () -> activity.startActivity(
                 new android.content.Intent(activity, SetupActivity.class)));
         row(rows, R.string.open_tailscale, () -> com.limelight.utils.TailscaleLauncher.openAppOrPlayStore(activity));
@@ -255,6 +269,7 @@ public final class SettingsPanel extends LinearLayout {
         int heading = root ? R.string.settings_label : touch ? MobileSettingsSection.forKey(KEYS[section]).title : TITLES[section];
         title.setText(activity.getString(heading).trim());
         back.setVisibility(root ? GONE : VISIBLE);
+        checkUpdates.setVisibility(root ? VISIBLE : GONE);
         title.setTextSize(touch ? (root ? 32 : 24) : 28);
         title.setPaddingRelative(root ? 0 : dp(6), 0, 0, touch ? 0 : getPaddingTop() / 2);
         displayHint.setVisibility(touch && section == 0 ? VISIBLE : GONE);

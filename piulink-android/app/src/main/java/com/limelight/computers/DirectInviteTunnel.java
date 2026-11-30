@@ -3,6 +3,7 @@ package com.limelight.computers;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.LinkProperties;
 import android.os.ParcelFileDescriptor;
 import com.limelight.utils.NetHelper;
@@ -44,6 +45,22 @@ import javax.crypto.spec.OAEPParameterSpec;
 import javax.crypto.spec.PSource;
 
 public final class DirectInviteTunnel {
+    public static final class PublicDirectDisabled extends IOException {
+        PublicDirectDisabled() { super("Host reported public direct access disabled"); }
+    }
+
+    public static final class TunnelHostUnreachable extends IOException {
+        TunnelHostUnreachable() { super("Host discovery failed through the direct tunnel"); }
+    }
+
+    public static final class PunchUnsuccessful extends IOException {
+        public final boolean publicEntryReportedEnabled;
+        PunchUnsuccessful(boolean publicEntryReportedEnabled, Exception cause) {
+            super("P2P transport could not establish a direct path", cause);
+            this.publicEntryReportedEnabled = publicEntryReportedEnabled;
+        }
+    }
+
     private enum Route {
         SYSTEM(R.string.route_system_vpn), NO_NETWORK(R.string.invite_vpn_no_network),
         DIRECT_FAILED(R.string.invite_vpn_punch_failed), BOUND(R.string.route_bound_media);
@@ -87,6 +104,57 @@ public final class DirectInviteTunnel {
     private static final ConcurrentHashMap<String, Path> sessions = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Path> preferredPaths = new ConcurrentHashMap<>();
 
+    public static boolean recoveryNetworkReady(Context context) {
+        ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+        if (manager == null) return false;
+        Network active = manager.getActiveNetwork();
+        if (active == null) return false;
+        NetworkCapabilities capabilities = manager.getNetworkCapabilities(active);
+        if (capabilities == null) return false;
+        if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true;
+
+        // A VPN can remain the default while Wi-Fi or cellular reconnects underneath it.
+        for (Network network : manager.getAllNetworks()) {
+            NetworkCapabilities underlying = manager.getNetworkCapabilities(network);
+            if (underlying != null && underlying.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    && underlying.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return true;
+        }
+        return false;
+    }
+
+    public static final class Recovery {
+        private final String inviteKey;
+        private final Path failedPath;
+
+        private Recovery(String inviteKey, Path failedPath) {
+            this.inviteKey = inviteKey;
+            this.failedPath = failedPath;
+        }
+
+        public void reconnect(Context context, X509Certificate pinned) throws IOException, InterruptedException {
+            String link = ConnectionHistory.lastAcceptedInvite(context, failedPath.hostId);
+            if (pinned == null || HostInvite.parseUri(link) == null) {
+                throw new IOException("No paired invitation available for stream recovery");
+            }
+            HostInvite invite = HostInvite.parse(link);
+            if (!inviteKey.equals(pathKey(invite))) {
+                throw new IOException("The invitation changed during the stream");
+            }
+            connect(context, invite, pinned, failedPath);
+        }
+    }
+
+    public static Recovery captureRecovery(String address, String hostId) {
+        if (address == null || !address.startsWith("127.") || hostId == null) return null;
+        for (java.util.Map.Entry<String, Path> entry : sessions.entrySet()) {
+            Path path = entry.getValue();
+            if (address.equals(path.address.address) && hostId.equalsIgnoreCase(path.hostId)) {
+                return new Recovery(entry.getKey(), path);
+            }
+        }
+        return null;
+    }
+
     static AddressTuple preferred(Context ctx, String uuid) {
         Path path = uuid == null ? null : preferredPaths.get(uuid.toLowerCase(java.util.Locale.ROOT));
         return path != null && path.current(ctx) ? path.address : null;
@@ -120,14 +188,17 @@ public final class DirectInviteTunnel {
             .connectTimeout(4, TimeUnit.SECONDS).readTimeout(7, TimeUnit.SECONDS)
             .callTimeout(9, TimeUnit.SECONDS).build();
 
-    private static JSONObject post(String route, HostInvite invite, JSONObject body) throws IOException, JSONException {
-        byte[] data = body == null ? new byte[0] : body.toString().getBytes(StandardCharsets.UTF_8);
-        Request request = new Request.Builder().url(invite.serviceBase + "v2/" + route)
-                .header("Authorization", "Bearer " + invite.room)
-                .post(RequestBody.create(data, MediaType.get("application/json"))).build();
+    private static JSONObject post(String route, HostInvite invite, JSONObject body) throws IOException, JSONException, InterruptedException {
+        Request request = signalingRequest(route, invite, body);
         for (int attempt = 1; ; attempt++) {
             try {
-                return postOnce(route, request);
+                return postOnce(route, request, signaling);
+            } catch (FileNotFoundException offline) {
+                // The directory can publish a new room just before its host registers
+                // with v2. Only retry while the original room and host UUID still resolve.
+                if (attempt == 3 || invite.hostKey == null) throw offline;
+                invite.resolve();
+                Thread.sleep(750L * attempt);
             } catch (IOException failure) {
                 if (!HostInvite.isTransient(failure)) throw failure;
                 if (attempt == 3) throw new IOException("P2P " + route + " unavailable after 3 attempts", failure);
@@ -136,8 +207,15 @@ public final class DirectInviteTunnel {
         }
     }
 
-    private static JSONObject postOnce(String route, Request request) throws IOException, JSONException {
-        try (Response result = signaling.newCall(request).execute()) {
+    private static Request signalingRequest(String route, HostInvite invite, JSONObject body) {
+        byte[] data = body == null ? new byte[0] : body.toString().getBytes(StandardCharsets.UTF_8);
+        return new Request.Builder().url(invite.serviceBase + "v2/" + route)
+                .header("Authorization", "Bearer " + invite.room)
+                .post(RequestBody.create(data, MediaType.get("application/json"))).build();
+    }
+
+    private static JSONObject postOnce(String route, Request request, OkHttpClient client) throws IOException, JSONException {
+        try (Response result = client.newCall(request).execute()) {
             int status = result.code();
             if (status == 404) throw new FileNotFoundException("P2P host offline");
             if (status >= 502 && status <= 504) throw new HostInvite.ServiceUnavailable(status);
@@ -186,8 +264,10 @@ public final class DirectInviteTunnel {
             // Only the holder of this exact Host key can decrypt and authenticate
             // the session. A paired device already has the trusted certificate.
             X509Certificate cert = pinned;
+            String publicDirect = "";
             if (cert == null) {
                 JSONObject identity = post("identity", invite, null);
+                publicDirect = identity.optString("publicDirect");
                 byte[] peer = Base64.decode(identity.getString("cert"), Base64.DEFAULT);
                 cert = (X509Certificate)CertificateFactory.getInstance("X.509")
                         .generateCertificate(new ByteArrayInputStream(peer));
@@ -198,6 +278,7 @@ public final class DirectInviteTunnel {
                 StringBuilder fingerprint = new StringBuilder(64);
                 for (byte value : hash) fingerprint.append(String.format(java.util.Locale.ROOT, "%02X", value & 255));
                 if (!invite.hostKey.contentEquals(fingerprint)) throw new IOException("PiuLink Host identity mismatch");
+                if ("disabled".equals(publicDirect)) throw new PublicDirectDisabled();
             }
 
             ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
@@ -222,11 +303,11 @@ public final class DirectInviteTunnel {
                     LimeLog.info("PiuLink direct bearer unavailable; retrying the system route");
                     network = null;
                     route = Route.DIRECT_FAILED;
-                    session = Mobile.start(openConfiguration(ctx, invite, cert, key, listener));
+                    session = startTransport(openConfiguration(ctx, invite, cert, key, listener), invite, cert, publicDirect);
                 }
             } else {
                 network = null;
-                session = Mobile.start(config);
+                session = startTransport(config, invite, cert, publicDirect);
             }
             if (Thread.currentThread().isInterrupted()) { session.stop(); throw new InterruptedException(); }
             Path path = new Path(session, invite.uuid, address, defaultNetwork, network, preferPhysical, route);
@@ -242,6 +323,29 @@ public final class DirectInviteTunnel {
             if (failure instanceof IOException) throw (IOException)failure;
             throw new IOException("Could not establish a direct P2P session", failure);
         } finally { Arrays.fill(key,(byte)0); }
+    }
+
+    private static Session startTransport(String config, HostInvite invite, X509Certificate cert, String publicDirect)
+            throws IOException, InterruptedException {
+        try {
+            return Mobile.start(config);
+        } catch (Exception failure) {
+            if (Thread.currentThread().isInterrupted() || failure instanceof InterruptedException) throw new InterruptedException();
+            if (invite.hostKey != null) {
+                try {
+                    OkHttpClient diagnostic = signaling.newBuilder().callTimeout(2, TimeUnit.SECONDS).build();
+                    JSONObject reply = postOnce("identity", signalingRequest("identity", invite, null), diagnostic);
+                    if (MessageDigest.isEqual(cert.getEncoded(), Base64.decode(reply.getString("cert"), Base64.DEFAULT))) {
+                        publicDirect = reply.optString("publicDirect");
+                    }
+                } catch (Exception ignored) {
+                    // Older or unavailable signaling cannot confirm the current Host setting.
+                }
+                if ("disabled".equals(publicDirect)) throw new PublicDirectDisabled();
+            }
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            throw new PunchUnsuccessful("enabled".equals(publicDirect), failure);
+        }
     }
 
     private static String openConfiguration(Context ctx, HostInvite invite, X509Certificate cert, byte[] key,

@@ -84,10 +84,16 @@
             android:tint="@android:color/white" />
     </LinearLayout>
 
-    <FrameLayout
-        android:id="@+id/pcFragmentContainer"
+    <LinearLayout
         android:layout_width="0dp"
         android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:orientation="vertical">
+      <include layout="@layout/view_announcements" />
+      <FrameLayout
+        android:id="@+id/pcFragmentContainer"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
         android:layout_weight="1"
         android:clipToPadding="false"
         android:paddingStart="12dp"
@@ -133,5 +139,6 @@
 
             <include layout="@layout/view_setup_steps" />
         </LinearLayout>
-    </FrameLayout>
+      </FrameLayout>
+    </LinearLayout>
 </LinearLayout>

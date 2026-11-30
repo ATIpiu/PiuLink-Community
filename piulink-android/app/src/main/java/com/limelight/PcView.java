@@ -37,6 +37,7 @@ import com.limelight.utils.ShortcutHelper;
 import com.limelight.utils.UiHelper;
 
 import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.app.ActivityManager;
 import android.app.Service;
 import android.content.ComponentName;
@@ -67,7 +68,7 @@ import org.xmlpull.v1.XmlPullParserException;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
-public class PcView extends Activity implements AdapterFragmentCallbacks {
+public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private com.limelight.piulink.HomeTabs homeTabs;
     public static final String ACTION_SHOW_COMPUTERS = "labs.atipiu.piulink.SHOW_COMPUTERS";
     private int savedHomeTab;
@@ -550,6 +551,8 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
     @Override
     protected void onResume() {
         super.onResume();
+        com.limelight.piulink.Announcements announcements = findViewById(R.id.officialAnnouncements);
+        if (announcements != null) announcements.refresh();
         openingLibrary = false;
         if (homeTabs != null) homeTabs.refresh();
 

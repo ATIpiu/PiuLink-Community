@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -29,6 +31,51 @@ type description struct {
 	Proof       string   `json:"proof"`
 }
 
+const maxDirectCandidates = 24
+
+func directCandidateLines(local []ice.Candidate) []string {
+	candidates := make([]ice.Candidate, 0, len(local))
+	for _, candidate := range local {
+		if candidate.NetworkType().IsUDP() &&
+			(candidate.Type() == ice.CandidateTypeHost || candidate.Type() == ice.CandidateTypeServerReflexive) {
+			candidates = append(candidates, candidate)
+		}
+	}
+
+	lines := make([]string, 0, min(len(candidates), maxDirectCandidates))
+	if len(candidates) <= maxDirectCandidates {
+		for _, candidate := range candidates {
+			lines = append(lines, candidate.Marshal())
+		}
+		return lines
+	}
+
+	slices.SortStableFunc(candidates, func(a, b ice.Candidate) int {
+		return cmp.Compare(b.Priority(), a.Priority())
+	})
+	type pathKind struct {
+		candidateType ice.CandidateType
+		network       ice.NetworkType
+		private       bool
+	}
+	seen := make(map[pathKind]bool)
+	remaining := make([]ice.Candidate, 0, len(candidates))
+	// Reserve a slot for each kind of path before filling the signaling budget.
+	for _, candidate := range candidates {
+		kind := pathKind{candidate.Type(), candidate.NetworkType(), net.ParseIP(candidate.Address()).IsPrivate()}
+		if seen[kind] {
+			remaining = append(remaining, candidate)
+			continue
+		}
+		seen[kind] = true
+		lines = append(lines, candidate.Marshal())
+	}
+	for _, candidate := range remaining[:maxDirectCandidates-len(lines)] {
+		lines = append(lines, candidate.Marshal())
+	}
+	return lines
+}
+
 func (d description) proof(key []byte, id string, role Role) string {
 	d.Proof = ""
 	body, _ := json.Marshal(d)
@@ -41,7 +88,7 @@ func hmacSHA256(key, value []byte) []byte {
 }
 
 type iceSocket struct {
-	*ice.Conn
+	net.Conn
 	peer     *net.UDPAddr
 	media    chan []byte
 	overflow atomic.Uint64
@@ -154,29 +201,13 @@ func rendezvousOn(ctx context.Context, cfg Config, cert *ephemeralCertificate, n
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range local {
-		if (c.Type() == ice.CandidateTypeHost || c.Type() == ice.CandidateTypeServerReflexive) && len(desc.Candidates) < 24 {
-			desc.Candidates = append(desc.Candidates, c.Marshal())
-		}
-	}
+	desc.Candidates = directCandidateLines(local)
 	if len(desc.Candidates) == 0 {
 		return nil, errors.New("no direct UDP candidates on physical interfaces")
 	}
-	if cert != nil {
-		desc.Fingerprint = cert.fingerprint
-	}
-	key, _ := decodeBase64URL(cfg.Lease.TransportKey)
-	desc.Proof = desc.proof(key, cfg.Lease.LeaseID, cfg.Role)
-	remote, err := exchange(ctx, cfg.Lease, desc, endpoint)
+	remote, key, err := exchangeAuthenticatedDescription(ctx, cfg, cert, desc, endpoint)
 	if err != nil {
 		return nil, err
-	}
-	peerRole := RoleHost
-	if cfg.Role == RoleHost {
-		peerRole = RoleSource
-	}
-	if !hmac.Equal([]byte(remote.Proof), []byte(remote.proof(key, cfg.Lease.LeaseID, peerRole))) {
-		return nil, errors.New("peer description authentication failed")
 	}
 	for _, line := range remote.Candidates {
 		c, e := ice.UnmarshalCandidate(line)
@@ -211,6 +242,26 @@ func rendezvousOn(ctx context.Context, cfg Config, cert *ephemeralCertificate, n
 		fp = cert.fingerprint
 	}
 	return &rendezvousResult{&iceSocket{Conn: conn, peer: peer, media: make(chan []byte, 2048)}, peer, fp, key}, nil
+}
+
+func exchangeAuthenticatedDescription(ctx context.Context, cfg Config, cert *ephemeralCertificate, desc description, endpoint string) (description, []byte, error) {
+	if cert != nil {
+		desc.Fingerprint = cert.fingerprint
+	}
+	key, _ := decodeBase64URL(cfg.Lease.TransportKey)
+	desc.Proof = desc.proof(key, cfg.Lease.LeaseID, cfg.Role)
+	remote, err := exchange(ctx, cfg.Lease, desc, endpoint)
+	if err != nil {
+		return description{}, nil, err
+	}
+	peerRole := RoleHost
+	if cfg.Role == RoleHost {
+		peerRole = RoleSource
+	}
+	if !hmac.Equal([]byte(remote.Proof), []byte(remote.proof(key, cfg.Lease.LeaseID, peerRole))) {
+		return description{}, nil, errors.New("peer description authentication failed")
+	}
+	return remote, key, nil
 }
 
 var signalClient = &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

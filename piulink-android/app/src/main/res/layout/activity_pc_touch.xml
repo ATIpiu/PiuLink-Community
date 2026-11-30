@@ -17,7 +17,7 @@
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:paddingTop="@dimen/home_header_top"
-            android:paddingBottom="18dp">
+            android:paddingBottom="22dp">
             <TextView
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
@@ -45,6 +45,7 @@
                 android:tint="@color/home_ink"
                 android:contentDescription="@string/home_add_computer" />
         </LinearLayout>
+        <include layout="@layout/view_announcements" />
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="match_parent">

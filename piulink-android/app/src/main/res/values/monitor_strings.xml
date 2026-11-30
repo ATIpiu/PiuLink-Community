@@ -34,6 +34,7 @@
     <string name="monitor_exclusive_active_title">All windows are on the virtual display</string>
     <string name="monitor_exclusive_active">Open Display settings in the stream menu to enable a physical output or switch the streaming display.</string>
     <string name="p2p_reconnecting">The peer-to-peer path changed. Reconnecting…</string>
+    <string name="p2p_recovery_failed">Could not restore the peer-to-peer connection. Check your network and try again.</string>
     <string name="monitor_confirm_end_application">Changing the display route ends the current streamed application. Save your work before switching.</string>
     <string name="monitor_end_and_switch">End application and switch</string>
     <string name="screen_applying">Applying the change on your PC…</string>

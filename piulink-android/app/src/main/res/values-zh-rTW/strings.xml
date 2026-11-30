@@ -164,8 +164,8 @@
     <string name="category_host_settings">主機設定</string>
     <string name="title_checkbox_enable_sops">最佳化遊戲設定</string>
     <string name="summary_checkbox_enable_sops">允許支援此功能的主機調整遊戲畫質以配合串流。</string>
-    <string name="title_checkbox_host_audio">在電腦上播放音訊</string>
-    <string name="summary_checkbox_host_audio">在電腦和本裝置同時輸出音訊</string>
+    <string name="title_checkbox_host_audio">兩端同時播放音訊</string>
+    <string name="summary_checkbox_host_audio">在電腦和本裝置播放主機的音樂與其他聲音</string>
     <string name="category_advanced_settings">進階設定</string>
     <string name="title_disable_frame_drop">永不丟失影格</string>
     <string name="summary_disable_frame_drop">可能會減少在一些裝置上的卡頓，但會增加延時</string>

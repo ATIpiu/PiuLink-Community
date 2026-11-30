@@ -1,6 +1,6 @@
 package com.limelight.piulink;
 
-import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
@@ -16,7 +16,7 @@ import com.limelight.utils.TailscaleLauncher;
 import com.limelight.utils.UiHelper;
 
 /** Resumable preparation guide. Installation is never treated as proof of connectivity. */
-public final class SetupActivity extends Activity {
+public final class SetupActivity extends ThemedActivity {
     private static final int ADD_COMPUTER = 1;
     private SharedPreferences state;
     private int step;
@@ -76,6 +76,7 @@ public final class SetupActivity extends Activity {
             button(body, R.string.setup_show_computers, v -> showComputers());
         }
         if (step > 0) button(body, R.string.setup_previous, v -> advance(step - 1));
+        button(body, R.string.beginner_guide, v -> startActivity(new Intent(this, BeginnerGuideActivity.class)));
         button(body, R.string.setup_later, v -> finish());
         setContentView(scroll);
         UiHelper.notifyNewRootView(this);

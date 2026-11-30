@@ -1,7 +1,7 @@
 package com.limelight.piulink.ssh;
-import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.os.Bundle;
-public final class TerminalHub extends Activity {
+public final class TerminalHub extends ThemedActivity {
     private TerminalPanel panel;
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);

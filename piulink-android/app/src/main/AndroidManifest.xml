@@ -88,6 +88,7 @@
             </intent-filter>
         </receiver>
         <activity android:name=".preferences.LogActivity" android:exported="false" />
+        <activity android:name=".piulink.BeginnerGuideActivity" android:exported="false" />
         <activity android:name=".piulink.SetupActivity" android:exported="false" />
         <activity android:name=".piulink.ssh.TerminalHub" android:exported="false" />
         <activity android:name=".piulink.ssh.TerminalActivity" android:exported="false"

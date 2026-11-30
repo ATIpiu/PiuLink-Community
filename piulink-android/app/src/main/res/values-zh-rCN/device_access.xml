@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="no_presentation_browser">找不到可打开远程演示的浏览器。</string>
     <string name="device_access_password">连接密码</string>
     <string name="device_access_password_wrong">密码不正确</string>
     <string name="device_access_rate_limited">尝试次数过多，请一分钟后再试。</string>
@@ -21,8 +22,8 @@
     <string name="connection_this_device">当前设备</string>
     <string name="connection_safety_title">反诈骗提醒</string>
     <string name="privacy_screen_prompt">连接 %1$s 时只启用虚拟屏。对方的物理显示器会暂时停用，断开后恢复。</string>
-    <string name="device_approval_timeout">主机审批已超时。请重新连接，并在被控电脑上确认请求。</string>
-    <string name="device_approval_no_reply">未收到主机的授权回复。请重新连接，并请电脑主人在弹窗中确认。</string>
+    <string name="device_approval_timeout">等待主机确认已超时。可输入连接密码继续，也可以再次请求主机授权。</string>
+    <string name="device_approval_no_reply">未收到主机的授权回复。可输入连接密码继续，也可以再次请求主机授权。</string>
     <string name="drawer_shortcuts">显示底部快捷键栏</string>
     <string name="shortcut_position">快捷键位置</string>
     <string name="stream_cursor_size">触控板光标大小</string>

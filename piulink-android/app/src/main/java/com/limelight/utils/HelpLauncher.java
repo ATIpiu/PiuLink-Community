@@ -38,11 +38,12 @@ public class HelpLauncher {
     }
 
     public static void launchSetupGuide(Context context) {
-        launchUrl(context, "https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide");
+        context.startActivity(new Intent(context, com.limelight.piulink.BeginnerGuideActivity.class));
     }
 
     public static void launchTroubleshooting(Context context) {
-        launchUrl(context, "https://github.com/moonlight-stream/moonlight-docs/wiki/Troubleshooting");
+        context.startActivity(new Intent(context, com.limelight.piulink.BeginnerGuideActivity.class)
+                .putExtra("troubleshooting", true));
     }
 
     public static void launchGameStreamEolFaq(Context context) {

@@ -135,7 +135,14 @@ public final class DiagnosticReport {
         return "stream";
     }
 
-    public static String upload(Context ctx) throws Exception {
+    public static final int MAX_DESCRIPTION_LENGTH = 500;
+
+    public static String upload(Context ctx, String description) throws Exception {
+        description = description.trim();
+        if (description.length() > MAX_DESCRIPTION_LENGTH ||
+                description.chars().anyMatch(c -> Character.isISOControl(c) && c != '\n' && c != '\t')) {
+            throw new IllegalArgumentException("Invalid diagnostic description");
+        }
         JSONArray rows = new JSONArray();
         recentEvents(LimeLog.getLogFiles(ctx), rows);
         JSONArray failures = new JSONArray(ctx.getSharedPreferences("diagnostic-connections", Context.MODE_PRIVATE)
@@ -171,6 +178,7 @@ public final class DiagnosticReport {
         if (rows.length() == 0) throw new java.io.IOException("没有可上传的日志");
         JSONObject report = new JSONObject().put("schema", 1).put("platform", "android")
                 .put("version", BuildConfig.VERSION_NAME).put("events", rows);
+        if (!description.isEmpty()) report.put("description", description);
         OkHttpClient http = new OkHttpClient.Builder().callTimeout(18, TimeUnit.SECONDS)
                 .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build();
         byte[] payload = report.toString().getBytes(StandardCharsets.UTF_8);

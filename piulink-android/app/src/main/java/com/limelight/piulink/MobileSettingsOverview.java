@@ -92,6 +92,8 @@ final class MobileSettingsOverview extends LinearLayout {
         group(R.string.settings_client_group);
         sections[6] = row(R.string.settings_appearance, () -> open.accept(6), null);
         sections[7] = row(R.string.settings_advanced_label, () -> open.accept(7), null);
+        group(R.string.beginner_help_group);
+        row(R.string.beginner_guide, () -> activity.startActivity(new Intent(activity, BeginnerGuideActivity.class)), null);
         row(R.string.settings_connection_guide, () -> activity.startActivity(new Intent(activity, SetupActivity.class)), null);
         row(R.string.open_tailscale, () -> TailscaleLauncher.openAppOrPlayStore(activity), null);
     }
@@ -121,7 +123,7 @@ final class MobileSettingsOverview extends LinearLayout {
         LinearLayout entry = column();
         entry.setMinimumHeight(dp(100));
         entry.setGravity(Gravity.TOP | Gravity.START);
-        entry.setPaddingRelative(dp(16), dp(12), dp(16), dp(12));
+        entry.setPaddingRelative(dp(16), dp(15), dp(16), dp(15));
         action(entry, () -> open.accept(index));
         ImageView glyph = new ImageView(activity);
         glyph.setImageResource(icon);
@@ -145,7 +147,7 @@ final class MobileSettingsOverview extends LinearLayout {
         heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         LayoutParams params = new LayoutParams(-1, -2);
-        params.topMargin = categories.getChildCount() == 0 ? 0 : dp(20);
+        params.topMargin = categories.getChildCount() == 0 ? 0 : dp(24);
         heading.setPaddingRelative(dp(16), dp(6), dp(16), dp(8));
         categories.addView(heading, params);
         View rule = new View(activity);

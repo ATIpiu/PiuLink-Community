@@ -201,8 +201,13 @@ func authorizeAt(address, pin string, certPEM, keyPEM []byte, signer DeviceSigne
 	var reply struct{ Status, Method, LaunchPermit string }
 	if err = readAccessMessage(channel, &reply); err != nil {
 		var netErr net.Error
-		if once && time.Since(waitStart) >= 27*time.Second && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || (errors.As(err, &netErr) && netErr.Timeout())) {
-			return &AccessGrant{Status: "ApprovalTimedOut"}, nil
+		timedOut := errors.As(err, &netErr) && netErr.Timeout()
+		if once && (timedOut || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			status := "ApprovalInterrupted"
+			if timedOut || time.Since(waitStart) >= 27*time.Second {
+				status = "ApprovalTimedOut"
+			}
+			return &AccessGrant{Status: status}, nil
 		}
 		return nil, err
 	}

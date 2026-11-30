@@ -56,7 +56,11 @@
     <string name="add_pc_card_description">如果电脑列表里还没出现这台电脑，可以输入它的局域网地址、Tailscale 地址或主机名。</string>
     <string name="host_address_label">主机地址</string>
     <string name="host_address_hint">Host 邀请链接、IP 或主机名</string>
-    <string name="invite_no_route">Host 已登记，但当前网络无法直连。可使用同一局域网、虚拟组网或已可达的公网地址。</string>
+    <string name="invite_no_route">没有找到可用的连接路径。请检查 Host 是否正常运行，并使用它当前的邀请。</string>
+    <string name="invite_tunnel_host_unreachable">P2P 通道已建立，但未能确认通道里的主机。请检查 Host 是否正常运行，并使用它当前的邀请。</string>
+    <string name="invite_public_entry_closed">主机的公网入口未开启。请在被控电脑的「允许连接与配对」中开启「允许公网直连」，也可以连接到同一局域网后重试。</string>
+    <string name="invite_punch_failed_entry_open">主机报告公网入口已开启，但本次 P2P 打洞未成功。请尝试切换 Wi-Fi 或移动网络，并检查当前网络是否允许 UDP。</string>
+    <string name="invite_punch_failed_entry_unknown">本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请先在被控电脑检查「允许公网直连」，如果已开启，可以切换网络重试。</string>
     <string name="invite_offline">Host 离线或邀请已关闭，请在 Host 上检查邀请状态。</string>
     <string name="invite_unavailable">无法访问邀请服务，请检查网络后重试。</string>
     <string name="host_address_example">例如：192.168.1.50、100.64.0.8、gaming-pc 或 gaming-pc:47989</string>
@@ -375,8 +379,8 @@
     <string name="category_host_settings"> 主机设置 </string>
     <string name="title_checkbox_enable_sops"> 优化游戏设置 </string>
     <string name="summary_checkbox_enable_sops">允许支持此功能的主机调整游戏画质，以适应串流。</string>
-    <string name="title_checkbox_host_audio"> 在电脑上播放声音 </string>
-    <string name="summary_checkbox_host_audio"> 在电脑和本设备同时输出声音 </string>
+    <string name="title_checkbox_host_audio">两端同时播放声音</string>
+    <string name="summary_checkbox_host_audio">在电脑和本设备播放主机的音乐与其他声音</string>
     <string name="category_advanced_settings"> 高级设置 </string>
     <string name="title_disable_frame_drop"> 永不掉帧 </string>
     <string name="summary_disable_frame_drop"> 可能会减少在一些设备上的卡顿，但会增加延迟 </string>
@@ -563,4 +567,5 @@
     <string name="remote_pinch_title">双指控制电脑滚轮</string>
     <string name="remote_pinch_summary">在远程鼠标所在位置滚动。</string>
     <string name="remote_pinch_help">把鼠标移到图表上，再用两指张开或捏合。支持滚轮缩放的图表会放大或缩小。关闭后，双指只缩放这台设备上的画面。</string>
+    <string name="update_installed_version">当前安装版本 %1$s</string>
 </resources>

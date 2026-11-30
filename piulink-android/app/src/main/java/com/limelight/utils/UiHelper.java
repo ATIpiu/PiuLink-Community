@@ -78,16 +78,21 @@ public class UiHelper {
         setGameModeStatus(context, false, false);
     }
 
+    static int preferredNightMode(Context context) {
+        String theme = android.preference.PreferenceManager.getDefaultSharedPreferences(context)
+                .getString("display_theme", "dark");
+        return "light".equals(theme) ? Configuration.UI_MODE_NIGHT_NO : Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    public static Configuration themeOverride(Context context) {
+        Configuration override = new Configuration();
+        // Leave density, orientation, locale and UI type under system control.
+        override.uiMode = preferredNightMode(context);
+        return override;
+    }
+
     public static void setLocale(Activity activity)
     {
-        String theme = android.preference.PreferenceManager.getDefaultSharedPreferences(activity)
-                .getString("display_theme", "dark");
-        Configuration current = new Configuration(activity.getResources().getConfiguration());
-        int mode = "light".equals(theme) ? Configuration.UI_MODE_NIGHT_NO : Configuration.UI_MODE_NIGHT_YES;
-        if ((current.uiMode & Configuration.UI_MODE_NIGHT_MASK) != mode) {
-            current.uiMode = (current.uiMode & ~Configuration.UI_MODE_NIGHT_MASK) | mode;
-            activity.getResources().updateConfiguration(current, activity.getResources().getDisplayMetrics());
-        }
         String locale = PreferenceConfiguration.readPreferences(activity).language;
         if (!locale.equals(PreferenceConfiguration.DEFAULT_LANGUAGE)) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

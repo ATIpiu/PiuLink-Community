@@ -134,14 +134,15 @@ final class StreamLayoutPreview extends LinearLayout {
             if (keyboard.isChecked()) {
                 float width=w*value(KB_WIDTH)/100, y=h-keyHeight()+2;
                 for(int r=6-keyRows();r<6;r++) {
-                    String[] row=(PcKeyboardView.ROWS[r]+(keyRows()==5 && r==5?" HIDE":"")).split(" ");
+                    String[] row=PcKeyboardView.ROWS[r].split(" ");
                     float total=0;
-                    for(String s:row) total+=weight(s);
+                    for(String s:row) total+=PcKeyboardView.keyUnits(s);
                     float x=(w-width)/2+2, gap=value(KB_GAP);
                     for(String s:row) {
-                        float cell=(width-4-2*gap*row.length)*weight(s)/total;
-                        key(c,s,x+gap,y+gap,cell,value(KB_KEY_HEIGHT),value(KB_FONT));
-                        x+=cell+2*gap;
+                        float cell=(width-4)*PcKeyboardView.keyUnits(s)/total;
+                        key(c,PcKeyboardView.keyLabel(getResources(),s,false),x+gap,y+gap,
+                                Math.max(0,cell-2*gap),value(KB_KEY_HEIGHT),value(KB_FONT));
+                        x+=cell;
                     }
                     y+=value(KB_KEY_HEIGHT)+2*gap;
                 }
@@ -173,6 +174,5 @@ final class StreamLayoutPreview extends LinearLayout {
             }
             c.restore();
         }
-        private float weight(String key) { return key.equals("SPACE") ? 3.5f : key.equals("ENTER") || key.equals("DEL") ? 1.6f : 1; }
     }
 }

@@ -408,10 +408,12 @@ public class ComputerManagerService extends Service {
                 throws IOException, InterruptedException {
             try {
                 if (progress != null) progress.accept(com.limelight.R.string.invite_authorizing);
+                LimeLog.info(askOwner ? "PiuLink requesting Host approval" : "PiuLink checking device access");
                 com.limelight.piulink.access.DeviceAccessClient.Result access =
                         com.limelight.piulink.access.DeviceAccessFlow.authorize(ComputerManagerService.this,
                                 found.activeAddress.address, pin, password, secret, askOwner, link == null);
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                LimeLog.info("PiuLink device authorized; preparing desktop");
                 if (progress != null) progress.accept(com.limelight.R.string.invite_preparing);
                 ComputerDetails exact = new ComputerDetails();
                 exact.uuid = found.uuid;
@@ -1180,12 +1182,8 @@ public class ComputerManagerService extends Service {
 
     private ComputerDetails resolveInvite(ComputerDetails details, HostInvite invite, boolean directOnly) throws IOException, InterruptedException {
         DirectInviteTunnel.Path active = DirectInviteTunnel.active(ComputerManagerService.this, invite);
-        if (active != null) {
-            ComputerDetails reachable = pollAddresses(details, java.util.Collections.singletonList(active.address));
-            if (reachable != null) return reachable;
-        }
         if (!directOnly && invite.hostKey != null) {
-            ComputerDetails local = pollAddresses(details, invite.localHints(),
+            ComputerDetails local = pollAddresses(details, invitationLanAddresses(invite.localHints()),
                     SystemClock.elapsedRealtime() + 1500);
             if (local != null) return local;
         }
@@ -1193,7 +1191,8 @@ public class ComputerManagerService extends Service {
         if (!directOnly) {
             try {
                 published = invite.resolve();
-                ComputerDetails reachable = pollAddresses(details, published, SystemClock.elapsedRealtime() + DIRECT_LAN_PREFERENCE_WINDOW_MS);
+                List<ComputerDetails.AddressTuple> preferred = invite.hostKey == null ? published : invitationLanAddresses(published);
+                ComputerDetails reachable = pollAddresses(details, preferred, SystemClock.elapsedRealtime() + DIRECT_LAN_PREFERENCE_WINDOW_MS);
                 if (reachable != null) return reachable;
             } catch (IOException failure) {
                 if (!HostInvite.isTransient(failure)) throw failure;
@@ -1201,6 +1200,10 @@ public class ComputerManagerService extends Service {
                 LimeLog.info("PiuLink invitation address lookup interrupted (" + failure.getClass().getSimpleName() +
                         "); trying P2P signaling");
             }
+        }
+        if (active != null) {
+            ComputerDetails reachable = pollAddresses(details, java.util.Collections.singletonList(active.address));
+            if (reachable != null) return reachable;
         }
         try {
             DirectInviteTunnel.Path tunnel = DirectInviteTunnel.connect(this, invite, details.serverCert, active);
@@ -1214,12 +1217,17 @@ public class ComputerManagerService extends Service {
             if (published.isEmpty() || failure instanceof java.io.FileNotFoundException) throw failure;
             // A UDP negotiation failure says nothing about a slower TCP route. Recheck the
             // invitation before falling back after a definitive (non-network) signaling error.
-            if (!HostInvite.isTransient(failure)) published = invite.resolve();
+            if (!(failure instanceof DirectInviteTunnel.PublicDirectDisabled) &&
+                    !(failure instanceof DirectInviteTunnel.PunchUnsuccessful) && !HostInvite.isTransient(failure)) {
+                published = invite.resolve();
+            }
             ComputerDetails slowRoute = pollAddresses(details, published);
             if (slowRoute != null) return slowRoute;
             throw failure;
         }
-        return published.isEmpty() ? null : pollAddresses(details, published);
+        ComputerDetails fallback = published.isEmpty() ? null : pollAddresses(details, published);
+        if (fallback != null) return fallback;
+        throw new DirectInviteTunnel.TunnelHostUnreachable();
     }
 
     private ComputerDetails pollAddresses(ComputerDetails details, List<ComputerDetails.AddressTuple> addresses) throws InterruptedException {
@@ -1295,6 +1303,14 @@ public class ComputerManagerService extends Service {
         // DNS belongs in the individual probe. A stale hostname must not stall all other results.
         String host = candidate.address;
         return (host.indexOf(':') >= 0 || host.matches("[0-9.]+")) && NetHelper.isAddressOnLocalNetwork(this, host);
+    }
+
+    private List<ComputerDetails.AddressTuple> invitationLanAddresses(List<ComputerDetails.AddressTuple> addresses) {
+        List<ComputerDetails.AddressTuple> local = new ArrayList<>();
+        for (ComputerDetails.AddressTuple address : addresses) {
+            if (isNumericLanCandidate(address)) local.add(address);
+        }
+        return local;
     }
 
     private static boolean areAllCandidatesComplete(List<ParallelPollTuple> candidates) {
