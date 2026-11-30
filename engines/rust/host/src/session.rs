@@ -120,9 +120,10 @@ impl Sessions {
         peer: HostAddress,
         local: HostAddress,
         output: Option<String>,
-        capture: Option<&str>,
+        video: &crate::engine_config::VideoSettings,
         encoder: Selection,
     ) -> Result<Option<Launch>> {
+        let capture = video.capture.as_deref();
         ensure!(
             q.get("corever")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -171,6 +172,7 @@ impl Sessions {
         let mut transport = Transport::new(local, Some(self.base), encoder)?;
         transport.output = output;
         transport.capture = capture.map(str::to_owned);
+        transport.encoder_options = video.encoder_options;
         transport.input = self.input;
         let local_playback = playback_mode(
             q.get("localaudioplaymode").map(String::as_str),
@@ -398,6 +400,7 @@ struct Transport {
     encoder: Selection,
     changes: std::sync::mpsc::Receiver<media::Change>,
     capture: Option<String>,
+    encoder_options: crate::engine_config::EncoderOptions,
     input: crate::input::Settings,
     audio_route: Option<Route>,
     surround: Option<crate::stream_budget::AudioLayout>,
@@ -421,6 +424,7 @@ impl Transport {
             encoder,
             changes,
             capture: None,
+            encoder_options: Default::default(),
             input: crate::input::Settings::read(""),
             audio_route: None,
             requested_mode: None,
@@ -538,7 +542,7 @@ impl Transport {
                         .and_then(|m| m.check_launch(self.requested_mode.as_deref()))
                     {
                         Ok(m) => {
-                            mode = Some(m);
+                            mode = Some(m.with_encoder_options(self.encoder_options));
                             200
                         }
                         Err(e) => {

@@ -1,6 +1,6 @@
 use crate::{
     encoder_policy::{self, Backend, Probe, Selection},
-    engine_config::VideoSettings,
+    engine_config::{EncoderOptions, VideoSettings},
 };
 use std::os::windows::process::CommandExt;
 use std::{
@@ -75,6 +75,7 @@ impl Backend {
         kbps: u32,
         fps: u32,
         refs: u32,
+        options: EncoderOptions,
     ) -> bool {
         let Some(name) = self.encoder(codec) else {
             return false;
@@ -103,6 +104,14 @@ impl Backend {
                 if refs != 0 {
                     command.args(["-dpb_size", &refs.to_string()]);
                 }
+                if let Some(pass) = options.nvenc.multipass {
+                    let value = match pass {
+                        "disabled" => "disabled",
+                        "full_res" => "fullres",
+                        _ => "qres",
+                    };
+                    command.args(["-multipass", value]);
+                }
                 match codec {
                     Codec::Avc => {
                         command.args(["-aud", "1", "-bsf:v", "filter_units=remove_types=12"])
@@ -116,7 +125,7 @@ impl Backend {
             Self::QuickSync => {
                 command.args([
                     "-preset",
-                    "medium",
+                    options.qsv_preset.unwrap_or("medium"),
                     "-async_depth",
                     "1",
                     "-forced_idr",
@@ -126,9 +135,29 @@ impl Backend {
                     "-bf",
                     "0",
                 ]);
+                if codec == Codec::Avc {
+                    if let Some(cavlc) = options.qsv_cavlc {
+                        command.args(["-cavlc", if cavlc { "1" } else { "0" }]);
+                    }
+                }
             }
             Self::AmdVce => {
-                command.args(["-usage", "lowlatency", "-forced_idr", "1", "-rc", "cbr"]);
+                command.args([
+                    "-usage",
+                    options.amf_usage.unwrap_or("lowlatency"),
+                    "-forced_idr",
+                    "1",
+                    "-rc",
+                    options.amf_rate.unwrap_or("cbr"),
+                ]);
+                if let Some(quality) = options.amf_quality {
+                    command.args(["-quality", quality]);
+                }
+                if codec == Codec::Avc {
+                    if let Some(coder) = options.amf_coder {
+                        command.args(["-coder", coder]);
+                    }
+                }
                 if codec == Codec::Hevc {
                     command.args(["-header_insertion_mode", "idr"]);
                 }
@@ -176,7 +205,7 @@ pub fn select(settings: &VideoSettings) -> Option<Selection> {
         settings.encoder.as_deref(),
         settings.hevc,
         settings.av1,
-        caps,
+        |backend| caps(backend, settings.encoder_options),
     )
 }
 
@@ -184,9 +213,10 @@ struct ProbedBackend {
     factory: Option<IDXGIFactory1>,
     checked: Instant,
     profile: Probe,
+    options: EncoderOptions,
 }
 
-fn caps(backend: Backend) -> Probe {
+fn caps(backend: Backend, options: EncoderOptions) -> Probe {
     static CACHE: [Mutex<Option<ProbedBackend>>; 5] = [const { Mutex::new(None) }; 5];
     let index = Backend::ORDER
         .iter()
@@ -198,23 +228,24 @@ fn caps(backend: Backend) -> Probe {
             || probed.checked.elapsed() < Duration::from_secs(60),
             |factory| unsafe { factory.IsCurrent().as_bool() },
         );
-        if topology_current
+        if probed.options == options && topology_current
             && (probed.profile.avc || probed.checked.elapsed() < Duration::from_secs(8))
         {
             return probed.profile;
         }
     }
     let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
-    let profile = probe_backend(backend);
+    let profile = probe_backend(backend, options);
     *cache = Some(ProbedBackend {
         factory,
         checked: Instant::now(),
         profile,
+        options,
     });
     profile
 }
 
-fn probe_backend(backend: Backend) -> Probe {
+fn probe_backend(backend: Backend, options: EncoderOptions) -> Probe {
     let native = |args: &[&str]| {
         backend == Backend::Nvenc
             && crate::media::encoder_path().is_ok_and(|path| {
@@ -236,7 +267,7 @@ fn probe_backend(backend: Backend) -> Probe {
         };
         supported
             || (!(backend == Backend::Nvenc && (chroma444 || main10))
-                && probe_ffmpeg(backend, codec, main10, chroma444))
+                && probe_ffmpeg(backend, codec, main10, chroma444, options))
     };
     if !check(Codec::Avc, false, false) {
         return Probe::default();
@@ -267,7 +298,7 @@ fn probe_backend(backend: Backend) -> Probe {
     probe
 }
 
-fn probe_ffmpeg(backend: Backend, codec: Codec, main10: bool, chroma444: bool) -> bool {
+fn probe_ffmpeg(backend: Backend, codec: Codec, main10: bool, chroma444: bool, options: EncoderOptions) -> bool {
     let Ok(path) = crate::media::encoder_path() else {
         return false;
     };
@@ -308,7 +339,7 @@ fn probe_ffmpeg(backend: Backend, codec: Codec, main10: bool, chroma444: bool) -
         "-maxrate",
         "3000k",
     ]);
-    if !backend.configure(&mut command, codec, 3000, 30, 0) {
+    if !backend.configure(&mut command, codec, 3000, 30, 0, options) {
         return false;
     }
     let mux = if codec == Codec::Av1 {
@@ -340,5 +371,35 @@ fn run_probe(command: &mut Command) -> bool {
                 return false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    #[test]
+    fn passes_vendor_options_only_to_the_configured_backend_and_codec() {
+        let options = VideoSettings::read(
+            "amd_quality=quality\namd_usage=webcam\namd_rc=vbr_latency\namd_coder=ac\nqsv_preset=faster\nqsv_coder=vlc",
+        ).encoder_options;
+        let args = |backend: Backend, codec| {
+            let mut command = Command::new("ffmpeg");
+            assert!(backend.configure(&mut command, codec, 3000, 30, 0, options));
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let has = |args: &[String], option, value| args.windows(2).any(|pair| pair == [option, value]);
+        let amf = args(Backend::AmdVce, Codec::Avc);
+        for (option, value) in [("-usage", "webcam"), ("-quality", "quality"), ("-rc", "vbr_latency"), ("-coder", "cabac")] {
+            assert!(has(&amf, option, value));
+        }
+        let amf_hevc = args(Backend::AmdVce, Codec::Hevc);
+        assert!(!amf_hevc.iter().any(|arg| arg == "-coder"));
+
+        let qsv = args(Backend::QuickSync, Codec::Avc);
+        assert!(has(&qsv, "-preset", "faster") && has(&qsv, "-cavlc", "1"));
+        assert!(!qsv.iter().any(|arg| arg == "-quality"));
+        let qsv_hevc = args(Backend::QuickSync, Codec::Hevc);
+        assert!(!qsv_hevc.iter().any(|arg| arg == "-cavlc"));
     }
 }

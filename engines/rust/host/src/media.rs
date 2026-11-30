@@ -32,6 +32,7 @@ pub struct Mode {
     adaptive: bool,
     codec: Codec,
     encoder: Backend,
+    encoder_options: crate::engine_config::EncoderOptions,
     width: u32,
     height: u32,
     fps: u32,
@@ -51,6 +52,11 @@ pub struct Mode {
     audio_qos: bool,
 }
 impl Mode {
+    pub fn with_encoder_options(mut self, options: crate::engine_config::EncoderOptions) -> Self {
+        self.encoder_options = options;
+        self
+    }
+
     fn set_bitrate(&mut self, kbps: u32) {
         self.bitrate_kbps = kbps;
         self.link_kbps = kbps * (100 + crate::stream_budget::FEC_PERCENT as u32) / 100
@@ -107,6 +113,7 @@ impl Mode {
             adaptive: false,
             codec,
             encoder: encoder.backend,
+            encoder_options: Default::default(),
             width: offer.width.try_into()?,
             height: offer.height.try_into()?,
             fps: offer.fps.try_into()?,
@@ -596,6 +603,18 @@ impl Capture {
             if m.adaptive {
                 command.arg("--adaptive");
             }
+            const MULTIPASS_ENV: &str = "PIULINK_CAPTURE_NVENC_MULTIPASS";
+            const SPLIT_ENV: &str = "PIULINK_CAPTURE_NVENC_SPLIT";
+            if let Some(multipass) = m.encoder_options.nvenc.multipass {
+                command.env(MULTIPASS_ENV, multipass);
+            } else {
+                command.env_remove(MULTIPASS_ENV);
+            }
+            if let Some(split) = m.encoder_options.nvenc.split {
+                command.env(SPLIT_ENV, split);
+            } else {
+                command.env_remove(SPLIT_ENV);
+            }
             return Self::launch(command, m, source, None);
         }
         let pq = matches!(source, DesktopSource::GraphicsCapture { pq: true, .. }
@@ -642,7 +661,9 @@ impl Capture {
             &format!("{}k", m.bitrate_kbps),
         ]);
         ensure!(
-            m.encoder.configure(&mut command, m.codec, m.bitrate_kbps, m.fps, m.reference_limit),
+            m.encoder.configure(
+                &mut command, m.codec, m.bitrate_kbps, m.fps, m.reference_limit, m.encoder_options,
+            ),
             "selected encoder does not support the requested codec"
         );
         command.args([

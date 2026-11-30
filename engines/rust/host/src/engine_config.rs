@@ -133,6 +133,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn nvenc_options_preserve_unspecified_settings_and_normalize_legacy_values() {
+        assert_eq!(VideoSettings::read("").encoder_options.nvenc, NvencOptions::default());
+        assert_eq!(
+            VideoSettings::read("nvenc_twopass=full_res\nnvenc_split_encode=enabled").encoder_options.nvenc,
+            NvencOptions { multipass: Some("full_res"), split: Some("enabled") }
+        );
+        assert_eq!(
+            VideoSettings::read("nvenc_twopass=unknown\nnvenc_split_encode=unknown").encoder_options.nvenc,
+            NvencOptions { multipass: Some("quarter_res"), split: Some("driver_decides") }
+        );
+    }
+
+    #[test]
     fn configuration_round_trips_guid_and_multiline_object() {
         let display = "{03359fa9-133a-53b3-9115-3abcc2342abd}";
         let mapping = "{\n  \"mixed\":[{\"note\":\"leave # and ] as text\"}]\n}";
@@ -202,6 +215,80 @@ pub struct VideoSettings {
     pub output: Option<String>,
     pub hevc: i32,
     pub av1: i32,
+    pub encoder_options: EncoderOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncoderOptions {
+    pub nvenc: NvencOptions,
+    pub amf_quality: Option<&'static str>,
+    pub amf_usage: Option<&'static str>,
+    pub amf_rate: Option<&'static str>,
+    pub amf_coder: Option<&'static str>,
+    pub qsv_preset: Option<&'static str>,
+    pub qsv_cavlc: Option<bool>,
+}
+
+fn named_option(config: &str, key: &str, names: &[&'static str]) -> Option<&'static str> {
+    let value = option(config, key)?;
+    names.iter().copied().find(|name| *name == value)
+}
+
+impl EncoderOptions {
+    fn read(config: &str) -> Self {
+        let entropy = |key| match option(config, key).as_deref() {
+            Some("cabac" | "ac") => Some(false),
+            Some("cavlc" | "vlc") => Some(true),
+            _ => None,
+        };
+        Self {
+            nvenc: NvencOptions::read(config),
+            amf_quality: named_option(config, "amd_quality", &["balanced", "quality", "speed"]),
+            amf_usage: named_option(
+                config,
+                "amd_usage",
+                &["lowlatency", "lowlatency_high_quality", "transcoding", "ultralowlatency", "webcam"],
+            ),
+            amf_rate: named_option(config, "amd_rc", &["cbr", "cqp", "vbr_latency", "vbr_peak"]),
+            amf_coder: option(config, "amd_coder").map(|_| match entropy("amd_coder") {
+                Some(true) => "cavlc",
+                Some(false) => "cabac",
+                None => "auto",
+            }),
+            qsv_preset: named_option(
+                config,
+                "qsv_preset",
+                &["veryslow", "slower", "slow", "medium", "fast", "faster", "veryfast"],
+            ),
+            qsv_cavlc: match option(config, "qsv_coder").as_deref() {
+                Some("auto") => Some(false),
+                _ => entropy("qsv_coder"),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NvencOptions {
+    pub multipass: Option<&'static str>,
+    pub split: Option<&'static str>,
+}
+
+impl NvencOptions {
+    fn read(config: &str) -> Self {
+        Self {
+            multipass: option(config, "nvenc_twopass").as_deref().map(|value| match value {
+                "disabled" => "disabled",
+                "full_res" => "full_res",
+                _ => "quarter_res",
+            }),
+            split: option(config, "nvenc_split_encode").as_deref().map(|value| match value {
+                "disabled" => "disabled",
+                "enabled" => "enabled",
+                _ => "driver_decides",
+            }),
+        }
+    }
 }
 
 impl VideoSettings {
@@ -218,6 +305,7 @@ impl VideoSettings {
             output: option(config, "output_name"),
             hevc: mode("hevc_mode"),
             av1: mode("av1_mode"),
+            encoder_options: EncoderOptions::read(config),
         }
     }
 }

@@ -132,6 +132,7 @@ fn main() -> Result<()> {
             1
         },
         color: colorspace::Colorspace::from_client(2, 0, false).codec(),
+        options: Default::default(),
     };
     let texture = texture.context("NV12 QA texture")?;
     let mut enc = nvenc::Encoder::open(&texture, &settings)?;

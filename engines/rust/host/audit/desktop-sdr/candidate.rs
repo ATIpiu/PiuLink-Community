@@ -110,6 +110,7 @@ fn main() -> Result<()> {
                         kbps: 12_000,
                         refs: 1,
                         color: color.codec(),
+                        options: Default::default(),
                     },
                 )?;
                 let (frame, keyframe, _) = encoder.encode(1, true)?;

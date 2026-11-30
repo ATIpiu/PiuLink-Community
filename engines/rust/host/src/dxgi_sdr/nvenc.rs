@@ -28,6 +28,30 @@ pub struct Settings {
     pub kbps: u32,
     pub refs: u32,
     pub color: CodecColor,
+    pub options: Tuning,
+}
+
+#[derive(Default)]
+pub struct Tuning {
+    multipass: Option<NV_ENC_MULTI_PASS>,
+    split: Option<u32>,
+}
+
+impl Tuning {
+    pub fn read(multipass: Option<&str>, split: Option<&str>) -> Self {
+        Self {
+            multipass: multipass.map(|value| match value {
+                "disabled" => NV_ENC_MULTI_PASS::DISABLED,
+                "full_res" => NV_ENC_MULTI_PASS::TWO_PASS_FULL_RESOLUTION,
+                _ => NV_ENC_MULTI_PASS::TWO_PASS_QUARTER_RESOLUTION,
+            }),
+            split: split.map(|value| match value {
+                "disabled" => NV_ENC_SPLIT_DISABLE_MODE,
+                "enabled" => NV_ENC_SPLIT_AUTO_FORCED_MODE,
+                _ => NV_ENC_SPLIT_AUTO_MODE,
+            }),
+        }
+    }
 }
 pub struct Encoder {
     api: NV_ENCODE_API_FUNCTION_LIST,
@@ -97,6 +121,9 @@ fn configure(
     config.rcParams.maxBitRate = config.rcParams.averageBitRate;
     config.rcParams.vbvBufferSize = config.rcParams.averageBitRate / gop;
     config.rcParams.set_zeroReorderDelay(1);
+    if let Some(pass) = settings.options.multipass {
+        config.rcParams.multiPass = pass;
+    }
     unsafe {
         match settings.codec {
             0 => {
@@ -252,16 +279,21 @@ impl Encoder {
                 "read low-latency preset",
             )?;
             encoder.config = p.presetCfg;
-            let supported = |cap| {
+            let capability = |cap| {
                 let mut query: NV_ENC_CAPS_PARAM = std::mem::zeroed();
                 query.version = version.caps_param_ver();
                 query.capsToQuery = cap;
                 let mut value = 0;
-                api.nvEncGetEncodeCaps.is_some_and(|get| {
-                    get(session, codec, &mut query, &mut value) == NVENCSTATUS::SUCCESS
-                        && value != 0
-                })
+                match api.nvEncGetEncodeCaps {
+                    Some(get)
+                        if get(session, codec, &mut query, &mut value) == NVENCSTATUS::SUCCESS =>
+                    {
+                        value
+                    }
+                    _ => 0,
+                }
             };
+            let supported = |cap| capability(cap) != 0;
             let refs = if !supported(NV_ENC_CAPS::SUPPORT_MULTIPLE_REF_FRAMES) {
                 1
             } else if s.refs != 0 {
@@ -297,6 +329,9 @@ impl Encoder {
             init.frameRateDen = s.denominator;
             init.enablePTD = 1;
             init.tuningInfo = tuning;
+            if let Some(split) = split_mode(s.codec, capability, s.options.split) {
+                init.set_splitEncodeMode(split);
+            }
             init.encodeConfig = &mut encoder.config;
             let result = (api.nvEncInitializeEncoder.unwrap())(session, init);
             // Never retain a self-reference when the Rust value moves.
@@ -460,5 +495,53 @@ impl Encoder {
             }
             Ok(encoded)
         }
+    }
+}
+
+fn split_mode(
+    codec: u32,
+    capability: impl FnOnce(NV_ENC_CAPS) -> i32,
+    split: Option<u32>,
+) -> Option<u32> {
+    let split = split?;
+    if codec == 0 || capability(NV_ENC_CAPS::NUM_ENCODER_ENGINES) <= 1 {
+        return None;
+    }
+    Some(split)
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_nvenc_tuning_maps_to_sdk_values_and_respects_encoder_count() {
+        for (name, code) in [
+            ("disabled", NV_ENC_MULTI_PASS::DISABLED),
+            (
+                "quarter_res",
+                NV_ENC_MULTI_PASS::TWO_PASS_QUARTER_RESOLUTION,
+            ),
+            ("full_res", NV_ENC_MULTI_PASS::TWO_PASS_FULL_RESOLUTION),
+        ] {
+            assert_eq!(Tuning::read(Some(name), None).multipass, Some(code));
+        }
+        let split = Tuning::read(None, Some("enabled")).split;
+        assert_eq!(
+            split_mode(0, |_| panic!("AVC has no split capability"), split),
+            None
+        );
+        assert_eq!(split_mode(1, |_| 1, split), None);
+        assert_eq!(
+            split_mode(
+                2,
+                |cap| {
+                    assert_eq!(cap, NV_ENC_CAPS::NUM_ENCODER_ENGINES);
+                    2
+                },
+                split
+            ),
+            Some(NV_ENC_SPLIT_AUTO_FORCED_MODE),
+        );
     }
 }

@@ -90,6 +90,7 @@ fn probe(codec: u32, main10: bool, chroma444: bool, invalidation: bool) -> Resul
             kbps: 3000,
             refs: 0,
             color: Colorspace::from_client(2, i32::from(main10), main10).codec(),
+            options: Default::default(),
         },
     )?;
     if !invalidation {
@@ -148,6 +149,10 @@ pub fn stream(args: &[String]) -> Result<()> {
         kbps: kbps.parse()?,
         refs: refs.parse()?,
         color: color.codec(),
+        options: super::nvenc::Tuning::read(
+            std::env::var("PIULINK_CAPTURE_NVENC_MULTIPASS").ok().as_deref(),
+            std::env::var("PIULINK_CAPTURE_NVENC_SPLIT").ok().as_deref(),
+        ),
     };
     ensure!(
         settings.width % 2 == 0

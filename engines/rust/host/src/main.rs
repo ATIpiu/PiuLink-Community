@@ -248,7 +248,7 @@ impl Host {
                     let encoder = codec::select(settings).context("no working Windows video encoder")?;
                     let output = output.or_else(|| settings.output.as_deref().and_then(display::configured_output));
                     if resume {
-                        return self.sessions.launch(client, None, &q, peer, local, output, settings.capture.as_deref(), encoder);
+                        return self.sessions.launch(client, None, &q, peer, local, output, settings, encoder);
                     }
                     let id = q
                         .get("appid")
@@ -268,7 +268,7 @@ impl Host {
                                 .flatten()
                         })
                         .context("unknown application")?;
-                    self.sessions.launch(client, Some(app), &q, peer, local, output, settings.capture.as_deref(), encoder)
+                    self.sessions.launch(client, Some(app), &q, peer, local, output, settings, encoder)
                 };
                 let result = match &self.gate {
                     Some(gate) => {
