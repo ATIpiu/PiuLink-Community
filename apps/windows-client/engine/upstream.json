@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 37,
+  "piulinkRevision": 38,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [
@@ -26,7 +26,8 @@
     "patches/0015-start-connection-without-segue-delay.patch",
     "patches/0016-rust-auto-bitrate.patch",
     "patches/0017-request-continuous-audio.patch",
-    "patches/0018-rust-bridge-policy.patch"
+    "patches/0018-rust-bridge-policy.patch",
+    "patches/0019-rust-render-color-policy.patch"
   ],
   "dependencyPatches": [
     {

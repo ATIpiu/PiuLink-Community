@@ -95,6 +95,18 @@ empty-message test verified that the HDR state and metadata stay valid.
 Rust also owns the two startup video deadlines. The paired receiver used the
 distinct no-traffic and no-complete-frame exits after 10.07 and 10.00 seconds.
 
+The .38 D3D11VA renderer uses Rust to select the video shader and pack the
+color conversion constants. RustAnything matched 13 original C++ traces
+including shader choice, matrix bytes, and constant-buffer cache transitions.
+In paired HEVC streams, seven grayscale patches
+matched the source within one level per channel in the Direct3D backbuffer
+for both the fixed Rec.601 limited shader and the generic Rec.709 full shader.
+Six additional RGB patches matched within one level on the generic path.
+The regular .38 build rendered 720p60 and decoded both stereo test tones.
+These color checks read the backbuffer before presentation. Desktop sampling
+could not verify the window that owned the sampled screen pixel, and the
+physical display's color response remains unverified.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

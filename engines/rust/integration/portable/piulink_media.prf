@@ -47,6 +47,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_video_receive_poll_timeout /EXPORT:pl_video_receive_first_packet
         QMAKE_LFLAGS += /EXPORT:pl_video_receive_frame_complete /EXPORT:pl_video_receive_no_frame_expired
         QMAKE_LFLAGS += /EXPORT:pl_video_receive_has_first_packet
+        QMAKE_LFLAGS += /EXPORT:pl_client_render_color_plan
         QMAKE_LFLAGS += /EXPORT:pl_client_opus_sdp
         QMAKE_LFLAGS += /EXPORT:pl_client_bridge_command
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_tcp

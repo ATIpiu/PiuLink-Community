@@ -31,6 +31,8 @@ mod client_audio_sync;
 #[cfg(any(target_os = "windows", test))]
 mod client_video_receive;
 #[cfg(any(target_os = "windows", test))]
+mod client_render_color;
+#[cfg(any(target_os = "windows", test))]
 mod client_auto_bitrate;
 #[cfg(any(target_os = "windows", test))]
 mod client_connection;
