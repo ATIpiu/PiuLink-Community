@@ -1,5 +1,5 @@
 use super::{
-    capture::Desktop,
+    capture::{Desktop, Source},
     colorspace::Colorspace,
     gpu::{surface_format, Converter},
     nvenc::{Encoder, Settings},
@@ -328,37 +328,5 @@ pub fn stream(args: &[String]) -> Result<()> {
             due = now;
         }
         thread::sleep(due.saturating_duration_since(now));
-    }
-}
-
-enum Source {
-    Graphics(wgc::Capture),
-    Duplication(Desktop),
-}
-
-impl Source {
-    fn next_before(&mut self, deadline: Instant) -> Result<Option<DesktopFrame>> {
-        match self {
-            Self::Graphics(capture) => {
-                Ok(capture.next_before(deadline)?.map(DesktopFrame::Graphics))
-            }
-            Self::Duplication(capture) => Ok(capture
-                .next_before(deadline)?
-                .map(DesktopFrame::Duplication)),
-        }
-    }
-}
-
-enum DesktopFrame {
-    Graphics(wgc::Frame),
-    Duplication(ID3D11Texture2D),
-}
-
-impl DesktopFrame {
-    fn texture(&self) -> Result<(ID3D11Texture2D, u32)> {
-        match self {
-            Self::Graphics(frame) => Ok((frame.texture()?, 0)),
-            Self::Duplication(texture) => Ok((texture.clone(), 0)),
-        }
     }
 }

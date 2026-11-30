@@ -29,6 +29,7 @@
 | HDR 与 4:4:4 桌面色度 | 4:4:4 的 8 位 SDR、10 位 SDR 和 10 位 HDR 各 64 项一致。Windows 已配对客户端实播 H.264 和 HEVC，HEVC HDR 支持切屏与采集进程恢复。 | [desktop-sdr](desktop-sdr/README.md) |
 | Windows Graphics Capture | 12/12，涵盖主副屏的 SDR、HDR、无效显示器与恢复。 | [wgc](wgc/README.md) |
 | DXGI Desktop Duplication | 指针位图和旋转坐标 144/144。物理屏实测覆盖灰阶、指针移动、竖屏切换和采集恢复。 | [dda](dda/README.md) |
+| Windows 兼容采集及软件编码 | WGC/GDI 双屏灰阶与失败恢复 8/8。原配对 Windows 客户端通过两种采集方式和两种软件编码的实播及进程恢复，副屏鼠标位置已修正。 | [compat-capture](compat-capture/README.md) |
 | H.264 客户端参考帧限制 | 2/2，原 NVENC 配置与真实 Rust Host 输出的序列头一致 | [announce](announce/README.md) |
 | 会话内查询和更改编码分辨率、帧率 | 15/15 项请求结果及操作后的有效编码规格一致，另测编码器失败后保留原画面 | [live-capture](live-capture/README.md) |
 | Windows 会话内切换物理采集屏 | 12 项原实现响应回放；另测失败后的画面和指针位置 | [live-capture](live-capture/README.md) |

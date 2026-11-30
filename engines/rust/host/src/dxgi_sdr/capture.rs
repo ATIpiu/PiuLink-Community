@@ -1,4 +1,5 @@
 use super::cursor::{Cursor, Shape};
+use super::wgc;
 use anyhow::{ensure, Context, Result};
 use std::{
     thread,
@@ -10,14 +11,32 @@ use windows::{
         Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
         Direct3D11::*,
         Dxgi::{Common::*, *},
-        Gdi::{GetMonitorInfoW, MONITORINFO},
+        Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
     },
 };
 use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
-struct DpiContext(DPI_AWARENESS_CONTEXT);
+pub(super) struct DpiContext(DPI_AWARENESS_CONTEXT);
+
+impl DpiContext {
+    pub(super) fn per_monitor() -> Self {
+        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+}
+
+pub(super) fn monitor_rect(monitor: HMONITOR) -> Result<windows::Win32::Foundation::RECT> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    ensure!(
+        unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool(),
+        "capture monitor disappeared"
+    );
+    Ok(info.rcMonitor)
+}
 
 impl Drop for DpiContext {
     fn drop(&mut self) {
@@ -50,9 +69,7 @@ impl Desktop {
         hdr: bool,
     ) -> Result<Self> {
         // DuplicateOutput1 can reject a high-density output from a DPI-unaware thread.
-        let _dpi = DpiContext(unsafe {
-            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
-        });
+        let _dpi = DpiContext::per_monitor();
         let mut device = None;
         unsafe {
             D3D11CreateDevice(
@@ -95,18 +112,8 @@ impl Desktop {
         let output = unsafe { output.GetDesc()? };
         let rotation = output.Rotation.0.saturating_sub(1) as u32;
         // The DXGI output can cache logical coordinates from the factory's DPI context.
-        let mut monitor = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        ensure!(
-            unsafe { GetMonitorInfoW(output.Monitor, &mut monitor) }.as_bool(),
-            "Desktop Duplication monitor disappeared"
-        );
-        let (width, height) = (
-            monitor.rcMonitor.right - monitor.rcMonitor.left,
-            monitor.rcMonitor.bottom - monitor.rcMonitor.top,
-        );
+        let monitor = monitor_rect(output.Monitor)?;
+        let (width, height) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
         ensure!(
             rotation < 4 && width > 0 && height > 0 && output.Rotation == dup.Rotation,
             "Desktop Duplication output changed"
@@ -259,5 +266,37 @@ impl Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         let _ = self.release();
+    }
+}
+
+pub(super) enum Source {
+    Graphics(wgc::Capture),
+    Duplication(Desktop),
+}
+
+impl Source {
+    pub(super) fn next_before(&mut self, deadline: Instant) -> Result<Option<DesktopFrame>> {
+        match self {
+            Self::Graphics(capture) => {
+                Ok(capture.next_before(deadline)?.map(DesktopFrame::Graphics))
+            }
+            Self::Duplication(capture) => Ok(capture
+                .next_before(deadline)?
+                .map(DesktopFrame::Duplication)),
+        }
+    }
+}
+
+pub(super) enum DesktopFrame {
+    Graphics(wgc::Frame),
+    Duplication(ID3D11Texture2D),
+}
+
+impl DesktopFrame {
+    pub(super) fn texture(&self) -> Result<(ID3D11Texture2D, u32)> {
+        match self {
+            Self::Graphics(frame) => Ok((frame.texture()?, 0)),
+            Self::Duplication(texture) => Ok((texture.clone(), 0)),
+        }
     }
 }

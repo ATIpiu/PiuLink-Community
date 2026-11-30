@@ -1,13 +1,18 @@
 use anyhow::{ensure, Context, Result};
-use std::io::Write;
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Graphics::{
+    Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+    Gdi::HMONITOR,
+};
 #[path = "../dxgi_sdr/capture.rs"]
 mod capture;
 #[path = "../colorspace.rs"]
 mod colorspace;
 #[path = "../dxgi_sdr/cursor.rs"]
 mod cursor;
+#[path = "../dxgi_sdr/gdi.rs"]
+mod gdi;
 #[path = "../dxgi_sdr/gpu.rs"]
 mod gpu;
 #[path = "../dxgi_sdr/nvenc.rs"]
@@ -20,6 +25,19 @@ mod white;
 #[path = "../dxgi_sdr/native_stream.rs"]
 mod native_stream;
 fn main() -> Result<()> {
+    match run() {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.as_slice() == ["--probe-rfi"] {
         return native_stream::probe_invalidation();
@@ -37,11 +55,21 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|s| s == "--nvenc") {
         return native_stream::stream(&args[1..]);
     }
-    let scrgb = !args.last().is_some_and(|arg| arg == "--bgra");
-    let values = if scrgb {
-        args.as_slice()
-    } else {
-        &args[..args.len() - 1]
+    if let [flag, monitor, width, height, rate] = args.as_slice() {
+        if flag == "--gdi" {
+            let _dpi = capture::DpiContext::per_monitor();
+            let mut desktop = gdi::Desktop::open(
+                HMONITOR(monitor.parse::<usize>()? as _),
+                width.parse()?,
+                height.parse()?,
+            )?;
+            return stream_gdi(&mut desktop, frame_period(rate)?);
+        }
+    }
+    let (values, wgc, scrgb) = match args.last().map(String::as_str) {
+        Some("--wgc") => (&args[..args.len() - 1], true, false),
+        Some("--bgra") => (&args[..args.len() - 1], false, false),
+        _ => (args.as_slice(), false, true),
     };
     let [index, width, height, rate, csc, monitor] = values else {
         anyhow::bail!("expected output, width, height, refresh fraction, CSC mode and monitor")
@@ -52,19 +80,16 @@ fn main() -> Result<()> {
         height.parse::<u32>()?,
         csc.parse::<i32>()?,
     );
-    let (n, d) = rate.split_once('/').context("invalid frame rate")?;
-    let (n, d) = (n.parse::<u32>()?, d.parse::<u32>()?);
+    let period = frame_period(rate)?;
     ensure!(
         (64..=3840).contains(&width)
             && (64..=2160).contains(&height)
             && width % 2 == 0
             && height % 2 == 0
-            && d != 0
-            && n >= d
-            && u64::from(n) <= 120 * u64::from(d)
             && (0..=3).contains(&csc),
         "unsupported capture parameters"
     );
+    let _apartment = wgc.then(wgc::Apartment::initialize).transpose()?;
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
     let adapter = unsafe { factory.EnumAdapters1(0)? };
     let output = unsafe { adapter.EnumOutputs(index)? };
@@ -78,23 +103,59 @@ fn main() -> Result<()> {
     } else {
         1.0
     };
-    let mut desktop = capture::Desktop::open(&adapter, &output, scrgb, false)?;
-    let first = desktop
+    let rotation = if wgc {
+        0
+    } else {
+        (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32
+    };
+    let mut desktop = if wgc {
+        capture::Source::Graphics(wgc::Capture::open(&adapter, desc.Monitor, false)?)
+    } else {
+        capture::Source::Duplication(capture::Desktop::open(&adapter, &output, scrgb, false)?)
+    };
+    let first_frame = desktop
         .next_before(Instant::now() + Duration::from_secs(2))?
-        .context("Desktop Duplication did not deliver the initial frame")?;
-    let rotation = (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32;
+        .context("capture did not deliver the initial frame")?;
+    let (first, slice) = first_frame.texture()?;
     let converter = gpu::Converter::new(&first, width, height, csc, scale, rotation)?;
     let mut out = std::io::stdout().lock();
-    converter.render(&first, 0)?;
-    let period = Duration::from_nanos(1_000_000_000 * u64::from(d) / u64::from(n));
+    converter.render(&first, slice)?;
+    drop(first_frame);
+    drop(first);
     let mut due = Instant::now();
     loop {
         converter.read(&mut out)?;
         out.flush()?;
         due += period;
         if let Some(frame) = desktop.next_before(due)? {
-            converter.render(&frame, 0)?;
+            let (texture, slice) = frame.texture()?;
+            converter.render(&texture, slice)?;
         }
+        let now = Instant::now();
+        if now >= due + period {
+            due = now;
+        }
+        std::thread::sleep(due.saturating_duration_since(now));
+    }
+}
+
+fn frame_period(rate: &str) -> Result<Duration> {
+    let (n, d) = rate.split_once('/').context("invalid frame rate")?;
+    let (n, d) = (n.parse::<u32>()? as u64, d.parse::<u32>()? as u64);
+    ensure!(
+        d != 0 && n >= d && n <= 120 * d,
+        "unsupported capture frame rate"
+    );
+    Ok(Duration::from_nanos(1_000_000_000 * d / n))
+}
+
+fn stream_gdi(desktop: &mut gdi::Desktop, period: Duration) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    let mut due = Instant::now();
+    loop {
+        out.write_all(desktop.frame()?)?;
+        out.flush()?;
+        due += period;
         let now = Instant::now();
         if now >= due + period {
             due = now;

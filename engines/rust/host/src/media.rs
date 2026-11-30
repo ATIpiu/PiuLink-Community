@@ -157,15 +157,19 @@ enum DesktopSource {
         index: u32,
         monitor: usize,
     },
-    GraphicsCapture(String),
+    GraphicsCapture {
+        index: u32,
+        monitor: usize,
+    },
     Duplication {
         index: u32,
         monitor: usize,
         scrgb: bool,
     },
-    // The GDI desktop uses physical coordinates relative to the primary monitor.
-    // It supplies an SDR image even when DWM composites this output in scRGB.
-    Gdi([u16; 32]),
+    Gdi {
+        monitor: usize,
+        name: [u16; 32],
+    },
 }
 
 impl DesktopSource {
@@ -175,20 +179,12 @@ impl DesktopSource {
         mode: Mode,
         executable: &std::path::Path,
         metadata: &crate::colorspace::CodecColor,
-    ) -> Result<Option<DesktopWorker>> {
+    ) -> Result<DesktopWorker> {
         use std::os::windows::process::CommandExt;
-        command.stdin(Stdio::null());
-        match self {
+        let mut helper = Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"));
+        let (format, width, height) = match self {
             Self::Native { .. } => anyhow::bail!("native NVENC owns its capture surface"),
-            Self::GraphicsCapture(filter) => {
-                command.args(["-f", "lavfi", "-i", filter]);
-            }
-            Self::Duplication {
-                index,
-                monitor,
-                scrgb,
-            } => {
-                let mut helper = Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"));
+            Self::GraphicsCapture { index, monitor } | Self::Duplication { index, monitor, .. } => {
                 helper.args([
                     index.to_string(),
                     mode.width.to_string(),
@@ -197,66 +193,66 @@ impl DesktopSource {
                     mode.csc.to_string(),
                     monitor.to_string(),
                 ]);
-                if !scrgb {
+                if matches!(self, Self::GraphicsCapture { .. }) {
+                    helper.arg("--wgc");
+                } else if matches!(self, Self::Duplication { scrgb: false, .. }) {
                     helper.arg("--bgra");
                 }
-                let mut worker = DesktopWorker(
-                    helper
-                        .creation_flags(0x08000000)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .spawn()
-                        .context("starting GPU desktop conversion")?,
-                );
-                command.stdin(Stdio::from(
-                    worker.0.stdout.take().context("missing NV12 pipe")?,
-                ));
-                // Raw NV12 has no frame metadata. NVENC can copy unspecified
-                // primaries and transfer from these frames into the AV1 header.
-                command.args([
-                    "-f",
-                    "rawvideo",
-                    "-pixel_format",
-                    "nv12",
-                    "-video_size",
-                    &format!("{}x{}", mode.width, mode.height),
-                    "-framerate",
-                    &mode.rate.to_string(),
-                    "-color_range",
-                    &metadata.range.to_string(),
-                    "-colorspace",
-                    &metadata.matrix.to_string(),
-                    "-color_primaries",
-                    &metadata.primaries.to_string(),
-                    "-color_trc",
-                    &metadata.transfer.to_string(),
-                    "-i",
-                    "pipe:0",
-                ]);
-                return Ok(Some(worker));
+                ("nv12", mode.width, mode.height)
             }
-            Self::Gdi(name) => {
+            Self::Gdi { monitor, name } => {
                 let display =
                     crate::display::current_mode(name).context("capture output disappeared")?;
-                let origin = unsafe { display.Anonymous1.Anonymous2.dmPosition };
-
-                command.args([
-                    "-f",
-                    "gdigrab",
-                    "-framerate",
-                    &mode.rate.to_string(),
-                    "-offset_x",
-                    &origin.x.to_string(),
-                    "-offset_y",
-                    &origin.y.to_string(),
-                    "-video_size",
-                    &format!("{}x{}", display.dmPelsWidth, display.dmPelsHeight),
-                    "-i",
-                    "desktop",
+                helper.args([
+                    "--gdi".to_owned(),
+                    monitor.to_string(),
+                    display.dmPelsWidth.to_string(),
+                    display.dmPelsHeight.to_string(),
+                    mode.rate.to_string(),
                 ]);
+                ("bgra", display.dmPelsWidth, display.dmPelsHeight)
             }
+        };
+        let mut worker = DesktopWorker(
+            helper
+                .creation_flags(0x08000000)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .context("starting Rust desktop capture")?,
+        );
+        command.stdin(Stdio::from(
+            worker
+                .0
+                .stdout
+                .take()
+                .context("missing desktop pixel pipe")?,
+        ));
+        command.args([
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            format,
+            "-video_size",
+            &format!("{width}x{height}"),
+            "-framerate",
+            &mode.rate.to_string(),
+        ]);
+        if format == "nv12" {
+            // The encoder needs explicit metadata on the raw NV12 input.
+            command.args([
+                "-color_range",
+                &metadata.range.to_string(),
+                "-colorspace",
+                &metadata.matrix.to_string(),
+                "-color_primaries",
+                &metadata.primaries.to_string(),
+                "-color_trc",
+                &metadata.transfer.to_string(),
+            ]);
         }
-        Ok(None)
+        command.args(["-i", "pipe:0"]);
+        Ok(worker)
     }
 }
 
@@ -373,10 +369,10 @@ impl Capture {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
         let output = unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)? };
         let desc = unsafe { output.GetDesc()? };
-        let primary = DesktopSource::GraphicsCapture(format!(
-            "gfxcapture=hmonitor={}:max_framerate={}:width={}:height={}:resize_mode=scale_aspect:output_fmt=bgra",
-            desc.Monitor.0 as usize, m.rate, m.width, m.height
-        ));
+        let primary = DesktopSource::GraphicsCapture {
+            index,
+            monitor: desc.Monitor.0 as usize,
+        };
         let space = output
             .cast::<IDXGIOutput6>()
             .and_then(|o| unsafe { o.GetDesc1() })
@@ -391,7 +387,10 @@ impl Capture {
             monitor: desc.Monitor.0 as usize,
             scrgb: hdr.is_some(),
         };
-        let gdi = DesktopSource::Gdi(desc.DeviceName);
+        let gdi = DesktopSource::Gdi {
+            monitor: desc.Monitor.0 as usize,
+            name: desc.DeviceName,
+        };
         let automatic = [&primary, &duplication, &gdi];
         let unknown = [&primary, &gdi];
         let sources = match capture {
@@ -424,7 +423,7 @@ impl Capture {
         let mut ordered = Vec::new();
         for source in sources {
             match source {
-                DesktopSource::GraphicsCapture(_) => ordered.push(&native_wgc),
+                DesktopSource::GraphicsCapture { .. } => ordered.push(&native_wgc),
                 DesktopSource::Duplication { .. } => ordered.push(&native_duplication),
                 _ => {}
             }
@@ -579,15 +578,9 @@ impl Capture {
             "-enc_time_base",
             "1:90000",
         ]);
-        if !matches!(source, DesktopSource::Duplication { .. })
-            && (!matches!(source, DesktopSource::GraphicsCapture(_)) || !hardware || m.csc != 2)
-        {
-            let download = match source {
-                DesktopSource::Gdi(_) => "",
-                _ => "hwdownload,format=bgra,",
-            };
+        if matches!(source, DesktopSource::Gdi { .. }) {
             let filter = format!(
-                "{download}scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format=yuv420p,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                "scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format=yuv420p,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
                 w=m.width, h=m.height
             );
             command.args(["-vf", &filter, "-pix_fmt", "yuv420p"]);
@@ -662,7 +655,10 @@ impl Capture {
                 Codec::Avc => ["-x264-params", "aud=1:repeat-headers=1:scenecut=0"],
                 Codec::Hevc => [
                     "-x265-params",
-                    "aud=1:repeat-headers=1:scenecut=0:open-gop=0",
+                    // The receiver finds the first IDR slice in the first RTP
+                    // payload. The optional encoder-info SEI can fill that payload
+                    // before the slice, so disable it as Sunshine does.
+                    "info=0:aud=1:repeat-headers=1:scenecut=0:open-gop=0",
                 ],
                 Codec::Av1 => anyhow::bail!("software AV1 is disabled in automatic selection"),
             });
@@ -680,7 +676,7 @@ impl Capture {
             "data",
             "pipe:1",
         ]);
-        Self::launch(command, m, source, hardware, desktop)
+        Self::launch(command, m, source, hardware, Some(desktop))
     }
     fn launch(
         mut command: Command,
@@ -1216,19 +1212,13 @@ pub fn stream(
                     received_frame = Instant::now();
                     continue;
                 }
-                Err(mpsc::TryRecvError::Disconnected)
-                    if matches!(
-                        capture.source,
-                        DesktopSource::Duplication { .. } | DesktopSource::Native { .. }
-                    ) =>
-                {
+                Err(mpsc::TryRecvError::Disconnected) => {
                     ensure!(
                         received_frame.elapsed() < Duration::from_secs(8),
-                        "GPU desktop capture did not recover"
+                        "desktop capture did not recover"
                     );
                     refresh.request(mode, capture);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("capture/encoder stopped"),
                 Err(mpsc::TryRecvError::Empty) => {
                     // WGC may emit nothing on a completely stationary desktop.
                     // Obtain a fresh keyframe before the client's video timeout.
@@ -1379,14 +1369,43 @@ mod tests {
     #[ignore = "requires the Windows desktop and packaged HEVC codecs"]
     fn hevc_hardware_and_software_produce_decodable_access_units() {
         use std::io::Write;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
         let mode = Mode::from_sdp(&SDP.replace("Format:0", "Format:1"), None, None).unwrap();
         let exe = encoder_path().unwrap();
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        let output = unsafe {
+            factory
+                .EnumAdapters1(0)
+                .unwrap()
+                .EnumOutputs(0)
+                .unwrap()
+                .GetDesc()
+        }
+        .unwrap();
         for hardware in [true, false] {
-            let capture = Capture::spawn(mode, &exe,
-                &DesktopSource::GraphicsCapture("gfxcapture=monitor_idx=0:width=1280:height=720:resize_mode=scale_aspect:output_fmt=bgra".into()),
-                hardware).unwrap();
+            let capture = Capture::spawn(
+                mode,
+                &exe,
+                &DesktopSource::GraphicsCapture {
+                    index: 0,
+                    monitor: output.Monitor.0 as usize,
+                },
+                hardware,
+            )
+            .unwrap();
             let first = capture.frames.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(first.key && mode.codec.random_access(&first.data));
+            if !hardware {
+                let first_payload = &first.data[..first.data.len().min(mode.packet as usize - 24)];
+                assert!(
+                    first_payload.windows(5).any(|nal| {
+                        nal[..3] == [0, 0, 1]
+                            && crate::annexb::header_kind(nal[3], true)
+                                == crate::annexb::Kind::Reference
+                    }),
+                    "HEVC keyframe has no picture start in its first video payload"
+                );
+            }
             let mut bytes = first.data;
             bytes.extend(
                 capture
@@ -1455,13 +1474,19 @@ mod tests {
                     index: 0,
                     monitor: 0,
                 },
-                &DesktopSource::GraphicsCapture("unavailable_capture_filter".into()),
-                &DesktopSource::Gdi(output.DeviceName),
+                &DesktopSource::GraphicsCapture {
+                    index: 0,
+                    monitor: 0,
+                },
+                &DesktopSource::Gdi {
+                    monitor: output.Monitor.0 as usize,
+                    name: output.DeviceName,
+                },
             ],
             None,
         )
         .unwrap();
-        assert!(matches!(capture.source, DesktopSource::Gdi(_)) && capture.hardware);
+        assert!(matches!(capture.source, DesktopSource::Gdi { .. }) && capture.hardware);
         let first = capture.first.take().unwrap();
         assert!(first.key);
         let mut decoder = Command::new(exe)
