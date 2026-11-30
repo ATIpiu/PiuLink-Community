@@ -31,6 +31,8 @@ mod client_rtsp_handshake;
 #[cfg(target_os = "windows")]
 mod client_rtsp_record;
 #[cfg(target_os = "windows")]
+mod client_rtsp_request;
+#[cfg(target_os = "windows")]
 mod client_rtsp_tcp;
 #[cfg(any(target_os = "windows", test))]
 mod client_soundio;

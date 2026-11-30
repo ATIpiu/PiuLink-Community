@@ -28,21 +28,9 @@ static int32_t rtspExchange(void *context, int32_t step, const char *target) {
     RTSP_MESSAGE response = {0};
     int error = -1;
     int result = 0;
-    bool ok;
-    switch (step) {
-    case PL_RTSP_OPTIONS: ok = requestOptions(&response, &error); break;
-    case PL_RTSP_DESCRIBE: ok = requestDescribe(&response, &error); break;
-    case PL_RTSP_AUDIO:
-    case PL_RTSP_VIDEO:
-    case PL_RTSP_CONTROL: ok = setupStream(&response, (char *)target, &error); break;
-    case PL_RTSP_ANNOUNCE: ok = sendVideoAnnounce(&response, (char *)target, &error); break;
-    case PL_RTSP_PLAY_ALL:
-    case PL_RTSP_PLAY_VIDEO:
-    case PL_RTSP_PLAY_AUDIO: ok = playStream(&response, (char *)target, &error); break;
-    default: return -1;
-    }
-
-    if (!ok) {
+    if (step < 0 || (size_t)step >= sizeof(labels) / sizeof(labels[0]))
+        return -1;
+    if (!rtspSendRequest(step, target, &response, &error)) {
         Limelog("RTSP %s request failed: %d\n", labels[step], error);
         return error == 0 ? -1 : error;
     }

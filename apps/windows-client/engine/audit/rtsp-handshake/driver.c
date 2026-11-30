@@ -107,6 +107,11 @@ static bool exchange_mock(int step, const char *target, PRTSP_MESSAGE response, 
     response->payloadLength = response->payload ? (int)strlen(description) : 0;
     return true;
 }
+#ifdef PORTED
+static bool rtspSendRequest(int32_t step, const char *target, PRTSP_MESSAGE response, int *error) {
+    return exchange_mock(step, target ? target : rtspTargetUrl, response, error);
+}
+#else
 static bool requestOptions(PRTSP_MESSAGE response, int *error) { return exchange_mock(0, rtspTargetUrl, response, error); }
 static bool requestDescribe(PRTSP_MESSAGE response, int *error) { return exchange_mock(1, rtspTargetUrl, response, error); }
 static bool setupStream(PRTSP_MESSAGE response, char *target, int *error) {
@@ -117,14 +122,11 @@ static bool playStream(PRTSP_MESSAGE response, char *target, int *error) {
     int id = !strcmp(target, "/") ? 6 : !strcmp(target, "streamid=video") ? 7 : 8;
     return exchange_mock(id, target, response, error);
 }
-#ifdef PORTED
-static bool sendVideoAnnounce(PRTSP_MESSAGE response, char *target, int *error) {
-#else
 static bool sendVideoAnnounce(PRTSP_MESSAGE response, int *error) {
     char *target = APP_VERSION_AT_LEAST(7, 1, 431) ? controlStreamId : "streamid=video";
-#endif
     return exchange_mock(5, target, response, error);
 }
+#endif
 static void freeMessage(PRTSP_MESSAGE response) { frees++; }
 
 static bool parseSdpAttributeToUInt(const char *payload, const char *name, unsigned int *value) {

@@ -1,15 +1,15 @@
 use std::ffi::{c_char, c_void};
 use std::ptr;
 
-const OPTIONS: i32 = 0;
-const DESCRIBE: i32 = 1;
-const AUDIO: i32 = 2;
-const VIDEO: i32 = 3;
-const CONTROL: i32 = 4;
-const ANNOUNCE: i32 = 5;
-const PLAY_ALL: i32 = 6;
-const PLAY_VIDEO: i32 = 7;
-const PLAY_AUDIO: i32 = 8;
+pub(crate) const OPTIONS: i32 = 0;
+pub(crate) const DESCRIBE: i32 = 1;
+pub(crate) const AUDIO: i32 = 2;
+pub(crate) const VIDEO: i32 = 3;
+pub(crate) const CONTROL: i32 = 4;
+pub(crate) const ANNOUNCE: i32 = 5;
+pub(crate) const PLAY_ALL: i32 = 6;
+pub(crate) const PLAY_VIDEO: i32 = 7;
+pub(crate) const PLAY_AUDIO: i32 = 8;
 
 #[repr(C)]
 pub struct Configuration {

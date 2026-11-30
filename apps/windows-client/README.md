@@ -32,11 +32,11 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
   the Qt engine's native stream window, so a successful Qt PIN pairing is immediately usable for
   application launch. `PiuLink.Native.dll` remains packaged for the embedded-stream compatibility
   path while the Qt engine is the active end-to-end engine.
-- The Windows Qt engine uses the Rust core for connection startup and rollback, RTSP handshake scheduling, video profile selection, RTSP TCP and ENet exchanges, RTSP record encryption and parsing, Opus channel negotiation,
+- The Windows Qt engine uses the Rust core for connection startup and rollback, RTSP handshake scheduling and request construction, video profile selection, RTSP TCP and ENet exchanges, RTSP record encryption and parsing, Opus channel negotiation,
   video packet assembly, audio/video repair, decoder frame tracking and recovery, decoded-frame
   scheduling, audio device recovery timing, SDL audio queue control, and libsoundio channel and
   buffering policy.
-  Moonlight C still builds RTSP requests, handles parts of the SDP and session metadata, opens the legacy ENet connection, and drives the native streaming workers. The bundled ENet library handles UDP reliability. C++ owns
+  Moonlight C still generates the SDP offer, handles parts of the SDP answer and session metadata, opens the legacy ENet connection, and drives the native streaming workers. The bundled ENet library handles UDP reliability. C++ owns
   Qt frame presentation and the embedded compatibility engine. WPF and Qt provide the
   Windows interface. FFmpeg and Direct3D provide the codec and graphics APIs.
   [Frame pacing verification](engine/audit/frame-pacer/README.md) ·
@@ -49,6 +49,7 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
   [RTSP record verification](engine/audit/rtsp-record/README.md) ·
   [RTSP handshake verification](engine/audit/rtsp-handshake/README.md) ·
   [RTSP ENet verification](engine/audit/rtsp-enet/README.md) ·
+  [RTSP request verification](engine/audit/rtsp-request/README.md) ·
   [Opus negotiation verification](engine/audit/opus-sdp/README.md)
 
 The source remains GPL-3.0-only because it incorporates Moonlight components. Corresponding license

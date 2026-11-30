@@ -273,11 +273,6 @@ def rtsp_record(text):
 
 def rtsp_handshake(text):
     text = once(text, "static char* controlStreamId;\n", "")
-    text = once(text, "static bool sendVideoAnnounce(PRTSP_MESSAGE response, int* error)",
-                "static bool sendVideoAnnounce(PRTSP_MESSAGE response, char* target, int* error)")
-    text = once(text, 'initializeRtspRequest(&request, "ANNOUNCE",\n'
-                '                                APP_VERSION_AT_LEAST(7, 1, 431) ? controlStreamId : "streamid=video")',
-                'initializeRtspRequest(&request, "ANNOUNCE", target)')
     begin = text.index("// Perform RTSP Handshake")
     native = text[begin:]
 
@@ -364,6 +359,12 @@ def windows_rtsp(text):
     start = text.index("// Send RTSP message and get response over ENet")
     end = text.index('#include "piulink_rtsp_tcp.inc"', start)
     text = text[:start] + '#include "piulink_rtsp_enet.inc"\n\n' + text[end:]
+    start = text.index("// Create RTSP Option")
+    end = text.index('#include "piulink_rtsp_record.inc"', start)
+    text = text[:start] + text[end:]
+    start = text.index("// Send RTSP OPTIONS request")
+    end = text.index("// Parse the server port from the Transport header", start)
+    text = text[:start] + '#include "piulink_rtsp_request.inc"\n\n' + text[end:]
     return rtsp_handshake(text)
 
 
@@ -399,6 +400,7 @@ def integrate(src, platform):
         shutil.copy2(here / "client_rtsp_record.inc", src / "piulink_rtsp_record.inc")
         shutil.copy2(here / "client_rtsp_handshake.inc", src / "piulink_rtsp_handshake.inc")
         shutil.copy2(here / "client_rtsp_enet.inc", src / "piulink_rtsp_enet.inc")
+        shutil.copy2(here / "client_rtsp_request.inc", src / "piulink_rtsp_request.inc")
     updates = []
     for name, transform in replacements.items():
         path = src / name
