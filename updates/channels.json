@@ -72,36 +72,36 @@
     "mapSha256": "c5195b2061a8430a81c56aab879b976993766fc12e2af6fc135b0b1957d8ba37"
   },
   "linux-x64": {
-    "version": "0.1.17",
-    "tag": "linux-client-0.1.17",
-    "name": "piulink-client_0.1.17-1_amd64.deb",
-    "bytes": 36803960,
-    "sha256": "b25b740e0aa3dd2c48314007df00fc133b2cc6e9e5204e96dd35b784bc94e2bc",
-    "mapSha256": "7439d53012788d6975e7b0c30148e52b5befd6e8595c85eb2dfbc56cc806ccc9"
+    "version": "0.1.18",
+    "tag": "linux-client-0.1.18",
+    "name": "piulink-client_0.1.18-1_amd64.deb",
+    "bytes": 38480620,
+    "sha256": "e3e2dd05265e68d9cf2d03b066e67d2d5be40f8a0127c88eba8d4769cc68530d",
+    "mapSha256": "ff8ab6d8402b46453c78758599ea3be9381432192d715c044a2c11ad6a20ef7c"
   },
   "linux-x64-portable": {
-    "version": "0.1.17",
-    "tag": "linux-client-0.1.17",
-    "name": "PiuLink-Client-0.1.17-linux-x64.tar.gz",
-    "bytes": 44549983,
-    "sha256": "bae81e6ec1fecf94a59cc7ce48757f4d977cc89c58694879b611e5f3b5ab6f8a",
-    "mapSha256": "8ab678a78ef52cd0ab43e7b1c525506d09b9f8dca4c6e7c908d88be9c9892de8"
+    "version": "0.1.18",
+    "tag": "linux-client-0.1.18",
+    "name": "PiuLink-Client-0.1.18-linux-x64.tar.gz",
+    "bytes": 46476841,
+    "sha256": "5f4585bda05ebb1b42742a8804bc9c9430ee0fd092d50dc3280f669a4212ecea",
+    "mapSha256": "73bac6ee1ad8b48f1dea8e118b6da7629035f4b76910d303953f4bb31c0fbe6f"
   },
   "linux-arm64": {
-    "version": "0.1.17",
-    "tag": "linux-client-0.1.17",
-    "name": "piulink-client_0.1.17-1_arm64.deb",
-    "bytes": 33447392,
-    "sha256": "9aa414fe075c8f3163048b4400159e2e0def32e3da6a32c41b24aaf38d1a18e3",
-    "mapSha256": "9c171877d68a5fcfa3bac3df4c48d51ee0f0bd5c678b370340ffe67a7a0c7df2"
+    "version": "0.1.18",
+    "tag": "linux-client-0.1.18",
+    "name": "piulink-client_0.1.18-1_arm64.deb",
+    "bytes": 35023632,
+    "sha256": "ed0ae56c32b1320c7811e2a0479fde8ac771785758873782157ea8223afccd36",
+    "mapSha256": "3443383a3f1d3b8daffa3f32b6e81c4d15d361407a0b853623eee32161f85bc7"
   },
   "linux-arm64-portable": {
-    "version": "0.1.17",
-    "tag": "linux-client-0.1.17",
-    "name": "PiuLink-Client-0.1.17-linux-arm64.tar.gz",
-    "bytes": 42159206,
-    "sha256": "247e306ea15069ee5cbeef49ffda5e5713647a51f8ac0425ed9608242103c898",
-    "mapSha256": "1fcaf7e86d27080a6e7cf8f7690385d924655a674aed59a5b2c27728e83180bf"
+    "version": "0.1.18",
+    "tag": "linux-client-0.1.18",
+    "name": "PiuLink-Client-0.1.18-linux-arm64.tar.gz",
+    "bytes": 44012585,
+    "sha256": "cea8a8430a5a9270a854a67b45c36d0a5072279b3d55d3701743ca3440c9c7cd",
+    "mapSha256": "c3e0313db0d56be65ddc8b5dc9b824e0b8573558ce0caaa17dab58cde752e60e"
   },
   "linux-host": {
     "version": "0.1.10",
@@ -120,12 +120,12 @@
     "mapSha256": "c7f22af231ff9e7f4d3329949e624b612cc1277100d14924af4c1a8e8746a87b"
   },
   "linux-universal": {
-    "version": "0.1.17",
-    "tag": "linux-client-0.1.17",
-    "name": "PiuLink-Client-0.1.17-linux-universal.tar.gz",
-    "bytes": 86523025,
-    "sha256": "6cbc607e9a4718a6e1c66f27d9c7e47d31d1ff2dfc3bb45a8965ee977b7e5939",
-    "mapSha256": "129882d6bed1e2f7f748b0a0e41d54350de1019477dc514e293cce4974cd2ac3"
+    "version": "0.1.18",
+    "tag": "linux-client-0.1.18",
+    "name": "PiuLink-Client-0.1.18-linux-universal.tar.gz",
+    "bytes": 90489408,
+    "sha256": "b642affbc4da417cbcdbc0b0f0a5cda8dd03a222466838812ad2ca4ea39042d2",
+    "mapSha256": "f959a97671ba41e7d8dfd9be56a0bc42919564abf1d24a86538a813997a1a2d3"
   },
   "harmony-client": {
     "version": "0.1.14",
@@ -136,11 +136,11 @@
     "mapSha256": "ff361b2b25de6d99eb9ecf7acc448399c90098b32158c927b7819c23acb8e822"
   },
   "linux-suite": {
-    "version": "0.1.6",
-    "tag": "linux-client-0.1.17",
-    "name": "piulink-suite_0.1.6-1_amd64.deb",
-    "bytes": 41258152,
-    "sha256": "af5666e75ea26a8915f225e04bfffafcc818b81178ac4587c37142d7d50b7c79",
-    "mapSha256": "cda2dbbdd5d355c6f889771d05c8da6a7ff3ca6bbf89da466e4e849afbfa21a4"
+    "version": "0.1.7",
+    "tag": "linux-client-0.1.18",
+    "name": "piulink-suite_0.1.7-1_amd64.deb",
+    "bytes": 41304296,
+    "sha256": "9efd0b9ae3bf22859921ab63c17c49d8c6bdcdd14ad8ef422e762aa3f61ac7b4",
+    "mapSha256": "40f547abfeaca32a8f0536866390b0f245c740a90b1b3c08261468e9865ab34e"
   }
 }
