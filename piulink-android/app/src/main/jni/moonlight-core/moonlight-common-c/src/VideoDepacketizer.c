@@ -4,6 +4,13 @@
 #include "piulink_android_video_header_state.h"
 #include "piulink_android_video_packet_sequence.h"
 #include "piulink_android_video_final_gate.h"
+#include "piulink_android_video_reassembly.h"
+#if LBQ_SUCCESS != PL_ANDROID_REASSEMBLY_LBQ_SUCCESS || \
+    LBQ_INTERRUPTED != PL_ANDROID_REASSEMBLY_LBQ_INTERRUPTED || \
+    LBQ_BOUND_EXCEEDED != PL_ANDROID_REASSEMBLY_LBQ_BOUND_EXCEEDED
+#error "Rust decode-unit disposition codes must match LinkedBlockingQueue.h"
+#endif
+
 
 // Uncomment to test 3 byte Annex B start sequences with GFE
 //#define FORCE_3_BYTE_START_SEQUENCES
@@ -314,7 +321,12 @@ static void reassembleFrame(int frameNumber) {
             nalChainDataLength = 0;
 
             if ((VideoCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) == 0) {
-                if (LbqOfferQueueItem(&decodeUnitQueue, qdu, &qdu->entry) == LBQ_BOUND_EXCEEDED) {
+                int queueResult = LbqOfferQueueItem(&decodeUnitQueue, qdu, &qdu->entry);
+                uint32_t disposition = pl_android_video_reassembly_disposition(queueResult);
+                switch (disposition) {
+                case PL_ANDROID_REASSEMBLY_QUEUE_ACCEPTED:
+                    break;
+                case PL_ANDROID_REASSEMBLY_QUEUE_OVERFLOW:
                     Limelog("Video decode unit queue overflow\n");
 
                     // RFI recovery is not supported here
@@ -333,6 +345,12 @@ static void reassembleFrame(int frameNumber) {
 
                     // Request an IDR frame to recover
                     LiRequestIdrFrame();
+                    return;
+                case PL_ANDROID_REASSEMBLY_QUEUE_INTERRUPTED:
+                case PL_ANDROID_REASSEMBLY_QUEUE_REJECTED:
+                default:
+                    // The queue did not take ownership of this decode unit.
+                    LiCompleteVideoFrame(qdu, DR_CLEANUP);
                     return;
                 }
             }

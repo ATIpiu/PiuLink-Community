@@ -43,6 +43,8 @@ mod android_video_header_state;
 mod android_video_packet_sequence;
 #[cfg(any(target_os = "android", test))]
 mod android_video_final_gate;
+#[cfg(any(target_os = "android", test))]
+mod android_video_reassembly;
 mod decode_unit;
 mod display_queue;
 mod feedback;

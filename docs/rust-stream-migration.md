@@ -118,3 +118,17 @@ overflow and the pending-drop branches. The same adapter linked to the
 0.3.320 (340) ARM64 archive matched all 256 on M367FC. All four native ABI
 builds, 82 wire tests and `assembleNonRootRelease` passed. The APK remains
 unsigned and the installed tablet app remains 0.3.314.
+
+Rust now classifies native decode-unit queue admission as accepted,
+overflowed, interrupted or rejected. Only successful admission transfers
+ownership to the queue. When a draining or stopped queue refuses a frame,
+the native bridge releases the decode unit and its NAL buffers once and
+does not publish the frame as complete. Overflow still clears the queue
+and requests an IDR. Direct decoder submission takes its existing path.
+
+RustAnything matched 48 traces of the pinned C reassembly and cleanup
+functions. Sixteen separate interrupted or unknown status cases verify the
+intentional ownership correction. The same C bridge linked to the
+0.3.321 (341) ARM64 archive matched all 64 results on the M367FC tablet.
+All 84 wire tests and the four-ABI `assembleNonRootRelease` build passed.
+The tablet app remains on signed 0.3.314. This candidate APK is unsigned.
