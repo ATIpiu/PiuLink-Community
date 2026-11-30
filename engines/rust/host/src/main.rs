@@ -42,6 +42,7 @@ mod gamepad_report;
 mod identity;
 mod input;
 mod native_pointer;
+mod nvprefs;
 mod pointer_geometry;
 mod pointer_packet;
 #[path = "../../integration/wire/input_batch.rs"]
@@ -410,6 +411,9 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[1] == "--recover-audio" {
         return audio_route::recover_on_start();
     }
+    if args.len() == 2 && args[1] == "--restore-nvprefs-undo" {
+        return nvprefs::restore_legacy_undo();
+    }
     let stop_event = match &args[1..] {
         [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
             Some(open_service_stop(uuid::Uuid::parse_str(id)?)?)
@@ -499,6 +503,11 @@ fn main() -> Result<()> {
     let management = (gated || standalone_pin_admin)
         .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1)))
         .transpose()?;
+    if installed {
+        if let Err(error) = nvprefs::configure_application(catalog.nvidia_high_power) {
+            eprintln!("NVIDIA application profile: {error:#}");
+        }
+    }
     let mut upnp = Vec::new();
     if catalog.upnp && gated {
         for result in [
