@@ -158,10 +158,10 @@ enum DesktopSource {
         monitor: usize,
     },
     GraphicsCapture(String),
-    Duplication(String),
-    ScRgb {
+    Duplication {
         index: u32,
         monitor: usize,
+        scrgb: bool,
     },
     // The GDI desktop uses physical coordinates relative to the primary monitor.
     // It supplies an SDR image even when DWM composites this output in scRGB.
@@ -180,20 +180,28 @@ impl DesktopSource {
         command.stdin(Stdio::null());
         match self {
             Self::Native { .. } => anyhow::bail!("native NVENC owns its capture surface"),
-            Self::GraphicsCapture(filter) | Self::Duplication(filter) => {
+            Self::GraphicsCapture(filter) => {
                 command.args(["-f", "lavfi", "-i", filter]);
             }
-            Self::ScRgb { index, monitor } => {
+            Self::Duplication {
+                index,
+                monitor,
+                scrgb,
+            } => {
+                let mut helper = Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"));
+                helper.args([
+                    index.to_string(),
+                    mode.width.to_string(),
+                    mode.height.to_string(),
+                    mode.rate.to_string(),
+                    mode.csc.to_string(),
+                    monitor.to_string(),
+                ]);
+                if !scrgb {
+                    helper.arg("--bgra");
+                }
                 let mut worker = DesktopWorker(
-                    Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"))
-                        .args([
-                            index.to_string(),
-                            mode.width.to_string(),
-                            mode.height.to_string(),
-                            mode.rate.to_string(),
-                            mode.csc.to_string(),
-                            monitor.to_string(),
-                        ])
+                    helper
                         .creation_flags(0x08000000)
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
@@ -378,15 +386,10 @@ impl Capture {
             !m.main10 || space.is_some(),
             "display color space unavailable"
         );
-        let duplication = match hdr {
-            Some(_) => DesktopSource::ScRgb {
-                index,
-                monitor: desc.Monitor.0 as usize,
-            },
-            _ => DesktopSource::Duplication(format!(
-                "ddagrab=output_idx={index}:framerate={}:output_fmt=bgra",
-                m.rate
-            )),
+        let duplication = DesktopSource::Duplication {
+            index,
+            monitor: desc.Monitor.0 as usize,
+            scrgb: hdr.is_some(),
         };
         let gdi = DesktopSource::Gdi(desc.DeviceName);
         let automatic = [&primary, &duplication, &gdi];
@@ -407,11 +410,13 @@ impl Capture {
             index,
             monitor: desc.Monitor.0 as usize,
         };
-        let native_scrgb = DesktopSource::Native {
+        let native_duplication = DesktopSource::Native {
             method: if m.main10 && hdr.is_some() {
                 "scrgb-pq"
-            } else {
+            } else if hdr.is_some() {
                 "scrgb"
+            } else {
+                "ddx"
             },
             index,
             monitor: desc.Monitor.0 as usize,
@@ -420,10 +425,7 @@ impl Capture {
         for source in sources {
             match source {
                 DesktopSource::GraphicsCapture(_) => ordered.push(&native_wgc),
-                DesktopSource::ScRgb { .. } => ordered.push(&native_scrgb),
-                DesktopSource::Duplication(_) if m.main10 || m.chroma444 => {
-                    ordered.push(&native_scrgb)
-                }
+                DesktopSource::Duplication { .. } => ordered.push(&native_duplication),
                 _ => {}
             }
             if !m.main10 && !m.chroma444 {
@@ -577,7 +579,7 @@ impl Capture {
             "-enc_time_base",
             "1:90000",
         ]);
-        if !matches!(source, DesktopSource::ScRgb { .. })
+        if !matches!(source, DesktopSource::Duplication { .. })
             && (!matches!(source, DesktopSource::GraphicsCapture(_)) || !hardware || m.csc != 2)
         {
             let download = match source {
@@ -1217,7 +1219,7 @@ pub fn stream(
                 Err(mpsc::TryRecvError::Disconnected)
                     if matches!(
                         capture.source,
-                        DesktopSource::ScRgb { .. } | DesktopSource::Native { .. }
+                        DesktopSource::Duplication { .. } | DesktopSource::Native { .. }
                     ) =>
                 {
                     ensure!(
@@ -1308,7 +1310,7 @@ mod tests {
             let (mut capture, _) = Capture::start(mode, None, Some("ddx"), None).unwrap();
             assert!(matches!(
                 capture.source,
-                DesktopSource::ScRgb { .. }
+                DesktopSource::Duplication { .. }
                     | DesktopSource::Native {
                         method: "scrgb",
                         ..

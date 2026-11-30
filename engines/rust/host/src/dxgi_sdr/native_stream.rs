@@ -165,8 +165,10 @@ pub fn stream(args: &[String]) -> Result<()> {
         .transpose()?;
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
     let adapter = unsafe { factory.EnumAdapters1(0)? };
-    let desc = unsafe { adapter.EnumOutputs(index)?.GetDesc()? };
+    let output = unsafe { adapter.EnumOutputs(index)? };
+    let desc = unsafe { output.GetDesc()? };
     ensure!(desc.Monitor.0 as usize == monitor, "capture output changed");
+    let inverse_rotation = (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32;
     let (mut desktop, white, rotation) = match source.as_str() {
         "wgc" | "wgc-pq" => (
             Source::Graphics(wgc::Capture::open(&adapter, desc.Monitor, pq)?),
@@ -174,20 +176,25 @@ pub fn stream(args: &[String]) -> Result<()> {
             0,
         ),
         "scrgb-pq" => (
-            Source::Duplication(Desktop::open(index, rate)?),
+            Source::Duplication(Desktop::open(&adapter, &output, true, true)?),
             1.0,
-            desc.Rotation.0.saturating_sub(1) as u32,
+            inverse_rotation,
         ),
         "scrgb" => (
-            Source::Duplication(Desktop::open(index, rate)?),
+            Source::Duplication(Desktop::open(&adapter, &output, true, false)?),
             white::white_scale(&desc.DeviceName).context("SDR white unavailable")?,
-            desc.Rotation.0.saturating_sub(1) as u32,
+            inverse_rotation,
+        ),
+        "ddx" => (
+            Source::Duplication(Desktop::open(&adapter, &output, false, false)?),
+            1.0,
+            inverse_rotation,
         ),
         _ => anyhow::bail!("unsupported native capture method"),
     };
     let first_frame = desktop
         .next_before(Instant::now() + Duration::from_secs(2))?
-        .context("WGC did not deliver the initial desktop frame")?;
+        .context("capture did not deliver the initial desktop frame")?;
     let (first, slice) = first_frame.texture()?;
     let device = unsafe { first.GetDevice()? };
     let (format, rows) = surface_format(main10, chroma444);
@@ -247,8 +254,8 @@ pub fn stream(args: &[String]) -> Result<()> {
     let period = Duration::from_nanos(
         1_000_000_000 * u64::from(settings.denominator) / u64::from(settings.numerator),
     );
+    let mut due = Instant::now();
     loop {
-        let started = Instant::now();
         let mut idr = frame == 1;
         let mut recovered = false;
         for cmd in commands.try_iter() {
@@ -306,15 +313,21 @@ pub fn stream(args: &[String]) -> Result<()> {
         stdout.write_all(&data)?;
         stdout.flush()?;
         frame = frame.checked_add(1).context("frame sequence exhausted")?;
-        if matches!(desktop, Source::Graphics(_)) {
-            thread::sleep((started + period).saturating_duration_since(Instant::now()));
-        }
-        // A stationary WGC desktop stops delivering frames. Keep the last converted
+        // Acquire and convert while waiting for the next encode deadline. Sleeping
+        // first adds the capture and GPU copy time to every frame interval.
+        due += period;
+        let capture_deadline = due + period;
+        // A stationary desktop stops delivering frames. Keep the last converted
         // surface so startup, decoder refresh and reference recovery can still proceed.
-        if let Some(next) = desktop.next_before(started + period * 2)? {
+        if let Some(next) = desktop.next_before(capture_deadline)? {
             let (input, slice) = next.texture()?;
             converter.render(&input, slice)?;
         }
+        let now = Instant::now();
+        if now >= capture_deadline {
+            due = now;
+        }
+        thread::sleep(due.saturating_duration_since(now));
     }
 }
 
@@ -329,24 +342,23 @@ impl Source {
             Self::Graphics(capture) => {
                 Ok(capture.next_before(deadline)?.map(DesktopFrame::Graphics))
             }
-            Self::Duplication(capture) => {
-                let (texture, slice) = capture.next()?;
-                Ok(Some(DesktopFrame::Duplication(texture.clone(), slice)))
-            }
+            Self::Duplication(capture) => Ok(capture
+                .next_before(deadline)?
+                .map(DesktopFrame::Duplication)),
         }
     }
 }
 
 enum DesktopFrame {
     Graphics(wgc::Frame),
-    Duplication(ID3D11Texture2D, u32),
+    Duplication(ID3D11Texture2D),
 }
 
 impl DesktopFrame {
     fn texture(&self) -> Result<(ID3D11Texture2D, u32)> {
         match self {
             Self::Graphics(frame) => Ok((frame.texture()?, 0)),
-            Self::Duplication(texture, slice) => Ok((texture.clone(), *slice)),
+            Self::Duplication(texture) => Ok((texture.clone(), 0)),
         }
     }
 }

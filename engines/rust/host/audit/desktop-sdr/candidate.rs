@@ -141,11 +141,9 @@ fn main() -> Result<()> {
             ctx.Unmap(&readback, 0);
         }
     } else {
-        gpu::Converter::with_texture(&input, w, h, color, scale, rotation, None)?.write(
-            &input,
-            0,
-            &mut pixels,
-        )?;
+        let converter = gpu::Converter::with_texture(&input, w, h, color, scale, rotation, None)?;
+        converter.render(&input, 0)?;
+        converter.read(&mut pixels)?;
     }
     if let Some(path) = env::var_os("PIULINK_REPLAY_PIXELS") {
         fs::write(path, &pixels)?;

@@ -1,115 +1,263 @@
+use super::cursor::{Cursor, Shape};
 use anyhow::{ensure, Context, Result};
 use std::{
-    ffi::{c_char, c_int, c_void, CString},
-    ptr::{null_mut, NonNull},
+    thread,
+    time::{Duration, Instant},
 };
-use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::{
+    core::{IUnknown, Interface},
+    Win32::Graphics::{
+        Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+        Direct3D11::*,
+        Dxgi::{Common::*, *},
+        Gdi::{GetMonitorInfoW, MONITORINFO},
+    },
+};
+use windows_sys::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 
-// The bundled FFmpeg 8 API owns all graph and frame allocations. Only the
-// first public AVFrame field is read, as specified for AV_PIX_FMT_D3D11.
-#[repr(C)]
-struct Frame {
-    data: [*mut c_void; 8],
-}
-type Handle = *mut c_void;
-#[link(name = "avfilter-11", kind = "raw-dylib")]
-extern "C" {
-    fn avfilter_graph_alloc() -> Handle;
-    fn avfilter_graph_free(graph: *mut Handle);
-    fn avfilter_get_by_name(name: *const c_char) -> Handle;
-    fn avfilter_graph_create_filter(
-        ctx: *mut Handle,
-        filter: Handle,
-        name: *const c_char,
-        args: *const c_char,
-        opaque: Handle,
-        graph: Handle,
-    ) -> c_int;
-    fn avfilter_graph_config(graph: Handle, log: Handle) -> c_int;
-    fn avfilter_link(src: Handle, pad: u32, dst: Handle, dst_pad: u32) -> c_int;
-    fn av_buffersink_get_frame(ctx: Handle, frame: *mut Frame) -> c_int;
-}
-#[link(name = "avutil-60", kind = "raw-dylib")]
-extern "C" {
-    fn av_frame_alloc() -> *mut Frame;
-    fn av_frame_free(frame: *mut *mut Frame);
-    fn av_frame_unref(frame: *mut Frame);
-}
-pub struct Desktop {
-    graph: Handle,
-    sink: Handle,
-    frame: *mut Frame,
-}
-impl Drop for Desktop {
+struct DpiContext(DPI_AWARENESS_CONTEXT);
+
+impl Drop for DpiContext {
     fn drop(&mut self) {
-        unsafe {
-            av_frame_free(&mut self.frame);
-            avfilter_graph_free(&mut self.graph);
+        if !self.0.is_null() {
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
         }
     }
 }
+
+pub struct Desktop {
+    duplication: IDXGIOutputDuplication,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    held: bool,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    rotation: u32,
+    hdr: bool,
+    desktop: Option<ID3D11Texture2D>,
+    cursor: Option<Cursor>,
+    position: Option<[i32; 2]>,
+    protected_notice: Option<Instant>,
+}
+
 impl Desktop {
-    pub fn open(index: u32, rate: &str) -> Result<Self> {
-        Self::filter(
-            c"ddagrab",
-            &format!("output_idx={index}:framerate={rate}:output_fmt=rgbaf16:force_fmt=1"),
-        )
-    }
-    fn filter(filter: &std::ffi::CStr, options: &str) -> Result<Self> {
-        let mut desktop = unsafe {
-            Self {
-                graph: avfilter_graph_alloc(),
-                sink: null_mut(),
-                frame: av_frame_alloc(),
+    pub fn open(
+        adapter: &IDXGIAdapter1,
+        output: &IDXGIOutput,
+        scrgb: bool,
+        hdr: bool,
+    ) -> Result<Self> {
+        // DuplicateOutput1 can reject a high-density output from a DPI-unaware thread.
+        let _dpi = DpiContext(unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        });
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )?;
+        }
+        let device = device.context("missing Desktop Duplication D3D11 device")?;
+        let context = unsafe { device.GetImmediateContext()? };
+        let unknown: IUnknown = device.cast()?;
+        let format = if scrgb {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
+        let output5 = output.cast::<IDXGIOutput5>();
+        let create = || match &output5 {
+            Ok(output) => unsafe { output.DuplicateOutput1(&unknown, 0, &[format]) },
+            Err(error) if !scrgb && error.code() == windows::Win32::Foundation::E_NOINTERFACE => {
+                let output: IDXGIOutput1 = output.cast()?;
+                unsafe { output.DuplicateOutput(&unknown) }
+            }
+            Err(error) => Err(error.clone()),
+        };
+        let duplication = match create() {
+            Ok(active) => active,
+            Err(_) => {
+                thread::sleep(Duration::from_millis(200));
+                create().context("opening DXGI desktop duplication")?
             }
         };
+        let dup = unsafe { duplication.GetDesc() };
+        let output = unsafe { output.GetDesc()? };
+        let rotation = output.Rotation.0.saturating_sub(1) as u32;
+        // The DXGI output can cache logical coordinates from the factory's DPI context.
+        let mut monitor = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
         ensure!(
-            !desktop.graph.is_null() && !desktop.frame.is_null(),
-            "allocating DXGI capture graph"
+            unsafe { GetMonitorInfoW(output.Monitor, &mut monitor) }.as_bool(),
+            "Desktop Duplication monitor disappeared"
         );
-        let args = CString::new(options)?;
-        unsafe {
-            let make = |name: &std::ffi::CStr, args: *const c_char| -> Result<Handle> {
-                let filter = NonNull::new(avfilter_get_by_name(name.as_ptr()))
-                    .context("missing bundled FFmpeg filter")?;
-                let mut ctx = null_mut();
-                let err = avfilter_graph_create_filter(
-                    &mut ctx,
-                    filter.as_ptr(),
-                    name.as_ptr(),
-                    args,
-                    null_mut(),
-                    desktop.graph,
-                );
-                ensure!(
-                    err >= 0,
-                    "creating {} filter: {err}",
-                    name.to_string_lossy()
-                );
-                Ok(ctx)
-            };
-            let source = make(filter, args.as_ptr())?;
-            desktop.sink = make(c"buffersink", std::ptr::null())?;
-            ensure!(
-                avfilter_link(source, 0, desktop.sink, 0) >= 0,
-                "linking desktop capture"
-            );
-            let err = avfilter_graph_config(desktop.graph, null_mut());
-            ensure!(err >= 0, "configuring FP16 capture: {err}");
-        }
-        Ok(desktop)
+        let (width, height) = (
+            monitor.rcMonitor.right - monitor.rcMonitor.left,
+            monitor.rcMonitor.bottom - monitor.rcMonitor.top,
+        );
+        ensure!(
+            rotation < 4 && width > 0 && height > 0 && output.Rotation == dup.Rotation,
+            "Desktop Duplication output changed"
+        );
+        let size = if rotation & 1 == 0 {
+            (width as u32, height as u32)
+        } else {
+            (height as u32, width as u32)
+        };
+        Ok(Self {
+            duplication,
+            device,
+            context,
+            held: false,
+            size,
+            format,
+            rotation,
+            hdr,
+            desktop: None,
+            cursor: None,
+            position: None,
+            protected_notice: None,
+        })
     }
-    pub fn next(&mut self) -> Result<(&ID3D11Texture2D, u32)> {
-        unsafe {
-            av_frame_unref(self.frame);
-            let err = av_buffersink_get_frame(self.sink, self.frame);
-            ensure!(err >= 0, "acquiring desktop frame: {err}");
-            let data = &(*self.frame).data;
-            Ok((
-                ID3D11Texture2D::from_raw_borrowed(&data[0]).context("no D3D11 capture surface")?,
-                (data[1] as usize).try_into()?,
-            ))
+
+    // The duplicated surface becomes invalid on release. Keep a clean local copy
+    // for hardware-pointer updates that arrive without a new desktop presentation.
+    pub fn next_before(&mut self, deadline: Instant) -> Result<Option<ID3D11Texture2D>> {
+        loop {
+            self.release()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = remaining.as_millis().min(u32::MAX as u128) as u32;
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            match unsafe {
+                self.duplication
+                    .AcquireNextFrame(timeout, &mut info, &mut resource)
+            } {
+                Ok(()) => self.held = true,
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+                Err(err) => return Err(err).context("acquiring DXGI desktop frame"),
+            }
+            if info.ProtectedContentMaskedOut.as_bool()
+                && self
+                    .protected_notice
+                    .is_none_or(|notice| notice.elapsed() >= Duration::from_secs(10))
+            {
+                eprintln!("Windows masked protected content in Desktop Duplication");
+                self.protected_notice = Some(Instant::now());
+            }
+            let presented = info.LastPresentTime != 0;
+            let pointer_moved = info.LastMouseUpdateTime != 0;
+            if pointer_moved {
+                self.position = info.PointerPosition.Visible.as_bool().then_some([
+                    info.PointerPosition.Position.x,
+                    info.PointerPosition.Position.y,
+                ]);
+            }
+            if info.PointerShapeBufferSize != 0 {
+                let shape = self.pointer_shape(info.PointerShapeBufferSize)?;
+                let cursor = match &mut self.cursor {
+                    Some(cursor) => cursor,
+                    None => self
+                        .cursor
+                        .insert(Cursor::new(&self.device, self.rotation, self.hdr)?),
+                };
+                cursor.set_shape(&self.device, shape)?;
+            }
+            if presented {
+                let texture: ID3D11Texture2D =
+                    resource.context("missing DXGI desktop surface")?.cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { texture.GetDesc(&mut desc) };
+                ensure!(
+                    (desc.Width, desc.Height) == self.size
+                        && desc.Format == self.format
+                        && desc.ArraySize == 1
+                        && desc.MipLevels == 1,
+                    "Desktop Duplication texture changed: expected {:?} {:?}, got {}x{} {:?} (array {}, mip {})",
+                    self.size, self.format, desc.Width, desc.Height, desc.Format, desc.ArraySize, desc.MipLevels
+                );
+                let cached = match &self.desktop {
+                    Some(cached) => cached,
+                    None => self.desktop.insert(super::gpu::texture(
+                        &self.device,
+                        &D3D11_TEXTURE2D_DESC {
+                            Usage: D3D11_USAGE_DEFAULT,
+                            CPUAccessFlags: 0,
+                            BindFlags: 0,
+                            MiscFlags: 0,
+                            ..desc
+                        },
+                    )?),
+                };
+                unsafe { self.context.CopyResource(cached, &texture) };
+            }
+            if let Some(desktop) = &self.desktop {
+                if presented || pointer_moved || info.PointerShapeBufferSize != 0 {
+                    let surface = match (self.position, &mut self.cursor) {
+                        (Some(position), Some(cursor)) => cursor.composite(
+                            &self.device,
+                            &self.context,
+                            desktop,
+                            position,
+                            self.size,
+                            self.format,
+                        )?,
+                        _ => desktop.clone(),
+                    };
+                    return Ok(Some(surface));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
         }
+    }
+
+    fn pointer_shape(&self, bytes: u32) -> Result<Shape> {
+        ensure!(bytes <= 16 * 1024 * 1024, "DXGI pointer shape too large");
+        let mut data = vec![0; bytes as usize];
+        let mut size = 0;
+        let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+        unsafe {
+            self.duplication.GetFramePointerShape(
+                bytes,
+                data.as_mut_ptr().cast(),
+                &mut size,
+                &mut info,
+            )?;
+        }
+        Shape::decode(
+            data.get(..size as usize)
+                .context("truncated DXGI pointer shape")?,
+            &info,
+        )
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.held) {
+            let status = unsafe { self.duplication.ReleaseFrame() };
+            if !matches!(&status, Err(err) if err.code() == DXGI_ERROR_INVALID_CALL) {
+                status.context("releasing DXGI desktop frame")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        let _ = self.release();
     }
 }

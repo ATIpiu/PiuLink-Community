@@ -103,3 +103,28 @@ uint planar444(Vertex v) : SV_Target {
     float4 coeff = plane == 0 ? y_coeff : (plane == 1 ? u_coeff : v_coeff);
     return uint(min(dot(coeff.xyz,rgb)+coeff.w, 1023.0)) << 6;
 }
+
+Texture2D<float4> pointer_image : register(t1);
+cbuffer Pointer : register(b1) {
+    uint pointer_rotation;
+    float pointer_white;
+    float2 pointer_padding;
+};
+struct PointerVertex {
+    float4 xy : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+PointerVertex pointer_vs(uint id : SV_VertexID) {
+    PointerVertex v;
+    float2 uv = id == 0 ? float2(0,1) : (id == 1 ? float2(0,-1) : float2(2,1));
+    v.xy = float4(2*uv.x-1, 1-2*uv.y, 0, 1);
+    if (pointer_rotation==1) uv=float2(1-uv.y, uv.x);
+    else if (pointer_rotation==2) uv=1-uv;
+    else if (pointer_rotation==3) uv=float2(uv.y, 1-uv.x);
+    v.uv = uv;
+    return v;
+}
+float4 pointer_ps(PointerVertex v) : SV_Target {
+    float4 color = pointer_image.Sample(bilinear, v.uv);
+    return float4(color.rgb * pointer_white, color.a);
+}

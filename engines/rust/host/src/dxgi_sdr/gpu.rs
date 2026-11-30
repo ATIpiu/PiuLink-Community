@@ -30,7 +30,7 @@ pub fn surface_format(ten_bit: bool, yuv444: bool) -> (DXGI_FORMAT, u32) {
     }
 }
 
-fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+pub(super) fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     let text = include_bytes!("convert.hlsl");
     let mut blob = None;
     let mut errors = None;
@@ -62,10 +62,13 @@ fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     }
     blob.context("compiling SDR conversion shader")
 }
-fn bytecode(blob: &ID3DBlob) -> &[u8] {
+pub(super) fn bytecode(blob: &ID3DBlob) -> &[u8] {
     unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
 }
-fn texture(device: &ID3D11Device, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+pub(super) fn texture(
+    device: &ID3D11Device,
+    desc: &D3D11_TEXTURE2D_DESC,
+) -> Result<ID3D11Texture2D> {
     let mut result = None;
     unsafe { device.CreateTexture2D(desc, None, Some(&mut result)) }?;
     result.context("creating conversion texture")
@@ -406,8 +409,7 @@ impl Converter {
             })
         }
     }
-    pub fn write(&self, input: &ID3D11Texture2D, slice: u32, dst: &mut impl Write) -> Result<()> {
-        self.render(input, slice)?;
+    pub fn read(&self, dst: &mut impl Write) -> Result<()> {
         for plane in &self.planes {
             plane.write(&self.ctx, self.width, dst)?;
         }

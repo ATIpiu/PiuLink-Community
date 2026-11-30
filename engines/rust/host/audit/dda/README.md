@@ -1,0 +1,31 @@
+# Windows Desktop Duplication
+
+The Windows Host uses Rust to open a DXGI duplication session on the selected adapter. The worker requests an FP16 surface for an HDR desktop and a BGRA surface for an SDR desktop. It creates the session and reads physical monitor bounds in a per-monitor DPI context. The worker reports timeouts separately from a lost or changed output so the Host can replace the capture process. The same capture path also supplies raw NV12 to the compatibility encoder.
+
+Each desktop update is kept without the hardware pointer. A pointer-only update is drawn onto a copy, using DXGI position and shape metadata, so the previous pointer position is restored from the clean desktop. The D3D11 blend pipeline supports color cursors and separate alpha and invert masks for monochrome and masked-color cursors. The cursor viewport and inverse desktop rotation match the retained Sunshine shaders. HDR pointer white targets 300 nits, as in the original Host.
+
+## RustAnything differential
+
+```powershell
+cargo build --locked --release --example dda-cursor-replay
+python audit/dda/verify.py --source $sunshine --cxx $cxx --candidate $candidate --rust-anything $rustAnything --output $scratch
+```
+
+The recorder compiles the retained Sunshine `make_cursor_alpha_image`, `make_cursor_xor_image` and `gpu_cursor_t` from `display_vram.cpp` and `display.h`. The 144 cases compare mask pixels and viewport coordinates for the three pointer formats, every rotation, several shapes and positions along the screen edges. All 144 matched. Rust honors the supplied row pitch for monochrome shapes that do not finish on a byte boundary and rejects truncated masks and invalid masked-color alpha.
+
+## Physical Windows tests
+
+- Captured a controlled gray chart on the physical 3840×2160 HDR display through the previous and new raw NV12 desktop workers. Each worker returned the same eight luma levels, `16, 30, 44, 70, 125, 181, 218, 235`. Moving the real Windows pointer between two positions changed 157 luma pixels at each end in each worker. The region it left returned to the underlying chart without residue.
+- Changed the physical secondary monitor from 2560×1440 landscape to 1440×2560 portrait. The active Rust worker reported that the desktop was lost. After opening the rotated monitor, the new worker captured the four test quadrants in their correct positions. The test restored the original 180 Hz landscape mode and desktop position.
+- In a stationary 4K desktop workload, six keyframe requests across SDR HEVC and HDR AV1 returned in 10–47 ms.
+- The originally paired Windows receiver used the staged engine over an isolated port. One HEVC Main 10 session switched HDR → SDR → HDR, recovered after its capture worker was terminated, and returned to idle after disconnect.
+
+Suite 0.2.185.42 upgraded the installed Host to 0.2.219 and retained eight pairings and the Host identity. The installed Rust service ran with Sunshine uninstalled. The M367FC tablet first rendered the 2560×1440 SDR secondary monitor through DDA in 1.204 seconds. In the next two runs, its original LAN card rendered the 3840×2160 HDR primary monitor in 0.946 and 1.000 seconds. Both primary-monitor sessions used AV1 Main 10, and the tablet compositor reported BT.2020 PQ.
+
+The paired tablet displayed a rising gray chart followed by the same chart in reverse while using DDA and WGC on the same HDR display. Both paths produced the same eight median luma values in each direction. The P95 to P5 spread within each stripe was at most one 8-bit level. The chart exercise covers exposure and residual blocks in those samples.
+
+The first DDA motion test produced 45.95 video-layer buffers per second at a negotiated 4K60. A host-only repeat on the same moving scene measured 47.87 frames per second for DDA and 58.30 for WGC. Moving the next capture and conversion ahead of the pacing wait lets that work use the remaining time in the negotiated period. With that change, both workers produced 450 frames in the same 7.5-second 4K HDR AV1 measurement. DDA P95 frame interval was 17.61 ms.
+
+Suite 0.2.185.43 upgraded the installed Host to 0.2.220 and preserved the same eight pairings. The previously paired Windows receiver repeated the monitor-switch and worker-recovery test. The tablet used DDA to render the 4K HDR desktop in 0.917 and 1.047 seconds on the original LAN card. The updated worker also answered six stationary-desktop keyframe requests in 9–31 ms.
+
+The updated DDA motion trial ran for 12 seconds at 4K60 HDR. The retained 3.55-second video-layer window contained 214 distinct buffers, or 60.06 per second, with a 25.08 ms P95 interval and a 33.33 ms maximum. The tablet's rising and falling gray charts reproduced the previous DDA luma values and matched WGC on the same display. The temporary capture setting was restored. The Host returned to zero active streams and applications with no pending display recovery.
