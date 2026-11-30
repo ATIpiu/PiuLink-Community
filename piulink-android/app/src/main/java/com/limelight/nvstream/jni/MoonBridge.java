@@ -353,6 +353,8 @@ public class MoonBridge {
                                               int colorSpace, int colorRange);
 
     public static native void stopConnection();
+    public static native long rustAutoBitrateStartup(int route, int width, int height, int fps,
+            int downstreamEstimateKbps, boolean saveDataOnMetered, int tuning, boolean vpnInvite);
     public interface PairBackend {
         byte[] step(int stage, byte[] data) throws java.io.IOException, org.xmlpull.v1.XmlPullParserException;
     }

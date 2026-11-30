@@ -132,3 +132,20 @@ intentional ownership correction. The same C bridge linked to the
 0.3.321 (341) ARM64 archive matched all 64 results on the M367FC tablet.
 All 84 wire tests and the four-ABI `assembleNonRootRelease` build passed.
 The tablet app remains on signed 0.3.314. This candidate APK is unsigned.
+
+## Android automatic startup bitrate
+
+Android's production `AutoBitrateManager` now calls Rust through JNI to
+choose the initial bandwidth budget and the temporary VPN invitation
+handshake cap. Android still supplies the route, metered status, bearer
+estimate and tuning preference. The negotiated budget continues to seed
+the in-session bitrate controller.
+
+On M367FC, an ART probe called the production JNI wrapper linked to the
+0.3.322 ARM64 archive. It matched the pinned Java startup and handshake
+rules across 5,760 inputs, including 60 and 120 FPS, unknown and metered
+routes, bearer estimates, VPN invitations and integer boundaries.
+RustAnything matched 28 Java subprocess fixtures, and all 86 wire tests
+passed. The 0.3.322 (342) `nonRootRelease` APK built for all four ABIs with
+application ID `labs.atipiu.piulink`. It is unsigned, and full app playback
+on the physical tablet remains pending.

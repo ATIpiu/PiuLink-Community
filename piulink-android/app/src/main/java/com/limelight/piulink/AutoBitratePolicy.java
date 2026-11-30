@@ -2,35 +2,8 @@ package com.limelight.piulink;
 
 final class AutoBitratePolicy {
     static final int MIN_BITRATE_KBPS = 3_000;
-    private static final int MAX_BITRATE_KBPS = 150_000;
 
     private AutoBitratePolicy() {
-    }
-
-    // Choose the stream bandwidth budget. Android's link bandwidth estimates the
-    // local bearer, not throughput across a VPN or the Internet.
-    static int startupBitrate(String route, int width, int height, int fps,
-                              int downstreamEstimateKbps, boolean saveDataOnMeteredNetwork,
-                              String tuningMode) {
-        long pixelsPerSecond = (long) Math.max(1, width) * Math.max(1, height) * Math.max(1, fps);
-        int base = pixelsPerSecond >= 3840L * 2160 * 60 ? 60_000 :
-                pixelsPerSecond >= 2560L * 1440 * 60 ? 45_000 :
-                pixelsPerSecond >= 1920L * 1080 * 60 ? 30_000 : 20_000;
-        int target = "local".equals(route) ? base : 8_000;
-        if ("quality".equals(tuningMode)) target = "local".equals(route) ? target * 125 / 100 : 14_000;
-        else if ("stable".equals(tuningMode)) target = target * 75 / 100;
-        // Only a direct local route shares the estimated bearer with the Host.
-        if ("local".equals(route) && downstreamEstimateKbps > 0)
-            target = Math.min(target, downstreamEstimateKbps * 70 / 100);
-        if ("metered".equals(route) && saveDataOnMeteredNetwork)
-            target = Math.min(target, 10_000);
-        target = Math.max(MIN_BITRATE_KBPS, Math.min(MAX_BITRATE_KBPS, target));
-        return Math.max(MIN_BITRATE_KBPS, target / 500 * 500);
-    }
-
-    static int handshakeBudget(int budgetKbps, boolean vpnInvite) {
-        if (!vpnInvite) return budgetKbps;
-        return Math.min(budgetKbps, Math.max(MIN_BITRATE_KBPS, Math.min(4_000, budgetKbps / 2)));
     }
 
     static DisplayInventoryClient.Mode fitTvOutput(DisplayInventoryClient.Mode stream,

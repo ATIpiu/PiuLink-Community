@@ -3,6 +3,8 @@ package com.limelight.piulink;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class AutoBitratePolicyTest {
     @Test public void frameLossHoldsQualityThroughRecoveryOnVpnAndLan() {
@@ -16,16 +18,9 @@ public class AutoBitratePolicyTest {
         }
     }
     @Test public void physicalInviteUsesItsOwnBudgetWhileVpnIsActive() {
-        assertEquals(14000, AutoBitratePolicy.handshakeBudget(14000, AutoBitrateManager.usesVpnTransport(true, true)));
-        assertEquals(4000, AutoBitratePolicy.handshakeBudget(14000, AutoBitrateManager.usesVpnTransport(true, false)));
-        assertEquals(14000, AutoBitratePolicy.handshakeBudget(14000, AutoBitrateManager.usesVpnTransport(false, false)));
-    }
-
-    @Test public void onlyVpnInvitesSeparateHandshakeFromBudget() {
-        assertEquals(14000, AutoBitratePolicy.handshakeBudget(14000, false));
-        assertEquals(4000, AutoBitratePolicy.handshakeBudget(14000, true));
-        assertEquals(3000, AutoBitratePolicy.handshakeBudget(6000, true));
-        assertEquals(3000, AutoBitratePolicy.handshakeBudget(3000, true));
+        assertFalse(AutoBitrateManager.usesVpnTransport(true, true));
+        assertTrue(AutoBitrateManager.usesVpnTransport(true, false));
+        assertFalse(AutoBitrateManager.usesVpnTransport(false, false));
     }
 
     @Test public void healthyVpnInviteProbesUpToItsOriginalVideoShare() {
@@ -84,29 +79,6 @@ public class AutoBitratePolicyTest {
         assertEquals(remote, AutoBitratePolicy.fitTvOutput(remote, java.util.Collections.singletonList(fullHd)));
     }
 
-    @Test public void directLanStartsFromResolutionAndCurrentLinkEstimate() {
-        assertEquals(30_000, AutoBitratePolicy.startupBitrate(
-                "local", 1920, 1080, 60, 100_000, false, "balanced"));
-        assertEquals(14_000, AutoBitratePolicy.startupBitrate(
-                "local", 3840, 2160, 60, 20_000, false, "balanced"));
-        assertEquals(60_000, AutoBitratePolicy.startupBitrate(
-                "local", 3840, 2160, 60, 0, false, "balanced"));
-    }
-
-    @Test public void vpnDoesNotTreatBearerBandwidthAsPathCapacity() {
-        assertEquals(8_000, AutoBitratePolicy.startupBitrate(
-                "private", 3840, 2160, 60, 1_000_000, false, "balanced"));
-        assertEquals(14_000, AutoBitratePolicy.startupBitrate(
-                "private", 3840, 2160, 60, 0, false, "quality"));
-    }
-
-    @Test public void meteredSavingCapsStartup() {
-        assertEquals(10_000, AutoBitratePolicy.startupBitrate(
-                "metered", 1920, 1080, 60, 100_000, true, "quality"));
-        assertEquals(6_000, AutoBitratePolicy.startupBitrate(
-                "metered", 1920, 1080, 60, 100_000, false, "stable"));
-    }
-
     @Test public void remotePhysicalModeFitsTheSourceInEitherOrientation() {
         assertMode(1920, 1080, 30, "private", 3840, 2160, true, "balanced", false);
         assertMode(1080, 1728, 30, "remote", 1600, 2560, true, "balanced", false);
@@ -153,7 +125,6 @@ public class AutoBitratePolicyTest {
     @Test public void privateAddressReachedThroughVpnUsesOverlayBudget() {
         String route = AutoBitrateManager.classifyRoute("192.168.8.2", true, false, false);
         assertEquals("private", route);
-        assertEquals(8000, AutoBitratePolicy.startupBitrate(route, 3840, 2160, 60, 200000, false, "balanced"));
     }
 
     @Test public void vpnQueueReducesBeforeLossAndRecoversAfterDelayClears() {

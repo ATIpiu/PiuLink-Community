@@ -45,6 +45,8 @@ mod android_video_packet_sequence;
 mod android_video_final_gate;
 #[cfg(any(target_os = "android", test))]
 mod android_video_reassembly;
+#[cfg(any(target_os = "android", test))]
+mod android_auto_bitrate;
 mod decode_unit;
 mod display_queue;
 mod feedback;
