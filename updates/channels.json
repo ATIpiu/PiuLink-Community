@@ -40,28 +40,28 @@
     "mapSha256": "8c851291c6f3d195edc7cabb919ba5890edf5a1c1f5f8786422823217257e404"
   },
   "mac-arm64": {
-    "version": "0.1.16",
-    "tag": "macos-0.1.16",
-    "name": "PiuLink-Mac-0.1.16-osx-arm64-unsigned.zip",
-    "bytes": 104808863,
-    "sha256": "6a1f624992a427c0c89ac07afeffa0c44792c2ca3f209c5dd03c9f8f8b569170",
-    "mapSha256": "ef898c582bc8415098aed5393633b6f101101a165e1c71d9dbd9425a8134360b"
+    "version": "0.1.17",
+    "tag": "macos-0.1.17",
+    "name": "PiuLink-Mac-0.1.17-osx-arm64-unsigned.zip",
+    "bytes": 104812267,
+    "sha256": "90c446cd8b045d1da900f628eeb9ec3510e7b0591765ea4c067c763c8696fbaa",
+    "mapSha256": "e9a68107a7686b49931e463371f14939286a531d3007fe5a24e755aa34c9e96b"
   },
   "mac-x64": {
-    "version": "0.1.16",
-    "tag": "macos-0.1.16",
-    "name": "PiuLink-Mac-0.1.16-osx-x64-unsigned.zip",
-    "bytes": 106793975,
-    "sha256": "ed57915979645c33158207d57c7ec6f34f8a7d42a09eec4d92e018327dfa548b",
-    "mapSha256": "788e6589ca633fa7b2ea8681595c7b6ecadc23f62c1f668916f57d6f9ca7e809"
+    "version": "0.1.17",
+    "tag": "macos-0.1.17",
+    "name": "PiuLink-Mac-0.1.17-osx-x64-unsigned.zip",
+    "bytes": 106798759,
+    "sha256": "848152df93c310473e25c131f405d1bb2752baa56eab61fc6e53cbfd9e72d444",
+    "mapSha256": "30d1a7e66ee4c5b16d86a91557eaaf1a681ddf3a84792f51e8984bc41e2ee4ea"
   },
   "mac-universal": {
-    "version": "0.1.12",
-    "tag": "unix-harmony-updates-2026.11.27",
-    "name": "PiuLink-Mac-0.1.12-universal-unsigned.zip",
-    "bytes": 93851162,
-    "sha256": "696099a6d8cc383618e167c7abd3372f54853986fad9585231177801ee5cbe11",
-    "mapSha256": "faddf10ff9584384094fa8e77dc4440cc83648797c89558da80891f34f5044a3"
+    "version": "0.1.17",
+    "tag": "macos-0.1.17",
+    "name": "PiuLink-Mac-0.1.17-universal-unsigned.zip",
+    "bytes": 152432964,
+    "sha256": "6e1de55dbb356144a2e3f30c244ecfde3345d66ed8d744b1a1babb1a91fb1074",
+    "mapSha256": "38ba16af30bcb3e64b60fec7f9ef1da142fb62a7fa35b32f55af5891f0d95988"
   },
   "ios-client": {
     "version": "0.1.9",
