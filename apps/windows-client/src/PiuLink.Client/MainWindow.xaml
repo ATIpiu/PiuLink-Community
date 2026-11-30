@@ -343,7 +343,7 @@
       </Expander>
       <Expander x:Name="MorePictureOptions" Background="Transparent" BorderBrush="Transparent" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Configuration}" Header="网络与更多画面选项" Margin="0,8,0,0">
         <StackPanel Margin="15,3,15,9">
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="窗口模式" Tag="选择远程画面占满整个屏幕，还是显示在一个可以移动的窗口里。">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="窗口模式" Tag="选择串流打开时的窗口模式。全屏时可点击画面顶部的退出全屏按钮。">
             <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="窗口模式" x:Name="DisplayModeCombo" SelectedIndex="0">
               <ComboBoxItem Content="全屏" Tag="fullscreen"/>
               <ComboBoxItem Content="无边框窗口" Tag="borderless"/>

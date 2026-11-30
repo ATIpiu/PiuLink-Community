@@ -1,0 +1,320 @@
+diff --git a/app/streaming/video/overlaymanager.h b/app/streaming/video/overlaymanager.h
+--- a/app/streaming/video/overlaymanager.h
++++ b/app/streaming/video/overlaymanager.h
+@@ -10,8 +10,13 @@
+ enum OverlayType {
+     OverlayDebug,
+     OverlayStatusUpdate,
++    OverlayFullscreenBar,
+     OverlayMax
+ };
++
++inline constexpr int FullscreenBarWidth = 262;
++inline constexpr int FullscreenBarHeight = 42;
++inline constexpr int FullscreenBarButtonLeft = 116;
+ 
+ class IOverlayRenderer
+ {
+@@ -43,7 +48,7 @@
+     void notifyOverlayUpdated(OverlayType type);
+ 
+     struct {
+-        bool enabled;
++        SDL_atomic_t enabled;
+         int fontSize;
+         SDL_Color color;
+         char text[512];
+diff --git a/app/streaming/video/overlaymanager.cpp b/app/streaming/video/overlaymanager.cpp
+--- a/app/streaming/video/overlaymanager.cpp
++++ b/app/streaming/video/overlaymanager.cpp
+@@ -1,7 +1,50 @@
+ #include "overlaymanager.h"
+ #include "path.h"
++#include <QLocale>
++#include <QPainter>
++#include <QFont>
+ 
+ using namespace Overlay;
++
++static SDL_Surface* makeFullscreenBar()
++{
++    QImage bar(FullscreenBarWidth, FullscreenBarHeight, QImage::Format_ARGB32);
++    if (bar.isNull()) {
++        return nullptr;
++    }
++    bar.fill(Qt::transparent);
++    {
++        QPainter p(&bar);
++        p.setRenderHint(QPainter::Antialiasing);
++        p.setPen(Qt::NoPen);
++        p.setBrush(QColor(20, 29, 28));
++        p.drawRoundedRect(QRect(0, -10, bar.width(), bar.height() + 10), 12, 12);
++
++        QFont font;
++        font.setPixelSize(15);
++        font.setWeight(QFont::DemiBold);
++        p.setFont(font);
++        p.setPen(QColor(221, 240, 234));
++        p.drawText(QRect(21, 0, 86, bar.height()), Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("PiuLink"));
++
++        const QRect button(FullscreenBarButtonLeft, 5, bar.width() - FullscreenBarButtonLeft - 7, bar.height() - 10);
++        p.setPen(Qt::NoPen);
++        p.setBrush(QColor(42, 69, 63));
++        p.drawRoundedRect(button, 7, 7);
++        p.setPen(QColor(243, 251, 248));
++        const QString label = QLocale::system().language() == QLocale::Chinese
++                ? QStringLiteral("\u9000\u51fa\u5168\u5c4f") : QStringLiteral("Exit full screen");
++        p.drawText(button.adjusted(0, 0, -3, 0), Qt::AlignCenter, label);
++    }
++    SDL_Surface* wrapper = SDL_CreateRGBSurfaceWithFormatFrom(bar.bits(), bar.width(), bar.height(),
++                                                              32, bar.bytesPerLine(), SDL_PIXELFORMAT_ARGB8888);
++    if (!wrapper) {
++        return nullptr;
++    }
++    SDL_Surface* surface = SDL_ConvertSurfaceFormat(wrapper, SDL_PIXELFORMAT_ARGB8888, 0);
++    SDL_FreeSurface(wrapper);
++    return surface;
++}
+ 
+ OverlayManager::OverlayManager() :
+     m_Renderer(nullptr),
+@@ -50,7 +93,7 @@
+ 
+ bool OverlayManager::isOverlayEnabled(OverlayType type)
+ {
+-    return m_Overlays[type].enabled;
++    return SDL_AtomicGet(&m_Overlays[type].enabled) != 0;
+ }
+ 
+ char* OverlayManager::getOverlayText(OverlayType type)
+@@ -87,16 +130,14 @@
+ {
+     // Only update the overlay state if it's enabled. If it's not enabled,
+     // the renderer has already been notified by setOverlayState().
+-    if (m_Overlays[type].enabled) {
++    if (isOverlayEnabled(type)) {
+         notifyOverlayUpdated(type);
+     }
+ }
+ 
+ void OverlayManager::setOverlayState(OverlayType type, bool enabled)
+ {
+-    bool stateChanged = m_Overlays[type].enabled != enabled;
+-
+-    m_Overlays[type].enabled = enabled;
++    const bool stateChanged = SDL_AtomicSet(&m_Overlays[type].enabled, enabled ? 1 : 0) != (enabled ? 1 : 0);
+ 
+     if (stateChanged) {
+         if (!enabled) {
+@@ -116,11 +157,23 @@
+ void OverlayManager::setOverlayRenderer(IOverlayRenderer* renderer)
+ {
+     m_Renderer = renderer;
++    if (isOverlayEnabled(OverlayFullscreenBar)) {
++        notifyOverlayUpdated(OverlayFullscreenBar);
++    }
+ }
+ 
+ void OverlayManager::notifyOverlayUpdated(OverlayType type)
+ {
+     if (m_Renderer == nullptr) {
++        return;
++    }
++
++    if (type == OverlayFullscreenBar) {
++        SDL_Surface* surface = isOverlayEnabled(type) ? makeFullscreenBar() : nullptr;
++        auto* oldSurface = static_cast<SDL_Surface*>(SDL_AtomicSetPtr(
++                reinterpret_cast<void**>(&m_Overlays[type].surface), surface));
++        SDL_FreeSurface(oldSurface);
++        m_Renderer->notifyOverlayUpdated(type);
+         return;
+     }
+ 
+@@ -153,7 +206,7 @@
+         SDL_FreeSurface(oldSurface);
+     }
+ 
+-    if (m_Overlays[type].enabled) {
++    if (isOverlayEnabled(type)) {
+         // The _Wrapped variant is required for line breaks to work
+         SDL_Surface* surface = TTF_RenderText_Blended_Wrapped(m_Overlays[type].font,
+                                                               m_Overlays[type].text,
+diff --git a/app/streaming/session.h b/app/streaming/session.h
+--- a/app/streaming/session.h
++++ b/app/streaming/session.h
+@@ -248,6 +248,10 @@
+ 
+     StreamingPreferences* m_Preferences;
+     bool m_IsFullScreen;
++    bool m_FullscreenBarPressed = false;
++    int m_FullscreenBarCursor = -1;
++    bool isFullscreenBarButton(int x, int y) const;
++    void updateFullscreenBarCursor(bool overButton);
+     SupportedVideoFormatList m_SupportedVideoFormats; // Sorted in order of descending priority
+     STREAM_CONFIGURATION m_StreamConfig;
+     DECODER_RENDERER_CALLBACKS m_VideoCallbacks;
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -1413,6 +1413,30 @@
+     SDL_SetWindowDisplayMode(m_Window, &bestMode);
+ }
+ 
++bool Session::isFullscreenBarButton(int x, int y) const
++{
++    if (!(SDL_GetWindowFlags(m_Window) & SDL_WINDOW_FULLSCREEN) || SDL_GetRelativeMouseMode()) {
++        return false;
++    }
++    int width;
++    SDL_GetWindowSize(m_Window, &width, nullptr);
++    const int left = (width - Overlay::FullscreenBarWidth) / 2;
++    return y >= 0 && y < Overlay::FullscreenBarHeight &&
++           x >= left + Overlay::FullscreenBarButtonLeft && x < left + Overlay::FullscreenBarWidth;
++}
++
++void Session::updateFullscreenBarCursor(bool overButton)
++{
++    if (overButton && m_FullscreenBarCursor == -1) {
++        m_FullscreenBarCursor = SDL_ShowCursor(SDL_QUERY);
++        SDL_ShowCursor(SDL_ENABLE);
++    }
++    else if (!overButton && m_FullscreenBarCursor != -1) {
++        SDL_ShowCursor(m_FullscreenBarCursor);
++        m_FullscreenBarCursor = -1;
++    }
++}
++
+ void Session::toggleFullscreen()
+ {
+     bool fullScreen = !(SDL_GetWindowFlags(m_Window) & m_FullScreenFlag);
+@@ -1433,7 +1457,10 @@
+ #endif
+ 
+     // Actually enter/leave fullscreen
++    updateFullscreenBarCursor(false);
++    m_FullscreenBarPressed = false;
+     SDL_SetWindowFullscreen(m_Window, fullScreen ? m_FullScreenFlag : 0);
++    m_OverlayManager.setOverlayState(Overlay::OverlayFullscreenBar, SDL_GetWindowFlags(m_Window) & SDL_WINDOW_FULLSCREEN);
+ 
+ #ifdef Q_OS_DARWIN
+     // SDL on macOS has a bug that causes the window size to be reset to crazy
+@@ -1904,6 +1931,8 @@
+     if (m_IsFullScreen) {
+         SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+     }
++
++    m_OverlayManager.setOverlayState(Overlay::OverlayFullscreenBar, SDL_GetWindowFlags(m_Window) & SDL_WINDOW_FULLSCREEN);
+ 
+     bool needsFirstEnterCapture = false;
+     bool needsPostDecoderCreationCapture = false;
+@@ -2039,6 +2068,7 @@
+             // Early handling of some events
+             switch (event.window.event) {
+             case SDL_WINDOWEVENT_FOCUS_LOST:
++                updateFullscreenBarCursor(false);
+                 if (m_Preferences->muteOnFocusLoss) {
+                     m_AudioMuted.store(true, std::memory_order_relaxed);
+                 }
+@@ -2050,6 +2080,7 @@
+                 }
+                 break;
+             case SDL_WINDOWEVENT_LEAVE:
++                updateFullscreenBarCursor(false);
+                 m_InputHandler->notifyMouseLeave();
+                 break;
+             }
+@@ -2247,9 +2278,25 @@
+         case SDL_MOUSEBUTTONDOWN:
+         case SDL_MOUSEBUTTONUP:
+             presence.runCallbacks();
++            if (event.button.button == SDL_BUTTON_LEFT) {
++                const bool overButton = isFullscreenBarButton(event.button.x, event.button.y);
++                if (event.type == SDL_MOUSEBUTTONDOWN && overButton) {
++                    m_FullscreenBarPressed = true;
++                    break;
++                }
++                if (event.type == SDL_MOUSEBUTTONUP && m_FullscreenBarPressed) {
++                    m_FullscreenBarPressed = false;
++                    if (overButton) {
++                        m_InputHandler->raiseAllKeys();
++                        toggleFullscreen();
++                    }
++                    break;
++                }
++            }
+             m_InputHandler->handleMouseButtonEvent(&event.button);
+             break;
+         case SDL_MOUSEMOTION:
++            updateFullscreenBarCursor(isFullscreenBarButton(event.motion.x, event.motion.y));
+             m_InputHandler->handleMouseMotionEvent(&event.motion);
+             break;
+         case SDL_MOUSEWHEEL:
+@@ -2294,6 +2341,7 @@
+     }
+ 
+ DispatchDeferredCleanup:
++    updateFullscreenBarCursor(false);
+     PiuLinkBridgeStop();
+     // Uncapture the mouse and hide the window immediately,
+     // so we can return to the Qt GUI ASAP.
+diff --git a/app/streaming/video/ffmpeg-renderers/d3d11va.cpp b/app/streaming/video/ffmpeg-renderers/d3d11va.cpp
+--- a/app/streaming/video/ffmpeg-renderers/d3d11va.cpp
++++ b/app/streaming/video/ffmpeg-renderers/d3d11va.cpp
+@@ -968,6 +968,11 @@
+         renderRect.y = m_DisplayHeight - newSurface->h;
+     }
+ 
++    else if (type == Overlay::OverlayFullscreenBar) {
++        renderRect.x = (m_DisplayWidth - newSurface->w) * 0.5f;
++        renderRect.y = m_DisplayHeight - newSurface->h;
++    }
++
+     renderRect.w = newSurface->w;
+     renderRect.h = newSurface->h;
+ 
+diff --git a/app/streaming/video/ffmpeg-renderers/dxva2.cpp b/app/streaming/video/ffmpeg-renderers/dxva2.cpp
+--- a/app/streaming/video/ffmpeg-renderers/dxva2.cpp
++++ b/app/streaming/video/ffmpeg-renderers/dxva2.cpp
+@@ -867,6 +867,11 @@
+         renderRect.y = 0;
+     }
+ 
++    else if (type == Overlay::OverlayFullscreenBar) {
++        renderRect.x = (m_DisplayWidth - newSurface->w) * 0.5f;
++        renderRect.y = 0;
++    }
++
+     renderRect.w = newSurface->w;
+     renderRect.h = newSurface->h;
+ 
+diff --git a/app/streaming/video/ffmpeg-renderers/sdlvid.cpp b/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
+--- a/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
++++ b/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
+@@ -239,6 +239,13 @@
+             else if (type == Overlay::OverlayDebug) {
+                 // Top left
+                 m_OverlayRects[type].x = 0;
++                m_OverlayRects[type].y = 0;
++            }
++
++            else if (type == Overlay::OverlayFullscreenBar) {
++                SDL_Rect viewportRect;
++                SDL_RenderGetViewport(m_Renderer, &viewportRect);
++                m_OverlayRects[type].x = (viewportRect.w - newSurface->w) / 2;
+                 m_OverlayRects[type].y = 0;
+             }
+ 
+diff --git a/app/streaming/video/ffmpeg-renderers/plvk.cpp b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+--- a/app/streaming/video/ffmpeg-renderers/plvk.cpp
++++ b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+@@ -770,6 +770,10 @@
+                 overlayParts[i].dst.x0 = 0;
+                 overlayParts[i].dst.y0 = 0;
+             }
++            else if (i == Overlay::OverlayFullscreenBar) {
++                overlayParts[i].dst.x0 = (targetFrame.crop.x1 - overlayParts[i].src.x1) * 0.5f;
++                overlayParts[i].dst.y0 = 0;
++            }
+             overlayParts[i].dst.x1 = overlayParts[i].dst.x0 + overlayParts[i].src.x1;
+             overlayParts[i].dst.y1 = overlayParts[i].dst.y0 + overlayParts[i].src.y1;
+ 

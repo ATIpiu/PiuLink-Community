@@ -7,6 +7,12 @@ display selection, codec/bitrate controls, clean disconnect, and abnormal-sessio
 The MSI and portable distributions include `piulink.exe` for discovery, pairing, streaming,
 and automation. See the [Windows CLI guide](../../docs/CLI.md) for usage and examples.
 
+Open **设置 → 窗口模式** to start streaming in a movable window, full screen, or borderless full
+screen. In either full-screen mode, **退出全屏** at the top of the video restores the stream's
+window without disconnecting. Relative mouse mode can release the pointer with `Ctrl+Alt+Shift+Z`.
+The Windows receiver was tested with its existing pairing in all three modes. Clicking the bar from
+exclusive and borderless full screen restored a decorated window while the original stream was active.
+
 ## Architecture
 
 - `PiuLink.Client` (WPF) owns profiles, display preparation, pairing UX and session lifecycle.
