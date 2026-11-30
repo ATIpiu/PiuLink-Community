@@ -32,14 +32,7 @@ void RtpvInitializeQueue(PRTP_VIDEO_QUEUE queue) {
 }
 
 static void purgeListEntries(PRTPV_QUEUE_LIST list) {
-    while (list->head != NULL) {
-        PRTPV_QUEUE_ENTRY entry = list->head;
-        list->head = entry->next;
-        free(entry->packet);
-    }
-
-    list->tail = NULL;
-    list->count = 0;
+    pl_android_video_list_purge(list, free);
 }
 
 static void consumeBlock(PRTPV_QUEUE_LIST list, bool deliver);
@@ -47,55 +40,6 @@ static void consumeBlock(PRTPV_QUEUE_LIST list, bool deliver);
 void RtpvCleanupQueue(PRTP_VIDEO_QUEUE queue) {
     purgeListEntries(&queue->pendingFecBlockList);
     pl_frame_discard(&queue->rustFrame, consumeBlock);
-}
-
-static void insertEntryIntoList(PRTPV_QUEUE_LIST list, PRTPV_QUEUE_ENTRY entry) {
-    LC_ASSERT(entry->prev == NULL);
-    LC_ASSERT(entry->next == NULL);
-
-    if (list->head == NULL) {
-        LC_ASSERT(list->count == 0);
-        LC_ASSERT(list->tail == NULL);
-        list->head = list->tail = entry;
-    }
-    else {
-        LC_ASSERT(list->count != 0);
-        PRTPV_QUEUE_ENTRY oldTail = list->tail;
-        entry->prev = oldTail;
-        LC_ASSERT(oldTail->next == NULL);
-        oldTail->next = entry;
-        list->tail = entry;
-    }
-
-    list->count++;
-}
-
-static void removeEntryFromList(PRTPV_QUEUE_LIST list, PRTPV_QUEUE_ENTRY entry) {
-    LC_ASSERT(entry != NULL);
-    LC_ASSERT(list->count != 0);
-    LC_ASSERT(list->head != NULL);
-    LC_ASSERT(list->tail != NULL);
-
-    if (list->head == entry) {
-        list->head = entry->next;
-    }
-    if (list->tail == entry) {
-        list->tail = entry->prev;
-    }
-
-    if (entry->prev != NULL) {
-        LC_ASSERT(entry->prev->next == entry);
-        entry->prev->next = entry->next;
-    }
-    if (entry->next != NULL) {
-        LC_ASSERT(entry->next->prev == entry);
-        entry->next->prev = entry->prev;
-    }
-
-    entry->next = NULL;
-    entry->prev = NULL;
-
-    list->count--;
 }
 
 static void reportFinalFrameFecStatus(PRTP_VIDEO_QUEUE queue) {
@@ -143,7 +87,7 @@ static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_QUEUE_ENTRY newEntry, PRTP
                 queue->currentFrameNumber);
     }
 
-    insertEntryIntoList(&queue->pendingFecBlockList, newEntry);
+    pl_android_video_list_push(&queue->pendingFecBlockList, newEntry);
 
     return true;
 }
@@ -412,23 +356,17 @@ cleanup:
 }
 
 static void stageCompleteFecBlock(PRTP_VIDEO_QUEUE queue) {
-    // Keep C allocation ownership while Rust indexes accepted and recovered shards.
-    for (uint32_t i = 0; i < queue->bufferDataPackets; i++) {
-        PRTPV_QUEUE_ENTRY entry = pl_block_entry(&queue->rustBlock, i);
-        if (!entry) continue; // Reconstruction can discard a corrupt shard.
-        removeEntryFromList(&queue->pendingFecBlockList, entry);
-        entry->receiveTimeMs = queue->bufferFirstRecvTimeMs;
-        insertEntryIntoList(&queue->completedFecBlockList, entry);
-    }
-    purgeListEntries(&queue->pendingFecBlockList);
+    pl_android_video_stage_block(&queue->rustBlock, &queue->pendingFecBlockList,
+            &queue->completedFecBlockList, queue->bufferDataPackets,
+            queue->bufferFirstRecvTimeMs, free);
 }
 
 static void consumeBlock(PRTPV_QUEUE_LIST list, bool deliver) {
-    if (!deliver) { purgeListEntries(list); return; }
-    while (list->head) {
-        PRTPV_QUEUE_ENTRY entry = list->head;
-        removeEntryFromList(list, entry);
-        queueRtpPacket(entry);
+    if (deliver) {
+        pl_android_video_list_deliver(list, queueRtpPacket);
+    }
+    else {
+        purgeListEntries(list);
     }
 }
 

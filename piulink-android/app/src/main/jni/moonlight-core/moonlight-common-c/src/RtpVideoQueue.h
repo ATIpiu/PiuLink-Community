@@ -28,6 +28,12 @@ typedef void (*PlConsume)(PRTPV_QUEUE_LIST, bool);
 void pl_frame_discard(PlFrame *, PlConsume);
 int32_t pl_frame_stage(PlFrame *, uint32_t, uint8_t, uint8_t, PRTPV_QUEUE_LIST, uint32_t, PlConsume);
 
+void pl_android_video_list_push(PRTPV_QUEUE_LIST, PRTPV_QUEUE_ENTRY);
+void pl_android_video_list_purge(PRTPV_QUEUE_LIST, void (*)(void *));
+void pl_android_video_list_deliver(PRTPV_QUEUE_LIST, void (*)(PRTPV_QUEUE_ENTRY));
+void pl_android_video_stage_block(const PlVideoBlock *, PRTPV_QUEUE_LIST, PRTPV_QUEUE_LIST,
+                                  uint32_t, uint64_t, void (*)(void *));
+
 typedef struct _RTP_VIDEO_QUEUE {
     PlFrame rustFrame;
     RTPV_QUEUE_LIST pendingFecBlockList;

@@ -3,11 +3,11 @@ use core::{ffi::c_void, mem, ptr};
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct List {
-    head: *mut c_void,
-    tail: *mut c_void,
-    count: u32,
+    pub(crate) head: *mut c_void,
+    pub(crate) tail: *mut c_void,
+    pub(crate) count: u32,
 }
-const EMPTY: List = List {
+pub(crate) const EMPTY: List = List {
     head: ptr::null_mut(),
     tail: ptr::null_mut(),
     count: 0,
