@@ -112,12 +112,12 @@ public sealed class MainWindow : Window
             }
         };
         var keyMappingsButton = new Button { Content = "键盘按键映射" };
-        keyMappingsButton.Click += (_, _) =>
+        keyMappingsButton.Click += async (_, _) =>
         {
-            try { Engine().OpenKeyboardMappings(); }
+            try { await Engine().OpenKeyboardMappingsAsync(); }
             catch (Exception error) { status.Text = error.Message; }
         };
-        root.Children.Add(Flow(updateButton, chooseBase, keyMappingsButton));
+        root.Children.Add(Flow(updateButton, chooseBase));
         if (OperatingSystem.IsLinux())
         {
             var fileButton = new Button { Content = "发送文件" };
@@ -144,6 +144,7 @@ public sealed class MainWindow : Window
         options.Children.Add(Row(Label("分辨率", resolution), Label("帧率", fps), Label("码率 kbps", bitrate)));
         options.Children.Add(windowed);
         options.Children.Add(audioOnHost);
+        options.Children.Add(Flow(keyMappingsButton));
         options.Children.Add(new TextBlock { Text = $"{EngineName}路径", FontWeight = FontWeight.SemiBold });
         options.Children.Add(new TextBlock { Classes = { "hint" }, Text = OperatingSystem.IsLinux()
             ? "整合版默认使用随包安装的接收引擎，也可填写其他兼容引擎的绝对路径。"

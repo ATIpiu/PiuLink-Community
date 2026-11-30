@@ -51,7 +51,7 @@ public sealed class MoonlightQtCommandService
 
     public string ExecutablePath { get; }
 
-    public void OpenKeyboardMappings()
+    public async Task OpenKeyboardMappingsAsync()
     {
         using var process = Process.Start(new ProcessStartInfo
         {
@@ -61,6 +61,14 @@ public sealed class MoonlightQtCommandService
             ArgumentList = { "--piulink-key-mappings" },
         });
         if (process is null) throw new InvalidOperationException("无法打开键盘按键映射。");
+        using var startupWindow = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try
+        {
+            await process.WaitForExitAsync(startupWindow.Token).ConfigureAwait(false);
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException("当前串流引擎无法打开键盘按键映射，请使用新版 PiuLink 接收引擎。");
+        }
+        catch (OperationCanceledException) when (startupWindow.IsCancellationRequested) { }
     }
 
     public Task<MoonlightCommandResult> PairAsync(

@@ -401,6 +401,9 @@
     </StackPanel>
     <StackPanel x:Name="InputGroup">
       <TextBlock Text="键盘与鼠标" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="键盘按键映射" Tag="设置本机按键对应的远端按键。保存后重新连接串流。">
+        <Button Content="管理映射" MinHeight="32" Click="KeyboardMappings_Click"/>
+      </HeaderedContentControl>
       <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="系统快捷键" Tag="决定 Alt+Tab 等组合键是切换本机窗口，还是操作远端电脑。">
         <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="系统快捷键" x:Name="CaptureSystemKeysCombo" SelectedIndex="1">
           <ComboBoxItem Content="留在这台电脑" Tag="never"/>
@@ -471,7 +474,6 @@
   </Border>
   <WrapPanel Margin="0,8,0,10">
     <Button x:Name="ShowFirstConnectionGuide" Margin="0,4,8,4" Click="ShowGuide_Click"/>
-    <Button Content="键盘按键映射" Margin="0,4,8,4" Click="KeyboardMappings_Click"/>
     <Button Content="查看运行记录" Margin="0,4,8,4" Click="ViewLogs_Click"/>
     <Button Content="卸载与清理" Margin="0,4,8,4" Click="Cleanup_Click"/>
   </WrapPanel>

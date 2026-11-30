@@ -6,6 +6,7 @@ on:
     paths:
       - 'apps/macos-client/**'
       - 'packages/client-core/qt-access/**'
+      - 'packages/client-core/key-mapping/**'
       - '.github/workflows/macos-preview.yml'
 permissions:
   contents: read

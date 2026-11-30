@@ -5,6 +5,7 @@ on:
     branches: [main, codex/in-app-incremental-updates, codex/ios-download, codex/p2p-apple-clients]
     paths:
       - 'apps/ios-client/**'
+      - 'packages/client-core/key-mapping/**'
       - 'packages/direct-tunnel/**'
       - '.github/workflows/ios-preview.yml'
 permissions:
