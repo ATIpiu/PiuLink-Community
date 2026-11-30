@@ -1,6 +1,6 @@
 use super::{keyboard, media_crypto, SessionInput, Settings, HORIZONTAL_WHEEL, VERTICAL_WHEEL};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     thread,
     time::{Duration, Instant},
 };
@@ -124,19 +124,19 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
     );
 
     let key = [29; 16];
-    let mut sequence = 0;
-    let mut queue = |input: &mut SessionInput, body: &[u8]| {
+    let sequence = Cell::new(0);
+    let queue = |input: &mut SessionInput, body: &[u8]| {
         let mut wire = vec![0; 28 + body.len()];
         wire[24..26].copy_from_slice(&0x0206u16.to_le_bytes());
         wire[26..28].copy_from_slice(&(body.len() as u16).to_le_bytes());
         wire[28..].copy_from_slice(body);
         assert!(media_crypto::control(
-            &key, false, true, sequence, &mut wire
+            &key, false, true, sequence.get(), &mut wire
         ));
-        sequence += 1;
+        sequence.set(sequence.get() + 1);
         assert_eq!(input.receive(&key, &wire).unwrap(), None);
     };
-    let mut send = |input: &mut SessionInput, body: &[u8]| {
+    let send = |input: &mut SessionInput, body: &[u8]| {
         queue(input, body);
         input.flush_input().unwrap();
     };
@@ -235,5 +235,28 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
     assert_eq!(
         collect(),
         [(WM_MOUSEWHEEL, 75), (WM_LBUTTONDOWN, 0), (WM_MOUSEWHEEL, 60), (WM_LBUTTONUP, 0)]
+    );
+
+    let mut interrupted = SessionInput::new(Settings::read("key_repeat_delay=30"));
+    send(&mut interrupted, &keyboard(false));
+    send(&mut interrupted, &click(false));
+    assert_eq!(collect(), [(WM_KEYDOWN, 0x87), (WM_LBUTTONDOWN, 0)]);
+
+    super::REJECT_INPUT.set(true);
+    queue(&mut interrupted, &click(true));
+    queue(&mut interrupted, &click(false));
+    let rejected = interrupted.flush_input();
+    super::REJECT_INPUT.set(false);
+    rejected.unwrap();
+    assert!(interrupted.pending.is_empty());
+    interrupted.poll_keyboard().unwrap();
+    assert!(collect().is_empty(), "a rejected batch must not replay or repeat");
+
+    send(&mut interrupted, &click(false));
+    send(&mut interrupted, &click(true));
+    assert_eq!(
+        collect(),
+        [(WM_KEYUP, 0x87), (WM_LBUTTONUP, 0), (WM_LBUTTONDOWN, 0), (WM_LBUTTONUP, 0)],
+        "the same encrypted session must release held input before accepting a fresh tap"
     );
 }

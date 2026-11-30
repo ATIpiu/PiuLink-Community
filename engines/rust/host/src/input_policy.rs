@@ -41,6 +41,10 @@ impl Policy {
         }
     }
 
+    pub fn clear_wheel_remainders(&mut self) {
+        self.wheel_remainder = [0; 2];
+    }
+
     pub fn wheel_distance(&mut self, horizontal: bool, distance: i16) -> Option<i32> {
         if !self.settings.mouse {
             return None;

@@ -1,7 +1,7 @@
 use crate::{input_batch, keyboard, media_crypto, native_pointer, pointer_geometry::Viewport, pointer_packet};
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use std::collections::{BTreeSet, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 #[path = "key_state.rs"]
@@ -45,6 +45,8 @@ pub struct SessionInput {
     target: Option<PointerTarget>,
     absolute: Option<([i32; 2], [i32; 2])>,
     pointers: Option<native_pointer::Pointers>,
+    needs_recovery: bool,
+    last_rejection: Option<Instant>,
     pub gamepads: crate::gamepad::Gamepads,
 }
 
@@ -197,12 +199,36 @@ fn button(code: u8, up: bool) -> Option<INPUT> {
     };
     Some(mouse(if up { release } else { down }, 0, 0, data))
 }
+#[derive(Debug)]
+struct InputRejected;
+
+impl std::fmt::Display for InputRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Windows rejected remote keyboard or mouse input")
+    }
+}
+
+impl std::error::Error for InputRejected {}
+
+#[cfg(test)]
+thread_local! {
+    static REJECT_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn inject(events: &[INPUT]) -> usize {
+    #[cfg(test)]
+    if REJECT_INPUT.get() {
+        return 0;
+    }
+    unsafe { SendInput(events, size_of::<INPUT>() as i32) as usize }
+}
+
 fn send(event: INPUT) -> Result<()> {
-    ensure!(
-        unsafe { SendInput(&[event], std::mem::size_of::<INPUT>() as i32) } == 1,
-        "Windows input delivery failed"
-    );
-    Ok(())
+    if inject(&[event]) == 1 {
+        Ok(())
+    } else {
+        Err(InputRejected.into())
+    }
 }
 
 fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
@@ -223,7 +249,7 @@ fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
         events[count + 1 + i] = key(code, true, stroke);
     }
     let batch = &events[..count * 2 + 1];
-    let delivered = unsafe { SendInput(batch, size_of::<INPUT>() as i32) } as usize;
+    let delivered = inject(batch);
     if delivered != batch.len() {
         for i in 0..count.min(delivered) {
             let release = count + 1 + i;
@@ -234,7 +260,7 @@ fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
         if delivered > count {
             let _ = send(key(stroke.code, true, stroke));
         }
-        anyhow::bail!("Windows keyboard input delivery failed");
+        return Err(InputRejected.into());
     }
     Ok(())
 }
@@ -269,7 +295,8 @@ impl SessionInput {
         }
     }
     pub fn poll_keyboard(&mut self) -> Result<()> {
-        self.keys.poll(Instant::now(), send_keyboard)
+        let result = self.keys.poll(Instant::now(), send_keyboard);
+        self.input_result(result).map(|_| ())
     }
     pub fn select_target(&mut self, target: PointerTarget) -> Result<()> {
         if self.target.as_ref() != Some(&target) {
@@ -280,7 +307,7 @@ impl SessionInput {
         // Some receivers suppress repeated absolute coordinates. Preserve the
         // remote pointer location on a new output even when the next event is only a click.
         if let Some((point, extent)) = self.absolute {
-            target.send_absolute(point, extent)?;
+            self.input_result(target.send_absolute(point, extent))?;
         }
         self.target = Some(target);
         Ok(())
@@ -317,7 +344,7 @@ impl SessionInput {
         // work even if ENet keeps returning records without yielding.
         if body.len() > 36 {
             self.flush_input()?;
-            self.input(body)?;
+            self.deliver_input(body)?;
         } else {
             self.pending.push_back(body.to_vec());
             if self.pending.len() == 32 {
@@ -329,9 +356,61 @@ impl SessionInput {
 
     pub fn flush_input(&mut self) -> Result<()> {
         while let Some(packet) = next_input(&mut self.pending) {
-            self.input(&packet)?;
+            if !self.deliver_input(&packet)? {
+                // For example, a rejected pointer move and the clicks that
+                // follow it cannot safely be delivered at the old position.
+                self.pending.clear();
+                break;
+            }
         }
         Ok(())
+    }
+
+    fn deliver_input(&mut self, body: &[u8]) -> Result<bool> {
+        if self.needs_recovery {
+            let releases = self.release_held_input();
+            if !self.input_result(releases)? {
+                return Ok(false);
+            }
+            self.needs_recovery = false;
+        }
+        let result = self.input(body);
+        self.input_result(result)
+    }
+
+    fn release_held_input(&mut self) -> Result<()> {
+        self.keys.release_held(send_keyboard)?;
+        while let Some(&code) = self.buttons.first() {
+            if let Some(event) = button(code, true) {
+                send(event)?;
+            }
+            self.buttons.pop_first();
+        }
+        Ok(())
+    }
+
+    fn input_result(&mut self, result: Result<()>) -> Result<bool> {
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) if error.is::<InputRejected>() => {
+                if !self.needs_recovery {
+                    self.keys.cancel_repeat();
+                    self.absolute = None;
+                    self.policy.clear_wheel_remainders();
+                    if let Some(pointers) = &mut self.pointers {
+                        pointers.cancel();
+                    }
+                    self.needs_recovery = true;
+                }
+                let now = Instant::now();
+                if self.last_rejection.is_none_or(|previous| now - previous >= Duration::from_secs(5)) {
+                    eprintln!("Input: {error}; releases will be retried on the next input");
+                    self.last_rejection = Some(now);
+                }
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn input(&mut self, body: &[u8]) -> Result<()> {

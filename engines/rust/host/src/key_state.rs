@@ -203,14 +203,35 @@ impl Keyboard {
         Ok(())
     }
 
-    pub fn releases(&self) -> impl Iterator<Item = Stroke> + '_ {
-        self.held.iter().map(|&(code, flags)| Stroke {
+    fn release(&self, code: u8, flags: u8) -> Stroke {
+        Stroke {
             code: self.settings.map(code),
             release: true,
             synthetic: 0,
             packet_flags: flags,
             always_send_scancodes: self.settings.always_send_scancodes,
-        })
+        }
+    }
+
+    pub fn releases(&self) -> impl Iterator<Item = Stroke> + '_ {
+        self.held
+            .iter()
+            .map(|&(code, flags)| self.release(code, flags))
+    }
+
+    pub fn cancel_repeat(&mut self) {
+        self.repeat = None;
+    }
+
+    pub fn release_held<E>(
+        &mut self,
+        mut send: impl FnMut(Stroke) -> Result<(), E>,
+    ) -> Result<(), E> {
+        while let Some(&(code, flags)) = self.held.first() {
+            send(self.release(code, flags))?;
+            self.held.pop_first();
+        }
+        Ok(())
     }
 }
 
