@@ -43,6 +43,8 @@ mod client_soundio;
 #[cfg(any(target_os = "windows", test))]
 mod client_termination;
 #[cfg(any(target_os = "windows", test))]
+mod windows_bridge_policy;
+#[cfg(any(target_os = "windows", test))]
 #[path = "../wire/gamepad.rs"]
 mod gamepad;
 #[cfg(any(target_os = "windows", test))]
@@ -63,3 +65,6 @@ mod rtsp_record;
 #[cfg(any(target_env = "ohos", test))]
 #[path = "../wire/audio_playout.rs"]
 mod audio_playout;
+#[cfg(any(target_os = "windows", test))]
+#[path = "../wire/audio_queue.rs"]
+mod audio_queue;

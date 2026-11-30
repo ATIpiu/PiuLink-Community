@@ -76,12 +76,9 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     private bool _restarting;
     private readonly HostProbeService _probeService = new();
     private readonly LanHostDiscoveryService _discoveryService = new();
-    private readonly MoonlightEngineLocator _engineLocator = new();
     private readonly MoonlightQtEngineLocator _qtEngineLocator = new();
     private CancellationTokenSource? _refreshCancellation;
-    private MoonlightEngineLocation _engineLocation = new(false, null, "Not checked.");
     private MoonlightQtEngineLocation _qtEngineLocation = new(false, null, "Not checked.");
-    private MoonlightProcessService? _moonlight;
     private MoonlightQtCommandService? _qtMoonlight;
     private bool _closed;
     private bool _updatingMetadata;
@@ -148,26 +145,16 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         Hosts.CollectionChanged += (_, _) => NoDevicesHint.Visibility = Hosts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         await ClientLog.WriteAsync("Client started");
-        _engineLocation = _engineLocator.Locate();
         _qtEngineLocation = _qtEngineLocator.Locate();
-        if (_engineLocation.IsAvailable && _engineLocation.ExecutablePath is not null)
-        {
-            _moonlight = new MoonlightProcessService(_engineLocation.ExecutablePath);
-        }
         if (_qtEngineLocation.IsAvailable && _qtEngineLocation.ExecutablePath is not null)
         {
             _qtMoonlight = new MoonlightQtCommandService(_qtEngineLocation.ExecutablePath);
         }
 
-        if (_moonlight is not null && _qtMoonlight is not null)
+        if (_qtMoonlight is not null)
         {
             EngineStatusBorder.Visibility = Visibility.Collapsed;
             EngineStatusBorder.Background = (Brush)FindResource("SuccessFillBrush");
-        }
-        else if (_moonlight is not null)
-        {
-            EngineStatusText.Text = "缺少配对组件，请修复安装后再配对。";
-            EngineStatusBorder.Background = (Brush)FindResource("ErrorFillBrush");
         }
         else
         {

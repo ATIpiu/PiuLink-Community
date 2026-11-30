@@ -25,12 +25,15 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_auto_bitrate_observe /EXPORT:pl_client_auto_bitrate_free
         QMAKE_LFLAGS += /EXPORT:pl_client_decoder_observe /EXPORT:pl_client_decoder_decoded
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_begin /EXPORT:pl_client_audio_sdl_submit
+        QMAKE_LFLAGS += /EXPORT:pl_audio_queue_new /EXPORT:pl_audio_queue_add
+        QMAKE_LFLAGS += /EXPORT:pl_audio_queue_pop /EXPORT:pl_audio_queue_free
         QMAKE_LFLAGS += /EXPORT:pl_client_soundio_score /EXPORT:pl_client_soundio_write
         QMAKE_LFLAGS += /EXPORT:pl_client_connection_start /EXPORT:pl_client_connection_unwind
         QMAKE_LFLAGS += /EXPORT:pl_client_termination_signal /EXPORT:pl_client_termination_classify
         QMAKE_LFLAGS += /EXPORT:pl_write_key /EXPORT:pl_pointer_relative /EXPORT:pl_pad_write /EXPORT:pl_batch_input
         QMAKE_LFLAGS += /EXPORT:pl_client_control_seal /EXPORT:pl_client_control_open /EXPORT:pl_opus_crypt
         QMAKE_LFLAGS += /EXPORT:pl_client_opus_sdp
+        QMAKE_LFLAGS += /EXPORT:pl_client_bridge_command
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_tcp
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_seal /EXPORT:pl_client_rtsp_open
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_handshake /EXPORT:pl_client_rtsp_video_format

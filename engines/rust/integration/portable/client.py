@@ -97,6 +97,14 @@ def audio(text):
     raise ValueError("Unknown audio recovery call")
 
 
+def audio_queue_header(text):
+    start = text.index("typedef struct _RTPA_FEC_BLOCK {")
+    end_marker = "} RTP_AUDIO_QUEUE, *PRTP_AUDIO_QUEUE;"
+    end = text.index(end_marker, start) + len(end_marker)
+    return (text[:start] + "typedef struct _RTP_AUDIO_QUEUE {\n"
+            "    void* rust;\n" + end_marker + text[end:])
+
+
 def parser(text):
     start = text.index("// Check if String s begins")
     end = text.index("// Create new RTSP message struct", start)
@@ -382,6 +390,9 @@ def integrate(src, platform):
         from media_crypto_adapter import client_audio
         from pointer_adapter import client as client_pointer
 
+        audio_bridge = (here.parent / "android" / "audio_queue.c").read_text()
+        replacements["RtpAudioQueue.c"] = lambda _: audio_bridge
+        replacements["RtpAudioQueue.h"] = audio_queue_header
         replacements["InputStream.c"] = lambda text: client_inputs(client_pointer(client_keyboard(text)))
         shutil.copy2(wire / "fec.h", src / "piulink_fec.h")
         replacements["Connection.c"] = connection

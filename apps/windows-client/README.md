@@ -30,12 +30,14 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
   `serverinfo`/`applist`, and performs authenticated `launch`/`resume` negotiation.
 - Pairing and streaming use the same Qt Moonlight identity. WPF prepares the Host display and starts
   the Qt engine's native stream window, so a successful Qt PIN pairing is immediately usable for
-  application launch. `PiuLink.Native.dll` remains packaged for the embedded-stream compatibility
-  path while the Qt engine is the active end-to-end engine.
+  application launch. The Windows Client package uses this Qt engine for pairing, application
+  discovery and streaming. `PiuLink.Native.dll` can be built separately for the embedded-stream
+  E2E harness.
 - The Windows Qt engine uses the Rust core for connection startup and rollback, RTSP handshake scheduling and request construction, SDP offer generation, video profile selection, RTSP TCP and ENet exchanges, RTSP record encryption and parsing, Opus channel negotiation,
-  video packet assembly, audio/video repair, decoder frame tracking and recovery, decoded-frame
-  scheduling, audio device recovery timing, SDL audio queue control, and libsoundio channel and
-  buffering policy.
+  video packet assembly, audio/video repair, the receive-side audio jitter queue and packet
+  recovery, decoder frame tracking and recovery, decoded-frame scheduling, audio device recovery
+  timing, SDL audio queue control, libsoundio buffering and validation of bitrate and
+  content-adaptive control messages.
   Moonlight C handles parts of the SDP answer and session metadata, opens the legacy ENet connection, and drives the native streaming workers. The bundled ENet library handles UDP reliability. C++ owns
   Qt frame presentation and the embedded compatibility engine. WPF and Qt provide the
   Windows interface. FFmpeg and Direct3D provide the codec and graphics APIs.
@@ -53,23 +55,21 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
   [SDP offer verification](engine/audit/sdp-offer/README.md) ·
   [Opus negotiation verification](engine/audit/opus-sdp/README.md)
 
-The source remains GPL-3.0-only because it incorporates Moonlight components. Corresponding license
-and notice files are installed beside the native library.
+The source remains GPL-3.0-only because it incorporates Moonlight components. The packaged Qt
+engine includes the corresponding license and notice files.
 
 ## Reproducible build
 
 From the repository root on the pinned Windows/MSVC machine:
 
 ```powershell
-.\apps\windows-client\native-engine\Build-NativeEngine.ps1
 .\apps\windows-client\engine\Build-Engine.ps1
 dotnet build .\apps\windows-client\PiuLink.Client.sln -c Release
 dotnet build .\apps\windows-client\installers\PiuLink.Client.Setup -c Release
 ```
 
-The native streaming payload is written to `artifacts/windows-engine/PiuLink-Native-0.1.0-x64` and
-the Qt Moonlight payload is written to `artifacts/windows-engine/PiuLink-Moonlight-<version>-x64`.
-Both are staged into the client package; the MSI is written under
+The Qt payload is written to `artifacts/windows-engine/PiuLink-Client-<version>-x64`.
+The Client MSI is written under
 `apps/windows-client/installers/PiuLink.Client.Setup/bin/x64/Release`.
 
 ## Physical-host smoke test
@@ -78,6 +78,7 @@ The E2E utility uses the same protocol classes as the installed client. The pair
 the protocol request before asking the Host companion to approve the same PIN.
 
 ```powershell
+.\apps\windows-client\native-engine\Build-NativeEngine.ps1
 dotnet run --project .\apps\windows-client\tests\PiuLink.Native.E2E -c Release -- pair HOST
 dotnet run --project .\apps\windows-client\tests\PiuLink.Native.E2E -c Release -- apps HOST
 dotnet run --project .\apps\windows-client\tests\PiuLink.Native.E2E -c Release -- dllrun HOST Desktop

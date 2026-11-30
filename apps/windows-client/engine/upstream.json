@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 34,
+  "piulinkRevision": 35,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [
@@ -25,7 +25,8 @@
     "patches/0014-nonblocking-mouse-advisory.patch",
     "patches/0015-start-connection-without-segue-delay.patch",
     "patches/0016-rust-auto-bitrate.patch",
-    "patches/0017-request-continuous-audio.patch"
+    "patches/0017-request-continuous-audio.patch",
+    "patches/0018-rust-bridge-policy.patch"
   ],
   "dependencyPatches": [
     {
