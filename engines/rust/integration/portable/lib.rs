@@ -24,6 +24,8 @@ mod client_decoder;
 mod client_opus_sdp;
 #[cfg(any(target_os = "windows", test))]
 mod client_pacer;
+#[cfg(target_os = "windows")]
+mod client_rtsp_tcp;
 #[cfg(any(target_os = "windows", test))]
 mod client_soundio;
 #[cfg(any(target_os = "windows", test))]

@@ -252,6 +252,13 @@ static int parseOpusConfigurations(PRTSP_MESSAGE response) {
 """ + text[end:]
 
 
+def rtsp_tcp(text):
+    text = once(text, "static SOCKET sock = INVALID_SOCKET;\n", "")
+    start = text.index("// Send RTSP message and get response over TCP")
+    end = text.index("static bool transactRtspMessage(", start)
+    return text[:start] + '#include "piulink_rtsp_tcp.inc"\n\n' + text[end:]
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
@@ -269,7 +276,7 @@ def integrate(src, platform):
         replacements["InputStream.c"] = lambda text: client_inputs(client_pointer(client_keyboard(text)))
         shutil.copy2(wire / "fec.h", src / "piulink_fec.h")
         replacements["Connection.c"] = connection
-        replacements["RtspConnection.c"] = opus_sdp
+        replacements["RtspConnection.c"] = lambda text: rtsp_tcp(opus_sdp(text))
         replacements["ControlStream.c"] = lambda text: control_cipher(control_interrupt(text))
         replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + client_audio(text)
         replacements["Limelight-internal.h"] = lambda text: once(
@@ -280,6 +287,7 @@ def integrate(src, platform):
         shutil.copy2(here / "piulink_client_connection.h", src)
         shutil.copy2(here / "piulink_client_termination.h", src)
         shutil.copy2(here / "piulink_client_control_cipher.h", src)
+        shutil.copy2(here / "client_rtsp_tcp.inc", src / "piulink_rtsp_tcp.inc")
     updates = []
     for name, transform in replacements.items():
         path = src / name
