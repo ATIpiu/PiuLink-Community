@@ -438,6 +438,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         var cancellationToken = _refreshCancellation.Token;
         SetRefreshBusy(true);
         _needsPairing = null;
+        _appsListHost = null;
         Applications.Clear();
 
         try
@@ -491,6 +492,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 return;
             }
 
+            _appsListHost = host.Id;
             AppsHintText.Text = "正在读取应用列表…";
             // Moonlight's CLI allows up to 30 seconds to discover the computer
             // and another 10 seconds to receive its application list.
@@ -500,8 +502,9 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             {
                 var detail = FriendlyMoonlightError(result.StandardError, result.StandardOutput);
                 await ClientLog.WriteAsync($"Application list failed for {host.Name}: {detail}");
-                if (detail.Contains("not been paired", StringComparison.OrdinalIgnoreCase) || detail.Contains("not paired", StringComparison.OrdinalIgnoreCase)) _needsPairing = host.Id;
-                AppsHintText.Text = detail.Contains("not been paired", StringComparison.OrdinalIgnoreCase)
+                var needsPairing = ReportsMissingPairing(result.StandardError) || ReportsMissingPairing(result.StandardOutput);
+                if (needsPairing) _needsPairing = host.Id;
+                AppsHintText.Text = needsPairing
                     ? "需要对方确认首次连接。"
                     : $"无法读取应用：{detail}";
                 return;
@@ -595,7 +598,11 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         {
             PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("pair", exception);
             await ClientLog.WriteAsync($"Pairing failed for {host.Name}: {exception}");
-            if (!_closed) MessageBox.Show(this, exception.Message, "无法开始配对", MessageBoxButton.OK, MessageBoxImage.Error);
+            if (!_closed && SelectedHost?.Id == host.Id)
+            {
+                AppsHintText.Text = exception.Message;
+                MessageBox.Show(this, exception.Message, "无法开始配对", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
         finally {
             _pairingHosts.Remove(host.Id);
@@ -1193,6 +1200,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
     private bool _homeConnecting;
     private Guid? _needsPairing;
+    private Guid? _appsListHost;
     private Task _selectionRefresh = Task.CompletedTask;
 
     private void HomeNav_Checked(object sender, RoutedEventArgs e)
@@ -1312,7 +1320,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (SelectedHost?.Id == target.Id) await RefreshSelectedHostAsync();
             else { HostsList.SelectedItem = target; await _selectionRefresh; }
             if (_closed || SelectedHost?.Id != target.Id) return;
-            if (Applications.Count == 0 && _needsPairing != target.Id)
+            if (Applications.Count == 0 && _appsListHost == target.Id && _needsPairing != target.Id)
             {
                 var endpoint = await RemoteComputer.ResolveAsync(target.InviteLink ?? target.Address, target.Address);
                 var grant = await RequestDesktopGrantAsync(target, endpoint, CancellationToken.None);
@@ -1345,7 +1353,9 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
         catch (Exception error)
         {
-            if (!_closed) HomeFeedback.Text = error.Message == RemoteComputer.SelfMessage ? RemoteComputer.SelfMessage : "连接未完成。请核对邀请链接或电脑地址，并确认对方已打开远控。";
+            PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", error);
+            if (!_closed) HomeFeedback.Text = error is IOException or TimeoutException or System.Security.Authentication.AuthenticationException || error.Message == RemoteComputer.SelfMessage
+                ? error.Message : "连接未完成。请核对邀请链接或电脑地址，并确认对方已打开远控。";
             await ClientLog.WriteAsync("Connection from home failed: " + error.GetType().Name);
         }
         finally { _homeConnecting = false; RemoteButton.IsEnabled = true; }
@@ -1610,6 +1620,12 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
         throw new InvalidOperationException("Select all stream settings.");
     }
+
+    private static bool ReportsMissingPairing(string text) =>
+        text.Contains("not been paired", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("not paired", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("未配对，请", StringComparison.Ordinal) ||
+        text.Contains("未配對，請", StringComparison.Ordinal);
 
     private static string FriendlyMoonlightError(params string[] values)
     {

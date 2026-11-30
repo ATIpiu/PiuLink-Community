@@ -31,6 +31,7 @@ public partial class LogViewerWindow : Window
                 "上传诊断日志", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
         button.IsEnabled = false;
         try { System.Windows.MessageBox.Show(Window.GetWindow(LogText) ?? this, "报告编号  " + await PiuLink.Diagnostics.DiagnosticUpload.SendAsync(), "上传成功"); }
+        catch (OperationCanceledException) { System.Windows.MessageBox.Show(Window.GetWindow(LogText) ?? this, "上传超时，尚未收到报告编号。可以重新上传，或点「打开目录」查看本地日志。", "上传超时"); }
         catch (Exception error) { System.Windows.MessageBox.Show(Window.GetWindow(LogText) ?? this, error.Message, "上传失败"); }
         finally { button.IsEnabled = true; }
     }

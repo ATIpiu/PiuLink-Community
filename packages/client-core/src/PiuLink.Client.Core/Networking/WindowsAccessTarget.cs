@@ -26,7 +26,7 @@ public sealed class WindowsAccessTarget
 
     public static async Task<WindowsAccessTarget?> FindAsync(HostEndpoint endpoint, string? link, CancellationToken token)
     {
-        var uuid = await QtCompanionIdentity.ReadHostIdAsync(endpoint, token);
+        var (uuid, deviceAccess) = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token);
         if (!Guid.TryParse(uuid, out var id)) throw new IOException("主机标识无效。");
         var invite = link is null ? null : HostInvite.Parse(link);
         if (invite != null && invite.HostId != id) throw new AuthenticationException("邀请与目标电脑不匹配。");
@@ -47,7 +47,12 @@ public sealed class WindowsAccessTarget
                 await stream.ReadExactlyAsync(bytes, deadline.Token);
                 pin = Encoding.ASCII.GetString(bytes);
             }
-            catch (Exception ex) when (!token.IsCancellationRequested && ex is IOException or SocketException or OperationCanceledException) { return null; }
+            catch (Exception ex) when (!token.IsCancellationRequested && ex is IOException or SocketException or OperationCanceledException)
+            {
+                if (deviceAccess)
+                    throw new IOException("已找到电脑，但无法联系主机授权服务。请在对方电脑打开 PiuLink，检查 TCP 48011 后重新连接。", ex);
+                return null;
+            }
         }
         if (!DeviceProof.IsFingerprint(pin) || (saved != null && !string.Equals(pin,saved,StringComparison.Ordinal)))
             throw new AuthenticationException("主机身份已更改。");
@@ -66,7 +71,19 @@ public sealed class WindowsAccessTarget
     public async Task<DeviceAccessClientResult> AuthorizeAsync(string? password, bool once, CancellationToken token)
     {
         using var socket = new TcpClient();
-        await socket.ConnectAsync(endpoint.Host, 48011, token);
+        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            try { await socket.ConnectAsync(endpoint.Host, 48011, deadline.Token); }
+            catch (OperationCanceledException error) when (!token.IsCancellationRequested)
+            {
+                throw new TimeoutException("连接主机授权服务超时，请重新连接。", error);
+            }
+            catch (SocketException error)
+            {
+                throw new IOException("无法连接主机授权服务。请检查对方电脑的 PiuLink 和 TCP 48011。", error);
+            }
+        }
         using var key = WindowsDeviceKey.OpenOrCreate();
         var (certificate, _) = QtCompanionIdentity.ReadIdentity(uuid, false);
         using (certificate)

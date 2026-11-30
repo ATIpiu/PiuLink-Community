@@ -17,20 +17,29 @@ internal static class QtCompanionIdentity
 
     internal static async Task<(string Id, bool DeviceAccess)> ReadIdentityAdvertisementAsync(Networking.HostEndpoint endpoint, CancellationToken token)
     {
-        using var discovery = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(5) };
-        using var response = await discovery.GetAsync(new UriBuilder("http", endpoint.Host, endpoint.Port, "serverinfo").Uri, HttpCompletionOption.ResponseHeadersRead, token);
-        response.EnsureSuccessStatusCode();
-        await using var input = await response.Content.ReadAsStreamAsync(token);
-        using var data = new MemoryStream(); var buffer = new byte[4096]; int count;
-        while ((count = await input.ReadAsync(buffer, token)) > 0) {
-            if (data.Length + count > 32768) throw new IOException("Host discovery response is too large.");
-            data.Write(buffer, 0, count);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var discovery = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
+            using var response = await discovery.GetAsync(new UriBuilder("http", endpoint.Host, endpoint.Port, "serverinfo").Uri, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            response.EnsureSuccessStatusCode();
+            await using var input = await response.Content.ReadAsStreamAsync(deadline.Token);
+            using var data = new MemoryStream(); var buffer = new byte[4096]; int count;
+            while ((count = await input.ReadAsync(buffer, deadline.Token)) > 0) {
+                if (data.Length + count > 32768) throw new IOException("Host discovery response is too large.");
+                data.Write(buffer, 0, count);
+            }
+            var document = System.Xml.Linq.XDocument.Parse(System.Text.Encoding.UTF8.GetString(data.ToArray()));
+            var hostId = document.Descendants("uniqueid").FirstOrDefault()?.Value;
+            if (string.IsNullOrEmpty(hostId)) throw new IOException("Host did not advertise a device identity.");
+            // Discovery is only a lookup hint. The resulting TLS connection must prove the stored certificate.
+            return (hostId, document.Descendants("PiuLinkDeviceAccess").FirstOrDefault()?.Value == "1");
         }
-        var document = System.Xml.Linq.XDocument.Parse(System.Text.Encoding.UTF8.GetString(data.ToArray()));
-        var hostId = document.Descendants("uniqueid").FirstOrDefault()?.Value;
-        if (string.IsNullOrEmpty(hostId)) throw new IOException("Host did not advertise a device identity.");
-        // Discovery is only a lookup hint. The resulting TLS connection must prove the stored certificate.
-        return (hostId, document.Descendants("PiuLinkDeviceAccess").FirstOrDefault()?.Value == "1");
+        catch (OperationCanceledException error) when (!token.IsCancellationRequested)
+        {
+            throw new TimeoutException("读取主机信息超时。请确认对方已打开 PiuLink，然后重新连接。", error);
+        }
     }
 
     private static HttpClient CreateClient(string hostId)

@@ -8,6 +8,26 @@ using PiuLink.Client.Core.Streaming;
 
 internal static class CompanionTests
 {
+    public static async Task IncompleteServerInfo()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var endpoint = new HostEndpoint("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port);
+        foreach (var cancel in new[] { false, true })
+        {
+            using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            using var caller = new CancellationTokenSource();
+            var read = QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, caller.Token);
+            using var peer = await listener.AcceptTcpClientAsync(guard.Token);
+            await peer.GetStream().WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n<root>"u8.ToArray(), guard.Token);
+            if (cancel) caller.Cancel();
+            try { await read.WaitAsync(guard.Token); }
+            catch (OperationCanceledException) when (caller.IsCancellationRequested) { continue; }
+            catch (TimeoutException) when (!cancel) { continue; }
+            throw new Exception("Incomplete serverinfo unexpectedly returned.");
+        }
+    }
+
     public static async Task Run()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);

@@ -189,13 +189,22 @@ public sealed class HostCompanionClient : IDisposable
     }
 
     private static async Task<string> ReadBounded(HttpResponseMessage response, int maximum, CancellationToken token) {
-        await using var stream = await response.Content.ReadAsStreamAsync(token);
-        using var output = new MemoryStream(); var buffer = new byte[4096]; int count;
-        while ((count = await stream.ReadAsync(buffer, token)) > 0) {
-            if (output.Length + count > maximum) throw new IOException("Host 响应过大。");
-            output.Write(buffer, 0, count);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
+            using var output = new MemoryStream(); var buffer = new byte[4096]; int count;
+            while ((count = await stream.ReadAsync(buffer, deadline.Token)) > 0) {
+                if (output.Length + count > maximum) throw new IOException("Host 响应过大。");
+                output.Write(buffer, 0, count);
+            }
+            return System.Text.Encoding.UTF8.GetString(output.ToArray());
         }
-        return System.Text.Encoding.UTF8.GetString(output.ToArray());
+        catch (OperationCanceledException error) when (!token.IsCancellationRequested)
+        {
+            throw new TimeoutException("读取主机屏幕信息超时。请重新连接。", error);
+        }
     }
     public void Dispose() { if (_ownsClient) _http.Dispose(); }
 }
