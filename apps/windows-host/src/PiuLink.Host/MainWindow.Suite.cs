@@ -99,7 +99,7 @@ public partial class MainWindow : ILocalSettings
         {
             body.IsEnabled = false;
             try {
-                if (_sunshineCredential is not { } auth) { status.Text = "本机服务尚未就绪。"; return; }
+                if (ReadSunshineCredential() is not { } auth) { status.Text = "本机服务尚未就绪。"; return; }
                 var paired = await _sunshineApi.GetPairedDevicesAsync(auth.Username, auth.Secret);
                 var previous = (devices.SelectedItem as SunshineApiClient.PairedDevice)?.Id;
                 devices.ItemsSource = paired;
@@ -114,7 +114,7 @@ public partial class MainWindow : ILocalSettings
         refresh.Click += async (_, _) => { if (section.IsVisible) await Load(); };
         devices.SelectionChanged += (_, _) => remove.IsEnabled = devices.SelectedItem != null;
         remove.Click += async (_, _) => {
-            if (devices.SelectedItem is not SunshineApiClient.PairedDevice selected || _sunshineCredential is not { } auth) return;
+            if (devices.SelectedItem is not SunshineApiClient.PairedDevice selected || ReadSunshineCredential() is not { } auth) return;
             if (System.Windows.MessageBox.Show(InteractionWindow, $"移除“{selected.Name}”后，需要重新配对才能连接。",
                 "移除配对", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
             body.IsEnabled = false;

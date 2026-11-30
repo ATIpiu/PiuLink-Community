@@ -2,7 +2,7 @@ use super::*;
 use rustls::pki_types::ServerName;
 use std::{fs, net::Ipv6Addr, path::Path, process::Command};
 
-fn certificate(openssl: &Path, directory: &Path, name: &str, host: bool) {
+pub(crate) fn certificate(openssl: &Path, directory: &Path, name: &str, host: bool) {
     let usage = if host { "serverAuth" } else { "clientAuth" };
     let output = Command::new(openssl)
         .current_dir(directory)

@@ -63,7 +63,7 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _displayAutoSaveCancellation;
     private HostSnapshot? _snapshot;
     private BundledInstallerStatus? _sunshinePayloadStatus;
-    private SunshineDeviceCredential? _sunshineCredential;
+    private SunshineDeviceCredential? ReadSunshineCredential() => _sunshineManagedIdentity.TryRead();
     private SunshineOverview? _sunshineOverview;
     private SunshineDisplayState? _displayState;
     private PendingDisplaySettings? _pendingDisplaySettings;
@@ -125,7 +125,7 @@ public partial class MainWindow : Window
         _displayCompanion = new DisplayCompanionServer(
             async cancellationToken =>
             {
-                var credential = _sunshineCredential;
+                var credential = ReadSunshineCredential();
                 if (credential == null) return null;
                 var state = await _sunshineApi.GetDisplayStateAsync(credential.Username, credential.Secret, cancellationToken);
                 var entry = DisplayRecoveryJournal.Read();
@@ -139,7 +139,7 @@ public partial class MainWindow : Window
         {
             if (action == "switch") return DisplayRecoveryJournal.BeginSwitch(owner, requestId);
             if (action != "abort" || !await DisplayRecoveryJournal.AbortAsync(owner, requestId, token)) return false;
-            var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+            var credential = ReadSunshineCredential();
             if (credential is null) return false;
             try
             {
@@ -157,7 +157,7 @@ public partial class MainWindow : Window
         _displayCompanion.OwnsActiveSession = async (owner, requestId, token) =>
         {
             if (!DisplayRecoveryJournal.OwnsStream(owner, requestId)) return false;
-            var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+            var credential = ReadSunshineCredential();
             return credential != null &&
                 await _sunshineApi.GetActiveStreamCountAsync(credential.Username, credential.Secret, token) == 1 &&
                 DisplayRecoveryJournal.OwnsStream(owner, requestId);
@@ -168,7 +168,7 @@ public partial class MainWindow : Window
         _displayCompanion.SessionDisplays = HandleSessionDisplaysAsync;
         _displayCompanion.SessionClipboard = async (owner, sessionId, sequence, text, token) =>
         {
-            var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+            var credential = ReadSunshineCredential();
             if (credential == null || !await _sunshineApi.MatchesLiveSessionAsync(sessionId, owner,
                     credential.Username, credential.Secret, token)) throw new UnauthorizedAccessException();
             return await Dispatcher.InvokeAsync(() => DisplayRecoveryJournal.OwnsStream(owner, sessionId)
@@ -232,18 +232,17 @@ public partial class MainWindow : Window
         ApplyLiteralLocalization();
         Loaded += async (_, _) =>
         {
-            _sunshineCredential = _sunshineManagedIdentity.TryRead();
             await RefreshAsync();
             await LoadTailscaleSettingsAsync();
             await InspectSunshinePayloadAsync();
             LoadVirtualDisplayStatus();
             if (_snapshot?.Sunshine.State != ComponentState.Missing)
             {
-                if (_sunshineCredential is null)
+                if (ReadSunshineCredential() is null)
                 {
                     await ProvisionSunshineControlAsync(automatic: true);
                 }
-                if (_sunshineCredential is not null)
+                if (ReadSunshineCredential() is not null)
                 {
                     await LoadSunshineOverviewAsync();
                     if (_sunshineAuthenticated)
@@ -955,8 +954,9 @@ public partial class MainWindow : Window
             MicrophoneDeviceStatus.Text = Tr("The PiuLink recording device is not installed.");
             InstallMicrophoneDeviceButton.Visibility = Visibility.Visible;
             if (automatic) return;
-            if (DisplayRecoveryJournal.Pending || (_sunshineCredential != null &&
-                await _sunshineApi.GetActiveStreamCountAsync(_sunshineCredential.Username, _sunshineCredential.Secret, CancellationToken.None) != 0)) {
+            var credential = ReadSunshineCredential();
+            if (DisplayRecoveryJournal.Pending || (credential != null &&
+                await _sunshineApi.GetActiveStreamCountAsync(credential.Username, credential.Secret, CancellationToken.None) != 0)) {
                 MicrophoneDeviceStatus.Text = Tr("End the active stream before installing the microphone.");
                 return;
             }
@@ -1568,7 +1568,6 @@ public partial class MainWindow : Window
                 : result.Cancelled ? ResourceBrush("WarningBrush") : ResourceBrush("ErrorBrush");
             await _log.WriteAsync($"PiuLink-managed Sunshine identity setup finished. Automatic={automatic}; Success={result.Succeeded}; Cancelled={result.Cancelled}");
             if (!result.Succeeded || result.Credential is null) return false;
-            _sunshineCredential = result.Credential;
             await Task.Delay(TimeSpan.FromMilliseconds(1200));
             await RefreshAsync();
             return true;
@@ -1597,7 +1596,7 @@ public partial class MainWindow : Window
 
     private async Task LoadSunshineOverviewAsync(bool repairIfNeeded = true)
     {
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+        var credential = ReadSunshineCredential();
         if (credential is null)
         {
             _sunshineAuthenticated = false;
@@ -1608,7 +1607,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        _sunshineCredential = credential;
 
         SetSunshineControlsBusy(isBusy: true);
         BindMessage(SunshineControlStatusText, TextBlock.TextProperty, "Engine.Connecting");
@@ -1757,7 +1755,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+        var credential = ReadSunshineCredential();
         if (credential is null)
         {
             return;
@@ -1931,7 +1929,7 @@ public partial class MainWindow : Window
             _physicalDisplayRecoveryBusy = true;
             try
             {
-                var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+                var credential = ReadSunshineCredential();
                 if (credential is null) return;
                 // A stale cached overview must never authorize changing the active stream's monitors.
                 var overview = await GetSunshineOverviewWithRetryAsync(credential);
@@ -2083,7 +2081,7 @@ public partial class MainWindow : Window
     private async Task<bool> LoadDisplaySettingsAsync()
     {
         if (_remoteDisplaySettingsBusy) return false;
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+        var credential = ReadSunshineCredential();
         if (credential is null || !_sunshineAuthenticated)
         {
             _displayState = null;
@@ -2107,7 +2105,6 @@ public partial class MainWindow : Window
             return false;
         }
 
-        _sunshineCredential = credential;
         _displaySettingsBusy = true;
         DisplayInventoryStatusText.Text = "Detecting";
         DisplayInventoryStatusDetail.Text = "Reading Windows display devices from Sunshine…";
@@ -2326,7 +2323,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+        var credential = ReadSunshineCredential();
         if (credential is null)
         {
             return;
@@ -2484,7 +2481,7 @@ public partial class MainWindow : Window
 
         var requestedSettings = CreatePendingDisplaySettings(choice);
         SetPendingDisplaySettings(requestedSettings);
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+        var credential = ReadSunshineCredential();
         if (credential is null)
         {
             DisplayApplyStatusText.Text = "Set up secure Sunshine control first.";
@@ -2610,7 +2607,7 @@ public partial class MainWindow : Window
         DisplayCompanionServer.SessionDisplayCommand command, CancellationToken token)
     {
         if (!DisplayRecoveryJournal.OwnsStream(owner, command.SessionId)) throw new UnauthorizedAccessException();
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead() ?? throw new UnauthorizedAccessException();
+        var credential = ReadSunshineCredential() ?? throw new UnauthorizedAccessException();
         if (!await _remoteDisplayApplyGate.WaitAsync(0, token)) throw new InvalidOperationException("outputs_changed");
         try
         {
@@ -2710,7 +2707,7 @@ public partial class MainWindow : Window
             _displayAutoSaveCancellation?.Cancel();
             GatherWindowsStatus.Text = "";
             RetryGatherWindowsButton.Visibility = Visibility.Collapsed;
-            var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+            var credential = ReadSunshineCredential();
             if (credential is null)
                 throw new InvalidOperationException("PiuLink secure Sunshine control is not configured.");
 
@@ -3102,7 +3099,7 @@ public partial class MainWindow : Window
         var choice = StreamingDisplayComboBox.SelectedItem as DisplayChoice;
         var streamCount = _sunshineOverview?.ActiveStreamCount;
         var hasActiveStream = streamCount > 0;
-        var hasCredential = _sunshineAuthenticated && _sunshineCredential is not null;
+        var hasCredential = _sunshineAuthenticated && ReadSunshineCredential() is not null;
         var sunshineInstalled = _snapshot?.Sunshine.State != ComponentState.Missing;
 
         StreamingDisplayComboBox.IsEnabled = false;
@@ -3421,13 +3418,12 @@ public partial class MainWindow : Window
 
         try
         {
-            var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+            var credential = ReadSunshineCredential();
             if (credential is null)
             {
                 throw new InvalidOperationException("Set up PiuLink secure control before pairing a client.");
             }
 
-            _sunshineCredential = credential;
             await _sunshineApi.SubmitPinAsync(
                 pin,
                 clientName,
@@ -3510,7 +3506,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+        var credential = ReadSunshineCredential();
         if (credential is null)
         {
             SunshineSessionStatusText.Text = "Set up PiuLink secure control before ending a previous session.";
@@ -3627,7 +3623,7 @@ public partial class MainWindow : Window
         var sunshineInstalled = _snapshot is not null &&
                                 _snapshot.Sunshine.State != ComponentState.Missing;
         BindMessage(SunshineConnectButton, ContentControl.ContentProperty, isBusy ? "Engine.Connecting"
-            : _sunshineAuthenticated ? "Engine.Linked" : _sunshineCredential is null ? "Engine.Setup" : "Engine.Repair");
+            : _sunshineAuthenticated ? "Engine.Linked" : ReadSunshineCredential() is null ? "Engine.Setup" : "Engine.Repair");
         SunshineConnectButton.IsEnabled = !isBusy && sunshineInstalled && !_sunshineAuthenticated;
     }
 
@@ -3823,7 +3819,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+        var credential = ReadSunshineCredential();
         if (credential is null)
         {
             return;
@@ -3899,7 +3895,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+        var credential = ReadSunshineCredential();
         if (credential is null)
         {
             SunshineConfigurationStatusText.Text = "Set up secure Sunshine control first.";

@@ -1,5 +1,6 @@
 mod admin;
 mod admin_browse;
+mod admin_credentials;
 mod admin_password;
 mod admin_pin;
 mod app_catalog;
@@ -60,6 +61,7 @@ mod upnp_worker;
 mod upnp_v6;
 mod upnp_v6_http;
 mod windows_addresses;
+mod windows_credentials;
 mod windows_timer;
 #[path = "../../integration/sunshine/udp.rs"]
 mod udp;
@@ -524,7 +526,15 @@ fn main() -> Result<()> {
     });
     host.sessions.diagnostics().record(diagnostics::Event::ListenersReady);
     if let Some(management) = management {
-        admin::start(host.clone(), management, !managed)?;
+        let credentials = if managed {
+            admin::CredentialMode::Managed {
+                vault: windows_credentials::WindowsVault::canonical(),
+                installed,
+            }
+        } else {
+            admin::CredentialMode::Standalone
+        };
+        admin::start(host.clone(), management, credentials)?;
     }
     let admin = host.clone();
     thread::spawn(move || {

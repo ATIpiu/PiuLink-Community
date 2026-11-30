@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
+use crate::windows_credentials::WindowsVault;
 
 #[path = "admin_csrf.rs"]
 mod csrf;
@@ -269,6 +270,20 @@ enum Body {
 
 struct Response(u16, Body);
 
+pub enum CredentialMode {
+    Standalone,
+    Managed { vault: WindowsVault, installed: bool },
+}
+
+impl CredentialMode {
+    fn vault(&self) -> Option<&WindowsVault> {
+        match self {
+            Self::Standalone => None,
+            Self::Managed { vault, .. } => Some(vault),
+        }
+    }
+}
+
 impl From<(u16, Value)> for Response {
     fn from((status, body): (u16, Value)) -> Self {
         Self(status, Body::Json { value: body, deny_frames: false })
@@ -280,7 +295,7 @@ fn handle<R: BufRead>(
     tokens: &csrf::Tokens,
     r: &mut R,
     restart: &mut bool,
-    allow_password_change: bool,
+    credentials: &CredentialMode,
 ) -> Result<Response> {
     let mut data = Zeroizing::new(Vec::new());
     loop {
@@ -339,7 +354,7 @@ fn handle<R: BufRead>(
             read_body(r, length, encoding)
         }
     });
-    let state = host.identity.state()?;
+    let state = host.identity.admin_state(credentials.vault())?;
     if !authenticated(field("Authorization")?.unwrap_or(""), &state) {
         if upload_cover {
             let _ = discard_cover_body(r);
@@ -380,17 +395,15 @@ fn handle<R: BufRead>(
         if let Some(rejection) = mutation_rejection()? {
             return Ok(rejection);
         }
-        // The installed native UI and CLI share a Windows Credential Manager
-        // account. Until rotation coordinates both stores, keep it intact.
-        if !allow_password_change {
-            let value = json!({"status":false,"status_code":409,"error":"Managed credentials cannot be changed here"});
+        if matches!(credentials, CredentialMode::Managed { installed: false, .. }) {
+            let value = json!({"status":false,"status_code":409,"error":"Managed credentials require the installed Host"});
             return Ok(Response(409, Body::Json { value, deny_frames: true }));
         }
         let result = (|| -> Result<()> {
             admin_password::require_json(field("Content-Type")?)?;
             let change = admin_password::Change::parse(&body?)?;
             let salt = csrf::random_alphabet::<16>()?;
-            host.identity.change_password(&state, &change, std::str::from_utf8(&*salt)?)
+            host.identity.change_password(&state, &change, std::str::from_utf8(&*salt)?, credentials.vault())
         })();
         let (status, value) = match result {
             Ok(()) => (200, json!({"status":true})),
@@ -670,7 +683,46 @@ fn handle<R: BufRead>(
     Ok((200, json!({"status":true})).into())
 }
 
-pub fn start(host: Arc<Host>, listener: TcpListener, allow_password_change: bool) -> Result<()> {
+fn serve_connection(
+    host: &Host,
+    socket: std::net::TcpStream,
+    tls: Arc<rustls::ServerConfig>,
+    tokens: &csrf::Tokens,
+    credentials: &CredentialMode,
+    restart: &mut bool,
+) -> Result<()> {
+    socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let connection = ServerConnection::new(tls)?;
+    let mut stream = StreamOwned::new(connection, socket);
+    let Response(code, response) = handle(host, tokens, &mut BufReader::new(&mut stream), restart, credentials)
+        .unwrap_or_else(|_| (400, json!({"status": false})).into());
+    let reason = match code {
+        200 => "OK",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        409 => "Conflict",
+        404 => "Not Found",
+        _ => "Bad Request",
+    };
+    let json;
+    let no_frames = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none';\r\n";
+    let (content_type, framing, body): (&str, &str, &[u8]) = match &response {
+        Body::Json { value, deny_frames } => {
+            json = value.to_string();
+            ("application/json", if *deny_frames { no_frames } else { "" }, json.as_bytes())
+        }
+        Body::Png(bytes) => ("image/png", no_frames, bytes),
+        Body::Text(text) => ("text/plain", no_frames, text.as_bytes()),
+    };
+    write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n{framing}Cache-Control: no-store\r\nConnection: close\r\n\r\n", body.len())?;
+    stream.write_all(body)?;
+    stream.conn.send_close_notify();
+    stream.flush()?;
+    Ok(())
+}
+
+pub fn start(host: Arc<Host>, listener: TcpListener, credentials: CredentialMode) -> Result<()> {
     ensure!(
         listener.local_addr()?.ip() == std::net::Ipv4Addr::LOCALHOST,
         "management requires IPv4 loopback"
@@ -679,6 +731,7 @@ pub fn start(host: Arc<Host>, listener: TcpListener, allow_password_change: bool
     thread::Builder::new().name("piulink-local-admin".into()).spawn(move || {
         let workers = Arc::new(AtomicUsize::new(0));
         let tokens = Arc::new(csrf::Tokens::default());
+        let credentials = Arc::new(credentials);
         for socket in listener.incoming().flatten() {
             if workers.fetch_add(1, Ordering::Relaxed) >= 16 {
                 workers.fetch_sub(1, Ordering::Relaxed);
@@ -688,39 +741,10 @@ pub fn start(host: Arc<Host>, listener: TcpListener, allow_password_change: bool
             let tls = tls.clone();
             let workers = workers.clone();
             let tokens = tokens.clone();
+            let credentials = credentials.clone();
             thread::spawn(move || {
             let mut restart = false;
-            let result = (|| -> Result<()> {
-                socket.set_read_timeout(Some(Duration::from_secs(4)))?;
-                socket.set_write_timeout(Some(Duration::from_secs(4)))?;
-                let connection = ServerConnection::new(tls)?;
-                let mut stream = StreamOwned::new(connection, socket);
-                let Response(code, response) = handle(&host, &tokens, &mut BufReader::new(&mut stream), &mut restart, allow_password_change)
-                    .unwrap_or_else(|_| (400, json!({"status": false})).into());
-                let reason = match code {
-                    200 => "OK",
-                    401 => "Unauthorized",
-                    403 => "Forbidden",
-                    409 => "Conflict",
-                    404 => "Not Found",
-                    _ => "Bad Request",
-                };
-                let json;
-                let no_frames = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none';\r\n";
-                let (content_type, framing, body): (&str, &str, &[u8]) = match &response {
-                    Body::Json { value, deny_frames } => {
-                        json = value.to_string();
-                        ("application/json", if *deny_frames { no_frames } else { "" }, json.as_bytes())
-                    }
-                    Body::Png(bytes) => ("image/png", no_frames, bytes),
-                    Body::Text(text) => ("text/plain", no_frames, text.as_bytes()),
-                };
-                write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n{framing}Cache-Control: no-store\r\nConnection: close\r\n\r\n", body.len())?;
-                stream.write_all(body)?;
-                stream.conn.send_close_notify();
-                stream.flush()?;
-                Ok(())
-            })();
+            let result = serve_connection(&host, socket, tls, &tokens, &credentials, &mut restart);
             if result.is_err() {eprintln!("Local management connection closed");}
             workers.fetch_sub(1, Ordering::Relaxed);
             if restart { host.shutdown(); }
@@ -729,6 +753,10 @@ pub fn start(host: Arc<Host>, listener: TcpListener, allow_password_change: bool
     })?;
     Ok(())
 }
+#[cfg(test)]
+#[path = "../audit/admin-password/managed_wire.rs"]
+mod managed_wire;
+
 #[cfg(test)]
 mod tests {
     use super::*;

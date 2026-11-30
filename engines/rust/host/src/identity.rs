@@ -17,7 +17,7 @@ use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
-use crate::admin_password;
+use crate::{admin_credentials, admin_password, windows_credentials::WindowsVault};
 pub use crate::paired_clients::certificate;
 use crate::paired_clients::{self, enabled, migrate_legacy};
 
@@ -132,13 +132,31 @@ impl Identity {
         let _writer = self.writer.lock().unwrap();
         read_profile(&self.path)
     }
+
+    pub fn admin_state(&self, vault: Option<&WindowsVault>) -> Result<Value> {
+        let _writer = self.writer.lock().unwrap();
+        self.read_admin_state(vault)
+    }
+
+    fn read_admin_state(&self, vault: Option<&WindowsVault>) -> Result<Value> {
+        let state = read_profile(&self.path)?;
+        let vault = vault.map(|item| item as &dyn admin_credentials::Vault);
+        admin_credentials::recover(state, vault, |value| save(&self.path, value))
+    }
+
     pub fn authorized(&self, owner: &[u8]) -> Result<bool> {
         paired_clients::authorized(&self.state()?, owner)
     }
 
-    pub fn change_password(&self, authenticated: &Value, change: &admin_password::Change, salt: &str) -> Result<()> {
+    pub fn change_password(
+        &self,
+        authenticated: &Value,
+        change: &admin_password::Change,
+        salt: &str,
+        vault: Option<&WindowsVault>,
+    ) -> Result<()> {
         let _writer = self.writer.lock().unwrap();
-        let mut state = read_profile(&self.path)?;
+        let mut state = self.read_admin_state(vault)?;
         // The Basic and CSRF checks ran against an earlier snapshot. Refuse
         // a second rotation authenticated with credentials already replaced.
         ensure!(
@@ -147,6 +165,12 @@ impl Identity {
         );
         let (username, password) = change.replacement(&state)?;
         let replacement = admin_password::verifier(username, password, salt);
+        if let Some(vault) = vault {
+            WindowsVault::validate(username, password)?;
+            return admin_credentials::rotate(state, &replacement, username, password, vault, |value| {
+                save(&self.path, value)
+            });
+        }
         admin_password::apply(&mut state, &replacement);
         save(&self.path, &state).context("Could not save credentials")
     }

@@ -35,6 +35,15 @@ internal sealed class SunshineManagedIdentity
     public async Task<SunshineProvisionResult> ProvisionAsync(
         CancellationToken cancellationToken = default)
     {
+        var rustHost = Path.Combine(AppContext.BaseDirectory, "engine", "piulink-stream-host.exe");
+        if (File.Exists(rustHost))
+        {
+            var existing = TryRead();
+            return existing is null
+                ? new SunshineProvisionResult(false, false, "The Windows account's PiuLink management credential is missing.")
+                : new SunshineProvisionResult(true, false, "PiuLink will use this Windows account's current management credential.", existing);
+        }
+
         var sunshinePath = ExecutableLocator.FindSunshine();
         if (sunshinePath is null)
         {
