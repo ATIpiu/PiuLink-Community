@@ -183,7 +183,7 @@ impl Drop for Worker {
         drop(child); // Reap the job, including any remaining capture or application processes.
         if !clean {
             // Use the original account even if another console user is now active.
-            if let Ok(repair) = Child::start(&self.token, "--recover-audio") {
+            if let Ok(repair) = Child::start(&self.token, "--recover-worker-state") {
                 unsafe { WaitForSingleObject(repair.process.as_raw_handle(), 4000) };
             }
         }

@@ -15,6 +15,7 @@ constexpr std::uint32_t NVDRS_DWORD_TYPE = 0;
 constexpr std::uint32_t PREFERRED_PSTATE_ID = 0x1057EB71;
 constexpr std::uint32_t PREFERRED_PSTATE_PREFER_MAX = 1;
 constexpr std::uint32_t OGL_CPL_PREFER_DXPRESENT_ID = 0x20D690F8;
+constexpr std::uint32_t OGL_CPL_PREFER_DXPRESENT_PREFER_ENABLED = 1;
 constexpr auto sunshine_application_path = L"PiuLink.Engine.exe";
 
 struct NVDRS_SETTING {
@@ -32,10 +33,16 @@ struct Undo {
   const auto &get_opengl_swapchain() const {
     return swapchain;
   }
+
+  void set_opengl_swapchain(std::uint32_t current, std::optional<std::uint32_t> original) {
+    swapchain = Swapchain {current, original};
+  }
 };
+using undo_data_t = Undo;
 
 struct Options {
   bool sunshine_high_power_mode;
+  bool opengl_vulkan_on_dxgi;
 };
 
 static Options options;
@@ -76,6 +83,11 @@ bool original_power() {
 #include "original_power.inc"
 }
 
+bool original_global(std::optional<Undo> &undo_data) {
+  NvAPI_Status status;
+#include "original_global.inc"
+}
+
 bool original_restore(const Undo &undo_data) {
   #include "original_restore.inc"
 }
@@ -91,11 +103,18 @@ int main(int argc, char **argv) {
   effective.u32CurrentValue = std::stoul(argv[4]);
   const std::string previous = argv[5];
   options.sunshine_high_power_mode = enabled;
+  options.opengl_vulkan_on_dxgi = enabled;
   Undo undo {};
   if (enabled) {
     undo.swapchain = Swapchain {1, std::nullopt};
     if (previous != "none") undo.swapchain->undo_value = std::stoul(previous);
   }
-  const bool accepted = mode == "power" ? original_power() : original_restore(undo);
+  std::optional<Undo> snapshot;
+  const bool accepted = mode == "power" ? original_power() :
+      mode == "global" ? original_global(snapshot) : original_restore(undo);
+  if (snapshot && snapshot->swapchain) {
+    const auto value = snapshot->swapchain->undo_value;
+    action += value ? ":" + std::to_string(*value) : ":none";
+  }
   std::cout << (accepted ? action : "Error") << '\n';
 }

@@ -36,6 +36,10 @@ def main():
         source, "bool driver_settings_t::check_and_modify_application_profile",
         "    NVDRS_SETTING setting = {};",
     ))
+    write("original_global.inc", body(
+        source, "bool driver_settings_t::check_and_modify_global_profile",
+        "    if (!get_nvprefs_options().opengl_vulkan_on_dxgi)"
+    ))
     write("original_restore.inc", body(
         source, "bool driver_settings_t::restore_global_profile_to_undo",
         "    const auto &swapchain_data",
@@ -46,6 +50,7 @@ def main():
     host = audit.parents[1] / "src/nvprefs"
     candidate = (audit / "candidate.rs").read_text(encoding="utf-8")
     candidate = candidate.replace("__POWER__", (host / "power.rs").as_posix())
+    candidate = candidate.replace("__GLOBAL__", (host / "global_policy.rs").as_posix())
     candidate = candidate.replace("__UNDO__", (host / "undo.rs").as_posix())
     (work / "src").mkdir()
     write("src/main.rs", candidate)
@@ -67,6 +72,11 @@ serde_json = "1"
     for enabled in ("0", "1"):
         for state, value in [("missing", 0), ("local", 1), ("local", 7), ("inherited", 1), ("inherited", 7)]:
             cases.append(["power", enabled, state, str(value), "none"])
+    for enabled in ("0", "1"):
+        for state, value in [("missing", 0), ("local", 1), ("local", 7), ("inherited", 1), ("inherited", 7)]:
+            if (enabled, state, value) == ("1", "inherited", 7):
+                continue
+            cases.append(["global", enabled, state, str(value), "none"])
     cases.extend([
         ["undo", "0", "local", "1", "none"],
         ["undo", "1", "local", "1", "none"],
@@ -90,6 +100,12 @@ serde_json = "1"
             "--json", stdout=output)
     status = json.loads(report.read_text(encoding="utf-8"))
     assert (status["passed"], status["total"], status["skipped"]) == (len(cases), len(cases), 0), report
+    inherited = ["global", "1", "inherited", "7", "none"]
+    old = run(work / "original.exe", *inherited, capture_output=True, text=True).stdout.strip()
+    new = run(work / "target/release/nvprefs-replay.exe", *inherited,
+              capture_output=True, text=True).stdout.strip()
+    assert (old, new) == ("Set:1:7", "Set:1:none"), (old, new)
+    write("inherited.json", json.dumps({"original": old, "rust": new}, indent=2))
     print(f"{len(cases)} matching pinned NVIDIA decisions at {report}")
 
 

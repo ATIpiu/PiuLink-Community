@@ -119,6 +119,7 @@ struct Host {
     gate: Option<admin::Gate>,
     upnp: Vec<upnp_worker::Worker>,
     discovery: Mutex<Option<mdns::Publisher>>,
+    nvidia_global: Mutex<Option<nvprefs::GlobalProfile>>,
 }
 
 impl Host {
@@ -352,12 +353,16 @@ impl Host {
         for upnp in &self.upnp {
             upnp.stop();
         }
-        let status = if let Err(error) = audio_route::recover_on_start() {
+        let mut status = if let Err(error) = audio_route::recover_on_start() {
             eprintln!("Audio restoration at service stop: {error}");
             1
         } else {
             0
         };
+        if let Err(error) = self.restore_nvidia_global() {
+            eprintln!("NVIDIA global profile restoration at service stop: {error:#}");
+            status = 1;
+        }
         self.sessions.diagnostics().flush(std::time::Duration::from_millis(500));
         std::process::exit(status);
     }
@@ -368,6 +373,14 @@ impl Host {
             publisher.request_stop();
         }
         publisher
+    }
+
+    fn restore_nvidia_global(&self) -> Result<()> {
+        let mut global = self.nvidia_global.lock().unwrap();
+        if let Some(mut profile) = global.take() {
+            profile.finish()?;
+        }
+        Ok(())
     }
 }
 
@@ -413,6 +426,17 @@ fn main() -> Result<()> {
     }
     if args.len() == 2 && args[1] == "--restore-nvprefs-undo" {
         return nvprefs::restore_legacy_undo();
+    }
+    if args.len() == 2 && args[1] == "--recover-worker-state" {
+        let audio = audio_route::recover_on_start();
+        let graphics = nvprefs::restore_legacy_undo();
+        if let Err(ref error) = audio {
+            eprintln!("Audio worker recovery: {error:#}");
+        }
+        if let Err(ref error) = graphics {
+            eprintln!("NVIDIA worker recovery: {error:#}");
+        }
+        return audio.and(graphics);
     }
     let stop_event = match &args[1..] {
         [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
@@ -503,11 +527,17 @@ fn main() -> Result<()> {
     let management = (gated || standalone_pin_admin)
         .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1)))
         .transpose()?;
-    if installed {
+    let nvidia_global = if installed {
         if let Err(error) = nvprefs::configure_application(catalog.nvidia_high_power) {
             eprintln!("NVIDIA application profile: {error:#}");
         }
-    }
+        nvprefs::GlobalProfile::start(catalog.nvidia_global_dxgi).unwrap_or_else(|error| {
+            eprintln!("NVIDIA global profile: {error:#}");
+            None
+        })
+    } else {
+        None
+    };
     let mut upnp = Vec::new();
     if catalog.upnp && gated {
         for result in [
@@ -539,6 +569,7 @@ fn main() -> Result<()> {
         gate: gated.then(admin::Gate::default),
         upnp,
         discovery: Mutex::new(discovery),
+        nvidia_global: Mutex::new(nvidia_global),
     });
     host.sessions.diagnostics().record(diagnostics::Event::ListenersReady);
     if let Some(management) = management {
@@ -603,5 +634,7 @@ fn main() -> Result<()> {
     for upnp in &host.upnp {
         upnp.stop();
     }
-    Ok(result?)
+    let restored = host.restore_nvidia_global();
+    result?;
+    restored
 }

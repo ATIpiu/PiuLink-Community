@@ -1,4 +1,6 @@
 mod drs;
+mod global;
+mod global_policy;
 mod power;
 mod recovery;
 mod undo;
@@ -51,6 +53,7 @@ fn configure_profile(drs: &Drs, name: &str, applications: &[&str], high_power: b
     Ok(())
 }
 
+pub(crate) use global::GlobalProfile;
 pub(crate) use recovery::restore_legacy_undo;
 
 #[cfg(test)]
@@ -59,10 +62,10 @@ mod tests {
     use anyhow::{ensure, Context};
     use drs::Setting;
 
-    struct TemporaryProfile(String);
+    pub(super) struct TemporaryProfile(pub(super) String);
 
     impl TemporaryProfile {
-        fn remove(&self) -> Result<()> {
+        pub(super) fn remove(&self) -> Result<()> {
             let drs = Drs::open()?;
             if let Some(profile) = drs.find_profile(&self.0)? {
                 drs.delete_profile(profile)?;

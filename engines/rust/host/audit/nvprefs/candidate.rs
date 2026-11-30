@@ -9,6 +9,8 @@ mod nvprefs {
 
     #[path = "__POWER__"]
     mod power;
+    #[path = "__GLOBAL__"]
+    mod global_policy;
     #[path = "__UNDO__"]
     mod undo;
 
@@ -22,6 +24,15 @@ mod nvprefs {
             }),
             _ => panic!("unexpected fixture state"),
         };
+        if args[0] == "global" {
+            return match global_policy::global_change(enabled, current) {
+                Some(record) => {
+                    let previous = record.undo_value.map_or_else(|| "none".into(), |v| v.to_string());
+                    format!("Set:{}:{previous}", record.our_value)
+                }
+                None => "Keep".into(),
+            };
+        }
         if args[0] == "power" {
             return match power::preferred_power(enabled, current) {
                 power::PowerAction::Keep => "Keep".into(),
