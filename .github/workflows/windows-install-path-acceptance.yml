@@ -1,0 +1,79 @@
+name: Windows install path acceptance
+on:
+  push:
+    branches: [qa/windows-install-folder-1130]
+permissions:
+  contents: read
+jobs:
+  setup:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qa = Join-Path $env:RUNNER_TEMP 'install-location'
+          $payload = (New-Item -ItemType Directory -Force "$qa/payload").FullName
+          $suite = "$PWD/apps/windows-suite/PiuLink.Windows.wixproj"
+          Copy-Item "$env:SystemRoot/System32/whoami.exe" "$payload/PiuLink.Host.exe"
+          Copy-Item "$env:SystemRoot/System32/whoami.exe" "$payload/PiuLink.Client.exe"
+          dotnet restore $suite -p:NuGetAudit=false
+          if ($LASTEXITCODE) { throw 'Could not restore bundle SDK' }
+          $sdk = Split-Path (dotnet msbuild $suite -nologo -getProperty:WixTargetsPath)
+          $wix = "$sdk/net472/x64/wix.exe"
+          function New-Suite([string]$version) {
+            & $wix build apps/windows-host/installers/PiuLink.Host.Setup/Package.wxs -arch x64 -d "PublishDir=$payload" -d "HostVersion=$version" -d EmbeddedEngine=0 -d ShareEnabled=0 -d MicrophoneLayoutTest=0 -d LocalMicComputer= -d PublicPreview=1 -d BundleMicrophone=0 -o "$qa/Host-$version.msi"
+            if ($LASTEXITCODE) { throw 'Host MSI build failed' }
+            & $wix build apps/windows-client/installers/PiuLink.Client.Setup/Package.wxs -arch x64 -d "PublishDir=$payload" -d "ClientVersion=$version" -o "$qa/Client-$version.msi"
+            if ($LASTEXITCODE) { throw 'Client MSI build failed' }
+            $cmake = (Get-Command cmake.exe).Source
+            dotnet build $suite -c Release -o $qa "-p:SuiteVersion=$version" "-p:HostMsi=$qa/Host-$version.msi" "-p:ClientMsi=$qa/Client-$version.msi" "-p:CMakeExe=$cmake" -p:NuGetAudit=false
+            if ($LASTEXITCODE) { throw 'Bundle build failed' }
+          }
+          function Invoke-Setup($version,$arguments,$expected = 0) {
+            $log = "$qa/$version-$([guid]::NewGuid()).log"
+            $result = Start-Process "$qa/PiuLink-Windows-$version-win-x64.exe" -ArgumentList "$arguments /quiet /norestart /log `"$log`"" -Wait -PassThru
+            if ($result.ExitCode -ne $expected) {
+              Get-Content $log -Tail 125
+              throw "Exit code $($result.ExitCode), expected $expected"
+            }
+          }
+          function Assert-Installed($version) {
+            foreach ($role in 'Host','Client') {
+              $entry = Get-ItemProperty "HKLM:/Software/ATIPiu Labs/PiuLink $role"
+              $roleRoot = Join-Path $root "PiuLink $role"
+              if ($entry.InstallLocation.TrimEnd('\') -ne $roleRoot -or !(Test-Path "$roleRoot/PiuLink.$role.exe")) {
+                throw "$role is missing from the chosen location"
+              }
+              if (Test-Path "$env:ProgramFiles/ATIPiu Labs/PiuLink $role/PiuLink.$role.exe") {
+                throw "$role was unexpectedly written to the default location"
+              }
+            }
+            $installed = Get-ItemProperty 'HKLM:/Software/Microsoft/Windows/CurrentVersion/Uninstall/*','HKLM:/Software/Wow6432Node/Microsoft/Windows/CurrentVersion/Uninstall/*' | Where-Object DisplayName -eq 'PiuLink Windows'
+            if ($installed.DisplayVersion -ne $version) { throw 'Unexpected suite version' }
+          }
+          New-Suite '0.2.197'
+          New-Suite '0.2.198'
+          $bad = Join-Path $env:TEMP 'PiuLink unsafe path'
+          Invoke-Setup '0.2.197' ('/install InstallFolder="' + $bad + '"') 1602
+          if (Test-Path $bad) { throw 'Unsafe path was created' }
+          $root = Join-Path $env:ProgramFiles 'Test PiuLink Custom Location'
+          Invoke-Setup '0.2.197' ('/install InstallFolder="' + $root + '"')
+          Assert-Installed '0.2.197'
+          Invoke-Setup '0.2.198' '/install'
+          Assert-Installed '0.2.198'
+          Remove-Item -LiteralPath "$root/PiuLink Client/PiuLink.Client.exe"
+          Invoke-Setup '0.2.198' '/repair'
+          Assert-Installed '0.2.198'
+          Invoke-Setup '0.2.198' '/uninstall'
+          foreach ($role in 'Host','Client') {
+            if ((Test-Path "$root/PiuLink $role/PiuLink.$role.exe") -or
+                (Get-ItemProperty "HKLM:/Software/ATIPiu Labs/PiuLink $role" -ErrorAction SilentlyContinue).InstallLocation) {
+              throw "$role was not removed"
+            }
+          }
+          Write-Host 'Custom install, upgrade, repair, and uninstall passed.'
