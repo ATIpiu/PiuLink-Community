@@ -51,6 +51,18 @@ public sealed class MoonlightQtCommandService
 
     public string ExecutablePath { get; }
 
+    public void OpenKeyboardMappings()
+    {
+        using var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = ExecutablePath,
+            WorkingDirectory = Path.GetDirectoryName(ExecutablePath)!,
+            UseShellExecute = false,
+            ArgumentList = { "--piulink-key-mappings" },
+        });
+        if (process is null) throw new InvalidOperationException("无法打开键盘按键映射。");
+    }
+
     public Task<MoonlightCommandResult> PairAsync(
         HostEndpoint endpoint,
         string pin,

@@ -22,6 +22,8 @@ def main():
     git_apply = ["git", "-C", source, "apply", "--ignore-space-change"]
     if subprocess.run([*git_apply, "--reverse", "--check", patch], capture_output=True).returncode:
         subprocess.run([*git_apply, patch], check=True)
+    subprocess.run([sys.executable, Path(__file__).resolve().parents[2] / "packages/client-core/key-mapping/prepare-qt.py",
+                    source], check=True)
     icon = Path(__file__).resolve().parents[2] / "assets/brand/piulink-app-icon-light.svg"
     shutil.copyfile(icon, source / "app/res/moonlight.svg")
     env = dict(os.environ, QMAKEFEATURES=str(portable), PIULINK_CORE_STAGE=str(build / "piulink-core"))

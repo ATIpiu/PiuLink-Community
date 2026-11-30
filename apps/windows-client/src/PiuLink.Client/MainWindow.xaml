@@ -471,6 +471,7 @@
   </Border>
   <WrapPanel Margin="0,8,0,10">
     <Button x:Name="ShowFirstConnectionGuide" Margin="0,4,8,4" Click="ShowGuide_Click"/>
+    <Button Content="键盘按键映射" Margin="0,4,8,4" Click="KeyboardMappings_Click"/>
     <Button Content="查看运行记录" Margin="0,4,8,4" Click="ViewLogs_Click"/>
     <Button Content="卸载与清理" Margin="0,4,8,4" Click="Cleanup_Click"/>
   </WrapPanel>

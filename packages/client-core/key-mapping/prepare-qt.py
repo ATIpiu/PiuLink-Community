@@ -1,0 +1,61 @@
+from pathlib import Path
+import argparse
+import shutil
+
+HERE = Path(__file__).resolve().parent
+
+def insert(path, anchor, contents):
+    data = path.read_bytes()
+    eol = b"\r\n" if b"\r\n" in data else b"\n"
+    anchor = anchor.encode().replace(b"\n", eol)
+    contents = contents.encode().replace(b"\n", eol)
+    if contents in data:
+        return
+    if data.count(anchor) != 1:
+        raise ValueError(f"Unexpected key mapping integration point in {path}")
+    path.write_bytes(data.replace(anchor, contents))
+
+def prepare(root):
+    app = root / "app"
+    target = app / "key-mapping"
+    target.mkdir(exist_ok=True)
+    for name in ("KeyMapping.h", "KeyCatalog.inc", "KeyMappingEditor.h", "KeyMappingEditor.cpp", "KeyMappingEditor.qml"):
+        shutil.copyfile(HERE / name, target / name)
+    (target / "editor.qrc").write_text('<RCC><qresource prefix="/piulink/key-mapping"><file>KeyMappingEditor.qml</file></qresource></RCC>\n')
+    pro = app / "app.pro"
+    insert(pro, "QT += core quick network quickcontrols2 svg", """QT += core quick network quickcontrols2 svg
+HEADERS += key-mapping/KeyMappingEditor.h
+SOURCES += key-mapping/KeyMappingEditor.cpp
+RESOURCES += key-mapping/editor.qrc""")
+    main = app / "main.cpp"
+    insert(main, "#include <QGuiApplication>", '#include <QGuiApplication>\n#include "key-mapping/KeyMappingEditor.h"')
+    insert(main, "    QGuiApplication app(argc, argv);", """    QGuiApplication app(argc, argv);
+    if (app.arguments().value(1) == QStringLiteral("--piulink-key-mappings"))
+        return plOpenKeyMappingEditor(app);""")
+    header = app / "streaming/input/input.h"
+    insert(header, "class SdlInputHandler\n", '#include "key-mapping/KeyMapping.h"\n\nclass SdlInputHandler\n')
+    insert(header, "    QSet<uint32_t> m_KeysDown;", """    QSet<uint32_t> m_KeysDown;
+    PLKeyMapping m_PiuLinkMapping{};
+    bool m_PiuLinkMappingLoaded = false;""")
+    source = app / "streaming/input/keyboard.cpp"
+    insert(source, '#include "streaming/session.h"', '#include "streaming/session.h"\n#include "key-mapping/KeyMappingEditor.h"')
+    insert(source, "    // Track the key state so we always know which keys are down", """    if (!m_PiuLinkMappingLoaded) {
+        m_PiuLinkMapping = plLoadKeyMapping();
+        m_PiuLinkMappingLoaded = true;
+    }
+    const auto mapped = pl_key_mapping_event(&m_PiuLinkMapping, uint8_t(keyCode),
+                                              event->state == SDL_PRESSED, modifiers, flags);
+    if (!mapped.send) return;
+    keyCode = short(0x8000 | mapped.key);
+    modifiers = char(mapped.modifiers);
+    flags = char(mapped.flags);
+
+    // Track the key state so we always know which keys are down""")
+    insert(source, "void SdlInputHandler::raiseAllKeys()\n{", """void SdlInputHandler::raiseAllKeys()
+{
+    pl_key_mapping_clear_keys(&m_PiuLinkMapping);""")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("source", type=Path)
+    prepare(parser.parse_args().source)

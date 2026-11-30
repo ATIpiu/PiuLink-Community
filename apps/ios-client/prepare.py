@@ -44,6 +44,7 @@ def main():
         subprocess.run([sys.executable, sources.parents[1] / "packages/client-security/prepare.py", "ios", checkout], check=True)
         apply_patch("device-access")
         apply_patch("presentation")
+        subprocess.run([sys.executable, sources / "prepare-key-mapping.py", checkout], check=True)
         for name in ("PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m", "PLDeviceAccess.h", "PLDeviceAccess.m"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         for ext in ("h", "m"):
@@ -59,7 +60,8 @@ def main():
         # Mirror the iOS target membership of the existing update helper.
         lines = [entry for line in lines for entry in
                  ([line, line.replace("PLUpdate.m", "PLDeviceAccess.m").replace("504C55504454", "504C41434353"),
-                   line.replace("PLUpdate.m", "PLAppleDeviceKey.m").replace("504C55504454", "504C41504B59")]
+                   line.replace("PLUpdate.m", "PLAppleDeviceKey.m").replace("504C55504454", "504C41504B59"),
+                   line.replace("PLUpdate.m", "PLKeyMappings.m").replace("504C55504454", "504C4B45594D")]
                   if "PLUpdate.m" in line else [line])]
         # Set the iOS build number in the editable project as well as CI.
         project_text = "".join(lines)

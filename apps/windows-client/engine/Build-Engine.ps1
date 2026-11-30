@@ -42,6 +42,8 @@ $jom = Join-Path $sourceRoot 'scripts\jom.exe'
 $portable = Join-Path $repoRoot 'engines/rust/integration/portable'
 & $Python (Join-Path $portable 'qt.py') windows $sourceRoot $buildRoot
 if ($LASTEXITCODE) { throw 'Rust client core preparation failed.' }
+& $Python (Join-Path $repoRoot 'packages/client-core/key-mapping/prepare-qt.py') $sourceRoot
+if ($LASTEXITCODE) { throw 'Qt keyboard mapping preparation failed.' }
 $nativeCommand = "set `"QMAKEFEATURES=$portable`" && set `"PIULINK_CORE_STAGE=$buildRoot/piulink-core`" && call `"$vcvars`" amd64 && cd /d `"$buildRoot`" && `"$qmake`" -r `"$qmakeProject`" && `"$jom`" -j8 release"
 & cmd.exe /d /s /c $nativeCommand
 if ($LASTEXITCODE -ne 0) { throw "PiuLink Moonlight native build failed with exit code $LASTEXITCODE." }
@@ -71,7 +73,7 @@ Copy-Item -LiteralPath $builtExe -Destination (Join-Path $deployRoot 'PiuLink-St
 Copy-Item -LiteralPath $antiHookingDll -Destination $deployRoot
 Copy-Item -Path (Join-Path $sourceRoot 'libs\windows\lib\x64\*.dll') -Destination $deployRoot
 Copy-Item -LiteralPath (Join-Path $sourceRoot 'app\SDL_GameControllerDB\gamecontrollerdb.txt') -Destination $deployRoot
-& $deployQt --dir $deployRoot --release --qmldir (Join-Path $sourceRoot 'app\gui') `
+& $deployQt --dir $deployRoot --release --qmldir (Join-Path $sourceRoot 'app') `
     --no-opengl-sw --no-sql --no-system-d3d-compiler --no-system-dxc-compiler `
     --skip-plugin-types qmltooling,generic --no-ffmpeg $builtExe
 if ($LASTEXITCODE -ne 0) { throw "Qt runtime deployment failed with exit code $LASTEXITCODE." }

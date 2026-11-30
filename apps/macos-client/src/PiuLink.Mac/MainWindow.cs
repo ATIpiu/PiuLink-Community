@@ -111,7 +111,13 @@ public sealed class MainWindow : Window
                 updateButton.IsEnabled = true;
             }
         };
-        root.Children.Add(Row(updateButton, chooseBase));
+        var keyMappingsButton = new Button { Content = "键盘按键映射" };
+        keyMappingsButton.Click += (_, _) =>
+        {
+            try { Engine().OpenKeyboardMappings(); }
+            catch (Exception error) { status.Text = error.Message; }
+        };
+        root.Children.Add(Flow(updateButton, chooseBase, keyMappingsButton));
         if (OperatingSystem.IsLinux())
         {
             var fileButton = new Button { Content = "发送文件" };

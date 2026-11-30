@@ -32,6 +32,19 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         catch (Exception ex) { UpdateMessage.Text = ex.Message; }
     }
 
+    private void KeyboardMappings_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (_qtMoonlight is null) throw new InvalidOperationException("请先安装 PiuLink 串流组件。");
+            _qtMoonlight.OpenKeyboardMappings();
+        }
+        catch (Exception error)
+        {
+            System.Windows.MessageBox.Show(this, error.Message, "键盘按键映射");
+        }
+    }
+
     private async void CheckForUpdate_Click(object sender, RoutedEventArgs e)
     {
         UpdateButton.IsEnabled = false;

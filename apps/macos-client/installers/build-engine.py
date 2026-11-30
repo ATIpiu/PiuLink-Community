@@ -65,6 +65,7 @@ def main():
     run(sys.executable, ROOT / "packages/client-security/prepare.py", "macos", source)
     run(sys.executable, CORE / "client.py", "macos", source / "moonlight-common-c/moonlight-common-c/src")
     run(sys.executable, ROOT / "packages/client-core/qt-access/prepare.py", source)
+    run(sys.executable, ROOT / "packages/client-core/key-mapping/prepare-qt.py", source)
     brand_engine(source, out / "PiuLink.iconset")
     lib = source / "PiuLinkCore"
     run(sys.executable, CORE / "apple.py", "macos", lib)
@@ -82,7 +83,7 @@ def main():
         symbols = subprocess.check_output(["xcrun", "nm", "-arch", arch, "-gU", binary], text=True)
         if not all(name in symbols.split() for name in ("_pl_video_recover", "_pl_rtsp_parse", "_pl_block_readiness", "_pl_audio_recover", "_pl_frame_stage", "_pl_nal_fragment_policy")):
             raise RuntimeError(f"Rust media symbols missing from {arch} client")
-    run("macdeployqt", app, "-qmldir=" + str(source / "app/gui"), "-appstore-compliant")
+    run("macdeployqt", app, "-qmldir=" + str(source / "app"), "-appstore-compliant")
     run("xcrun", "lipo", binary, "-verify_arch", "x86_64", "arm64")
     run("ditto", app, out / "PiuLinkStream.app")
 
