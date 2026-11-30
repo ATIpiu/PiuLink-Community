@@ -1,1 +1,3 @@
 *.patch text eol=lf
+# Keep CRLF in context for the pinned upstream Windows batch scripts.
+0019-piulink-windows-engine-name.patch -text !eol

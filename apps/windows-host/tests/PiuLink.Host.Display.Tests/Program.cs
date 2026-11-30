@@ -88,10 +88,11 @@ Require(!(fast with { State = fast.State with { Displays = [attached, attached w
     "Windows and the engine must both see exactly one live output");
 var leasedDisplay = attached with { DeviceId = Guid.NewGuid().ToString("B"), IsPrimary = false, Bounds = new(-1920, 200, 1920, 1080) };
 var extended = fast with { SupportsSessionOutput = true, State = fast.State with { Displays = [attached, leasedDisplay] } };
-Require(extended.CanCaptureExtendedOutput(leasedDisplay, false) &&
-    !extended.CanCaptureExtendedOutput(leasedDisplay, true) && !extended.CanCaptureExtendedOutput(detached, false) &&
-    !(extended with { SupportsSessionOutput = false }).CanCaptureExtendedOutput(leasedDisplay, false) &&
-    !(extended with { ActiveStreams = 1 }).CanCaptureExtendedOutput(leasedDisplay, false),
+Require(extended.CanCaptureExtendedOutput(leasedDisplay, false, 2) &&
+    !extended.CanCaptureExtendedOutput(leasedDisplay, false, 1) &&
+    !extended.CanCaptureExtendedOutput(leasedDisplay, true, 2) && !extended.CanCaptureExtendedOutput(detached, false, 2) &&
+    !(extended with { SupportsSessionOutput = false }).CanCaptureExtendedOutput(leasedDisplay, false, 2) &&
+    !(extended with { ActiveStreams = 1 }).CanCaptureExtendedOutput(leasedDisplay, false, 2),
     "Per-session extended capture requires engine support, an idle stream and a connected physical target");
 var decodedScale = DisplayTopologyService.DecodeDisplayScale(-2, -1, 5);
 Require(decodedScale.RecommendedPercent == 150 && decodedScale.CurrentPercent == 125 &&

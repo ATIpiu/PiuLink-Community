@@ -24,7 +24,10 @@ int main() {
   switch_to("missing", false);
   assert(route.target() == "secondary");
   switch_to("primary", true);
-  assert(route.select("primary"));
+  for (int renewal = 0; renewal < 118; ++renewal) {
+    assert(route.select("primary"));
+    assert(route.target() == "primary" && !route.pending);
+  }
 
   auto &size = route.resolution;
   int w = 1920, h = 1080, fps = 60, exact = 5994;

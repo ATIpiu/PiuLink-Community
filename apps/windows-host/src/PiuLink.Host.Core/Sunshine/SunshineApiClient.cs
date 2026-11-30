@@ -23,8 +23,8 @@ public sealed record SunshineDisplayPreparation(SunshineDisplayState State, int 
 {
     public bool SupportsSessionOutput { get; init; }
 
-    public bool CanCaptureExtendedOutput(SunshineDisplay? target, bool exclusive) =>
-        SupportsSessionOutput && !exclusive && ActiveStreams == 0 && CurrentApplicationId >= 0 &&
+    public bool CanCaptureExtendedOutput(SunshineDisplay? target, bool exclusive, int activeSourceCount) =>
+        SupportsSessionOutput && !exclusive && activeSourceCount > 1 && ActiveStreams == 0 && CurrentApplicationId >= 0 &&
         target is { IsVirtual: false, Width: > 0, Height: > 0, Bounds: not null } &&
         Guid.TryParse(target.DeviceId, out _) && State.Displays.Contains(target);
 

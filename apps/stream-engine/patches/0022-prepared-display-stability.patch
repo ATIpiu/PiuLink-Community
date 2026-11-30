@@ -1,0 +1,71 @@
+--- a/src/display_device.h
++++ b/src/display_device.h
+@@ -98,6 +98,9 @@
+    */
+   void revert_configuration();
+ 
++  // The authenticated companion owns the topology during a prepared session.
++  void stop_configuration_retries();
++
+   /**
+    * @brief Reset the persistence and currently held initial display state.
+    *
+--- a/src/display_device.cpp
++++ b/src/display_device.cpp
+@@ -795,6 +795,11 @@
+     revert_configuration_unlocked(revert_option_e::try_indefinitely_with_delay);
+   }
+ 
++  void stop_configuration_retries() {
++    std::lock_guard lock {DD_DATA.mutex};
++    if (DD_DATA.sm_instance) DD_DATA.sm_instance->stop();
++  }
++
+   bool reset_persistence() {
+     std::lock_guard lock {DD_DATA.mutex};
+     if (!DD_DATA.sm_instance) {
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -887,11 +887,11 @@
+   static std::weak_ptr<video::live_capture_t> active_capture;
+   static std::chrono::steady_clock::time_point display_lease_expires;
+ 
+-  static void persist_display_lease() {
++  static void persist_display_lease(const std::string &output = display_lease_output) {
+     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(display_lease_expires - std::chrono::steady_clock::now()).count();
+     const auto expires = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count() + remaining;
+     const nlohmann::json entry {{"id", display_lease_id}, {"owner", display_lease_owner}, {"mode", display_lease_mode},
+-      {"ready", display_lease_ready}, {"output", display_lease_output}, {"expires", expires}};
++      {"ready", display_lease_ready}, {"output", output}, {"expires", expires}};
+     const std::filesystem::path path {config::nvhttp.file_state + ".display-lease"};
+     const std::filesystem::path temporary {path.string() + ".tmp"};
+     if (file_handler::write_file(temporary.string().c_str(), entry.dump()) != 0)
+@@ -953,8 +953,10 @@
+     std::lock_guard lock {display_lease_mutex};
+     if (active_capture.lock() != capture || !display_lease_ready || id != display_lease_id ||
+         owner != display_lease_owner || rtsp_stream::session_count() != 1) return false;
+-    display_lease_output = output;
+-    persist_display_lease();
++    if (display_lease_output != output) {
++      persist_display_lease(output);
++      display_lease_output = output;
++    }
+     return true;
+   }
+ 
+@@ -1090,6 +1092,7 @@
+     );
+     tree.put("root.gamesession", 1);
+ 
++    if (piulink_prepared) display_device::stop_configuration_retries();
+     rtsp_stream::launch_session_raise(launch_session);
+ 
+     // Stream was started successfully, we will revert the config when the app or session terminates
+@@ -1196,6 +1199,7 @@
+     );
+     tree.put("root.resume", 1);
+ 
++    if (piulink_prepared) display_device::stop_configuration_retries();
+     rtsp_stream::launch_session_raise(launch_session);
+   }
+ 

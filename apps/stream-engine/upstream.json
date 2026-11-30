@@ -2,7 +2,7 @@
   "repository": "https://github.com/LizardByte/Sunshine.git",
   "tag": "v2026.516.143833",
   "commit": "14ffa6fdaa53f7b51512be2b3d24f3939695403c",
-  "engineVersion": "2026.516.143833-piulink.20",
+  "engineVersion": "2026.516.143833-piulink.22",
   "protocolVersion": 2,
   "releaseReady": false,
   "patches": [
@@ -23,7 +23,8 @@
     "patches/0017-live-stream-framerate.patch",
     "patches/0018-retain-live-bitrate-on-encoder-rebuild.patch",
     "patches/0019-piulink-windows-engine-name.patch",
-    "patches/0021-device-access-launch-gate.patch"
+    "patches/0021-device-access-launch-gate.patch",
+    "patches/0022-prepared-display-stability.patch"
   ],
   "dependencyPatches": [
     {
