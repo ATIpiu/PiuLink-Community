@@ -23,6 +23,7 @@ def prepare(platform, source, build):
     stage.mkdir(parents=True, exist_ok=True)
     if platform == "windows":
         shutil.copyfile(HERE / "piulink_client_pacer.h", stage / "piulink_client_pacer.h")
+        shutil.copyfile(HERE / "piulink_client_decoder.h", stage / "piulink_client_decoder.h")
     src = stage / "src"
     shutil.copytree(common / "src", src, dirs_exist_ok=True)
     integrate(src, platform)

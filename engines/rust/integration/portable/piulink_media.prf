@@ -21,6 +21,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         rustlib = $$PIULINK_STAGE/target/release/piulink_stream_core.lib
         INCLUDEPATH += "$$PIULINK_STAGE"
         QMAKE_LFLAGS += /EXPORT:pl_client_pacer_vsync_target /EXPORT:pl_client_pacer_render_target
+        QMAKE_LFLAGS += /EXPORT:pl_client_decoder_observe /EXPORT:pl_client_decoder_decoded
         LIBS += "$$rustlib" ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib
     } else {
         rustlib = $$PIULINK_STAGE/target/release/libpiulink_stream_core.a
