@@ -11,6 +11,7 @@ fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
     }
     let mut command: Option<&[u8]> = None;
     let mut value: Option<i64> = None;
+    let mut has_protocol_version = false;
     loop {
         p.ws();
         if p.take(b'}') {
@@ -34,6 +35,11 @@ fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
             }
             let Some(v) = p.integer() else { return (0, 0) };
             value = Some(v);
+        } else if key == b"protocolVersion" {
+            if has_protocol_version || p.integer() != Some(1) {
+                return (0, 0);
+            }
+            has_protocol_version = true;
         } else {
             return (0, 0);
         }
@@ -160,6 +166,18 @@ mod tests {
     }
 
     #[test]
+    fn accepts_version_one_commands_from_the_wpf_pipe() {
+        assert_eq!(
+            parse_command(br#"{"protocolVersion":1,"command":"setBitrateKbps","value":45000}"#, 45_000),
+            (1, 45_000)
+        );
+        assert_eq!(
+            parse_command(br#"{"value":0,"protocolVersion":1,"command":"setContentAdaptive"}"#, 45_000),
+            (2, 0)
+        );
+    }
+
+    #[test]
     fn rejects_malformed_ambiguous_and_out_of_range_commands() {
         for line in [
             &br#"{"command":"setBitrateKbps","value":499}"#[..],
@@ -168,6 +186,9 @@ mod tests {
             &br#"{"command":"setBitrateKbps","value":1000,"extra":true}"#[..],
             &br#"{"command":"setBitrateKbps","value":"1000"}"#[..],
             &br#"{"command":"setBitrateKbps","value":1000,"value":2000}"#[..],
+            &br#"{"protocolVersion":2,"command":"setBitrateKbps","value":1000}"#[..],
+            &br#"{"protocolVersion":1,"protocolVersion":1,"command":"setBitrateKbps","value":1000}"#[..],
+            &br#"{"protocolVersion":"1","command":"setBitrateKbps","value":1000}"#[..],
             &b"not-json"[..],
         ] {
             assert_eq!(parse_command(line, 30_000), (0, 0), "{line:?}");

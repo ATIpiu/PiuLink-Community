@@ -71,13 +71,14 @@ public sealed record PiuLinkEngineTelemetry(
     bool ContentAdaptiveRequested, bool ContentAdaptiveConfirmed, string ContentAdaptiveState,
     double FramesPerSecond, double NetworkDroppedPercent, double JitterDroppedPercent,
     int RoundTripTimeMs, int RoundTripVarianceMs, double DecodeTimeMs, double RenderTimeMs,
-    string? Error = null)
+    string? Error = null, int? HistoricalReceivedKbps = null)
 {
     public void Validate()
     {
         if (ProtocolVersion != PiuLinkEngineProtocol.CurrentVersion)
             throw new InvalidDataException($"Unsupported PiuLink engine protocol version: {ProtocolVersion}.");
-        if (Sequence < 0 || NegotiatedCeilingKbps < 0 || AutoTargetKbps < 0 || EngineTargetKbps < 0 || ReceivedMbps < 0)
+        if (Sequence < 0 || NegotiatedCeilingKbps < 0 || AutoTargetKbps < 0 || EngineTargetKbps < 0 ||
+            ReceivedMbps < 0 || HistoricalReceivedKbps is < 0)
             throw new InvalidDataException("Engine telemetry contains a negative counter or bitrate.");
         if (FramesPerSecond < 0 || NetworkDroppedPercent is < 0 or > 100 || JitterDroppedPercent is < 0 or > 100)
             throw new InvalidDataException("Engine telemetry contains an invalid frame or loss value.");

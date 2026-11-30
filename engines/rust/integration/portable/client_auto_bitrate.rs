@@ -8,8 +8,61 @@ const PRESSURE_WINDOWS: usize = 3;
 const DOWNGRADE_COOLDOWN_MS: u64 = 5_000;
 const COMMAND_CONFIRMATION_MS: u64 = 8_000;
 const RECOVERY_WINDOWS: u32 = 15;
+const HIGH_RTT_MS: u32 = 200;
+const HIGH_RTT_RECOVERY_WINDOWS: u32 = 18;
+const PROBE_FAILURE_MS: u64 = 15_000;
+const PROBE_BACKOFF_WINDOWS: u32 = 10;
+const MAX_PROBE_BACKOFF_WINDOWS: u32 = 40;
 const MAX_SAMPLE_GAP_MS: u64 = 2_500;
 const QUEUE_DELAY_WINDOWS: u32 = 3;
+const THROUGHPUT_WINDOW_MS: u64 = 60_000;
+
+#[derive(Default)]
+pub struct ThroughputHistory {
+    samples: VecDeque<(u64, u32)>,
+}
+
+impl ThroughputHistory {
+    fn observe(&mut self, now_ms: u64, received_kbps: u32) -> u32 {
+        while self
+            .samples
+            .front()
+            .is_some_and(|&(time, _)| now_ms.wrapping_sub(time) >= THROUGHPUT_WINDOW_MS)
+        {
+            self.samples.pop_front();
+        }
+        if received_kbps > 0 {
+            self.samples.push_back((now_ms, received_kbps));
+        }
+        if self.samples.is_empty() {
+            return 0;
+        }
+        let mut rates: Vec<_> = self.samples.iter().map(|&(_, rate)| rate).collect();
+        let quartile = (rates.len() - 1) / 4;
+        *rates.select_nth_unstable(quartile).1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_throughput_new() -> *mut ThroughputHistory {
+    Box::into_raw(Box::new(ThroughputHistory::default()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_throughput_free(state: *mut ThroughputHistory) {
+    if !state.is_null() {
+        drop(Box::from_raw(state));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_throughput_observe(
+    state: *mut ThroughputHistory,
+    now_ms: u64,
+    received_kbps: u32,
+) -> u32 {
+    state.as_mut().map_or(0, |history| history.observe(now_ms, received_kbps))
+}
 
 #[derive(Debug, Default)]
 struct QueueDelay {
@@ -79,6 +132,8 @@ pub struct AutoBitrate {
     healthy: u32,
     last_sample_ms: Option<u64>,
     last_change_ms: Option<u64>,
+    last_probe_ms: Option<u64>,
+    recovery_backoff: u32,
 }
 
 impl AutoBitrate {
@@ -103,6 +158,8 @@ impl AutoBitrate {
             healthy: 0,
             last_sample_ms: None,
             last_change_ms: None,
+            last_probe_ms: None,
+            recovery_backoff: 0,
         })
     }
 
@@ -162,6 +219,12 @@ impl AutoBitrate {
             if waiting && now_ms.saturating_sub(sent_ms) < COMMAND_CONFIRMATION_MS {
                 return 0;
             }
+            if requested > self.target && acknowledged > self.target {
+                if self.last_probe_ms.is_some() {
+                    self.recovery_backoff = self.recovery_backoff.saturating_sub(PROBE_BACKOFF_WINDOWS);
+                }
+                self.last_probe_ms = Some(now_ms);
+            }
             // A changed acknowledgement is authoritative even when the encoder
             // chose a different rate. A stale one must not freeze the policy.
             self.pending = None;
@@ -198,9 +261,13 @@ impl AutoBitrate {
 
         if emergency || queue_cut || self.pressure.iter().filter(|&&value| value).count() >= 2 {
             self.healthy = 0;
+            let failed_probe = self
+                .last_probe_ms
+                .is_some_and(|probe| now_ms - probe < PROBE_FAILURE_MS);
             if self
                 .last_change_ms
                 .is_some_and(|last| now_ms.saturating_sub(last) < DOWNGRADE_COOLDOWN_MS)
+                && !(emergency && failed_probe)
             {
                 return 0;
             }
@@ -213,6 +280,11 @@ impl AutoBitrate {
                 (acknowledged * 3 / 4).max(floor.min(acknowledged))
             };
             if next < acknowledged {
+                if failed_probe {
+                    self.recovery_backoff = (self.recovery_backoff + PROBE_BACKOFF_WINDOWS)
+                        .min(MAX_PROBE_BACKOFF_WINDOWS);
+                }
+                self.last_probe_ms = None;
                 if delayed {
                     self.queue_delay.rate_reduced = true;
                 }
@@ -227,8 +299,13 @@ impl AutoBitrate {
         } else {
             self.healthy = 0;
         }
+        let recovery_windows = if rtt_ms >= HIGH_RTT_MS {
+            HIGH_RTT_RECOVERY_WINDOWS
+        } else {
+            RECOVERY_WINDOWS
+        };
         if self.target < self.ceiling
-            && self.healthy >= RECOVERY_WINDOWS
+            && self.healthy >= recovery_windows + self.recovery_backoff
             && self
                 .last_change_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= DOWNGRADE_COOLDOWN_MS)
@@ -377,6 +454,47 @@ mod tests {
             12000
         );
         assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 1, 0, 499), 0);
+    }
+
+    #[test]
+    fn throughput_expires_on_the_sixty_second_boundary_and_ignores_empty_windows() {
+        let mut history = ThroughputHistory::default();
+        assert_eq!(history.observe(0, 2_000), 2_000);
+        assert_eq!(history.observe(1000, 10_000), 2_000);
+        assert_eq!(history.observe(2000, 8_000), 2_000);
+        assert_eq!(history.observe(3000, 3_000), 2_000);
+        assert_eq!(history.observe(4000, 6_000), 3_000);
+        assert_eq!(history.observe(59999, 0), 3_000);
+        assert_eq!(history.observe(60000, 0), 3_000);
+        assert_eq!(history.observe(63000, 0), 6_000);
+        assert_eq!(history.observe(64000, 0), 0);
+    }
+
+    #[test]
+    fn collapse_after_confirmed_probe_cuts_immediately_and_delays_another_increase() {
+        let mut state = AutoBitrate::new(10_000, 45_000, 60).unwrap();
+        for second in 0..RECOVERY_WINDOWS - 1 {
+            assert_eq!(sample(&mut state, u64::from(second) * 1000, 10_000, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
+        }
+        assert_eq!(sample(&mut state, 14_000, 10_000, 60.0, 0.0, 0.0, 2.0, 2.0), 11_000);
+        assert_eq!(sample(&mut state, 15_000, 11_000, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 16_000, 11_000, 1.2, 0.0, 0.0, 2.0, 2.0), 5_000);
+
+        let clean_windows = RECOVERY_WINDOWS + PROBE_BACKOFF_WINDOWS;
+        for second in 0..clean_windows - 1 {
+            assert_eq!(sample(&mut state, 17_000 + u64::from(second) * 1000, 5_000, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
+        }
+        let next_probe = 17_000 + u64::from(clean_windows - 1) * 1000;
+        assert_eq!(sample(&mut state, next_probe, 5_000, 60.0, 0.0, 0.0, 2.0, 2.0), 5_500);
+    }
+
+    #[test]
+    fn paths_at_two_hundred_ms_rtt_require_eighteen_clean_samples() {
+        let mut state = AutoBitrate::new(10_000, 45_000, 60).unwrap();
+        for second in 0..HIGH_RTT_RECOVERY_WINDOWS {
+            let target = state.observe(u64::from(second) * 1000, 10_000, 10_000, 60.0, 0.0, 0.0, 2.0, 2.0, HIGH_RTT_MS);
+            assert_eq!(target, if second + 1 == HIGH_RTT_RECOVERY_WINDOWS { 11_000 } else { 0 });
+        }
     }
 
     #[test]

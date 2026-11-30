@@ -27,6 +27,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_pacer_vsync_target /EXPORT:pl_client_pacer_render_target
         QMAKE_LFLAGS += /EXPORT:pl_client_auto_bitrate_startup /EXPORT:pl_client_auto_bitrate_new
         QMAKE_LFLAGS += /EXPORT:pl_client_auto_bitrate_observe /EXPORT:pl_client_auto_bitrate_free
+        QMAKE_LFLAGS += /EXPORT:pl_client_throughput_new /EXPORT:pl_client_throughput_observe /EXPORT:pl_client_throughput_free
         QMAKE_LFLAGS += /EXPORT:pl_client_decoder_observe /EXPORT:pl_client_decoder_decoded
         QMAKE_LFLAGS += /EXPORT:pl_client_video_reconstruct_plan
         QMAKE_LFLAGS += /EXPORT:pl_client_video_transition /EXPORT:pl_client_video_should_report_gap

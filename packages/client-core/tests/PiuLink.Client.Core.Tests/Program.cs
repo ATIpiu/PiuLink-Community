@@ -479,6 +479,12 @@ static Task PiuLinkEngineTelemetry()
     True(telemetry.ContentAdaptiveConfirmed);
     Equal("static-reduced", telemetry.ContentAdaptiveState);
     True(Math.Abs(telemetry.ReceivedMbps - 23.8) < 0.001);
+    Equal<int?>(null, telemetry.HistoricalReceivedKbps);
+    var withHistory = json.Replace("\"receivedMbps\":23.8", "\"receivedMbps\":23.8,\"historicalReceivedKbps\":18000",
+        StringComparison.Ordinal);
+    Equal<int?>(18000, PiuLinkEngineProtocol.ParseTelemetry(withHistory).HistoricalReceivedKbps);
+    Throws<InvalidDataException>(() => PiuLinkEngineProtocol.ParseTelemetry(
+        withHistory.Replace("\"historicalReceivedKbps\":18000", "\"historicalReceivedKbps\":-1", StringComparison.Ordinal)));
     Throws<InvalidDataException>(() => PiuLinkEngineProtocol.ParseTelemetry(
         json.Replace("\"protocolVersion\":1", "\"protocolVersion\":2", StringComparison.Ordinal)));
     return Task.CompletedTask;

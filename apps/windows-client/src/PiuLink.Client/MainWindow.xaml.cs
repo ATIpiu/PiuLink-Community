@@ -870,7 +870,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
     private async Task ReadEngineTelemetryAsync(PiuLinkEngineChannel channel, StreamProfile profile, CancellationToken token)
     {
-        var throughput = new VideoThroughputHistory();
+        VideoThroughputHistory? legacyThroughput = null;
         var nextDiagnosticLog = DateTimeOffset.MinValue;
         try
         {
@@ -880,13 +880,18 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             await foreach (var sample in channel.ReadTelemetryAsync(token))
             {
                 _lastEngineTelemetry = sample;
-                throughput.Observe(sample, Environment.TickCount64);
+                if (sample.HistoricalReceivedKbps is not int historicalKbps)
+                {
+                    legacyThroughput ??= new VideoThroughputHistory();
+                    legacyThroughput.Observe(sample, Environment.TickCount64);
+                    historicalKbps = legacyThroughput.HistoricalThroughputKbps;
+                }
                 var target = sample.AutoTargetKbps > 0 ? sample.AutoTargetKbps : profile.BitrateKbps;
                 if (DateTimeOffset.UtcNow >= nextDiagnosticLog)
                 {
                     await ClientLog.WriteAsync(
                         $"Qt telemetry: fps={sample.FramesPerSecond:F1}; recvMbps={sample.ReceivedMbps:F1}; " +
-                        $"rxP25_60sKbps={throughput.HistoricalThroughputKbps}; " +
+                        $"rxP25_60sKbps={historicalKbps}; " +
                         $"targetKbps={target}; engineKbps={sample.EngineTargetKbps}; " +
                         $"networkDrop={sample.NetworkDroppedPercent:F2}%; jitterDrop={sample.JitterDroppedPercent:F2}%; " +
                         $"rtt={sample.RoundTripTimeMs}±{sample.RoundTripVarianceMs}ms; " +
@@ -897,7 +902,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 await Dispatcher.InvokeAsync(() =>
                 {
                     PerformanceText.Text =
-                        $"视频实收 {sample.ReceivedMbps:F1} Mbps  ·  60秒实收低位 {throughput.HistoricalThroughputKbps / 1000.0:F1} Mbps  ·  {(profile.AutoBitrate ? "自动目标" : "手动目标")} {target / 1000.0:F1} Mbps\n" +
+                        $"视频实收 {sample.ReceivedMbps:F1} Mbps  ·  60秒实收低位 {historicalKbps / 1000.0:F1} Mbps  ·  {(profile.AutoBitrate ? "自动目标" : "手动目标")} {target / 1000.0:F1} Mbps\n" +
                         $"Host 目标 {sample.EngineTargetKbps / 1000.0:F1} Mbps  ·  技术上限 {sample.NegotiatedCeilingKbps / 1000.0:F1} Mbps  ·  {sample.FramesPerSecond:F1} FPS  ·  {sample.Codec}\n" +
                         $"丢帧 {sample.NetworkDroppedPercent:F2}%  ·  抖动 {sample.JitterDroppedPercent:F2}%  ·  RTT {sample.RoundTripTimeMs}±{sample.RoundTripVarianceMs} ms\n" +
                         $"解码 {sample.DecodeTimeMs:F2} ms  ·  渲染 {sample.RenderTimeMs:F2} ms  ·  内容自适应 {AdaptiveLabel(sample)}";

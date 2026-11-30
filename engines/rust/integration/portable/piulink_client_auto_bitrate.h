@@ -8,6 +8,12 @@ extern "C" {
 #endif
 
 typedef struct PlClientAutoBitrate PlClientAutoBitrate;
+typedef struct PlClientThroughputHistory PlClientThroughputHistory;
+
+PlClientThroughputHistory *pl_client_throughput_new(void);
+void pl_client_throughput_free(PlClientThroughputHistory *state);
+uint32_t pl_client_throughput_observe(PlClientThroughputHistory *state,
+                                      uint64_t nowMs, uint32_t receivedKbps);
 
 // route: 0 unknown/remote, 1 LAN, 2 managed overlay.
 // preference: 0 balanced, 1 stable, 2 quality.

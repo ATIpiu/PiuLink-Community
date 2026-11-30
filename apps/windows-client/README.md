@@ -257,6 +257,30 @@ original-pairing Release loopback streams rendered HEVC at 60.9 and
 encoder adjustment on the Host. The secure Host rejected requests without
 display preparation and returned to idle after each trial.
 
+The .53 receiver moves the Qt stream's 60-second delivered-video history
+from C++ to Rust. RustAnything matched all eight original Windows traces
+(299 samples), and seven monotonic traces also matched the Android Java
+implementation. Rust keeps the existing lower-quartile calculation and
+starts a fresh history for each stream. The WPF overlay reads the Rust
+result from the engine telemetry, with a local history for older engines.
+
+The Windows adaptive bitrate policy now uses Android's backoff after a
+failed increase and its longer recovery window at 200 ms RTT or above.
+If rendering stalls after the Host confirms an increase, the client can
+request a reduction immediately. A failed increase adds ten clean windows
+before the next probe, up to forty extra windows. On a healthy low-latency
+path the first probe still follows fifteen clean windows. The Rust tests
+covered a 45 Mbps ceiling, a 10 Mbps startup budget, and a collapse to 1.2 FPS
+after a confirmed increase.
+
+Three paired 1440p60 HEVC loopback trials rendered at 60.5 FPS with a 45 Mbps
+automatic ceiling and at 60.1 and 60.0 FPS with 10 and 45 Mbps manual targets.
+The automatic session requested a 10 Mbps RTSP budget and the Host confirmed
+6.008 Mbps after accounting for audio and FEC. All 46 telemetry samples matched
+the Rust throughput history. The Rust parser accepts the version 1 commands
+sent by WPF, and the Host confirmed both manual rates and all three
+content-adaptive-off commands. These trials used the local Windows receiver.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
