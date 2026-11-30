@@ -37,6 +37,7 @@ import com.limelight.piulink.StreamViewport;
 import com.limelight.piulink.StreamLayout;
 import com.limelight.piulink.NetworkPathClassifier;
 import com.limelight.piulink.P2pReconnectPolicy;
+import com.limelight.computers.DirectInviteTunnel;
 import com.limelight.piulink.ShortcutRailConfiguration;
 import com.limelight.piulink.ShortcutChord;
 import com.limelight.ui.GameGestures;
@@ -263,6 +264,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private final Handler autoBitrateHandler = new Handler(Looper.getMainLooper());
     private final Handler reconnectHandler = new Handler(Looper.getMainLooper());
+    private DirectInviteTunnel.Recovery inviteRecovery;
+    private Thread inviteRecoveryWorker;
     private static final String EXTRA_P2P_RECONNECT_ATTEMPT = "PiuLinkP2pReconnectAttempt";
     private static final long P2P_RECONNECT_DELAY_MS = 1200;
     private static final long P2P_RECONNECT_RESET_MS = 30_000;
@@ -587,6 +590,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         int appId = Game.this.getIntent().getIntExtra(EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID);
         String uniqueId = Game.this.getIntent().getStringExtra(EXTRA_UNIQUEID);
         String pcUuid = Game.this.getIntent().getStringExtra(EXTRA_PC_UUID);
+        inviteRecovery = DirectInviteTunnel.captureRecovery(host, pcUuid);
         boolean appSupportsHdr = Game.this.getIntent().getBooleanExtra(EXTRA_APP_HDR, false);
         byte[] derCertData = Game.this.getIntent().getByteArrayExtra(EXTRA_SERVER_CERT);
 
@@ -1440,6 +1444,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         autoBitrateHandler.removeCallbacks(restoreInviteBitrate);
         autoBitrateHandler.removeCallbacks(contentAdaptiveControlRetry);
         reconnectHandler.removeCallbacksAndMessages(null);
+        if (inviteRecoveryWorker != null) inviteRecoveryWorker.interrupt();
 
         if (keyboardLayoutRoot != null && keyboardLayoutListener != null) {
             keyboardLayoutRoot.getViewTreeObserver()
@@ -1556,6 +1561,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         dismissTvReconnect();
         displayedFailureDialog = true;
         reconnectHandler.removeCallbacksAndMessages(null);
+        if (inviteRecoveryWorker != null) {
+            inviteRecoveryWorker.interrupt();
+            inviteRecoveryWorker = null;
+        }
         autoBitrateHandler.removeCallbacks(autoBitrateStableSample);
 
         if (KeyInterceptorService.instance != null) {
@@ -3458,7 +3467,57 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void prepareReplacementStream(int attempt) {
-        if (streamPageStopped || isFinishing() || isDestroyed()) return;
+        if (leavingStream || streamPageStopped || isFinishing() || isDestroyed()) return;
+        if (inviteRecovery == null) {
+            prepareReplacementDisplay(attempt);
+        } else {
+            recoverInviteStream(attempt, SystemClock.elapsedRealtime());
+        }
+    }
+
+    private void recoverInviteStream(int attempt, long started) {
+        if (leavingStream || streamPageStopped || isFinishing() || isDestroyed() || inviteRecoveryWorker != null) return;
+        boolean online = DirectInviteTunnel.recoveryNetworkReady(this);
+        switch (P2pReconnectPolicy.tvNetworkStep(online, SystemClock.elapsedRealtime() - started)) {
+            case WAIT:
+                reconnectHandler.postDelayed(() -> recoverInviteStream(attempt, started), 500);
+                return;
+            case OFFER_RETRY:
+                offerInviteRecoveryRetry(attempt);
+                return;
+            case CONNECT:
+                break;
+        }
+        inviteRecoveryWorker = new Thread(() -> {
+            final Thread worker = Thread.currentThread();
+            boolean ready = false;
+            try {
+                inviteRecovery.reconnect(getApplicationContext(), serverCert);
+                ready = true;
+            } catch (InterruptedException cancelled) {
+                worker.interrupt();
+            } catch (java.io.IOException failure) {
+                LimeLog.warning("PiuLink stream tunnel recovery failed: " + failure.getClass().getSimpleName());
+            }
+            final boolean recovered = ready;
+            runOnUiThread(() -> {
+                if (inviteRecoveryWorker != worker) return;
+                inviteRecoveryWorker = null;
+                if (worker.isInterrupted() || leavingStream || streamPageStopped || isFinishing() || isDestroyed()) return;
+                if (recovered) prepareReplacementDisplay(attempt);
+                else offerInviteRecoveryRetry(attempt);
+            });
+        }, "PiuLink stream tunnel recovery");
+        inviteRecoveryWorker.start();
+    }
+
+    private void offerInviteRecoveryRetry(int attempt) {
+        com.limelight.utils.ReminderPreferences.retryNotice(this, R.string.monitor_unavailable,
+                R.string.conn_terminated_title, getString(R.string.p2p_recovery_failed), R.string.screen_retry_connection,
+                () -> prepareReplacementStream(attempt), this::cancelTvReconnect);
+    }
+
+    private void prepareReplacementDisplay(int attempt) {
         com.limelight.piulink.MonitorSelection.connectDefault(this, getIntent().getStringExtra(EXTRA_PC_UUID),
                 getIntent().getStringExtra(EXTRA_HOST), getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false),
                 (index, w, h, fps, id) -> replacePreparedStream(attempt, w, h, fps, id));

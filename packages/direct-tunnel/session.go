@@ -58,6 +58,10 @@ type authMessage struct {
 }
 
 func Start(ctx context.Context, cfg Config) (*Session, error) {
+	return startWithRendezvous(ctx, cfg, rendezvous)
+}
+
+func startWithRendezvous(ctx context.Context, cfg Config, discover func(context.Context, Config, *ephemeralCertificate) (*rendezvousResult, error)) (*Session, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -75,7 +79,7 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 			return nil, fmt.Errorf("create tunnel certificate: %w", err)
 		}
 	}
-	rendezvousPath, err := rendezvous(startupCtx, cfg, cert)
+	rendezvousPath, err := discover(startupCtx, cfg, cert)
 	if err != nil {
 		return nil, err
 	}

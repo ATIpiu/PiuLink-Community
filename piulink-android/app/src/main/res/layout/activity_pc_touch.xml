@@ -45,6 +45,7 @@
                 android:tint="@color/home_ink"
                 android:contentDescription="@string/home_add_computer" />
         </LinearLayout>
+        <include layout="@layout/view_announcements" />
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="match_parent">

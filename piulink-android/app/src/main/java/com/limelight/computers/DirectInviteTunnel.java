@@ -3,6 +3,7 @@ package com.limelight.computers;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.LinkProperties;
 import android.os.ParcelFileDescriptor;
 import com.limelight.utils.NetHelper;
@@ -86,6 +87,57 @@ public final class DirectInviteTunnel {
 
     private static final ConcurrentHashMap<String, Path> sessions = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Path> preferredPaths = new ConcurrentHashMap<>();
+
+    public static boolean recoveryNetworkReady(Context context) {
+        ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+        if (manager == null) return false;
+        Network active = manager.getActiveNetwork();
+        if (active == null) return false;
+        NetworkCapabilities capabilities = manager.getNetworkCapabilities(active);
+        if (capabilities == null) return false;
+        if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true;
+
+        // A VPN can remain the default while Wi-Fi or cellular reconnects underneath it.
+        for (Network network : manager.getAllNetworks()) {
+            NetworkCapabilities underlying = manager.getNetworkCapabilities(network);
+            if (underlying != null && underlying.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    && underlying.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return true;
+        }
+        return false;
+    }
+
+    public static final class Recovery {
+        private final String inviteKey;
+        private final Path failedPath;
+
+        private Recovery(String inviteKey, Path failedPath) {
+            this.inviteKey = inviteKey;
+            this.failedPath = failedPath;
+        }
+
+        public void reconnect(Context context, X509Certificate pinned) throws IOException, InterruptedException {
+            String link = ConnectionHistory.lastAcceptedInvite(context, failedPath.hostId);
+            if (pinned == null || HostInvite.parseUri(link) == null) {
+                throw new IOException("No paired invitation available for stream recovery");
+            }
+            HostInvite invite = HostInvite.parse(link);
+            if (!inviteKey.equals(pathKey(invite))) {
+                throw new IOException("The invitation changed during the stream");
+            }
+            connect(context, invite, pinned, failedPath);
+        }
+    }
+
+    public static Recovery captureRecovery(String address, String hostId) {
+        if (address == null || !address.startsWith("127.") || hostId == null) return null;
+        for (java.util.Map.Entry<String, Path> entry : sessions.entrySet()) {
+            Path path = entry.getValue();
+            if (address.equals(path.address.address) && hostId.equalsIgnoreCase(path.hostId)) {
+                return new Recovery(entry.getKey(), path);
+            }
+        }
+        return null;
+    }
 
     static AddressTuple preferred(Context ctx, String uuid) {
         Path path = uuid == null ? null : preferredPaths.get(uuid.toLowerCase(java.util.Locale.ROOT));

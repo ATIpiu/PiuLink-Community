@@ -283,6 +283,10 @@ static uint8_t *sealRequest(void *ctx,int *size) {
     return (uint8_t*)sealRtspMessage(((TcpContext*)ctx)->request,size);
 }
 static void preconnectRtsp(void *ctx) {
+    // A loopback tunnel opens the upstream connection asynchronously after accept.
+    // Open the next request in order so it cannot overtake a proxied request.
+    if (RemoteAddr.ss_family == AF_INET &&
+            (ntohl(((struct sockaddr_in*)&RemoteAddr)->sin_addr.s_addr) >> 24) == 127) return;
     if (IS_SUNSHINE() && !ConnectionInterrupted && strcmp(((TcpContext*)ctx)->request->message.request.command,"PLAY")!=0)
         nextHandshakeSocket=beginTcpConnect(&RemoteAddr,AddrLen,RtspPortNumber);
 }

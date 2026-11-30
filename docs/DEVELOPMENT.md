@@ -34,6 +34,12 @@ cd piulink-android
 
 通用发行包在 `app/build/outputs/apk/nonRoot/release/`。确认应用 ID 为 `labs.atipiu.piulink`，并核对版本名、版本码和签名。
 
+## 官网公告
+
+官网、Android 首页、Windows 控制端首页和被控端概览读取同一个 [官网公告地址](https://atipiu.github.io/PiuLink-Community/announcements.json)。更新 [公告数据文件](../sites/downloads/static/announcements.json) 后随官网下载页部署。发布和撤下公告均通过这个文件完成，客户端在下次读取时同步内容。
+
+`version` 固定为 `1`。`items` 按显示顺序填写，最多显示前 3 项。每项使用纯文本 `title` 和 `body`，上限分别是 100 和 600 个字符。空公告填 `"items": []`，界面会隐藏公告区。总文件上限为 16 KiB。官网下载页本地开发时读取本地的相同文件。
+
 ## 平台打包
 
 | 目标 | 入口 |

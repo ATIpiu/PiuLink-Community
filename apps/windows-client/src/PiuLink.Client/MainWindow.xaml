@@ -3,6 +3,7 @@
         xmlns:art="clr-namespace:PiuLink.Host;assembly=PiuLink.Desktop.Artwork"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:PiuLink.Client"
+        xmlns:desktop="clr-namespace:PiuLink.Desktop"
         Title="PiuLink"
         Icon="Assets/PiuLink.ico"
         UseLayoutRounding="True"
@@ -144,6 +145,7 @@
     <Grid>
       <ScrollViewer x:Name="HomePage" VerticalScrollBarVisibility="Auto">
         <StackPanel MaxWidth="1020" Margin="30,28,30,30">
+          <desktop:Announcements/>
           <Border CornerRadius="18">
             <Border.Background>
               <ImageBrush ImageSource="/PiuLink.Client;component/Assets/ConnectionHorizon.jpg" Stretch="UniformToFill" AlignmentY="Top"/>

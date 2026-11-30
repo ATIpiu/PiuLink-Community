@@ -183,6 +183,7 @@
         </LinearLayout>
     </LinearLayout>
 
+    <include layout="@layout/view_announcements" />
     <FrameLayout
         android:id="@+id/pcFragmentContainer"
         android:layout_width="match_parent"

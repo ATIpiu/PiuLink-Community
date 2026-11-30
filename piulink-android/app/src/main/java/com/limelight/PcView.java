@@ -551,6 +551,8 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     @Override
     protected void onResume() {
         super.onResume();
+        com.limelight.piulink.Announcements announcements = findViewById(R.id.officialAnnouncements);
+        if (announcements != null) announcements.refresh();
         openingLibrary = false;
         if (homeTabs != null) homeTabs.refresh();
 
