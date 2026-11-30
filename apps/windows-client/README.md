@@ -145,6 +145,16 @@ markers. A receiver with FEC logging and the same Rust policy recovered the
 deliberately omitted data shard in frame 1 and observed out-of-order traffic.
 The diagnostic sender and receiver ran on loopback.
 
+The .42 receiver selects video frame and FEC-block transitions in Rust. It
+rejects stale blocks, advances the active frame or block, and avoids
+duplicate reference-invalidation reports. The existing C adapter retains
+native packet ownership and callbacks. All 17 RustAnything cases and all 76
+portable Rust tests passed. The paired Windows receiver rendered HEVC
+720p60 at 60.0 FPS with WGC and 60.1 FPS with Desktop Duplication. Under
+injected whole-frame loss it reduced the confirmed encoder target from
+4668 to 2334 kbps and returned to 60.4 FPS once the fault ended. These were
+isolated loopback sessions.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

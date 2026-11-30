@@ -29,6 +29,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_auto_bitrate_observe /EXPORT:pl_client_auto_bitrate_free
         QMAKE_LFLAGS += /EXPORT:pl_client_decoder_observe /EXPORT:pl_client_decoder_decoded
         QMAKE_LFLAGS += /EXPORT:pl_client_video_reconstruct_plan
+        QMAKE_LFLAGS += /EXPORT:pl_client_video_transition /EXPORT:pl_client_video_should_report_gap
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_begin /EXPORT:pl_client_audio_sdl_submit
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_sync_new /EXPORT:pl_client_audio_sync_first_packet
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_sync_timeout /EXPORT:pl_client_audio_sync_should_drop
