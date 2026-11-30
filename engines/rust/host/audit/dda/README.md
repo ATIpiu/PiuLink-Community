@@ -130,11 +130,26 @@ trailing wait after the second failure. RustAnything matched 112
 attempt and compatibility traces from the original initialization block
 on the common SDR cases. No compatible format, first and second attempt
 success, both attempts failing, and a missing legacy interface were
-included. Desktop synchronization across alternate Windows desktops remains
-an independent parity item.
+included.
 
 RTX 5090 D offscreen tests created render targets from all three SDR
 formats. Real shader conversion of the black, red, green and white
 quadrants yielded byte-identical NV12 output. The paired Windows .45 build
 also streamed via the native Desktop Duplication path from the secondary
 SDR monitor at 60.2 FPS with both stereo markers.
+
+## Capture thread desktop
+
+The Rust capture worker follows the Windows input desktop before creating
+its D3D device and checks again before retrying duplication. It restores
+the previous thread desktop after releasing the capture objects. The
+worker requests only the desktop rights required for this binding and
+releases an opened handle immediately if Windows refuses the switch.
+
+RustAnything matched eight original and Rust SDK outcome traces. Two
+tests using Win32 desktops verified thread restoration and the handle
+release path when the worker already owns a window. An original Windows
+pairing then streamed from the secondary SDR monitor with the .47 receiver
+at 60.1 FPS and received both stereo markers. Synchronization at the input
+injection call sites is tracked separately. Secure desktop capture was not
+part of these trials.

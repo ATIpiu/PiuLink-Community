@@ -24,6 +24,8 @@ use windows_sys::Win32::UI::HiDpi::{
 
 #[path = "capture_wake.rs"]
 mod capture_wake;
+#[path = "thread_desktop.rs"]
+mod thread_desktop;
 
 pub(super) fn initial_cursor_visibility() -> bool {
     std::env::var("PIULINK_CAPTURE_CURSOR").as_deref() != Ok("0")
@@ -81,6 +83,8 @@ pub struct Desktop {
     cursor_changed: bool,
     position: Option<[i32; 2]>,
     protected_notice: Option<Instant>,
+    // Release the capture and graphics objects before restoring the thread.
+    _thread_desktop: thread_desktop::Binding,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -155,6 +159,8 @@ impl Desktop {
         scrgb: bool,
         hdr: bool,
     ) -> Result<Self> {
+        let mut thread_desktop = thread_desktop::Binding::new();
+        thread_desktop.follow_input();
         // DuplicateOutput1 can reject a high-density output from a DPI-unaware thread.
         let _dpi = DpiContext::per_monitor();
         let mut device = None;
@@ -184,7 +190,10 @@ impl Desktop {
                 .is_ok_and(|supported| supported & required == required)
         });
         ensure!(!formats.is_empty(), "No compatible Desktop Duplication formats");
-        let pause = || thread::sleep(Duration::from_millis(200));
+        let pause = || {
+            thread::sleep(Duration::from_millis(200));
+            thread_desktop.follow_input();
+        };
         let duplication = match output.cast::<IDXGIOutput5>() {
             Ok(output) => retry_open(
                 || unsafe { output.DuplicateOutput1(&unknown, 0, &formats) },
@@ -233,6 +242,7 @@ impl Desktop {
             cursor_changed: false,
             position: None,
             protected_notice: None,
+            _thread_desktop: thread_desktop,
         })
     }
 
