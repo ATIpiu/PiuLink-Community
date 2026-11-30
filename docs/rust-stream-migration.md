@@ -166,3 +166,19 @@ RustAnything also matched seven exact-Java state trajectories, totaling
 passed. The universal `nonRootRelease` 0.3.323 (343) APK built with the
 normal `labs.atipiu.piulink` application ID and all four native ABIs.
 Its signing verification still requires a formally signed APK.
+
+## Android RTSP offer and legacy ENet exchange
+
+Android 0.3.327 (347) shares the Rust SDP offer generator and legacy RTSP
+ENet exchange with the Windows Client. The Android offer preserves its
+existing codec and HDR negotiation. Android's ENet library still provides
+the socket transport. RustAnything matched 83 original C SDP outputs
+byte for byte and 30 legacy transaction outcomes. The ARM64 build also
+passed real IPv4 and IPv6 ENet loopback tests.
+
+The signed four-ABI nonRootRelease APK upgraded M367FC in place.
+The saved host card rendered the Windows desktop twice in 1.207 and
+2.208 seconds with Sunshine absent and the installed Rust service running.
+A third stream rendered all eight grayscale levels in both orders.
+Each disconnect returned the Host to idle. Playback against a physical
+legacy GameStream Host is still pending.
