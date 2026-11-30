@@ -27,22 +27,29 @@
   </ItemGroup>
 
   <Target Name="PublishPiuLinkHost" BeforeTargets="BeforeBuild">
+    <Error Condition="'$(PiuLinkEngineDirectory)' != '' And '$(PiuLinkRustEngineDirectory)' != ''" Text="Select one streaming engine." />
     <XmlPeek XmlInputPath="$(HostProject)" Query="/Project/PropertyGroup/Version/text()">
       <Output TaskParameter="Result" PropertyName="HostVersion" />
     </XmlPeek>
     <PropertyGroup>
+      <RustEngine>0</RustEngine>
+      <RustEngine Condition="'$(PiuLinkRustEngineDirectory)' != ''">1</RustEngine>
       <EmbeddedEngine>0</EmbeddedEngine>
-      <EmbeddedEngine Condition="'$(PiuLinkEngineDirectory)' != ''">1</EmbeddedEngine>
+      <EmbeddedEngine Condition="'$(PiuLinkEngineDirectory)' != '' Or '$(RustEngine)' == '1'">1</EmbeddedEngine>
       <ShareEnabled>0</ShareEnabled>
       <ShareEnabled Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != '' Or '$(PiuLinkPrebuiltShareDirectory)' != ''">1</ShareEnabled>
       <EnginePublishArgument Condition="'$(PiuLinkEngineDirectory)' != ''">-p:PiuLinkEngineDirectory=&quot;$(PiuLinkEngineDirectory)&quot;</EnginePublishArgument>
-      <DefineConstants>PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);MicrophoneLayoutTest=$(MicrophoneLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone)</DefineConstants>
+      <EnginePublishArgument Condition="'$(RustEngine)' == '1'">-p:PiuLinkRustEngineDirectory=&quot;$(PiuLinkRustEngineDirectory)&quot;</EnginePublishArgument>
+      <DefineConstants>RustEngine=$(RustEngine);PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);MicrophoneLayoutTest=$(MicrophoneLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone)</DefineConstants>
       <LayoutArgument Condition="'$(MicrophoneLayoutTest)' == '1'">-LayoutTest</LayoutArgument>
     </PropertyGroup>
     <RemoveDir Directories="$(PublishDirectory)" />
     <Exec Command="&quot;$(DotNetExecutable)&quot; publish &quot;$(HostProject)&quot; -c Release -r win-x64 --self-contained $(PiuLinkSelfContained) -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false $(EnginePublishArgument) -o &quot;$(PublishDirectory)&quot;" />
     <Exec Command="&quot;$(DotNetExecutable)&quot; publish &quot;$(HostCliProject)&quot; -c Release -r win-x64 --self-contained $(PiuLinkSelfContained) -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false -o &quot;$(PublishDirectory)&quot;" />
-    <Exec Condition="'$(EmbeddedEngine)' == '1'" Command="powershell.exe -NoProfile -File &quot;$(MSBuildThisFileDirectory)..\Stage-EngineRuntime.ps1&quot; -EngineDirectory &quot;$(PublishDirectory)\engine&quot; -RuntimeDirectory &quot;$(PiuLinkVcRuntimeDirectory)&quot;" />
+    <PropertyGroup>
+      <PiuLinkPowerShellExecutable Condition="'$(PiuLinkPowerShellExecutable)' == ''">powershell.exe</PiuLinkPowerShellExecutable>
+    </PropertyGroup>
+    <Exec Condition="'$(EmbeddedEngine)' == '1'" Command="&quot;$(PiuLinkPowerShellExecutable)&quot; -NoProfile -File &quot;$(MSBuildThisFileDirectory)..\Stage-EngineRuntime.ps1&quot; -EngineDirectory &quot;$(PublishDirectory)\engine&quot; -RuntimeDirectory &quot;$(PiuLinkVcRuntimeDirectory)&quot;" />
     <Exec Condition="'$(BundleMicrophone)' == '1'" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\audio-driver\Stage-Driver.ps1&quot; -PackageDirectory &quot;$(PiuLinkMicrophonePackage)&quot; -PublishDirectory &quot;$(PublishDirectory)&quot; $(LayoutArgument)" />
     <RemoveDir Directories="$(ShareBuildDirectory)" Condition="'$(ShareEnabled)' == '1'" />
     <Exec Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\share\Build-ShareTarget.ps1&quot; -SigningCertificateThumbprint &quot;$(PiuLinkShareSigningCertificateThumbprint)&quot; -SigningCertificateSubject &quot;$(PiuLinkSharePublisher)&quot; -OutputDirectory &quot;$(ShareBuildDirectory)&quot; -SelfContained &quot;$(PiuLinkSelfContained)&quot;" />

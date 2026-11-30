@@ -161,6 +161,50 @@ pub unsafe extern "C" fn pl_udp_send(b: &Batch) -> bool {
     let mut bytes = 0;
     WSASendMsg(b.socket, &msg, 0, &mut bytes, ptr::null_mut(), None) != SOCKET_ERROR
 }
+/// Send sealed datagrams from the selected IPv4 address. The vector storage
+/// and socket address live until the synchronous WSASendMsg returns.
+pub fn send_ipv4(
+    socket: &std::net::UdpSocket,
+    target: std::net::SocketAddrV4,
+    source: std::net::Ipv4Addr,
+    packets: &[Vec<u8>],
+) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    let Some(first) = packets.first() else {
+        return false;
+    };
+    if packets.len() > 64 || packets.iter().any(|p| p.len() != first.len()) {
+        return false;
+    }
+    let mut addr = SOCKADDR_IN::default();
+    addr.sin_family = AF_INET;
+    addr.sin_port = target.port().to_be();
+    addr.sin_addr.S_un.S_addr = u32::from_ne_bytes(target.ip().octets());
+    let src = source.octets();
+    let spans: Vec<_> = packets
+        .iter()
+        .map(|p| Span {
+            data: p.as_ptr(),
+            len: p.len(),
+        })
+        .collect();
+    let batch = Batch {
+        socket: socket.as_raw_socket() as usize,
+        target: (&addr as *const SOCKADDR_IN).cast(),
+        target_len: size_of::<SOCKADDR_IN>() as i32,
+        source: src.as_ptr(),
+        source_v6: false,
+        headers: ptr::null(),
+        header_size: 0,
+        payloads: spans.as_ptr(),
+        spans: spans.len(),
+        unit: first.len(),
+        offset: 0,
+        count: packets.len(),
+    };
+    unsafe { pl_udp_send(&batch) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

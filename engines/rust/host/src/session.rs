@@ -1,4 +1,8 @@
-use crate::{app_id, enrollment::Query, media, rtsp_record};
+use crate::{
+    app_catalog::Application, app_lifecycle::ApplicationSession, enrollment::Query, media,
+    rtsp_record,
+};
+use crate::{audio_route::Route, engine_config::AudioSinks};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
@@ -13,12 +17,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const DESKTOP: &[u8] = b"Desktop";
-pub fn desktop_id() -> i32 {
-    app_id::application_ids(DESKTOP, 0)[0]
-}
-
 struct Active {
+    app_id: i32,
+    playing: Arc<AtomicBool>,
     owner: Vec<u8>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -28,37 +29,71 @@ pub struct Sessions {
     rtsp: TcpListener,
     bind: IpAddr,
     base: u16,
+    audio_sinks: Option<AudioSinks>,
+}
+pub struct Launch(std::sync::mpsc::Receiver<Result<u16>>);
+impl Launch {
+    pub fn wait(self) -> Result<u16> {
+        self.0.recv().context("session startup interrupted")?
+    }
 }
 
 #[derive(Default)]
 struct Registry {
+    stopping: bool,
     active: Option<Active>,
+    application: Option<Arc<ApplicationSession>>,
+    local_playback: bool,
     used_keys: std::collections::HashSet<[u8; 32]>,
 }
 
+fn playback_mode(request: Option<&str>, retained: Option<bool>) -> Result<bool> {
+    match request {
+        Some(value) => Ok(value
+            .parse::<i32>()
+            .context("invalid local audio play mode")?
+            != 0),
+        None => Ok(retained.unwrap_or(false)),
+    }
+}
+
 impl Sessions {
-    pub fn new(bind: IpAddr, base: u16) -> Result<Self> {
+    pub fn new(bind: IpAddr, base: u16, audio_sinks: Option<AudioSinks>) -> Result<Self> {
         Ok(Self {
             registry: Mutex::default(),
             rtsp: TcpListener::bind((bind, base.checked_add(21).context("invalid RTSP port")?))?,
             bind,
             base,
+            audio_sinks,
         })
     }
 
-    pub fn busy(&self) -> bool {
-        self.registry
-            .lock()
-            .unwrap()
+    pub fn status(&self) -> (Option<i32>, bool) {
+        let registry = self.registry.lock().unwrap();
+        match registry
             .active
             .as_ref()
-            .is_some_and(|s| !s.done.load(Ordering::Acquire))
+            .filter(|s| !s.done.load(Ordering::Acquire))
+        {
+            Some(s) => (Some(s.app_id), s.playing.load(Ordering::Acquire)),
+            None => (
+                registry
+                    .application
+                    .as_ref()
+                    .filter(|a| !a.done.load(Ordering::Acquire))
+                    .map(|a| a.id),
+                false,
+            ),
+        }
     }
-    pub fn launch(&self, owner: &[u8], q: &Query, peer: IpAddr) -> Result<(u16, bool)> {
-        ensure!(
-            q.get("appid").and_then(|s| s.parse().ok()) == Some(desktop_id()),
-            "unknown application"
-        );
+    pub fn launch(
+        &self,
+        owner: &[u8],
+        launch: Option<&Application>,
+        q: &Query,
+        peer: IpAddr,
+        output: Option<String>,
+    ) -> Result<Option<Launch>> {
         ensure!(
             q.get("corever")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -75,13 +110,26 @@ impl Sessions {
         let mut key = Zeroizing::new([0; 16]);
         hex::decode_to_slice(q.get("rikey").context("missing session key")?, &mut key[..])?;
         let mut registry = self.registry.lock().unwrap();
+        if registry.stopping {
+            return Ok(None);
+        }
         if registry
             .active
             .as_ref()
             .is_some_and(|s| !s.done.load(Ordering::Acquire))
         {
-            return Ok((0, false));
+            return Ok(None);
         }
+        let retained = registry
+            .application
+            .as_ref()
+            .filter(|a| !a.done.load(Ordering::Acquire))
+            .cloned();
+        let app_id = match (launch, &retained) {
+            (Some(app), None) => app.id,
+            (None, Some(app)) if app.owner == owner => app.id,
+            _ => return Ok(None),
+        };
         use sha2::{Digest, Sha256};
         let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
         ensure!(
@@ -90,30 +138,118 @@ impl Sessions {
         );
         let listener = self.rtsp.try_clone()?;
         let port = listener.local_addr()?.port();
-        let transport = Transport::new(self.bind, Some(self.base))?;
+        let mut transport = Transport::new(self.bind, Some(self.base))?;
+        transport.output = output;
+        let local_playback = playback_mode(
+            q.get("localaudioplaymode").map(String::as_str),
+            launch.is_none().then_some(registry.local_playback),
+        )?;
+        transport.audio_route = self.audio_sinks.clone().map(|sinks| Route {
+            sinks,
+            local_playback,
+        });
+        transport.requested_mode = q.get("mode").cloned();
+        transport.surround = q
+            .get("surroundparams")
+            .and_then(|value| crate::stream_budget::AudioLayout::custom(value));
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        let playing = Arc::new(AtomicBool::new(false));
+        let worker_playing = playing.clone();
         let worker_stop = stop.clone();
         let worker_done = done.clone();
-        thread::Builder::new()
+        let mut new_app = None;
+        let mut ready = None;
+        if let Some(app) = launch.filter(|a| !a.desktop_only) {
+            let runtime = ApplicationSession::new(app_id, owner, stop.clone());
+            ready = Some(runtime.start(app, q)?);
+            registry.application = Some(runtime.clone());
+            new_app = Some(runtime);
+        } else if let Some(app) = &retained {
+            app.attach(stop.clone())?;
+        }
+        registry.local_playback = local_playback;
+        registry.used_keys.insert(fingerprint);
+        registry.active = Some(Active {
+            app_id,
+            playing,
+            owner: owner.to_vec(),
+            stop: stop.clone(),
+            done: done.clone(),
+        });
+        drop(registry);
+        let (confirm, pending) = std::sync::mpsc::channel();
+        let worker = thread::Builder::new()
             .name("piulink-session".into())
             .spawn(move || {
-                let result = transport.run(listener, peer, &key, key_id as u32, &worker_stop);
+                let started = (|| -> Result<()> {
+                    if let Some(ready) = ready {
+                        ready.recv().context("application launch interrupted")??;
+                    }
+                    ensure!(!worker_stop.load(Ordering::Acquire), "session cancelled");
+                    Ok(())
+                })();
+                if let Err(e) = started {
+                    worker_done.store(true, Ordering::Release);
+                    let _ = confirm.send(Err(e));
+                    return;
+                }
+                let _ = confirm.send(Ok(port));
+                let result = transport.run(
+                    listener,
+                    peer,
+                    &key,
+                    key_id as u32,
+                    &worker_stop,
+                    &worker_playing,
+                );
                 if let Err(e) = result {
                     eprintln!("Session ended: {e}");
                 }
                 worker_done.store(true, Ordering::Release);
-            })?;
-        registry.used_keys.insert(fingerprint);
-        registry.active = Some(Active {
-            owner: owner.to_vec(),
-            stop,
-            done,
-        });
-        Ok((port, true))
+            });
+        if let Err(e) = worker {
+            if let Some(app) = new_app {
+                app.stop.store(true, Ordering::Release);
+            }
+            done.store(true, Ordering::Release);
+            return Err(e.into());
+        }
+        Ok(Some(Launch(pending)))
     }
+    pub fn shutdown(&self) {
+        let (media, application) = {
+            let mut registry = self.registry.lock().unwrap();
+            registry.stopping = true;
+            let media = registry.active.as_ref().map(|s| {
+                s.stop.store(true, Ordering::Release);
+                s.done.clone()
+            });
+            let app = registry.application.as_ref().map(|a| {
+                a.stop.store(true, Ordering::Release);
+                a.clone()
+            });
+            (media, app)
+        };
+        while media.as_ref().is_some_and(|s| !s.load(Ordering::Acquire))
+            || application.as_ref().is_some_and(|a| !a.done.load(Ordering::Acquire))
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn cancel(&self, owner: &[u8]) -> bool {
         let active = self.registry.lock().unwrap();
+        if let Some(app) = active
+            .application
+            .as_ref()
+            .filter(|a| !a.done.load(Ordering::Acquire))
+        {
+            if app.owner != owner {
+                return false;
+            }
+            app.stop.store(true, Ordering::Release);
+        }
         if let Some(s) = active
             .active
             .as_ref()
@@ -126,9 +262,48 @@ impl Sessions {
         }
         true
     }
+    pub fn close_retained(&self) -> bool {
+        let app = {
+            let state = self.registry.lock().unwrap();
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|s| !s.done.load(Ordering::Acquire))
+            {
+                return false;
+            }
+            state.application.as_ref().map(|a| {
+                a.stop.store(true, Ordering::Release);
+                a.clone()
+            })
+        };
+        if let Some(app) = app {
+            while !app.done.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        true
+    }
+    pub fn display_busy(&self, owner: &[u8; 32]) -> bool {
+        use sha2::{Digest, Sha256};
+        let state = self.registry.lock().unwrap();
+        state
+            .active
+            .as_ref()
+            .is_some_and(|s| !s.done.load(Ordering::Acquire))
+            || state.application.as_ref().is_some_and(|a| {
+                !a.done.load(Ordering::Acquire)
+                    && (a.stop.load(Ordering::Acquire)
+                        || &<[u8; 32]>::from(Sha256::digest(&a.owner)) != owner)
+            })
+    }
 }
 
 struct Transport {
+    audio_route: Option<Route>,
+    surround: Option<crate::stream_budget::AudioLayout>,
+    requested_mode: Option<String>,
+    output: Option<String>,
     audio: UdpSocket,
     video: UdpSocket,
     control: UdpSocket,
@@ -140,6 +315,10 @@ impl Transport {
     fn new(bind: IpAddr, base: Option<u16>) -> Result<Self> {
         let bind = |offset| UdpSocket::bind((bind, base.map_or(0, |p| p + offset)));
         Ok(Self {
+            audio_route: None,
+            requested_mode: None,
+            surround: None,
+            output: None,
             audio: bind(11)?,
             video: bind(9)?,
             control: bind(10)?,
@@ -155,6 +334,7 @@ impl Transport {
         key: &[u8; 16],
         key_id: u32,
         stop: &AtomicBool,
+        playing: &AtomicBool,
     ) -> Result<()> {
         listener.set_nonblocking(true)?;
         let until = Instant::now() + Duration::from_secs(35);
@@ -209,13 +389,15 @@ impl Transport {
                 ensure!(id == self.id, "unexpected session ID");
             }
             let mut extra = String::new();
-            let mut payload = "";
+            let mut payload = String::new();
             let mut play = false;
             let code = match method {
                 "OPTIONS" => 200,
                 "DESCRIBE" => {
                     described = true;
-                    payload="a=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\na=fmtp:97 surround-params=21101\r\n";
+                    payload.push_str("a=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\n");
+                    crate::codec::capabilities().describe(&mut payload);
+                    crate::stream_budget::AudioLayout::describe_all(self.surround, &mut payload);
                     200
                 }
                 "SETUP" if described => {
@@ -243,17 +425,21 @@ impl Transport {
                     );
                     200
                 }
-                "ANNOUNCE" if setup == 7 => match media::Mode::from_sdp(body) {
-                    Ok(m) => {
-                        mode = Some(m);
-                        200
+                "ANNOUNCE" if setup == 7 => {
+                    match media::Mode::from_sdp(body, field("Host"), self.surround)
+                        .and_then(|m| m.check_launch(self.requested_mode.as_deref()))
+                    {
+                        Ok(m) => {
+                            mode = Some(m);
+                            200
+                        }
+                        Err(e) => {
+                            mode = None;
+                            eprintln!("ANNOUNCE rejected: {e}");
+                            461
+                        }
                     }
-                    Err(e) => {
-                        mode = None;
-                        eprintln!("ANNOUNCE rejected: {e}");
-                        461
-                    }
-                },
+                }
                 "PLAY" if mode.is_some() => {
                     play = true;
                     200
@@ -275,11 +461,15 @@ impl Transport {
                 "RTSP reply encryption failed"
             );
             socket.write_all(&record)?;
+            let local = socket.local_addr()?.ip();
             drop(socket);
             if play {
+                playing.store(true, Ordering::Release);
                 return media::stream(
                     peer,
+                    local,
                     self.audio,
+                    self.audio_route,
                     key_id,
                     self.control,
                     self.video,
@@ -287,6 +477,7 @@ impl Transport {
                     self.ping.as_bytes(),
                     key,
                     mode.unwrap(),
+                    self.output.as_deref(),
                     stop,
                 );
             }
@@ -335,6 +526,17 @@ mod tests {
     }
 
     #[test]
+    fn resume_preserves_or_overrides_the_retained_audio_preference() {
+        assert!(!playback_mode(None, None).unwrap());
+        assert!(playback_mode(Some("1"), None).unwrap());
+        assert!(playback_mode(None, Some(true)).unwrap());
+        assert!(!playback_mode(None, Some(false)).unwrap());
+        assert!(!playback_mode(Some("0"), Some(true)).unwrap());
+        assert!(playback_mode(Some("1"), Some(false)).unwrap());
+        assert!(playback_mode(Some("invalid"), Some(true)).is_err());
+    }
+
+    #[test]
     fn rtsp_rejects_unauthenticated_records_replays_and_premature_play() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -344,7 +546,14 @@ mod tests {
             scope.spawn(|| {
                 Transport::new(Ipv4Addr::LOCALHOST.into(), None)
                     .unwrap()
-                    .run(listener, Ipv4Addr::LOCALHOST.into(), &key, 0, &stop)
+                    .run(
+                        listener,
+                        Ipv4Addr::LOCALHOST.into(),
+                        &key,
+                        0,
+                        &stop,
+                        &AtomicBool::new(false),
+                    )
                     .unwrap()
             });
             let result = std::panic::catch_unwind(|| {

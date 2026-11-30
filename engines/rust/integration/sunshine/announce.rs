@@ -12,7 +12,7 @@ macro_rules! attributes {
             keys
         }
 
-        fn parse(payload: &[u8]) -> Option<Offer> {
+        pub fn parse(payload: &[u8]) -> Option<Offer> {
             $(let mut $field = None;)*
             for line in payload.split(|&b| b == b'\r' || b == b'\n') {
                 let Some(attr) = line.strip_prefix(b"a=") else {continue};

@@ -11,17 +11,20 @@ public sealed class SunshineProbe
     public SunshineProbe(IProcessRunner processRunner, Func<string?>? executableLocator = null)
     {
         _processRunner = processRunner;
-        _executableLocator = executableLocator ?? ExecutableLocator.FindSunshine;
+        _executableLocator = executableLocator ?? (() => ExecutableLocator.FindBundledRustHost() ?? ExecutableLocator.FindSunshine());
     }
 
     public async Task<ComponentHealth> CheckAsync(CancellationToken cancellationToken = default)
     {
-        if (_executableLocator() is null)
+        var executable = _executableLocator();
+        if (executable is null)
         {
             return new ComponentHealth("Sunshine", ComponentState.Missing, "Not installed");
         }
 
-        foreach (var serviceName in KnownServiceNames)
+        var rustHost = string.Equals(Path.GetFileName(executable), "piulink-stream-host.exe", StringComparison.OrdinalIgnoreCase);
+        var label = rustHost ? "PiuLink Rust Host" : "Sunshine";
+        foreach (var serviceName in rustHost ? new[] { "PiuLinkRustStream" } : KnownServiceNames)
         {
             var result = await _processRunner.RunAsync(
                 "sc.exe",
@@ -44,17 +47,17 @@ public sealed class SunshineProbe
                 var autoStart = configuration.Succeeded &&
                     configuration.StandardOutput.Contains("AUTO_START", StringComparison.OrdinalIgnoreCase);
                 return new ComponentHealth(
-                    "Sunshine",
+                    label,
                     ComponentState.Ready,
                     autoStart ? "Service running · starts with Windows" : "Service running",
                     autoStart ? serviceName : $"{serviceName}; automatic start was not detected");
             }
 
-            return new ComponentHealth("Sunshine", ComponentState.NeedsAttention, "Installed; service not running", serviceName);
+            return new ComponentHealth(label, ComponentState.NeedsAttention, "Installed; service not running", serviceName);
         }
 
         return new ComponentHealth(
-            "Sunshine",
+            label,
             ComponentState.Installed,
             "Installed; Windows service not found",
             "Sunshine may be running as a user process. Service setup is recommended for unattended access.");

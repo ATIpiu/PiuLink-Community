@@ -2,6 +2,9 @@ namespace PiuLink.Host.Core.Diagnostics;
 
 public static class ExecutableLocator
 {
+    public static string? FindBundledRustHost() => FindFirst(
+        Path.Combine(AppContext.BaseDirectory, "engine", "piulink-stream-host.exe"));
+
     public static string? FindTailscale() => FindFirst(
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tailscale", "tailscale.exe"),
         FindOnPath("tailscale.exe"));

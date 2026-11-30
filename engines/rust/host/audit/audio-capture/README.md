@@ -1,0 +1,19 @@
+# Windows audio endpoint changes and capture recovery
+
+The Host registers an IMMNotificationClient for default render-device changes. The callback sets a flag. The audio thread checks the console-role endpoint identity before replacing its capture client. The Opus encoder, UDP socket, RTP sequence, timestamp and FEC group remain with the session. While capture is unavailable the sender supplies silence and retries opening the endpoint after 250 ms. A terminal error in the audio worker leaves video and input available.
+
+RustAnything recorded 81 cases using the original PiuLink Sunshine .21 DLL. The native driver supplies an IAudioCaptureClient and a Windows event. The candidate calls the same continuous-frame reader used by the Rust Host. The comparison checks status, delivered PCM and remaining buffered samples for two, six and eight channels. It covers prebuffered audio, partial frames, silence, empty buffers, device invalidation and errors querying, reading and releasing a packet. All 81 matched.
+
+```powershell
+python verify.py --shipping-dll ORIGINAL_WINDOWS_DLL --cxx G++.EXE --cargo CARGO.EXE --rust-anything RUST-ANYTHING.EXE --output SCRATCH
+```
+
+On ATIPIU-5090 the paired Windows receiver opened the installed Rust executable on an isolated port. A 719 Hz left-channel tone played on the original console output, a 997 Hz right-channel tone on Steam Streaming Speakers and a 1,433 Hz left-channel tone after switching back. Suite 0.2.185.16 delivered the first and last tones, with no matching PCM window for the middle tone. Suite 0.2.185.17 delivered all three, each in ten consecutive 100 ms analysis windows. The receiver showed desktop transitions before and after the switches in the same session. All three Windows default output roles were restored. In a separate run with Opus unavailable to the Host, the receiver still showed desktop transitions and sent F15 to the application.
+
+During a live session, the following probe plays the three markers. It records the endpoint role identities before switching and after restoring. These records contain local device identifiers. Receiver-side PCM analysis is needed to verify arrival.
+
+```powershell
+.\switch-and-play.ps1 -AlternateName 'Name of a second active Windows render endpoint' -Record "$env:TEMP\piulink-output-roles.json"
+```
+
+The original paired M367FC also streamed from the installed service over LAN through a round trip between endpoints. This checked session continuity. Tablet speaker output was not recorded. The machine-wide Windows Audio service was left running.

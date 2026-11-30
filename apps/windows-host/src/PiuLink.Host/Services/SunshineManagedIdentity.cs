@@ -35,6 +35,11 @@ internal sealed class SunshineManagedIdentity
     public async Task<SunshineProvisionResult> ProvisionAsync(
         CancellationToken cancellationToken = default)
     {
+        if (ExecutableLocator.FindBundledRustHost() is not null)
+        {
+            return new SunshineProvisionResult(
+                false, false, "Import the existing Host profile before setting up PiuLink Rust Host.");
+        }
         var sunshinePath = ExecutableLocator.FindSunshine();
         if (sunshinePath is null)
         {

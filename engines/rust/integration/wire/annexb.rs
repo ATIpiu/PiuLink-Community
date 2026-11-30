@@ -22,7 +22,7 @@ fn next(bytes: &[u8]) -> usize {
 
 #[repr(u8)]
 #[derive(Copy, Clone, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Other,
     Sps,
     Pps,
@@ -36,8 +36,12 @@ fn kind(bytes: &[u8], hevc: bool) -> Kind {
     if start == 0 {
         return Kind::Other;
     }
+    header_kind(bytes[start], hevc)
+}
+
+pub(crate) fn header_kind(header: u8, hevc: bool) -> Kind {
     if hevc {
-        match (bytes[start] >> 1) & 63 {
+        match (header >> 1) & 63 {
             16..=21 => Kind::Reference,
             32 => Kind::Vps,
             33 => Kind::Sps,
@@ -47,7 +51,7 @@ fn kind(bytes: &[u8], hevc: bool) -> Kind {
             _ => Kind::Other,
         }
     } else {
-        match bytes[start] & 31 {
+        match header & 31 {
             5 => Kind::Reference,
             6 => Kind::Sei,
             7 => Kind::Sps,

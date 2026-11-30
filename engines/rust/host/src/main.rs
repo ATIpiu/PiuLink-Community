@@ -1,10 +1,30 @@
 mod admin;
+mod app_catalog;
+mod app_lifecycle;
+mod app_process;
+mod process_state;
+#[path = "../../integration/sunshine/announce.rs"]
+mod announce;
+mod stream_budget;
+#[cfg(test)]
+#[path = "../../integration/wire/annexb.rs"]
+mod annexb;
 #[path = "../../integration/wire/app_id.rs"]
 mod app_id;
 mod audio;
+mod audio_capture;
+mod audio_format;
+mod audio_route;
+mod colorspace;
+mod codec;
+mod codec_support;
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;
+mod display;
 mod enrollment;
+mod engine_config;
+mod encoded_frame;
+mod frame_rate;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;
 mod identity;
@@ -14,6 +34,9 @@ mod input_batch;
 #[path = "../../integration/wire/keyboard.rs"]
 mod keyboard;
 mod media;
+mod network_send;
+#[path = "../../integration/sunshine/udp.rs"]
+mod udp;
 #[path = "../../integration/wire/media_crypto.rs"]
 mod media_crypto;
 #[path = "../../integration/sunshine/pairing.rs"]
@@ -23,6 +46,9 @@ mod recovery;
 #[path = "../../integration/wire/rtsp_record.rs"]
 mod rtsp_record;
 mod session;
+mod paired_clients;
+mod video_control;
+mod video_fec;
 #[path = "../../integration/wire/video_cipher.rs"]
 mod video_cipher;
 #[path = "../../integration/wire/video_header.rs"]
@@ -40,7 +66,6 @@ use std::{
     env,
     io::{self, BufRead, Read, Write},
     net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
-    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -51,19 +76,20 @@ use std::{
 use zeroize::Zeroizing;
 
 struct Host {
+    catalog: app_catalog::Catalog,
     identity: Identity,
     enrollment: Enrollment,
     sessions: session::Sessions,
     name: String,
     port: u16,
     connections: AtomicUsize,
-    bind: IpAddr,
     gate: Option<admin::Gate>,
 }
 
 impl Host {
-    fn server_info(&self, paired: bool) -> String {
-        let busy = self.sessions.busy();
+    fn server_info(&self, paired: bool, local: IpAddr) -> String {
+        let (current_app, _) = self.sessions.status();
+        let codecs = codec::capabilities();
         format!(
             concat!(
                 "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
@@ -71,20 +97,21 @@ impl Host {
                 "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
                 "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>00:00:00:00:00:00</mac>",
                 "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
-                "<state>{}</state><ServerCodecModeSupport>1</ServerCodecModeSupport>",
-                "<MaxLumaPixelsHEVC>0</MaxLumaPixelsHEVC>"
+                "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport>",
+                "<MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
             ),
             escape(&self.name),
             escape(&self.identity.id),
             self.port - 5,
             self.port,
-            self.bind,u8::from(self.gate.is_some()),u8::from(paired),
-            if busy { session::desktop_id() } else { 0 },
-            if busy {
+            local,u8::from(self.gate.is_some()),u8::from(paired),
+            current_app.unwrap_or(0),
+            if current_app.is_some() {
                 "SUNSHINE_SERVER_BUSY"
             } else {
                 "SUNSHINE_SERVER_FREE"
-            }
+            },
+            codecs.flags(), codecs.max_hevc_luma()
         )
     }
 
@@ -92,6 +119,7 @@ impl Host {
         &self,
         stream: &mut (impl Read + Write),
         ip: IpAddr,
+        local: IpAddr,
         owner: Option<&[u8]>,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -126,7 +154,7 @@ impl Host {
         let (code, body) = match path {
             "/serverinfo" => (
                 200,
-                self.server_info(authenticated && q.contains_key("uniqueid")),
+                self.server_info(authenticated && q.contains_key("uniqueid"), local),
             ),
             "/pair" if self.gate.is_some() => (403, "<paired>0</paired>".into()),
             "/pair" if !authenticated => match self.enrollment.handle(&self.identity, ip, &q) {
@@ -146,39 +174,77 @@ impl Host {
                 (200, "<paired>1</paired>".into())
             }
             "/applist" if authenticated => {
-                let [id, _] = app_id::application_ids(b"Desktop", 0);
-                (200, format!("<App><AppTitle>Desktop</AppTitle><ID>{id}</ID><IsHdrSupported>0</IsHdrSupported></App>"))
+                let mut body = String::new();
+                for app in self.catalog.applications().iter() {
+                    body.push_str(&format!("<App><IsHdrSupported>0</IsHdrSupported><AppTitle>{}</AppTitle><ID>{}</ID></App>", escape(&app.name), app.id));
+                }
+                (200, body)
             }
-            "/applist" | "/launch" | "/resume" | "/cancel" if !authenticated => {
+            "/appasset" if authenticated => {
+                let bytes = self
+                    .catalog
+                    .artwork(q.get("appid").and_then(|s| s.parse().ok()));
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
+                stream.write_all(&bytes)?;
+                stream.flush()?;
+                return Ok(());
+            }
+            "/applist" | "/appasset" | "/launch" | "/resume" | "/cancel" if !authenticated => {
                 (403, String::new())
             }
-            "/launch" => {
+            "/launch" | "/resume" => {
                 let client = owner.context("unpaired launch")?;
-                let start = || self.sessions.launch(client, &q, ip);
+                let resume = path == "/resume";
+                let start = |output| {
+                    if resume {
+                        return self.sessions.launch(client, None, &q, ip, output);
+                    }
+                    let id = q
+                        .get("appid")
+                        .context("missing application ID")?
+                        .parse::<i32>()?;
+                    let apps = self.catalog.applications();
+                    let app = apps
+                        .iter()
+                        .find(|app| app.id == id)
+                        .or_else(|| {
+                            // Earlier Rust builds published Desktop without its box art.
+                            (id == app_id::application_ids(b"Desktop", 0)[0])
+                                .then(|| {
+                                    apps.iter()
+                                        .find(|app| app.name == "Desktop" && app.desktop_only)
+                                })
+                                .flatten()
+                        })
+                        .context("unknown application")?;
+                    self.sessions.launch(client, Some(app), &q, ip, output)
+                };
                 let result = match &self.gate {
                     Some(gate) => {
                         gate.launch(q.get("piulinkprepared"), client, ip, q.get("mode"), start)
                     }
-                    None => Some(start()),
+                    None => Some(start(None)),
                 };
-                match result {
+                let field = if resume { "resume" } else { "gamesession" };
+                let confirmed = result
+                    .map(|r| r.and_then(|pending| pending.map(session::Launch::wait).transpose()));
+                match confirmed {
                     None => (403, String::new()),
-                    Some(Ok((port, true))) => (
+                    Some(Ok(Some(port))) => (
                         200,
                         format!(
-                            "<sessionUrl0>rtspenc://{}</sessionUrl0><gamesession>1</gamesession>",
-                            std::net::SocketAddr::new(self.bind, port)
+                            "<sessionUrl0>rtspenc://{}</sessionUrl0><{field}>1</{field}>",
+                            std::net::SocketAddr::new(local, port)
                         ),
                     ),
-                    Some(Ok(_)) => (503, "<gamesession>0</gamesession>".into()),
-                    Some(Err(_)) => (400, "<gamesession>0</gamesession>".into()),
+                    Some(Ok(_)) => (503, format!("<{field}>0</{field}>")),
+                    Some(Err(_)) => (400, format!("<{field}>0</{field}>")),
                 }
             }
             "/cancel" if self.sessions.cancel(owner.context("unpaired cancel")?) => {
                 (200, "<cancel>1</cancel>".into())
             }
             "/cancel" => (403, String::new()),
-            "/resume" => (503, String::new()),
             _ => (404, String::new()),
         };
         let xml = format!(
@@ -191,10 +257,11 @@ impl Host {
 
     fn serve(&self, mut socket: TcpStream, secure: bool) -> Result<()> {
         let ip = socket.peer_addr()?.ip();
+        let local = socket.local_addr()?.ip();
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         if !secure {
-            return self.request(&mut socket, ip, None);
+            return self.request(&mut socket, ip, local, None);
         }
         let (tls, paired) = self.identity.tls()?;
         let mut conn = ServerConnection::new(tls)?;
@@ -210,7 +277,7 @@ impl Host {
         ensure!(paired.contains(peer), "client certificate is not paired");
         let owner = peer.as_ref().to_vec();
         let mut tls_stream = StreamOwned::new(conn, socket);
-        self.request(&mut tls_stream, ip, Some(&owner))?;
+        self.request(&mut tls_stream, ip, local, Some(&owner))?;
         tls_stream.conn.send_close_notify();
         tls_stream.flush()?;
         Ok(())
@@ -241,33 +308,95 @@ fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()
     Ok(())
 }
 
+fn open_service_stop(id: uuid::Uuid) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name: Vec<_> = format!("Global\\PiuLinkRustStop-{id}").encode_utf16().chain(Some(0)).collect();
+    let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
-    ensure!(
-        args.len() == 4,
-        "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME"
-    );
-    let port = args[2].parse::<u16>()?;
-    ensure!(port > 5 && port < u16::MAX, "invalid base port");
-    let bind = env::var("PIULINK_BIND_ADDRESS")
-        .unwrap_or_else(|_| "127.0.0.1".into())
-        .parse::<IpAddr>()?;
-    ensure!(
-        !bind.is_unspecified() && !bind.is_multicast(),
-        "select a specific local interface address"
-    );
-    let gated = !bind.is_loopback()
-        || env::current_exe()?
-            .with_file_name("piulink-device-access.required")
-            .try_exists()?;
+    if args.len() == 2 && args[1] == "--recover-audio" {
+        return audio_route::recover_on_start();
+    }
+    let stop_event = match &args[1..] {
+        [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
+            Some(open_service_stop(uuid::Uuid::parse_str(id)?)?)
+        }
+        _ => None,
+    };
+    let installed = stop_event.is_some() || (args.len() == 2 && args[1] == "--installed");
+    let (profile, port, name, bind, gated) = if installed {
+        let profile = std::path::PathBuf::from(
+            env::var_os("LOCALAPPDATA").context("missing Windows user profile")?,
+        )
+        .join("PiuLink")
+        .join("RustHost");
+        ensure!(
+            profile.join("state.json").is_file()
+                && env::current_exe()?
+                    .with_file_name("piulink-device-access.required")
+                    .is_file(),
+            "installed Host requires migrated identity and access control"
+        );
+        (
+            profile,
+            47989,
+            env::var("COMPUTERNAME")?,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            true,
+        )
+    } else {
+        ensure!(
+            args.len() == 4,
+            "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME or --installed"
+        );
+        let port = args[2].parse::<u16>()?;
+        ensure!(port > 5 && port <= u16::MAX - 21, "invalid base port");
+        let bind = env::var("PIULINK_BIND_ADDRESS")
+            .unwrap_or_else(|_| "127.0.0.1".into())
+            .parse::<IpAddr>()?;
+        ensure!(
+            !bind.is_unspecified() && !bind.is_multicast(),
+            "select a specific local interface address"
+        );
+        let gated = !bind.is_loopback()
+            || env::current_exe()?
+                .with_file_name("piulink-device-access.required")
+                .try_exists()?;
+        (
+            std::path::PathBuf::from(&args[1]),
+            port,
+            args[3].clone(),
+            bind,
+            gated,
+        )
+    };
+    let identity = Identity::open(&profile)?;
+    if let Err(error) = audio_route::recover_on_start() {
+        eprintln!("Audio: pending output restoration: {error}");
+    }
+    let catalog = app_catalog::Catalog::open(
+        &profile,
+        env::current_exe()?
+            .parent()
+            .context("missing engine directory")?
+            .into(),
+        installed,
+    )?;
     let host = Arc::new(Host {
-        identity: Identity::open(Path::new(&args[1]))?,
+        identity,
+        sessions: session::Sessions::new(bind, port, catalog.stream_audio.then(|| catalog.sinks.clone()))?,
+        catalog,
         enrollment: Enrollment::default(),
-        sessions: session::Sessions::new(bind, port)?,
-        name: args[3].clone(),
+        name,
         port,
         connections: AtomicUsize::new(0),
-        bind,
         gate: gated.then(admin::Gate::default),
     });
     let http = TcpListener::bind((bind, port))?;
@@ -296,5 +425,24 @@ fn main() -> Result<()> {
     let secure = host.clone();
     thread::spawn(move || listen(secure, https, true));
     println!("PiuLink Rust Host listening on {bind} port {port}");
+    if let Some(event) = stop_event {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{WaitForSingleObject, INFINITE}};
+        // The main listener keeps its normal error/exit behavior. A service stop thread
+        // drains all media and application workers before ending the process.
+        let managed = host.clone();
+        thread::Builder::new().name("piulink-service-stop".into()).spawn(move || {
+            if unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+                std::process::exit(1);
+            }
+            managed.sessions.shutdown();
+            // Retry any output restoration the audio worker could not finish.
+            let status = if let Err(error) = audio_route::recover_on_start() {
+                eprintln!("Audio restoration at service stop: {error}");
+                1
+            } else { 0 };
+            std::process::exit(status);
+        })?;
+    }
     Ok(listen(host, http, false)?)
 }

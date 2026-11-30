@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using PiuLink.Host.Core.Diagnostics;
 using PiuLink.Host.Core.Models;
@@ -15,6 +16,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Device access binds password, trust, nonce and route to the registered key", DeviceAccessTests.Run),
     ("TLS device access pins the Host and requires the protected device key", DeviceAccessTlsTests.Run),
     ("GPU vendors are classified", TestGpuClassification),
+    ("Display trust honours historical enable flags and disabled certificates", TestPairedDeviceTrust),
     ("Running Tailscale is ready", TestTailscaleReady),
     ("Tailscale status with empty TailscaleIPs array does not crash", TestTailscaleEmptyIps),
     ("Missing Tailscale is reported", TestTailscaleMissing),
@@ -159,9 +161,31 @@ static async Task TestArtifactHashVerification()
     }
 }
 
+static Task TestPairedDeviceTrust()
+{
+    using var key = ECDsa.Create();
+    var request = new CertificateRequest("CN=pairing-test", key, HashAlgorithmName.SHA256);
+    using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+    var fingerprint = cert.GetCertHashString(HashAlgorithmName.SHA256);
+    var pem = cert.ExportCertificatePem();
+    var defaultDevice = new { uuid = "original", cert = pem };
+    JsonElement Profile(params object[] devices) => JsonSerializer.SerializeToElement(new { named_devices = devices });
+    AssertEqual("original", PairedDeviceTrust.Read(Profile(defaultDevice))[fingerprint].Single());
+    foreach (var value in new object[] { true, 1, "1", "true" })
+        AssertEqual(2, PairedDeviceTrust.Read(Profile(defaultDevice, new { uuid = "other", cert = pem, enabled = value }))[fingerprint].Count);
+    foreach (var value in new object?[] { false, 0, "0", "false", "invalid", null })
+    {
+        var disabled = new { uuid = "other", cert = pem, enabled = value };
+        AssertEqual(0, PairedDeviceTrust.Read(Profile(defaultDevice, disabled)).Count);
+        AssertEqual(0, PairedDeviceTrust.Read(Profile(disabled, defaultDevice)).Count);
+    }
+    return Task.CompletedTask;
+}
+
 static async Task TestSunshineOverview()
 {
     var requestCount = 0;
+    var inventoryCapability = "";
     using var httpClient = new HttpClient(new FakeHttpHandler((request, _) =>
     {
         var requestNumber = Interlocked.Increment(ref requestCount);
@@ -176,7 +200,7 @@ static async Task TestSunshineOverview()
             "/api/apps" => "{\"apps\":[{\"name\":\"Desktop\"},{\"name\":\"Steam\"}]}",
             "/api/clients/list" => "{\"named_certs\":[{\"name\":\"Tablet\"}]}",
             "/serverinfo" => "<root status_code=\"200\"><currentgame>881448767</currentgame><state>SUNSHINE_SERVER_BUSY</state></root>",
-            "/api/piulink/state" => "{\"currentApplicationId\":881448767,\"activeStreams\":0,\"displays\":[]}",
+            "/api/piulink/state" => "{\"currentApplicationId\":881448767,\"activeStreams\":0,\"displays\":[]" + inventoryCapability + "}",
             _ => throw new InvalidOperationException("Unexpected Sunshine API path.")
         };
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
@@ -194,6 +218,14 @@ static async Task TestSunshineOverview()
     AssertEqual(881448767, overview.CurrentApplicationId);
     AssertEqual(0, overview.ActiveStreamCount);
     AssertEqual(true, overview.HasRetainedApplication);
+    AssertEqual(false, overview.LiveDisplayInventory);
+    foreach (var (value, expected) in new[] { ("true", true), ("false", false), ("\"true\"", false) })
+    {
+        inventoryCapability = ",\"liveDisplayInventory\":" + value;
+        var advertised = await client.GetOverviewAsync("admin", "secret");
+        AssertEqual(expected, advertised.LiveDisplayInventory);
+        AssertEqual(true, advertised.HasRetainedApplication);
+    }
 }
 
 static async Task TestSunshineReadFailures()
@@ -679,6 +711,14 @@ static Task TestSessionGuardianActiveReset()
     AssertEqual(
         SunshineSessionGuardState.GracePeriod,
         guardian.Observe(retained, startedAt.AddSeconds(18)).State);
+    AssertEqual(SunshineSessionGuardState.Unknown,
+        guardian.Observe(retained with { ActiveStreamCount = -1 }, startedAt.AddSeconds(20)).State);
+    AssertEqual(SunshineSessionGuardState.GracePeriod,
+        guardian.Observe(retained, startedAt.AddSeconds(30)).State);
+    AssertEqual(SunshineSessionGuardState.ActiveStream,
+        guardian.Observe(active with { CurrentApplicationId = 0 }, startedAt.AddSeconds(31)).State);
+    AssertEqual(SunshineSessionGuardState.Ready,
+        guardian.Observe(retained with { CurrentApplicationId = 0 }, startedAt.AddSeconds(32)).State);
     return Task.CompletedTask;
 }
 

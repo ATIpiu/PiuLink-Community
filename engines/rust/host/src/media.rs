@@ -1,4 +1,6 @@
 use crate::{
+    codec::Codec,
+    encoded_frame::EncodedFrame,
     video_cipher::VideoCipher,
     video_header::pl_write_header,
     video_sender::{pl_video_shard, pl_video_source},
@@ -6,7 +8,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use rusty_enet::{Event, Host, HostSettings};
 use std::{
-    io::{self, Read},
+    io::{self, BufReader},
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -20,46 +22,76 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub struct Mode {
+    codec: Codec,
     width: u32,
     height: u32,
     fps: u32,
+    rate: crate::frame_rate::FrameRate,
     packet: usize,
+    min_fec: u32,
     csc: u32,
     bitrate_kbps: u32,
+    link_kbps: u32,
     audio_ms: u32,
+    audio_bps: i32,
+    audio_layout: crate::stream_budget::AudioLayout,
 }
 impl Mode {
-    pub fn from_sdp(s: &str) -> Result<Self> {
-        let field = |key: &str| -> Result<u32> {
-            s.lines()
-                .filter_map(|l| l.trim().strip_prefix("a=")?.split_once(':'))
-                .find(|(k, _)| *k == key)
-                .context("missing announced parameter")?
-                .1
-                .trim()
-                .parse()
-                .context("invalid announced value")
-        };
+    pub fn check_launch(self, requested: Option<&str>) -> Result<Self> {
+        if let Some(mode) = requested {
+            ensure!(
+                mode == format!("{}x{}x{}", self.width, self.height, self.fps),
+                "announced mode differs from launch"
+            );
+        }
+        Ok(self)
+    }
+    pub fn from_sdp(
+        s: &str,
+        host: Option<&str>,
+        custom: Option<crate::stream_budget::AudioLayout>,
+    ) -> Result<Self> {
+        let offer = crate::announce::parse(s.as_bytes()).context("invalid RTSP announcement")?;
         ensure!(
-            field("x-nv-vqos[0].bitStreamFormat")? == 0,
-            "only AVC is available"
+            (1..=120).contains(&offer.fps),
+            "unsupported video frame rate"
         );
+        let codec = match offer.codec {
+            0 => Codec::Avc,
+            1 if crate::codec::hevc_available() => Codec::Hevc,
+            2 if crate::codec::av1_available() => Codec::Av1,
+            _ => anyhow::bail!("unsupported video codec"),
+        };
+        ensure!(offer.hdr == 0, "capture requires SDR");
+        ensure!(offer.chroma == 0, "capture requires 4:2:0 chroma");
+        let encryption = offer.encryption | if offer.nv_flags & 0x20 != 0 { 4 } else { 0 };
         ensure!(
-            field("x-ss-general.encryptionEnabled")? & 7 == 7,
+            encryption & 7 == 7,
             "encrypted control, video and audio required"
         );
-        ensure!(
-            field("x-nv-audio.surround.numChannels")? == 2,
-            "only stereo audio is available"
-        );
+        let budget = crate::stream_budget::StreamBudget::from_offer(&offer, host, custom)
+            .context("unsupported audio channel count")?;
         let m = Self {
-            width: field("x-nv-video[0].clientViewportWd")?,
-            height: field("x-nv-video[0].clientViewportHt")?,
-            fps: field("x-nv-video[0].maxFPS")?,
-            audio_ms: field("x-nv-aqos.packetDuration")?,
-            bitrate_kbps: field("x-nv-vqos[0].bw.maximumBitrateKbps")?,
-            csc: field("x-nv-video[0].encoderCscMode")?,
-            packet: field("x-nv-video[0].packetSize")? as usize,
+            codec,
+            width: offer.width.try_into()?,
+            height: offer.height.try_into()?,
+            fps: offer.fps.try_into()?,
+            rate: crate::frame_rate::FrameRate::negotiated(
+                offer.fps.try_into()?,
+                offer.refresh.try_into()?,
+            ),
+            audio_ms: offer.packet_duration.try_into()?,
+            bitrate_kbps: budget.video_kbps.try_into()?,
+            link_kbps: if offer.configured > 0 {
+                offer.configured.try_into()?
+            } else {
+                u32::try_from(budget.video_kbps)?.saturating_mul(120) / 100
+            },
+            audio_bps: budget.audio_bps,
+            audio_layout: budget.layout,
+            csc: offer.colorspace.try_into()?,
+            packet: offer.packet_size.try_into()?,
+            min_fec: offer.fec_min.try_into()?,
         };
         ensure!(
             (64..=3840).contains(&m.width)
@@ -69,7 +101,6 @@ impl Mode {
                 && m.csc <= 3
                 && m.width % 2 == 0
                 && m.height % 2 == 0
-                && (1..=120).contains(&m.fps)
                 && (256..=1472).contains(&m.packet),
             "unsupported video dimensions or packet size"
         );
@@ -78,7 +109,9 @@ impl Mode {
 }
 
 pub fn encoder_path() -> Result<PathBuf> {
-    let path = match std::env::var_os("PIULINK_FFMPEG") {
+    let path = match std::env::var_os("PIULINK_FFMPEG").filter(|_| {
+        std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--installed"))
+    }) {
         Some(path) => PathBuf::from(path),
         None => std::env::current_exe()?
             .with_file_name("codecs")
@@ -91,9 +124,53 @@ pub fn encoder_path() -> Result<PathBuf> {
     Ok(path)
 }
 
+#[derive(Clone)]
+enum DesktopSource {
+    GraphicsCapture(String),
+    Duplication(String),
+    // The GDI desktop uses physical coordinates relative to the primary monitor.
+    // It supplies an SDR image even when DWM composites this output in scRGB.
+    Gdi([u16; 32]),
+}
+
+impl DesktopSource {
+    fn input(&self, command: &mut Command, mode: Mode) -> Result<()> {
+        match self {
+            Self::GraphicsCapture(filter) | Self::Duplication(filter) => {
+                command.args(["-f", "lavfi", "-i", filter]);
+            }
+            Self::Gdi(name) => {
+                let display =
+                    crate::display::current_mode(name).context("capture output disappeared")?;
+                let origin = unsafe { display.Anonymous1.Anonymous2.dmPosition };
+
+                command.args([
+                    "-f",
+                    "gdigrab",
+                    "-framerate",
+                    &mode.rate.to_string(),
+                    "-offset_x",
+                    &origin.x.to_string(),
+                    "-offset_y",
+                    &origin.y.to_string(),
+                    "-video_size",
+                    &format!("{}x{}", display.dmPelsWidth, display.dmPelsHeight),
+                    "-i",
+                    "desktop",
+                ]);
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Capture {
     child: Child,
-    frames: mpsc::Receiver<Vec<u8>>,
+    source: DesktopSource,
+    hardware: bool,
+    first: Option<EncodedFrame>,
+    clock: Option<(Duration, Instant)>,
+    frames: mpsc::Receiver<EncodedFrame>,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -102,53 +179,197 @@ impl Drop for Capture {
     }
 }
 impl Capture {
-    fn start(m: Mode) -> Result<Self> {
-        let executable = encoder_path()?;
-        let range = if m.csc & 1 == 1 { "pc" } else { "tv" };
-        let matrix = if m.csc >> 1 == 1 {
+    fn presentation_time(&mut self, pts: Option<Duration>) -> Option<Instant> {
+        let pts = pts?;
+        let now = Instant::now();
+        let (first, origin) = *self.clock.get_or_insert((pts, now));
+        Some(origin.checked_add(pts.checked_sub(first)?)?.min(now))
+    }
+
+    fn start(m: Mode, output: Option<&str>) -> Result<Self> {
+        let index = output
+            .map(crate::display::output_index)
+            .transpose()?
+            .unwrap_or(0);
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::{
+            Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, CreateDXGIFactory1, IDXGIFactory1,
+            IDXGIOutput6,
+        };
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+        let output = unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)? };
+        let desc = unsafe { output.GetDesc()? };
+        let primary = DesktopSource::GraphicsCapture(format!(
+            "gfxcapture=hmonitor={}:max_framerate={}:width={}:height={}:resize_mode=scale_aspect:output_fmt=bgra",
+            desc.Monitor.0 as usize, m.rate, m.width, m.height
+        ));
+        // Desktop Duplication in BGRA clips boosted scRGB whites before an encoder
+        // can recover them. Use the SDR desktop rendition on HDR or unknown outputs.
+        let space = output
+            .cast::<IDXGIOutput6>()
+            .and_then(|output6| unsafe { output6.GetDesc1() })
+            .ok()
+            .map(|d| d.ColorSpace);
+        let fallback = match space {
+            Some(space) if space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => {
+                DesktopSource::Duplication(format!(
+                    "ddagrab=output_idx={index}:framerate={}:output_fmt=bgra",
+                    m.rate
+                ))
+            }
+            _ => DesktopSource::Gdi(desc.DeviceName),
+        };
+        Self::try_sources(m, &encoder_path()?, &primary, &fallback)
+    }
+
+    fn try_sources(
+        m: Mode,
+        executable: &std::path::Path,
+        primary: &DesktopSource,
+        fallback: &DesktopSource,
+    ) -> Result<Self> {
+        for (capture_source, hardware) in [
+            (primary, true),
+            (primary, false),
+            (fallback, true),
+            (fallback, false),
+        ] {
+            if m.codec == Codec::Av1 && !hardware {
+                continue;
+            }
+            let mut capture = Self::spawn(m, executable, capture_source, hardware)?;
+            match capture.frames.recv_timeout(Duration::from_secs(3)) {
+                Ok(frame) => {
+                    capture.first = Some(frame);
+                    return Ok(capture);
+                }
+                Err(_) => continue,
+            }
+        }
+        anyhow::bail!(
+            "Windows screen capture could not start {} encoding",
+            m.codec.format()
+        )
+    }
+
+    fn spawn(
+        m: Mode,
+        executable: &std::path::Path,
+        source: &DesktopSource,
+        hardware: bool,
+    ) -> Result<Self> {
+        // Both encoders currently consume an 8-bit SDR surface.
+        let color = crate::colorspace::Colorspace::from_client(m.csc as i32, 0, false);
+        let metadata = color.codec();
+        let range = if color.full_range { "pc" } else { "tv" };
+        let matrix = if metadata.swscale == 1 {
             "bt709"
         } else {
             "smpte170m"
         };
         let mut command = Command::new(executable);
-        command
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("ddagrab=output_idx=0:framerate={}:output_fmt=bgra", m.fps),
-                "-an",
-                "-vf",
-                &format!(
-                    "hwdownload,format=bgra,scale={}:{}:flags=fast_bilinear:out_range={range}:out_color_matrix={matrix}",
-                    m.width, m.height
-                ),
-                "-pix_fmt",
-                "yuv420p",
-                "-color_range", range, "-colorspace", matrix,
+        command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        source.input(&mut command, m)?;
+        command.args([
+            "-an",
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "1:90000",
+        ]);
+        if !matches!(source, DesktopSource::GraphicsCapture(_)) || !hardware || m.csc != 2 {
+            let download = match source {
+                DesktopSource::Gdi(_) => "",
+                _ => "hwdownload,format=bgra,",
+            };
+            let filter = format!(
+                "{download}scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format=yuv420p,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                w=m.width, h=m.height
+            );
+            command.args(["-vf", &filter, "-pix_fmt", "yuv420p"]);
+        }
+        command.args([
+            "-color_range",
+            &metadata.range.to_string(),
+            "-colorspace",
+            &metadata.matrix.to_string(),
+            "-color_primaries",
+            &metadata.primaries.to_string(),
+            "-color_trc",
+            &metadata.transfer.to_string(),
+            "-g",
+            &m.fps.to_string(),
+            "-b:v",
+            &format!("{}k", m.bitrate_kbps),
+            "-maxrate",
+            &format!("{}k", m.bitrate_kbps),
+        ]);
+        if hardware {
+            command.args([
                 "-c:v",
-                "libx264",
+                m.codec.encoder(true),
+                "-preset",
+                "p2",
+                "-tune",
+                "ull",
+                "-bf",
+                "0",
+                "-delay",
+                "0",
+                "-zerolatency",
+                "1",
+                "-rc",
+                "cbr",
+                "-bufsize",
+                &format!("{}k", (m.bitrate_kbps / m.fps).max(1)),
+            ]);
+            // The NVENC defaults disable filler. Some drivers emit filler
+            // NALs in CBR mode; remove only the codec's filler type.
+            match m.codec {
+                Codec::Avc => {
+                    command.args(["-aud", "1", "-bsf:v", "filter_units=remove_types=12"]);
+                }
+                Codec::Hevc => {
+                    command.args(["-aud", "1", "-bsf:v", "filter_units=remove_types=38"]);
+                }
+                Codec::Av1 => {}
+            }
+        } else {
+            command.args([
+                "-c:v",
+                m.codec.encoder(false),
                 "-preset",
                 "ultrafast",
                 "-tune",
                 "zerolatency",
-                "-b:v",
+                "-bufsize",
                 &format!("{}k", m.bitrate_kbps),
-                "-maxrate", &format!("{}k", m.bitrate_kbps),
-                "-bufsize", &format!("{}k", m.bitrate_kbps),
-                "-g",
-                &m.fps.to_string(),
-                "-x264-params",
-                "aud=1:repeat-headers=1:scenecut=0",
+            ]);
+            command.args(match m.codec {
+                Codec::Avc => ["-x264-params", "aud=1:repeat-headers=1:scenecut=0"],
+                Codec::Hevc => [
+                    "-x265-params",
+                    "aud=1:repeat-headers=1:scenecut=0:open-gop=0",
+                ],
+                Codec::Av1 => anyhow::bail!("software AV1 is disabled in automatic selection"),
+            });
+        }
+        command
+            .args([
+                "-map",
+                "0:v:0",
+                "-stats_mux_pre",
+                "pipe:2",
+                "-stats_mux_pre_fmt",
+                "PLFRAME {size} {key} {pts} {tb}",
+                "-flush_packets",
+                "1",
                 "-f",
-                "h264",
+                "data",
                 "pipe:1",
             ])
             .stdin(Stdio::null())
+            .stderr(Stdio::piped())
             .stdout(Stdio::piped());
         #[cfg(windows)]
         {
@@ -157,69 +378,169 @@ impl Capture {
         }
         let mut child = command.spawn()?;
         let mut output = child.stdout.take().context("capture pipe unavailable")?;
+        let mut meta = BufReader::new(
+            child
+                .stderr
+                .take()
+                .context("capture metadata unavailable")?,
+        );
         let (tx, frames) = mpsc::sync_channel(3);
         thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 32768];
-            let mut scan = 0;
-            while let Ok(n) = output.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                while let Some(i) = buf[scan..]
-                    .windows(5)
-                    .position(|p| p[..4] == [0, 0, 0, 1] && p[4] & 31 == 9)
-                {
-                    let split = scan + i;
-                    if split > 0 {
-                        let tail = buf.split_off(split);
-                        if tx.send(std::mem::replace(&mut buf, tail)).is_err() {
-                            return;
+            let max = 4092 * (m.packet - 16) - 8;
+            loop {
+                match EncodedFrame::read(&mut meta, &mut output, max) {
+                    Ok(Some(frame)) => {
+                        if tx.send(frame).is_err() {
+                            break;
                         }
                     }
-                    scan = 5;
+                    Ok(None) => break,
+                    Err(error) => {
+                        eprintln!("Reading encoded frame: {error}");
+                        break;
+                    }
                 }
-                if buf.len() > 4 * 1024 * 1024 {
-                    break;
-                }
-                scan = scan.max(buf.len().saturating_sub(4));
             }
         });
-        Ok(Self { child, frames })
+        Ok(Self {
+            child,
+            source: source.to_owned(),
+            hardware,
+            frames,
+            first: None,
+            clock: None,
+        })
     }
 }
 
 struct Sender {
+    source: std::net::IpAddr,
+    timer: crate::network_send::Timer,
+    next_frame_start: Instant,
+    epoch: Instant,
+    last_presentation: Instant,
     seq: u32,
     frame: u32,
     cipher: VideoCipher,
 }
+
+// The FFmpeg subprocess cannot invalidate references or force a picture type
+// on a queued frame. Race a fresh encoder's IDR against the active GOP. Keep
+// sending the active stream until an independently decodable picture is ready.
+#[derive(Default)]
+struct Refresh {
+    pending: Option<Capture>,
+    attempted: Option<Instant>,
+}
+impl Refresh {
+    fn request(&mut self, mode: Mode, active: &Capture) {
+        if self.pending.is_some()
+            || self
+                .attempted
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+        {
+            return;
+        }
+        self.attempted = Some(Instant::now());
+        match encoder_path()
+            .and_then(|exe| Capture::spawn(mode, &exe, &active.source, active.hardware))
+        {
+            Ok(next) => self.pending = Some(next),
+            Err(err) => eprintln!("Starting keyframe encoder: {err}"),
+        }
+    }
+
+    fn poll(&mut self, active: &mut Capture) {
+        let Some(next) = self.pending.as_mut() else {
+            return;
+        };
+        match next.frames.try_recv() {
+            Ok(au) if au.key => {
+                next.first = Some(au);
+                std::mem::swap(active, next);
+            }
+            Ok(_) | Err(mpsc::TryRecvError::Empty)
+                if self
+                    .attempted
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2)) =>
+            {
+                return
+            }
+            _ => {}
+        }
+        self.pending.take();
+    }
+}
 impl Sender {
-    fn send(&mut self, sock: &UdpSocket, to: SocketAddr, au: &[u8], m: Mode) -> Result<()> {
+    fn send(
+        &mut self,
+        sock: &UdpSocket,
+        to: SocketAddr,
+        frame: &EncodedFrame,
+        captured: Option<Instant>,
+        m: Mode,
+    ) -> Result<()> {
+        let au = &frame.data;
+        self.frame = self
+            .frame
+            .checked_add(frame.skipped_before)
+            .context("frame counter exhausted")?;
         let capacity = m.packet - 16;
         let mut header = [0; 8];
-        let idr = au.windows(4).any(|p| p[..3] == [0, 0, 1] && p[3] & 31 == 5);
+        let idr = frame.key;
         ensure!(
-            pl_write_header(&mut header, au.len(), capacity as u32, idr, false, 0),
+            pl_write_header(
+                &mut header,
+                au.len(),
+                capacity as u32,
+                idr,
+                false,
+                captured.map_or(0, |t| t.elapsed().as_micros().min(i64::MAX as u128) as i64)
+            ),
             "invalid header"
         );
         let mut data = Vec::with_capacity(8 + au.len());
         data.extend_from_slice(&header);
         data.extend_from_slice(au);
         let packets = data.len().div_ceil(capacity);
-        // GF(256) supports at most 255 data and repair shards per block.
-        let protected = packets <= 4 * 212;
-        let blocks = packets.div_ceil(if protected { 212 } else { 1023 });
-        ensure!(blocks <= 4, "encoded frame exceeds GameStream limit");
-        let per_block = packets.div_ceil(blocks);
-        let pts = ((self.frame as u64 - 1) * 90000 / u64::from(m.fps)) as u32;
-        let start = Instant::now();
-        let mut bytes_sent: u64 = 0;
-        for (b, part) in data.chunks(per_block * capacity).enumerate() {
+        let layout = crate::video_fec::FrameLayout::new(
+            data.len() + 32 * packets,
+            capacity + 32,
+            crate::stream_budget::FEC_PERCENT as u32,
+        )
+        .context("encoded frame exceeds GameStream limit")?;
+        let blocks = layout.blocks;
+        let presented = captured
+            .unwrap_or(self.next_frame_start)
+            .max(self.last_presentation);
+        self.last_presentation = presented;
+        let elapsed = presented.duration_since(self.epoch).as_nanos();
+        let pts = ((elapsed * 90_000 + 500_000_000) / 1_000_000_000) as u32;
+        let start = Instant::now().max(self.next_frame_start);
+        let total_shards = data
+            .chunks(layout.source_per_block * capacity)
+            .map(|block| {
+                let count = block.len().div_ceil(capacity) as u32;
+                count + layout.repair(count, m.min_fec).0
+            })
+            .sum();
+        // The legacy pacing limits the sender to a fast LAN. Subdivide each
+        // batch so a slower negotiated link doesn't receive a 64 KiB burst.
+        let link = crate::network_send::LinkPacing::new(
+            capacity + 64 + 28,
+            total_shards,
+            m.link_kbps,
+            m.fps,
+        );
+        let mut link_due = start;
+        let mut pacing = crate::video_sender::Pacing::default();
+        ensure!(
+            crate::video_sender::pl_pacing_init(&mut pacing, capacity + 32),
+            "invalid video shard size"
+        );
+        for (b, part) in data.chunks(layout.source_per_block * capacity).enumerate() {
             let count = part.len().div_ceil(capacity) as u32;
-            let parity = if protected { count.div_ceil(5) } else { 0 };
-            let percent = if protected { 20 } else { 0 };
+            let (parity, percent) = layout.repair(count, m.min_fec);
             let mut shards = vec![vec![0u8; 64 + capacity]; (count + parity) as usize];
             for (i, chunk) in part.chunks(capacity).enumerate() {
                 let packet = &mut shards[i];
@@ -249,7 +570,7 @@ impl Sender {
                     "encoding video repair shards"
                 );
             }
-            for (i, mut packet) in shards.into_iter().enumerate() {
+            for (i, packet) in shards.iter_mut().enumerate() {
                 pl_video_shard(
                     (&mut packet[32..64]).try_into()?,
                     self.seq,
@@ -261,46 +582,48 @@ impl Sender {
                     b as u8,
                     (blocks - 1) as u8,
                 );
-                // Pace IDRs to avoid overflowing the receiver's socket queue.
-                if bytes_sent >= 8192 {
-                    let due = Duration::from_micros(
-                        bytes_sent * 8_000
-                            / u64::from(m.bitrate_kbps.saturating_mul(4).clamp(16_000, 300_000)),
-                    );
-                    if let Some(delay) = due.checked_sub(start.elapsed()) {
-                        thread::sleep(delay);
-                    }
-                }
-                bytes_sent += packet.len() as u64;
                 let (prefix, ciphertext) = packet.split_at_mut(32);
                 ensure!(
                     self.cipher.seal(self.frame, prefix.try_into()?, ciphertext),
                     "video seal failed"
                 );
-                // The same nonblocking socket receives endpoint pings. A busy NIC can
-                // temporarily fill its transmit buffer, particularly on an IDR frame.
-                let until = Instant::now() + Duration::from_millis(50);
-                loop {
-                    match sock.send_to(&packet, to) {
-                        Ok(n) => {
-                            ensure!(n == packet.len(), "incomplete video datagram");
-                            break;
-                        }
-                        Err(e)
-                            if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until =>
-                        {
-                            thread::sleep(Duration::from_millis(1))
-                        }
-                        Err(e) => return Err(e).context("sending video datagram"),
+            }
+            let mut first = 0;
+            for end in 1..=shards.len() {
+                let mut offset = -1;
+                if crate::video_sender::pl_pacing_due(
+                    &mut pacing,
+                    (end - first) as u32,
+                    end == shards.len(),
+                    &mut offset,
+                ) {
+                    if offset >= 0 {
+                        self.timer
+                            .wait_until(start + Duration::from_nanos(offset as u64))?;
                     }
+                    for batch in shards[first..end].chunks(link.batch_size) {
+                        self.timer.wait_until(link_due)?;
+                        let dispatched = Instant::now();
+                        crate::network_send::send(sock, self.source, to, batch)?;
+                        // Preserve the timeline on short timer overshoots. Limit
+                        // catch-up after a long FEC computation to one millisecond.
+                        link_due = link_due.max(dispatched - Duration::from_millis(1))
+                            + link.interval * batch.len() as u32;
+                    }
+                    first = end;
                 }
             }
             self.seq = self.seq.wrapping_add(count + parity);
         }
+        self.next_frame_start = link_due
+            .max(start + Duration::from_nanos(crate::video_sender::pl_pacing_end(&pacing) as u64));
         if self.frame == 1 {
             eprintln!(
-                "Sent desktop frame 1: {}x{} AVC, {packets} data packets, protected={protected}",
-                m.width, m.height
+                "Sent desktop frame 1: {}x{} {}, {packets} data packets, protected={}",
+                m.width,
+                m.height,
+                m.codec.format(),
+                layout.percent != 0
             );
         }
         self.frame = self
@@ -313,7 +636,9 @@ impl Sender {
 
 pub fn stream(
     client_ip: std::net::IpAddr,
+    local_ip: std::net::IpAddr,
     audio: UdpSocket,
+    mut audio_route: Option<crate::audio_route::Route>,
     key_id: u32,
     control: UdpSocket,
     video: UdpSocket,
@@ -321,6 +646,7 @@ pub fn stream(
     ping: &[u8],
     key: &[u8; 16],
     mode: Mode,
+    output: Option<&str>,
     stop: &AtomicBool,
 ) -> Result<()> {
     video.set_nonblocking(true)?;
@@ -337,10 +663,17 @@ pub fn stream(
     let mut sound = None;
     let mut peer_id = None;
     let mut input = crate::input::SessionInput::default();
+    let mut refresh = Refresh::default();
     let mut dest = None;
     let mut last = Instant::now();
     let mut received_frame = Instant::now();
+    let epoch = Instant::now();
     let mut sender = Sender {
+        source: local_ip,
+        timer: crate::network_send::Timer::open()?,
+        next_frame_start: epoch,
+        epoch,
+        last_presentation: epoch,
         seq: 0,
         frame: 1,
         cipher: VideoCipher::new(key).context("invalid video key")?,
@@ -359,7 +692,11 @@ pub fn stream(
                 Event::Connect { peer, .. } => peer.disconnect_now(0),
                 Event::Disconnect { peer, .. } if Some(peer.id()) == peer_id => return Ok(()),
                 Event::Receive { peer, packet, .. } if Some(peer.id()) == peer_id => {
-                    input.receive(key, packet.data())?;
+                    if let (Some(_), Some(active)) =
+                        (input.receive(key, packet.data())?, capture.as_ref())
+                    {
+                        refresh.request(mode, active);
+                    }
                 }
                 _ => {}
             }
@@ -380,33 +717,63 @@ pub fn stream(
         }
         if let (Some(_), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
-                capture = Some(Capture::start(mode)?);
-                sound = Some(crate::audio::Worker::start(
-                    audio_socket.take().context("missing audio socket")?,
-                    addr.ip(),
-                    ping,
-                    key,
-                    key_id,
-                    mode.audio_ms,
-                )?);
+                capture = Some(Capture::start(mode, output)?);
+                if let Some(route) = audio_route.take() {
+                    sound = crate::audio::Worker::start(
+                        audio_socket.take().context("missing audio socket")?,
+                        addr.ip(),
+                        ping,
+                        key,
+                        key_id,
+                        mode.audio_ms,
+                        mode.audio_bps,
+                        mode.audio_layout,
+                        route,
+                    )
+                    .map_err(|e| eprintln!("Audio: worker could not start: {e}"))
+                    .ok();
+                } else {
+                    eprintln!("Audio: disabled by stream_audio");
+                }
                 received_frame = Instant::now();
             }
-            if let Some(worker) = sound.as_mut() {
-                worker.check()?;
+            if let Some(Err(error)) = sound.as_mut().map(crate::audio::Worker::check) {
+                eprintln!("Audio: worker stopped: {error}");
+                sound = None;
             }
-            match capture.as_ref().unwrap().frames.try_recv() {
+            let capture = capture.as_mut().unwrap();
+            refresh.poll(capture);
+            match capture
+                .first
+                .take()
+                .map_or_else(|| capture.frames.try_recv(), Ok)
+            {
                 Ok(frame) => {
-                    sender.send(&video, addr, &frame, mode)?;
+                    let captured = capture.presentation_time(frame.pts);
+                    sender.send(&video, addr, &frame, captured, mode)?;
+                    if refresh.pending.is_some() && frame.key {
+                        refresh.pending.take();
+                    }
                     received_frame = Instant::now();
+                    continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("capture/encoder stopped"),
-                _ => ensure!(
-                    received_frame.elapsed() < Duration::from_secs(10),
-                    "desktop capture timed out"
-                ),
+                Err(mpsc::TryRecvError::Empty) => {
+                    // WGC may emit nothing on a completely stationary desktop.
+                    // Obtain a fresh keyframe before the client's video timeout.
+                    if received_frame.elapsed() >= Duration::from_secs(3) {
+                        refresh.request(mode, capture);
+                    }
+                    ensure!(
+                        received_frame.elapsed() < Duration::from_secs(10),
+                        "desktop capture timed out"
+                    );
+                }
             }
         }
-        thread::sleep(Duration::from_millis(1));
+        sender
+            .timer
+            .wait_until(Instant::now() + Duration::from_millis(1))?;
     }
     Ok(())
 }
@@ -414,22 +781,177 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    const SDP: &str = "a=x-nv-vqos[0].bw.maximumBitrateKbps:8000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
+    const SDP: &str = "a=x-nv-audio.surround.channelMask:3\r\na=x-nv-audio.surround.AudioQuality:0\r\na=x-nv-video[0].maxNumReferenceFrames:1\r\na=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:8000\r\na=x-nv-vqos[0].bitStreamFormat:0\r\na=x-ss-general.encryptionEnabled:7\r\na=x-nv-aqos.packetDuration:5\r\na=x-nv-audio.surround.numChannels:2\r\na=x-nv-video[0].clientViewportWd:1280\r\na=x-nv-video[0].clientViewportHt:720\r\na=x-nv-video[0].maxFPS:30\r\na=x-nv-video[0].encoderCscMode:3\r\na=x-nv-video[0].packetSize:1024\r\n";
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and the bundled FFmpeg"]
+    fn refresh_starts_a_decodable_gop_on_the_selected_desktop() {
+        let mode = Mode::from_sdp(
+            &SDP.replace("encoderCscMode:3", "encoderCscMode:2"),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut capture = Capture::start(mode, None).unwrap();
+        assert!(capture.first.take().unwrap().key);
+        let old_pid = capture.child.id();
+        let mut refresh = Refresh::default();
+        refresh.request(mode, &capture);
+        let pending = refresh.pending.as_ref().unwrap().child.id();
+        refresh.request(mode, &capture);
+        assert_eq!(refresh.pending.as_ref().unwrap().child.id(), pending);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while capture.child.id() == old_pid && Instant::now() < deadline {
+            refresh.poll(&mut capture);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(capture.child.id(), pending);
+        assert!(capture.first.take().unwrap().key);
+        let next = capture.frames.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!next.key);
+    }
+
+    #[test]
+    #[ignore = "requires the Windows desktop and packaged HEVC codecs"]
+    fn hevc_hardware_and_software_produce_decodable_access_units() {
+        use std::io::Write;
+        let mode = Mode::from_sdp(&SDP.replace("Format:0", "Format:1"), None, None).unwrap();
+        let exe = encoder_path().unwrap();
+        for hardware in [true, false] {
+            let capture = Capture::spawn(mode, &exe,
+                &DesktopSource::GraphicsCapture("gfxcapture=monitor_idx=0:width=1280:height=720:resize_mode=scale_aspect:output_fmt=bgra".into()),
+                hardware).unwrap();
+            let first = capture.frames.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(first.key && mode.codec.random_access(&first.data));
+            let mut bytes = first.data;
+            bytes.extend(
+                capture
+                    .frames
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .data,
+            );
+            let mut decoder = Command::new(&exe)
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "hevc",
+                    "-i",
+                    "pipe:0",
+                    "-frames:v",
+                    "2",
+                    "-f",
+                    "framemd5",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            decoder.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let result = decoder.wait_with_output().unwrap();
+            assert!(result.status.success());
+            let frames = String::from_utf8(result.stdout).unwrap();
+            assert!(frames.contains("1280x720"));
+            assert_eq!(frames.lines().filter(|s| s.starts_with("0,")).count(), 2);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop, AV1 NVENC and the shipped codecs"]
+    fn av1_recovers_from_unavailable_graphics_capture_at_the_negotiated_size() {
+        use std::io::Write;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        let output = unsafe {
+            factory
+                .EnumAdapters1(0)
+                .unwrap()
+                .EnumOutputs(0)
+                .unwrap()
+                .GetDesc()
+        }
+        .unwrap();
+        let mode = Mode::from_sdp(
+            &SDP.replace("Format:0", "Format:2")
+                .replace("ViewportHt:720", "ViewportHt:800"),
+            None,
+            None,
+        )
+        .unwrap();
+        let exe = encoder_path().unwrap();
+        let mut capture = Capture::try_sources(
+            mode,
+            &exe,
+            &DesktopSource::GraphicsCapture("unavailable_capture_filter".into()),
+            &DesktopSource::Gdi(output.DeviceName),
+        )
+        .unwrap();
+        assert!(matches!(capture.source, DesktopSource::Gdi(_)) && capture.hardware);
+        let first = capture.first.take().unwrap();
+        assert!(first.key);
+        let mut decoder = Command::new(exe)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "obu",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-f",
+                "framemd5",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        decoder
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&first.data)
+            .unwrap();
+        let result = decoder.wait_with_output().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("1280x800"));
+    }
+
     #[test]
     fn accepts_encrypted_avc_and_rejects_unsupported_offers() {
-        let mode = Mode::from_sdp(SDP).unwrap();
+        let mode = Mode::from_sdp(SDP, None, None).unwrap();
+        assert_eq!(mode.min_fec, 0);
+        for field in [
+            "x-nv-video[0].dynamicRangeMode",
+            "x-ss-video[0].chromaSamplingType",
+        ] {
+            assert!(Mode::from_sdp(&format!("{SDP}a={field}:1\r\n"), None, None).is_err());
+        }
+        let negotiated = format!("{SDP}a=x-nv-vqos[0].fec.minRequiredFecPackets:2\r\n");
+        assert_eq!(Mode::from_sdp(&negotiated, None, None).unwrap().min_fec, 2);
+        assert!(
+            Mode::from_sdp(&negotiated.replace("Packets:2", "Packets:-1"), None, None).is_err()
+        );
+        assert!(mode.check_launch(Some("1280x720x30")).is_ok());
+        assert!(mode.check_launch(Some("1280x720x60")).is_err());
         assert_eq!(
             (mode.width, mode.height, mode.fps, mode.packet),
             (1280, 720, 30, 1024)
         );
         for (from, to) in [
             ("Enabled:7", "Enabled:3"),
-            ("Format:0", "Format:1"),
+            ("Format:0", "Format:3"),
             ("Wd:1280", "Wd:1279"),
             ("Size:1024", "Size:16"),
             ("maxFPS", "missing"),
         ] {
-            assert!(Mode::from_sdp(&SDP.replace(from, to)).is_err());
+            assert!(Mode::from_sdp(&SDP.replace(from, to), None, None).is_err());
         }
     }
 }

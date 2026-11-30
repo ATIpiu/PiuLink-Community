@@ -16,6 +16,7 @@ public sealed record SunshineOverview(
     public bool HasCurrentApplication => CurrentApplicationId != 0;
     public bool HasActiveStreams => ActiveStreamCount != 0; // Unknown fails closed.
     public bool HasRetainedApplication => HasCurrentApplication && !HasActiveStreams;
+    public bool LiveDisplayInventory { get; init; }
 }
 
 public sealed record SunshineDisplayPreparation(SunshineDisplayState State, int ActiveStreams,
@@ -67,7 +68,8 @@ public sealed record SunshineDisplayState(
 /// </summary>
 public sealed class SunshineApiClient : IDisposable
 {
-    public static readonly Uri DefaultEndpoint = new("https://localhost:47990/");
+    // The local engine binds its management listener to the IPv4 loopback address.
+    public static readonly Uri DefaultEndpoint = new("https://127.0.0.1:47990/");
     private static readonly Regex ActiveSessionsPattern = new(
         @"active sessions:\s*(\d+)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
@@ -130,7 +132,11 @@ public sealed class SunshineApiClient : IDisposable
             CountArray(apps.RootElement, "apps", "applications"),
             CountArray(clients.RootElement, "named_certs", "clients", "paired_clients"),
             currentApplicationId,
-            state.RootElement.GetProperty("activeStreams").GetInt32());
+            state.RootElement.GetProperty("activeStreams").GetInt32())
+        {
+            LiveDisplayInventory = state.RootElement.TryGetProperty("liveDisplayInventory", out var live) &&
+                                   live.ValueKind == JsonValueKind.True
+        };
     }
 
     public sealed record PairedDevice(string Id, string Name);

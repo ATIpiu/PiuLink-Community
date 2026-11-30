@@ -105,7 +105,7 @@ public partial class MainWindow
     {
         try
         {
-            return File.Exists(Path.Combine(PairedDisplaySecurity.ConfigDirectory, "..", "piulink-device-access.required"));
+            return File.Exists(Path.Combine(PairedDisplaySecurity.EngineDirectory, "piulink-device-access.required"));
         }
         catch (IOException) { return false; }
     }

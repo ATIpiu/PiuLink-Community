@@ -1,0 +1,534 @@
+path,scope,physical_lines_in_native_scope
+.clang-format,repository support or assets,
+.dockerignore,repository support or assets,
+.flake8,repository support or assets,
+.gitattributes,repository support or assets,
+.github/ISSUE_TEMPLATE/bug-report.yml,repository support or assets,
+.github/ISSUE_TEMPLATE/config.yml,repository support or assets,
+.github/copilot-instructions.md,repository support or assets,
+.github/dependabot.yml,repository support or assets,
+.github/matchers/copr-ci.json,repository support or assets,
+.github/matchers/docker.json,repository support or assets,
+.github/matchers/gcc-strip3.json,repository support or assets,
+.github/matchers/gcc.json,repository support or assets,
+.github/semantic.yml,repository support or assets,
+.github/workflows/_codeql.yml,repository support or assets,
+.github/workflows/_common-lint.yml,repository support or assets,
+.github/workflows/_release-notifier.yml,repository support or assets,
+.github/workflows/_top-issues.yml,repository support or assets,
+.github/workflows/_update-changelog.yml,repository support or assets,
+.github/workflows/_update-docs.yml,repository support or assets,
+.github/workflows/_update-flathub-repo.yml,repository support or assets,
+.github/workflows/_update-homebrew-repo.yml,repository support or assets,
+.github/workflows/_update-pacman-repo.yml,repository support or assets,
+.github/workflows/_update-winget-repo.yml,repository support or assets,
+.github/workflows/ci-archlinux.yml,repository support or assets,
+.github/workflows/ci-bundle.yml,repository support or assets,
+.github/workflows/ci-copr.yml,repository support or assets,
+.github/workflows/ci-flatpak.yml,repository support or assets,
+.github/workflows/ci-freebsd.yml,repository support or assets,
+.github/workflows/ci-homebrew.yml,repository support or assets,
+.github/workflows/ci-linux.yml,repository support or assets,
+.github/workflows/ci-macos.yml,repository support or assets,
+.github/workflows/ci-windows.yml,repository support or assets,
+.github/workflows/ci.yml,repository support or assets,
+.github/workflows/localize.yml,repository support or assets,
+.github/workflows/update-pages.yml,repository support or assets,
+.gitignore,repository support or assets,
+.gitmodules,repository support or assets,
+.prettierrc.json,repository support or assets,
+.readthedocs.yaml,repository support or assets,
+.rstcheck.cfg,repository support or assets,
+CMakeLists.txt,repository support or assets,
+DOCKER_README.md,repository support or assets,
+LICENSE,repository support or assets,
+NOTICE,repository support or assets,
+README.md,repository support or assets,
+cmake/FindLIBCAP.cmake,repository support or assets,
+cmake/FindLIBDRM.cmake,repository support or assets,
+cmake/FindLibva.cmake,repository support or assets,
+cmake/FindSystemd.cmake,repository support or assets,
+cmake/FindUdev.cmake,repository support or assets,
+cmake/FindWayland.cmake,repository support or assets,
+cmake/compile_definitions/common.cmake,repository support or assets,
+cmake/compile_definitions/linux.cmake,repository support or assets,
+cmake/compile_definitions/macos.cmake,repository support or assets,
+cmake/compile_definitions/unix.cmake,repository support or assets,
+cmake/compile_definitions/windows.cmake,repository support or assets,
+cmake/dependencies/Boost_Sunshine.cmake,repository support or assets,
+cmake/dependencies/FindOpus.cmake,repository support or assets,
+cmake/dependencies/common.cmake,repository support or assets,
+cmake/dependencies/ffmpeg.cmake,repository support or assets,
+cmake/dependencies/glad.cmake,repository support or assets,
+cmake/dependencies/libevdev_Sunshine.cmake,repository support or assets,
+cmake/dependencies/linux.cmake,repository support or assets,
+cmake/dependencies/macos.cmake,repository support or assets,
+cmake/dependencies/nlohmann_json.cmake,repository support or assets,
+cmake/dependencies/unix.cmake,repository support or assets,
+cmake/dependencies/windows.cmake,repository support or assets,
+cmake/macros/common.cmake,repository support or assets,
+cmake/macros/linux.cmake,repository support or assets,
+cmake/macros/macos.cmake,repository support or assets,
+cmake/macros/unix.cmake,repository support or assets,
+cmake/macros/windows.cmake,repository support or assets,
+cmake/packaging/common.cmake,repository support or assets,
+cmake/packaging/freebsd_custom_cpack.cmake,repository support or assets,
+cmake/packaging/linux.cmake,repository support or assets,
+cmake/packaging/macos.cmake,repository support or assets,
+cmake/packaging/unix.cmake,repository support or assets,
+cmake/packaging/windows.cmake,repository support or assets,
+cmake/packaging/windows_nsis.cmake,repository support or assets,
+cmake/packaging/windows_wix.cmake,repository support or assets,
+cmake/packaging/wix_resources/patch.xml,repository support or assets,
+cmake/packaging/wix_resources/sunshine-installer.wxs,repository support or assets,
+cmake/prep/build_version.cmake,repository support or assets,
+cmake/prep/constants.cmake,repository support or assets,
+cmake/prep/init.cmake,repository support or assets,
+cmake/prep/options.cmake,repository support or assets,
+cmake/prep/special_package_configuration.cmake,repository support or assets,
+cmake/scripts/binary_to_c.cmake,repository support or assets,
+cmake/targets/common.cmake,repository support or assets,
+cmake/targets/linux.cmake,repository support or assets,
+cmake/targets/macos.cmake,repository support or assets,
+cmake/targets/unix.cmake,repository support or assets,
+cmake/targets/windows.cmake,repository support or assets,
+crowdin.yml,repository support or assets,
+docker/clion-toolchain.dockerfile,repository support or assets,
+docker/debian-trixie.dockerfile,repository support or assets,
+docker/ubuntu-22.04.dockerfile,repository support or assets,
+docker/ubuntu-24.04.dockerfile,repository support or assets,
+docker/ubuntu-26.04.dockerfile,repository support or assets,
+docs/Doxyfile,repository support or assets,
+docs/api.js,repository support or assets,
+docs/api.md,repository support or assets,
+docs/app_examples.md,repository support or assets,
+docs/awesome_sunshine.md,repository support or assets,
+docs/building.md,repository support or assets,
+docs/changelog.md,repository support or assets,
+docs/configuration.js,repository support or assets,
+docs/configuration.md,repository support or assets,
+docs/contributing.md,repository support or assets,
+docs/doc-styles.css,repository support or assets,
+docs/gamestream_migration.md,repository support or assets,
+docs/getting_started.md,repository support or assets,
+docs/guides.md,repository support or assets,
+docs/images/applications.png,repository support or assets,
+docs/images/configuration-search.png,repository support or assets,
+docs/images/featured-apps.png,repository support or assets,
+docs/images/split-themes.png,repository support or assets,
+docs/images/troubleshooting-logs.png,repository support or assets,
+docs/images/vigembus-installer.png,repository support or assets,
+docs/legal.md,repository support or assets,
+docs/maintainers/README.md,repository support or assets,
+docs/maintainers/release.md,repository support or assets,
+docs/performance_tuning.md,repository support or assets,
+docs/third_party_packages.md,repository support or assets,
+docs/troubleshooting.md,repository support or assets,
+gh-pages-template/.readthedocs.yaml,repository support or assets,
+gh-pages-template/_config.yml,repository support or assets,
+gh-pages-template/_data/clients.yml,repository support or assets,
+gh-pages-template/_data/features.yml,repository support or assets,
+gh-pages-template/assets/img/banners/AdobeStock_231616343.jpeg,repository support or assets,
+gh-pages-template/assets/img/banners/AdobeStock_231616343_1920x1280.jpg,repository support or assets,
+gh-pages-template/assets/img/banners/AdobeStock_303330124.jpeg,repository support or assets,
+gh-pages-template/assets/img/banners/AdobeStock_303330124_1920x1280.jpg,repository support or assets,
+gh-pages-template/assets/img/banners/AdobeStock_305732536.jpeg,repository support or assets,
+gh-pages-template/assets/img/banners/AdobeStock_305732536_1920x1280.jpg,repository support or assets,
+gh-pages-template/assets/img/navbar-avatar.png,repository support or assets,
+gh-pages-template/assets/img/screenshots/01-sunshine-welcome-page.png,repository support or assets,
+gh-pages-template/index.html,repository support or assets,
+package-lock.json,repository support or assets,
+package.json,repository support or assets,
+packaging/linux/AppImage/AppRun,repository support or assets,
+packaging/linux/AppImage/dev.lizardbyte.app.Sunshine.desktop,repository support or assets,
+packaging/linux/Arch/PKGBUILD,repository support or assets,
+packaging/linux/Arch/sunshine.install,repository support or assets,
+packaging/linux/app-dev.lizardbyte.app.Sunshine.service.in,repository support or assets,
+packaging/linux/copr/Sunshine.spec,repository support or assets,
+packaging/linux/dev.lizardbyte.app.Sunshine.desktop,repository support or assets,
+packaging/linux/dev.lizardbyte.app.Sunshine.kwin.desktop.in,repository support or assets,
+packaging/linux/dev.lizardbyte.app.Sunshine.metainfo.xml,repository support or assets,
+packaging/linux/dev.lizardbyte.app.Sunshine.terminal.desktop,repository support or assets,
+packaging/linux/flatpak/README.md,repository support or assets,
+packaging/linux/flatpak/apps.json,repository support or assets,
+packaging/linux/flatpak/deps/flatpak-builder-tools,pinned dependency or absent checkout entry,
+packaging/linux/flatpak/deps/shared-modules,pinned dependency or absent checkout entry,
+packaging/linux/flatpak/dev.lizardbyte.app.Sunshine.desktop,repository support or assets,
+packaging/linux/flatpak/dev.lizardbyte.app.Sunshine.yml,repository support or assets,
+packaging/linux/flatpak/exceptions.json,repository support or assets,
+packaging/linux/flatpak/flathub.json,repository support or assets,
+packaging/linux/flatpak/modules/avahi.json,repository support or assets,
+packaging/linux/flatpak/modules/boost.json,repository support or assets,
+packaging/linux/flatpak/modules/cuda.json,repository support or assets,
+packaging/linux/flatpak/modules/ffmpeg.json,repository support or assets,
+packaging/linux/flatpak/modules/libevdev.json,repository support or assets,
+packaging/linux/flatpak/modules/miniupnpc.json,repository support or assets,
+packaging/linux/flatpak/modules/nlohmann_json.json,repository support or assets,
+packaging/linux/flatpak/modules/numactl.json,repository support or assets,
+packaging/linux/flatpak/modules/xvfb/xvfb-run,repository support or assets,
+packaging/linux/flatpak/modules/xvfb/xvfb.json,repository support or assets,
+packaging/linux/flatpak/scripts/additional-install.sh,repository support or assets,
+packaging/linux/flatpak/scripts/remove-additional-install.sh,repository support or assets,
+packaging/linux/flatpak/scripts/sunshine.sh,repository support or assets,
+packaging/linux/patches/aarch64/cuda-12-math_functions.patch,repository support or assets,
+packaging/linux/patches/aarch64/cuda-13-math_functions.patch,repository support or assets,
+packaging/linux/patches/x86_64/cuda-12-math_functions.patch,repository support or assets,
+packaging/linux/patches/x86_64/cuda-13-math_functions.patch,repository support or assets,
+packaging/sunshine.rb,repository support or assets,
+pyproject.toml,repository support or assets,
+renovate.json,repository support or assets,
+scripts/_locale.py,repository support or assets,
+scripts/icons/convert_and_pack.sh,repository support or assets,
+scripts/linux_build.sh,repository support or assets,
+scripts/macos_build.sh,repository support or assets,
+scripts/update_clang_format.py,repository support or assets,
+src/audio.cpp,Windows or shared native code,328
+src/audio.h,Windows or shared native code,104
+src/cbs.cpp,Windows or shared native code,250
+src/cbs.h,Windows or shared native code,39
+src/config.cpp,Windows or shared native code,1560
+src/config.h,Windows or shared native code,294
+src/confighttp.cpp,Windows or shared native code,1900
+src/confighttp.h,Windows or shared native code,93
+src/crypto.cpp,Windows or shared native code,514
+src/crypto.h,Windows or shared native code,157
+src/display_device.cpp,Windows or shared native code,853
+src/display_device.h,Windows or shared native code,162
+src/entry_handler.cpp,Windows or shared native code,280
+src/entry_handler.h,Windows or shared native code,136
+src/file_handler.cpp,Windows or shared native code,56
+src/file_handler.h,Windows or shared native code,54
+src/globals.cpp,Windows or shared native code,14
+src/globals.h,Windows or shared native code,60
+src/httpcommon.cpp,Windows or shared native code,235
+src/httpcommon.h,Windows or shared native code,33
+src/input.cpp,Windows or shared native code,1699
+src/input.h,Windows or shared native code,54
+src/live_capture.h,Windows or shared native code,120
+src/logging.cpp,Windows or shared native code,284
+src/logging.h,Windows or shared native code,225
+src/main.cpp,Windows or shared native code,442
+src/main.h,Windows or shared native code,15
+src/move_by_copy.h,Windows or shared native code,60
+src/network.cpp,Windows or shared native code,236
+src/network.h,Windows or shared native code,112
+src/nvenc/nvenc_base.cpp,Windows or shared native code,772
+src/nvenc/nvenc_base.h,Windows or shared native code,153
+src/nvenc/nvenc_colorspace.h,Windows or shared native code,22
+src/nvenc/nvenc_config.h,Windows or shared native code,62
+src/nvenc/nvenc_d3d11.cpp,Windows or shared native code,69
+src/nvenc/nvenc_d3d11.h,Windows or shared native code,46
+src/nvenc/nvenc_d3d11_native.cpp,Windows or shared native code,74
+src/nvenc/nvenc_d3d11_native.h,Windows or shared native code,37
+src/nvenc/nvenc_d3d11_on_cuda.cpp,Windows or shared native code,269
+src/nvenc/nvenc_d3d11_on_cuda.h,Windows or shared native code,88
+src/nvenc/nvenc_encoded_frame.h,Windows or shared native code,23
+src/nvenc/nvenc_utils.cpp,Windows or shared native code,93
+src/nvenc/nvenc_utils.h,Windows or shared native code,30
+src/nvenc/piulink_content_rate.h,Windows or shared native code,98
+src/nvhttp.cpp,Windows or shared native code,1557
+src/nvhttp.h,Windows or shared native code,219
+src/platform/common.h,Windows or shared native code,909
+src/platform/linux/audio.cpp,other operating system,
+src/platform/linux/cuda.cpp,other operating system,
+src/platform/linux/cuda.cu,other operating system,
+src/platform/linux/cuda.h,other operating system,
+src/platform/linux/graphics.cpp,other operating system,
+src/platform/linux/graphics.h,other operating system,
+src/platform/linux/input/inputtino.cpp,other operating system,
+src/platform/linux/input/inputtino_common.h,other operating system,
+src/platform/linux/input/inputtino_gamepad.cpp,other operating system,
+src/platform/linux/input/inputtino_gamepad.h,other operating system,
+src/platform/linux/input/inputtino_keyboard.cpp,other operating system,
+src/platform/linux/input/inputtino_keyboard.h,other operating system,
+src/platform/linux/input/inputtino_mouse.cpp,other operating system,
+src/platform/linux/input/inputtino_mouse.h,other operating system,
+src/platform/linux/input/inputtino_pen.cpp,other operating system,
+src/platform/linux/input/inputtino_pen.h,other operating system,
+src/platform/linux/input/inputtino_seat.cpp,other operating system,
+src/platform/linux/input/inputtino_seat.h,other operating system,
+src/platform/linux/input/inputtino_touch.cpp,other operating system,
+src/platform/linux/input/inputtino_touch.h,other operating system,
+src/platform/linux/kmsgrab.cpp,other operating system,
+src/platform/linux/kwingrab.cpp,other operating system,
+src/platform/linux/misc.cpp,other operating system,
+src/platform/linux/misc.h,other operating system,
+src/platform/linux/pipewire.cpp,other operating system,
+src/platform/linux/portalgrab.cpp,other operating system,
+src/platform/linux/publish.cpp,other operating system,
+src/platform/linux/vaapi.cpp,other operating system,
+src/platform/linux/vaapi.h,other operating system,
+src/platform/linux/vulkan_encode.cpp,other operating system,
+src/platform/linux/vulkan_encode.h,other operating system,
+src/platform/linux/wayland.cpp,other operating system,
+src/platform/linux/wayland.h,other operating system,
+src/platform/linux/wlgrab.cpp,other operating system,
+src/platform/linux/x11grab.cpp,other operating system,
+src/platform/linux/x11grab.h,other operating system,
+src/platform/macos/av_audio.h,other operating system,
+src/platform/macos/av_audio.mm,other operating system,
+src/platform/macos/av_img_t.h,other operating system,
+src/platform/macos/av_video.h,other operating system,
+src/platform/macos/av_video.m,other operating system,
+src/platform/macos/coreaudio_helpers.h,other operating system,
+src/platform/macos/display.mm,other operating system,
+src/platform/macos/input.cpp,other operating system,
+src/platform/macos/microphone.mm,other operating system,
+src/platform/macos/misc.h,other operating system,
+src/platform/macos/misc.mm,other operating system,
+src/platform/macos/nv12_zero_device.cpp,other operating system,
+src/platform/macos/nv12_zero_device.h,other operating system,
+src/platform/macos/publish.cpp,other operating system,
+src/platform/windows/PolicyConfig.h,Windows or shared native code,109
+src/platform/windows/audio.cpp,Windows or shared native code,1200
+src/platform/windows/display.h,Windows or shared native code,390
+src/platform/windows/display_base.cpp,Windows or shared native code,1140
+src/platform/windows/display_ram.cpp,Windows or shared native code,388
+src/platform/windows/display_vram.cpp,Windows or shared native code,2035
+src/platform/windows/display_wgc.cpp,Windows or shared native code,344
+src/platform/windows/input.cpp,Windows or shared native code,1775
+src/platform/windows/keylayout.h,Windows or shared native code,272
+src/platform/windows/misc.cpp,Windows or shared native code,1799
+src/platform/windows/misc.h,Windows or shared native code,32
+src/platform/windows/nvprefs/driver_settings.cpp,Windows or shared native code,313
+src/platform/windows/nvprefs/driver_settings.h,Windows or shared native code,61
+src/platform/windows/nvprefs/nvapi_opensource_wrapper.cpp,Windows or shared native code,124
+src/platform/windows/nvprefs/nvprefs_common.cpp,Windows or shared native code,37
+src/platform/windows/nvprefs/nvprefs_common.h,Windows or shared native code,54
+src/platform/windows/nvprefs/nvprefs_interface.cpp,Windows or shared native code,221
+src/platform/windows/nvprefs/nvprefs_interface.h,Windows or shared native code,36
+src/platform/windows/nvprefs/undo_data.cpp,Windows or shared native code,107
+src/platform/windows/nvprefs/undo_data.h,Windows or shared native code,40
+src/platform/windows/nvprefs/undo_file.cpp,Windows or shared native code,158
+src/platform/windows/nvprefs/undo_file.h,Windows or shared native code,33
+src/platform/windows/publish.cpp,Windows or shared native code,227
+src/platform/windows/utf_utils.cpp,Windows or shared native code,66
+src/platform/windows/utf_utils.h,Windows or shared native code,23
+src/platform/windows/windows.rc,repository support or assets,
+src/process.cpp,Windows or shared native code,758
+src/process.h,Windows or shared native code,145
+src/round_robin.h,Windows or shared native code,191
+src/rswrapper.c,Windows or shared native code,153
+src/rswrapper.h,Windows or shared native code,34
+src/rtsp.cpp,Windows or shared native code,1220
+src/rtsp.h,Windows or shared native code,70
+src/stat_trackers.cpp,Windows or shared native code,18
+src/stat_trackers.h,Windows or shared native code,53
+src/stream.cpp,Windows or shared native code,2170
+src/stream.h,Windows or shared native code,55
+src/sync.h,Windows or shared native code,94
+src/system_tray.cpp,Windows or shared native code,404
+src/system_tray.h,Windows or shared native code,99
+src/task_pool.h,Windows or shared native code,259
+src/thread_pool.h,Windows or shared native code,131
+src/thread_safe.h,Windows or shared native code,557
+src/upnp.cpp,Windows or shared native code,377
+src/upnp.h,Windows or shared native code,44
+src/utility.h,Windows or shared native code,1069
+src/uuid.h,Windows or shared native code,81
+src/video.cpp,Windows or shared native code,3297
+src/video.h,Windows or shared native code,392
+src/video_colorspace.cpp,Windows or shared native code,258
+src/video_colorspace.h,Windows or shared native code,62
+src_assets/bsd/misc/+POST_INSTALL,repository support or assets,
+src_assets/bsd/misc/+PRE_DEINSTALL,repository support or assets,
+src_assets/common/assets/box.png,repository support or assets,
+src_assets/common/assets/desktop-alt.png,repository support or assets,
+src_assets/common/assets/desktop.png,repository support or assets,
+src_assets/common/assets/steam.png,repository support or assets,
+src_assets/common/assets/web/Checkbox.vue,repository support or assets,
+src_assets/common/assets/web/Navbar.vue,repository support or assets,
+src_assets/common/assets/web/Notification.vue,repository support or assets,
+src_assets/common/assets/web/PlatformLayout.vue,repository support or assets,
+src_assets/common/assets/web/ResourceCard.vue,repository support or assets,
+src_assets/common/assets/web/SimpleIcon.vue,repository support or assets,
+src_assets/common/assets/web/ThemeToggle.vue,repository support or assets,
+src_assets/common/assets/web/apps.html,repository support or assets,
+src_assets/common/assets/web/config.html,repository support or assets,
+src_assets/common/assets/web/configs/tabs/Advanced.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/AudioVideo.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/ContainerEncoders.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/Files.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/General.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/Inputs.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/Network.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/audiovideo/AdapterNameSelector.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/audiovideo/DisplayDeviceOptions.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/audiovideo/DisplayModesSettings.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/audiovideo/DisplayOutputSelector.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/encoders/AmdAmfEncoder.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/encoders/IntelQuickSyncEncoder.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/encoders/NvidiaNvencEncoder.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/encoders/SoftwareEncoder.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/encoders/VAAPIEncoder.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/encoders/VideotoolboxEncoder.vue,repository support or assets,
+src_assets/common/assets/web/configs/tabs/encoders/VulkanEncoder.vue,repository support or assets,
+src_assets/common/assets/web/featured.html,repository support or assets,
+src_assets/common/assets/web/fetch_utils.js,repository support or assets,
+src_assets/common/assets/web/index.html,repository support or assets,
+src_assets/common/assets/web/init.js,repository support or assets,
+src_assets/common/assets/web/locale.js,repository support or assets,
+src_assets/common/assets/web/logout.html,repository support or assets,
+src_assets/common/assets/web/password.html,repository support or assets,
+src_assets/common/assets/web/pin.html,repository support or assets,
+src_assets/common/assets/web/platform-i18n.js,repository support or assets,
+src_assets/common/assets/web/public/assets/css/sunshine.css,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/bg.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/cs.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/de.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/en.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/en_GB.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/en_US.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/es.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/fr.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/hu.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/it.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/ja.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/ko.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/pl.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/pt.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/pt_BR.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/ru.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/sv.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/tr.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/uk.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/vi.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/zh.json,repository support or assets,
+src_assets/common/assets/web/public/assets/locale/zh_TW.json,repository support or assets,
+src_assets/common/assets/web/public/images/logo-sunshine-16.png,repository support or assets,
+src_assets/common/assets/web/public/images/logo-sunshine-45.png,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-locked-16.png,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-locked-45.png,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-locked.ico,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-locked.png,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-locked.svg,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-pausing-16.png,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-pausing-45.png,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-pausing.ico,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-pausing.png,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-pausing.svg,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-playing-16.png,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-playing-45.png,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-playing.ico,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-playing.png,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine-playing.svg,repository support or assets,
+src_assets/common/assets/web/public/images/sunshine.ico,repository support or assets,
+src_assets/common/assets/web/sunshine_version.js,repository support or assets,
+src_assets/common/assets/web/template_header.html,repository support or assets,
+src_assets/common/assets/web/theme.js,repository support or assets,
+src_assets/common/assets/web/troubleshooting.html,repository support or assets,
+src_assets/common/assets/web/welcome.html,repository support or assets,
+src_assets/linux/assets/apps.json,repository support or assets,
+src_assets/linux/assets/shaders/opengl/ConvertUV.frag,repository support or assets,
+src_assets/linux/assets/shaders/opengl/ConvertUV.vert,repository support or assets,
+src_assets/linux/assets/shaders/opengl/ConvertY.frag,repository support or assets,
+src_assets/linux/assets/shaders/opengl/Scene.frag,repository support or assets,
+src_assets/linux/assets/shaders/opengl/Scene.vert,repository support or assets,
+src_assets/linux/assets/shaders/vulkan/rgb2yuv.comp,repository support or assets,
+src_assets/linux/misc/60-sunshine.conf,repository support or assets,
+src_assets/linux/misc/60-sunshine.rules,repository support or assets,
+src_assets/linux/misc/postinst,repository support or assets,
+src_assets/macos/assets/apps.json,repository support or assets,
+src_assets/macos/build/Info.plist.in,repository support or assets,
+src_assets/macos/build/dmg-finder-layout.applescript,repository support or assets,
+src_assets/macos/build/sunshine-background-72dpi.jpg,repository support or assets,
+src_assets/macos/build/sunshine.icns,repository support or assets,
+src_assets/windows/assets/apps.json,repository support or assets,
+src_assets/windows/assets/shaders/directx/convert_yuv420_packed_uv_type0_ps.hlsl,Windows shader,5
+src_assets/windows/assets/shaders/directx/convert_yuv420_packed_uv_type0_ps_linear.hlsl,Windows shader,5
+src_assets/windows/assets/shaders/directx/convert_yuv420_packed_uv_type0_ps_perceptual_quantizer.hlsl,Windows shader,5
+src_assets/windows/assets/shaders/directx/convert_yuv420_packed_uv_type0_vs.hlsl,Windows shader,15
+src_assets/windows/assets/shaders/directx/convert_yuv420_packed_uv_type0s_ps.hlsl,Windows shader,5
+src_assets/windows/assets/shaders/directx/convert_yuv420_packed_uv_type0s_ps_linear.hlsl,Windows shader,5
+src_assets/windows/assets/shaders/directx/convert_yuv420_packed_uv_type0s_ps_perceptual_quantizer.hlsl,Windows shader,5
+src_assets/windows/assets/shaders/directx/convert_yuv420_packed_uv_type0s_vs.hlsl,Windows shader,15
+src_assets/windows/assets/shaders/directx/convert_yuv420_planar_y_ps.hlsl,Windows shader,3
+src_assets/windows/assets/shaders/directx/convert_yuv420_planar_y_ps_linear.hlsl,Windows shader,3
+src_assets/windows/assets/shaders/directx/convert_yuv420_planar_y_ps_perceptual_quantizer.hlsl,Windows shader,3
+src_assets/windows/assets/shaders/directx/convert_yuv420_planar_y_vs.hlsl,Windows shader,10
+src_assets/windows/assets/shaders/directx/convert_yuv444_packed_ayuv_ps.hlsl,Windows shader,3
+src_assets/windows/assets/shaders/directx/convert_yuv444_packed_ayuv_ps_linear.hlsl,Windows shader,3
+src_assets/windows/assets/shaders/directx/convert_yuv444_packed_vs.hlsl,Windows shader,10
+src_assets/windows/assets/shaders/directx/convert_yuv444_packed_y410_ps.hlsl,Windows shader,4
+src_assets/windows/assets/shaders/directx/convert_yuv444_packed_y410_ps_linear.hlsl,Windows shader,4
+src_assets/windows/assets/shaders/directx/convert_yuv444_packed_y410_ps_perceptual_quantizer.hlsl,Windows shader,4
+src_assets/windows/assets/shaders/directx/convert_yuv444_planar_ps.hlsl,Windows shader,4
+src_assets/windows/assets/shaders/directx/convert_yuv444_planar_ps_linear.hlsl,Windows shader,4
+src_assets/windows/assets/shaders/directx/convert_yuv444_planar_ps_perceptual_quantizer.hlsl,Windows shader,4
+src_assets/windows/assets/shaders/directx/convert_yuv444_planar_vs.hlsl,Windows shader,33
+src_assets/windows/assets/shaders/directx/cursor_ps.hlsl,Windows shader,9
+src_assets/windows/assets/shaders/directx/cursor_ps_normalize_white.hlsl,Windows shader,17
+src_assets/windows/assets/shaders/directx/cursor_vs.hlsl,Windows shader,10
+src_assets/windows/assets/shaders/directx/include/base_vs.hlsl,Windows shader,53
+src_assets/windows/assets/shaders/directx/include/base_vs_types.hlsl,Windows shader,19
+src_assets/windows/assets/shaders/directx/include/common.hlsl,Windows shader,41
+src_assets/windows/assets/shaders/directx/include/convert_base.hlsl,Windows shader,1
+src_assets/windows/assets/shaders/directx/include/convert_linear_base.hlsl,Windows shader,10
+src_assets/windows/assets/shaders/directx/include/convert_perceptual_quantizer_base.hlsl,Windows shader,3
+src_assets/windows/assets/shaders/directx/include/convert_yuv420_packed_uv_ps_base.hlsl,Windows shader,44
+src_assets/windows/assets/shaders/directx/include/convert_yuv420_planar_y_ps_base.hlsl,Windows shader,21
+src_assets/windows/assets/shaders/directx/include/convert_yuv444_ps_base.hlsl,Windows shader,39
+src_assets/windows/misc/autostart/autostart-service.bat,repository support or assets,
+src_assets/windows/misc/firewall/add-firewall-rule.bat,repository support or assets,
+src_assets/windows/misc/firewall/delete-firewall-rule.bat,repository support or assets,
+src_assets/windows/misc/migration/migrate-config.bat,repository support or assets,
+src_assets/windows/misc/path/update-path.bat,repository support or assets,
+src_assets/windows/misc/service/install-service.bat,repository support or assets,
+src_assets/windows/misc/service/uninstall-service.bat,repository support or assets,
+src_assets/windows/misc/sunshine-setup.ps1,repository support or assets,
+sunshine.ico,repository support or assets,
+sunshine.png,repository support or assets,
+sunshine.svg,repository support or assets,
+tests/CMakeLists.txt,repository support or assets,
+tests/fixtures/http/hello-redirect.txt,repository support or assets,
+tests/fixtures/http/hello.txt,repository support or assets,
+tests/integration/test_config_consistency.cpp,repository support or assets,
+tests/integration/test_external_commands.cpp,repository support or assets,
+tests/integration/test_locale_consistency.cpp,repository support or assets,
+tests/tests_common.h,repository support or assets,
+tests/tests_environment.h,repository support or assets,
+tests/tests_events.h,repository support or assets,
+tests/tests_log_checker.h,repository support or assets,
+tests/tests_main.cpp,repository support or assets,
+tests/unit/platform/macos/test_av_audio.mm,repository support or assets,
+tests/unit/platform/test_common.cpp,repository support or assets,
+tests/unit/platform/windows/test_utf_utils.cpp,repository support or assets,
+tests/unit/test_audio.cpp,repository support or assets,
+tests/unit/test_confighttp.cpp,repository support or assets,
+tests/unit/test_display_device.cpp,repository support or assets,
+tests/unit/test_entry_handler.cpp,repository support or assets,
+tests/unit/test_file_handler.cpp,repository support or assets,
+tests/unit/test_http_pairing.cpp,repository support or assets,
+tests/unit/test_httpcommon.cpp,repository support or assets,
+tests/unit/test_logging.cpp,repository support or assets,
+tests/unit/test_mouse.cpp,repository support or assets,
+tests/unit/test_network.cpp,repository support or assets,
+tests/unit/test_process.cpp,repository support or assets,
+tests/unit/test_rswrapper.cpp,repository support or assets,
+tests/unit/test_stream.cpp,repository support or assets,
+tests/unit/test_video.cpp,repository support or assets,
+third-party/.clang-format-ignore,repository support or assets,
+third-party/Simple-Web-Server,pinned dependency or absent checkout entry,
+third-party/TPCircularBuffer,pinned dependency or absent checkout entry,
+third-party/ViGEmClient,pinned dependency or absent checkout entry,
+third-party/build-deps,pinned dependency or absent checkout entry,
+third-party/doxyconfig,pinned dependency or absent checkout entry,
+third-party/glad,pinned dependency or absent checkout entry,
+third-party/googletest,pinned dependency or absent checkout entry,
+third-party/inputtino,pinned dependency or absent checkout entry,
+third-party/libdisplaydevice,pinned dependency or absent checkout entry,
+third-party/moonlight-common-c,pinned dependency or absent checkout entry,
+third-party/nanors,pinned dependency or absent checkout entry,
+third-party/nv-codec-headers,pinned dependency or absent checkout entry,
+third-party/nvapi,pinned dependency or absent checkout entry,
+third-party/nvfbc/NvFBC.h,repository support or assets,
+third-party/nvfbc/helper_math.h,repository support or assets,
+third-party/plasma-wayland-protocols,pinned dependency or absent checkout entry,
+third-party/tray,pinned dependency or absent checkout entry,
+third-party/wayland-protocols,pinned dependency or absent checkout entry,
+third-party/wlr-protocols,pinned dependency or absent checkout entry,
+tools/CMakeLists.txt,repository support or assets,
+tools/audio.cpp,Windows or shared native code,311
+tools/dxgi.cpp,Windows or shared native code,80
+tools/sunshinesvc.cpp,Windows or shared native code,375
+vite.config.js,repository support or assets,

@@ -87,19 +87,32 @@ fn send(event: INPUT) -> Result<()> {
     Ok(())
 }
 impl SessionInput {
-    pub fn receive(&mut self, key_bytes: &[u8; 16], wire: &[u8]) -> Result<()> {
+    pub fn receive(
+        &mut self,
+        key_bytes: &[u8; 16],
+        wire: &[u8],
+    ) -> Result<Option<crate::video_control::VideoRequest>> {
         if !(28..=65539).contains(&wire.len()) {
-            return Ok(());
+            return Ok(None);
         }
         let mut record = wire.to_vec();
         if !media_crypto::control(key_bytes, false, false, 0, &mut record) {
-            return Ok(());
+            return Ok(None);
         }
         let seq = u32::from_le_bytes(record[4..8].try_into()?);
-        if !self.replay.accept(seq) || record[24..26] != 0x0206u16.to_le_bytes() {
-            return Ok(());
+        if !self.replay.accept(seq) {
+            return Ok(None);
         }
+        let kind = u16::from_le_bytes(record[24..26].try_into()?);
         let body = &record[28..];
+        if kind != 0x0206 {
+            return Ok(crate::video_control::VideoRequest::decode(kind, body));
+        }
+        self.input(body)?;
+        Ok(None)
+    }
+
+    fn input(&mut self, body: &[u8]) -> Result<()> {
         if !unsafe { input_batch::pl_valid_input(body.as_ptr(), body.len()) } {
             return Ok(());
         }
@@ -192,6 +205,41 @@ impl Drop for SessionInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_authenticated_fresh_recovery_requests_reach_the_encoder() {
+        use crate::video_control::VideoRequest;
+        let key = [9; 16];
+        let packet = |kind: u16, seq, payload: &[u8]| {
+            let mut bytes = vec![0; 28 + payload.len()];
+            bytes[24..26].copy_from_slice(&kind.to_le_bytes());
+            bytes[26..28].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+            bytes[28..].copy_from_slice(payload);
+            assert!(media_crypto::control(&key, false, true, seq, &mut bytes));
+            bytes
+        };
+        let mut input = SessionInput::default();
+        let idr = packet(0x0302, 5, &[0, 0]);
+        let mut damaged = idr.clone();
+        damaged[8] ^= 1;
+        assert_eq!(input.receive(&key, &damaged).unwrap(), None);
+        assert_eq!(
+            input.receive(&key, &idr).unwrap(),
+            Some(VideoRequest::Keyframe)
+        );
+        assert_eq!(input.receive(&key, &idr).unwrap(), None);
+        assert_eq!(
+            input.receive(&key, &packet(0x0301, 6, &[0; 15])).unwrap(),
+            None
+        );
+        let range = [(-2i64).to_le_bytes(), 42i64.to_le_bytes()].concat();
+        assert_eq!(
+            input.receive(&key, &packet(0x0301, 7, &range)).unwrap(),
+            Some(VideoRequest::Invalidate {
+                first: -2,
+                last: 42
+            })
+        );
+    }
     #[test]
     fn accepts_reordered_channels_once() {
         let mut seq = Sequences::default();

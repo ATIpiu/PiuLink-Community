@@ -10,7 +10,7 @@ var credential = new WindowsCredentialStore().Read("ATIPiu Labs/PiuLink Host/Sun
 using var api = SunshineApiClient.CreateForLoopback();
 var overview = await api.GetOverviewAsync(credential.Username, credential.Secret, timeout.Token);
 var state = await api.GetDisplayStateAsync(credential.Username, credential.Secret, timeout.Token);
-Console.WriteLine(JsonSerializer.Serialize(new { overview.ActiveStreamCount, overview.CurrentApplicationId, state.Displays,
+Console.WriteLine(JsonSerializer.Serialize(new { overview.ActiveStreamCount, overview.CurrentApplicationId, overview.PairedClientCount, overview.ApplicationCount, state.Displays,
     Native = DisplayTopologyService.ReadDesktopState().Layout,
     Modes = state.Displays.Select(d => new { d.DeviceId, Source = DisplayTopologyService.ResolveDisplaySource(d.DisplayName, d.FriendlyName),
         ModeCount = DisplayTopologyService.GetDisplayModes(DisplayTopologyService.ResolveDisplaySource(d.DisplayName, d.FriendlyName)).Count }) }));

@@ -17,11 +17,8 @@ use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
-pub fn certificate(pem: &[u8]) -> Result<CertificateDer<'static>> {
-    let certs = rustls_pemfile::certs(&mut &pem[..]).collect::<std::io::Result<Vec<_>>>()?;
-    ensure!(certs.len() == 1, "expected one certificate");
-    Ok(certs.into_iter().next().unwrap())
-}
+pub use crate::paired_clients::certificate;
+use crate::paired_clients::{enabled, migrate_legacy};
 
 pub struct Identity {
     pub public_pem: Vec<u8>,
@@ -67,7 +64,7 @@ impl Identity {
                 &json!({"root":{"uniqueid":Uuid::new_v4().to_string(), "named_devices":[]}}),
             )?;
         }
-        let state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let state = read_profile(&path)?;
         let id = state
             .pointer("/root/uniqueid")
             .and_then(Value::as_str)
@@ -91,12 +88,13 @@ impl Identity {
     pub fn authorize_named(&self, pem: &str, name: &str) -> Result<()> {
         let _writer = self.writer.lock().unwrap();
         let der = certificate(pem.as_bytes())?;
-        let mut state: Value = serde_json::from_slice(&fs::read(&self.path)?)?;
+        let mut state = read_profile(&self.path)?;
         let devices = &mut state["root"]["named_devices"];
         if devices.is_null() || devices.as_str() == Some("") {
             *devices = json!([]);
         }
         let list = devices.as_array_mut().context("invalid device list")?;
+        let mut paired = false;
         for d in list.iter() {
             if certificate(
                 d["cert"]
@@ -106,8 +104,11 @@ impl Identity {
             )? == der
             {
                 ensure!(enabled(d), "device is disabled");
-                return Ok(());
+                paired = true;
             }
+        }
+        if paired {
+            return Ok(());
         }
         list.push(json!({"uuid":Uuid::new_v4().to_string(),"name":name,"cert":pem,"enabled":true}));
         save(&self.path, &state)
@@ -123,10 +124,27 @@ impl Identity {
         ))
     }
     pub fn state(&self) -> Result<Value> {
-        Ok(serde_json::from_slice(&fs::read(&self.path)?)?)
+        let _writer = self.writer.lock().unwrap();
+        read_profile(&self.path)
     }
+
+    pub fn unpair(&self, id: &str) -> Result<bool> {
+        let _writer = self.writer.lock().unwrap();
+        let mut state = read_profile(&self.path)?;
+        let devices = state["root"]["named_devices"]
+            .as_array_mut()
+            .context("invalid device list")?;
+        let before = devices.len();
+        devices.retain(|device| device["uuid"].as_str() != Some(id));
+        if devices.len() == before {
+            return Ok(false);
+        }
+        save(&self.path, &state)?;
+        Ok(true)
+    }
+
     pub fn tls(&self) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
-        let state: Value = serde_json::from_slice(&fs::read(&self.path)?)?;
+        let state = self.state()?;
         let mut trusted = Vec::new();
         let mut disabled = Vec::new();
         for d in state["root"]["named_devices"]
@@ -146,15 +164,6 @@ impl Identity {
                 disabled.push(der);
             }
         }
-        for d in state["root"]["devices"].as_array().into_iter().flatten() {
-            for pem in d["certs"].as_array().context("invalid legacy device")? {
-                trusted.push(certificate(
-                    pem.as_str()
-                        .context("invalid legacy certificate")?
-                        .as_bytes(),
-                )?);
-            }
-        }
         trusted.retain(|d| !disabled.contains(d));
         if trusted.is_empty() {
             bail!("no authorized clients");
@@ -172,12 +181,16 @@ impl Identity {
     }
 }
 
-fn enabled(d: &Value) -> bool {
-    match d.get("enabled") {
-        None | Some(Value::Bool(true)) => true,
-        Some(Value::String(value)) => value == "true" || value == "1",
-        _ => false,
+fn read_profile(path: &Path) -> Result<Value> {
+    let mut state: Value = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(
+        state["root"]["uniqueid"].is_string(),
+        "invalid Host identity"
+    );
+    if migrate_legacy(&mut state)? {
+        save(path, &state)?;
     }
+    Ok(state)
 }
 
 fn save(path: &Path, value: &Value) -> Result<()> {
