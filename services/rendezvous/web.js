@@ -154,7 +154,14 @@
     if((presentation&&!grant)||e.isComposing||e.key==="Process")return; e.preventDefault();sendInput({type,code:e.code});
   });
   screen.onblur=()=>sendInput({type:"release"});window.addEventListener("blur",()=>sendInput({type:"release"}));
-  el("textForm").onsubmit=e=>{e.preventDefault();const input=el("text");if(input.value)sendInput({type:"text",text:input.value});input.value="";screen.focus();};
+  el("textForm").onsubmit=e=>{
+    e.preventDefault();
+    const input=el("text");
+    if (input.value && sendInput({type:"text",text:input.value})) {
+      input.value="";
+      screen.focus();
+    }
+  };
   el("requestControl").onclick=()=>{if (!grant && !requestPending && send({type:"request-control"})) selectControl("", true);};
   el("chatForm").onsubmit=e=>{
     e.preventDefault();
