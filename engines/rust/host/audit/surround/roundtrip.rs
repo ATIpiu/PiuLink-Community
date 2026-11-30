@@ -25,7 +25,7 @@ fn negotiated_speakers_survive_multistream_encoding_and_decoding() {
                 let mut sdp = String::new();
                 AudioLayout::describe_all(layout, &mut sdp);
                 let decoded = receiver::configuration(sdp.as_bytes(), channels, high);
-                for ms in [5, 10] {
+                for ms in [5, 10, 20, 40, 60] {
                     let tested = layout.unwrap_or(standard);
                     check_speakers(tested, bitrate, decoded, ms);
                 }
@@ -84,6 +84,9 @@ fn check_speakers(layout: AudioLayout, bitrate: i32, receiver: (i32, i32, [u8; 8
                 )
             };
             assert!(bytes > 0);
+            assert!(bytes as usize <= MAX_OPUS_BYTES);
+            let encrypted_bytes = (bytes as usize / 16 + 1) * 16;
+            assert!(24 + encrypted_bytes <= 1400, "oversized audio repair shard");
             assert_eq!(
                 *packet_bytes.get_or_insert(bytes),
                 bytes,

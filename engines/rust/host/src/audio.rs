@@ -122,9 +122,24 @@ fn endpoint_poll_timeout(
     (!remaining.is_zero()).then_some(remaining)
 }
 
+fn packet_duration_samples(ms: u32) -> Result<usize> {
+    ensure!(matches!(ms, 5 | 10 | 20 | 40 | 60), "unsupported audio packet duration");
+    Ok(ms as usize * 48)
+}
+
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
+
+    #[test]
+    fn accepts_opus_integer_frame_durations_and_rejects_unsupported_lengths() {
+        for (ms, samples) in [(5, 240), (10, 480), (20, 960), (40, 1920), (60, 2880)] {
+            assert_eq!(packet_duration_samples(ms).unwrap(), samples);
+        }
+        for ms in [0, 1, 2, 15, 30, 80] {
+            assert!(packet_duration_samples(ms).is_err(), "unexpectedly accepted {ms} ms");
+        }
+    }
 
     #[test]
     fn audio_cookie_poll_never_exceeds_timeout_or_one_hundred_milliseconds() {
@@ -168,7 +183,7 @@ struct Opus {
 }
 impl Opus {
     unsafe fn open(bitrate: i32, layout: AudioLayout, ms: u32) -> Result<Self> {
-        ensure!(matches!(ms, 5 | 10), "unsupported audio packet duration");
+        packet_duration_samples(ms)?;
         let bitrate = bitrate.min((MAX_OPUS_BYTES as u32 * 8000 / ms) as i32);
         let path = encoder_path()?.with_file_name("opus.dll");
         let library = Owned::new(
@@ -274,7 +289,7 @@ fn transmit(
     let _com = Apartment;
     let channels = usize::from(layout.channels);
     let opus = unsafe { Opus::open(bitrate, layout, ms) }?;
-    let samples = ms as usize * 48;
+    let samples = packet_duration_samples(ms)?;
     let continuous = route.continuous;
     let _output = route.acquire(layout.channels)?;
     let _pro_audio = ProAudio::attach();
