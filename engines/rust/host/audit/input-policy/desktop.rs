@@ -125,7 +125,7 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
 
     let key = [29; 16];
     let mut sequence = 0;
-    let mut send = |input: &mut SessionInput, body: &[u8]| {
+    let mut queue = |input: &mut SessionInput, body: &[u8]| {
         let mut wire = vec![0; 28 + body.len()];
         wire[24..26].copy_from_slice(&0x0206u16.to_le_bytes());
         wire[26..28].copy_from_slice(&(body.len() as u16).to_le_bytes());
@@ -135,6 +135,10 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
         ));
         sequence += 1;
         assert_eq!(input.receive(&key, &wire).unwrap(), None);
+    };
+    let mut send = |input: &mut SessionInput, body: &[u8]| {
+        queue(input, body);
+        input.flush_input().unwrap();
     };
     let keyboard = |release| {
         let mut body = [0; 14];
@@ -219,4 +223,17 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
     assert_eq!(collect(), [(WM_KEYUP, 0x87)]);
     held.poll_keyboard().unwrap();
     assert!(collect().is_empty());
+
+    let mut batched = SessionInput::new(Settings::read(""));
+    queue(&mut batched, &wheel(VERTICAL_WHEEL, 30));
+    queue(&mut batched, &wheel(VERTICAL_WHEEL, 45));
+    queue(&mut batched, &click(false));
+    queue(&mut batched, &wheel(VERTICAL_WHEEL, 60));
+    queue(&mut batched, &click(true));
+    assert!(collect().is_empty());
+    batched.flush_input().unwrap();
+    assert_eq!(
+        collect(),
+        [(WM_MOUSEWHEEL, 75), (WM_LBUTTONDOWN, 0), (WM_MOUSEWHEEL, 60), (WM_LBUTTONUP, 0)]
+    );
 }

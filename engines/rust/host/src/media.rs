@@ -1072,6 +1072,7 @@ pub fn stream(
                 enet.socket_mut().accept(peer);
             }
         }
+        input.flush_input()?;
         input.poll_keyboard()?;
         input.poll_pointers();
         if let Some(id) = peer_id.filter(|_| first_sent) {

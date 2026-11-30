@@ -1,6 +1,6 @@
 use crate::{input_batch, keyboard, media_crypto, native_pointer, pointer_geometry::Viewport, pointer_packet};
 use anyhow::{ensure, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -38,6 +38,7 @@ impl Sequences {
 #[derive(Default)]
 pub struct SessionInput {
     replay: Sequences,
+    pending: VecDeque<Vec<u8>>,
     policy: policy::Policy,
     keys: key_state::Keyboard,
     buttons: BTreeSet<u8>,
@@ -238,6 +239,21 @@ fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
     Ok(())
 }
 
+fn next_input(queue: &mut VecDeque<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut first = queue.pop_front()?;
+    let mut index = 0;
+    while let Some(next) = queue.get(index) {
+        match input_batch::batch(&mut first, next) {
+            input_batch::Batch::Merged => {
+                queue.remove(index);
+            }
+            input_batch::Batch::Skip => index += 1,
+            input_batch::Batch::Stop => break,
+        }
+    }
+    Some(first)
+}
+
 impl SessionInput {
     pub fn new(settings: Settings) -> Self {
         let mut input = Self::default();
@@ -288,10 +304,34 @@ impl SessionInput {
         let kind = u16::from_le_bytes(record[24..26].try_into()?);
         let body = &record[28..];
         if kind != 0x0206 {
-            return Ok(crate::video_control::VideoRequest::decode(kind, body));
+            let request = crate::video_control::VideoRequest::decode(kind, body);
+            if request.is_some() {
+                self.flush_input()?;
+            }
+            return Ok(request);
         }
-        self.input(body)?;
+        if !unsafe { input_batch::pl_valid_input(body.as_ptr(), body.len()) } {
+            return Ok(None);
+        }
+        // Larger input messages are text and cannot be batched. Bound queued
+        // work even if ENet keeps returning records without yielding.
+        if body.len() > 36 {
+            self.flush_input()?;
+            self.input(body)?;
+        } else {
+            self.pending.push_back(body.to_vec());
+            if self.pending.len() == 32 {
+                self.flush_input()?;
+            }
+        }
         Ok(None)
+    }
+
+    pub fn flush_input(&mut self) -> Result<()> {
+        while let Some(packet) = next_input(&mut self.pending) {
+            self.input(&packet)?;
+        }
+        Ok(())
     }
 
     fn input(&mut self, body: &[u8]) -> Result<()> {
@@ -400,6 +440,33 @@ mod policy_desktop;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalescing_preserves_other_touch_contacts_and_state_edges() {
+        let report = |id: u32, event, position| {
+            let mut data = vec![0u8; 36];
+            data[..4].copy_from_slice(&32u32.to_be_bytes());
+            data[4..8].copy_from_slice(&0x55000002u32.to_le_bytes());
+            data[8] = event;
+            data[12..16].copy_from_slice(&id.to_le_bytes());
+            data[16] = position;
+            data
+        };
+        let mut pending = [
+            report(1, 3, 10),
+            report(2, 3, 20),
+            report(1, 3, 30),
+            report(1, 4, 40),
+            report(1, 3, 50),
+        ]
+        .into();
+        assert_eq!(next_input(&mut pending), Some(report(1, 3, 30)));
+        assert_eq!(next_input(&mut pending), Some(report(2, 3, 20)));
+        assert_eq!(next_input(&mut pending), Some(report(1, 4, 40)));
+        assert_eq!(next_input(&mut pending), Some(report(1, 3, 50)));
+        assert_eq!(next_input(&mut pending), None);
+    }
+
     #[test]
     fn key_delivery_prefers_scan_codes_and_keeps_virtual_key_fallback() {
         let stroke = key_state::Stroke {
