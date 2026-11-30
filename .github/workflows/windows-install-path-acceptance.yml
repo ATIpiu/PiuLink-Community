@@ -25,8 +25,12 @@ jobs:
           if ($LASTEXITCODE) { throw 'Could not restore bundle SDK' }
           $sdk = Split-Path (dotnet msbuild $suite -nologo -getProperty:WixTargetsPath)
           $wix = "$sdk/net472/x64/wix.exe"
+          dotnet restore apps/windows-host/installers/PiuLink.Host.Setup/PiuLink.Host.Setup.wixproj -p:NuGetAudit=false
+          if ($LASTEXITCODE) { throw 'Could not restore Host SDK' }
+          $packages = dotnet msbuild $suite -nologo -getProperty:NuGetPackageRoot
+          $firewall = (Get-ChildItem "$packages/wixtoolset.firewall.wixext/6.0.0" -Filter WixToolset.Firewall.wixext.dll -Recurse | Select-Object -First 1).FullName
           function New-Suite([string]$version) {
-            & $wix build apps/windows-host/installers/PiuLink.Host.Setup/Package.wxs -arch x64 -d "PublishDir=$payload" -d "HostVersion=$version" -d EmbeddedEngine=0 -d ShareEnabled=0 -d MicrophoneLayoutTest=0 -d LocalMicComputer= -d PublicPreview=1 -d BundleMicrophone=0 -o "$qa/Host-$version.msi"
+            & $wix build apps/windows-host/installers/PiuLink.Host.Setup/Package.wxs -arch x64 -ext $firewall -d "PublishDir=$payload" -d "HostVersion=$version" -d EmbeddedEngine=0 -d ShareEnabled=0 -d MicrophoneLayoutTest=0 -d LocalMicComputer= -d PublicPreview=1 -d BundleMicrophone=0 -o "$qa/Host-$version.msi"
             if ($LASTEXITCODE) { throw 'Host MSI build failed' }
             & $wix build apps/windows-client/installers/PiuLink.Client.Setup/Package.wxs -arch x64 -d "PublishDir=$payload" -d "ClientVersion=$version" -o "$qa/Client-$version.msi"
             if ($LASTEXITCODE) { throw 'Client MSI build failed' }
