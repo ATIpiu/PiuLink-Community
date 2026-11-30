@@ -64,8 +64,18 @@ internal static class DeviceAccessTlsTests
             notifiedInvite = null;
             Require((await Connect(deviceKey, hostKey, null, invite)).Status == "PasswordRequired", "Initial password prompt missing.");
             Require(notifiedInvite == Convert.ToHexString(SHA256.HashData(invite)), "QR remained open while waiting for a password.");
-            Require((await Connect(deviceKey, hostKey, null, null, true, true)).Status == "Declined", "IP request ignored owner refusal.");
+            var declined = await Connect(deviceKey, hostKey, null, null, true, true);
+            Require(declined.Status == "Declined" && !declined.CanEnterPassword, "IP request ignored owner refusal.");
             Require(authority.GetDevices().Length == 0, "Denied IP request registered a device.");
+            beforeDecision = () => throw new IOException("Approval connection closed without an owner reply.");
+            var noReply = await Connect(deviceKey, hostKey, null, invite, true);
+            Require(noReply.Status == "ApprovalInterrupted" && noReply.CanEnterPassword && noReply.LaunchPermit is null,
+                "An unanswered approval should return to password entry.");
+            beforeDecision = null;
+            var resumed = await Connect(deviceKey, hostKey, password, invite);
+            Require(resumed.Method == "password" && authority.ConsumeLaunchPermit(resumed.LaunchPermit, streamCertificate, route),
+                "The same invitation could not start a password-authorized session after unanswered approval.");
+            Require(authority.RemoveDeviceFromLocalOwner(fingerprint), "Could not reset the password fallback fixture.");
             allow = true;
             beforeDecision = () => clock.Advance(TimeSpan.FromSeconds(31));
             Require((await Connect(deviceKey, hostKey, null, null, true, true)).Status == "ProofRejected", "Expired approval issued a permit.");

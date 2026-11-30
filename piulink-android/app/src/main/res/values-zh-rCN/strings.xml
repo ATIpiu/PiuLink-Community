@@ -375,8 +375,8 @@
     <string name="category_host_settings"> 主机设置 </string>
     <string name="title_checkbox_enable_sops"> 优化游戏设置 </string>
     <string name="summary_checkbox_enable_sops">允许支持此功能的主机调整游戏画质，以适应串流。</string>
-    <string name="title_checkbox_host_audio"> 在电脑上播放声音 </string>
-    <string name="summary_checkbox_host_audio"> 在电脑和本设备同时输出声音 </string>
+    <string name="title_checkbox_host_audio">两端同时播放声音</string>
+    <string name="summary_checkbox_host_audio">在电脑和本设备播放主机的音乐与其他声音</string>
     <string name="category_advanced_settings"> 高级设置 </string>
     <string name="title_disable_frame_drop"> 永不掉帧 </string>
     <string name="summary_disable_frame_drop"> 可能会减少在一些设备上的卡顿，但会增加延迟 </string>

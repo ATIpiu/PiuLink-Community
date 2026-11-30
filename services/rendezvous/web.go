@@ -62,6 +62,7 @@ func (d *directory) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 			data, mime = webScript, "text/javascript; charset=utf-8"
 		}
 		w.Header().Set("Content-Type", mime)
+		w.Header().Set("X-PiuLink-Presentation", "1")
 		if r.Method == "GET" {
 			w.Write(data)
 		}

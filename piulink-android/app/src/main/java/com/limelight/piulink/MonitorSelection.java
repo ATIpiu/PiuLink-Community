@@ -893,8 +893,9 @@ public final class MonitorSelection {
                             width, height, fps, scalePercent);
                 } else if (result instanceof com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) {
                     String status = ((com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) result).status;
-                    if ("PasswordRequired".equals(status) || "PasswordRejected".equals(status)) {
-                        promptConnectionPassword(activity, "PasswordRejected".equals(status),
+                    int prompt = com.limelight.piulink.access.DeviceAccessFlow.passwordPrompt(status);
+                    if (prompt != 0) {
+                        promptConnectionPassword(activity, prompt,
                                 password -> prepareAndAccept(activity, hostId, hostAddress, selected, display,
                                         exclusive, width, height, fps, scalePercent, password, false),
                                 () -> prepareAndAccept(activity, hostId, hostAddress, selected, display,
@@ -904,8 +905,6 @@ public final class MonitorSelection {
                         switch (status) {
                             case "RateLimited": message = R.string.device_access_rate_limited; break;
                             case "Declined": message = R.string.device_owner_declined; break;
-                            case "ApprovalTimedOut": message = R.string.device_approval_timeout; break;
-                            case "ApprovalInterrupted": message = R.string.device_approval_no_reply; break;
                             case "InviteRequired": message = R.string.device_access_invite_first; break;
                             default: message = R.string.device_access_unavailable;
                         }
@@ -930,7 +929,7 @@ public final class MonitorSelection {
         }, "PiuLink display preparation").start();
     }
 
-    private static void promptConnectionPassword(Activity activity, boolean incorrect,
+    private static void promptConnectionPassword(Activity activity, int prompt,
                                                  java.util.function.Consumer<String> submit, Runnable askOwner) {
         android.widget.EditText input = new android.widget.EditText(activity);
         input.setSingleLine();
@@ -939,11 +938,14 @@ public final class MonitorSelection {
         input.setSaveEnabled(false);
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         input.setHint(R.string.device_access_password);
-        if (incorrect) input.setError(activity.getText(R.string.device_access_password_wrong));
-        new TouchDialog(activity).setTitle(R.string.device_access_password).setView(input)
-                .setNeutralButton(R.string.device_request_owner, (dialog, which) -> askOwner.run())
-                .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelReconnect(activity))
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+        if (prompt == R.string.device_access_password_wrong) input.setError(activity.getText(prompt));
+        android.app.AlertDialog.Builder dialog = new TouchDialog(activity).setTitle(R.string.device_access_password).setView(input);
+        if (prompt == R.string.device_approval_timeout || prompt == R.string.device_approval_no_reply) {
+            dialog.setMessage(prompt);
+        }
+        dialog.setNeutralButton(R.string.device_request_owner, (d, which) -> askOwner.run())
+                .setNegativeButton(android.R.string.cancel, (d, which) -> cancelReconnect(activity))
+                .setPositiveButton(android.R.string.ok, (d, which) -> {
                     String password = input.getText().toString();
                     input.setText("");
                     if (!password.isEmpty()) submit.accept(password);

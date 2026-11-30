@@ -23,11 +23,11 @@ public partial class MainWindow
             throw new OperationCanceledException();
         var result = await target.AuthorizeAsync(null, false, token);
         bool initialDecline = result.Status == "Declined";
-        while (initialDecline || result.Status is "PasswordRequired" or "PasswordRejected")
+        while (initialDecline || result.CanEnterPassword)
         {
             initialDecline = false;
             token.ThrowIfCancellationRequested();
-            var decision = ChooseDesktopAuthorization(host.Name, target.Fingerprint, result.Status == "PasswordRejected");
+            var decision = ChooseDesktopAuthorization(host.Name, target.Fingerprint, result.Status);
             if (decision == null) throw new OperationCanceledException();
             result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, token);
         }
@@ -40,14 +40,21 @@ public partial class MainWindow
         return result.LaunchPermit;
     }
 
-    private (string? Password, bool Once)? ChooseDesktopAuthorization(string name, string fingerprint, bool wrong)
+    private (string? Password, bool Once)? ChooseDesktopAuthorization(string name, string fingerprint, string status)
     {
         var panel = new StackPanel { Margin = new Thickness(20) };
         var dialog = new Window { Title = "连接授权", Owner = this, Width = 400, Content = panel,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, SizeToContent = SizeToContent.Height,
             ResizeMode = ResizeMode.NoResize };
         panel.Children.Add(new TextBlock { Text = $"{name} · {fingerprint[..12]}", FontSize = 18, TextWrapping = TextWrapping.Wrap });
-        panel.Children.Add(new TextBlock { Text = wrong ? "密码不正确，可重试或请主机仅允许本次。" : "输入连接密码，或请对方在电脑上仅允许本次连接。",
+        var prompt = status switch
+        {
+            "PasswordRejected" => "密码不正确，可重试或请求主机授权。",
+            "ApprovalTimedOut" => "等待主机确认已超时。可输入连接密码继续，也可以再次请求主机授权。",
+            "ApprovalInterrupted" => "未收到主机的授权回复。可输入连接密码继续，也可以再次请求主机授权。",
+            _ => "输入连接密码，或请对方在电脑上仅允许本次连接。"
+        };
+        panel.Children.Add(new TextBlock { Text = prompt,
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0,8,0,8) });
         var password = new PasswordBox { MaxLength = 128 };
         panel.Children.Add(password);

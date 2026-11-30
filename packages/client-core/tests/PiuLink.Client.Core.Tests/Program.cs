@@ -28,6 +28,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Parses bracketed IPv6", ParseIpv6),
     ("Rejects URL input", RejectUrl),
     ("Host invitation matches the directory protocol and supports explicit HTTPS services", TestHostInvitation),
+    ("Presentation links open only the HTTPS presentation route", TestPresentationInvitation),
     ("Recognizes Tailscale IPv4", RecognizeTailscaleIpv4),
     ("Recognizes Tailscale IPv6", RecognizeTailscaleIpv6),
     ("Recognizes Tailscale MagicDNS", RecognizeTailscaleDns),
@@ -66,6 +67,17 @@ foreach (var test in tests)
 
 Console.WriteLine($"{tests.Length - failures}/{tests.Length} tests passed.");
 return failures == 0 ? 0 : 1;
+
+static Task TestPresentationInvitation()
+{
+    var suffix = $"{new string('a', 64)}.{new string('b', 64)}.present";
+    Equal(8443, PresentationInvite.Parse($"https://relay.example:8443/piulink/web#{suffix}")?.Port ?? 0);
+    True(PresentationInvite.Parse($"http://relay.example/piulink/web#{suffix}") == null);
+    True(PresentationInvite.Parse($"https://user@relay.example/piulink/web#{suffix}") == null);
+    True(PresentationInvite.Parse($"https://relay.example/piulink/web?unused=1#{suffix}") == null);
+    True(PresentationInvite.Parse($"https://relay.example/piulink/join#{suffix}") == null);
+    return Task.CompletedTask;
+}
 
 static Task ReconnectPolicy()
 {

@@ -28,6 +28,7 @@ public sealed class MainWindow : Window
     private readonly ComboBox fps = Options("60", "30", "120");
     private readonly ComboBox bitrate = Options("20000", "10000", "40000", "80000");
     private readonly CheckBox windowed = new() { Content = "窗口模式", IsChecked = true };
+    private readonly CheckBox audioOnHost = new() { Content = "两端同时播放声音" };
     private readonly Button connect;
     private readonly Button refreshApps;
     private readonly Button pair;
@@ -136,6 +137,7 @@ public sealed class MainWindow : Window
         var options = new StackPanel { Spacing = 12 };
         options.Children.Add(Row(Label("分辨率", resolution), Label("帧率", fps), Label("码率 kbps", bitrate)));
         options.Children.Add(windowed);
+        options.Children.Add(audioOnHost);
         options.Children.Add(new TextBlock { Text = $"{EngineName}路径", FontWeight = FontWeight.SemiBold });
         options.Children.Add(new TextBlock { Classes = { "hint" }, Text = OperatingSystem.IsLinux()
             ? "整合版默认使用随包安装的接收引擎，也可填写其他兼容引擎的绝对路径。"
@@ -168,6 +170,7 @@ public sealed class MainWindow : Window
                 SelectOption(fps, (profile?.FramesPerSecond ?? 60).ToString());
                 SelectOption(bitrate, (profile?.BitrateKbps ?? 20000).ToString());
                 windowed.IsChecked = profile == null || profile.DisplayMode == "windowed";
+                audioOnHost.IsChecked = profile?.PlayAudioOnHost ?? false;
             }
             UpdateControls();
         };
@@ -294,6 +297,19 @@ public sealed class MainWindow : Window
     private async Task AddHost(bool useP2p)
     {
         var input = address.Text?.Trim() ?? "";
+        if (PresentationInvite.Parse(input) is { } presentation)
+        {
+            bool opened;
+            try { opened = await Launcher.LaunchUriAsync(presentation); }
+            catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                opened = false;
+            }
+            if (!opened) throw new IOException("无法打开浏览器。");
+            address.Clear();
+            status.Text = "已在浏览器打开远程演示。";
+            return;
+        }
         var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
         if (useP2p && invite == null) throw new ArgumentException("请粘贴 Host 的完整邀请链接。");
         var endpoint = await HostEndpoint.ResolveAsync(input, token: lifetime.Token, useP2p: useP2p);
@@ -318,7 +334,7 @@ public sealed class MainWindow : Window
         await repository.SaveAsync(next, lifetime.Token);
         saved = next; RenderHosts(); status.Text = "已移除本机的主机记录。";
     }
-    private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, bool wrong)
+    private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, string status)
     {
         var dialog = new Window
         {
@@ -333,10 +349,17 @@ public sealed class MainWindow : Window
         submit.Click += (_, _) => dialog.Close(1);
         once.Click += (_, _) => dialog.Close(2);
         cancel.Click += (_, _) => dialog.Close(0);
+        var prompt = status switch
+        {
+            "PasswordRejected" => "密码不正确，可重试或请求主机授权。",
+            "ApprovalTimedOut" => "等待主机确认已超时。可输入连接密码继续，也可以再次请求主机授权。",
+            "ApprovalInterrupted" => "未收到主机的授权回复。可输入连接密码继续，也可以再次请求主机授权。",
+            _ => "输入连接密码，或请电脑主人授权。"
+        };
         dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 12, Children =
         {
             new TextBlock { Text = $"{SelectedHost().Name} · {target.Fingerprint[..16]}", TextWrapping = TextWrapping.Wrap },
-            new TextBlock { Text = wrong ? "密码不正确，可重试或请求主机授权。" : "输入连接密码，或请电脑主人授权。",
+            new TextBlock { Text = prompt,
                 TextWrapping = TextWrapping.Wrap }, password, Flow(cancel, submit, once)
         }};
         int choice = await dialog.ShowDialog<int>(this);
@@ -358,9 +381,9 @@ public sealed class MainWindow : Window
             throw new OperationCanceledException();
         status.Text = "正在向主机申请连接，请留意被控电脑上的确认窗口…";
         var result = await target.AuthorizeAsync(null, false, lifetime.Token);
-        while (result.Status is "PasswordRequired" or "PasswordRejected")
+        while (result.CanEnterPassword)
         {
-            var decision = await ChooseAccess(target, result.Status == "PasswordRejected");
+            var decision = await ChooseAccess(target, result.Status);
             if (decision == null) throw new OperationCanceledException();
             status.Text = decision.Value.Once ? "正在等待电脑主人确认连接…" : "正在核验连接密码…";
             result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, lifetime.Token);
@@ -418,7 +441,8 @@ public sealed class MainWindow : Window
         var profile = (host.StreamSettings ?? StreamProfile.Default) with
         {
             Resolution = (string)resolution.SelectedItem!, FramesPerSecond = int.Parse((string)fps.SelectedItem!),
-            BitrateKbps = int.Parse((string)bitrate.SelectedItem!), DisplayMode = windowed.IsChecked == true ? "windowed" :
+            BitrateKbps = int.Parse((string)bitrate.SelectedItem!), PlayAudioOnHost = audioOnHost.IsChecked == true,
+            DisplayMode = windowed.IsChecked == true ? "windowed" :
                 host.StreamSettings?.DisplayMode == "borderless" ? "borderless" : "fullscreen"
         };
         profile.Validate();

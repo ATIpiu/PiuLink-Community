@@ -321,8 +321,8 @@
               <ComboBoxItem Content="5.1 环绕声" Tag="5.1-surround"/>
               <ComboBoxItem Content="7.1 环绕声" Tag="7.1-surround"/>
             </ComboBox>
-          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="对方电脑也播放声音" Tag="打开后，对方电脑旁边的人也能听到声音。需要安静使用时可以关闭。">
-            <CheckBox x:Name="PlayAudioOnHostCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="对方电脑也播放声音" ToolTip="对方电脑也播放声音"/>
+          </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="两端同时播放声音" Tag="串流时，音乐和其他主机声音会在两台设备上播放。远端播放受网络延迟影响。">
+            <CheckBox x:Name="PlayAudioOnHostCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="两端同时播放声音" ToolTip="两端同时播放声音"/>
           </HeaderedContentControl><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="切到其他窗口时静音" Tag="离开远控窗口时暂停在这台电脑上播放远端声音，切回来继续听。">
             <CheckBox x:Name="MuteOnFocusLossCheckBox" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="切到其他窗口时静音" ToolTip="切到其他窗口时静音"/>
           </HeaderedContentControl></StackPanel>

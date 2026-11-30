@@ -11,11 +11,9 @@ public sealed record DeviceAccessClientResult(string Status, string? LaunchPermi
 {
     internal byte[]? PeerCertificate { get; init; }
     public string? Method { get; init; }
+    public bool CanEnterPassword => Status is "PasswordRequired" or "PasswordRejected" or "ApprovalTimedOut" or "ApprovalInterrupted";
     public override string ToString() => Status;
 }
-
-public sealed class DeviceApprovalTimeoutException(Exception inner)
-    : TimeoutException("主机审批已超时。请重新连接，并在被控电脑上确认请求。", inner);
 
 public static class DeviceAccessClient
 {
@@ -63,16 +61,15 @@ public static class DeviceAccessClient
         {
             reply = await DeviceAccessProtocol.ReadAsync<DeviceAccessProtocol.Reply>(tls, token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException ex) when (requestApproval && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (requestApproval && !cancellationToken.IsCancellationRequested)
         {
-            throw new DeviceApprovalTimeoutException(ex);
+            return new("ApprovalTimedOut", null);
         }
-        catch (IOException ex) when (requestApproval && !cancellationToken.IsCancellationRequested)
+        catch (IOException) when (requestApproval && !cancellationToken.IsCancellationRequested)
         {
             // Older hosts close TLS when their 28-second approval window expires.
-            if (System.Diagnostics.Stopwatch.GetElapsedTime(waitStarted) >= TimeSpan.FromSeconds(27))
-                throw new DeviceApprovalTimeoutException(ex);
-            throw new IOException("等待主机审批时连接已中断。请重新连接。", ex);
+            var expired = System.Diagnostics.Stopwatch.GetElapsedTime(waitStarted) >= TimeSpan.FromSeconds(27);
+            return new(expired ? "ApprovalTimedOut" : "ApprovalInterrupted", null);
         }
         if (reply.Status == "Authorized" ? !DeviceProof.IsFingerprint(reply.LaunchPermit) : reply.LaunchPermit is not null)
             throw new InvalidDataException("Invalid device access reply.");

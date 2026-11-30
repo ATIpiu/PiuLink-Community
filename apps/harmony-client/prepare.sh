@@ -8,6 +8,7 @@ cp -- "$port/UpdatePage.ets" entry/src/main/ets/pages/
 
 "${PYTHON:-python3}" "$port/../../packages/client-security/prepare.py" harmony "$PWD"
 git apply "$port/device-access.patch"
+git apply "$port/stream-options.patch"
 cp -- "$port/DeviceAccess.ets" entry/src/main/ets/service/
 cp -- "$port/AccessPrompt.ets" entry/src/main/ets/components/
 core="$port/../../engines/rust/integration"

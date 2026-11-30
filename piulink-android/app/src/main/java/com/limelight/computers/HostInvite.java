@@ -82,6 +82,19 @@ public final class HostInvite {
                 uri.getRawFragment().length() > 101;
     }
 
+    public static URI parsePresentation(String text) {
+        if (text.length() > 2048) return null;
+        try {
+            URI uri = URI.create(text);
+            String fragment = uri.getRawFragment();
+            return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null && uri.getRawUserInfo() == null &&
+                    "/piulink/web".equals(uri.getRawPath()) && uri.getRawQuery() == null && fragment != null &&
+                    fragment.matches("[0-9a-f]{64}\\.[0-9a-f]{64}\\.present") ? uri : null;
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
+    }
+
     byte[] invitationSecret() {
         if (accessSecret == null) return null;
         byte[] secret = new byte[32];
@@ -90,10 +103,6 @@ public final class HostInvite {
                     Character.digit(accessSecret.charAt(index * 2 + 1), 16));
         }
         return secret;
-    }
-
-    public static boolean needsOwnerApproval(URI invitation, String password) {
-        return requiresDeviceAccess(invitation) && (password == null || password.isEmpty());
     }
 
     List<AddressTuple> localHints() {

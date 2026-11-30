@@ -9,6 +9,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -35,8 +36,10 @@ type signal struct {
 	Description description `json:"description,omitempty"`
 }
 type decision struct {
+	Type  string `json:"type"`
 	ID    string `json:"id"`
 	Allow bool   `json:"allow"`
+	Text  string `json:"text"`
 }
 type directoryClient struct {
 	base, owner string
@@ -78,7 +81,7 @@ func notify(kind, value string) {
 	p, _ := json.Marshal(map[string]string{"type": kind, "value": value})
 	fmt.Println(string(p))
 }
-func run(ctx context.Context, base string, decisions <-chan decision) error {
+func run(ctx context.Context, base string, presentation bool, decisions <-chan decision) error {
 	u, err := url.Parse(base)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "/piulink/" || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("打洞服务地址无效")
@@ -88,9 +91,27 @@ func run(ctx context.Context, base string, decisions <-chan decision) error {
 	rand.Read(owner)
 	rand.Read(key)
 	dir := directoryClient{base, hex.EncodeToString(owner), &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	if presentation {
+		req, err := http.NewRequestWithContext(ctx, "HEAD", base+"web", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := dir.client.Do(req)
+		if err != nil {
+			return errors.New("无法连接网页演示服务")
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("X-PiuLink-Presentation") != "1" {
+			return errors.New("当前网页服务还未支持远程演示")
+		}
+	}
 	room := sha256.Sum256([]byte("piulink-web-room\n" + dir.owner))
 	until := time.Now().Add(10 * time.Minute)
 	first := true
+	suffix := ""
+	if presentation {
+		suffix = ".present"
+	}
 	rejected := false
 	reject := func(id string) { _, err := dir.post(ctx, signal{Action: "reject", ID: id}); rejected = err == nil }
 	defer func() {
@@ -109,12 +130,12 @@ func run(ctx context.Context, base string, decisions <-chan decision) error {
 			}
 		} else {
 			if first {
-				notify("ready", base+"web#"+hex.EncodeToString(room[:])+"."+hex.EncodeToString(key))
+				notify("ready", base+"web#"+hex.EncodeToString(room[:])+"."+hex.EncodeToString(key)+suffix)
 				first = false
 			}
 			if reply.Action == "offer" {
 				mac, de := hex.DecodeString(reply.Description.MAC)
-				if de != nil || len(reply.ID) != 64 || len(reply.Description.SDP) > 24000 || !hmac.Equal(mac, proof(key, "offer", reply.ID, reply.Description.SDP)) {
+				if de != nil || len(reply.ID) != 64 || len(reply.Description.SDP) > 24000 || !hmac.Equal(mac, proof(key, "offer"+suffix, reply.ID, reply.Description.SDP)) {
 					reject(reply.ID)
 					return errors.New("网页邀请校验失败，已关闭此次访问")
 				}
@@ -131,7 +152,7 @@ func run(ctx context.Context, base string, decisions <-chan decision) error {
 						return nil
 					}
 				}
-				return servePeer(ctx, u, dir, key, reply)
+				return servePeer(ctx, u, dir, key, reply, suffix, decisions)
 			}
 		}
 		select {
@@ -142,7 +163,7 @@ func run(ctx context.Context, base string, decisions <-chan decision) error {
 	}
 	return errors.New("网页邀请已过期")
 }
-func servePeer(ctx context.Context, u *url.URL, dir directoryClient, key []byte, offer signal) error {
+func servePeer(ctx context.Context, u *url.URL, dir directoryClient, key []byte, offer signal, suffix string, decisions <-chan decision) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	host := u.Hostname()
@@ -153,13 +174,28 @@ func servePeer(ctx context.Context, u *url.URL, dir directoryClient, key []byte,
 	if err := settings.SetEphemeralUDPPortRange(52620, 52635); err != nil {
 		return err
 	}
-	pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{ICEServers: []webrtc.ICEServer{{URLs: []string{"stun:" + net.JoinHostPort(host, "3478")}}}})
+	api := webrtc.NewAPI(webrtc.WithSettingEngine(settings))
+	var err error
+	if suffix != "" {
+		api, err = presentationAPI(settings)
+		if err != nil {
+			return err
+		}
+	}
+	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: []webrtc.ICEServer{{URLs: []string{"stun:" + net.JoinHostPort(host, "3478")}}}})
 	if err != nil {
 		return err
 	}
 	defer pc.Close()
 	input := newDesktopInput()
 	defer input.stop()
+	var stage *presentationSession
+	if suffix != "" {
+		stage, err = newPresentationSession(ctx, pc, input)
+		if err != nil {
+			return err
+		}
+	}
 	opened := make(chan struct{}, 1)
 	var claimed atomic.Bool
 	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
@@ -167,7 +203,11 @@ func servePeer(ctx context.Context, u *url.URL, dir directoryClient, key []byte,
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
 			cancel()
 		case webrtc.PeerConnectionStateDisconnected:
-			input.release()
+			if stage != nil {
+				stage.disconnected()
+			} else {
+				input.release()
+			}
 			time.AfterFunc(10*time.Second, func() {
 				if pc.ConnectionState() == webrtc.PeerConnectionStateDisconnected {
 					cancel()
@@ -187,6 +227,9 @@ func servePeer(ctx context.Context, u *url.URL, dir directoryClient, key []byte,
 				dc.Close()
 				return
 			}
+			if stage != nil {
+				stage.open(dc)
+			}
 			notify("connected", "")
 			go func() {
 				if err := frames(ctx, dc); err != nil && ctx.Err() == nil {
@@ -198,7 +241,11 @@ func servePeer(ctx context.Context, u *url.URL, dir directoryClient, key []byte,
 		dc.OnClose(cancel)
 		dc.OnMessage(func(m webrtc.DataChannelMessage) {
 			if m.IsString && len(m.Data) <= 2048 && ctx.Err() == nil {
-				input.handle(m.Data)
+				if stage != nil {
+					stage.receive(m.Data)
+				} else {
+					input.handle(m.Data)
+				}
 			}
 		})
 	})
@@ -220,7 +267,7 @@ func servePeer(ctx context.Context, u *url.URL, dir directoryClient, key []byte,
 	case <-time.After(6 * time.Second):
 	}
 	sdp := pc.LocalDescription().SDP
-	answer := signal{Action: "answer", ID: offer.ID, Description: description{sdp, hex.EncodeToString(proof(key, "answer", offer.ID, sdp))}}
+	answer := signal{Action: "answer", ID: offer.ID, Description: description{sdp, hex.EncodeToString(proof(key, "answer"+suffix, offer.ID, sdp))}}
 	if _, err = dir.post(ctx, answer); err != nil {
 		if _, err = dir.post(ctx, answer); err != nil {
 			return err
@@ -234,8 +281,23 @@ func servePeer(ctx context.Context, u *url.URL, dir directoryClient, key []byte,
 		return errors.New("两端未建立可用的直连路径")
 	}
 	dir.post(ctx, signal{Action: "close"})
-	<-ctx.Done()
-	return nil
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case command := <-decisions:
+			if stage == nil {
+				continue
+			}
+			if command.Type == "voice" {
+				if audio, err := base64.StdEncoding.DecodeString(command.Text); err == nil {
+					stage.voice(audio)
+				}
+			} else {
+				stage.command(command)
+			}
+		}
+	}
 }
 func main() {
 	reader := bufio.NewScanner(os.Stdin)
@@ -244,7 +306,8 @@ func main() {
 		return
 	}
 	var cfg struct {
-		Service string `json:"service"`
+		Service      string `json:"service"`
+		Presentation bool   `json:"presentation"`
 	}
 	if json.Unmarshal(reader.Bytes(), &cfg) != nil || strings.TrimSpace(cfg.Service) == "" {
 		notify("error", "打洞服务地址无效")
@@ -266,7 +329,7 @@ func main() {
 			}
 		}
 	}()
-	if err := run(ctx, cfg.Service, decisions); err != nil && ctx.Err() == nil {
+	if err := run(ctx, cfg.Service, cfg.Presentation, decisions); err != nil && ctx.Err() == nil {
 		notify("error", err.Error())
 	}
 }

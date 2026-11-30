@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:art="clr-namespace:PiuLink.Host;assembly=PiuLink.Desktop.Artwork"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:PiuLink.Host"
-        Title="网页访问" Width="500" MinWidth="360" SizeToContent="Height" Icon="Assets/PiuLink.ico" ShowInTaskbar="False"
+        Title="网页访问与演示" Width="500" MinWidth="360" SizeToContent="Height" Icon="Assets/PiuLink.ico" ShowInTaskbar="False"
         WindowStartupLocation="CenterOwner" UseLayoutRounding="True"
         Background="{DynamicResource BackgroundBrush}" Foreground="{DynamicResource TextBrush}">
   <Grid>
@@ -30,6 +30,23 @@
         </Border>
         <TextBox x:Name="Fallback" AutomationProperties.Name="网页访问链接" Visibility="Collapsed"
                  IsReadOnly="True" IsUndoEnabled="False" TextWrapping="Wrap" Margin="0,14,0,0"/>
+        <CheckBox x:Name="PresentationMode" Content="远程演示（默认仅观看）" Margin="0,16,0,0"/>
+        <StackPanel x:Name="PresentationPanel" Visibility="Collapsed" Margin="0,15,0,0">
+          <WrapPanel>
+            <Button x:Name="VoiceButton" Content="加入通话" Click="ToggleVoice" Margin="0,0,8,0"/>
+            <Button x:Name="RevokeButton" Content="收回控制权" Click="RevokeControl" Visibility="Collapsed"/>
+          </WrapPanel>
+          <TextBlock x:Name="VoiceStatus" TextWrapping="Wrap" Style="{StaticResource BodyMutedStyle}" Margin="0,5,0,0"
+                     AutomationProperties.LiveSetting="Polite"/>
+          <ListBox x:Name="Messages" Height="136" Margin="0,10,0,6" AutomationProperties.Name="演示聊天"
+                   ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+            <ListBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate></ListBox.ItemTemplate>
+          </ListBox>
+          <DockPanel>
+            <Button DockPanel.Dock="Right" Content="发送" Click="SendChat" Margin="6,0,0,0"/>
+            <TextBox x:Name="ChatText" MaxLength="256" AutomationProperties.Name="聊天消息" KeyDown="ChatKeyDown"/>
+          </DockPanel>
+        </StackPanel>
       </StackPanel>
     </ScrollViewer>
     <Border Grid.Row="1" Background="{DynamicResource SidebarBrush}" BorderBrush="{DynamicResource DividerBrush}"

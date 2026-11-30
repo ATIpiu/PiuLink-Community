@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="no_presentation_browser">找不到可開啟遠端簡報的瀏覽器。</string>
     <string name="device_access_password">連線密碼</string>
     <string name="device_access_password_wrong">密碼不正確</string>
     <string name="device_access_rate_limited">嘗試次數過多，請一分鐘後再試。</string>
@@ -21,8 +22,8 @@
     <string name="connection_this_device">目前裝置</string>
     <string name="connection_safety_title">反詐騙提醒</string>
     <string name="privacy_screen_prompt">連線到 %1$s 時僅啟用虛擬螢幕。對方的實體顯示器會暫停輸出，中斷連線後恢復。</string>
-    <string name="device_approval_timeout">主機審批已逾時。請重新連線，並在被控電腦上確認請求。</string>
-    <string name="device_approval_no_reply">未收到主機的授權回覆。請重新連線，並請電腦主人在視窗中確認。</string>
+    <string name="device_approval_timeout">等待主機確認已逾時。可輸入連線密碼繼續，也可以再次要求主機授權。</string>
+    <string name="device_approval_no_reply">未收到主機的授權回覆。可輸入連線密碼繼續，也可以再次要求主機授權。</string>
     <string name="drawer_shortcuts">顯示底部快速鍵列</string>
     <string name="shortcut_position">快速鍵位置</string>
     <string name="stream_cursor_size">觸控板游標大小</string>

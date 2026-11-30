@@ -314,6 +314,12 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     {
         try
         {
+            if (OpenPresentation(HostAddressInput.Text.Trim()))
+            {
+                HostAddressInput.Clear();
+                AddHostPanel.Visibility = Visibility.Collapsed;
+                return;
+            }
             var profile = await SaveAddressAsync(HostAddressInput.Text.Trim(), HostNameInput.Text, false);
             if (profile == null || _closed) return;
             AddHostPanel.Visibility = Visibility.Collapsed;
@@ -856,7 +862,6 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("stream", exception);
             await ClientLog.WriteAsync($"Stream failed for {host.Name}, app {appName}: {exception}");
             if (!_closed && SelectedHost?.Id == host.Id) ScreenStatusText.Text = "连接失败：" + exception.Message;
-            if (!_closed && _homeConnecting && exception is DeviceApprovalTimeoutException) HomeFeedback.Text = exception.Message;
         }
         finally {
             if (_userRequestedDisconnect && launched != null)
@@ -1313,6 +1318,12 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         HomeFeedback.Text = "正在联系对方…";
         try
         {
+            if (target == null && OpenPresentation(input))
+            {
+                ConnectAddress.Clear();
+                HomeFeedback.Text = "已在浏览器打开远程演示。";
+                return;
+            }
             target ??= Hosts.FirstOrDefault(h => string.Equals(h.Address, input, StringComparison.OrdinalIgnoreCase) ||
                                                   string.Equals(h.InviteLink, input, StringComparison.Ordinal));
             target ??= await SaveAddressAsync(input, "", allowExisting: true);
@@ -1347,10 +1358,6 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             HomeFeedback.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("Text") { Source = ScreenStatusText });
             await StartAppAsync(SelectedHost, desktop, privacy: TakeHomePrivacyChoice());
         }
-        catch (DeviceApprovalTimeoutException timeout)
-        {
-            if (!_closed) HomeFeedback.Text = timeout.Message;
-        }
         catch (Exception error)
         {
             PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", error);
@@ -1359,6 +1366,14 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             await ClientLog.WriteAsync("Connection from home failed: " + error.GetType().Name);
         }
         finally { _homeConnecting = false; RemoteButton.IsEnabled = true; }
+    }
+
+    private static bool OpenPresentation(string input)
+    {
+        if (PresentationInvite.Parse(input) is not { } presentation) return false;
+        try { Process.Start(new ProcessStartInfo(presentation.AbsoluteUri) { UseShellExecute = true }); }
+        catch (System.ComponentModel.Win32Exception) { throw new IOException("无法打开浏览器。"); }
+        return true;
     }
 
     private void RebuildVideoModes() {

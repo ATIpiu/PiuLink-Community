@@ -14,6 +14,11 @@ import (
 func TestWebInviteRolesAndExpiry(t *testing.T) {
 	now := time.Now()
 	d := directory{now: func() time.Time { return now }}
+	landing := httptest.NewRecorder()
+	d.ServeHTTP(landing, httptest.NewRequest("HEAD", prefix+"web", nil))
+	if landing.Code != 200 || landing.Header().Get("X-PiuLink-Presentation") != "1" || landing.Body.Len() != 0 {
+		t.Fatal("presentation capability must be visible without opening an invite")
+	}
 	owner := strings.Repeat("a", 64)
 	sum := sha256.Sum256([]byte("piulink-web-room\n" + owner))
 	room := hex.EncodeToString(sum[:])

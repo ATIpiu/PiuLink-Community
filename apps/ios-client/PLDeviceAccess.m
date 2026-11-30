@@ -20,6 +20,15 @@
 @end
 
 @implementation PLDeviceAccess
++ (BOOL)isPresentationLink:(NSString *)text {
+    if (text.length > 2048) return NO;
+    NSURLComponents *url = [NSURLComponents componentsWithString:text];
+    if (![url.scheme.lowercaseString isEqual:@"https"] || !url.host.length || url.user || url.password ||
+        ![url.percentEncodedPath isEqual:@"/piulink/web"] || url.query) return NO;
+    NSString *fragment = url.percentEncodedFragment;
+    return fragment.length == 137 &&
+        [fragment rangeOfString:@"^[0-9a-f]{64}\\.[0-9a-f]{64}\\.present$" options:NSRegularExpressionSearch].location != NSNotFound;
+}
 + (NSString *)marker:(TemporaryHost *)host {
     return [@"PiuLink.DeviceAccess." stringByAppendingString:host.uuid.lowercaseString ?: @""];
 }
@@ -81,13 +90,12 @@
                 [NSUserDefaults.standardUserDefaults setBool:YES forKey:[PLDeviceAccess marker:self.host]];
                 self.done(grant); return;
             }
-            if ([grant.status isEqual:@"ApprovalTimedOut"]) {
-                [self fail:@"主机审批已超时。请重新连接，并在被控电脑上确认请求。"]; return;
-            }
-            if (![grant.status isEqual:@"PasswordRequired"] && ![grant.status isEqual:@"PasswordRejected"]) {
+            BOOL unanswered = [grant.status isEqual:@"ApprovalTimedOut"] || [grant.status isEqual:@"ApprovalInterrupted"];
+            if (!unanswered && ![grant.status isEqual:@"PasswordRequired"] && ![grant.status isEqual:@"PasswordRejected"]) {
                 [self fail:[grant.status isEqual:@"Declined"] ? @"主机没有允许本次连接。" : @"主机未授权此设备。"]; return;
             }
-            NSString *detail = [grant.status isEqual:@"PasswordRejected"] ? @"密码不正确。可重试，或请电脑主人授权。" : @"输入连接密码，或请电脑主人授权。";
+            NSString *detail = unanswered ? @"未收到主机授权。可输入密码继续，或再次请求主机授权。" :
+                [grant.status isEqual:@"PasswordRejected"] ? @"密码不正确。可重试，或请电脑主人授权。" : @"输入连接密码，或请电脑主人授权。";
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:self.host.name
                 message:[NSString stringWithFormat:@"%@ · %@\n%@\n反诈骗提醒：请勿按陌生客服要求远程操作。", self.address, [self.pin substringToIndex:16], detail]
                 preferredStyle:UIAlertControllerStyleAlert];

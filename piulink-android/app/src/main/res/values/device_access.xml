@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="no_presentation_browser">No browser is available to open this presentation.</string>
     <string name="device_access_password">Connection password</string>
     <string name="device_access_password_wrong">Incorrect password</string>
     <string name="device_access_rate_limited">Too many attempts. Try again in a minute.</string>
@@ -21,8 +22,8 @@
     <string name="connection_this_device">This device</string>
     <string name="connection_safety_title">Before you connect</string>
     <string name="privacy_screen_prompt">Only the virtual display on %1$s will be active. Physical monitors will be restored when you disconnect.</string>
-    <string name="device_approval_timeout">Host approval timed out. Reconnect and ask the owner to confirm the request.</string>
-    <string name="device_approval_no_reply">No reply from the host. Reconnect and ask the owner to confirm the request.</string>
+    <string name="device_approval_timeout">Host approval timed out. Enter the connection password to continue or request approval again.</string>
+    <string name="device_approval_no_reply">No approval reply from the host. Enter the connection password to continue or request approval again.</string>
     <string name="drawer_shortcuts">Show bottom shortcut bar</string>
     <string name="shortcut_position">Shortcut position</string>
     <string name="stream_cursor_size">Touchpad cursor size</string>

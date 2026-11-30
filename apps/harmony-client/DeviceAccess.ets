@@ -196,6 +196,9 @@ export class DeviceAccess {
     }
     return new LocalAccessInvite(parts[1].toLowerCase(), parts[2], parts[3], hints);
   }
+  static isPresentationLink(input: string): boolean {
+    return input.length <= 2048 && /^https:\/\/[^\s\/?#@\\]+\/piulink\/web#[0-9a-f]{64}\.[0-9a-f]{64}\.present$/.test(input);
+  }
   static rememberInvite(invite: LocalAccessInvite): void { DeviceAccess.invites.set(invite.uuid, invite); }
 
   static async enabled(uuid: string): Promise<boolean> {
@@ -247,10 +250,8 @@ export class DeviceAccess {
         try {
           reply = JSON.parse(await queue.message(waitStart + (requestApproval ? 32000 : 8000))) as AccessReply;
         } catch (error) {
-          if (requestApproval && Date.now() - waitStart >= 27000 && (error as Error).message === '主机授权连接已关闭或超时。') {
-            throw new Error('主机审批已超时。请重新连接，并在被控电脑上确认请求。');
-          }
-          throw error as Error;
+          if (!requestApproval || (error as Error).message !== '主机授权连接已关闭或超时。') throw error as Error;
+          reply = { status: Date.now() - waitStart >= 27000 ? 'ApprovalTimedOut' : 'ApprovalInterrupted' };
         }
         if (reply.status === 'Authorized' && reply.launchPermit && isPin(reply.launchPermit)) {
           await PreferencesUtil.put(pinKey, pin);
@@ -260,8 +261,12 @@ export class DeviceAccess {
       } finally {
         if (tls) await tls.close().catch(() => {}); else await tcp.close().catch(() => {});
       }
-      if (reply.status !== 'PasswordRequired' && reply.status !== 'PasswordRejected') throw new Error('主机未允许本次连接。');
-      const choice = await chooseAccess((reply.status === 'PasswordRejected' ? '密码不正确 · ' : '') + host + ' · ' + pin.substring(0,16));
+      const unanswered = reply.status === 'ApprovalTimedOut' || reply.status === 'ApprovalInterrupted';
+      if (!unanswered && reply.status !== 'PasswordRequired' && reply.status !== 'PasswordRejected') {
+        throw new Error('主机未允许本次连接。');
+      }
+      const prompt = unanswered ? '未收到主机授权 · ' : reply.status === 'PasswordRejected' ? '密码不正确 · ' : '';
+      const choice = await chooseAccess(prompt + host + ' · ' + pin.substring(0,16));
       if (!choice) throw new Error('已取消连接。');
       once = choice.once; password = choice.password;
     }
