@@ -831,3 +831,26 @@ summary:focus-visible { outline: 2px solid var(--dusk); outline-offset: -2px; bo
 .download-origin, .download-status { font-size: .75rem; line-height: 1.5; }
 .download-origin { color: inherit; text-underline-offset: .2em; }
 .download-status:empty { display: none; }
+.site-announcements {
+  margin-block: clamp(14px, 2.5vw, 30px) 0;
+  overflow-wrap: anywhere;
+}
+
+.announcement-card {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 12px clamp(20px, 4vw, 48px);
+  padding: clamp(16px, 2vw, 24px);
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--dusk);
+  border-radius: 6px;
+  background: #181719;
+}
+.announcement-card h2 { font-size: .875rem; font-weight: 650; color: var(--dusk); padding-block-start: .2rem; }
+.announcement-card ul { margin: 0; padding: 0; list-style: none; }
+.announcement-card li + li { margin-block-start: .8rem; padding-block-start: .8rem; border-block-start: 1px solid var(--line); }
+.announcement-card h3 { font-size: 1rem; line-height: 1.45; font-weight: 650; }
+.announcement-card p { margin-block-start: .25rem; color: var(--muted); line-height: 1.6; white-space: pre-wrap; }
+@media (max-width: 480px) {
+  .announcement-card { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+}

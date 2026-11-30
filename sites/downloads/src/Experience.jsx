@@ -5,6 +5,7 @@ import { edition, platformFor, platforms, repository } from "./catalog.js";
 import { MirrorLink } from "./MirrorLink.jsx";
 import { Icon } from "./Icons.jsx";
 import { LunarStage } from "./LunarStage.jsx";
+import { Announcements } from "./Announcements.jsx";
 import { recommendDevice } from "./device.js";
 import { usePackageMotion, useSceneMotion } from "./sceneMotion.js";
 import "./motion.css";
@@ -726,6 +727,7 @@ export function Experience() {
         </div>
       </header>
       <main>
+        <Announcements />
         <Hero selected={selected} setSystem={setSystem} playFilm={playFilm} />
         <Downloads selected={selected} setSystem={setSystem} />
         <ProductFilm player={player} />
