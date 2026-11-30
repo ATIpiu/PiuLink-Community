@@ -7,3 +7,5 @@ Android 工程源自 Moonlight Android 与 Moonlight Skylark。开发检出采�
 `nonRootRelease` 把流媒体 Rust 静态库链接到 `libmoonlight-core.so`。控制流的手柄震动、独立扳机震动、运动传感器开关、灯光和 HDR 通知由 Rust 判断类型和解析载荷。Rust 也决定哪些相邻通知可以合并。Moonlight C 负责线程和事件队列的调度，Android 使用现有 JNI 回调交给系统。 [Rust 控制反馈](../../engines/rust/integration/wire/android_feedback.rs) · [原生编译配置](../../piulink-android/app/src/main/jni/moonlight-core/Android.mk)
 
 基于 Android 0.3.315 发布源码应用这组变更后，`nonRootRelease` 的四种 ABI 原生库都已链接这三个 Rust 入口。Rust 测试、140 项 Android Java 单元测试和 release lint 通过。正式签名和本次变更的平板实播仍待验收。
+
+控制流接收线程也已把空轮询和断线处理的决策交给 Rust。RustAnything 以原 C 接收循环为基线，对照了 36 组 ENet 返回值、锁操作、读取等待、100 毫秒排空等待和 1 秒断线等待，全部一致。基于 0.3.315 发布源码的 `nonRootRelease` 重新构建并核验四种 ABI 的对应符号。平板实播仍需正式签名的候选包。[Rust 轮询决策](../../engines/rust/integration/wire/android_control_poll.rs)

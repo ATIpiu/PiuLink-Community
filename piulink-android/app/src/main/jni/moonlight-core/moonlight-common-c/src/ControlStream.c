@@ -1,5 +1,6 @@
 #include "replay.h"
 #include "piulink_fec.h"
+#include "piulink_android_control_poll.h"
 #include "piulink_android_feedback.h"
 #include <stdint.h>
 extern uint32_t pl_enet_wait(uint32_t,uint32_t,uint32_t);
@@ -1059,54 +1060,38 @@ static void controlReceiveThreadFunc(void* context) {
         // Poll for new packets and process retransmissions
         err = serviceEnetHost(client, &event, 0);
 
-        // Compute the next time we need to wake up to handle
-        // the RTO timer or a ping.
+        // Compute the next time we need to wake up to handle the RTO timer or a ping.
+        int plan = PL_CONTROL_WAIT_FOR_READABLE;
         if (err == 0) {
             waitTimeMs = pl_enet_wait(peer->nextTimeout, client->serviceTime, peer->pingInterval);
+            plan = pl_control_poll_plan(disconnectPending, client->intercept != NULL);
         }
-
         PltUnlockMutex(&enetMutex);
 
         if (err == 0) {
-            // Handle a pending disconnect after unsuccessfully polling
-            // for new events to handle.
-            if (disconnectPending) {
-                PltLockMutex(&enetMutex);
-                // Wait 100 ms for pending receives after a disconnect and
-                // 1 second for the pending disconnect to be processed after
-                // removing the intercept callback.
-                err = serviceEnetHost(client, &event, client->intercept ? 100 : 1000);
-                if (err == 0) {
-                    if (client->intercept) {
-                        // Now that no pending receive events remain, we can
-                        // remove our intercept hook and allow the server's
-                        // disconnect to be processed as expected. We will wait
-                        // 1 second for this disconnect to be processed before
-                        // we tear down the connection anyway.
-                        client->intercept = NULL;
-                        PltUnlockMutex(&enetMutex);
-                        continue;
-                    }
-                    else {
-                        // The 1 second timeout has expired with no disconnect event
-                        // retransmission after the first notification. We can only
-                        // assume the server died tragically, so go ahead and tear down.
-                        PltUnlockMutex(&enetMutex);
-                        Limelog("Disconnect event timeout expired\n");
-                        ListenerCallbacks.connectionTerminated(-1);
-                        return;
-                    }
-                }
-                else {
-                    PltUnlockMutex(&enetMutex);
-                }
-            }
-            else {
-                // No events ready - wait for readability or a local RTO timer to expire
+            if (plan == PL_CONTROL_WAIT_FOR_READABLE) {
+                // ENet's calculated timeout includes retransmissions and ping scheduling.
                 enet_uint32 condition = ENET_SOCKET_WAIT_RECEIVE;
                 enet_socket_wait(client->socket, &condition, waitTimeMs);
                 continue;
             }
+
+            PltLockMutex(&enetMutex);
+            err = serviceEnetHost(client, &event, pl_control_poll_timeout(plan));
+            int timeoutAction = pl_control_timeout_result(plan, err);
+            if (timeoutAction == PL_CONTROL_REMOVE_DISCONNECT_INTERCEPT) {
+                // No pending receives remain. Let ENet deliver the disconnect next.
+                client->intercept = NULL;
+                PltUnlockMutex(&enetMutex);
+                continue;
+            }
+            if (timeoutAction == PL_CONTROL_TERMINATE_ON_TIMEOUT) {
+                PltUnlockMutex(&enetMutex);
+                Limelog("Disconnect event timeout expired\n");
+                ListenerCallbacks.connectionTerminated(-1);
+                return;
+            }
+            PltUnlockMutex(&enetMutex);
         }
 
         if (err < 0) {

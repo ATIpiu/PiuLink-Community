@@ -97,6 +97,8 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_feedback(native)
     from async_feedback import integrate as integrate_async_feedback
     integrate_async_feedback(native)
+    from control_poll import integrate as integrate_control_poll
+    integrate_control_poll(native)
     makefile = core / "Android.mk"
     source = native / "InputStream.c"
     import sys
