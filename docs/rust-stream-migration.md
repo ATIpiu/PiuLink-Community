@@ -182,3 +182,17 @@ The saved host card rendered the Windows desktop twice in 1.207 and
 A third stream rendered all eight grayscale levels in both orders.
 Each disconnect returned the Host to idle. Playback against a physical
 legacy GameStream Host is still pending.
+
+## Android RTP packet list ownership
+
+Android 0.3.328 (348) runs RTP packet insertion, FEC data staging,
+parity release and ordered decoder delivery in Rust. The native codec
+bridge still allocates packet buffers and submits them to the decoder.
+RustAnything matched the original C steps in 79 cases covering reordering,
+sequence wrap, missing shards, FEC recovery, multiple blocks and abort cleanup.
+
+The signed four-ABI package upgraded M367FC using its existing app data.
+The saved Host card reached first frame in 1.364 and 2.674 seconds.
+A third connection verified eight gray levels in both directions.
+All three used the installed Rust Host with no Sunshine service or
+process and returned to idle after disconnecting.
