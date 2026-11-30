@@ -33,7 +33,9 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 & $client stream my-host Desktop --resolution 1920x1080 --fps 60 --bitrate 20000
 ```
 
-`stream` 默认读取保存的串流配置，直接使用未保存的地址时采用客户端默认值。可用 `--resolution`、`--fps`、`--bitrate`（Kbps）和 `--display-id` 覆盖单次连接。关闭窗口或按 Ctrl+C 断开本地串流，需要结束 Host 上的应用时执行 `quit`。
+`stream` 默认读取保存的串流配置，直接使用未保存的地址时采用客户端默认值。可用 `--resolution`、`--fps`、`--bitrate`（Kbps）、`--display-id` 和 `--display-mode` 覆盖单次连接。显示模式支持 `windowed`、`fullscreen` 和 `borderless`。
+
+启用了访问审批的 Host 会识别已配对设备。Host 要求单次审批时，请在受控电脑端确认。如果还需要验证 Host 身份或输入密码，请先在图形客户端连接。关闭窗口或按 Ctrl+C 断开本地串流，需要结束 Host 上的应用时执行 `quit`。
 
 ## 主机
 
