@@ -1055,6 +1055,7 @@ pub fn stream(
     changes: mpsc::Receiver<Change>,
     stop: &AtomicBool,
     diagnostics: &crate::diagnostics::Diagnostics,
+    ping_timeout: Duration,
 ) -> Result<()> {
     video.set_nonblocking(true)?;
     let mut enet = Host::new(
@@ -1076,7 +1077,8 @@ pub fn stream(
     let mut rates = rate_control::RateControl::default();
     let mut dest = None;
     let mut _video_qos = None;
-    let mut last = Instant::now();
+    let session_started = Instant::now();
+    let mut last = crate::session_timeout::Deadline::at(session_started, ping_timeout);
     let mut received_frame = Instant::now();
     let epoch = Instant::now();
     let mut sender = Sender {
@@ -1089,9 +1091,10 @@ pub fn stream(
         frame: 1,
         cipher: VideoCipher::new(key).context("invalid video key")?,
     };
-    while !stop.load(Ordering::Acquire) && last.elapsed() < Duration::from_secs(12) {
+    while !stop.load(Ordering::Acquire) && !last.expired() {
         while let Some(event) = enet.service().context("servicing control channel")? {
             let mut accepted = None;
+            let mut authenticated_event = false;
             match event {
                 Event::Connect { peer, data }
                     if data == connect
@@ -1100,6 +1103,7 @@ pub fn stream(
                 {
                     peer_id = Some(peer.id());
                     accepted = peer.address();
+                    authenticated_event = true;
                     eprintln!("Control connected");
                 }
                 Event::Connect { peer, .. } => peer.disconnect_now(0),
@@ -1122,8 +1126,12 @@ pub fn stream(
                         }
                         None => {}
                     }
+                    authenticated_event = true;
                 }
                 _ => {}
+            }
+            if authenticated_event {
+                last = crate::session_timeout::Deadline::new(ping_timeout);
             }
             if let Some(peer) = accepted {
                 enet.socket_mut().accept(peer);
@@ -1183,7 +1191,7 @@ pub fn stream(
                     );
                 }
                 dest = Some(addr);
-                last = Instant::now();
+                last = crate::session_timeout::Deadline::new(ping_timeout);
             }
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
             Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e.into()),
@@ -1211,6 +1219,7 @@ pub fn stream(
                         mode.audio_layout,
                         route,
                         mode.audio_qos,
+                        crate::session_timeout::Deadline::at(session_started, ping_timeout),
                     )
                     .map_err(|e| eprintln!("Audio: worker could not start: {e}"))
                     .ok();

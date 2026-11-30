@@ -38,3 +38,22 @@ RustAnything matched every plaintext response byte against Sunshine's pinned C s
 this status and empty options. Loopback tests cover socket closure and encrypted framing. A
 direct differential run of the original C++ socket remains open, along with the strict
 2,048-byte cap comparison for the shipped Client's maximum ANNOUNCE.
+
+## Session ping timeout
+
+The Rust Host now reads the Sunshine-compatible `ping_timeout` setting in milliseconds at
+startup. Omission and `-1` use 10 seconds. Malformed numbers fall back to that default.
+The RTSP negotiation, initial audio cookie and active media session have separate deadlines.
+The active session renews its deadline on authenticated control traffic or a valid video cookie.
+App startup and IPC waits have separate timeouts.
+
+One RustAnything replay matched eight configurations and their deadline checks against the
+pinned source, including the default, sentinel, zero, maximum and out-of-range values.
+Strict parsing intentionally treats `x` as invalid. Sunshine's byte accumulator interpreted
+that input as 72 ms.
+
+With an isolated Host configured for 2,500 ms, the original Windows pairing obtained a launch
+lease and then opened a TCP connection without sending a complete encrypted RTSP request. The
+Host returned to idle after 2,585 ms. The same pairing immediately opened a complete encrypted
+HEVC 720p60 session. It rendered at 60.0 FPS, decoded both stereo markers and returned to idle
+after disconnect.

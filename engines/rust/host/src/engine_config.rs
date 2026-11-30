@@ -2,6 +2,9 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::time::Duration;
+
+pub const DEFAULT_PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[path = "display_remap.rs"]
 pub mod display_remap;
@@ -189,6 +192,21 @@ pub fn fec_percentage(config: &str) -> u32 {
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|value| (1..=255).contains(value))
         .unwrap_or(20)
+}
+
+/// Sunshine defaults to 10 seconds. The sentinel `-1` means keep that default.
+pub fn ping_timeout(config: &str) -> Duration {
+    let milliseconds = option(config, "ping_timeout")
+        // Intentionally use strict decimal parsing. Pinned Sunshine's byte
+        // accumulator interprets a one-byte typo such as `x` as 72 ms.
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .filter(|value| *value >= -1)
+        .unwrap_or(-1);
+    if milliseconds == -1 {
+        DEFAULT_PING_TIMEOUT
+    } else {
+        Duration::from_millis(milliseconds as u64)
+    }
 }
 
 pub fn upnp_enabled(config: &str) -> bool {
@@ -397,6 +415,25 @@ mod display_config_tests {
         assert_eq!(fec_percentage("fec_percentage=255"), 255);
         for value in ["0", "256", "-1", "invalid"] {
             assert_eq!(fec_percentage(&format!("fec_percentage={value}")), 20, "{value}");
+        }
+    }
+
+    #[test]
+    fn ping_timeout_matches_sunshine_default_sentinel_and_bounds() {
+        assert_eq!(ping_timeout(""), Duration::from_secs(10));
+        assert_eq!(ping_timeout("ping_timeout=-1"), Duration::from_secs(10));
+        assert_eq!(ping_timeout("ping_timeout=0"), Duration::ZERO);
+        assert_eq!(ping_timeout("ping_timeout=1"), Duration::from_millis(1));
+        assert_eq!(
+            ping_timeout("ping_timeout=2147483647"),
+            Duration::from_millis(i32::MAX as u64)
+        );
+        for value in ["-2", "2147483648", "not-a-number", "x"] {
+            assert_eq!(
+                ping_timeout(&format!("ping_timeout={value}")),
+                Duration::from_secs(10),
+                "{value}"
+            );
         }
     }
 }

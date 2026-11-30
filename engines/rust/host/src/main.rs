@@ -77,6 +77,7 @@ mod recovery;
 #[path = "../../integration/wire/rtsp_record.rs"]
 mod rtsp_record;
 mod session;
+mod session_timeout;
 mod stream_mouse_keys;
 mod stream_platform;
 mod paired_clients;
@@ -528,6 +529,7 @@ fn main() -> Result<()> {
         port,
         catalog.stream_audio.then(|| catalog.sinks.clone()),
         catalog.fec_percentage,
+        catalog.ping_timeout,
         catalog.input,
         diagnostics_history::open(&profile),
     )?;

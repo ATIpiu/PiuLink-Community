@@ -94,6 +94,7 @@ fn paired_and_unpaired_https_over_both_families() {
                 base,
                 None,
                 catalog.fec_percentage,
+                catalog.ping_timeout,
                 catalog.input,
                 diagnostics::Diagnostics::default(),
             )

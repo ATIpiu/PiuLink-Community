@@ -21,6 +21,7 @@ fn host(directory: &Path, admin_port: u16) -> Host {
                 port - 21,
                 None,
                 catalog.fec_percentage,
+                catalog.ping_timeout,
                 catalog.input,
                 crate::diagnostics::Diagnostics::default(),
             )

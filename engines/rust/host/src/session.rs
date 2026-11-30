@@ -39,6 +39,7 @@ pub struct Sessions {
     base: u16,
     audio_sinks: Option<AudioSinks>,
     fec_percentage: u32,
+    ping_timeout: Duration,
     input: crate::input::Settings,
     windows: Arc<WindowsSessionSettings>,
 }
@@ -136,6 +137,7 @@ impl Sessions {
         base: u16,
         audio_sinks: Option<AudioSinks>,
         fec_percentage: u32,
+        ping_timeout: Duration,
         input: crate::input::Settings,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
@@ -146,6 +148,7 @@ impl Sessions {
             base,
             audio_sinks,
             fec_percentage,
+            ping_timeout,
             input,
             windows: Arc::new(WindowsSessionSettings { nvidia: None }),
         })
@@ -249,6 +252,7 @@ impl Sessions {
         let port = listener.local_addr()?.port();
         let mut transport = Transport::new(local, Some(self.base), encoder)?;
         transport.fec_percentage = self.fec_percentage;
+        transport.ping_timeout = self.ping_timeout;
         transport.windows = Some(self.windows.clone());
         transport.output = output;
         transport.prepared_display = prepared_display;
@@ -508,6 +512,7 @@ struct Transport {
     audio_route: Option<Route>,
     surround: Option<crate::stream_budget::AudioLayout>,
     fec_percentage: u32,
+    ping_timeout: Duration,
     requested_mode: Option<String>,
     output: Option<String>,
     prepared_display: bool,
@@ -537,6 +542,7 @@ impl Transport {
             requested_mode: None,
             surround: None,
             fec_percentage: crate::stream_budget::DEFAULT_FEC_PERCENT,
+            ping_timeout: crate::session_timeout::DEFAULT_PING_TIMEOUT,
             output: None,
             prepared_display: false,
             windows: None,
@@ -559,13 +565,13 @@ impl Transport {
         diagnostics: &Diagnostics,
     ) -> Result<()> {
         listener.set_nonblocking(true)?;
-        let until = Instant::now() + Duration::from_secs(35);
+        let deadline = crate::session_timeout::Deadline::new(self.ping_timeout);
         let mut incoming = 0;
         let mut outgoing = 0u32;
         let mut setup = 0;
         let mut described = false;
         let mut mode = None;
-        while Instant::now() < until && !stop.load(Ordering::Acquire) {
+        while !deadline.expired() && !stop.load(Ordering::Acquire) {
             let (mut socket, from) = match listener.accept() {
                 Ok(p) => p,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -577,15 +583,20 @@ impl Transport {
             if HostAddress::from(from) != peer {
                 continue;
             }
+            let read_timeout = deadline.remaining().min(Duration::from_secs(2));
+            if read_timeout.is_zero() {
+                break;
+            }
             socket.set_nonblocking(false)?;
             socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-            let (seq, msg) = match read_request(&mut socket, key) {
+            let (seq, msg) = match read_request_with_timeout(&mut socket, key, read_timeout) {
                 Ok(request) => request,
                 Err(e) => {
                     reject_request(&mut socket, key, &mut outgoing, e);
                     // The pinned Sunshine server closes this TCP connection after
                     // rejecting a malformed, oversized, truncated, or unauthenticated
-                    // encrypted record. The reader bounds the entire record to 2 s.
+                    // encrypted record. Keep the total read bounded by both the
+                    // session deadline and the existing two-second request limit.
                     continue;
                 }
             };
@@ -693,6 +704,7 @@ impl Transport {
                 let _windows = self.windows.as_deref().map(WindowsSessionSettings::begin);
                 playing.store(true, Ordering::Release);
                 diagnostics.record(Event::SessionNegotiated);
+                let ping_timeout = self.ping_timeout;
                 return media::stream(
                     peer,
                     self.video.local_addr()?.ip(),
@@ -713,6 +725,7 @@ impl Transport {
                     self.changes,
                     stop,
                     diagnostics,
+                    ping_timeout,
                 );
             }
         }
@@ -780,6 +793,7 @@ fn send_bad_request(socket: &mut TcpStream, key: &[u8; 16], outgoing: &mut u32) 
     Ok(())
 }
 
+#[cfg(test)]
 fn read_request(socket: &mut TcpStream, key: &[u8; 16]) -> Result<(u32, String)> {
     read_request_with_timeout(socket, key, Duration::from_secs(2))
 }

@@ -43,6 +43,7 @@ impl Worker {
         layout: AudioLayout,
         route: crate::audio_route::Route,
         qos: bool,
+        deadline: crate::session_timeout::Deadline,
     ) -> Result<Self> {
         let cookie: [u8; 16] = ping.try_into()?;
         let secret = Zeroizing::new(*key);
@@ -51,22 +52,25 @@ impl Worker {
         let handle = thread::Builder::new()
             .name("piulink-audio".into())
             .spawn(move || {
-                socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-                let deadline = Instant::now() + Duration::from_secs(12);
                 let mut msg = [0; 256];
                 let addr = loop {
                     if worker_stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    ensure!(Instant::now() < deadline, "audio endpoint timed out");
+                    let Some(timeout) = endpoint_poll_timeout(deadline, Instant::now()) else {
+                        bail!("audio endpoint timed out");
+                    };
+                    socket.set_read_timeout(Some(timeout))?;
                     match socket.recv_from(&mut msg) {
-                        Ok((20, addr))
-                            if crate::listener::HostAddress::from(addr) == peer
-                                && msg[..16] == cookie =>
-                        {
-                            break addr
+                        Ok((size, addr)) => {
+                            ensure!(!deadline.expired(), "audio endpoint timed out");
+                            if size == 20
+                                && crate::listener::HostAddress::from(addr) == peer
+                                && msg[..16] == cookie
+                            {
+                                break addr;
+                            }
                         }
-                        Ok(_) => continue,
                         Err(e)
                             if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
                         {
@@ -105,6 +109,37 @@ impl Worker {
             bail!("audio worker ended");
         }
         Ok(())
+    }
+}
+
+fn endpoint_poll_timeout(
+    deadline: crate::session_timeout::Deadline,
+    now: Instant,
+) -> Option<Duration> {
+    let remaining = deadline
+        .remaining_at(now)
+        .min(Duration::from_millis(100));
+    (!remaining.is_zero()).then_some(remaining)
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn audio_cookie_poll_never_exceeds_timeout_or_one_hundred_milliseconds() {
+        let start = Instant::now();
+        let short = crate::session_timeout::Deadline::at(start, Duration::from_millis(1));
+        assert_eq!(
+            endpoint_poll_timeout(short, start),
+            Some(Duration::from_millis(1))
+        );
+        let long = crate::session_timeout::Deadline::at(start, Duration::from_secs(1));
+        assert_eq!(
+            endpoint_poll_timeout(long, start),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(endpoint_poll_timeout(short, start + Duration::from_millis(1)), None);
     }
 }
 impl Drop for Worker {
