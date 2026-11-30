@@ -380,6 +380,31 @@ mod tests {
     }
 
     #[test]
+    fn conservative_45mbps_start_retains_cap_and_reduces_again_on_late_loss() {
+        let configured_cap = 45_000;
+        let initial = pl_client_auto_bitrate_startup(2560, 1440, 60, 1, 0, configured_cap);
+        assert_eq!(initial, 10_000);
+        let mut state = AutoBitrate::new(initial, configured_cap, 60).unwrap();
+
+        // Good startup telemetry is not permission to immediately jump back
+        // toward the user's configured maximum. Probe only after the full
+        // healthy window, then wait for the Host's actual encoder ACK.
+        for second in 0..RECOVERY_WINDOWS - 1 {
+            assert_eq!(sample(&mut state, u64::from(second) * 1000, initial, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
+        }
+        assert_eq!(sample(&mut state, 14_000, initial, 60.0, 0.0, 0.0, 2.0, 2.0), 11_000);
+        assert_eq!(sample(&mut state, 15_000, 11_000, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(state.ceiling, configured_cap);
+
+        // A later poor-delivery/late-frame window with output below 35% FPS
+        // triggers the existing emergency trial after its normal cooldown.
+        assert_eq!(
+            state.observe(20_000, 11_000, 2_000, 8.0, 5.0, 4.0, 2.0, 2.0, 20),
+            5_000
+        );
+    }
+
+    #[test]
     fn collapsed_decoder_at_45mbps_gets_a_prompt_trial_at_10mbps() {
         let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
         let request = sample(&mut state, 0, 45000, 1.2, 0.0, 0.0, 40.0, 10.0);

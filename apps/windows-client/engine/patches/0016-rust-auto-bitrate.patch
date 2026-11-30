@@ -198,15 +198,15 @@ diff --git a/app/streaming/piulinkbridge.cpp b/app/streaming/piulinkbridge.cpp
  }
  
 -void PiuLinkBridgeStart(int initialBitrateKbps) {
-+void PiuLinkBridgeStart(int initialBitrateKbps, int fps, bool autoEnabled) {
++void PiuLinkBridgeStart(int initialBitrateKbps, int configuredCapKbps, int fps, bool autoEnabled) {
      if (workerHandle) return;
 -    char automatic[2] = {};
 -    const bool autoEnabled = GetEnvironmentVariableA("PIULINK_AUTO_BITRATE", automatic, sizeof(automatic)) == 1 && automatic[0] == '1';
 -    ceilingKbps = autoEnabled ? 150000 : initialBitrateKbps;
-+    ceilingKbps = initialBitrateKbps;
++    ceilingKbps = autoEnabled ? (std::max)(initialBitrateKbps, configuredCapKbps) : initialBitrateKbps;
 +    autoBitrateState = autoEnabled && initialBitrateKbps >= 500 && fps > 0
 +        ? pl_client_auto_bitrate_new(static_cast<uint32_t>(initialBitrateKbps),
-+                                     static_cast<uint32_t>(initialBitrateKbps),
++                                     static_cast<uint32_t>(ceilingKbps),
 +                                     static_cast<uint32_t>(fps))
 +        : nullptr;
 +    autoBitrateQuerySent = false;
@@ -294,7 +294,7 @@ diff --git a/app/streaming/piulinkbridge.cpp b/app/streaming/piulinkbridge.cpp
  
  #else
 -void PiuLinkBridgeStart(int) {}
-+void PiuLinkBridgeStart(int, int, bool) {}
++void PiuLinkBridgeStart(int, int, int, bool) {}
 +void PiuLinkBridgeConnectionStarted() {}
  void PiuLinkBridgeStop() {}
  void PiuLinkBridgeAddReceivedBytes(int) {}
@@ -307,7 +307,7 @@ diff --git a/app/streaming/piulinkbridge.h b/app/streaming/piulinkbridge.h
  #include "video/decoder.h"
  
 -void PiuLinkBridgeStart(int initialBitrateKbps);
-+void PiuLinkBridgeStart(int initialBitrateKbps, int fps, bool autoBitrateEnabled);
++void PiuLinkBridgeStart(int initialBitrateKbps, int configuredCapKbps, int fps, bool autoBitrateEnabled);
 +void PiuLinkBridgeConnectionStarted();
  void PiuLinkBridgeStop();
  void PiuLinkBridgeAddReceivedBytes(int bytes);
@@ -323,18 +323,19 @@ diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
  // Scaling the icon down on Win32 looks dreadful, so render at lower res
  #define ICON_SIZE 32
  #else
-@@ -1642,15 +1643,45 @@
+@@ -1642,15 +1643,46 @@
                                                                           false);
      }
  
++    const int configuredCapKbps = qMax(0, m_StreamConfig.bitrate);
 +#ifdef Q_OS_WIN32
 +    const bool autoBitrateEnabled = qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE") == 1;
++    const uint32_t configuredCap = static_cast<uint32_t>(configuredCapKbps);
 +    if (autoBitrateEnabled) {
 +        const uint32_t route = static_cast<uint32_t>(qBound(0,
 +            qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE_ROUTE"), 2));
 +        const uint32_t preference = static_cast<uint32_t>(qBound(0,
 +            qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE_PREFERENCE"), 2));
-+        const uint32_t configuredCap = static_cast<uint32_t>(qMax(0, m_StreamConfig.bitrate));
 +        const uint32_t startupBudget = pl_client_auto_bitrate_startup(
 +            static_cast<uint32_t>(m_StreamConfig.width),
 +            static_cast<uint32_t>(m_StreamConfig.height),
@@ -353,7 +354,7 @@ diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
 +    }
 +#endif
 +
-+    PiuLinkBridgeStart(m_StreamConfig.bitrate, m_StreamConfig.fps,
++    PiuLinkBridgeStart(m_StreamConfig.bitrate, configuredCapKbps, m_StreamConfig.fps,
 +                       qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE") == 1);
      int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
                                  &m_VideoCallbacks, &m_AudioCallbacks,

@@ -239,6 +239,16 @@ rendered at approximately 60 FPS and decoded both stereo markers.
 The application's full WPF preflight and latency to another computer over
 LAN were outside these loopback measurements.
 
+The .51 receiver keeps the configured automatic bitrate ceiling separate
+from its startup budget. In the paired 1440p60 LAN-balanced loopback test,
+both revisions started RTSP with a 10 Mbps budget and the Host confirmed
+a 6.008 Mbps encoder target after audio and FEC. The .50 receiver reported
+a 10 Mbps ceiling and rendered at 60.2 FPS. The .51 receiver reported
+the configured 45 Mbps ceiling and rendered at 60.5 FPS. Delivered video
+stayed below the recovery threshold in these sessions. Portable Rust
+tests exercised the rate increase after 15 healthy windows and the
+subsequent emergency reduction under poor delivery and low rendered FPS.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
@@ -251,6 +261,5 @@ dotnet run --project .\apps\windows-client\tests\PiuLink.Native.E2E -c Release -
 dotnet run --project .\apps\windows-client\tests\PiuLink.Native.E2E -c Release -- dllrun HOST Desktop
 ```
 
-The diagnostic utility remains available for protocol-level testing. The shipped WPF Client uses the
-same protocol implementation through the in-process native DLL and renders the stream in its own main
-window.
+The diagnostic utility exercises the in-process native DLL. The WPF Client
+launches the packaged Qt receiver through `MoonlightQtCommandService`.
