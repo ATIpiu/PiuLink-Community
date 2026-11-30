@@ -5,6 +5,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { zlib } from '@kit.BasicServicesKit';
 
+const official = 'https://piulink.atipiu.org/updates/';
 const raw = 'https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/';
 const assets = 'https://github.com/ATIpiu/PiuLink-Community/releases/download/';
 const maxBlock = 256 * 1024;
@@ -30,8 +31,13 @@ function decode(data: ArrayBuffer): string {
 }
 
 export async function checkRelease(installed: string): Promise<HapRelease | undefined> {
-  const res = await get(raw + 'channels.json', 256 * 1024);
-  if (res.responseCode !== 200) throw new Error('无法读取 GitHub 更新目录');
+  try { return await checkCatalog(official, installed); }
+  catch { return await checkCatalog(raw, installed); }
+}
+
+async function checkCatalog(origin: string, installed: string): Promise<HapRelease | undefined> {
+  const res = await get(origin + 'channels.json', 256 * 1024);
+  if (res.responseCode !== 200) throw new Error('无法读取更新目录');
   const catalog = JSON.parse(decode(res.result as ArrayBuffer)) as Record<string, HapRelease>;
   const r = catalog['harmony-client'];
   const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -60,7 +66,12 @@ async function sha(bytes: Uint8Array): Promise<string> {
 }
 
 async function blocks(r: HapRelease): Promise<Block[]> {
-  const response = await get(raw + 'maps/' + r.mapSha256 + '.gz', 2 * 1024 * 1024);
+  try { return await readBlocks(official, r); }
+  catch { return await readBlocks(raw, r); }
+}
+
+async function readBlocks(origin: string, r: HapRelease): Promise<Block[]> {
+  const response = await get(origin + 'maps/' + r.mapSha256 + '.gz', 2 * 1024 * 1024);
   const packed = response.result as ArrayBuffer;
   if (response.responseCode !== 200 || await sha(new Uint8Array(packed)) !== r.mapSha256) {
     throw new Error('分块索引校验失败');
@@ -144,7 +155,7 @@ function header(headers: Object, name: string): string {
 }
 
 async function reconstruct(r: HapRelease, dir: string, old: string, tmp: string,
-  progress: (text: string) => void): Promise<HapResult> {
+  progress: (text: string) => void, source: string): Promise<HapResult> {
   const map = await blocks(r);
   const output = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
   let base: fs.File | undefined;
@@ -173,7 +184,7 @@ async function reconstruct(r: HapRelease, dir: string, old: string, tmp: string,
       }
       pos += b.n;
     }
-    const url = assets + r.tag + '/' + r.name;
+    const url = source + r.tag + '/' + r.name;
     const needed = missing.reduce((sum: number, s: Span) => sum + s.end - s.start, 0);
     for (const span of missing) {
       for (let start = span.start; start < span.end; ) {
@@ -189,7 +200,7 @@ async function reconstruct(r: HapRelease, dir: string, old: string, tmp: string,
           break;
         }
         if (resp.responseCode !== 206 || header(resp.header, 'content-range') !== 'bytes ' + start + '-' + (end - 1) + '/' + r.bytes ||
-            bytes.byteLength !== end - start) throw new Error('GitHub 返回的下载范围不符，请重试');
+            bytes.byteLength !== end - start) throw new Error('更新源返回的下载范围不符，请重试');
         fs.lseek(output.fd, start);
         write(output.fd, bytes);
         network += bytes.byteLength;
@@ -221,8 +232,13 @@ async function prepare(r: HapRelease, cache: string, installed: string, bundleDi
   const installedHap = bundleDir + '/entry.hap';
   const old = selected || (fs.accessSync(cached) ? cached : (fs.accessSync(installedHap) ? installedHap : ''));
   const tmp = dir + '/.part-' + util.generateRandomUUID();
-  try { return await reconstruct(r, dir, old, tmp, progress); }
-  finally { if (fs.accessSync(tmp)) fs.unlinkSync(tmp); }
+  try {
+    try { return await reconstruct(r, dir, old, tmp, progress, official + 'releases/'); }
+    catch {
+      progress('官网更新下载失败，正在尝试备用源');
+      return await reconstruct(r, dir, old, tmp, progress, assets);
+    }
+  } finally { if (fs.accessSync(tmp)) fs.unlinkSync(tmp); }
 }
 
 const pending = new Map<string, Promise<HapResult>>();

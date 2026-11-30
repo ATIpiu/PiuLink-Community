@@ -42,7 +42,7 @@ func TestVerifiedRangeUpdate(t *testing.T) {
 	cat, _ := json.Marshal(map[string]Release{"client": rel})
 	saved := httpClient
 	t.Cleanup(func() { httpClient = saved })
-	for _, mode := range []string{"range", "no-seed", "identical", "full-response", "late-full", "bad-map", "bad-range", "truncated", "corrupt"} {
+	for _, mode := range []string{"range", "mirror", "mirror-corrupt", "no-seed", "identical", "full-response", "late-full", "bad-map", "bad-range", "truncated", "corrupt"} {
 		t.Run(mode, func(t *testing.T) {
 			cache := t.TempDir()
 			seed := ""
@@ -61,7 +61,21 @@ func TestVerifiedRangeUpdate(t *testing.T) {
 				var body []byte
 				status := 200
 				h := make(http.Header)
-				switch r.URL.String() {
+				address := r.URL.String()
+				mirror := strings.HasPrefix(address, official)
+				if mirror {
+					if mode != "mirror" && mode != "mirror-corrupt" {
+						return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+					}
+					path := strings.TrimPrefix(address, official)
+					address = raw + path
+					if strings.HasPrefix(path, "releases/") {
+						address = release + strings.TrimPrefix(path, "releases/")
+					}
+				} else if mode == "mirror" {
+					t.Fatalf("healthy website still requested GitHub: %s", address)
+				}
+				switch address {
 				case raw + "channels.json":
 					body = cat
 				case raw + "maps/" + rel.MapSHA256 + ".gz":
@@ -94,7 +108,12 @@ func TestVerifiedRangeUpdate(t *testing.T) {
 						body = append([]byte(nil), body...)
 						body[0] ^= 0xff
 					}
-					received += int64(len(body))
+					if mirror && mode == "mirror-corrupt" {
+						body = append([]byte(nil), body...)
+						body[0] ^= 0xff
+					} else {
+						received += int64(len(body))
+					}
 				default:
 					t.Fatalf("unexpected URL %v", r.URL)
 				}

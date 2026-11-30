@@ -19,7 +19,7 @@ struct UpdatePage {
   private async check(): Promise<void> {
     if (this.busy) return;
     this.busy = true;
-    this.status = '正在检查 GitHub 更新';
+    this.status = '正在检查更新';
     try {
       this.offer = await checkRelease(this.installed);
       this.status = this.offer ? '发现新版本 ' + this.offer.version : '当前已是最新版本';
