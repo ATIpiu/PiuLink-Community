@@ -53,7 +53,7 @@ public partial class MainWindow
         reveal.Click += async (_, _) => {
             if (plain.Visibility == Visibility.Visible) { Mask(); return; }
             if (password.Password.Length == 0) { passwordStatus.Text = "请先在框内输入连接密码并保存。"; return; }
-            if (!await VerifyDeviceAccessOwnerAsync() || !password.IsVisible || !password.IsEnabled) return;
+            if (!await ConfirmSettingsChangeAsync("显示连接密码", "允许在这台电脑上显示连接密码。") || !password.IsVisible || !password.IsEnabled) return;
             plain.Text = password.Password;
             plain.Visibility = Visibility.Visible;
             password.Visibility = Visibility.Collapsed;
@@ -132,7 +132,7 @@ public partial class MainWindow
             password.IsEnabled = reveal.IsEnabled = save.IsEnabled = false;
             try
             {
-                if (!await VerifyDeviceAccessOwnerAsync()) { passwordStatus.Text = "请在这台电脑上完成身份验证。"; return; }
+                if (!await ConfirmSettingsChangeAsync("保存连接密码", "更改其他设备连接这台电脑时使用的密码。")) { passwordStatus.Text = "未更改连接密码。"; return; }
                 var access = GetDeviceAccess();
                 await access.SetPasswordAsync(candidate, CancellationToken.None);
                 applied = true;
@@ -153,8 +153,10 @@ public partial class MainWindow
             allowPublic.IsEnabled = false;
             try
             {
-                if (!await VerifyDeviceAccessOwnerAsync()) return;
-                await GetDeviceAccess().SetPublicAsync(allowPublic.IsChecked == true, CancellationToken.None);
+                bool enable = allowPublic.IsChecked == true;
+                if (!await ConfirmSettingsChangeAsync(enable ? "允许公网直连" : "关闭公网直连",
+                        enable ? "允许从公网地址请求连接这台电脑。" : "停止从公网地址请求直连。")) return;
+                await GetDeviceAccess().SetPublicAsync(enable, CancellationToken.None);
                 RefreshInviteRoute();
             }
             catch (Exception error) { passwordStatus.Text = "公网直连设置未能保存。"; _ = _log.WriteAsync(error.GetType().Name); }
@@ -166,11 +168,10 @@ public partial class MainWindow
             trust.IsEnabled = false;
             try
             {
-                if (!selected.Trusted && !ConfirmAccess("信任设备",
-                    $"{selected.Name} · 设备标识 {selected.KeyFingerprint[..12]}。以后它可以免密远控这台电脑。只信任自己管理的设备。",
-                    "继续设为信任", false)) return;
-                if (!await VerifyDeviceAccessOwnerAsync()) {
-                    deviceStatus.Text = "请在这台电脑上验证身份后更改信任。";
+                var action = selected.Trusted ? "取消信任" : "设为信任";
+                var effect = selected.Trusted ? "下次连接需要重新授权。" : "以后它可以免密远控这台电脑。只信任自己管理的设备。";
+                if (!await ConfirmSettingsChangeAsync(action, $"{selected.Name} · 设备标识 {selected.KeyFingerprint[..12]}。{effect}", !selected.Trusted)) {
+                    deviceStatus.Text = "设备信任状态未更改。";
                     return;
                 }
                 if (!await GetDeviceAccess().ChangeTrustAsync(selected.KeyFingerprint, !selected.Trusted, CancellationToken.None))
@@ -186,7 +187,7 @@ public partial class MainWindow
             remove.IsEnabled = false;
             try
             {
-                if (!await VerifyDeviceAccessOwnerAsync()) { deviceStatus.Text = "请在这台电脑上验证身份后移除设备。"; return; }
+                if (!await ConfirmSettingsChangeAsync("移除设备", $"{selected.Name} · 设备标识 {selected.KeyFingerprint[..12]}。将删除这台设备的连接记录。")) { deviceStatus.Text = "设备记录已保留。"; return; }
                 if (!await GetDeviceAccess().RemoveAsync(selected.KeyFingerprint, CancellationToken.None))
                     deviceStatus.Text = "无法移除此设备。";
                 else Refresh();
@@ -239,13 +240,30 @@ public partial class MainWindow
             (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31));
     }
 
-    private async Task<bool> VerifyDeviceAccessOwnerAsync()
+    private async Task<bool> ConfirmSettingsChangeAsync(string action, string description, bool warnBeforeHello = false)
     {
-        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return false;
-        if (await UserConsentVerifier.CheckAvailabilityAsync() != UserConsentVerifierAvailability.Available) return false;
-        var handle = new WindowInteropHelper(InteractionWindow).EnsureHandle();
-        var verification = await UserConsentVerifierInterop.RequestVerificationForWindowAsync(handle,
-            "验证 Windows 用户身份以更改 PiuLink 连接权限。");
-        return verification == UserConsentVerificationResult.Verified;
+        var mode = await OwnerConfirmation.GetModeAsync();
+        if (mode == OwnerConfirmationMode.Blocked) {
+            System.Windows.MessageBox.Show(InteractionWindow, "Windows 身份验证暂不可用。请稍后重试或检查系统策略。", action);
+            return false;
+        }
+        if ((mode == OwnerConfirmationMode.LocalClick || warnBeforeHello) &&
+            !ConfirmAccess(action, description, action, false, mode: mode)) return false;
+        return await CompleteOwnerConfirmationAsync(mode);
+    }
+
+    private async Task<bool> CompleteOwnerConfirmationAsync(OwnerConfirmationMode mode)
+    {
+        // A local confirmation applies only to the capability shown in that dialog.
+        if (mode == OwnerConfirmationMode.LocalClick)
+            return await OwnerConfirmation.GetModeAsync() == OwnerConfirmationMode.LocalClick;
+        if (mode != OwnerConfirmationMode.WindowsHello || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return false;
+        try {
+            var handle = new WindowInteropHelper(InteractionWindow).EnsureHandle();
+            var verification = await UserConsentVerifierInterop.RequestVerificationForWindowAsync(handle,
+                "验证 Windows 用户身份以更改 PiuLink 连接权限。");
+            return verification == UserConsentVerificationResult.Verified;
+        }
+        catch (Exception) { return false; }
     }
 }

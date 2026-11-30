@@ -35,19 +35,22 @@ public partial class MainWindow
             _lastApproval = now;
             return await (await Dispatcher.InvokeAsync(async () => {
                 if (token.IsCancellationRequested) return OwnerDecision.Decline;
+                var mode = await OwnerConfirmation.GetModeAsync();
+                if (token.IsCancellationRequested) return OwnerDecision.Decline;
                 var requestTrust = false;
                 var allowed = ConfirmAccess("远程连接请求", $"{name} 请求操作这台电脑。设备标识 {fingerprint[..12]}。仅允许本次会在断开后失效。信任后，这台设备可再次免密连接。",
-                    "仅允许本次", false, token, () => requestTrust = true);
+                    "仅允许本次", false, token, () => requestTrust = true, mode);
                 if (!allowed) return OwnerDecision.Decline;
                 if (!requestTrust) return OwnerDecision.AllowOnce;
-                return await VerifyDeviceAccessOwnerAsync() && !token.IsCancellationRequested
+                return await CompleteOwnerConfirmationAsync(mode) && !token.IsCancellationRequested
                     ? OwnerDecision.TrustDevice : OwnerDecision.Decline;
             }));
         }
         finally { Volatile.Write(ref _approvalShowing, 0); }
     }
 
-    private bool ConfirmAccess(string title, string message, string action, bool canHide, CancellationToken token = default, Action? selectTrust = null)
+    private bool ConfirmAccess(string title, string message, string action, bool canHide, CancellationToken token = default,
+        Action? selectTrust = null, OwnerConfirmationMode? mode = null)
     {
         if (canHide &&
             Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\ATIPiu Labs\PiuLink Host", "HideInvitationFraudNotice", 0) is int flag && flag == 1) return true;
@@ -62,11 +65,31 @@ public partial class MainWindow
         if (canHide) body.Children.Add(hide);
         var deny = new System.Windows.Controls.Button { Content = canHide ? "取消" : "拒绝", IsCancel = true };
         var allow = new System.Windows.Controls.Button { Content = action };
-        allow.Click += (_, _) => dialog.DialogResult = true;
+        var localHint = new System.Windows.Controls.TextBlock { TextWrapping = System.Windows.TextWrapping.Wrap };
+        if (mode == OwnerConfirmationMode.LocalClick || mode == OwnerConfirmationMode.Blocked) {
+            localHint.Text = mode == OwnerConfirmationMode.Blocked ? "Windows 身份验证暂不可用，可仅允许本次连接。"
+                : "此电脑未启用可用的 Windows Hello。请在本机核对后确认。";
+            body.Children.Add(localHint);
+        }
+        bool AcceptLocalInput()
+        {
+            if (mode != OwnerConfirmationMode.LocalClick || OwnerConfirmation.IsConsoleClick()) return true;
+            localHint.Text = "请使用这台电脑的鼠标、键盘或触摸屏确认。";
+            return false;
+        }
+        allow.Click += (_, _) => {
+            if (selectTrust is not null || AcceptLocalInput()) dialog.DialogResult = true;
+        };
         if (selectTrust is null) body.Children.Add(Buttons(deny, allow));
         else {
-            var trust = new System.Windows.Controls.Button { Content = "验证身份并信任设备" };
-            trust.Click += (_, _) => { selectTrust(); dialog.DialogResult = true; };
+            var trust = new System.Windows.Controls.Button {
+                Content = mode == OwnerConfirmationMode.LocalClick ? "在本机确认并信任设备" : "验证身份并信任设备",
+                IsEnabled = mode != OwnerConfirmationMode.Blocked
+            };
+            trust.Click += (_, _) => {
+                if (!AcceptLocalInput()) return;
+                selectTrust(); dialog.DialogResult = true;
+            };
             body.Children.Add(Buttons(deny, allow, trust));
         }
         using var registration = token.Register(() => Dispatcher.BeginInvoke(new Action(() => { if (dialog.IsVisible) dialog.Close(); })));
