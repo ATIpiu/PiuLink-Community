@@ -45,3 +45,23 @@
 - RTSP 原版的共享调度和待启动会话槽对应当前的固定端口绑定、单会话工作线程及授权会话状态。对旧版并发顺序和待启动会话清除条件仍保留核对项。[Rust RTSP 会话建立](../src/session.rs#L160) · [协商循环](../src/session.rs#L437)
 
 重跑了 4 项配置和输入测试，覆盖配置字符串往返、UPnP 显式开启、控制包重排及认证后的视频恢复请求。四项全部通过。测试范围不包含上述编码器选项或显示映射的实机行为。
+
+## Windows 捕获、颜色与编码器定向复查
+
+用 Codex CLI 的 `gpt-6-luna` 分 8 批并行复查 82 条未决项，覆盖 `video.cpp`、`video.h` 和 Windows 捕获实现。58 条获得新的分类，保留 24 条未决。另给已经归类的显示初始化函数补记多显卡选择差异。CSV 中的 `+video-targeted` 和 `+video-adapter-source-check` 对应这两类更新。
+
+| 1,161 条的最新状态 | 数量 |
+| --- | ---: |
+| `verified` 已有完整对应证据 | 2 |
+| `partial` 已有部分证据 | 194 |
+| `implemented_unverified` 有实现待直接验证 | 180 |
+| `replaced` 已找到替代路径及其适用边界 | 164 |
+| `missing` 原版分支缺失 | 39 |
+| `out_of_scope` 属于其他平台 | 4 |
+| `unresolved` 仍需追踪 | 578 |
+
+用当前 Rust 分支重新编译候选程序并回放四组 RustAnything 录制，863 项全通过，无跳过。色彩 96 项覆盖范围、位深、转换参数与信令，能力通告 25 项覆盖 HEVC、AV1、4:4:4 和参考帧失效支持的组合，分数帧率 70 项核对数值换算，编码器选择 672 项使用注入的探测结果核对选择和回退。平板实际画面、连续帧流畅度、AMD/Intel 驱动初始化以及故障切换仍需实机验收。[色彩](colorspace/README.md) · [能力通告](codec-support/README.md) · [分数帧率](frame-rate/README.md) · [编码器策略](encoder-policy/README.md)
+
+- WGC 光标控制确认缺失。原版每次采样前按当前光标状态更新 WGC 会话属性，Rust 当前使用 SDK 默认值。原版 WGC 显式释放帧并返回状态，Rust 在帧析构时调用 `Close`，释放错误未回传。[`wgc.rs`](../src/dxgi_sdr/wgc.rs#L69)
+- 原版 Windows 显示初始化可按 `adapter_name` 选显卡并遍历输出。当前原生 WGC/DDA 捕获从 DXGI 适配器索引 0 选输出。独立枚举预检和原版 DDA 拒绝访问时提前结束的分支也未沿用。[`native_stream.rs`](../src/dxgi_sdr/native_stream.rs#L172) · [`capture.rs`](../src/dxgi_sdr/capture.rs#L96)
+- 当前原生 WGC/DDA→NVENC 在捕获纹理所属的 D3D11 设备创建编码输入表面。原版重开共享纹理和管理 keyed mutex 的函数归为已找到替代路径，跨设备组合及互斥失败行为仍待对照。[`native_stream.rs`](../src/dxgi_sdr/native_stream.rs#L204) · [`nvenc.rs`](../src/dxgi_sdr/nvenc.rs#L210)
