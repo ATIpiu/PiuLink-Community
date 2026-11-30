@@ -7,11 +7,18 @@ mod capture;
 mod colorspace;
 #[path = "../dxgi_sdr/gpu.rs"]
 mod gpu;
+#[path = "../dxgi_sdr/nvenc.rs"]
+mod nvenc;
 #[path = "../dxgi_sdr/white.rs"]
 mod white;
 
+#[path = "../dxgi_sdr/native_stream.rs"]
+mod native_stream;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == "--nvenc") {
+        return native_stream::stream(&args[1..]);
+    }
     let [index, width, height, rate, csc, monitor] = args.as_slice() else {
         anyhow::bail!("expected output, width, height, refresh fraction, CSC mode and monitor")
     };

@@ -17,7 +17,14 @@ pub(crate) struct LiveCapture {
     changing: Mutex<()>,
 }
 
-pub(crate) struct Change {
+pub(crate) enum Change {
+    Replace(Replacement),
+    Bitrate {
+        target: u32,
+        reply: mpsc::Sender<Result<bool>>,
+    },
+}
+pub(crate) struct Replacement {
     next: Capture,
     mode: Mode,
     target: PointerTarget,
@@ -108,11 +115,19 @@ impl LiveCapture {
             .map_err(|_| anyhow::anyhow!("capture change in progress"))?;
         let mut opened = self.current()?;
         if opened.mode.bitrate_kbps != kbps {
-            let mode = &mut opened.mode;
-            mode.bitrate_kbps = kbps;
-            mode.link_kbps = kbps * (100 + crate::stream_budget::FEC_PERCENT as u32) / 100
-                + (mode.audio_bps as u32).div_ceil(1000);
-            self.replace(opened, Duration::from_secs(5))?;
+            let (reply, result) = mpsc::channel();
+            self.changes
+                .try_send(Change::Bitrate {
+                    target: kbps,
+                    reply,
+                })
+                .map_err(|_| anyhow::anyhow!("media session unavailable"))?;
+            opened.mode.set_bitrate(kbps);
+            if result.recv().context("encoder left the session")?? {
+                *self.opened.lock().unwrap() = Some(opened);
+            } else {
+                self.replace(opened, Duration::from_secs(5))?;
+            }
         }
         Ok(())
     }
@@ -132,14 +147,14 @@ impl LiveCapture {
         let (reply, rx) = mpsc::channel();
         let cancelled = Arc::new(Mutex::new(false));
         self.changes
-            .try_send(Change {
+            .try_send(Change::Replace(Replacement {
                 next,
                 mode: opened.mode,
                 target,
                 deadline,
                 cancelled: cancelled.clone(),
                 reply,
-            })
+            }))
             .map_err(|_| anyhow::anyhow!("media session unavailable"))?;
         if rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -155,7 +170,7 @@ impl LiveCapture {
     }
 }
 
-impl Change {
+impl Replacement {
     pub(super) fn apply(
         self,
         commit: impl FnOnce(Capture, PointerTarget, Mode) -> Result<()>,

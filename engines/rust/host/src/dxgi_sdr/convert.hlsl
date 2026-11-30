@@ -29,6 +29,7 @@ Vertex main_vs(uint id : SV_VertexID) {
     return v;
 }
 float3 to_sdr(float3 rgb) {
+    if (white_scale == 0) return saturate(rgb); // WGC BGRA is already encoded SDR.
     float3 x=saturate(rgb*white_scale);
     return x < 0.0031308 ? 12.92*x : 1.13005*sqrt(x-0.00228)-0.13448*x+0.005719;
 }

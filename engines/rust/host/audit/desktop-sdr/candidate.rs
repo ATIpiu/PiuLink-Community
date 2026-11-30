@@ -57,16 +57,51 @@ fn main() -> Result<()> {
     let mut input = None;
     unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut input)) }?;
     let input = input.context("creating replay texture")?;
-    let conv = gpu::Converter::new(
-        &input,
+    let (w, h, csc, scale, rotation) = (
         w.parse()?,
         h.parse()?,
         csc.parse()?,
         scale.parse()?,
         rotation.parse()?,
-    )?;
+    );
     let mut nv12 = vec![];
-    conv.write(&input, 0, &mut nv12)?;
+    if env::var_os("PIULINK_AUDIT_NV12").is_some() {
+        let mut dst = None;
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..desc
+        };
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut dst))?;
+            let dst = dst.context("create NVENC target")?;
+            let conv =
+                gpu::Converter::with_texture(&input, w, h, csc, scale, rotation, Some(&dst))?;
+            conv.render(&input, 0)?;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut readback = None;
+            device.CreateTexture2D(&desc, None, Some(&mut readback))?;
+            let readback = readback.context("create NV12 staging texture")?;
+            let ctx = device.GetImmediateContext()?;
+            ctx.CopyResource(&readback, &dst);
+            let mut map = Default::default();
+            ctx.Map(&readback, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            for row in 0..(h + h / 2) {
+                let start = map
+                    .pData
+                    .cast::<u8>()
+                    .add(row as usize * map.RowPitch as usize);
+                nv12.extend_from_slice(std::slice::from_raw_parts(start, w as usize));
+            }
+            ctx.Unmap(&readback, 0);
+        }
+    } else {
+        gpu::Converter::new(&input, w, h, csc, scale, rotation)?.write(&input, 0, &mut nv12)?;
+    }
     if let Some(path) = env::var_os("PIULINK_REPLAY_PIXELS") {
         fs::write(path, &nv12)?;
     }

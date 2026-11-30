@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use rusty_enet::{Event, Host, HostSettings};
 use std::{
-    io::{self, BufReader},
+    io::{self, BufReader, Write},
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -42,6 +42,11 @@ pub struct Mode {
     audio_layout: crate::stream_budget::AudioLayout,
 }
 impl Mode {
+    fn set_bitrate(&mut self, kbps: u32) {
+        self.bitrate_kbps = kbps;
+        self.link_kbps = kbps * (100 + crate::stream_budget::FEC_PERCENT as u32) / 100
+            + (self.audio_bps as u32).div_ceil(1000);
+    }
     pub fn check_launch(self, requested: Option<&str>) -> Result<Self> {
         if let Some(mode) = requested {
             ensure!(
@@ -133,9 +138,17 @@ pub fn encoder_path() -> Result<PathBuf> {
 
 #[derive(Clone)]
 enum DesktopSource {
+    Native {
+        method: &'static str,
+        index: u32,
+        monitor: usize,
+    },
     GraphicsCapture(String),
     Duplication(String),
-    ScRgb { index: u32, monitor: usize },
+    ScRgb {
+        index: u32,
+        monitor: usize,
+    },
     // The GDI desktop uses physical coordinates relative to the primary monitor.
     // It supplies an SDR image even when DWM composites this output in scRGB.
     Gdi([u16; 32]),
@@ -152,6 +165,7 @@ impl DesktopSource {
         use std::os::windows::process::CommandExt;
         command.stdin(Stdio::null());
         match self {
+            Self::Native { .. } => anyhow::bail!("native NVENC owns its capture surface"),
             Self::GraphicsCapture(filter) | Self::Duplication(filter) => {
                 command.args(["-f", "lavfi", "-i", filter]);
             }
@@ -234,6 +248,7 @@ impl Drop for DesktopWorker {
 
 struct Capture {
     child: Child,
+    rate_request: Option<(u32, Instant, mpsc::Sender<Result<bool>>)>,
     _desktop: Option<DesktopWorker>,
     source: DesktopSource,
     hardware: bool,
@@ -248,6 +263,41 @@ impl Drop for Capture {
     }
 }
 impl Capture {
+    fn request_rate(&mut self, target: u32, reply: mpsc::Sender<Result<bool>>) {
+        if !matches!(self.source, DesktopSource::Native { .. }) {
+            let _ = reply.send(Ok(false));
+            return;
+        }
+        let result = self
+            .child
+            .stdin
+            .as_mut()
+            .context("missing NVENC control pipe")
+            .and_then(|pipe| Ok(writeln!(pipe, "rate {target}")?));
+        match result {
+            Ok(()) => self.rate_request = Some((target, Instant::now(), reply)),
+            Err(err) => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+    fn rate_applied(&mut self, ack: (u32, u32), mode: &mut Mode) -> Result<()> {
+        let (target, _, reply) = self
+            .rate_request
+            .take()
+            .context("unexpected NVENC rate reply")?;
+        ensure!(
+            ack.0 == target && (ack.1 == 0 || ack.1 == target),
+            "mismatched NVENC rate reply"
+        );
+        if ack.1 == target {
+            mode.set_bitrate(target);
+            let _ = reply.send(Ok(true));
+        } else {
+            let _ = reply.send(Err(anyhow::anyhow!("NVENC declined the target")));
+        }
+        Ok(())
+    }
     fn presentation_time(&mut self, pts: Option<Duration>) -> Option<Instant> {
         let pts = pts?;
         let now = Instant::now();
@@ -304,7 +354,26 @@ impl Capture {
             Some("wgc") => &automatic[..1],
             Some(other) => anyhow::bail!("unsupported Windows capture setting: {other}"),
         };
-        let capture = Self::try_sources(m, &encoder_path()?, sources, deadline)?;
+        let native_wgc = DesktopSource::Native {
+            method: "wgc",
+            index,
+            monitor: desc.Monitor.0 as usize,
+        };
+        let native_scrgb = DesktopSource::Native {
+            method: "scrgb",
+            index,
+            monitor: desc.Monitor.0 as usize,
+        };
+        let mut ordered = Vec::new();
+        for source in sources {
+            match source {
+                DesktopSource::GraphicsCapture(_) => ordered.push(&native_wgc),
+                DesktopSource::ScRgb { .. } => ordered.push(&native_scrgb),
+                _ => {}
+            }
+            ordered.push(*source);
+        }
+        let capture = Self::try_sources(m, &encoder_path()?, &ordered, deadline)?;
         Ok((
             capture,
             crate::input::PointerTarget {
@@ -322,7 +391,10 @@ impl Capture {
     ) -> Result<Self> {
         for &capture_source in sources {
             for hardware in [true, false] {
-                if m.codec == Codec::Av1 && !hardware {
+                if !hardware
+                    && (m.codec == Codec::Av1
+                        || matches!(capture_source, DesktopSource::Native { .. }))
+                {
                     continue;
                 }
                 ensure!(
@@ -361,6 +433,35 @@ impl Capture {
         source: &DesktopSource,
         hardware: bool,
     ) -> Result<Self> {
+        if let DesktopSource::Native {
+            method,
+            index,
+            monitor,
+        } = source
+        {
+            let mut command = Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"));
+            let format = match m.codec {
+                Codec::Avc => "0",
+                Codec::Hevc => "1",
+                Codec::Av1 => "2",
+            };
+            command
+                .args([
+                    "--nvenc",
+                    method,
+                    &index.to_string(),
+                    &monitor.to_string(),
+                    &m.width.to_string(),
+                    &m.height.to_string(),
+                    &m.rate.to_string(),
+                    &m.csc.to_string(),
+                    format,
+                    &m.bitrate_kbps.to_string(),
+                    &m.reference_limit.to_string(),
+                ])
+                .stdin(Stdio::piped());
+            return Self::launch(command, m, source, true, None);
+        }
         // Both encoders currently consume an 8-bit SDR surface.
         let color = crate::colorspace::Colorspace::from_client(m.csc as i32, 0, false);
         let metadata = color.codec();
@@ -468,22 +569,29 @@ impl Capture {
                 Codec::Av1 => anyhow::bail!("software AV1 is disabled in automatic selection"),
             });
         }
-        command
-            .args([
-                "-map",
-                "0:v:0",
-                "-stats_mux_pre",
-                "pipe:2",
-                "-stats_mux_pre_fmt",
-                "PLFRAME {size} {key} {pts} {tb}",
-                "-flush_packets",
-                "1",
-                "-f",
-                "data",
-                "pipe:1",
-            ])
-            .stderr(Stdio::piped())
-            .stdout(Stdio::piped());
+        command.args([
+            "-map",
+            "0:v:0",
+            "-stats_mux_pre",
+            "pipe:2",
+            "-stats_mux_pre_fmt",
+            "PLFRAME {size} {key} {pts} {tb}",
+            "-flush_packets",
+            "1",
+            "-f",
+            "data",
+            "pipe:1",
+        ]);
+        Self::launch(command, m, source, hardware, desktop)
+    }
+    fn launch(
+        mut command: Command,
+        m: Mode,
+        source: &DesktopSource,
+        hardware: bool,
+        desktop: Option<DesktopWorker>,
+    ) -> Result<Self> {
+        command.stderr(Stdio::piped()).stdout(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -517,6 +625,7 @@ impl Capture {
         });
         Ok(Self {
             child,
+            rate_request: None,
             _desktop: desktop,
             source: source.to_owned(),
             hardware,
@@ -547,6 +656,19 @@ struct Refresh {
     attempted: Option<Instant>,
 }
 impl Refresh {
+    fn client_request(&mut self, mode: Mode, active: &mut Capture) {
+        if !matches!(active.source, DesktopSource::Native { .. }) {
+            self.request(mode, active);
+        } else if !self
+            .attempted
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+        {
+            self.attempted = Some(Instant::now());
+            if let Some(pipe) = active.child.stdin.as_mut() {
+                let _ = writeln!(pipe, "idr");
+            }
+        }
+    }
     fn request(&mut self, mode: Mode, active: &Capture) {
         if self.pending.is_some()
             || self
@@ -819,8 +941,8 @@ pub fn stream(
                             }
                         }
                         Some(VideoRequest::Keyframe | VideoRequest::Invalidate { .. }) => {
-                            if let Some(active) = &capture {
-                                refresh.request(mode, active);
+                            if let Some(active) = &mut capture {
+                                refresh.client_request(mode, active);
                             }
                         }
                         None => {}
@@ -875,8 +997,12 @@ pub fn stream(
                 sound = None;
             }
             let capture = capture.as_mut().unwrap();
-            if let Ok(change) = changes.try_recv() {
-                change.apply(|mut next, target, next_mode| {
+            match changes.try_recv() {
+                Ok(Change::Bitrate { target, reply }) => {
+                    refresh = Refresh::default();
+                    capture.request_rate(target, reply);
+                }
+                Ok(Change::Replace(change)) => change.apply(|mut next, target, next_mode| {
                     ensure!(!stop.load(Ordering::Acquire), "session ended");
                     let keyframe = next.first.take().context("missing switch keyframe")?;
                     let captured = next.presentation_time(keyframe.pts);
@@ -887,7 +1013,19 @@ pub fn stream(
                     input.select_target(target)?;
                     received_frame = Instant::now();
                     Ok(())
-                })?;
+                })?,
+                Err(_) => {}
+            }
+            if capture
+                .rate_request
+                .as_ref()
+                .is_some_and(|(_, started, _)| started.elapsed() >= Duration::from_secs(4))
+            {
+                // A late driver reply cannot change the live session after failure.
+                let _ = capture.child.kill();
+                capture.rate_request.take();
+                capture.first = None;
+                refresh.request(mode, capture);
             }
             refresh.poll(capture);
             match capture
@@ -898,6 +1036,11 @@ pub fn stream(
                 Ok(frame) => {
                     let captured = capture.presentation_time(frame.pts);
                     sender.send(&video, addr, &frame, captured, mode)?;
+                    if let Some(ack) = frame.rate_ack {
+                        if capture.rate_request.is_some() {
+                            capture.rate_applied(ack, &mut mode)?;
+                        }
+                    }
                     if !first_sent {
                         live.initialized(output, mode, capture_method);
                         first_sent = true;
@@ -909,7 +1052,10 @@ pub fn stream(
                     continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected)
-                    if matches!(capture.source, DesktopSource::ScRgb { .. }) =>
+                    if matches!(
+                        capture.source,
+                        DesktopSource::ScRgb { .. } | DesktopSource::Native { .. }
+                    ) =>
                 {
                     ensure!(
                         received_frame.elapsed() < Duration::from_secs(8),
@@ -921,7 +1067,9 @@ pub fn stream(
                 Err(mpsc::TryRecvError::Empty) => {
                     // WGC may emit nothing on a completely stationary desktop.
                     // Obtain a fresh keyframe before the client's video timeout.
-                    if received_frame.elapsed() >= Duration::from_secs(3) {
+                    if capture.rate_request.is_none()
+                        && received_frame.elapsed() >= Duration::from_secs(3)
+                    {
                         refresh.request(mode, capture);
                     }
                     ensure!(
@@ -948,22 +1096,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sample = dir.path().join("desktop.h264");
         for limit in [1, 3] {
-            let sdp = SDP.replace("maxNumReferenceFrames:1", &format!("maxNumReferenceFrames:{limit}"));
+            let sdp = SDP.replace(
+                "maxNumReferenceFrames:1",
+                &format!("maxNumReferenceFrames:{limit}"),
+            );
             let mode = Mode::from_sdp(&sdp, None, None).unwrap();
             let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None).unwrap();
             assert!(capture.hardware);
             std::fs::write(&sample, capture.first.take().unwrap().data).unwrap();
             drop(capture);
             let result = Command::new(encoder_path().unwrap())
-                .args(["-hide_banner", "-f", "h264", "-i"]).arg(&sample)
+                .args(["-hide_banner", "-f", "h264", "-i"])
+                .arg(&sample)
                 .args(["-c:v", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"])
-                .output().unwrap();
+                .output()
+                .unwrap();
             assert!(result.status.success());
             let log = String::from_utf8_lossy(&result.stderr);
             for field in ["max_num_ref_frames", "max_dec_frame_buffering"] {
-                let mut observed = log.lines()
+                let mut observed = log
+                    .lines()
                     .filter(|line| line.split_whitespace().any(|word| word == field))
-                    .map(|line| line.split_whitespace().last().unwrap().parse::<u32>().unwrap());
+                    .map(|line| {
+                        line.split_whitespace()
+                            .last()
+                            .unwrap()
+                            .parse::<u32>()
+                            .unwrap()
+                    });
                 let first = observed.next().expect("missing H.264 header field");
                 assert_eq!(first, limit);
                 assert!(observed.all(|value| value == first));
@@ -983,7 +1143,14 @@ mod tests {
                 .replace("Format:0", "Format:2");
             let mode = Mode::from_sdp(&sdp, None, None).unwrap();
             let (mut capture, _) = Capture::start(mode, None, Some("ddx"), None).unwrap();
-            assert!(matches!(capture.source, DesktopSource::ScRgb { .. }));
+            assert!(matches!(
+                capture.source,
+                DesktopSource::ScRgb { .. }
+                    | DesktopSource::Native {
+                        method: "scrgb",
+                        ..
+                    }
+            ));
             let frame = capture.first.take().unwrap();
             drop(capture);
             std::fs::write(&sample, frame.data).unwrap();
@@ -1118,6 +1285,7 @@ mod tests {
             mode,
             &exe,
             &[
+                &DesktopSource::Native { method: "wgc", index: 0, monitor: 0 },
                 &DesktopSource::GraphicsCapture("unavailable_capture_filter".into()),
                 &DesktopSource::Gdi(output.DeviceName),
             ],

@@ -1,0 +1,144 @@
+use super::{
+    capture::Desktop,
+    colorspace::Colorspace,
+    gpu::Converter,
+    nvenc::{Encoder, Settings},
+    white,
+};
+use anyhow::{ensure, Context, Result};
+use piulink_stream_rate::RateChange;
+use std::{
+    io::{BufRead, Write},
+    sync::mpsc,
+    thread,
+    time::Instant,
+};
+use windows::Win32::Graphics::{
+    Direct3D11::*,
+    Dxgi::{Common::*, CreateDXGIFactory1, IDXGIFactory1},
+};
+
+pub fn stream(args: &[String]) -> Result<()> {
+    let [source, index, monitor, width, height, rate, csc, codec, kbps, refs] = args else {
+        anyhow::bail!("missing native capture or encoder settings");
+    };
+    let index = index.parse::<u32>()?;
+    let monitor = monitor.parse::<usize>()?;
+    let (n, d) = rate.split_once('/').context("invalid frame rate")?;
+    let csc = csc.parse::<i32>()?;
+    let settings = Settings {
+        codec: codec.parse()?,
+        width: width.parse()?,
+        height: height.parse()?,
+        numerator: n.parse()?,
+        denominator: d.parse()?,
+        kbps: kbps.parse()?,
+        refs: refs.parse()?,
+        color: Colorspace::from_client(csc, 0, false).codec(),
+    };
+    ensure!(
+        settings.width % 2 == 0
+            && settings.height % 2 == 0
+            && (64..=8192).contains(&settings.width)
+            && (64..=8192).contains(&settings.height)
+            && settings.denominator > 0
+            && settings.numerator >= settings.denominator
+            && u64::from(settings.numerator) <= 240 * u64::from(settings.denominator)
+            && (0..=3).contains(&csc),
+        "invalid native desktop parameters"
+    );
+    let driver = mini_nvcodec::require_nvenc().context("loading NVIDIA driver")?;
+    ensure!(
+        mini_nvcodec::NvencApiVersion::V13_0.supported_by(driver.max_supported_version),
+        "driver needs compatibility encoder"
+    );
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    let desc = unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)?.GetDesc()? };
+    ensure!(desc.Monitor.0 as usize == monitor, "capture output changed");
+    let (mut desktop, white, rotation) = match source.as_str() {
+        "wgc" => (Desktop::graphics(monitor, rate)?, 1.0, 0),
+        "scrgb" => (
+            Desktop::open(index, rate)?,
+            white::white_scale(&desc.DeviceName).context("SDR white unavailable")?,
+            desc.Rotation.0.saturating_sub(1) as u32,
+        ),
+        _ => anyhow::bail!("unsupported native capture method"),
+    };
+    let (first, slice) = desktop.next()?;
+    let device = unsafe { first.GetDevice()? };
+    let mut surface = None;
+    unsafe {
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: settings.width,
+                Height: settings.height,
+                ArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut surface),
+        )?;
+    }
+    let surface = surface.context("allocate hardware encoder surface")?;
+    let converter = Converter::with_texture(
+        first,
+        settings.width,
+        settings.height,
+        csc,
+        white,
+        rotation,
+        Some(&surface),
+    )?;
+    let mut encoder = Encoder::open(&surface, &settings)?;
+    // Only this thread touches the D3D context and the NVENC session.
+    let (send, commands) = mpsc::sync_channel(4);
+    thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdout = std::io::stdout().lock();
+    let epoch = Instant::now();
+    let mut frame = 0u64;
+    converter.render(first, slice)?;
+    loop {
+        let mut idr = frame == 0;
+        let mut ack = None;
+        for cmd in commands.try_iter() {
+            if cmd == "idr" {
+                idr = true;
+            } else if let Some(target) = cmd
+                .strip_prefix("rate ")
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                let applied = encoder.set_rate(RateChange::Manual(target));
+                ack = Some((target, if applied { target } else { 0 }));
+            }
+        }
+        let pts = epoch.elapsed().as_micros();
+        let (data, key, _qp) = encoder.encode(frame, idr)?;
+        if let Some((requested, confirmed)) = ack {
+            eprintln!("PLRATE {requested} {confirmed}");
+        }
+        eprintln!(
+            "PLFRAME {} {} {} 1/1000000",
+            data.len(),
+            if key { "K" } else { "N" },
+            pts
+        );
+        stdout.write_all(&data)?;
+        stdout.flush()?;
+        frame = frame.checked_add(1).context("frame sequence exhausted")?;
+        let (input, slice) = desktop.next()?;
+        converter.render(input, slice)?;
+    }
+}

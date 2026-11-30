@@ -1,0 +1,315 @@
+use crate::colorspace::CodecColor;
+use anyhow::{ensure, Context, Result};
+use mini_nvcodec::{guids::*, nvenc_sys::*, NvencApiVersion};
+use piulink_stream_rate::{Controller, RateChange};
+use std::{ffi::c_void, ptr::null_mut};
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+// These SDK structs contain only integer, nullable pointer and C-union fields.
+// Reserved bytes must start at zero. Each call sets the SDK version explicitly.
+fn check(status: NVENCSTATUS, action: &str) -> Result<()> {
+    ensure!(
+        status == NVENCSTATUS::SUCCESS,
+        "{action}: NVENC status {}",
+        status.0
+    );
+    Ok(())
+}
+
+pub struct Settings {
+    pub codec: u32,
+    pub width: u32,
+    pub height: u32,
+    pub numerator: u32,
+    pub denominator: u32,
+    pub kbps: u32,
+    pub refs: u32,
+    pub color: CodecColor,
+}
+pub struct Encoder {
+    api: NV_ENCODE_API_FUNCTION_LIST,
+    session: *mut c_void,
+    registered: NV_ENC_REGISTERED_PTR,
+    output: NV_ENC_OUTPUT_PTR,
+    init: NV_ENC_INITIALIZE_PARAMS,
+    config: NV_ENC_CONFIG,
+    version: NvencApiVersion,
+    controller: Controller,
+    _texture: ID3D11Texture2D,
+}
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.registered.is_null() {
+                (self.api.nvEncUnregisterResource.unwrap())(self.session, self.registered);
+            }
+            if !self.output.is_null() {
+                (self.api.nvEncDestroyBitstreamBuffer.unwrap())(self.session, self.output);
+            }
+            (self.api.nvEncDestroyEncoder.unwrap())(self.session);
+        }
+    }
+}
+
+fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings) {
+    let color = &settings.color;
+    let primaries = NV_ENC_VUI_COLOR_PRIMARIES(color.primaries.into());
+    let transfer = NV_ENC_VUI_TRANSFER_CHARACTERISTIC(color.transfer.into());
+    let matrix = NV_ENC_VUI_MATRIX_COEFFS(color.matrix.into());
+    let full = u32::from(color.range == 2);
+    let vui = |v: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS| {
+        v.videoSignalTypePresentFlag = 1;
+        v.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::UNSPECIFIED;
+        v.videoFullRangeFlag = full;
+        v.colourDescriptionPresentFlag = 1;
+        v.colourPrimaries = primaries;
+        v.transferCharacteristics = transfer;
+        v.colourMatrix = matrix;
+        v.chromaSampleLocationFlag = 1;
+        v.chromaSampleLocationTop = 0;
+        v.chromaSampleLocationBot = 0;
+        v.bitstreamRestrictionFlag = 1;
+    };
+    let gop = settings.numerator.div_ceil(settings.denominator);
+    config.gopLength = gop;
+    config.frameIntervalP = 1;
+    config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::CBR;
+    config.rcParams.averageBitRate = settings.kbps * 1000;
+    config.rcParams.maxBitRate = config.rcParams.averageBitRate;
+    config.rcParams.vbvBufferSize = config.rcParams.averageBitRate / gop;
+    config.rcParams.set_zeroReorderDelay(1);
+    unsafe {
+        match settings.codec {
+            0 => {
+                config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+                let h = &mut config.encodeCodecConfig.h264Config;
+                h.idrPeriod = gop;
+                h.set_repeatSPSPPS(1);
+                h.set_outputAUD(1);
+                h.set_enableFillerDataInsertion(0);
+                h.maxNumRefFrames = settings.refs;
+                h.numRefL0 = NV_ENC_NUM_REF_FRAMES(1);
+                vui(&mut h.h264VUIParameters);
+            }
+            1 => {
+                config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+                let h = &mut config.encodeCodecConfig.hevcConfig;
+                h.idrPeriod = gop;
+                h.set_repeatSPSPPS(1);
+                h.set_outputAUD(1);
+                h.set_enableFillerDataInsertion(0);
+                h.maxNumRefFramesInDPB = settings.refs;
+                h.numRefL0 = NV_ENC_NUM_REF_FRAMES(1);
+                vui(&mut h.hevcVUIParameters);
+            }
+            _ => {
+                let a = &mut config.encodeCodecConfig.av1Config;
+                a.idrPeriod = gop;
+                a.set_repeatSeqHdr(1);
+                a.set_enableBitstreamPadding(0);
+                a.maxNumRefFramesInDPB = settings.refs;
+                a.numFwdRefs = NV_ENC_NUM_REF_FRAMES(1);
+                a.colorPrimaries = primaries;
+                a.transferCharacteristics = transfer;
+                a.matrixCoefficients = matrix;
+                a.colorRange = full;
+            }
+        }
+    }
+}
+
+impl Encoder {
+    pub fn open(texture: &ID3D11Texture2D, settings: &Settings) -> Result<Self> {
+        let s = settings;
+        ensure!(
+            s.codec <= 2
+                && s.denominator > 0
+                && s.numerator >= s.denominator
+                && (100..=500_000).contains(&s.kbps),
+            "invalid NVENC settings"
+        );
+        let driver = mini_nvcodec::require_nvenc().context("loading NVIDIA encoder driver")?;
+        // Use the same SDK vintage as the modified Sunshine encoder.
+        let version = NvencApiVersion::V13_0;
+        ensure!(
+            version.supported_by(driver.max_supported_version),
+            "driver requires the compatibility encoder"
+        );
+        let api = driver
+            .create_function_list(version)
+            .map_err(|e| anyhow::anyhow!("opening NVENC function table: {e:?}"))?;
+        let codec = [
+            NV_ENC_CODEC_H264_GUID,
+            NV_ENC_CODEC_HEVC_GUID,
+            NV_ENC_CODEC_AV1_GUID,
+        ][s.codec as usize];
+        let preset = NV_ENC_PRESET_P2_GUID;
+        let tuning = NV_ENC_TUNING_INFO::ULTRA_LOW_LATENCY;
+        unsafe {
+            let device = texture.GetDevice()?;
+            let mut args: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS = std::mem::zeroed();
+            args.version = version.open_encode_session_ex_params_ver();
+            args.apiVersion = version.nvencapi_version();
+            args.deviceType = NV_ENC_DEVICE_TYPE::DIRECTX;
+            args.device = device.as_raw();
+            let mut session = null_mut();
+            check(
+                (api.nvEncOpenEncodeSessionEx
+                    .context("missing session API")?)(&mut args, &mut session),
+                "open D3D11 session",
+            )?;
+            let mut encoder = Self {
+                api,
+                session,
+                registered: null_mut(),
+                output: null_mut(),
+                version,
+                init: std::mem::zeroed(),
+                config: std::mem::zeroed(),
+                _texture: texture.clone(),
+                controller: Controller::new(s.kbps, s.numerator.div_ceil(s.denominator)),
+            };
+            let api = &encoder.api;
+            let mut p: NV_ENC_PRESET_CONFIG = std::mem::zeroed();
+            p.version = version.preset_config_ver();
+            p.presetCfg.version = version.config_ver();
+            check(
+                (api.nvEncGetEncodePresetConfigEx.unwrap())(session, codec, preset, tuning, &mut p),
+                "read low-latency preset",
+            )?;
+            encoder.config = p.presetCfg;
+            configure(&mut encoder.config, s);
+            let init = &mut encoder.init;
+            init.version = version.initialize_params_ver();
+            init.encodeGUID = codec;
+            init.presetGUID = preset;
+            init.encodeWidth = s.width;
+            init.encodeHeight = s.height;
+            init.darWidth = s.width;
+            init.darHeight = s.height;
+            init.frameRateNum = s.numerator;
+            init.frameRateDen = s.denominator;
+            init.enablePTD = 1;
+            init.tuningInfo = tuning;
+            init.encodeConfig = &mut encoder.config;
+            let result = (api.nvEncInitializeEncoder.unwrap())(session, init);
+            // Never retain a self-reference when the Rust value moves.
+            init.encodeConfig = null_mut();
+            check(result, "initialize encoder")?;
+            let mut reg: NV_ENC_REGISTER_RESOURCE = std::mem::zeroed();
+            reg.version = version.register_resource_ver();
+            reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE::DIRECTX;
+            reg.width = s.width;
+            reg.height = s.height;
+            reg.resourceToRegister = texture.as_raw();
+            reg.bufferFormat = NV_ENC_BUFFER_FORMAT::NV12;
+            check(
+                (api.nvEncRegisterResource.unwrap())(session, &mut reg),
+                "register NV12 texture",
+            )?;
+            encoder.registered = reg.registeredResource;
+            let mut buffer: NV_ENC_CREATE_BITSTREAM_BUFFER = std::mem::zeroed();
+            buffer.version = version.create_bitstream_buffer_ver();
+            check(
+                (api.nvEncCreateBitstreamBuffer.unwrap())(session, &mut buffer),
+                "create output buffer",
+            )?;
+            encoder.output = buffer.bitstreamBuffer;
+            Ok(encoder)
+        }
+    }
+
+    pub fn set_rate(&mut self, change: RateChange) -> bool {
+        let rc = self.config.rcParams;
+        self.controller.change_rate(
+            change,
+            rc.averageBitRate,
+            rc.vbvBufferSize,
+            true,
+            |bps, vbv| unsafe {
+                let mut next = self.config;
+                next.rcParams.averageBitRate = bps;
+                next.rcParams.maxBitRate = bps;
+                next.rcParams.vbvBufferSize = vbv;
+                let mut args: NV_ENC_RECONFIGURE_PARAMS = std::mem::zeroed();
+                args.version = self.version.reconfigure_params_ver();
+                args.reInitEncodeParams = self.init;
+                args.reInitEncodeParams.encodeConfig = &mut next;
+                args.set_resetEncoder(1);
+                args.set_forceIDR(1);
+                let status = (self.api.nvEncReconfigureEncoder.unwrap())(self.session, &mut args);
+                if status != NVENCSTATUS::SUCCESS {
+                    eprintln!("NVENC reconfigure declined: {}", status.0);
+                    return false;
+                }
+                self.config = next;
+                true
+            },
+        )
+    }
+
+    pub fn encode(&mut self, frame: u64, idr: bool) -> Result<(Vec<u8>, bool, u32)> {
+        unsafe {
+            let api = &self.api;
+            let mut mapped: NV_ENC_MAP_INPUT_RESOURCE = std::mem::zeroed();
+            mapped.version = self.version.map_input_resource_ver();
+            mapped.registeredResource = self.registered;
+            check(
+                (api.nvEncMapInputResource.unwrap())(self.session, &mut mapped),
+                "map NV12 texture",
+            )?;
+            let mut pic: NV_ENC_PIC_PARAMS = std::mem::zeroed();
+            pic.version = self.version.pic_params_ver();
+            pic.inputWidth = self.init.encodeWidth;
+            pic.inputHeight = self.init.encodeHeight;
+            pic.inputBuffer = mapped.mappedResource;
+            pic.outputBitstream = self.output;
+            pic.bufferFmt = mapped.mappedBufferFmt;
+            pic.pictureStruct = NV_ENC_PIC_STRUCT::FRAME;
+            pic.inputTimeStamp = frame;
+            pic.frameIdx = frame as u32;
+            if idr {
+                pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+            }
+            let result: Result<_> = (|| {
+                check(
+                    (api.nvEncEncodePicture.unwrap())(self.session, &mut pic),
+                    "encode frame",
+                )?;
+                let mut lock: NV_ENC_LOCK_BITSTREAM = std::mem::zeroed();
+                lock.version = self.version.lock_bitstream_ver();
+                lock.outputBitstream = self.output;
+                check(
+                    (api.nvEncLockBitstream.unwrap())(self.session, &mut lock),
+                    "read encoded frame",
+                )?;
+                let data = if lock.bitstreamBufferPtr.is_null() || lock.bitstreamSizeInBytes == 0 {
+                    None
+                } else {
+                    Some(
+                        std::slice::from_raw_parts(
+                            lock.bitstreamBufferPtr.cast::<u8>(),
+                            lock.bitstreamSizeInBytes as usize,
+                        )
+                        .to_vec(),
+                    )
+                };
+                check(
+                    (api.nvEncUnlockBitstream.unwrap())(self.session, self.output),
+                    "release output buffer",
+                )?;
+                Ok((
+                    data.context("empty encoded frame")?,
+                    lock.pictureType == NV_ENC_PIC_TYPE::IDR,
+                    lock.frameAvgQP,
+                ))
+            })();
+            let unmapped =
+                (api.nvEncUnmapInputResource.unwrap())(self.session, mapped.mappedResource);
+            let frame = result?;
+            check(unmapped, "unmap NV12 texture")?;
+            Ok(frame)
+        }
+    }
+}

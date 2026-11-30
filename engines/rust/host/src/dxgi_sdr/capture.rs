@@ -51,6 +51,18 @@ impl Drop for Desktop {
 }
 impl Desktop {
     pub fn open(index: u32, rate: &str) -> Result<Self> {
+        Self::filter(
+            c"ddagrab",
+            &format!("output_idx={index}:framerate={rate}:output_fmt=rgbaf16:force_fmt=1"),
+        )
+    }
+    pub fn graphics(monitor: usize, rate: &str) -> Result<Self> {
+        Self::filter(
+            c"gfxcapture",
+            &format!("hmonitor={monitor}:max_framerate={rate}:output_fmt=bgra"),
+        )
+    }
+    fn filter(filter: &std::ffi::CStr, options: &str) -> Result<Self> {
         let mut desktop = unsafe {
             Self {
                 graph: avfilter_graph_alloc(),
@@ -62,9 +74,7 @@ impl Desktop {
             !desktop.graph.is_null() && !desktop.frame.is_null(),
             "allocating DXGI capture graph"
         );
-        let args = CString::new(format!(
-            "output_idx={index}:framerate={rate}:output_fmt=rgbaf16:force_fmt=1"
-        ))?;
+        let args = CString::new(options)?;
         unsafe {
             let make = |name: &std::ffi::CStr, args: *const c_char| -> Result<Handle> {
                 let filter = NonNull::new(avfilter_get_by_name(name.as_ptr()))
@@ -85,7 +95,7 @@ impl Desktop {
                 );
                 Ok(ctx)
             };
-            let source = make(c"ddagrab", args.as_ptr())?;
+            let source = make(filter, args.as_ptr())?;
             desktop.sink = make(c"buffersink", std::ptr::null())?;
             ensure!(
                 avfilter_link(source, 0, desktop.sink, 0) >= 0,

@@ -59,7 +59,7 @@ fn texture(device: &ID3D11Device, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11T
 struct Plane {
     target: ID3D11Texture2D,
     view: ID3D11RenderTargetView,
-    staging: ID3D11Texture2D,
+    staging: Option<ID3D11Texture2D>,
     shader: ID3D11PixelShader,
     viewport: D3D11_VIEWPORT,
     rows: usize,
@@ -72,21 +72,33 @@ impl Plane {
         entry: PCSTR,
         viewport: D3D11_VIEWPORT,
         black: [f32; 4],
+        nv12: Option<&ID3D11Texture2D>,
     ) -> Result<Self> {
-        let target = texture(device, &desc)?;
-        let staging = texture(
-            device,
-            &D3D11_TEXTURE2D_DESC {
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..desc
-            },
-        )?;
+        let (target, staging) = if let Some(t) = nv12 {
+            (t.clone(), None)
+        } else {
+            (
+                texture(device, &desc)?,
+                Some(texture(
+                    device,
+                    &D3D11_TEXTURE2D_DESC {
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..desc
+                    },
+                )?),
+            )
+        };
         let mut view = None;
         let mut shader = None;
         unsafe {
-            device.CreateRenderTargetView(&target, None, Some(&mut view))?;
+            let description = D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: desc.Format,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            device.CreateRenderTargetView(&target, Some(&description), Some(&mut view))?;
             let view = view.context("creating plane render target")?;
             ctx.ClearRenderTargetView(&view, &black);
             device.CreatePixelShader(
@@ -107,7 +119,11 @@ impl Plane {
     fn write(&self, ctx: &ID3D11DeviceContext, width: usize, dst: &mut impl Write) -> Result<()> {
         unsafe {
             let mut m = Default::default();
-            ctx.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let staging = self
+                .staging
+                .as_ref()
+                .context("no CPU readback on NVENC texture")?;
+            ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
             let stride = m.RowPitch as usize;
             let data = std::slice::from_raw_parts(m.pData.cast::<u8>(), stride * self.rows);
             let result = if stride == width {
@@ -116,7 +132,7 @@ impl Plane {
                 data.chunks_exact(stride)
                     .try_for_each(|row| dst.write_all(&row[..width]))
             };
-            ctx.Unmap(&self.staging, 0);
+            ctx.Unmap(staging, 0);
             result?;
         }
         Ok(())
@@ -132,6 +148,7 @@ pub struct Converter {
     planes: [Plane; 2],
     input_size: (u32, u32),
     width: usize,
+    format: DXGI_FORMAT,
 }
 impl Converter {
     pub fn new(
@@ -142,14 +159,29 @@ impl Converter {
         white: f32,
         rotation: u32,
     ) -> Result<Self> {
+        Self::with_texture(input, width, height, csc, white, rotation, None)
+    }
+    pub fn with_texture(
+        input: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        csc: i32,
+        white: f32,
+        rotation: u32,
+        nv12: Option<&ID3D11Texture2D>,
+    ) -> Result<Self> {
         unsafe {
             let device = input.GetDevice()?;
             let ctx = device.GetImmediateContext()?;
             let mut desc = Default::default();
             input.GetDesc(&mut desc);
             ensure!(
-                desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && desc.Width > 0 && desc.Height > 0,
-                "expected scRGB desktop texture"
+                matches!(
+                    desc.Format,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_B8G8R8A8_UNORM
+                ) && desc.Width > 0
+                    && desc.Height > 0,
+                "unsupported desktop texture format"
             );
             let input_size = (desc.Width, desc.Height);
             let source = texture(
@@ -182,7 +214,11 @@ impl Converter {
                 colors: color.vectors(true),
                 offset: [1. / fw, 1. / fh],
                 rotation,
-                white,
+                white: if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                    0.0
+                } else {
+                    white
+                },
             };
             let init = D3D11_SUBRESOURCE_DATA {
                 pSysMem: std::ptr::from_ref(&data).cast(),
@@ -246,6 +282,7 @@ impl Converter {
                         ..Default::default()
                     },
                     black,
+                    nv12,
                 )
             };
             let y = plane(
@@ -274,16 +311,24 @@ impl Converter {
                 planes: [y, uv],
                 input_size,
                 width: width as usize,
+                format: desc.Format,
             })
         }
     }
     pub fn write(&self, input: &ID3D11Texture2D, slice: u32, dst: &mut impl Write) -> Result<()> {
+        self.render(input, slice)?;
+        for plane in &self.planes {
+            plane.write(&self.ctx, self.width, dst)?;
+        }
+        Ok(())
+    }
+    pub fn render(&self, input: &ID3D11Texture2D, slice: u32) -> Result<()> {
         unsafe {
             let mut d = Default::default();
             input.GetDesc(&mut d);
             ensure!(
                 (d.Width, d.Height) == self.input_size
-                    && d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                    && d.Format == self.format
                     && slice < d.ArraySize,
                 "capture output changed"
             );
@@ -302,12 +347,11 @@ impl Converter {
                 ctx.PSSetShader(&plane.shader, None);
                 ctx.RSSetViewports(Some(&[plane.viewport]));
                 ctx.Draw(3, 0);
-                ctx.CopyResource(&plane.staging, &plane.target);
+                if let Some(staging) = &plane.staging {
+                    ctx.CopyResource(staging, &plane.target);
+                }
             }
             ctx.ClearState();
-            for plane in &self.planes {
-                plane.write(ctx, self.width, dst)?;
-            }
         }
         Ok(())
     }

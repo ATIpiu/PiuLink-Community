@@ -7,6 +7,7 @@ pub struct EncodedFrame {
     pub key: bool,
     pub skipped_before: u32,
     pub pts: Option<Duration>,
+    pub rate_ack: Option<(u32, u32)>,
 }
 
 impl EncodedFrame {
@@ -19,10 +20,18 @@ impl EncodedFrame {
     ) -> Result<Option<Self>> {
         let mut line = String::new();
         let mut skipped = 0u32;
+        let mut rate_ack = None;
         loop {
             line.clear();
             if meta.read_line(&mut line)? == 0 {
                 return Ok(None);
+            }
+            if let Some(words) = line.trim_end().strip_prefix("PLRATE ") {
+                let (requested, applied) = words
+                    .split_once(' ')
+                    .context("incomplete encoder rate reply")?;
+                rate_ack = Some((requested.parse()?, applied.parse()?));
+                continue;
             }
             let Some(fields) = line.trim_end().strip_prefix("PLFRAME ") else {
                 continue;
@@ -72,6 +81,7 @@ impl EncodedFrame {
                 data,
                 key,
                 skipped_before: skipped,
+                rate_ack,
                 pts,
             }));
         }
