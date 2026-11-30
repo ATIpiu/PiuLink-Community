@@ -66,8 +66,13 @@ internal static class DeviceAccessTests
         var publicRoute = channel with { IsPublic = true, RouteId = Guid.NewGuid() };
         Require(authority.IssueChallenge(publicRoute) is null, "Public route was active by default.");
         authority.SetPublicEnabled(true);
+        var reopened = new DeviceAccessAuthority(hostKey, state, clock);
+        Require(reopened.PublicEnabled && reopened.IssueChallenge(publicRoute) is not null,
+            "An enabled public route was lost when the host reopened its state.");
         var publicPermit = Check(Attempt(tablet, connection: publicRoute), DeviceAccessStatus.Authorized);
         authority.SetPublicEnabled(false);
+        Require(!new DeviceAccessAuthority(hostKey, state, clock).PublicEnabled,
+            "A disabled public route was restored when the host reopened its state.");
         authority.SetPublicEnabled(true);
         Require(!authority.ConsumeLaunchPermit(publicPermit, channel.StreamCertificate, publicRoute.RouteId), "Public permit survived disable.");
 

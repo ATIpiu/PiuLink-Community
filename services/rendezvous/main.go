@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -164,6 +165,9 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--public-status-proxy" {
+		log.Fatal(servePublicStatusProxy())
+	}
 	stun, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 3478})
 	if err != nil {
 		log.Fatal(err)

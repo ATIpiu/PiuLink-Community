@@ -58,7 +58,6 @@ public sealed class DeviceAccessAuthority
     private DeviceAccessState _state;
     private byte[]? _invitationHash;
     private DateTimeOffset _invitationExpiry;
-    private bool _publicEnabled;
 
     public DeviceAccessAuthority(string hostKey, string stateFile, TimeProvider? clock = null)
     {
@@ -70,6 +69,7 @@ public sealed class DeviceAccessAuthority
     }
 
     public bool HasPassword { get { lock (_gate) return _state.Password is not null; } }
+    public bool PublicEnabled { get { lock (_gate) return _state.PublicEnabled; } }
     public bool MatchesConfiguredPassword(string password) { lock (_gate) return CheckPassword(password); }
 
     public void SetPassword(string password)
@@ -105,7 +105,7 @@ public sealed class DeviceAccessAuthority
     {
         lock (_gate)
         {
-            _publicEnabled = enabled;
+            if (_state.PublicEnabled != enabled) Commit(_state with { PublicEnabled = enabled });
             if (enabled) return;
             foreach (var pair in _challenges.Where(item => item.Value.Channel.IsPublic).ToArray())
                 _challenges.Remove(pair.Key);
@@ -153,7 +153,7 @@ public sealed class DeviceAccessAuthority
 
         lock (_gate)
         {
-            if ((_state.Password is null && !allowAttended) || (channel.IsPublic && !_publicEnabled)) return null;
+            if ((_state.Password is null && !allowAttended) || (channel.IsPublic && !_state.PublicEnabled)) return null;
             var now = _clock.GetTimestamp();
             PurgeExpired(now);
             if (!_challenges.ContainsKey(channel.ConnectionId) && _challenges.Count >= MaxPending) return null;
@@ -196,7 +196,7 @@ public sealed class DeviceAccessAuthority
         {
             var now = _clock.GetTimestamp();
             PurgeExpired(now);
-            if (channel.IsPublic && !_publicEnabled) return new(DeviceAccessStatus.RouteDisabled);
+            if (channel.IsPublic && !_state.PublicEnabled) return new(DeviceAccessStatus.RouteDisabled);
             if (!_challenges.TryGetValue(channel.ConnectionId, out var challenge) || challenge.Channel != channel)
                 return new(DeviceAccessStatus.ProofRejected);
             if (!awaitingOwner) _challenges.Remove(channel.ConnectionId);
@@ -247,7 +247,7 @@ public sealed class DeviceAccessAuthority
             PurgeExpired(_clock.GetTimestamp());
             if (!_permits.TryGetValue(token!, out var permit) ||
                 permit.StreamCertificate != streamCertificate || permit.RouteId != routeId ||
-                (permit.IsPublic && !_publicEnabled)) return false;
+                (permit.IsPublic && !_state.PublicEnabled)) return false;
 
             if (requestId is null)
                 _permits.Remove(token!);

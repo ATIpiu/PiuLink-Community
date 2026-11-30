@@ -5,7 +5,8 @@ namespace PiuLink.Host.Core.Access;
 
 internal sealed record PasswordVerifier(byte[] Salt, byte[] Hash);
 
-internal sealed record DeviceAccessState(string HostKey, [property: System.Text.Json.Serialization.JsonRequired] PasswordVerifier? Password, ConnectedDevice[] Devices);
+internal sealed record DeviceAccessState(string HostKey, [property: System.Text.Json.Serialization.JsonRequired] PasswordVerifier? Password,
+    ConnectedDevice[] Devices, bool PublicEnabled = false);
 
 /// <summary>The caller places the state under the host owner's private configuration directory.</summary>
 internal sealed class DeviceAccessStore(string path)

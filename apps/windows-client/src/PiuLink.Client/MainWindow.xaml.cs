@@ -325,7 +325,13 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             AddHostPanel.Visibility = Visibility.Collapsed;
             HostsList.SelectedItem = profile;
         }
-        catch (Exception error) { AddHostError.Text = error.Message; AddHostError.Visibility = Visibility.Visible; }
+        catch (Exception error)
+        {
+            AddHostError.Text = error.Message;
+            AddHostError.Visibility = Visibility.Visible;
+            if (!_closed && error is PublicConnectionException)
+                MessageBox.Show(this, error.Message, "跨网连接失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private async Task<HostProfile?> SaveAddressAsync(string input, string name, bool allowExisting)
@@ -1363,6 +1369,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", error);
             if (!_closed) HomeFeedback.Text = error is IOException or TimeoutException or System.Security.Authentication.AuthenticationException || error.Message == RemoteComputer.SelfMessage
                 ? error.Message : "连接未完成。请核对邀请链接或电脑地址，并确认对方已打开远控。";
+            if (!_closed && error is PublicConnectionException)
+                MessageBox.Show(this, error.Message, "跨网连接失败", MessageBoxButton.OK, MessageBoxImage.Warning);
             await ClientLog.WriteAsync("Connection from home failed: " + error.GetType().Name);
         }
         finally { _homeConnecting = false; RemoteButton.IsEnabled = true; }

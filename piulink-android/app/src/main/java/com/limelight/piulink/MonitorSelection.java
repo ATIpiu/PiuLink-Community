@@ -905,6 +905,7 @@ public final class MonitorSelection {
                         switch (status) {
                             case "RateLimited": message = R.string.device_access_rate_limited; break;
                             case "Declined": message = R.string.device_owner_declined; break;
+                            case "RouteDisabled": message = R.string.invite_public_entry_closed; break;
                             case "InviteRequired": message = R.string.device_access_invite_first; break;
                             default: message = R.string.device_access_unavailable;
                         }

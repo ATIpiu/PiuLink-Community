@@ -271,6 +271,15 @@ public class AddComputerManually extends ThemedActivity {
             catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired access) {
                 return accessMessage(access.status);
             }
+            catch (com.limelight.computers.DirectInviteTunnel.PublicDirectDisabled closed) {
+                return R.string.invite_public_entry_closed;
+            }
+            catch (com.limelight.computers.DirectInviteTunnel.PunchUnsuccessful failure) {
+                return failure.publicEntryReportedEnabled ? R.string.invite_punch_failed_entry_open : R.string.invite_punch_failed_entry_unknown;
+            }
+            catch (com.limelight.computers.DirectInviteTunnel.TunnelHostUnreachable failure) {
+                return R.string.invite_tunnel_host_unreachable;
+            }
             catch (java.io.FileNotFoundException offline) { return R.string.invite_offline; }
             catch (java.io.IOException unavailable) { return R.string.invite_unavailable; }
         }
@@ -303,6 +312,7 @@ public class AddComputerManually extends ThemedActivity {
             case "InviteRequired": return R.string.device_access_invite_first;
             case "RateLimited": return R.string.device_access_rate_limited;
             case "Declined": return R.string.device_owner_declined;
+            case "RouteDisabled": return R.string.invite_public_entry_closed;
             default: return R.string.device_access_unavailable;
         }
     }

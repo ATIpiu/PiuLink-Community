@@ -501,7 +501,11 @@
     <string name="add_pc_card_description">If the PC is missing from your list, enter its local network address, Tailscale address or hostname.</string>
     <string name="host_address_label">Host address</string>
     <string name="host_address_hint">Host invite link, IP address or hostname</string>
-    <string name="invite_no_route">The Host is registered, but no direct route is reachable from this network.</string>
+    <string name="invite_no_route">No usable route was found for this invitation. Check that the Host is running and use its current invitation.</string>
+    <string name="invite_tunnel_host_unreachable">A P2P tunnel opened, but PiuLink could not verify the expected Host through it. Check that the Host is running and use its current invitation.</string>
+    <string name="invite_public_entry_closed">Public access is turned off on the Host. On the Host PC, open Settings, then Allow connections and pairing, and turn on Allow public direct connections. You can also connect on the same local network.</string>
+    <string name="invite_punch_failed_entry_open">The Host reported that public access is on, but P2P could not connect on this network. Try another Wi-Fi network or mobile data and check that UDP is allowed.</string>
+    <string name="invite_punch_failed_entry_unknown">P2P could not connect, and the Host’s public access setting could not be confirmed. Check Allow public direct connections on the Host PC. If it is already on, try another network.</string>
     <string name="invite_offline">The Host is offline or has closed this invitation.</string>
     <string name="invite_unavailable">Could not reach the invitation service. Check your network and try again.</string>
     <string name="host_address_example">Examples: 192.168.1.50, 100.64.0.8, gaming-pc, or gaming-pc:47989</string>

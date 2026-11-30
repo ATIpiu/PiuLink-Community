@@ -1217,12 +1217,17 @@ public class ComputerManagerService extends Service {
             if (published.isEmpty() || failure instanceof java.io.FileNotFoundException) throw failure;
             // A UDP negotiation failure says nothing about a slower TCP route. Recheck the
             // invitation before falling back after a definitive (non-network) signaling error.
-            if (!HostInvite.isTransient(failure)) published = invite.resolve();
+            if (!(failure instanceof DirectInviteTunnel.PublicDirectDisabled) &&
+                    !(failure instanceof DirectInviteTunnel.PunchUnsuccessful) && !HostInvite.isTransient(failure)) {
+                published = invite.resolve();
+            }
             ComputerDetails slowRoute = pollAddresses(details, published);
             if (slowRoute != null) return slowRoute;
             throw failure;
         }
-        return published.isEmpty() ? null : pollAddresses(details, published);
+        ComputerDetails fallback = published.isEmpty() ? null : pollAddresses(details, published);
+        if (fallback != null) return fallback;
+        throw new DirectInviteTunnel.TunnelHostUnreachable();
     }
 
     private ComputerDetails pollAddresses(ComputerDetails details, List<ComputerDetails.AddressTuple> addresses) throws InterruptedException {

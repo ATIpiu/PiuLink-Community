@@ -10,21 +10,31 @@ using PiuLink.Rendezvous;
 
 namespace PiuLink.Client.Core.Networking;
 
+public sealed class PublicConnectionException(string message, Exception? inner = null) : IOException(message, inner);
+
 internal static class DirectInviteClient
 {
     private sealed record PathSession(Process Process, IPAddress Address, HostInvite Invite);
     private static readonly SemaphoreSlim Gate = new(1);
     private static readonly Dictionary<Guid, PathSession> Sessions = new();
 
-    private static async Task<string> RequestFieldAsync(HostInvite invite, string verb, object? body, string field, CancellationToken token)
+    private static async Task<JsonElement> RequestAsync(HostInvite invite, string verb, object? body, CancellationToken token)
     {
         using var message = invite.Post(verb, invite.Room, 2);
         if (body != null) message.Content = JsonContent.Create(body);
-        using var response = await HostInvite.DirectoryClient.SendAsync(message,token).ConfigureAwait(false);
-        if (response.StatusCode == HttpStatusCode.NotFound) throw new IOException("Host 未开启 P2P 打洞或已离线。");
-        response.EnsureSuccessStatusCode();
+        HttpResponseMessage response;
+        try { response = await HostInvite.DirectoryClient.SendAsync(message,token).ConfigureAwait(false); }
+        catch (Exception failure) when (!token.IsCancellationRequested && failure is HttpRequestException or OperationCanceledException)
+        {
+            throw new PublicConnectionException("暂时无法访问邀请服务。请检查本机网络，然后重试。", failure);
+        }
+        using var reply = response;
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            throw new PublicConnectionException("邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态。");
+        if (!response.IsSuccessStatusCode)
+            throw new PublicConnectionException("邀请服务暂时无法处理这次跨网连接。请稍后再试。");
         using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
-        return json.RootElement.GetProperty(field).GetString() ?? throw new IOException("P2P 服务响应不完整。");
+        return json.RootElement.Clone();
     }
 
     internal static async Task<string?> ActiveAddressAsync(HostInvite invite, CancellationToken token)
@@ -52,10 +62,17 @@ internal static class DirectInviteClient
             var hostId = invite.HostId.ToString("D");
             var (identity, pin) = QtCompanionIdentity.ReadIdentity(hostId, false);
             using var certificate = identity;
-            var der = Convert.FromBase64String(await RequestFieldAsync(invite,"identity",null,"cert",token).ConfigureAwait(false));
+            var peerInfo = await RequestAsync(invite, "identity", null, token).ConfigureAwait(false);
+            var der = Convert.FromBase64String(peerInfo.GetProperty("cert").GetString() ?? throw new IOException("P2P 服务响应不完整。"));
             if (pin != null && !CryptographicOperations.FixedTimeEquals(der,pin))
                 throw new IOException("P2P 服务返回的 Host 证书与已保存的配对不符。");
             using var peer = new X509Certificate2(der);
+            if (invite.HostKey is { } hostKey && DeviceAccessProtocol.HostKey(peer) != hostKey)
+                throw new IOException("P2P 服务返回的 Host 证书与邀请中的主机标识不符。");
+            var publicDirect = invite.HostKey is not null && peerInfo.TryGetProperty("publicDirect", out var status) &&
+                status.ValueKind == JsonValueKind.String ? status.GetString() : null;
+            if (publicDirect == "disabled")
+                throw new PublicConnectionException("主机的公网入口未开启。请在被控电脑的「允许连接与配对」中开启「允许公网直连」，也可以连接到同一局域网后重试。");
             using var rsa = peer.GetRSAPublicKey() ?? throw new IOException("Host 邀请证书无效。");
             using var signing = identity.GetRSAPrivateKey() ?? throw new IOException("客户端身份缺少签名密钥。");
             var secret = RandomNumberGenerator.GetBytes(32);
@@ -67,7 +84,8 @@ internal static class DirectInviteClient
                 var signed = Encoding.ASCII.GetBytes($"piulink-punch-v2\n{invite.Room}\n{id}\n{time}\n{wrapped}");
                 var offer = new {id,time,wrapped,cert=Convert.ToBase64String(identity.RawData),
                     signature=Convert.ToBase64String(signing.SignData(signed,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1))};
-                var ticket = await RequestFieldAsync(invite,"open",offer,"ticket",token).ConfigureAwait(false);
+                var opened = await RequestAsync(invite, "open", offer, token).ConfigureAwait(false);
+                var ticket = opened.GetProperty("ticket").GetString() ?? throw new IOException("P2P 服务响应不完整。");
                 var tag = SHA256.HashData(Encoding.ASCII.GetBytes(hostId));
                 // Darwin only binds 127.0.0.1 without a separately configured loopback alias.
                 var address = OperatingSystem.IsMacOS() ? IPAddress.Loopback :
@@ -75,7 +93,7 @@ internal static class DirectInviteClient
                 var lease = new {serviceBase=invite.ServiceBase,leaseId=id,ticket,transportKey=Convert.ToBase64String(secret).TrimEnd('=').Replace('+','-').Replace('/','_'),
                     sourceClientId="source",hostClientId="host"};
                 var config = JsonSerializer.Serialize(new {role="source",clientId="source",listenHost=address.ToString(),lease});
-                var session = await StartAsync(config,address,invite,token).ConfigureAwait(false);
+                var session = await StartAsync(config,address,invite,publicDirect == "enabled",token).ConfigureAwait(false);
                 Sessions[invite.HostId] = session;
                 _ = WatchAsync(invite.HostId,session);
                 return address.ToString();
@@ -99,7 +117,8 @@ internal static class DirectInviteClient
         finally { Gate.Release(); }
     }
 
-    private static async Task<PathSession> StartAsync(string config, IPAddress address, HostInvite invite, CancellationToken token)
+    private static async Task<PathSession> StartAsync(string config, IPAddress address, HostInvite invite,
+        bool publicEntryReportedEnabled, CancellationToken token)
     {
         var exe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "piulink-direct.exe" : "piulink-direct");
         var process = Process.Start(new ProcessStartInfo(exe) {RedirectStandardInput=true,RedirectStandardOutput=true,
@@ -114,13 +133,31 @@ internal static class DirectInviteClient
                 ?? throw new IOException("P2P 传输服务已退出。");
             using var ready = JsonDocument.Parse(line);
             if (ready.RootElement.GetProperty("type").GetString() != "ready")
-                throw new IOException("未能建立 P2P 直连：" + (ready.RootElement.TryGetProperty("message", out var error) ? error.GetString() : "传输进程未就绪"));
-            if (await HostInvite.ReadHostIdAsync(address,startup.Token).ConfigureAwait(false) != invite.HostId)
-                throw new IOException("P2P 通道连接了不同的 Host。");
+                throw PunchFailure(publicEntryReportedEnabled);
+            try
+            {
+                if (await HostInvite.ReadHostIdAsync(address, startup.Token).ConfigureAwait(false) != invite.HostId)
+                    throw new InvalidDataException("The connected Host differs from this invitation.");
+            }
+            catch (Exception failure) when (!token.IsCancellationRequested &&
+                failure is HttpRequestException or IOException or InvalidDataException or OperationCanceledException or System.Xml.XmlException)
+            {
+                throw new PublicConnectionException("P2P 通道已建立，但未能确认通道里的主机。请检查 Host 是否正常运行，并使用它当前的邀请。", failure);
+            }
             return new PathSession(process,address,invite);
+        }
+        catch (OperationCanceledException failure) when (!token.IsCancellationRequested)
+        {
+            Close(process);
+            throw PunchFailure(publicEntryReportedEnabled, failure);
         }
         catch { Close(process); throw; }
     }
+
+    private static PublicConnectionException PunchFailure(bool publicEntryReportedEnabled, Exception? inner = null) =>
+        new(publicEntryReportedEnabled
+            ? "主机报告公网入口已开启，但本次 P2P 打洞未成功。请尝试切换网络，并检查当前网络是否允许 UDP。"
+            : "本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请先在被控电脑检查「允许公网直连」，如果已开启，可以切换网络重试。", inner);
 
     private static async Task WatchAsync(Guid id, PathSession session)
     {

@@ -41,8 +41,7 @@ internal sealed class DeviceAccessCoordinator
 
     public DeviceAccessAuthority Authority { get; }
     public string HostKey { get; }
-    private volatile bool _publicEnabled;
-    public bool PublicEnabled => _publicEnabled;
+    public bool PublicEnabled => Authority.PublicEnabled;
 
     public async Task SetPublicAsync(bool enabled, CancellationToken token)
     {
@@ -51,7 +50,6 @@ internal sealed class DeviceAccessCoordinator
         {
             if (!enabled && !await EngineAsync("revoke", "", token))
                 throw new IOException("The engine could not revoke pending public connections.");
-            _publicEnabled = enabled;
             Authority.SetPublicEnabled(enabled);
         }
         finally { _changes.Release(); }

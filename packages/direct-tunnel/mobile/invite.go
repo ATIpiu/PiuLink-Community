@@ -70,7 +70,10 @@ func StartInvite(link string, certPEM, keyPEM, pinnedDER []byte) (*Session, erro
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	var peer struct{ Cert []byte }
+	var peer struct {
+		Cert         []byte
+		PublicDirect string
+	}
 	if err = inviteRequest(ctx, base, "identity", pieces[0], nil, &peer); err != nil {
 		return nil, err
 	}
@@ -83,6 +86,9 @@ func StartInvite(link string, certPEM, keyPEM, pinnedDER []byte) (*Session, erro
 	}
 	if details.HostKey != "" && fingerprint(cert.RawSubjectPublicKeyInfo) != details.HostKey {
 		return nil, errors.New("Host certificate differs from the invitation")
+	}
+	if details.HostKey != "" && peer.PublicDirect == "disabled" {
+		return nil, errors.New("主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试")
 	}
 	pub, ok := cert.PublicKey.(*rsa.PublicKey)
 	if !ok || pub.N.BitLen() < 2048 {
@@ -119,7 +125,10 @@ func StartInvite(link string, certPEM, keyPEM, pinnedDER []byte) (*Session, erro
 	session, err := tunnel.Start(context.Background(), tunnel.Config{Role: tunnel.RoleSource, ClientID: "source", ListenHost: "127.0.0.1",
 		Lease: tunnel.Lease{ServiceBase: base, LeaseID: requestID, Ticket: reply.Ticket, TransportKey: base64.RawURLEncoding.EncodeToString(key), SourceClientID: "source", HostClientID: "host"}})
 	if err != nil {
-		return nil, err
+		if details.HostKey != "" && peer.PublicDirect == "enabled" {
+			return nil, errors.New("主机报告公网入口已开启，但本次 P2P 打洞未成功。请尝试切换网络，并检查当前网络是否允许 UDP")
+		}
+		return nil, errors.New("本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」")
 	}
 	return &Session{session: session}, nil
 }

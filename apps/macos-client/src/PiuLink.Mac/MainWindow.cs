@@ -277,7 +277,21 @@ public sealed class MainWindow : Window
         catch (OperationCanceledException) when (!lifetime.IsCancellationRequested && !closed) { status.Text = "操作已取消或等待超时。"; }
         catch (Exception error) {
             if (stage != null) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure(stage, error);
-            await LocalLog.WriteAsync("Operation failed: " + error); if (!closed) status.Text = "未完成：" + error.Message; }
+            await LocalLog.WriteAsync("Operation failed: " + error);
+            if (!closed) {
+                status.Text = "未完成：" + error.Message;
+                if (error is PublicConnectionException) {
+                    var dialog = new Window { Title = "跨网连接失败", Width = 440, SizeToContent = SizeToContent.Height,
+                        CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+                    var close = new Button { Content = "关闭", IsDefault = true, IsCancel = true };
+                    close.Click += (_, _) => dialog.Close();
+                    dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 14, Children = {
+                        new TextBlock { Text = error.Message, TextWrapping = TextWrapping.Wrap }, close
+                    }};
+                    await dialog.ShowDialog(this);
+                }
+            }
+        }
         finally { busy = false; if (!closed) UpdateControls(); }
     }
     private HostProfile SelectedHost() => hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count

@@ -37,6 +37,8 @@ internal static class DirectInviteHost
                     {
                         using var request = invite.Post("host", owner, 2);
                         request.Headers.TryAddWithoutValidation("Prefer", "wait=2");
+                        if (allowDeviceAccess is not null)
+                            request.Headers.TryAddWithoutValidation("X-PiuLink-Public-Direct", allowDeviceAccess() ? "enabled" : "disabled");
                         request.Content = JsonContent.Create(new {hostId = invite.HostId, cert});
                         using var response = await HostInvite.DirectoryClient.SendAsync(request,token);
                         registrationChanged?.Invoke(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent);

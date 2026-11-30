@@ -41,8 +41,9 @@ type punchState struct {
 	hosts map[string]hostPoll
 }
 type hostPoll struct {
-	cert  string
-	until time.Time
+	cert         string
+	until        time.Time
+	publicDirect string
 }
 
 var punches = punchState{calls: map[string]*call{}, hosts: map[string]hostPoll{}}
@@ -112,7 +113,11 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		s.Lock()
 		defer s.Unlock()
 		s.prune(now)
-		s.hosts[room] = hostPoll{req.Cert, now.Add(15 * time.Second)}
+		status := r.Header.Get("X-PiuLink-Public-Direct")
+		if status != "enabled" && status != "disabled" {
+			status = ""
+		}
+		s.hosts[room] = hostPoll{cert: req.Cert, until: now.Add(15 * time.Second), publicDirect: status}
 		// Receiving the Host's authenticated ICE description acknowledges the offer.
 		// A lost poll reply must not consume it. New offers take precedence over retries.
 		var next *call
@@ -138,7 +143,11 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 			w.WriteHeader(404)
 			return
 		}
-		sendJSON(w, map[string]string{"cert": h.cert})
+		reply := map[string]string{"cert": h.cert}
+		if h.publicDirect != "" {
+			reply["publicDirect"] = h.publicDirect
+		}
+		sendJSON(w, reply)
 	case prefix + "v2/open":
 		if !d.online(key) {
 			w.WriteHeader(404)
