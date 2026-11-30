@@ -362,6 +362,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "串流键盘支持多条按键映射",
+    tag: "windows-0.2.200",
+    date: "2026-11-30",
+    changes: [
+      "Windows、Android、iPhone、iPad 和鸿蒙客户端新增映射列表，可以搜索键位，逐条新增、编辑和删除。",
+      "配置保存在当前客户端，重新连接串流后生效。",
+    ],
+  },
+  {
     title: "检查更新优先使用官网",
     tag: "windows-0.2.199",
     date: "2026-11-30",
