@@ -24,3 +24,28 @@ All stop trials began with the original paired M367FC displaying the Windows des
 The temporary application catalog and the baseline stereo format were restored after the tests. An additional test used the installed Windows receiver with its original pairing on an isolated loopback port. During a live 7.1 stream the recovery helper refused to take the active route. After the test worker was killed, the same helper restored the original roles and device format without starting a new listener. All eight channel markers arrived in the recorded receiver PCM. A separate Windows-client attempt through the installed Host’s normal device-access workflow reached the one-time owner approval prompt and timed out without approval. The tablet trials exercised the installed service directly. After restarting that service, two further connections from the original tablet card rendered the desktop in 1.072 s and 1.070 s and both disconnected to zero streams and zero running applications.
 
 A service stop/start was measured here. A Windows shutdown, restart of the entire computer, and a switch between two signed-in console users require separate acceptance.
+
+## RTSP stop and pending negotiation
+
+Host shutdown closes the base RTSP listener, signals any active media and
+application workers, and waits for both before retiring their state. The
+negotiation worker checks the stop signal between socket waits and closes a
+partial request without a protocol rejection when shutdown is in progress.
+Header and payload still share one overall read deadline. The worker
+releases its listener copy before starting media playback.
+
+RustAnything matched eight state fixtures extracted from the pinned
+`stop` and `clear(true)` methods, including repeated stop. Real TCP tests
+verified closure with both a partial header and a partial payload, and
+acceptance of a valid record split across cancellation checks.
+
+An isolated Windows Release Host accepted a launch from the original paired
+Windows identity, then closed a stalled negotiation and its listener after
+an authenticated restart request. Two further launches with the same
+pairing played HEVC at over 60 FPS. Stopping each Host while it was playing
+restored the original audio roles and virtual device format. The trial
+with a configured application also finished its undo command before the
+worker exited. The three process exits took 1.061, 1.559 and 1.117 seconds
+from their respective authenticated requests. These trials exercised the
+Host shutdown path on loopback. The installed SCM trials above cover
+service-supervisor behavior.

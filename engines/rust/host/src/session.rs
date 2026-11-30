@@ -35,7 +35,6 @@ struct Active {
 pub struct Sessions {
     registry: Arc<Mutex<Registry>>,
     diagnostics: Arc<Diagnostics>,
-    rtsp: TcpListener,
     base: u16,
     audio_sinks: Option<AudioSinks>,
     fec_percentage: u32,
@@ -53,6 +52,7 @@ impl Launch {
 #[derive(Default)]
 struct Registry {
     stopping: bool,
+    rtsp: Option<TcpListener>,
     active: Option<Active>,
     application: Option<Arc<ApplicationSession>>,
     local_playback: bool,
@@ -174,10 +174,13 @@ impl Sessions {
         input: crate::input::Settings,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
+        let rtsp = bind.tcp(base.checked_add(21).context("invalid RTSP port")?)?;
         Ok(Self {
-            registry: Arc::new(Mutex::default()),
+            registry: Arc::new(Mutex::new(Registry {
+                rtsp: Some(rtsp),
+                ..Registry::default()
+            })),
             diagnostics: Arc::new(diagnostics),
-            rtsp: bind.tcp(base.checked_add(21).context("invalid RTSP port")?)?,
             base,
             audio_sinks,
             fec_percentage,
@@ -291,7 +294,11 @@ impl Sessions {
             !registry.used_keys.contains(&fingerprint),
             "session requires a fresh key"
         );
-        let listener = self.rtsp.try_clone()?;
+        let listener = registry
+            .rtsp
+            .as_ref()
+            .context("RTSP listener closed")?
+            .try_clone()?;
         let port = listener.local_addr()?.port();
         let mut transport = Transport::new(local, Some(self.base), encoder)?;
         transport.fec_percentage = self.fec_percentage;
@@ -381,6 +388,7 @@ impl Sessions {
                 })();
                 if let Err(e) = started {
                     diagnostics.record(Event::SessionFailed);
+                    drop(listener);
                     drop(transport);
                     drop(display_mode);
                     finish_active_session(&worker_registry, &worker_done);
@@ -420,7 +428,7 @@ impl Sessions {
         Ok(Some(Launch(pending)))
     }
     pub fn shutdown(&self) {
-        let (media, application) = {
+        let (listener, media, application) = {
             let mut registry = self.registry.lock().unwrap();
             registry.stopping = true;
             let media = registry.active.as_ref().map(|s| {
@@ -431,13 +439,19 @@ impl Sessions {
                 a.stop.store(true, Ordering::Release);
                 a.clone()
             });
-            (media, app)
+            (registry.rtsp.take(), media, app)
         };
+        drop(listener);
         while media.as_ref().is_some_and(|s| !s.load(Ordering::Acquire))
             || application.as_ref().is_some_and(|a| !a.done.load(Ordering::Acquire))
         {
             thread::sleep(Duration::from_millis(20));
         }
+        let retired = {
+            let mut registry = self.registry.lock().unwrap();
+            (registry.active.take(), registry.application.take())
+        };
+        drop(retired);
     }
 
     pub fn begin_restart(&self) -> bool {
@@ -639,8 +653,9 @@ impl Transport {
             }
             socket.set_nonblocking(false)?;
             socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-            let (seq, msg) = match read_request_with_timeout(&mut socket, key, read_timeout) {
+            let (seq, msg) = match read_request_with_timeout(&mut socket, key, read_timeout, stop) {
                 Ok(request) => request,
+                Err(_) if stop.load(Ordering::Acquire) => break,
                 Err(e) => {
                     reject_request(&mut socket, key, &mut outgoing, e);
                     // The pinned Sunshine server closes this TCP connection after
@@ -650,6 +665,9 @@ impl Transport {
                     continue;
                 }
             };
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             if seq <= incoming {
                 continue;
             }
@@ -750,6 +768,7 @@ impl Transport {
             socket.write_all(&record)?;
             drop(socket);
             if play {
+                drop(listener);
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
@@ -848,23 +867,24 @@ fn send_bad_request(socket: &mut TcpStream, key: &[u8; 16], outgoing: &mut u32) 
 
 #[cfg(test)]
 fn read_request(socket: &mut TcpStream, key: &[u8; 16]) -> Result<(u32, String)> {
-    read_request_with_timeout(socket, key, Duration::from_secs(2))
+    read_request_with_timeout(socket, key, Duration::from_secs(2), &AtomicBool::new(false))
 }
 
 fn read_request_with_timeout(
     socket: &mut TcpStream,
     key: &[u8; 16],
     timeout: Duration,
+    stop: &AtomicBool,
 ) -> Result<(u32, String)> {
     let deadline = Instant::now() + timeout;
     let mut header = [0; rtsp_record::HEADER];
-    read_exact_before(socket, &mut header, deadline)?;
+    read_exact_before(socket, &mut header, deadline, stop)?;
     let length = u32::from_be_bytes(header[..4].try_into()?) ^ (1 << 31);
     ensure!((1..=MAX_RTSP_PAYLOAD_SIZE).contains(&length), "invalid RTSP record size");
     let seq = u32::from_be_bytes(header[4..8].try_into()?);
     let mut record = header.to_vec();
     record.resize(rtsp_record::HEADER + length as usize, 0);
-    read_exact_before(socket, &mut record[rtsp_record::HEADER..], deadline)?;
+    read_exact_before(socket, &mut record[rtsp_record::HEADER..], deadline, stop)?;
     ensure!(
         rtsp_record::open(key, false, &mut record),
         "RTSP authentication failed"
@@ -874,21 +894,36 @@ fn read_request_with_timeout(
     Ok((seq, msg))
 }
 
-fn read_exact_before(socket: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> std::io::Result<()> {
+fn read_exact_before(
+    socket: &mut TcpStream,
+    buffer: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+
     let mut received = 0;
     while received < buffer.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(ErrorKind::Interrupted.into());
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
+                ErrorKind::TimedOut,
                 "RTSP record read deadline expired",
             ));
         }
-        socket.set_read_timeout(Some(remaining))?;
+        // Allow shutdown to interrupt an incomplete record while preserving
+        // the same overall deadline across the header and payload.
+        socket.set_read_timeout(Some(remaining.min(Duration::from_millis(50))))?;
         match socket.read(&mut buffer[received..]) {
-            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
             Ok(size) => received += size,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if matches!(
+                error.kind(),
+                ErrorKind::Interrupted | ErrorKind::TimedOut | ErrorKind::WouldBlock
+            ) => continue,
             Err(error) => return Err(error),
         }
     }
@@ -921,10 +956,10 @@ mod tests {
         Sessions {
             registry: Arc::new(Mutex::new(Registry {
                 active: Some(active),
+                rtsp: Some(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()),
                 ..Registry::default()
             })),
             diagnostics: Arc::new(Diagnostics::default()),
-            rtsp: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
             base: 0,
             audio_sinks: None,
             fec_percentage: crate::stream_budget::DEFAULT_FEC_PERCENT,
@@ -969,6 +1004,88 @@ mod tests {
         ));
         assert_eq!(sessions.status(), (Some(1), false));
         assert!(sessions.registry.lock().unwrap().active.is_some());
+    }
+
+    #[test]
+    fn shutdown_closes_rtsp_listener_and_cancels_incomplete_reads() {
+        for complete_header in [false, true] {
+            let done = Arc::new(AtomicBool::new(false));
+            let active = active_session(vec![1, 2, 3], done.clone());
+            let stop = active.stop.clone();
+            let playing = active.playing.clone();
+            let encoder = active.encoder;
+            let sessions = test_sessions(active);
+            let listener = sessions.registry.lock().unwrap()
+                .rtsp.as_ref().unwrap().try_clone().unwrap();
+            let addr = listener.local_addr().unwrap();
+            let registry = Arc::downgrade(&sessions.registry);
+            let transport = Transport::new(loopback(), None, encoder).unwrap();
+            let key = [0x37; 16];
+            let worker = thread::spawn(move || {
+                let result = transport.run(
+                    listener,
+                    loopback(),
+                    &key,
+                    0,
+                    &stop,
+                    &playing,
+                    &Diagnostics::default(),
+                );
+                finish_active_session(&registry, &done);
+                result
+            });
+
+            let options = exchange_request(loopback(), addr.port(), &key, 1, "OPTIONS", "/", "")
+                .unwrap();
+            assert!(options.starts_with("RTSP/1.0 200"));
+            let mut socket = TcpStream::connect(addr).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut record = vec![0; rtsp_record::HEADER];
+            record.extend_from_slice(b"OPTIONS / RTSP/1.0\r\nCSeq: 2\r\n\r\n");
+            assert!(rtsp_record::seal(&key, false, 2, &mut record));
+            let sent = if complete_header { rtsp_record::HEADER + 1 } else { 8 };
+            socket.write_all(&record[..sent]).unwrap();
+            thread::sleep(Duration::from_millis(120));
+
+            let started = Instant::now();
+            sessions.shutdown();
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(worker.join().unwrap().is_ok());
+            let mut reply = Vec::new();
+            match socket.read_to_end(&mut reply) {
+                Ok(_) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+                Err(error) => panic!("expected RTSP socket closure: {error}"),
+            }
+            assert!(reply.is_empty());
+            assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_err());
+            assert_eq!(sessions.status(), (None, false));
+            sessions.shutdown();
+        }
+    }
+
+    #[test]
+    fn rtsp_record_can_span_multiple_cancellation_checks() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            read_request(&mut tcp, &[0x5a; 16]).unwrap()
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut record = vec![0; rtsp_record::HEADER];
+        record.extend_from_slice(b"OPTIONS / RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+        assert!(rtsp_record::seal(&[0x5a; 16], false, 1, &mut record));
+        let (header, body) = record.split_at(rtsp_record::HEADER);
+        client.write_all(&header[..8]).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        client.write_all(&header[8..]).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        client.write_all(body).unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            (1, "OPTIONS / RTSP/1.0\r\nCSeq: 1\r\n\r\n".into())
+        );
     }
 
     fn loopback() -> HostAddress {
@@ -1043,7 +1160,9 @@ mod tests {
             socket.set_read_timeout(Some(timeout)).unwrap();
             socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
             let mut outgoing = 0;
-            assert!(read_request_with_timeout(&mut socket, &server_key, timeout).is_err());
+            assert!(read_request_with_timeout(
+                &mut socket, &server_key, timeout, &AtomicBool::new(false)
+            ).is_err());
             send_bad_request(&mut socket, &server_key, &mut outgoing).unwrap();
             outgoing
         });
@@ -1127,7 +1246,8 @@ mod tests {
             assert!(read_request_with_timeout(
                 &mut socket,
                 &server_key,
-                Duration::from_millis(200)
+                Duration::from_millis(200),
+                &AtomicBool::new(false),
             )
             .is_err());
             assert!(started.elapsed() < Duration::from_secs(1));
