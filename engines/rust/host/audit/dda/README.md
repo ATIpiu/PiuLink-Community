@@ -81,3 +81,11 @@ Duplication. Terminating the isolated WGC capture worker during the stream
 caused the Host to replace it. The same client session returned to 59.94 FPS
 and decoded both stereo channels. This exercises the worker failure path.
 Physical DXGI topology changes and cross-GPU recovery remain open.
+
+The Rust waitable timer preserves the original five-second wait limit. Past
+deadlines and longer waits return immediately. A remaining duration of exactly
+five seconds is allowed. RustAnything compared the extracted Sunshine timer
+function for seven boundary inputs, including the 100 ns timer resolution.
+The Windows timer tests verified both an immediate over-limit return and a
+short actual wait. With this build the paired receiver .44 rendered WGC
+HEVC 720p60 at 60.1 FPS, decoded both stereo markers and returned to idle.
