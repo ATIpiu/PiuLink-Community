@@ -10,6 +10,8 @@ use windows::Win32::Graphics::{
 
 #[path = "../../src/dxgi_sdr/wgc.rs"]
 mod wgc;
+#[path = "../../src/dxgi_sdr/scheduling.rs"]
+mod scheduling;
 #[path = "../../src/windows_timer.rs"]
 mod windows_timer;
 

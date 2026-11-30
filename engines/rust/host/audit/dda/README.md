@@ -63,3 +63,21 @@ three rendered at 60.1 FPS and decoded both stereo markers. A configured name wi
 adapter produced no video and the Host returned to idle. Both monitors were on one RTX 5090 D.
 Physical capture across separate GPUs, an actual asleep display, and the original duplication
 preflight fallback sequence remain open.
+
+## GPU scheduling and capture recovery
+
+The Rust WGC and Desktop Duplication workers read HAGS status from the selected
+adapter and request D3DKMT process priority, DXGI GPU thread priority and a
+one-frame DXGI queue. On NVIDIA, enabled HAGS uses high priority by default.
+With unknown HAGS status Rust always uses high priority. Administrators can use
+`nvenc_realtime_hags` to restore realtime priority when HAGS is confirmed enabled.
+RustAnything matched 24 known-state scheduling and DXGI factory freshness
+traces and separately checked the intentional unknown-state behavior.
+
+Direct probes on the RTX 5090 D observed enabled HAGS, a successful high-priority
+request and a one-frame latency setting for both capture paths. Paired Windows
+loopback rendered HEVC 720p60 at 60.0 FPS with WGC and 60.1 FPS with Desktop
+Duplication. Terminating the isolated WGC capture worker during the stream
+caused the Host to replace it. The same client session returned to 59.94 FPS
+and decoded both stereo channels. This exercises the worker failure path.
+Physical DXGI topology changes and cross-GPU recovery remain open.

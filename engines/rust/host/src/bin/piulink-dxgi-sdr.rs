@@ -21,6 +21,8 @@ mod gdi;
 mod gpu;
 #[path = "../dxgi_sdr/nvenc.rs"]
 mod nvenc;
+#[path = "../dxgi_sdr/scheduling.rs"]
+mod scheduling;
 #[path = "../dxgi_sdr/wgc.rs"]
 mod wgc;
 #[path = "../windows_timer.rs"]
@@ -107,7 +109,7 @@ fn run() -> Result<()> {
         "unsupported capture parameters"
     );
     let _apartment = wgc.then(wgc::Apartment::initialize).transpose()?;
-    let capture_topology::CaptureOutput { adapter, output, desc, .. } =
+    let capture_topology::CaptureOutput { factory, adapter, output, desc, .. } =
         capture_topology::open_checked(index, monitor.parse()?)?;
     let _display_awake = display_power::DisplayAwake::acquire();
     let scale = if scrgb && !pq {
@@ -140,6 +142,7 @@ fn run() -> Result<()> {
     let timer = windows_timer::Timer::open().context("creating capture deadline timer")?;
     let mut due = Instant::now();
     loop {
+        capture_topology::ensure_current(&factory)?;
         converter.read(&mut out)?;
         out.flush()?;
         due += period;

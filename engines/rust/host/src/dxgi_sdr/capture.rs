@@ -103,6 +103,7 @@ impl Desktop {
             )?;
         }
         let device = device.context("missing Desktop Duplication D3D11 device")?;
+        super::scheduling::tune(adapter, &device);
         let context = unsafe { device.GetImmediateContext()? };
         let unknown: IUnknown = device.cast()?;
         let format = if scrgb {

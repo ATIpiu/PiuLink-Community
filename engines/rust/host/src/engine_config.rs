@@ -253,6 +253,7 @@ pub struct VideoSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncoderOptions {
     pub nvenc: NvencOptions,
+    pub nvenc_realtime_hags: bool,
     pub amf_quality: Option<&'static str>,
     pub amf_usage: Option<&'static str>,
     pub amf_rate: Option<&'static str>,
@@ -290,6 +291,12 @@ impl EncoderOptions {
         };
         Self {
             nvenc: NvencOptions::read(config),
+            nvenc_realtime_hags: option(config, "nvenc_realtime_hags").is_some_and(|value| {
+                matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "enable" | "enabled" | "on"
+                )
+            }),
             amf_quality: named_option(config, "amd_quality", &["balanced", "quality", "speed"]),
             amf_usage: named_option(
                 config,

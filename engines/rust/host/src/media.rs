@@ -289,6 +289,7 @@ impl DesktopSource {
                 .creation_flags(0x08000000)
                 .env("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" })
                 .env("PIULINK_CAPTURE_WAKE", if wake_idle_desktop { "1" } else { "0" })
+                .env("PIULINK_NVENC_REALTIME_HAGS", if mode.encoder_options.nvenc_realtime_hags { "1" } else { "0" })
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -644,7 +645,8 @@ impl Capture {
                 ])
                 .stdin(Stdio::piped())
                 .env("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" })
-                .env("PIULINK_CAPTURE_WAKE", if wake_idle_desktop { "1" } else { "0" });
+                .env("PIULINK_CAPTURE_WAKE", if wake_idle_desktop { "1" } else { "0" })
+                .env("PIULINK_NVENC_REALTIME_HAGS", if m.encoder_options.nvenc_realtime_hags { "1" } else { "0" });
             if m.main10 {
                 command.arg("--main10");
             }

@@ -5,6 +5,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 pub(crate) struct CaptureOutput {
+    pub(crate) factory: IDXGIFactory1,
     pub(crate) adapter: IDXGIAdapter1,
     pub(crate) output: IDXGIOutput,
     pub(crate) desc: DXGI_OUTPUT_DESC,
@@ -46,6 +47,7 @@ pub(crate) fn enumerate() -> Result<Vec<CaptureOutput>> {
             };
             if desc.AttachedToDesktop.as_bool() && !desc.Monitor.0.is_null() {
                 outputs.push(CaptureOutput {
+                    factory: factory.clone(),
                     adapter: adapter.clone(),
                     output,
                     desc,
@@ -69,6 +71,14 @@ pub(crate) fn open_checked(index: u32, monitor: usize) -> Result<CaptureOutput> 
         "capture output was replaced"
     );
     Ok(output)
+}
+
+pub(crate) fn ensure_current(factory: &IDXGIFactory1) -> Result<()> {
+    ensure!(
+        unsafe { factory.IsCurrent().as_bool() },
+        "capture topology changed (DXGI factory is stale)"
+    );
+    Ok(())
 }
 
 pub(crate) fn matches(

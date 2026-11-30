@@ -178,7 +178,7 @@ pub fn stream(args: &[String]) -> Result<()> {
     let _apartment = matches!(source.as_str(), "wgc" | "wgc-pq")
         .then(wgc::Apartment::initialize)
         .transpose()?;
-    let crate::capture_topology::CaptureOutput { adapter, output, desc, .. } =
+    let crate::capture_topology::CaptureOutput { factory, adapter, output, desc, .. } =
         crate::capture_topology::open_checked(index, monitor)?;
     let _display_awake = crate::display_power::DisplayAwake::acquire();
     let inverse_rotation = (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32;
@@ -274,6 +274,7 @@ pub fn stream(args: &[String]) -> Result<()> {
     let timer = super::windows_timer::Timer::open().context("creating native encode deadline timer")?;
     let mut due = Instant::now();
     loop {
+        crate::capture_topology::ensure_current(&factory)?;
         let mut idr = frame == 1;
         let mut recovered = false;
         for cmd in commands.try_iter() {

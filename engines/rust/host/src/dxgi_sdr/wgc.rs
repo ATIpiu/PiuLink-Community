@@ -113,6 +113,7 @@ impl Capture {
             )?;
         }
         let device = device.context("missing WGC D3D11 device")?;
+        super::scheduling::tune(adapter, &device);
         let lock: ID3D11Multithread = device.cast()?;
         unsafe {
             let _ = lock.SetMultithreadProtected(true);
