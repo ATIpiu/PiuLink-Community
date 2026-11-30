@@ -26,6 +26,7 @@
 | D3D11 NVENC 原地调码率与驱动拒绝后的恢复 | 24/24，原 C++ 请求与本机真实 NVENC 驱动对照 | [native-nvenc](native-nvenc/README.md) |
 | 会话内视频码率与内容自适应请求、拒绝 | 46/46，与原 .21 修改版控制回调比对 | [bitrate](bitrate/README.md) |
 | HDR 桌面到 SDR 的亮度与色度着色器 | 64/64，完整 NV12 帧共 397,440 字节一致 | [desktop-sdr](desktop-sdr/README.md) |
+| HDR 与 4:4:4 桌面色度 | 4:4:4 的 8 位 SDR、10 位 SDR 和 10 位 HDR 各 64 项一致。Windows 已配对客户端实播 H.264 和 HEVC，HEVC HDR 支持切屏与采集进程恢复。 | [desktop-sdr](desktop-sdr/README.md) |
 | H.264 客户端参考帧限制 | 2/2，原 NVENC 配置与真实 Rust Host 输出的序列头一致 | [announce](announce/README.md) |
 | 会话内查询和更改编码分辨率、帧率 | 15/15 项请求结果及操作后的有效编码规格一致，另测编码器失败后保留原画面 | [live-capture](live-capture/README.md) |
 | Windows 会话内切换物理采集屏 | 12 项原实现响应回放；另测失败后的画面和指针位置 | [live-capture](live-capture/README.md) |
@@ -82,7 +83,7 @@ Windows 本机升级至开发套件 0.2.185.14（Host 0.2.193）后保留了七�
 | 功能 | 对应源码 | Rust 独立 Host 现状 |
 | --- | --- | --- |
 | 应用目录、进程生命周期和恢复会话 | `process.cpp`、`nvhttp.cpp` | 可从现有配置读取应用、封面及原始 ID。桌面型条目和带外部进程的条目已验证。应用级准备命令失败可回滚，传输中断后可恢复同一应用。支持全局准备命令及按应用跳过，已验证全局和应用级命令的执行、失败与撤销。UWP 和真实 Steam 行为待验证。 |
-| HEVC、AV1、HDR、色度格式 | `video.cpp`、`video_colorspace.cpp`、Windows 着色器 | 候选 Host 已通过 Windows 客户端 AVC、HEVC、AV1 SDR 实播。0.2.185.3 使用 AVC。HDR、4:4:4 及不同显示设备仍需验证。 |
+| HEVC、AV1、HDR、色度格式 | `video.cpp`、`video_colorspace.cpp`、Windows 着色器 | Windows 客户端已实播 AVC、HEVC、AV1 SDR，HEVC、AV1 10 位 HDR，以及 AVC 8 位、HEVC 8 位和 HEVC 10 位 HDR 4:4:4。本机 NVENC 驱动拒绝 AV1 4:4:4，其他显卡和编码后端仍需验证。 |
 | 音频布局 | `audio.cpp`、`platform/windows/audio.cpp` | 支持 2、6、8 声道、普通及高音质和自定义映射。已测 RTSP、WASAPI 与 Opus 多流。已验证全局音频开关、默认输出切换及切回，已验证物理与虚拟端点选择策略及逐声道传输，物理环绕扬声器仍待核对。 |
 | 输入回传 | `input.cpp`、`platform/windows/input.cpp` | 已有键盘、鼠标、滚轮和文字输入处理。绝对鼠标已验证副屏定位、黑边和不同 DPI。原生触摸、笔、控制器及反馈仍需对应实现和设备验证。 |
 | 运行中调整 | `stream.cpp`、`video.cpp`、`live_capture.h` 及 PiuLink 补丁 | Windows 活跃会话可切换物理采集屏，并从新编码器发送关键帧。可在原会话内调整编码分辨率和帧率。原配对 Windows 接收端已验证 NVENC 会话内修改码率、按画面内容调整与故障恢复。 |

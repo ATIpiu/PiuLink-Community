@@ -15,7 +15,13 @@ for arg in ("source", "ffmpeg-include", "candidate", "rust-anything", "output"):
     p.add_argument("--" + arg, type=Path, required=True)
 p.add_argument("--hdr", action="store_true", help="Compare P010 against the original PQ shaders")
 p.add_argument("--ffmpeg", type=Path, help="Also decode HDR samples captured through NVENC")
+p.add_argument("--chroma444", type=int, choices=(8, 10), help="Check packed AYUV or stacked 10-bit 4:4:4")
 a = p.parse_args()
+if a.hdr and a.chroma444 == 8:
+    p.error("8-bit 4:4:4 cannot carry HDR")
+mode = ("pq444" if a.hdr else "444-10") if a.chroma444 == 10 else (
+    "444" if a.chroma444 == 8 else "pq" if a.hdr else ""
+)
 a.output.mkdir(parents=True, exist_ok=True)
 work = Path(tempfile.mkdtemp(prefix="desktop-sdr-", dir=a.output)).resolve()
 audit = Path(__file__).resolve().parent
@@ -29,14 +35,20 @@ def expand(name):
     return re.sub(r'^\s*#include\s+"([^"]+)"', lambda m: expand(m[1]), text, flags=re.M)
 
 
-for prefix in (
-    "convert_yuv420_planar_y",
-    "convert_yuv420_packed_uv_type0",
-    "convert_yuv420_packed_uv_type0s",
-):
-    for suffix in ("_vs.hlsl", "_ps_perceptual_quantizer.hlsl" if a.hdr else "_ps_linear.hlsl"):
-        name = prefix + suffix
-        (work / "shaders" / name).write_text(expand(name))
+ps = "_ps_perceptual_quantizer.hlsl" if a.hdr else "_ps_linear.hlsl"
+if a.chroma444:
+    prefix = "convert_yuv444_planar" if a.chroma444 == 10 else "convert_yuv444_packed"
+    pixel = prefix + ("_ayuv" if a.chroma444 == 8 else "")
+    shader_files = [prefix + "_vs.hlsl", pixel + ps]
+else:
+    shader_files = [
+        prefix + suffix
+        for prefix in ("convert_yuv420_planar_y", "convert_yuv420_packed_uv_type0",
+                       "convert_yuv420_packed_uv_type0s")
+        for suffix in ("_vs.hlsl", ps)
+    ]
+for name in shader_files:
+    (work / "shaders" / name).write_text(expand(name))
 for name in ("video_colorspace.h", "video_colorspace.cpp"):
     shutil.copyfile(source / "src" / name, work / name)
 (work / "video.h").write_text(
@@ -123,7 +135,7 @@ for pattern in ("patches", "edges"):
                     args=[
                         str(work / (pattern + ".rgba16f")),
                         *map(str, (width, height, w, h, csc, white, rotation)),
-                        *(["pq"] if a.hdr else []),
+                        *([mode] if mode else []),
                     ],
                 )
             )
@@ -136,7 +148,7 @@ run(
     ".",
     "--no-traps",
     "--name",
-    "desktop-hdr" if a.hdr else "desktop-sdr",
+    "desktop-" + (mode or "sdr"),
     "--inputs",
     "inputs.jsonl",
     "--",
@@ -165,7 +177,7 @@ if proc.returncode or result["passed"] != len(cases):
     # The original writes R16_UNORM and the encoder reads its upper ten bits.
     # Rust rounds once to P010. Only a stdout hash difference is eligible
     # for a per-sample comparison; crashes and stderr changes are failures.
-    if not a.hdr or not result["failures"] or any(
+    if not (a.hdr or a.chroma444) or not result["failures"] or any(
         p["field"] != "stdout" for f in result["failures"] for p in f["problems"]
     ):
         raise SystemExit(1)
@@ -178,7 +190,7 @@ if a.hdr:
                               for y in range(height) for x in range(width)))
     for full in (0, 1):
         output = work / f"ramp-{full}.p010"
-        run(work / "candidate.exe", path, "64", "48", "64", "48", str(full), "1", "0", "pq",
+        run(work / "candidate.exe", path, "64", "48", "64", "48", str(full), "1", "0", mode,
             env=dict(os.environ, PIULINK_REPLAY_PIXELS=str(output)), capture_output=True)
         frame = output.read_bytes()
         codes = [struct.unpack_from("<H", frame, 2 * (8 * i + 4))[0] >> 6 for i in range(len(levels))]
@@ -197,15 +209,17 @@ if a.hdr:
         patch = w // len(levels)
         path.write_bytes(b"".join(struct.pack("<4e", *([levels[x // patch]] * 3), 1)
                                   for y in range(h) for x in range(w)))
-        for codec, format_name in ((1, "hevc"), (2, "obu")):
+        formats = ((1, "hevc"),) if a.chroma444 else ((1, "hevc"), (2, "obu"))
+        for codec, format_name in formats:
             bitstream = work / f"ramp.{format_name}"
-            run(work / "candidate.exe", path, str(w), str(h), str(w), str(h), "1", "1", "0", "pq",
+            run(work / "candidate.exe", path, str(w), str(h), str(w), str(h), "1", "1", "0", mode,
                 env=dict(os.environ, PIULINK_AUDIT_NV12="1", PIULINK_AUDIT_BITSTREAM=str(bitstream),
                          PIULINK_AUDIT_CODEC=str(codec)), capture_output=True)
             decoded = run(a.ffmpeg.resolve(), "-v", "error", "-xerror", "-f", format_name,
-                          "-i", bitstream, "-frames:v", "1", "-pix_fmt", "yuv420p10le",
+                          "-i", bitstream, "-frames:v", "1", "-pix_fmt",
+                          "yuv444p10le" if a.chroma444 else "yuv420p10le",
                           "-f", "rawvideo", "pipe:1", capture_output=True).stdout
-            if len(decoded) != w * h * 3:
+            if len(decoded) != w * h * (6 if a.chroma444 else 3):
                 raise RuntimeError(f"{format_name}: incomplete decoded 10-bit frame")
             samples = [struct.unpack_from("<H", decoded, 2 * (h // 2 * w + patch * i + patch // 2))[0]
                        for i in range(len(levels))]
@@ -213,12 +227,51 @@ if a.hdr:
                 raise RuntimeError(f"{format_name}: HDR grayscale changed: {samples}, reference {codes}")
             print(f"NVENC {format_name} decoded 10-bit luma={samples}")
 
+if a.chroma444 and a.ffmpeg:
+    w, h = 320, 240
+    source_pixels = work / "chroma-edges.rgba16f"
+    source_pixels.write_bytes(
+        (struct.pack("<4e", 1.0, 0.02, 0.5, 1) + struct.pack("<4e", 0.01, 0.9, 0.08, 1))
+        * (w * h // 2)
+    )
+    codecs = ((0, "h264"), (1, "hevc")) if a.chroma444 == 8 else ((1, "hevc"),)
+    for codec, format_name in codecs:
+        bitstream = work / f"chroma-edges.{format_name}"
+        raw = work / "chroma-edges.raw"
+        run(work / "candidate.exe", source_pixels, str(w), str(h), str(w), str(h), "2", "1", "0", mode,
+            env=dict(os.environ, PIULINK_AUDIT_BITSTREAM=str(bitstream), PIULINK_AUDIT_CODEC=str(codec),
+                     PIULINK_REPLAY_PIXELS=str(raw)), capture_output=True)
+        sixteen = a.chroma444 == 10
+        decoded = run(a.ffmpeg.resolve(), "-v", "error", "-xerror", "-f", format_name,
+                      "-i", bitstream, "-frames:v", "1", "-pix_fmt",
+                      "yuv444p10le" if sixteen else "yuv444p",
+                      "-f", "rawvideo", "pipe:1", capture_output=True).stdout
+        reference = raw.read_bytes()
+        if len(decoded) != w * h * (6 if sixteen else 3):
+            raise RuntimeError(f"{format_name}: incomplete 4:4:4 frame")
+        for channel in (1, 2):
+            for row in (32, 119, 207):
+                at = row * w + 32
+                expected = []
+                actual = []
+                for pixel in range(at, at + 32):
+                    place = channel * w * h + pixel
+                    if sixteen:
+                        expected.append(struct.unpack_from("<H", reference, 2 * place)[0] >> 6)
+                        actual.append(struct.unpack_from("<H", decoded, 2 * place)[0])
+                    else:
+                        expected.append(reference[4 * pixel + 2 - channel])
+                        actual.append(decoded[place])
+                if max(abs(a - e) for a, e in zip(actual, expected)) > 8 * (4 if sixteen else 1):
+                    raise RuntimeError(f"{format_name}: decoded 4:4:4 channel {channel}: {actual}, expected {expected}")
+        print(f"NVENC {format_name} kept one-pixel-wide color changes on both chroma channels")
+
 checked_bytes = 0
 changed_samples = 0
 for case in cases:
     frames = []
     for binary in ("original", "candidate"):
-        output = work / (binary + (".p010" if a.hdr else ".nv12"))
+        output = work / (binary + ".raw")
         output.unlink(missing_ok=True)
         run(
             work / (binary + ".exe"),
@@ -228,9 +281,12 @@ for case in cases:
         )
         frames.append(output.read_bytes())
     w, h = map(int, case["args"][3:5])
-    if any(len(frame) != w * h * 3 // 2 * (2 if a.hdr else 1) for frame in frames):
+    size = w * h * {8: 4, 10: 6}[a.chroma444] if a.chroma444 else w * h * 3 // 2 * (2 if a.hdr else 1)
+    if any(len(frame) != size for frame in frames):
         raise RuntimeError("Incomplete planes: " + case["name"])
     if frames[0] != frames[1]:
+        if a.chroma444:
+            raise RuntimeError("4:4:4 pixel mismatch: " + case["name"])
         if not a.hdr:
             raise RuntimeError("NV12 pixel mismatch: " + case["name"])
         for (old,), (new,) in zip(*(struct.iter_unpack("<H", frame) for frame in frames)):

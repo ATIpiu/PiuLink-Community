@@ -9,6 +9,9 @@ cbuffer Conversion : register(b0) {
     float white_scale;
     uint use_pq;
     uint ten_bit;
+    uint plane_height;
+    uint padding;
+    float4 fit;
 };
 struct Vertex {
     float4 position : SV_Position;
@@ -76,4 +79,27 @@ float2 chroma_downscaled(Vertex v) : SV_Target {
     sum+=desktop.Sample(bilinear,v.lower.xw).rgb;
     sum+=desktop.Sample(bilinear,v.lower.zw).rgb;
     return chroma(sum*0.125);
+}
+
+// Unlike NV12/P010, each 4:4:4 output pixel samples one RGB location.
+// Planar CUDA input stacks three full-size planes; AYUV stores V,U,Y in memory.
+float3 full_chroma(float2 pixel) {
+    float2 uv = (pixel - fit.xy) / fit.zw;
+    if (any(uv < 0) || any(uv >= 1)) return 0;
+    if (rotation==1) uv=float2(1-uv.y,uv.x);
+    else if (rotation==2) uv=1-uv;
+    else if (rotation==3) uv=float2(uv.y,1-uv.x);
+    return encode_rgb(desktop.Sample(bilinear, uv).rgb);
+}
+uint4 ayuv(Vertex v) : SV_Target {
+    float3 rgb = full_chroma(v.position.xy);
+    return uint4(dot(v_coeff.xyz,rgb)+v_coeff.w,
+                 dot(u_coeff.xyz,rgb)+u_coeff.w,
+                 dot(y_coeff.xyz,rgb)+y_coeff.w, 0);
+}
+uint planar444(Vertex v) : SV_Target {
+    uint plane = uint(v.position.y) / plane_height;
+    float3 rgb = full_chroma(float2(v.position.x, v.position.y - plane * plane_height));
+    float4 coeff = plane == 0 ? y_coeff : (plane == 1 ? u_coeff : v_coeff);
+    return uint(min(dot(coeff.xyz,rgb)+coeff.w, 1023.0)) << 6;
 }

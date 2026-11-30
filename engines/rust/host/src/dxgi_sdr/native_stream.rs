@@ -1,7 +1,7 @@
 use super::{
     capture::Desktop,
     colorspace::Colorspace,
-    gpu::Converter,
+    gpu::{surface_format, Converter},
     nvenc::{Encoder, Settings},
     white,
 };
@@ -22,15 +22,24 @@ use windows::Win32::Graphics::{
 // DESCRIBE precedes codec negotiation. Check for a working native RFI path
 // on the default capture adapter; each live encoder checks its own codec caps.
 pub fn probe_invalidation() -> Result<()> {
-    probe(0, false)
+    probe(0, false, false)
 }
 
 pub fn probe_main10(codec: u32) -> Result<()> {
     ensure!(matches!(codec, 1 | 2), "unsupported 10-bit codec");
-    probe(codec, true)
+    probe(codec, true, false)
 }
 
-fn probe(codec: u32, main10: bool) -> Result<()> {
+pub fn probe_444(codec: u32, depth: u32) -> Result<()> {
+    ensure!(
+        (codec <= 2 && depth == 8) || (matches!(codec, 1 | 2) && depth == 10),
+        "unsupported 4:4:4 probe"
+    );
+    probe(codec, depth == 10, true)
+}
+
+fn probe(codec: u32, main10: bool, chroma444: bool) -> Result<()> {
+    let (format, rows) = surface_format(main10, chroma444);
     let mut device = None;
     let mut surface = None;
     unsafe {
@@ -50,14 +59,10 @@ fn probe(codec: u32, main10: bool) -> Result<()> {
             .CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {
                     Width: 320,
-                    Height: 240,
+                    Height: 240 * rows,
                     ArraySize: 1,
                     MipLevels: 1,
-                    Format: if main10 {
-                        DXGI_FORMAT_P010
-                    } else {
-                        DXGI_FORMAT_NV12
-                    },
+                    Format: format,
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
@@ -82,8 +87,8 @@ fn probe(codec: u32, main10: bool) -> Result<()> {
             color: Colorspace::from_client(2, i32::from(main10), main10).codec(),
         },
     )?;
-    if main10 {
-        ensure!(encoder.encode(1, true)?.1, "missing 10-bit probe keyframe");
+    if main10 || chroma444 {
+        ensure!(encoder.encode(1, true)?.1, "missing probe keyframe");
         return Ok(());
     }
     ensure!(
@@ -103,6 +108,12 @@ fn probe(codec: u32, main10: bool) -> Result<()> {
 pub fn stream(args: &[String]) -> Result<()> {
     let adaptive = args.last().is_some_and(|s| s == "--adaptive");
     let args = if adaptive {
+        &args[..args.len() - 1]
+    } else {
+        args
+    };
+    let chroma444 = args.last().is_some_and(|s| s == "--444");
+    let args = if chroma444 {
         &args[..args.len() - 1]
     } else {
         args
@@ -168,19 +179,16 @@ pub fn stream(args: &[String]) -> Result<()> {
     };
     let (first, slice) = desktop.next()?;
     let device = unsafe { first.GetDevice()? };
+    let (format, rows) = surface_format(main10, chroma444);
     let mut surface = None;
     unsafe {
         device.CreateTexture2D(
             &D3D11_TEXTURE2D_DESC {
                 Width: settings.width,
-                Height: settings.height,
+                Height: settings.height * rows,
                 ArraySize: 1,
                 MipLevels: 1,
-                Format: if main10 {
-                    DXGI_FORMAT_P010
-                } else {
-                    DXGI_FORMAT_NV12
-                },
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,

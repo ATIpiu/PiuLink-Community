@@ -16,7 +16,18 @@ struct Constants {
     white: f32,
     pq: u32,
     ten_bit: u32,
-    padding: [u32; 2],
+    plane_height: u32,
+    padding: u32,
+    fit: [f32; 4],
+}
+
+pub fn surface_format(ten_bit: bool, yuv444: bool) -> (DXGI_FORMAT, u32) {
+    match (ten_bit, yuv444) {
+        (false, false) => (DXGI_FORMAT_NV12, 1),
+        (true, false) => (DXGI_FORMAT_P010, 1),
+        (false, true) => (DXGI_FORMAT_AYUV, 1),
+        (true, true) => (DXGI_FORMAT_R16_UINT, 3),
+    }
 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
@@ -148,7 +159,7 @@ pub struct Converter {
     vertex: ID3D11VertexShader,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
-    planes: [Plane; 2],
+    planes: Vec<Plane>,
     input_size: (u32, u32),
     width: usize,
     format: DXGI_FORMAT,
@@ -199,18 +210,16 @@ impl Converter {
                 !color.is_hdr() || desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
                 "HDR conversion requires linear FP16 capture"
             );
+            let mut yuv444 = false;
             if let Some(target) = planar {
                 let mut target_desc = Default::default();
                 target.GetDesc(&mut target_desc);
-                let format = if ten_bit {
-                    DXGI_FORMAT_P010
-                } else {
-                    DXGI_FORMAT_NV12
-                };
+                yuv444 = matches!(target_desc.Format, DXGI_FORMAT_AYUV | DXGI_FORMAT_R16_UINT);
+                let (format, factor) = surface_format(ten_bit, yuv444);
                 ensure!(
                     target_desc.Format == format
                         && target_desc.Width == width
-                        && target_desc.Height == height,
+                        && height.checked_mul(factor) == Some(target_desc.Height),
                     "encoder surface does not match conversion format"
                 );
             }
@@ -243,8 +252,15 @@ impl Converter {
             let data = Constants {
                 pq: color.is_hdr() as u32,
                 ten_bit: ten_bit as u32,
-                padding: [0; 2],
-                colors: color.vectors(true),
+                plane_height: height,
+                padding: 0,
+                fit: [
+                    (width as f32 - fw) * 0.5,
+                    (height as f32 - fh) * 0.5,
+                    fw,
+                    fh,
+                ],
+                colors: color.vectors(!yuv444),
                 offset: [1. / fw, 1. / fh],
                 rotation,
                 white: if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
@@ -318,36 +334,64 @@ impl Converter {
                     planar,
                 )
             };
-            let black = if ten_bit { 4096. / 65535. } else { 16. / 255. };
-            let neutral = if ten_bit {
-                32768. / 65535.
+            let planes = if yuv444 {
+                let (format, rows, shader) = if ten_bit {
+                    (DXGI_FORMAT_R16_UINT, height * 3, s!("planar444"))
+                } else {
+                    (DXGI_FORMAT_R8G8B8A8_UINT, height, s!("ayuv"))
+                };
+                vec![Plane::new(
+                    &device,
+                    &ctx,
+                    D3D11_TEXTURE2D_DESC {
+                        Format: format,
+                        Width: width,
+                        Height: rows,
+                        ..Default::default()
+                    },
+                    shader,
+                    D3D11_VIEWPORT {
+                        Width: width as f32,
+                        Height: rows as f32,
+                        MaxDepth: 1.,
+                        ..Default::default()
+                    },
+                    [0.; 4],
+                    planar,
+                )?]
             } else {
-                128. / 255.
+                let black = if ten_bit { 4096. / 65535. } else { 16. / 255. };
+                let neutral = if ten_bit {
+                    32768. / 65535.
+                } else {
+                    128. / 255.
+                };
+                let y = plane(
+                    1,
+                    if ten_bit {
+                        DXGI_FORMAT_R16_UNORM
+                    } else {
+                        DXGI_FORMAT_R8_UNORM
+                    },
+                    s!("luma"),
+                    [if color.full_range { 0. } else { black }, 0., 0., 0.],
+                )?;
+                let uv = plane(
+                    2,
+                    if ten_bit {
+                        DXGI_FORMAT_R16G16_UNORM
+                    } else {
+                        DXGI_FORMAT_R8G8_UNORM
+                    },
+                    if sw > width || sh > height {
+                        s!("chroma_downscaled")
+                    } else {
+                        s!("chroma_native")
+                    },
+                    [neutral, neutral, 0., 0.],
+                )?;
+                vec![y, uv]
             };
-            let y = plane(
-                1,
-                if ten_bit {
-                    DXGI_FORMAT_R16_UNORM
-                } else {
-                    DXGI_FORMAT_R8_UNORM
-                },
-                s!("luma"),
-                [if color.full_range { 0. } else { black }, 0., 0., 0.],
-            )?;
-            let uv = plane(
-                2,
-                if ten_bit {
-                    DXGI_FORMAT_R16G16_UNORM
-                } else {
-                    DXGI_FORMAT_R8G8_UNORM
-                },
-                if sw > width || sh > height {
-                    s!("chroma_downscaled")
-                } else {
-                    s!("chroma_native")
-                },
-                [neutral, neutral, 0., 0.],
-            )?;
             Ok(Self {
                 ctx,
                 source,
@@ -355,7 +399,7 @@ impl Converter {
                 sampler: sampler.context("creating linear sampler")?,
                 vertex: vertex.context("creating desktop vertex shader")?,
                 constants: constants.context("creating color constants")?,
-                planes: [y, uv],
+                planes,
                 input_size,
                 width: width as usize * if ten_bit { 2 } else { 1 },
                 format: desc.Format,

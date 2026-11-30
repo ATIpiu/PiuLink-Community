@@ -45,17 +45,20 @@ ComPtr<ID3DBlob> shader(const std::string &name, bool vertex) {
 }
 int main(int argc, char **argv) try {
   _setmode(_fileno(stdout), _O_BINARY);
-  const bool hdr = argc == 10 && std::string(argv[9]) == "pq";
-  if (argc != 9 && !hdr)
+  const std::string kind = argc == 10 ? argv[9] : "";
+  const bool hdr = kind == "pq" || kind == "pq444";
+  const bool yuv444 = kind == "444" || kind == "444-10" || kind == "pq444";
+  const bool ten_bit = hdr || kind == "444-10";
+  if (argc != 9 && !hdr && !yuv444)
     return 2;
   UINT sw = std::stoul(argv[2]), sh = std::stoul(argv[3]),
        w = std::stoul(argv[4]), h = std::stoul(argv[5]);
   int rotation = std::stoi(argv[8]);
   video::config_t config{};
   config.encoderCscMode = std::stoi(argv[6]);
-  config.dynamicRange = hdr;
+  config.dynamicRange = ten_bit;
   auto c = video::colorspace_from_client_config(config, hdr);
-  const auto &colors = *video::color_vectors_from_colorspace(c, true);
+  const auto &colors = *video::color_vectors_from_colorspace(c, !yuv444);
   std::ifstream file(argv[1], std::ios::binary);
   std::vector<char> input((std::istreambuf_iterator<char>(file)), {});
   if (input.size() != size_t(sw) * sh * 8)
@@ -115,7 +118,60 @@ int main(int argc, char **argv) try {
   ctx->PSSetConstantBuffers(0, 1, matrix.GetAddressOf());
   ctx->PSSetConstantBuffers(2, 1, level.GetAddressOf());
   std::vector<unsigned char> pixels;
-  for (int plane = 0; plane < 2; ++plane) {
+  if (yuv444) {
+    auto v = shader(ten_bit ? "convert_yuv444_planar_vs" : "convert_yuv444_packed_vs", true);
+    const std::string prefix = ten_bit ? "convert_yuv444_planar" : "convert_yuv444_packed_ayuv";
+    auto p = shader(prefix + (hdr ? "_ps_perceptual_quantizer" : "_ps_linear"), false);
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    check(dev->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &vs));
+    check(dev->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &ps));
+    ctx->VSSetShader(vs.Get(), nullptr, 0);
+    ctx->VSSetConstantBuffers(3, 1, matrix.GetAddressOf());
+    ctx->PSSetShader(ps.Get(), nullptr, 0);
+    const UINT planes = ten_bit ? 3 : 1;
+    const auto fmt = ten_bit ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R8G8B8A8_UINT;
+    auto target = texture(w, h * planes, fmt, D3D11_BIND_RENDER_TARGET);
+    auto readback = texture(w, h * planes, fmt, 0);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    check(dev->CreateRenderTargetView(target.Get(), nullptr, &rtv));
+    ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    std::array<uint16_t, 4> zero{};
+    D3D11_SUBRESOURCE_DATA initial_black{zero.data(), 8, 0};
+    auto black = texture(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                         D3D11_BIND_SHADER_RESOURCE, &initial_black);
+    ComPtr<ID3D11ShaderResourceView> black_view;
+    check(dev->CreateShaderResourceView(black.Get(), nullptr, &black_view));
+    std::array<D3D11_VIEWPORT, 3> full{}, fitted{};
+    for (UINT i = 0; i < planes; ++i) {
+      full[i] = {0, float(i*h), float(w), float(h), 0, 1};
+      fitted[i] = {(w-fw)/2, i*h+(h-fh)/2, fw, fh, 0, 1};
+    }
+    ctx->PSSetShaderResources(0, 1, black_view.GetAddressOf());
+    ctx->RSSetViewports(planes, full.data());
+    ctx->Draw(planes * 3, 0);
+    ctx->PSSetShaderResources(0, 1, view.GetAddressOf());
+    ctx->RSSetViewports(planes, fitted.data());
+    ctx->Draw(planes * 3, 0);
+    ctx->CopyResource(readback.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    check(ctx->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+    for (UINT y = 0; y < h * planes; ++y) {
+      const auto row = static_cast<unsigned char *>(mapped.pData) + y * mapped.RowPitch;
+      if (ten_bit) {
+        // NVENC reads the high ten bits. Full-range legacy pixels can
+        // saturate the original R16 target to 0xffff.
+        for (UINT x = 0; x < w; ++x) {
+          pixels.push_back(row[x * 2] & 0xc0);
+          pixels.push_back(row[x * 2 + 1]);
+        }
+      } else {
+        pixels.insert(pixels.end(), row, row + w * 4);
+      }
+    }
+    ctx->Unmap(readback.Get(), 0);
+  }
+  for (int plane = 0; !yuv444 && plane < 2; ++plane) {
     const UINT div = plane ? 2 : 1;
     std::string prefix =
         plane ? (ow > w || oh > h ? "convert_yuv420_packed_uv_type0s"

@@ -24,6 +24,11 @@ fn main() -> Result<()> {
             return native_stream::probe_main10(codec.parse()?);
         }
     }
+    if let [flag, codec, depth] = args.as_slice() {
+        if flag == "--probe-444" {
+            return native_stream::probe_444(codec.parse()?, depth.parse()?);
+        }
+    }
     if args.first().is_some_and(|s| s == "--nvenc") {
         return native_stream::stream(&args[1..]);
     }

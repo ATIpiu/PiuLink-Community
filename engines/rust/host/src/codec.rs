@@ -58,7 +58,7 @@ pub fn capabilities() -> crate::codec_support::CodecSupport {
         } else {
             1
         },
-        yuv444: [false; 3],
+        yuv444: [Codec::Avc, Codec::Hevc, Codec::Av1].map(chroma444_available),
         invalidate: invalidation_available(),
     }
 }
@@ -83,6 +83,23 @@ pub fn main10_available(codec: Codec) -> bool {
         run_probe(
             Command::new(path.with_file_name("piulink-dxgi-sdr.exe")).args(["--probe-main10", id]),
         )
+    })
+}
+
+pub fn chroma444_available(codec: Codec) -> bool {
+    static SUPPORT: [OnceLock<bool>; 3] = [const { OnceLock::new() }; 3];
+    let (index, id) = match codec {
+        Codec::Avc => (0, "0"),
+        Codec::Hevc => (1, "1"),
+        Codec::Av1 => (2, "2"),
+    };
+    *SUPPORT[index].get_or_init(|| {
+        let Ok(path) = crate::media::encoder_path() else {
+            return false;
+        };
+        let helper = path.with_file_name("piulink-dxgi-sdr.exe");
+        let probe = |depth| run_probe(Command::new(&helper).args(["--probe-444", id, depth]));
+        probe("8") && (codec == Codec::Avc || probe("10"))
     })
 }
 

@@ -38,6 +38,7 @@ pub struct Mode {
     reference_limit: u32,
     csc: u32,
     main10: bool,
+    chroma444: bool,
     bitrate_kbps: u32,
     link_kbps: u32,
     audio_ms: u32,
@@ -80,7 +81,10 @@ impl Mode {
                 || (offer.hdr == 1 && offer.control == 13 && crate::codec::main10_available(codec)),
             "unsupported 10-bit video mode"
         );
-        ensure!(offer.chroma == 0, "capture requires 4:2:0 chroma");
+        ensure!(
+            offer.chroma == 0 || (offer.chroma == 1 && crate::codec::chroma444_available(codec)),
+            "unsupported chroma sampling mode"
+        );
         let encryption = offer.encryption | if offer.nv_flags & 0x20 != 0 { 4 } else { 0 };
         ensure!(
             encryption & 7 == 7,
@@ -110,6 +114,7 @@ impl Mode {
             audio_layout: budget.layout,
             csc: offer.colorspace.try_into()?,
             main10: offer.hdr == 1,
+            chroma444: offer.chroma == 1,
             packet: offer.packet_size.try_into()?,
             min_fec: offer.fec_min.try_into()?,
             reference_limit: offer.refs.try_into()?,
@@ -406,10 +411,12 @@ impl Capture {
             match source {
                 DesktopSource::GraphicsCapture(_) => ordered.push(&native_wgc),
                 DesktopSource::ScRgb { .. } => ordered.push(&native_scrgb),
-                DesktopSource::Duplication(_) if m.main10 => ordered.push(&native_scrgb),
+                DesktopSource::Duplication(_) if m.main10 || m.chroma444 => {
+                    ordered.push(&native_scrgb)
+                }
                 _ => {}
             }
-            if !m.main10 {
+            if !m.main10 && !m.chroma444 {
                 ordered.push(*source);
             }
         }
@@ -525,6 +532,9 @@ impl Capture {
                 .stdin(Stdio::piped());
             if m.main10 {
                 command.arg("--main10");
+            }
+            if m.chroma444 {
+                command.arg("--444");
             }
             if m.adaptive {
                 command.arg("--adaptive");
@@ -1465,12 +1475,10 @@ mod tests {
     fn accepts_encrypted_avc_and_rejects_unsupported_offers() {
         let mode = Mode::from_sdp(SDP, None, None).unwrap();
         assert_eq!(mode.min_fec, 0);
-        for field in [
-            "x-nv-video[0].dynamicRangeMode",
-            "x-ss-video[0].chromaSamplingType",
-        ] {
-            assert!(Mode::from_sdp(&format!("{SDP}a={field}:1\r\n"), None, None).is_err());
-        }
+        let hdr_avc = format!("{SDP}a=x-nv-video[0].dynamicRangeMode:1\r\n");
+        assert!(Mode::from_sdp(&hdr_avc, None, None).is_err());
+        let invalid_chroma = format!("{SDP}a=x-ss-video[0].chromaSamplingType:2\r\n");
+        assert!(Mode::from_sdp(&invalid_chroma, None, None).is_err());
         let negotiated = format!("{SDP}a=x-nv-vqos[0].fec.minRequiredFecPackets:2\r\n");
         assert_eq!(Mode::from_sdp(&negotiated, None, None).unwrap().min_fec, 2);
         assert!(

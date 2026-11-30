@@ -5,6 +5,8 @@ use piulink_stream_rate::{Controller, RateChange};
 use std::{ffi::c_void, ptr::null_mut};
 use windows::core::Interface;
 use windows::Win32::Graphics::{Direct3D11::ID3D11Texture2D, Dxgi::Common::*};
+#[path = "cuda.rs"]
+mod cuda;
 
 // These SDK structs contain only integer, nullable pointer and C-union fields.
 // Reserved bytes must start at zero. Each call sets the SDK version explicitly.
@@ -40,6 +42,7 @@ pub struct Encoder {
     last_picture: u64,
     last_key: u64,
     invalidated: (u64, u64),
+    cuda: Option<cuda::Surface>,
     _texture: ID3D11Texture2D,
 }
 impl Drop for Encoder {
@@ -56,7 +59,13 @@ impl Drop for Encoder {
     }
 }
 
-fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32, ten_bit: bool) {
+fn configure(
+    config: &mut NV_ENC_CONFIG,
+    settings: &Settings,
+    refs: u32,
+    ten_bit: bool,
+    yuv444: bool,
+) {
     let depth = if ten_bit {
         NV_ENC_BIT_DEPTH::DEPTH_10
     } else {
@@ -75,7 +84,7 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32, ten_bit
         v.colourPrimaries = primaries;
         v.transferCharacteristics = transfer;
         v.colourMatrix = matrix;
-        v.chromaSampleLocationFlag = 1;
+        v.chromaSampleLocationFlag = u32::from(!yuv444);
         v.chromaSampleLocationTop = 0;
         v.chromaSampleLocationBot = 0;
         v.bitstreamRestrictionFlag = 1;
@@ -91,8 +100,15 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32, ten_bit
     unsafe {
         match settings.codec {
             0 => {
-                config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+                config.profileGUID = if yuv444 {
+                    NV_ENC_H264_PROFILE_HIGH_444_GUID
+                } else {
+                    NV_ENC_H264_PROFILE_HIGH_GUID
+                };
                 let h = &mut config.encodeCodecConfig.h264Config;
+                if yuv444 {
+                    h.chromaFormatIDC = 3;
+                }
                 h.idrPeriod = gop;
                 h.set_repeatSPSPPS(1);
                 h.set_outputAUD(1);
@@ -102,7 +118,9 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32, ten_bit
                 vui(&mut h.h264VUIParameters);
             }
             1 => {
-                config.profileGUID = if ten_bit {
+                config.profileGUID = if yuv444 {
+                    NV_ENC_HEVC_PROFILE_FREXT_GUID
+                } else if ten_bit {
                     NV_ENC_HEVC_PROFILE_MAIN10_GUID
                 } else {
                     NV_ENC_HEVC_PROFILE_MAIN_GUID
@@ -110,6 +128,9 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32, ten_bit
                 let h = &mut config.encodeCodecConfig.hevcConfig;
                 h.inputBitDepth = depth;
                 h.outputBitDepth = depth;
+                if yuv444 {
+                    h.set_chromaFormatIDC(3);
+                }
                 h.idrPeriod = gop;
                 h.set_repeatSPSPPS(1);
                 h.set_outputAUD(1);
@@ -122,6 +143,9 @@ fn configure(config: &mut NV_ENC_CONFIG, settings: &Settings, refs: u32, ten_bit
                 let a = &mut config.encodeCodecConfig.av1Config;
                 a.inputBitDepth = depth;
                 a.outputBitDepth = depth;
+                if yuv444 {
+                    a.set_chromaFormatIDC(3);
+                }
                 a.idrPeriod = gop;
                 a.set_repeatSeqHdr(1);
                 a.set_enableBitstreamPadding(0);
@@ -141,14 +165,21 @@ impl Encoder {
         let s = settings;
         let mut desc = Default::default();
         unsafe { texture.GetDesc(&mut desc) };
-        let (format, ten_bit) = match desc.Format {
-            DXGI_FORMAT_NV12 => (NV_ENC_BUFFER_FORMAT::NV12, false),
-            DXGI_FORMAT_P010 => (NV_ENC_BUFFER_FORMAT::YUV420_10BIT, true),
+        let (format, ten_bit, yuv444) = match desc.Format {
+            DXGI_FORMAT_NV12 => (NV_ENC_BUFFER_FORMAT::NV12, false, false),
+            DXGI_FORMAT_P010 => (NV_ENC_BUFFER_FORMAT::YUV420_10BIT, true, false),
+            DXGI_FORMAT_AYUV => (NV_ENC_BUFFER_FORMAT::AYUV, false, true),
+            DXGI_FORMAT_R16_UINT => (NV_ENC_BUFFER_FORMAT::YUV444_10BIT, true, true),
             _ => anyhow::bail!("unsupported NVENC desktop surface"),
         };
         ensure!(!ten_bit || s.codec != 0, "10-bit AVC is unsupported");
+        let stacked = ten_bit && yuv444;
+        let rows = s
+            .height
+            .checked_mul(if stacked { 3 } else { 1 })
+            .context("NVENC surface height overflow")?;
         ensure!(
-            (desc.Width, desc.Height) == (s.width, s.height),
+            (desc.Width, desc.Height) == (s.width, rows),
             "NVENC surface size mismatch"
         );
         ensure!(
@@ -180,8 +211,16 @@ impl Encoder {
             let mut args: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS = std::mem::zeroed();
             args.version = version.open_encode_session_ex_params_ver();
             args.apiVersion = version.nvencapi_version();
-            args.deviceType = NV_ENC_DEVICE_TYPE::DIRECTX;
-            args.device = device.as_raw();
+            let cuda = stacked
+                .then(|| cuda::Surface::open(texture, s.width, s.height))
+                .transpose()?;
+            if let Some(cuda) = &cuda {
+                args.deviceType = NV_ENC_DEVICE_TYPE::CUDA;
+                args.device = cuda.context;
+            } else {
+                args.deviceType = NV_ENC_DEVICE_TYPE::DIRECTX;
+                args.device = device.as_raw();
+            }
             let mut session = null_mut();
             check(
                 (api.nvEncOpenEncodeSessionEx
@@ -196,6 +235,7 @@ impl Encoder {
                 version,
                 init: std::mem::zeroed(),
                 config: std::mem::zeroed(),
+                cuda,
                 _texture: texture.clone(),
                 controller: Controller::new(s.kbps, s.numerator.div_ceil(s.denominator)),
                 reference_buffer: 0,
@@ -240,7 +280,11 @@ impl Encoder {
                 !ten_bit || supported(NV_ENC_CAPS::SUPPORT_10BIT_ENCODE),
                 "NVENC 10-bit encoding unsupported"
             );
-            configure(&mut encoder.config, s, refs, ten_bit);
+            ensure!(
+                !yuv444 || supported(NV_ENC_CAPS::SUPPORT_YUV444_ENCODE),
+                "NVENC 4:4:4 encoding unsupported"
+            );
+            configure(&mut encoder.config, s, refs, ten_bit, yuv444);
             let init = &mut encoder.init;
             init.version = version.initialize_params_ver();
             init.encodeGUID = codec;
@@ -260,10 +304,16 @@ impl Encoder {
             check(result, "initialize encoder")?;
             let mut reg: NV_ENC_REGISTER_RESOURCE = std::mem::zeroed();
             reg.version = version.register_resource_ver();
-            reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE::DIRECTX;
             reg.width = s.width;
             reg.height = s.height;
-            reg.resourceToRegister = texture.as_raw();
+            if let Some(cuda) = &encoder.cuda {
+                reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE::CUDADEVICEPTR;
+                reg.resourceToRegister = cuda.address as usize as *mut c_void;
+                reg.pitch = cuda.pitch.try_into()?;
+            } else {
+                reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE::DIRECTX;
+                reg.resourceToRegister = texture.as_raw();
+            }
             reg.bufferFormat = format;
             check(
                 (api.nvEncRegisterResource.unwrap())(session, &mut reg),
@@ -341,6 +391,9 @@ impl Encoder {
     }
 
     pub fn encode(&mut self, frame: u64, idr: bool) -> Result<(Vec<u8>, bool, u32)> {
+        if let Some(cuda) = &mut self.cuda {
+            cuda.synchronize()?;
+        }
         unsafe {
             let api = &self.api;
             let mut mapped: NV_ENC_MAP_INPUT_RESOURCE = std::mem::zeroed();
