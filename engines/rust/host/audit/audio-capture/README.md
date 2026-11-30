@@ -17,3 +17,7 @@ During a live session, the following probe plays the three markers. It records t
 ```
 
 The original paired M367FC also streamed from the installed service over LAN through a round trip between endpoints. This checked session continuity. Tablet speaker output was not recorded. The machine-wide Windows Audio service was left running.
+
+## WASAPI format diagnostics
+
+The Rust loopback logs the format after Windows starts the audio client. The description preserves the original distinction between PCM and float, valid bit depth, sample rate, stereo, both 5.1 speaker layouts, 7.1, and the fallback for an unrecognized layout. RustAnything compared 90 format descriptions against the pinned Sunshine function. All matched. The Windows endpoint reopened during a live loopback test and reported `F32 48000 2.0` twice. The paired Windows receiver also displayed two gray changes in an isolated session on the same Host build.

@@ -5,8 +5,33 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
-use windows::core::{implement, PCWSTR};
+use windows::core::{implement, GUID, PCWSTR};
 use windows::Win32::{Foundation::PROPERTYKEY, Media::Audio::*, System::Com::*};
+
+const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+
+fn format_description(format: WAVEFORMATEXTENSIBLE) -> String {
+    let subtype = format.SubFormat;
+    let sample = match subtype {
+        IEEE_FLOAT => "F",
+        PCM => "S",
+        _ => "UNKNOWN",
+    };
+    let bits = unsafe { format.Samples.wValidBitsPerSample };
+    let rate = format.Format.nSamplesPerSec;
+    let speakers = match format.dwChannelMask {
+        0x003 => "2.0",
+        0x03f => "5.1",
+        0x60f => "5.1 (sidespeakers)",
+        0x63f => "7.1",
+        _ => {
+            let channels = format.Format.nChannels;
+            return format!("{sample}{bits} {rate} {channels} channels (unrecognized)");
+        }
+    };
+    format!("{sample}{bits} {rate} {speakers}")
+}
 
 #[implement(IMMNotificationClient)]
 struct Notifications(Arc<AtomicBool>);
@@ -119,7 +144,7 @@ impl Capture {
                 wValidBitsPerSample: 32,
             },
             dwChannelMask: mask,
-            SubFormat: windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71),
+            SubFormat: IEEE_FLOAT,
         };
         unsafe {
             client.Initialize(
@@ -140,6 +165,7 @@ impl Capture {
         unsafe {
             client.Start()?;
         }
+        eprintln!("Audio: WASAPI loopback {}", format_description(format));
         Ok(Self {
             id,
             client,
@@ -178,6 +204,37 @@ pub struct Loopback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describes_wasapi_format_with_valid_depth_and_speaker_positions() {
+        for (subtype, channels, mask, expected) in [
+            (IEEE_FLOAT, 2, 0x003, "F24 48000 2.0"),
+            (PCM, 6, 0x03f, "S24 48000 5.1"),
+            (PCM, 6, 0x60f, "S24 48000 5.1 (sidespeakers)"),
+            (IEEE_FLOAT, 8, 0x63f, "F24 48000 7.1"),
+            (
+                GUID::zeroed(),
+                4,
+                0,
+                "UNKNOWN24 48000 4 channels (unrecognized)",
+            ),
+        ] {
+            let format = WAVEFORMATEXTENSIBLE {
+                Format: WAVEFORMATEX {
+                    nChannels: channels,
+                    nSamplesPerSec: 48000,
+                    wBitsPerSample: 32,
+                    ..Default::default()
+                },
+                Samples: WAVEFORMATEXTENSIBLE_0 {
+                    wValidBitsPerSample: 24,
+                },
+                dwChannelMask: mask,
+                SubFormat: subtype,
+            };
+            assert_eq!(format_description(format), expected);
+        }
+    }
 
     #[test]
     fn unavailable_endpoint_supplies_silence_during_retry() {
