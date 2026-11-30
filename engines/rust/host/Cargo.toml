@@ -58,3 +58,7 @@ path = "audit/wgc/candidate.rs"
 [[example]]
 name = "dda-cursor-replay"
 path = "audit/dda/candidate.rs"
+
+[[example]]
+name = "display-remapping-replay"
+path = "audit/display-remapping/candidate.rs"

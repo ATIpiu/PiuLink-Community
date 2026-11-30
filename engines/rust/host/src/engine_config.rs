@@ -3,6 +3,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+#[path = "display_remap.rs"]
+pub mod display_remap;
+
 fn structured(value: &str) -> bool {
     value.starts_with('[')
         || value.strip_prefix('{').is_some_and(|body| {
@@ -216,6 +219,7 @@ pub struct VideoSettings {
     pub hevc: i32,
     pub av1: i32,
     pub encoder_options: EncoderOptions,
+    pub display_remapping: Option<display_remap::Remapping>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -321,6 +325,26 @@ impl VideoSettings {
         // Keep automatic fallback off the CPU AV1 encoder. An explicit AV1
         // mode with the software backend opts into this experimental path.
         let software_av1 = encoder.as_deref() == Some("software") && av1 >= 2;
+        let display_remapping = option(config, "dd_mode_remapping").and_then(|mapping| {
+            if !matches!(
+                option(config, "dd_configuration_option").as_deref(),
+                Some("verify_only" | "ensure_active" | "ensure_primary" | "ensure_only_display")
+            ) {
+                return None;
+            }
+            let automatic = |key| matches!(option(config, key).as_deref(), None | Some("auto"));
+            match display_remap::Remapping::read(
+                &mapping,
+                automatic("dd_resolution_option"),
+                automatic("dd_refresh_rate_option"),
+            ) {
+                Ok(remapping) => remapping,
+                Err(error) => {
+                    eprintln!("Display remapping configuration ignored: {error:#}");
+                    None
+                }
+            }
+        });
         Self {
             capture: option(config, "capture"),
             encoder,
@@ -328,7 +352,27 @@ impl VideoSettings {
             hevc: mode("hevc_mode"),
             av1,
             encoder_options: EncoderOptions::read(config, software_av1),
+            display_remapping,
         }
+    }
+}
+
+#[cfg(test)]
+mod display_config_tests {
+    use super::*;
+
+    #[test]
+    fn configured_display_policy_reaches_the_authenticated_launch_mode() {
+        let mapping = r#"dd_mode_remapping={"mixed":[{"requested_fps":"60","final_resolution":"1600x900"}]}"#;
+        assert!(VideoSettings::read(mapping).display_remapping.is_none());
+        let enabled = format!("dd_configuration_option=ensure_active\n{mapping}");
+        let settings = VideoSettings::read(&enabled);
+        let rules = settings.display_remapping.unwrap();
+        assert!(rules.resolve_launch(Some("1920x1080x60"), false).unwrap().is_none());
+        let mapped = rules.resolve_launch(Some("1920x1080x60"), true).unwrap().unwrap();
+        assert_eq!(mapped.resolution, Some([1600, 900]));
+        assert!(rules.resolve_launch(Some("1920x1080"), true).is_err());
+        assert!(rules.resolve_launch(Some("1920x1080x60x1"), true).is_err());
     }
 }
 

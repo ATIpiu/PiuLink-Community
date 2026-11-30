@@ -13,6 +13,16 @@ use windows_sys::Win32::{
     System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY},
 };
 
+#[path = "display_mode_lease.rs"]
+mod mode_lease;
+pub use mode_lease::ModeLease;
+
+pub fn capture_output(index: u32) -> anyhow::Result<windows::Win32::Graphics::Dxgi::IDXGIOutput> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+    Ok(unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)? })
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }

@@ -194,6 +194,24 @@ impl Sessions {
         let worker_done = done.clone();
         let mut new_app = None;
         let mut ready = None;
+        let display_mode = video.display_remapping.as_ref().and_then(|mapping| {
+            let sops = q.get("sops")
+                .and_then(|value| value.parse::<i32>().ok())
+                .is_some_and(|value| value != 0);
+            let outcome = (|| {
+                let Some(change) = mapping.resolve_launch(transport.requested_mode.as_deref(), sops)? else {
+                    return Ok(None);
+                };
+                crate::display::ModeLease::apply(transport.output.as_deref(), change)
+            })();
+            match outcome {
+                Ok(lease) => lease,
+                Err(error) => {
+                    eprintln!("Display remapping skipped: {error:#}");
+                    None
+                }
+            }
+        });
         if let Some(app) = launch.filter(|a| !a.desktop_only) {
             let runtime = ApplicationSession::new(app_id, owner, stop.clone());
             ready = Some(runtime.start(app, q)?);
@@ -229,6 +247,7 @@ impl Sessions {
                 })();
                 if let Err(e) = started {
                     diagnostics.record(Event::SessionFailed);
+                    drop(display_mode);
                     worker_done.store(true, Ordering::Release);
                     let _ = confirm.send(Err(e));
                     return;
@@ -252,6 +271,7 @@ impl Sessions {
                 } else {
                     diagnostics.record(Event::NegotiationEnded);
                 }
+                drop(display_mode);
                 worker_done.store(true, Ordering::Release);
             });
         if let Err(e) = worker {

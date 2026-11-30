@@ -123,3 +123,7 @@ Rust RTSP 已对未知方法及无效 SETUP 流类型返回 `404 NOT FOUND`，�
 | `missing` 已确认缺失 | 14 |
 | `out_of_scope` 属于其他平台或保留原生界面 | 21 |
 | `unresolved` 仍需追踪 | 475 |
+
+## Windows 显示模式映射
+
+旧配置在授权后的 Rust Host 启动路径应用，6 条原先缺失的记录转为部分验证。RustAnything 对照 41 组规则全通过，已配对 Windows 客户端实播验证 160→60→160 Hz。两次失败实播分别覆盖非法请求 FPS 和 Windows 拒绝不支持的目标，两次均保持 160 Hz 且客户端正常显示。当前清单共有 8 条已确认缺失、222 条部分验证、193 条有实现待直接验证、475 条仍待追踪。真机覆盖范围见 [显示模式映射](display-remapping/README.md)。

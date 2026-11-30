@@ -1,0 +1,459 @@
+use crate::engine_config::display_remap::{ModeChange, RefreshRate};
+use anyhow::{ensure, Context, Result};
+use std::{io, mem::size_of, ptr::null_mut};
+use windows_sys::Win32::{
+    Devices::Display::*,
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID},
+};
+
+#[derive(Clone)]
+struct Topology {
+    paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+    modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveMode {
+    route: [u32; 6],
+    size: [u32; 2],
+    position: [i32; 2],
+    orientation: [i32; 4],
+    refresh: RefreshRate,
+}
+
+pub struct ModeLease {
+    before: Topology,
+    baseline: Vec<ActiveMode>,
+    applied: Vec<ActiveMode>,
+}
+
+impl ModeLease {
+    pub fn apply(output: Option<&str>, change: ModeChange) -> Result<Option<Self>> {
+        let index = output.map(super::output_index).transpose()?.unwrap_or(0);
+        let output = super::capture_output(index)?;
+        let desc = unsafe { output.GetDesc()? };
+        let name = super::text(&desc.DeviceName);
+        let before = Topology::read()?;
+        let selected = before.find_source(&name)?;
+        let baseline = before.active_modes()?;
+        let original = baseline[selected];
+        let size = change.resolution.unwrap_or(original.size);
+        let refresh = change.refresh_rate.unwrap_or(original.refresh);
+        ensure!(
+            size[0] != 0 && size[1] != 0 && refresh.numerator != 0 && refresh.denominator != 0,
+            "cannot apply a zero display mode"
+        );
+        if size == original.size && rate_matches(original.refresh, refresh) {
+            return Ok(None);
+        }
+
+        let mut proposed = before.clone();
+        proposed.change_mode(selected, size, refresh)?;
+        proposed
+            .write(SDC_VALIDATE)
+            .context("validating the mapped display mode")?;
+        ensure!(
+            Topology::read()?.active_modes()? == baseline,
+            "desktop changed during display mode validation"
+        );
+        proposed
+            .write(SDC_APPLY)
+            .context("applying the mapped display mode")?;
+        let readback = Topology::read().and_then(|topology| topology.active_modes());
+        match readback {
+            Ok(applied) if matching_change(&baseline, &applied, selected, size, refresh) => {
+                eprintln!(
+                    "Display remapped: {name} {}x{} at {}/{} Hz",
+                    size[0], size[1], refresh.numerator, refresh.denominator
+                );
+                Ok(Some(Self {
+                    before,
+                    baseline,
+                    applied,
+                }))
+            }
+            result => {
+                if result
+                    .as_ref()
+                    .is_ok_and(|current| same_routes(&baseline, current))
+                {
+                    before
+                        .write(SDC_APPLY)
+                        .context("rolling back a mismatched display mode")?;
+                    ensure!(
+                        Topology::read()?.active_modes()? == baseline,
+                        "display mode rollback readback did not match"
+                    );
+                }
+                result.context("reading the mapped display mode")?;
+                anyhow::bail!("Windows did not apply the requested display mode without changing other outputs")
+            }
+        }
+    }
+
+    fn restore(&self) -> Result<()> {
+        if Topology::read()?.active_modes()? == self.applied {
+            self.before.write(SDC_APPLY)?;
+            ensure!(
+                Topology::read()?.active_modes()? == self.baseline,
+                "display mode restoration readback did not match"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ModeLease {
+    fn drop(&mut self) {
+        if let Err(error) = self.restore() {
+            eprintln!("Display remapping restore failed: {error:#}");
+        }
+    }
+}
+
+fn rate_matches(actual: RefreshRate, requested: RefreshRate) -> bool {
+    if actual.denominator == 0 || requested.denominator == 0 {
+        return false;
+    }
+    let left = u128::from(actual.numerator) * u128::from(requested.denominator);
+    let right = u128::from(requested.numerator) * u128::from(actual.denominator);
+    // Driver timing may differ slightly from a decimal rate printed by Windows.
+    left.abs_diff(right) * 100 <= u128::from(actual.denominator) * u128::from(requested.denominator)
+}
+
+fn same_routes(before: &[ActiveMode], after: &[ActiveMode]) -> bool {
+    before.len() == after.len() && before.iter().zip(after).all(|(a, b)| a.route == b.route)
+}
+
+fn matching_change(
+    before: &[ActiveMode],
+    after: &[ActiveMode],
+    selected: usize,
+    size: [u32; 2],
+    refresh: RefreshRate,
+) -> bool {
+    same_routes(before, after)
+        && before
+            .iter()
+            .zip(after)
+            .enumerate()
+            .all(|(index, (old, new))| {
+                if index == selected {
+                    old.position == new.position
+                        && old.orientation[..2] == new.orientation[..2]
+                        && new.size == size
+                        && rate_matches(new.refresh, refresh)
+                } else {
+                    old == new
+                }
+            })
+}
+
+fn sdk(code: i32) -> Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code).into())
+    }
+}
+
+fn identity(adapter: LUID, id: u32) -> [u32; 3] {
+    [adapter.LowPart, adapter.HighPart as u32, id]
+}
+
+impl Topology {
+    fn read() -> Result<Self> {
+        for _ in 0..5 {
+            // Query the non-virtual-aware representation. Its source and target
+            // indices are plain indices in the returned mode array.
+            let flags = QDC_ONLY_ACTIVE_PATHS;
+            let (mut paths, mut modes) = (0, 0);
+            sdk(unsafe { GetDisplayConfigBufferSizes(flags, &mut paths, &mut modes) } as i32)?;
+            let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+            let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+            let status = unsafe {
+                QueryDisplayConfig(
+                    flags,
+                    &mut paths,
+                    path_info.as_mut_ptr(),
+                    &mut modes,
+                    mode_info.as_mut_ptr(),
+                    null_mut(),
+                )
+            };
+            if status == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            sdk(status as i32)?;
+            path_info.truncate(paths as usize);
+            mode_info.truncate(modes as usize);
+            return Ok(Self {
+                paths: path_info,
+                modes: mode_info,
+            });
+        }
+        anyhow::bail!("Windows display layout is still changing")
+    }
+
+    fn find_source(&self, name: &str) -> Result<usize> {
+        let mut selected = None;
+        for (index, path) in self.paths.iter().enumerate() {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            };
+            sdk(unsafe { DisplayConfigGetDeviceInfo(&mut source.header) })?;
+            if super::text(&source.viewGdiDeviceName).eq_ignore_ascii_case(name) {
+                ensure!(
+                    selected.is_none(),
+                    "the capture source drives more than one active display"
+                );
+                selected = Some(index);
+            }
+        }
+        selected.context("the capture output has no active Windows display path")
+    }
+
+    fn source_index(&self, path: &DISPLAYCONFIG_PATH_INFO) -> Result<usize> {
+        let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let mode = self.modes.get(index).context("missing source mode")?;
+        ensure!(
+            mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                && identity(mode.adapterId, mode.id)
+                    == identity(path.sourceInfo.adapterId, path.sourceInfo.id),
+            "unexpected source mode identity"
+        );
+        Ok(index)
+    }
+
+    fn active_modes(&self) -> Result<Vec<ActiveMode>> {
+        self.paths
+            .iter()
+            .map(|path| {
+                let source = unsafe { self.modes[self.source_index(path)?].Anonymous.sourceMode };
+                let target = &path.targetInfo;
+                let timing = target.refreshRate;
+                let s = identity(path.sourceInfo.adapterId, path.sourceInfo.id);
+                let t = identity(target.adapterId, target.id);
+                Ok(ActiveMode {
+                    route: [s[0], s[1], s[2], t[0], t[1], t[2]],
+                    size: [source.width, source.height],
+                    position: [source.position.x, source.position.y],
+                    orientation: [
+                        target.rotation,
+                        source.pixelFormat,
+                        target.scaling,
+                        target.scanLineOrdering,
+                    ],
+                    refresh: RefreshRate {
+                        numerator: timing.Numerator,
+                        denominator: timing.Denominator,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    fn change_mode(&mut self, selected: usize, size: [u32; 2], refresh: RefreshRate) -> Result<()> {
+        let source = self.source_index(&self.paths[selected])?;
+        ensure!(
+            self.paths
+                .iter()
+                .enumerate()
+                .all(|(index, path)| index == selected
+                    || (unsafe { path.sourceInfo.Anonymous.modeInfoIdx }) as usize != source),
+            "display remapping cannot change a shared source mode"
+        );
+        let source = unsafe { &mut self.modes[source].Anonymous.sourceMode };
+        [source.width, source.height] = size;
+        let target_index = unsafe { self.paths[selected].targetInfo.Anonymous.modeInfoIdx };
+        if let Some(mode) = self.modes.get(target_index as usize) {
+            let target = &self.paths[selected].targetInfo;
+            ensure!(
+                mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+                    && identity(mode.adapterId, mode.id) == identity(target.adapterId, target.id),
+                "unexpected target mode identity"
+            );
+            self.modes.remove(target_index as usize);
+            for path in &mut self.paths {
+                let source = unsafe { &mut path.sourceInfo.Anonymous.modeInfoIdx };
+                let target = unsafe { &mut path.targetInfo.Anonymous.modeInfoIdx };
+                for index in [source, target] {
+                    if *index > target_index && *index != u32::MAX {
+                        *index -= 1;
+                    }
+                }
+            }
+        } else {
+            ensure!(target_index == u32::MAX, "missing target mode");
+        }
+        let target = &mut self.paths[selected].targetInfo;
+        // A supplied target mode would take precedence over refreshRate.
+        // Keep the source and the other paths, and let CCD choose a matching video timing.
+        target.Anonymous.modeInfoIdx = u32::MAX;
+        target.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: refresh.numerator,
+            Denominator: refresh.denominator,
+        };
+        Ok(())
+    }
+
+    fn write(&self, operation: SET_DISPLAY_CONFIG_FLAGS) -> Result<()> {
+        sdk(unsafe {
+            SetDisplayConfig(
+                self.paths.len() as u32,
+                self.paths.as_ptr(),
+                self.modes.len() as u32,
+                self.modes.as_ptr(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | operation,
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mapped_mode_keeps_other_paths_and_preserves_fractional_timing() {
+        let make_source = |id| DISPLAYCONFIG_MODE_INFO {
+            infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+            id,
+            Anonymous: DISPLAYCONFIG_MODE_INFO_0 {
+                sourceMode: DISPLAYCONFIG_SOURCE_MODE {
+                    width: 1920,
+                    height: 1080,
+                    ..Default::default()
+                },
+            },
+            ..Default::default()
+        };
+        let make_path = |id| DISPLAYCONFIG_PATH_INFO {
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                id,
+                Anonymous: DISPLAYCONFIG_PATH_SOURCE_INFO_0 { modeInfoIdx: id },
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                id,
+                Anonymous: DISPLAYCONFIG_PATH_TARGET_INFO_0 {
+                    modeInfoIdx: id + 2,
+                },
+                refreshRate: DISPLAYCONFIG_RATIONAL {
+                    Numerator: 60,
+                    Denominator: 1,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let before = Topology {
+            paths: vec![make_path(0), make_path(1)],
+            modes: vec![
+                make_source(0),
+                make_source(1),
+                DISPLAYCONFIG_MODE_INFO {
+                    infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+                    ..Default::default()
+                },
+                DISPLAYCONFIG_MODE_INFO {
+                    infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+                    id: 1,
+                    ..Default::default()
+                },
+            ],
+        };
+        let mut updated = before.clone();
+        let refresh = RefreshRate {
+            numerator: 5994,
+            denominator: 100,
+        };
+        updated.change_mode(1, [1280, 720], refresh).unwrap();
+        let active = updated.active_modes().unwrap();
+        assert!(matching_change(
+            &before.active_modes().unwrap(),
+            &active,
+            1,
+            [1280, 720],
+            refresh
+        ));
+        assert_eq!(
+            unsafe { updated.paths[1].targetInfo.Anonymous.modeInfoIdx },
+            u32::MAX
+        );
+        assert!(rate_matches(
+            RefreshRate {
+                numerator: 60000,
+                denominator: 1001
+            },
+            refresh
+        ));
+        assert!(!rate_matches(
+            RefreshRate {
+                numerator: 60,
+                denominator: 1
+            },
+            refresh
+        ));
+        updated.paths[0].targetInfo.refreshRate.Numerator = 75;
+        assert!(!matching_change(
+            &before.active_modes().unwrap(),
+            &updated.active_modes().unwrap(),
+            1,
+            [1280, 720],
+            refresh
+        ));
+        updated.paths[0].sourceInfo.Anonymous.modeInfoIdx = 1;
+        assert!(updated.change_mode(1, [1280, 720], refresh).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the interactive Windows display desktop"]
+    fn windows_validates_rebuilding_capture_timing_without_applying_it() {
+        let output = super::super::capture_output(0).unwrap();
+        let descriptor = unsafe { output.GetDesc() }.unwrap();
+        let before = Topology::read().unwrap();
+        let baseline = before.active_modes().unwrap();
+        let index = before
+            .find_source(&super::super::text(&descriptor.DeviceName))
+            .unwrap();
+        let current = baseline[index];
+        let mut proposed = before.clone();
+        before
+            .write(SDC_VALIDATE)
+            .context("validating the unchanged topology")
+            .unwrap();
+        proposed
+            .change_mode(index, current.size, current.refresh)
+            .unwrap();
+        proposed
+            .write(SDC_VALIDATE)
+            .context("validating with the rebuilt capture timing")
+            .unwrap();
+        let alternative = [60, 120, 50, 30].into_iter().find(|&rate| {
+            let rate = RefreshRate {
+                numerator: rate,
+                denominator: 1,
+            };
+            if rate_matches(current.refresh, rate) {
+                return false;
+            }
+            let mut changed = before.clone();
+            changed.change_mode(index, current.size, rate).unwrap();
+            changed.write(SDC_VALIDATE).is_ok()
+        });
+        eprintln!(
+            "Current capture timing: {}/{}, validated alternative: {alternative:?}",
+            current.refresh.numerator, current.refresh.denominator
+        );
+        assert!(
+            alternative.is_some(),
+            "Windows did not validate an alternate refresh rate"
+        );
+        assert_eq!(Topology::read().unwrap().active_modes().unwrap(), baseline);
+    }
+}

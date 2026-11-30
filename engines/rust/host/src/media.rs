@@ -415,11 +415,9 @@ impl Capture {
             .unwrap_or(0);
         use windows::core::Interface;
         use windows::Win32::Graphics::Dxgi::{
-            Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, CreateDXGIFactory1, IDXGIFactory1,
-            IDXGIOutput6,
+            Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, IDXGIOutput6,
         };
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
-        let output = unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)? };
+        let output = crate::display::capture_output(index)?;
         let desc = unsafe { output.GetDesc()? };
         let space = output
             .cast::<IDXGIOutput6>()
