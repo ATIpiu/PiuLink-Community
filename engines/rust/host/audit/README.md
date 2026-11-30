@@ -13,7 +13,7 @@
 | 固定主仓库文件、依赖引用及补丁新增文件 | 533 | 逐路径见 [source-files.csv](source-files.csv)。子模块引用不展开计入此数。 |
 | 共用和 Windows C/C++ 源码、头文件和工具 | 100 个文件 | 解析到 1,250 个函数定义，位置见 [native-functions.csv](native-functions.csv)。宏展开、声明、条件编译分支及依赖内部代码仍需人工核对。 |
 | Windows HLSL 着色器 | 34 个文件 | 与上述 100 个文件合计 39,050 个物理行，含空行和注释。着色器行为需单独验证。 |
-| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 14 个有通过记录，4 个有入口但完整等价验收仍待补齐，7 个缺处理器。配置读写与工作进程重启见 [配置验收](engine-config/README.md)，应用封面、只读状态和文件浏览分别见 [应用封面验收](app-cover/README.md)、[只读管理验收](admin-readonly/README.md) 和 [文件浏览验收](admin-browse/README.md)。 |
+| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 14 个有通过记录，5 个有入口但完整等价验收仍待补齐，6 个缺处理器。配置读写与工作进程重启见 [配置验收](engine-config/README.md)，其他管理路由见 [应用封面](app-cover/README.md)、[只读状态](admin-readonly/README.md)、[文件浏览](admin-browse/README.md) 和 [诊断日志](admin-logs/README.md) 验收。 |
 
 ## 已知功能差距
 

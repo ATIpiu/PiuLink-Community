@@ -998,6 +998,7 @@ pub fn stream(
     live: Arc<LiveCapture>,
     changes: mpsc::Receiver<Change>,
     stop: &AtomicBool,
+    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<()> {
     video.set_nonblocking(true)?;
     let mut enet = Host::new(
@@ -1198,6 +1199,7 @@ pub fn stream(
                     if !first_sent {
                         live.initialized(output, mode, capture_method);
                         first_sent = true;
+                        diagnostics.record(crate::diagnostics::Event::FirstVideoFrameSent);
                     }
                     if refresh.pending.is_some() && frame.key {
                         refresh.pending.take();

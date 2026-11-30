@@ -4,6 +4,7 @@ use crate::{
 };
 use crate::{
     audio_route::Route,
+    diagnostics::{Diagnostics, Event},
     engine_config::AudioSinks,
     listener::{Bind, HostAddress},
 };
@@ -33,6 +34,7 @@ struct Active {
 }
 pub struct Sessions {
     registry: Mutex<Registry>,
+    diagnostics: Arc<Diagnostics>,
     rtsp: TcpListener,
     base: u16,
     audio_sinks: Option<AudioSinks>,
@@ -73,11 +75,16 @@ impl Sessions {
     ) -> Result<Self> {
         Ok(Self {
             registry: Mutex::default(),
+            diagnostics: Arc::default(),
             rtsp: bind.tcp(base.checked_add(21).context("invalid RTSP port")?)?,
             base,
             audio_sinks,
             input,
         })
+    }
+
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
     }
 
     pub fn status(&self) -> (Option<i32>, bool) {
@@ -206,6 +213,7 @@ impl Sessions {
         });
         drop(registry);
         let (confirm, pending) = std::sync::mpsc::channel();
+        let diagnostics = self.diagnostics.clone();
         let worker = thread::Builder::new()
             .name("piulink-session".into())
             .spawn(move || {
@@ -217,10 +225,12 @@ impl Sessions {
                     Ok(())
                 })();
                 if let Err(e) = started {
+                    diagnostics.record(Event::SessionFailed);
                     worker_done.store(true, Ordering::Release);
                     let _ = confirm.send(Err(e));
                     return;
                 }
+                diagnostics.record(Event::SessionNegotiating);
                 let _ = confirm.send(Ok(port));
                 let result = transport.run(
                     listener,
@@ -229,13 +239,20 @@ impl Sessions {
                     key_id as u32,
                     &worker_stop,
                     &worker_playing,
+                    &diagnostics,
                 );
                 if let Err(e) = result {
                     eprintln!("Session ended: {e}");
+                    diagnostics.record(Event::SessionFailed);
+                } else if worker_playing.load(Ordering::Acquire) {
+                    diagnostics.record(Event::SessionEnded);
+                } else {
+                    diagnostics.record(Event::NegotiationEnded);
                 }
                 worker_done.store(true, Ordering::Release);
             });
         if let Err(e) = worker {
+            self.diagnostics.record(Event::SessionFailed);
             if let Some(app) = new_app {
                 app.stop.store(true, Ordering::Release);
             }
@@ -424,6 +441,7 @@ impl Transport {
         key_id: u32,
         stop: &AtomicBool,
         playing: &AtomicBool,
+        diagnostics: &Diagnostics,
     ) -> Result<()> {
         listener.set_nonblocking(true)?;
         let until = Instant::now() + Duration::from_secs(35);
@@ -553,6 +571,7 @@ impl Transport {
             drop(socket);
             if play {
                 playing.store(true, Ordering::Release);
+                diagnostics.record(Event::SessionNegotiated);
                 return media::stream(
                     peer,
                     self.video.local_addr()?.ip(),
@@ -571,6 +590,7 @@ impl Transport {
                     self.live,
                     self.changes,
                     stop,
+                    diagnostics,
                 );
             }
         }
@@ -663,6 +683,7 @@ mod tests {
                         0,
                         &stop,
                         &AtomicBool::new(false),
+                        &Diagnostics::default(),
                     )
                     .unwrap()
             });
@@ -713,7 +734,7 @@ mod tests {
             thread::scope(|scope| {
                 scope.spawn(|| {
                     transport
-                        .run(peer, address, &key, 0, &stop, &AtomicBool::new(false))
+                        .run(peer, address, &key, 0, &stop, &AtomicBool::new(false), &Diagnostics::default())
                         .unwrap();
                 });
                 let result = std::panic::catch_unwind(|| {

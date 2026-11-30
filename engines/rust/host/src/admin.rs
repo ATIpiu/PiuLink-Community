@@ -260,6 +260,7 @@ fn change_clients(host: &Host, change: paired_clients::Change<'_>) -> Result<Val
 enum Body {
     Json { value: Value, deny_frames: bool },
     Png(Arc<[u8]>),
+    Text(String),
 }
 
 struct Response(u16, Body);
@@ -317,6 +318,9 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<Resp
     if req.method == Some("GET") {
         let target = req.path.unwrap_or_default();
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if path == "/api/logs" {
+            return Ok(Response(200, Body::Text(host.sessions.diagnostics().snapshot())));
+        }
         if path == "/api/browse" {
             let (status, value) = crate::admin_browse::response(query);
             return Ok(Response(status, Body::Json { value, deny_frames: true }));
@@ -534,8 +538,8 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<Resp
 
 pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
     ensure!(
-        listener.local_addr()?.ip().is_loopback(),
-        "management requires loopback"
+        listener.local_addr()?.ip() == std::net::Ipv4Addr::LOCALHOST,
+        "management requires IPv4 loopback"
     );
     let tls = host.identity.admin_tls()?;
     thread::Builder::new().name("piulink-local-admin".into()).spawn(move || {
@@ -573,6 +577,7 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
                         ("application/json", if *deny_frames { no_frames } else { "" }, json.as_bytes())
                     }
                     Body::Png(bytes) => ("image/png", no_frames, bytes),
+                    Body::Text(text) => ("text/plain", no_frames, text.as_bytes()),
                 };
                 write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n{framing}Cache-Control: no-store\r\nConnection: close\r\n\r\n", body.len())?;
                 stream.write_all(body)?;

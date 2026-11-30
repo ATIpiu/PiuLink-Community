@@ -24,6 +24,7 @@ mod encoder_policy;
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;
 mod display;
+mod diagnostics;
 mod enrollment;
 mod engine_config;
 mod encoded_frame;
@@ -442,7 +443,8 @@ fn main() -> Result<()> {
         )
     };
     let identity = Identity::open(&profile)?;
-    if let Err(error) = audio_route::recover_on_start() {
+    let audio_recovery = audio_route::recover_on_start();
+    if let Err(error) = &audio_recovery {
         eprintln!("Audio: pending output restoration: {error}");
     }
     let catalog = app_catalog::Catalog::open(
@@ -460,15 +462,20 @@ fn main() -> Result<()> {
     let sessions = session::Sessions::new(
         bind, port, catalog.stream_audio.then(|| catalog.sinks.clone()), catalog.input,
     )?;
+    if audio_recovery.is_err() {
+        sessions.diagnostics().record(diagnostics::Event::AudioRecoveryFailed);
+    }
     let http = bind.tcp(port)?;
     let https = bind.tcp(port - 5)?;
     let management = gated.then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1))).transpose()?;
     let upnp = bind.upnp_ipv4().filter(|_| catalog.upnp && gated).and_then(|source| {
         upnp_worker::Worker::start(source, port).map_err(|error| {
+            sessions.diagnostics().record(diagnostics::Event::UpnpUnavailable);
             eprintln!("UPnP worker unavailable: {error}");
         }).ok()
     });
     let discovery = mdns::Publisher::start(name.clone(), http.local_addr()?).unwrap_or_else(|error| {
+        sessions.diagnostics().record(diagnostics::Event::DiscoveryUnavailable);
         eprintln!("Windows mDNS discovery could not start: {error}");
         None
     });
@@ -484,6 +491,7 @@ fn main() -> Result<()> {
         upnp,
         discovery: Mutex::new(discovery),
     });
+    host.sessions.diagnostics().record(diagnostics::Event::ListenersReady);
     if let Some(management) = management {
         admin::start(host.clone(), management)?;
     }
@@ -506,9 +514,15 @@ fn main() -> Result<()> {
     thread::spawn(move || listen(secure, https, true));
     let startup = host.clone();
     thread::spawn(move || {
-        if let Err(error) = startup.video_selection() {
-            eprintln!("Video encoder discovery at startup: {error}");
-        }
+        let event = match startup.video_selection() {
+            Ok(Some(_)) => diagnostics::Event::VideoEncoderReady,
+            Ok(None) => diagnostics::Event::VideoEncoderUnavailable,
+            Err(error) => {
+                eprintln!("Video encoder discovery at startup: {error}");
+                diagnostics::Event::VideoEncoderUnavailable
+            }
+        };
+        startup.sessions.diagnostics().record(event);
     });
     println!("PiuLink Rust Host listening on {bind} port {port}");
     if let Some(event) = stop_event {
