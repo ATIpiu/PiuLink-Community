@@ -43,7 +43,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ,("Serializes validated PiuLink engine commands", PiuLinkEngineCommands)
     ,("Parses complete PiuLink engine telemetry", PiuLinkEngineTelemetry)
     ,("Exchanges commands and telemetry over the engine pipe", PiuLinkEnginePipe)
-    ,("Startup bitrate stays fixed while telemetry is collected", AutoBitrateControl)
+    ,("Video throughput history uses a 60-second diagnostic window", ThroughputHistory)
     ,("Auto codec policy separates efficiency and latency routes", AutoCodecSelection)
     ,("Parses Host Wake-on-LAN and PiuLink capabilities", ParseHostCapabilities)
     ,("Builds a valid Wake-on-LAN magic packet", WakeOnLanPacket)
@@ -79,24 +79,19 @@ static Task ReconnectPolicy()
     return Task.CompletedTask;
 }
 
-static Task AutoBitrateControl()
+static Task ThroughputHistory()
 {
-    Equal(30000, AutoBitrateController.RecommendedStartupKbps(
-        HostEndpoint.Parse("192.168.1.20"), "1920x1080", 60));
-    Equal(25000, AutoBitrateController.RecommendedStartupKbps(
-        HostEndpoint.Parse("100.100.20.30"), "3840x2160", 60));
-    Equal(15000, AutoBitrateController.RecommendedStartupKbps(
-        HostEndpoint.Parse("203.0.113.10"), "3840x2160", 60));
-    var automatic = new AutoBitrateController(30000);
+    var throughput = new VideoThroughputHistory();
     var healthy = Telemetry(loss: 0, jitter: 0, rtt: 15, variance: 2) with { ReceivedMbps = 19 };
-    automatic.Observe(healthy, 0);
-    automatic.Observe(healthy, 1000);
-    automatic.Observe(healthy, 2000);
-    Equal(30000, automatic.TargetKbps);
-    Equal(19000, automatic.HistoricalThroughputKbps);
-    var congested = Telemetry(loss: 3, jitter: 1, rtt: 30, variance: 2);
-    for (var i = 3; i < 20; i++) automatic.Observe(congested, i * 1000L);
-    Equal(30000, automatic.TargetKbps);
+    throughput.Observe(healthy, 0);
+    throughput.Observe(healthy with { ReceivedMbps = 600 }, 1000);
+    throughput.Observe(healthy, 2000);
+    Equal(19000, throughput.HistoricalThroughputKbps);
+    throughput.Observe(healthy with { ReceivedMbps = 0 }, 62000);
+    Equal(0, throughput.HistoricalThroughputKbps);
+    Equal("balanced", StreamProfile.Default.AutoBitratePreference);
+    (StreamProfile.Default with { AutoBitratePreference = "stable" }).Validate();
+    Throws<ArgumentException>(() => (StreamProfile.Default with { AutoBitratePreference = "invalid" }).Validate());
     return Task.CompletedTask;
 }
 

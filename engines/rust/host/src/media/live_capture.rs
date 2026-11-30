@@ -67,6 +67,14 @@ impl LiveCapture {
         Ok((mode.width, mode.height, mode.fps))
     }
 
+    pub(super) fn bitrate(&self) -> Option<u32> {
+        self.opened
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|capture| capture.mode.bitrate_kbps)
+    }
+
     pub fn resize(&self, width: u32, height: u32, fps: u32) -> Result<(u32, u32, u32)> {
         ensure!(
             (320..=8192).contains(&width)

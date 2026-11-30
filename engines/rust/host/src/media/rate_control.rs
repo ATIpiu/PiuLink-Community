@@ -13,6 +13,7 @@ use std::{
 pub(super) struct RateControl {
     sequence: u64,
     capabilities_requested: bool,
+    bitrate_requested: bool,
     pending: VecDeque<RateRequest>,
     applying: Option<(u32, mpsc::Receiver<u32>)>,
 }
@@ -28,6 +29,7 @@ impl RateControl {
         match extension(operation, value) {
             Some(Extension::Reply(value)) => self.reply(operation, value, peer, key)?,
             Some(Extension::Capabilities) => self.capabilities_requested = true,
+            Some(Extension::CurrentBitrate) => self.bitrate_requested = true,
             Some(Extension::Change(request)) => {
                 if matches!(
                     (request, self.pending.back()),
@@ -65,6 +67,13 @@ impl RateControl {
             let op = *operation;
             self.applying = None;
             self.reply(op, confirmed, peer, key)?;
+        }
+        if self.bitrate_requested {
+            if let Some(bitrate) = live.bitrate() {
+                self.reply(2, bitrate, peer, key)?;
+                eprintln!("Live encoder bitrate readback {bitrate} kbps");
+                self.bitrate_requested = false;
+            }
         }
         if let Some(request) = self.pending.pop_front() {
             let op = request.operation();

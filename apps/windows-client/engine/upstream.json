@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 31,
+  "piulinkRevision": 32,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [
@@ -23,7 +23,8 @@
     "patches/0012-rust-session-termination.patch",
     "patches/0013-windows-fullscreen-bar.patch",
     "patches/0014-nonblocking-mouse-advisory.patch",
-    "patches/0015-start-connection-without-segue-delay.patch"
+    "patches/0015-start-connection-without-segue-delay.patch",
+    "patches/0016-rust-auto-bitrate.patch"
   ],
   "dependencyPatches": [
     {

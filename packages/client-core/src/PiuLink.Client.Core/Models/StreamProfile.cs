@@ -28,7 +28,8 @@ public sealed record StreamProfile(
     string ColorRange = "auto",
     int GamepadDeadzonePercent = 7,
     int DisplayScalePercent = 0,
-    bool ShareClipboard = true)
+    bool ShareClipboard = true,
+    string AutoBitratePreference = "balanced")
 {
     private static readonly Regex ResolutionPattern = new(
         "^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}$",
@@ -52,6 +53,11 @@ public sealed record StreamProfile(
         if (BitrateKbps is < 500 or > 500000)
         {
             throw new ArgumentOutOfRangeException(nameof(BitrateKbps), "Bitrate must be between 500 and 500000 Kbps.");
+        }
+
+        if (AutoBitratePreference is not ("balanced" or "stable" or "quality"))
+        {
+            throw new ArgumentException("Unsupported automatic bitrate preference.", nameof(AutoBitratePreference));
         }
 
         if (DisplayMode is not ("fullscreen" or "windowed" or "borderless"))

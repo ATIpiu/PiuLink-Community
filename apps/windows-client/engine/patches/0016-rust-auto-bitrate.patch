@@ -1,0 +1,379 @@
+diff --git a/app/streaming/piulinkbridge.cpp b/app/streaming/piulinkbridge.cpp
+--- a/app/streaming/piulinkbridge.cpp
++++ b/app/streaming/piulinkbridge.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <Limelight.h>
+ #include <SDL.h>
++#include "piulink_client_auto_bitrate.h"
+ 
+ #ifdef Q_OS_WIN32
+ #include <windows.h>
+@@ -18,6 +19,7 @@
+ 
+ namespace {
+ struct BridgeStats {
++    ULONGLONG sampleTime = 0;
+     double fps = 0;
+     double networkDroppedPercent = 0;
+     double jitterDroppedPercent = 0;
+@@ -31,16 +33,23 @@
+ HANDLE pipeHandle = INVALID_HANDLE_VALUE;
+ HANDLE workerHandle = nullptr;
+ std::atomic<bool> stopping(false);
++std::atomic<bool> connected(false);
+ std::atomic<long long> receivedBytes(0);
+ std::atomic<int> latestReceivedKbps(0);
+ std::atomic<int> historicalReceivedKbps(0);
+ std::atomic<int> latestTargetKbps(0);
+ std::atomic<int> latestAppliedKbps(0);
+ std::deque<std::pair<ULONGLONG, int>> throughputHistory;
+-CRITICAL_SECTION statsLock;
++SRWLOCK statsLock = SRWLOCK_INIT;
+ BridgeStats latestStats;
+ int ceilingKbps = 0;
+ int autoTargetKbps = 0;
++PlClientAutoBitrate* autoBitrateState = nullptr;
++bool autoBitrateQuerySent = false;
++bool autoBitrateChangeSent = false;
++bool autoBitrateUnavailable = false;
++int lastConfirmedKbps = 0;
++ULONGLONG consumedStatsTime = 0;
+ bool adaptiveRequested = false;
+ bool bitrateRequested = false;
+ bool adaptiveConfigured = false;
+@@ -96,6 +105,7 @@
+ void handleCommand(const std::string& line) {
+     int value;
+     if (parseValue(line, "setBitrateKbps", value) && value >= 500 && value <= 500000) {
++        if (autoBitrateState) return;
+         autoTargetKbps = (std::min)(value, ceilingKbps);
+         bitrateRequested = true;
+         lastBitrateAttempt = GetTickCount();
+@@ -125,9 +135,9 @@
+ 
+ void sendTelemetry(DWORD elapsedMs) {
+     BridgeStats stats;
+-    EnterCriticalSection(&statsLock);
++    AcquireSRWLockShared(&statsLock);
+     stats = latestStats;
+-    LeaveCriticalSection(&statsLock);
++    ReleaseSRWLockShared(&statsLock);
+ 
+     const auto bytes = receivedBytes.exchange(0);
+     const double receivedMbps = elapsedMs ? bytes * 8.0 / elapsedMs / 1000.0 : 0;
+@@ -144,10 +154,55 @@
+         std::sort(rates.begin(), rates.end());
+         lowerQuartileKbps = rates[(rates.size() - 1) / 4];
+     }
+-    const int bitrateAck = LiGetPiuLinkAck(1);
++    const int bitrateAck = LiGetPiuLinkAck(autoBitrateState && !autoBitrateChangeSent ? 2 : 1);
+     const int adaptiveAck = LiGetPiuLinkAck(3);
+     const DWORD now = GetTickCount();
+-    if (bitrateRequested && bitrateAck < 0 && now - lastBitrateAttempt >= 2000) {
++    if (autoBitrateState && !autoBitrateUnavailable) {
++        if (!autoBitrateQuerySent) {
++            // Query the negotiated encoder rate before changing it. The RTSP
++            // budget also includes FEC and audio and must not be sent as a
++            // video-only target.
++            lastBitrateAttempt = now;
++            autoBitrateQuerySent = true;
++            if (LiSendPiuLinkControl(2, 2) != 0) autoBitrateUnavailable = true;
++        }
++        else if (bitrateAck == 0 || (bitrateAck < 0 && now - lastBitrateAttempt >= 8000)) {
++            autoBitrateUnavailable = true;
++            if (lastConfirmedKbps > 0) autoTargetKbps = lastConfirmedKbps;
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Live automatic bitrate confirmation unavailable");
++        }
++        else if (bitrateAck > 0) {
++            if (lastConfirmedKbps == 0) {
++                autoTargetKbps = bitrateAck;
++                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Automatic bitrate confirmed: %d kbps", bitrateAck);
++            }
++            lastConfirmedKbps = bitrateAck;
++            if (stats.sampleTime > consumedStatsTime && sampleTime - stats.sampleTime <= 2500) {
++                consumedStatsTime = stats.sampleTime;
++                const auto targetKbps = pl_client_auto_bitrate_observe(
++                    autoBitrateState, sampleTime, static_cast<uint32_t>(bitrateAck),
++                    static_cast<uint32_t>((std::max)(0, receivedKbps)),
++                    static_cast<float>(stats.fps),
++                    static_cast<float>(stats.networkDroppedPercent),
++                    static_cast<float>(stats.jitterDroppedPercent),
++                    static_cast<float>(stats.decodeMs), static_cast<float>(stats.renderMs),
++                    static_cast<uint32_t>((std::max)(0, stats.rtt)));
++                if (targetKbps >= 500 && targetKbps <= static_cast<uint32_t>(ceilingKbps) &&
++                    targetKbps != static_cast<uint32_t>(bitrateAck)) {
++                    autoTargetKbps = static_cast<int>(targetKbps);
++                    lastBitrateAttempt = now;
++                    autoBitrateChangeSent = true;
++                    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Automatic bitrate request: %d kbps",
++                                autoTargetKbps);
++                    if (LiSendPiuLinkControl(1, autoTargetKbps) != 0) {
++                        autoTargetKbps = lastConfirmedKbps;
++                        autoBitrateUnavailable = true;
++                    }
++                }
++            }
++        }
++    }
++    if (!autoBitrateState && bitrateRequested && bitrateAck < 0 && now - lastBitrateAttempt >= 2000) {
+         lastBitrateAttempt = now;
+         LiSendPiuLinkControl(1, autoTargetKbps);
+     }
+@@ -156,7 +211,8 @@
+         LiSendPiuLinkControl(3, adaptiveRequested ? 1 : 0);
+     }
+     const bool adaptiveConfirmed = adaptiveAck == (adaptiveRequested ? 2 : 1);
+-    const int engineTarget = bitrateAck > 0 ? bitrateAck : autoTargetKbps;
++    const int engineTarget = autoBitrateState ? lastConfirmedKbps :
++        (bitrateAck > 0 ? bitrateAck : autoTargetKbps);
+     latestReceivedKbps.store(receivedKbps);
+     historicalReceivedKbps.store(lowerQuartileKbps);
+     latestTargetKbps.store(autoTargetKbps);
+@@ -178,7 +234,7 @@
+         adaptiveRequested ? "true" : "false", adaptiveConfirmed ? "true" : "false", adaptiveState,
+         stats.fps, stats.networkDroppedPercent, stats.jitterDroppedPercent, stats.rtt,
+         stats.rttVariance, stats.decodeMs, stats.renderMs);
+-    if (length > 0 && length < static_cast<int>(sizeof(json))) {
++    if (pipeHandle != INVALID_HANDLE_VALUE && length > 0 && length < static_cast<int>(sizeof(json))) {
+         DWORD written;
+         WriteFile(pipeHandle, json, static_cast<DWORD>(length), &written, nullptr);
+     }
+@@ -187,22 +243,32 @@
+ DWORD WINAPI workerProc(void*) {
+     char pipeName[256];
+     DWORD size = GetEnvironmentVariableA("PIULINK_ENGINE_PIPE", pipeName, sizeof(pipeName));
+-    if (size == 0 || size >= sizeof(pipeName)) return 0;
+-    std::string fullName = "\\\\.\\pipe\\" + std::string(pipeName);
+-    for (int attempt = 0; attempt < 100 && !stopping; attempt++) {
+-        pipeHandle = CreateFileA(fullName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+-                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+-        if (pipeHandle != INVALID_HANDLE_VALUE) break;
+-        Sleep(100);
+-    }
+-    if (pipeHandle == INVALID_HANDLE_VALUE) return 0;
++    if (size > 0 && size < sizeof(pipeName)) {
++        std::string fullName = "\\\\.\\pipe\\" + std::string(pipeName);
++        for (int attempt = 0; attempt < 100 && !stopping; attempt++) {
++            pipeHandle = CreateFileA(fullName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
++                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++            if (pipeHandle != INVALID_HANDLE_VALUE) break;
++            Sleep(100);
++        }
++    }
++    if (pipeHandle == INVALID_HANDLE_VALUE && !autoBitrateState) return 0;
+ 
+     std::string input;
+     DWORD lastTelemetry = GetTickCount();
+     while (!stopping) {
+         DWORD available = 0;
+-        if (!PeekNamedPipe(pipeHandle, nullptr, 0, nullptr, &available, nullptr)) break;
+-        if (available) {
++        if (!connected) {
++            Sleep(20);
++            continue;
++        }
++        if (pipeHandle != INVALID_HANDLE_VALUE &&
++            !PeekNamedPipe(pipeHandle, nullptr, 0, nullptr, &available, nullptr)) {
++            CloseHandle(pipeHandle);
++            pipeHandle = INVALID_HANDLE_VALUE;
++            if (!autoBitrateState) break;
++        }
++        if (available && pipeHandle != INVALID_HANDLE_VALUE) {
+             char buffer[1024];
+             DWORD read = 0;
+             if (!ReadFile(pipeHandle, buffer, (std::min<DWORD>)(available, sizeof(buffer)), &read, nullptr)) break;
+@@ -222,17 +288,30 @@
+         }
+         Sleep(20);
+     }
+-    CloseHandle(pipeHandle);
+-    pipeHandle = INVALID_HANDLE_VALUE;
++    if (pipeHandle != INVALID_HANDLE_VALUE) {
++        CloseHandle(pipeHandle);
++        pipeHandle = INVALID_HANDLE_VALUE;
++    }
+     return 0;
+ }
+ }
+ 
+-void PiuLinkBridgeStart(int initialBitrateKbps) {
++void PiuLinkBridgeStart(int initialBitrateKbps, int fps, bool autoEnabled) {
+     if (workerHandle) return;
+-    char automatic[2] = {};
+-    const bool autoEnabled = GetEnvironmentVariableA("PIULINK_AUTO_BITRATE", automatic, sizeof(automatic)) == 1 && automatic[0] == '1';
+-    ceilingKbps = autoEnabled ? 150000 : initialBitrateKbps;
++    ceilingKbps = initialBitrateKbps;
++    autoBitrateState = autoEnabled && initialBitrateKbps >= 500 && fps > 0
++        ? pl_client_auto_bitrate_new(static_cast<uint32_t>(initialBitrateKbps),
++                                     static_cast<uint32_t>(initialBitrateKbps),
++                                     static_cast<uint32_t>(fps))
++        : nullptr;
++    autoBitrateQuerySent = false;
++    autoBitrateChangeSent = false;
++    autoBitrateUnavailable = false;
++    lastConfirmedKbps = 0;
++    consumedStatsTime = 0;
++    AcquireSRWLockExclusive(&statsLock);
++    latestStats = {};
++    ReleaseSRWLockExclusive(&statsLock);
+     autoTargetKbps = initialBitrateKbps;
+     adaptiveRequested = false;
+     bitrateRequested = false;
+@@ -243,21 +322,41 @@
+     latestReceivedKbps = 0;
+     historicalReceivedKbps = 0;
+     latestTargetKbps = initialBitrateKbps;
+-    latestAppliedKbps = initialBitrateKbps;
++    latestAppliedKbps = autoBitrateState ? 0 : initialBitrateKbps;
+     throughputHistory.clear();
+     stopping = false;
+-    InitializeCriticalSection(&statsLock);
++    connected = false;
+     workerHandle = CreateThread(nullptr, 0, workerProc, nullptr, 0, nullptr);
+-}
++    if (!workerHandle) {
++        if (autoBitrateState) {
++            pl_client_auto_bitrate_free(autoBitrateState);
++            autoBitrateState = nullptr;
++        }
++    }
++}
++
++void PiuLinkBridgeConnectionStarted() { connected = true; }
+ 
+ void PiuLinkBridgeStop() {
+-    if (!workerHandle) return;
++    if (!workerHandle) {
++        if (autoBitrateState) {
++            pl_client_auto_bitrate_free(autoBitrateState);
++            autoBitrateState = nullptr;
++        }
++        return;
++    }
+     stopping = true;
+-    if (pipeHandle != INVALID_HANDLE_VALUE) CancelIoEx(pipeHandle, nullptr);
+-    WaitForSingleObject(workerHandle, 3000);
++    // Only the worker touches the pipe handle. Cancel a synchronous write
++    // while waiting for it to leave, including a write racing with stopping.
++    while (WaitForSingleObject(workerHandle, 20) == WAIT_TIMEOUT) {
++        CancelSynchronousIo(workerHandle);
++    }
+     CloseHandle(workerHandle);
+     workerHandle = nullptr;
+-    DeleteCriticalSection(&statsLock);
++    if (autoBitrateState) {
++        pl_client_auto_bitrate_free(autoBitrateState);
++        autoBitrateState = nullptr;
++    }
+ }
+ 
+ void PiuLinkBridgeAddReceivedBytes(int bytes) { receivedBytes += bytes; }
+@@ -268,6 +367,7 @@
+     // derived FPS fields. Calculate it here while the window timestamp and
+     // rendered-frame count are still available to the WPF telemetry bridge.
+     const DWORD elapsedMs = SDL_GetTicks() - stats.measurementStartTimestamp;
++    snapshot.sampleTime = GetTickCount64();
+     snapshot.fps = elapsedMs ? stats.renderedFrames * 1000.0 / elapsedMs : 0;
+     snapshot.networkDroppedPercent = stats.totalFrames ? stats.networkDroppedFrames * 100.0 / stats.totalFrames : 0;
+     snapshot.jitterDroppedPercent = stats.decodedFrames ? stats.pacerDroppedFrames * 100.0 / stats.decodedFrames : 0;
+@@ -276,9 +376,9 @@
+     snapshot.decodeMs = stats.decodedFrames ? static_cast<double>(stats.totalDecodeTime) / stats.decodedFrames : 0;
+     snapshot.renderMs = stats.renderedFrames ? static_cast<double>(stats.totalRenderTime) / stats.renderedFrames : 0;
+     std::strncpy(snapshot.codec, codecName(videoFormat), sizeof(snapshot.codec) - 1);
+-    EnterCriticalSection(&statsLock);
++    AcquireSRWLockExclusive(&statsLock);
+     latestStats = snapshot;
+-    LeaveCriticalSection(&statsLock);
++    ReleaseSRWLockExclusive(&statsLock);
+ }
+ 
+ PiuLinkBridgeNetworkStats PiuLinkBridgeGetNetworkStats() {
+@@ -287,7 +387,8 @@
+ }
+ 
+ #else
+-void PiuLinkBridgeStart(int) {}
++void PiuLinkBridgeStart(int, int, bool) {}
++void PiuLinkBridgeConnectionStarted() {}
+ void PiuLinkBridgeStop() {}
+ void PiuLinkBridgeAddReceivedBytes(int) {}
+ void PiuLinkBridgePublishVideoStats(const VIDEO_STATS&, int) {}
+diff --git a/app/streaming/piulinkbridge.h b/app/streaming/piulinkbridge.h
+--- a/app/streaming/piulinkbridge.h
++++ b/app/streaming/piulinkbridge.h
+@@ -2,7 +2,8 @@
+ 
+ #include "video/decoder.h"
+ 
+-void PiuLinkBridgeStart(int initialBitrateKbps);
++void PiuLinkBridgeStart(int initialBitrateKbps, int fps, bool autoBitrateEnabled);
++void PiuLinkBridgeConnectionStarted();
+ void PiuLinkBridgeStop();
+ void PiuLinkBridgeAddReceivedBytes(int bytes);
+ void PiuLinkBridgePublishVideoStats(const VIDEO_STATS& stats, int videoFormat);
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -17,6 +17,7 @@
+ #endif
+ 
+ #ifdef Q_OS_WIN32
++#include "piulink_client_auto_bitrate.h"
+ // Scaling the icon down on Win32 looks dreadful, so render at lower res
+ #define ICON_SIZE 32
+ #else
+@@ -1642,15 +1643,45 @@
+                                                                          false);
+     }
+ 
++#ifdef Q_OS_WIN32
++    const bool autoBitrateEnabled = qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE") == 1;
++    if (autoBitrateEnabled) {
++        const uint32_t route = static_cast<uint32_t>(qBound(0,
++            qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE_ROUTE"), 2));
++        const uint32_t preference = static_cast<uint32_t>(qBound(0,
++            qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE_PREFERENCE"), 2));
++        const uint32_t configuredCap = static_cast<uint32_t>(qMax(0, m_StreamConfig.bitrate));
++        const uint32_t startupBudget = pl_client_auto_bitrate_startup(
++            static_cast<uint32_t>(m_StreamConfig.width),
++            static_cast<uint32_t>(m_StreamConfig.height),
++            static_cast<uint32_t>(m_StreamConfig.fps), route, preference, configuredCap);
++        if (startupBudget >= 500 && startupBudget <= configuredCap) {
++            m_StreamConfig.bitrate = static_cast<int>(startupBudget);
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                        "Automatic bitrate startup budget: %u kbps (cap %u kbps, route %u, preference %u)",
++                        startupBudget, configuredCap, route, preference);
++        }
++        else {
++            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
++                        "Automatic bitrate policy returned invalid startup budget %u kbps; keeping configured cap %u kbps",
++                        startupBudget, configuredCap);
++        }
++    }
++#endif
++
++    PiuLinkBridgeStart(m_StreamConfig.bitrate, m_StreamConfig.fps,
++                       qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE") == 1);
+     int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
+                                 &m_VideoCallbacks, &m_AudioCallbacks,
+                                 NULL, 0, NULL, 0);
+     if (err != 0) {
++        PiuLinkBridgeStop();
+         // We already displayed an error dialog in the stage failure
+         // listener.
+         return false;
+     }
+ 
++    PiuLinkBridgeConnectionStarted();
+     emit connectionStarted();
+     return true;
+ }
+@@ -1751,7 +1782,6 @@
+ 
+     // We're now active
+     s_ActiveSession = this;
+-    PiuLinkBridgeStart(m_StreamConfig.bitrate);
+ 
+     // Initialize the gamepad code with our preferences
+     // NB: m_InputHandler must be initialize before starting the connection.

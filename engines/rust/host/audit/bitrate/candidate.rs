@@ -14,6 +14,7 @@ fn main() {
             match extension(operation, value) {
                 Some(Extension::Reply(result)) => println!("ack {operation} {result}"),
                 Some(Extension::Capabilities) => println!("ack 0 5"),
+                Some(Extension::CurrentBitrate) => println!("query {operation}"),
                 Some(Extension::Change(RateRequest::Manual(target))) => println!("request {target}"),
                 Some(Extension::Change(RateRequest::Adaptive(on))) => println!("adaptive {}", u8::from(on)),
                 None => {}

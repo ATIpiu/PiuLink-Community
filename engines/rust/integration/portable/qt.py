@@ -23,6 +23,7 @@ def prepare(platform, source, build):
     stage.mkdir(parents=True, exist_ok=True)
     if platform == "windows":
         shutil.copyfile(HERE / "piulink_client_audio.h", stage / "piulink_client_audio.h")
+        shutil.copyfile(HERE / "piulink_client_auto_bitrate.h", stage / "piulink_client_auto_bitrate.h")
         shutil.copyfile(HERE / "piulink_client_pacer.h", stage / "piulink_client_pacer.h")
         shutil.copyfile(HERE / "piulink_client_decoder.h", stage / "piulink_client_decoder.h")
         shutil.copyfile(HERE / "piulink_client_soundio.h", stage / "piulink_client_soundio.h")

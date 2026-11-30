@@ -115,7 +115,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         StreamSurface.StreamMouseHWheel += amount => _activeStream?.HScroll(amount);
         StreamSurface.Keyboard += (key,action,modifiers) => _activeStream?.Keyboard(key,action,modifiers);
         DataContext = this;
-        foreach (var combo in new[] { ResolutionCombo, FpsCombo, BitrateCombo, DisplayModeCombo, CodecCombo, AudioConfigCombo, CaptureSystemKeysCombo, ColorRangeCombo, GamepadDeadzoneCombo, HostDisplayCombo, DisplayScaleCombo })
+        foreach (var combo in new[] { ResolutionCombo, FpsCombo, BitrateCombo, AutoBitratePreferenceCombo, DisplayModeCombo, CodecCombo, AudioConfigCombo, CaptureSystemKeysCombo, ColorRangeCombo, GamepadDeadzoneCombo, HostDisplayCombo, DisplayScaleCombo })
             combo.SelectionChanged += StreamSetting_Changed;
         foreach (var check in new[] { GatherWindowsCheckBox, HdrCheckBox, DesktopMouseCheckBox, AutoBitrateCheckBox, ContentAdaptiveCheckBox, PerformanceOverlayCheckBox,
                      VsyncCheckBox, FramePacingCheckBox, MultiControllerCheckBox, PlayAudioOnHostCheckBox, MuteOnFocusLossCheckBox,
@@ -770,11 +770,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             }
             token.ThrowIfCancellationRequested();
             if (_closed || SelectedHost?.Id != host.Id) return;
-            // Select the bitrate once before the handshake. Runtime telemetry is
-            // diagnostic only and cannot change the target.
-            var launchProfile = profile.AutoBitrate
-                ? profile with { BitrateKbps = AutoBitrateController.RecommendedStartupKbps(endpoint, profile.Resolution, profile.FramesPerSecond), ContentAdaptive = false }
-                : profile with { ContentAdaptive = false };
+            var launchProfile = profile with { ContentAdaptive = false };
             _launchingQt = true;
             try { launched = await _qtMoonlight.LaunchStreamAsync(endpoint, appName, launchProfile, token); }
             finally { _launchingQt = false; }
@@ -785,7 +781,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             {
                 _activeEngineChannel = qtSession.Channel;
                 _lastEngineTelemetry = null;
-                _ = ReadEngineTelemetryAsync(qtSession.Channel, launchProfile.BitrateKbps, token);
+                _ = ReadEngineTelemetryAsync(qtSession.Channel, launchProfile, token);
                 if (profile.ShareClipboard)
                     clipboard = SyncStreamClipboardAsync(endpoint, sessionId, clipboardCancellation.Token);
             }
@@ -885,24 +881,26 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
     }
 
-    private async Task ReadEngineTelemetryAsync(PiuLinkEngineChannel channel, int initialKbps, CancellationToken token)
+    private async Task ReadEngineTelemetryAsync(PiuLinkEngineChannel channel, StreamProfile profile, CancellationToken token)
     {
-        var controller = new AutoBitrateController(initialKbps);
+        var throughput = new VideoThroughputHistory();
         var nextDiagnosticLog = DateTimeOffset.MinValue;
         try
         {
-            await channel.SendAsync(PiuLinkEngineCommand.SetBitrate(initialKbps), token);
+            if (!profile.AutoBitrate)
+                await channel.SendAsync(PiuLinkEngineCommand.SetBitrate(profile.BitrateKbps), token);
             await channel.SendAsync(PiuLinkEngineCommand.SetContentAdaptive(false), token);
             await foreach (var sample in channel.ReadTelemetryAsync(token))
             {
                 _lastEngineTelemetry = sample;
-                controller.Observe(sample, Environment.TickCount64);
+                throughput.Observe(sample, Environment.TickCount64);
+                var target = sample.AutoTargetKbps > 0 ? sample.AutoTargetKbps : profile.BitrateKbps;
                 if (DateTimeOffset.UtcNow >= nextDiagnosticLog)
                 {
                     await ClientLog.WriteAsync(
                         $"Qt telemetry: fps={sample.FramesPerSecond:F1}; recvMbps={sample.ReceivedMbps:F1}; " +
-                        $"rxP25_60sKbps={controller.HistoricalThroughputKbps}; " +
-                         $"targetKbps={initialKbps}; engineKbps={sample.EngineTargetKbps}; " +
+                        $"rxP25_60sKbps={throughput.HistoricalThroughputKbps}; " +
+                        $"targetKbps={target}; engineKbps={sample.EngineTargetKbps}; " +
                         $"networkDrop={sample.NetworkDroppedPercent:F2}%; jitterDrop={sample.JitterDroppedPercent:F2}%; " +
                         $"rtt={sample.RoundTripTimeMs}±{sample.RoundTripVarianceMs}ms; " +
                         $"decode={sample.DecodeTimeMs:F2}ms; render={sample.RenderTimeMs:F2}ms; codec={sample.Codec}; " +
@@ -912,7 +910,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 await Dispatcher.InvokeAsync(() =>
                 {
                     PerformanceText.Text =
-                        $"视频实收 {sample.ReceivedMbps:F1} Mbps  ·  60秒实收低位 {controller.HistoricalThroughputKbps / 1000.0:F1} Mbps（画面用量）  ·  固定目标 {initialKbps / 1000.0:F1} Mbps\n" +
+                        $"视频实收 {sample.ReceivedMbps:F1} Mbps  ·  60秒实收低位 {throughput.HistoricalThroughputKbps / 1000.0:F1} Mbps  ·  {(profile.AutoBitrate ? "自动目标" : "手动目标")} {target / 1000.0:F1} Mbps\n" +
                         $"Host 目标 {sample.EngineTargetKbps / 1000.0:F1} Mbps  ·  技术上限 {sample.NegotiatedCeilingKbps / 1000.0:F1} Mbps  ·  {sample.FramesPerSecond:F1} FPS  ·  {sample.Codec}\n" +
                         $"丢帧 {sample.NetworkDroppedPercent:F2}%  ·  抖动 {sample.JitterDroppedPercent:F2}%  ·  RTT {sample.RoundTripTimeMs}±{sample.RoundTripVarianceMs} ms\n" +
                         $"解码 {sample.DecodeTimeMs:F2} ms  ·  渲染 {sample.RenderTimeMs:F2} ms  ·  内容自适应 {AdaptiveLabel(sample)}";
@@ -995,6 +993,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         SelectTag(BitrateCombo, profile.BitrateKbps.ToString()); SelectTag(DisplayModeCombo, profile.DisplayMode);
         SelectTag(CodecCombo, profile.VideoCodec); HdrCheckBox.IsChecked = profile.EnableHdr; DesktopMouseCheckBox.IsChecked = profile.DesktopMouseMode;
         AutoBitrateCheckBox.IsChecked = profile.AutoBitrate; ContentAdaptiveCheckBox.IsChecked = false;
+        SelectTag(AutoBitratePreferenceCombo, profile.AutoBitratePreference);
         PerformanceOverlayCheckBox.IsChecked = profile.ShowPerformanceOverlay;
         VsyncCheckBox.IsChecked = profile.EnableVsync; FramePacingCheckBox.IsChecked = profile.FramePacing;
         SelectTag(AudioConfigCombo, profile.AudioConfiguration); MultiControllerCheckBox.IsChecked = profile.MultiController;
@@ -1114,7 +1113,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         SwapGamepadFaceButtonsCheckBox.IsChecked == true, Yuv444CheckBox.IsChecked == true,
         GetSelectedTag(CaptureSystemKeysCombo), VirtualGamepadEnabledCheckBox.IsChecked == true,
         GetSelectedTag(ColorRangeCombo), int.Parse(GetSelectedTag(GamepadDeadzoneCombo)),
-        int.Parse(GetSelectedTag(DisplayScaleCombo)), ShareClipboardCheckBox.IsChecked == true);
+        int.Parse(GetSelectedTag(DisplayScaleCombo)), ShareClipboardCheckBox.IsChecked == true,
+        GetSelectedTag(AutoBitratePreferenceCombo));
 
     private async void StreamSetting_Changed(object sender, RoutedEventArgs e) {
         if (ReferenceEquals(sender, AutoBitrateCheckBox)) UpdateBitrateModeUi();
@@ -1148,7 +1148,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     private void UpdateBitrateModeUi() {
         var automatic = AutoBitrateCheckBox.IsChecked == true;
         BitrateCombo.IsEnabled = !automatic;
-        AutoBitrateHintText.Visibility = automatic ? Visibility.Visible : Visibility.Collapsed;
+        AutoBitratePreferenceRow.Visibility = automatic ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async Task SaveDraftsAsync() {

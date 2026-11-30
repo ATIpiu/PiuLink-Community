@@ -60,6 +60,7 @@ pub enum VideoRequest {
 pub enum Extension {
     Reply(u32),
     Capabilities,
+    CurrentBitrate,
     Change(RateRequest),
 }
 
@@ -89,6 +90,7 @@ pub fn extension(operation: u32, value: u32) -> Option<Extension> {
         (0, _) => Some(Extension::Capabilities),
         (1, 500..=150_000) => Some(Extension::Change(RateRequest::Manual(value))),
         (3, 0 | 1) => Some(Extension::Change(RateRequest::Adaptive(value == 1))),
+        (2, 2) => Some(Extension::CurrentBitrate),
         (1, _) | (2, 0 | 1) => Some(Extension::Reply(0)),
         _ => None,
     }

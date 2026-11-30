@@ -362,7 +362,13 @@
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="自动选择网络用量" Tag="按当前画面设置自动决定用多少带宽。关闭后可以手动限制网速用量。">
             <CheckBox x:Name="AutoBitrateCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="自动选择网络用量"/>
           </HeaderedContentControl>
-          <TextBlock x:Name="AutoBitrateHintText" Text="按当前画质和网络选择，连接后保持不变。" Foreground="{DynamicResource MutedBrush}" FontSize="11" TextWrapping="Wrap" Margin="18,3,0,0"/>
+          <HeaderedContentControl x:Name="AutoBitratePreferenceRow" Style="{StaticResource PreferenceRow}" Header="自动码率偏好" Tag="稳定优先用较低码率起步。均衡适合日常远控，画质优先适合接收性能较好的设备。">
+            <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="自动码率偏好" x:Name="AutoBitratePreferenceCombo" SelectedIndex="0">
+              <ComboBoxItem Content="均衡" Tag="balanced"/>
+              <ComboBoxItem Content="稳定优先" Tag="stable"/>
+              <ComboBoxItem Content="画质优先" Tag="quality"/>
+            </ComboBox>
+          </HeaderedContentControl>
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="网络用量" Tag="调高能减少快速运动时的模糊，也更占带宽。卡顿或使用手机流量时可以调低。">
             <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="网络用量" x:Name="BitrateCombo" SelectedIndex="1">
               <ComboBoxItem Content="10 Mbps" Tag="10000"/>

@@ -15,6 +15,8 @@ mod frame;
 #[cfg(any(target_os = "windows", test))]
 mod client_audio;
 #[cfg(any(target_os = "windows", test))]
+mod client_auto_bitrate;
+#[cfg(any(target_os = "windows", test))]
 mod client_connection;
 #[cfg(target_os = "windows")]
 mod client_control_cipher;

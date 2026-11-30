@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using PiuLink.Client.Core.Models;
 using PiuLink.Client.Core.Networking;
 
@@ -95,7 +96,7 @@ public sealed class MoonlightQtCommandService
                 arguments.InsertRange(1, ["--no-vsync", "--no-frame-pacing", "--video-decoder", "hardware"]);
             }
             var codecPolicy = AutoCodecPolicy.Decide(endpoint, profile);
-            var process = StartInteractiveProcess(arguments, channel.PipeName, profile.ColorRange, codecPolicy,
+            var process = StartInteractiveProcess(arguments, channel.PipeName, profile, endpoint, codecPolicy,
                 GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""));
             session = new MoonlightQtStreamSession(process, channel);
             // Give process startup failures a chance to surface before WPF
@@ -129,7 +130,7 @@ public sealed class MoonlightQtCommandService
 
     // Stock Moonlight.app supports Qt command-line options but has no PiuLink telemetry pipe.
     public Process LaunchExternalStream(HostEndpoint endpoint, string app, StreamProfile profile) =>
-        StartInteractiveProcess(MoonlightCommandBuilder.Stream(endpoint, app, profile, integratedEngine: false), null, profile.ColorRange,
+        StartInteractiveProcess(MoonlightCommandBuilder.Stream(endpoint, app, profile, integratedEngine: false), null, profile, endpoint,
             AutoCodecPolicy.Decide(endpoint, profile), GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""));
 
     public Task<MoonlightCommandResult> ExecuteAsync(
@@ -222,7 +223,20 @@ public sealed class MoonlightQtCommandService
         }
     }
 
-    private Process StartInteractiveProcess(IReadOnlyList<string> arguments, string? enginePipeName, string colorRange, AutoCodecDecision codecPolicy, string displayLease)
+    private static string AutoBitrateRoute(HostEndpoint endpoint)
+    {
+        if (endpoint.IsTailscaleAddress) return "2";
+        if (!IPAddress.TryParse(endpoint.Host, out var address) || IPAddress.IsLoopback(address)) return "0";
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        if (address.IsIPv6LinkLocal) return "1";
+        var bytes = address.GetAddressBytes();
+        if (bytes.Length == 4 && (bytes[0] == 10 || (bytes[0] == 172 && bytes[1] is >= 16 and <= 31)
+            || (bytes[0] == 192 && bytes[1] == 168))) return "1";
+        return "0";
+    }
+
+    private Process StartInteractiveProcess(IReadOnlyList<string> arguments, string? enginePipeName, StreamProfile profile,
+        HostEndpoint endpoint, AutoCodecDecision codecPolicy, string displayLease)
     {
         var process = new Process
         {
@@ -236,11 +250,18 @@ public sealed class MoonlightQtCommandService
         };
         process.StartInfo.Environment["PIULINK_QT_HEADLESS"] = "1";
         if (enginePipeName != null) process.StartInfo.Environment["PIULINK_ENGINE_PIPE"] = enginePipeName;
-        process.StartInfo.Environment["PIULINK_AUTO_BITRATE"] = "0";
+        process.StartInfo.Environment["PIULINK_AUTO_BITRATE"] = profile.AutoBitrate ? "1" : "0";
+        process.StartInfo.Environment["PIULINK_AUTO_BITRATE_ROUTE"] = AutoBitrateRoute(endpoint);
+        process.StartInfo.Environment["PIULINK_AUTO_BITRATE_PREFERENCE"] = profile.AutoBitratePreference switch
+        {
+            "stable" => "1",
+            "quality" => "2",
+            _ => "0"
+        };
         process.StartInfo.Environment["PIULINK_CODEC_POLICY"] = codecPolicy.PreferAv1 ? "efficiency" : "balanced";
         process.StartInfo.Environment["PIULINK_DISPLAY_LEASE"] = displayLease;
-        if (colorRange == "limited") process.StartInfo.Environment["COLOR_RANGE_OVERRIDE"] = "0";
-        else if (colorRange == "full") process.StartInfo.Environment["COLOR_RANGE_OVERRIDE"] = "1";
+        if (profile.ColorRange == "limited") process.StartInfo.Environment["COLOR_RANGE_OVERRIDE"] = "0";
+        else if (profile.ColorRange == "full") process.StartInfo.Environment["COLOR_RANGE_OVERRIDE"] = "1";
         foreach (var argument in arguments)
         {
             process.StartInfo.ArgumentList.Add(argument);

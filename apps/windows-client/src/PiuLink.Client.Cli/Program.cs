@@ -28,6 +28,7 @@ const string help = """
     Stream options override the saved profile for this run:
       --resolution WIDTHxHEIGHT   --fps NUMBER   --bitrate KBPS   --display-id ID
       --display-mode windowed|fullscreen|borderless
+      --auto-bitrate balanced|stable|quality
     """;
 
 Console.OutputEncoding = new UTF8Encoding(false);
@@ -219,6 +220,9 @@ static (StreamProfile Profile, string? DisplayId) ApplyStreamOptions(HostProfile
             case "--bitrate":
                 profile = profile with { BitrateKbps = ParseNumber(value, "--bitrate"), AutoBitrate = false };
                 break;
+            case "--auto-bitrate":
+                profile = profile with { AutoBitrate = true, AutoBitratePreference = value };
+                break;
             case "--display-id" when !string.IsNullOrWhiteSpace(value) && !value.StartsWith('-'):
                 displayId = value;
                 break;
@@ -248,13 +252,7 @@ async Task<int> StreamAsync(HostEndpoint endpoint, string app, StreamProfile pro
     var permit = await AuthorizeStreamAsync(endpoint, invitation, token);
     var inventory = await companion.GetInventoryAsync(endpoint, token);
     var display = HostCompanionClient.ResolveStreamDisplay(inventory, displayId, profile);
-    var launchProfile = profile with
-    {
-        BitrateKbps = profile.AutoBitrate
-            ? AutoBitrateController.RecommendedStartupKbps(endpoint, profile.Resolution, profile.FramesPerSecond)
-            : profile.BitrateKbps,
-        ContentAdaptive = false
-    };
+    var launchProfile = profile with { ContentAdaptive = false };
 
     try
     {

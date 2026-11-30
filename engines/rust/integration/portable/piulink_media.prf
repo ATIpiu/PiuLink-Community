@@ -21,6 +21,8 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         rustlib = $$PIULINK_STAGE/target/release/piulink_stream_core.lib
         INCLUDEPATH += "$$PIULINK_STAGE"
         QMAKE_LFLAGS += /EXPORT:pl_client_pacer_vsync_target /EXPORT:pl_client_pacer_render_target
+        QMAKE_LFLAGS += /EXPORT:pl_client_auto_bitrate_startup /EXPORT:pl_client_auto_bitrate_new
+        QMAKE_LFLAGS += /EXPORT:pl_client_auto_bitrate_observe /EXPORT:pl_client_auto_bitrate_free
         QMAKE_LFLAGS += /EXPORT:pl_client_decoder_observe /EXPORT:pl_client_decoder_decoded
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_begin /EXPORT:pl_client_audio_sdl_submit
         QMAKE_LFLAGS += /EXPORT:pl_client_soundio_score /EXPORT:pl_client_soundio_write

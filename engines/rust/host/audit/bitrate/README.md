@@ -21,3 +21,11 @@ The Windows receiver's telemetry echoes the requested value when a positive repl
 The 0.2.185.33 Windows suite upgraded the installed Host to 0.2.210, retained seven pairings and its host identity, and ran the Rust service with Sunshine absent. M367FC connected using its original saved LAN card twice, rendering 3840×2160 after 1.119 and 1.183 seconds. Android presentation timestamps advanced in both sessions. The tablet received the unsupported content-adaptation reply and did not request a bitrate change during these samples. The installed Host returned to zero streams and zero current applications after each disconnect.
 
 The current external FFmpeg backend opens a new encoder when the target changes. The original direct NVENC backend calls nvEncReconfigureEncoder on the current session. Direct reconfiguration, per-frame QP observations, adaptive target selection and cursor negotiation remain open.
+
+## Windows Rust client startup and feedback
+
+The encrypted control request with operation 2 and value 2 reads the active encoder target from the current capture. It does not reconfigure the encoder. The existing rate-change request with operation 1 remains unchanged. The Qt .32 receiver distinguishes the RTSP transport budget, the last confirmed encoder target and the current requested rate. Live feedback starts after the initial readback. Older Hosts continue at the negotiated budget when the readback is unavailable.
+
+RustAnything replayed all 46 existing C++ bitrate fixtures against the Rust candidate. Five Rust client policy tests covered the startup profiles, a 45 Mbps stream with continuing 1.2 FPS, loss response, bounded recovery and invalid telemetry.
+
+The original Windows pairing displayed a HEVC 2560×1440 at 60 FPS desktop in five isolated sessions. The three automatic profiles negotiated 10,000, 8,000 and 15,000 kbps. The Host read back 7,308, 5,708 and 10,988 kbps respectively. The manual 45,000 kbps session retained a 34,988 kbps negotiated encoder target. A loopback trial repeatedly suspended the receiver for 800 ms to create presentation pressure. Rust requested 3,654 kbps from an initial 7,308 kbps, the Host acknowledged it, and the session disconnected normally. The receiver recorded two visible desktop transitions in each session. The original separate Windows computer and its LAN path remain to be retested.
