@@ -1,0 +1,40 @@
+# Encrypted RTSP record rejection
+
+The pinned Sunshine source is `work/tablet-rust-host-reconnect/sunshine-pin/src/rtsp.cpp`.
+Its encrypted-header handler sends an encrypted `400 BAD REQUEST` for an
+incomplete header, an unencrypted record, a payload that exceeds its 2,048-byte message buffer,
+or an incomplete/authentication-failing body, then closes that TCP connection (source lines
+133–166 and 187–202). The handler passes a sequence of zero and no options to the
+pinned C serializer. It emits the status line and terminating blank line.
+The receive buffer is declared as `std::array<char, 2048>` at line 393.
+
+The Rust session now sends the same encrypted error before dropping a rejected socket. The current
+Rust implementation's 65,536-byte payload limit is preserved until the published clients' maximum
+ANNOUNCE size has been measured against Sunshine's stricter 2,048-byte buffer. Error replies use
+the existing response encryption key and next server response sequence; there is no plaintext
+fallback. The normal request reader now uses one two-second deadline across header and body reads,
+so repeated partial reads cannot extend the wait by restarting the per-read timeout.
+
+The production-path loopback tests in `src/session.rs` cover an EOF before any header bytes, a
+short header, a payload above Rust's retained limit, an invalid authentication tag, an idle peer,
+and a client that drips header bytes. The first five receive a decryptable `400` with sequence 1
+and exact response text where the client has the session key. The drip test confirms the total
+deadline fires within one second with a 200 ms test deadline. An encrypted record within the
+current Rust payload limit is also accepted. The production accept loop is tested by negotiating
+on the same session immediately after a rejected connection. Existing RTSP rejection tests confirm a bad client
+key still receives a response encrypted under the Host's session key, which that client cannot
+authenticate.
+
+The production accept-loop test also sends a valid encrypted record with an invalid RTSP
+content length. The same encrypted error was returned before a subsequent valid setup.
+
+Run the focused Windows Host tests from the repository root:
+
+```powershell
+& 'C:\Users\15227\.cargo\bin\cargo.exe' test --manifest-path engines/rust/host/Cargo.toml session::tests:: --locked
+```
+
+RustAnything matched every plaintext response byte against Sunshine's pinned C serializer for
+this status and empty options. Loopback tests cover socket closure and encrypted framing. A
+direct differential run of the original C++ socket remains open, along with the strict
+2,048-byte cap comparison for the shipped Client's maximum ANNOUNCE.

@@ -514,6 +514,7 @@ struct Transport {
     connect: u32,
     id: String,
 }
+const MAX_RTSP_PAYLOAD_SIZE: u32 = 65_536;
 impl Transport {
     fn new(local: HostAddress, base: Option<u16>, encoder: Selection) -> Result<Self> {
         // The authenticated local endpoint supplies the UDP family and source address.
@@ -571,12 +572,14 @@ impl Transport {
                 continue;
             }
             socket.set_nonblocking(false)?;
-            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
             socket.set_write_timeout(Some(Duration::from_secs(2)))?;
             let (seq, msg) = match read_request(&mut socket, key) {
                 Ok(request) => request,
                 Err(e) => {
-                    eprintln!("Rejected RTSP record: {e}");
+                    reject_request(&mut socket, key, &mut outgoing, e);
+                    // The pinned Sunshine server closes this TCP connection after
+                    // rejecting a malformed, oversized, truncated, or unauthenticated
+                    // encrypted record. The reader bounds the entire record to 2 s.
                     continue;
                 }
             };
@@ -584,25 +587,14 @@ impl Transport {
                 continue;
             }
             incoming = seq;
-            let (head, body) = msg.split_once("\r\n\r\n").context("missing RTSP header")?;
-            let mut lines = head.split("\r\n");
-            let mut request = lines.next().unwrap_or("").split_whitespace();
-            let method = request.next().unwrap_or("");
-            let target = request.next().unwrap_or("");
-            ensure!(request.next() == Some("RTSP/1.0"), "invalid RTSP request");
-            let headers: Vec<_> = lines.filter_map(|s| s.split_once(':')).collect();
-            let field = |name: &str| {
-                headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v.trim())
+            let request = match Request::parse(&msg, &self.id) {
+                Ok(request) => request,
+                Err(e) => {
+                    reject_request(&mut socket, key, &mut outgoing, e);
+                    continue;
+                }
             };
-            let cseq = field("CSeq").context("missing CSeq")?.parse::<u32>()?;
-            let len = field("Content-Length").unwrap_or("0").parse::<usize>()?;
-            ensure!(len == body.len(), "invalid SDP length");
-            if let Some(id) = field("Session") {
-                ensure!(id == self.id, "unexpected session ID");
-            }
+            let Request { method, target, body, cseq, host } = request;
             let mut extra = String::new();
             let mut payload = String::new();
             let mut play = false;
@@ -645,7 +637,7 @@ impl Transport {
                     }
                 }
                 "ANNOUNCE" if setup == 7 => {
-                    match media::Mode::negotiate(body, field("Host"), self.surround, self.encoder)
+                    match media::Mode::negotiate(body, host, self.surround, self.encoder)
                         .and_then(|m| m.check_launch(self.requested_mode.as_deref()))
                     {
                         Ok(m) => {
@@ -715,27 +707,119 @@ impl Transport {
         Ok(())
     }
 }
+
+struct Request<'a> {
+    method: &'a str,
+    target: &'a str,
+    body: &'a str,
+    cseq: u32,
+    host: Option<&'a str>,
+}
+
+impl<'a> Request<'a> {
+    fn parse(msg: &'a str, session_id: &str) -> Result<Self> {
+        let (head, body) = msg.split_once("\r\n\r\n").context("missing RTSP header")?;
+        let (line, headers) = head.split_once("\r\n").context("missing RTSP headers")?;
+        let mut request = line.split_whitespace();
+        let method = request.next().context("missing RTSP method")?;
+        let target = request.next().context("missing RTSP target")?;
+        ensure!(request.next() == Some("RTSP/1.0"), "invalid RTSP request");
+        let field = |name: &str| {
+            headers
+                .split("\r\n")
+                .filter_map(|line| line.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim())
+        };
+        let cseq = field("CSeq").context("missing CSeq")?.parse()?;
+        let len = field("Content-Length").unwrap_or("0").parse::<usize>()?;
+        ensure!(len == body.len(), "invalid SDP length");
+        if let Some(id) = field("Session") {
+            ensure!(id == session_id, "unexpected session ID");
+        }
+        Ok(Self {
+            method,
+            target,
+            body,
+            cseq,
+            host: field("Host"),
+        })
+    }
+}
+
+fn reject_request(socket: &mut TcpStream, key: &[u8; 16], outgoing: &mut u32, error: anyhow::Error) {
+    eprintln!("Rejected RTSP record: {error}");
+    if let Err(reply_error) = send_bad_request(socket, key, outgoing) {
+        eprintln!("Unable to send encrypted RTSP error: {reply_error}");
+    }
+}
+
+fn send_bad_request(socket: &mut TcpStream, key: &[u8; 16], outgoing: &mut u32) -> Result<()> {
+    *outgoing = (*outgoing)
+        .checked_add(1)
+        .context("RTSP sequence exhausted")?;
+    let mut record = vec![0; rtsp_record::HEADER];
+    record.extend_from_slice(b"RTSP/1.0 400 BAD REQUEST\r\n\r\n");
+    ensure!(
+        rtsp_record::seal(key, true, *outgoing, &mut record),
+        "RTSP error reply encryption failed"
+    );
+    socket.write_all(&record)?;
+    Ok(())
+}
+
 fn read_request(socket: &mut TcpStream, key: &[u8; 16]) -> Result<(u32, String)> {
-    let mut header = [0; 24];
-    socket.read_exact(&mut header)?;
+    read_request_with_timeout(socket, key, Duration::from_secs(2))
+}
+
+fn read_request_with_timeout(
+    socket: &mut TcpStream,
+    key: &[u8; 16],
+    timeout: Duration,
+) -> Result<(u32, String)> {
+    let deadline = Instant::now() + timeout;
+    let mut header = [0; rtsp_record::HEADER];
+    read_exact_before(socket, &mut header, deadline)?;
     let length = u32::from_be_bytes(header[..4].try_into()?) ^ (1 << 31);
-    ensure!((1..=65536).contains(&length), "invalid RTSP record size");
+    ensure!((1..=MAX_RTSP_PAYLOAD_SIZE).contains(&length), "invalid RTSP record size");
     let seq = u32::from_be_bytes(header[4..8].try_into()?);
     let mut record = header.to_vec();
-    record.resize(24 + length as usize, 0);
-    socket.read_exact(&mut record[24..])?;
+    record.resize(rtsp_record::HEADER + length as usize, 0);
+    read_exact_before(socket, &mut record[rtsp_record::HEADER..], deadline)?;
     ensure!(
         rtsp_record::open(key, false, &mut record),
         "RTSP authentication failed"
     );
-    let msg = String::from_utf8(record.split_off(24)).map_err(|_| anyhow!("invalid RTSP text"))?;
+    let msg = String::from_utf8(record.split_off(rtsp_record::HEADER))
+        .map_err(|_| anyhow!("invalid RTSP text"))?;
     Ok((seq, msg))
+}
+
+fn read_exact_before(socket: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> std::io::Result<()> {
+    let mut received = 0;
+    while received < buffer.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "RTSP record read deadline expired",
+            ));
+        }
+        socket.set_read_timeout(Some(remaining))?;
+        match socket.read(&mut buffer[received..]) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(size) => received += size,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Shutdown};
 
     fn loopback() -> HostAddress {
         "127.0.0.1".parse().unwrap()
@@ -764,6 +848,23 @@ mod tests {
         target: &str,
         body: &str,
     ) -> Option<String> {
+        let mut record = exchange_raw(address, port, key, seq, method, target, body);
+        if record.is_empty() {
+            return None;
+        }
+        assert!(rtsp_record::open(key, true, &mut record));
+        String::from_utf8(record.split_off(24)).ok()
+    }
+
+    fn exchange_raw(
+        address: HostAddress,
+        port: u16,
+        key: &[u8; 16],
+        seq: u32,
+        method: &str,
+        target: &str,
+        body: &str,
+    ) -> Vec<u8> {
         let mut socket = TcpStream::connect(address.with_port(port)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -779,11 +880,129 @@ mod tests {
         socket.write_all(&request).unwrap();
         let mut record = vec![];
         socket.read_to_end(&mut record).unwrap();
-        if record.is_empty() {
-            return None;
+        record
+    }
+
+    fn rejected_record(input: &[u8], timeout: Duration, close_write: bool) -> (u32, String) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let key = [0x61; 16];
+        let server_key = key;
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(timeout)).unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut outgoing = 0;
+            assert!(read_request_with_timeout(&mut socket, &server_key, timeout).is_err());
+            send_bad_request(&mut socket, &server_key, &mut outgoing).unwrap();
+            outgoing
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+        client.write_all(input).unwrap();
+        if close_write {
+            client.shutdown(Shutdown::Write).unwrap();
         }
-        assert!(rtsp_record::open(key, true, &mut record));
-        String::from_utf8(record.split_off(24)).ok()
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let outgoing = server.join().unwrap();
+        assert!(rtsp_record::open(&key, true, &mut response));
+        assert_eq!(u32::from_be_bytes(response[4..8].try_into().unwrap()), outgoing);
+        let text = String::from_utf8(response.split_off(24)).unwrap();
+        assert_eq!(
+            text,
+            "RTSP/1.0 400 BAD REQUEST\r\n\r\n"
+        );
+        (outgoing, text)
+    }
+
+    #[test]
+    fn malformed_oversized_and_unauthenticated_records_get_encrypted_400_then_close() {
+        let mut oversized = vec![0; rtsp_record::HEADER];
+        oversized[..4].copy_from_slice(&(0x8001_0001u32).to_be_bytes());
+        let mut unauthenticated = vec![0; 24];
+        unauthenticated[..4].copy_from_slice(&(0x8000_0001u32).to_be_bytes());
+        unauthenticated.extend_from_slice(&[0; 1]);
+        for input in [&[][..], &[0; 8][..], oversized.as_slice(), unauthenticated.as_slice()] {
+            assert_eq!(
+                rejected_record(input, Duration::from_millis(100), true).0,
+                1,
+                "input length {}",
+                input.len()
+            );
+        }
+        // An idle peer is bounded by the socket's existing read timeout and
+        // receives the same authenticated error response before this socket closes.
+        assert_eq!(
+            rejected_record(&[], Duration::from_millis(100), false).0,
+            1
+        );
+    }
+
+    #[test]
+    fn encrypted_record_within_the_existing_rust_limit_is_accepted() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let key = [0x62; 16];
+        let server_key = key;
+        let payload_len = MAX_RTSP_PAYLOAD_SIZE as usize;
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            read_request(&mut socket, &server_key).unwrap()
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut record = vec![0; rtsp_record::HEADER + payload_len];
+        record[rtsp_record::HEADER..].fill(b'A');
+        assert!(rtsp_record::seal(&key, false, 7, &mut record));
+        client.write_all(&record).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let (sequence, message) = server.join().unwrap();
+        assert_eq!(sequence, 7);
+        assert_eq!(message.len(), payload_len);
+    }
+
+    #[test]
+    fn repeated_partial_header_reads_share_one_total_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let key = [0x63; 16];
+        let server_key = key;
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+            let started = Instant::now();
+            let mut outgoing = 0;
+            assert!(read_request_with_timeout(
+                &mut socket,
+                &server_key,
+                Duration::from_millis(200)
+            )
+            .is_err());
+            assert!(started.elapsed() < Duration::from_secs(1));
+            send_bad_request(&mut socket, &server_key, &mut outgoing).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut trickle = client.try_clone().unwrap();
+        let writer = thread::spawn(move || {
+            for _ in 0..40 {
+                if trickle.write_all(&[0]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        server.join().unwrap();
+        let _ = writer.join();
+        assert!(rtsp_record::open(&key, true, &mut response));
+        assert_eq!(
+            String::from_utf8(response.split_off(rtsp_record::HEADER)).unwrap(),
+            "RTSP/1.0 400 BAD REQUEST\r\n\r\n"
+        );
     }
 
     #[test]
@@ -829,7 +1048,34 @@ mod tests {
                 )
             });
             let result = std::panic::catch_unwind(|| {
+                // Exercise the production accept loop and then negotiate on the
+                // same session to verify only the rejected socket was closed.
+                let mut rejected = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                rejected.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                rejected.write_all(&[0; 8]).unwrap();
+                rejected.shutdown(Shutdown::Write).unwrap();
+                let mut error = Vec::new();
+                rejected.read_to_end(&mut error).unwrap();
+                assert!(rtsp_record::open(&key, true, &mut error));
+                assert_eq!(
+                    &error[rtsp_record::HEADER..],
+                    b"RTSP/1.0 400 BAD REQUEST\r\n\r\n"
+                );
+                let mut rejected = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                rejected.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut record = vec![0; rtsp_record::HEADER];
+                record.extend_from_slice(b"OPTIONS / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 1\r\n\r\n");
+                assert!(rtsp_record::seal(&key, false, 1, &mut record));
+                rejected.write_all(&record).unwrap();
+                let mut error = Vec::new();
+                rejected.read_to_end(&mut error).unwrap();
+                assert!(rtsp_record::open(&key, true, &mut error));
+                assert_eq!(
+                    &error[rtsp_record::HEADER..],
+                    b"RTSP/1.0 400 BAD REQUEST\r\n\r\n"
+                );
                 let request = |seq, method: &str, target: &str, body: &str, code: &str| {
+                    let seq = seq + 1;
                     let response = exchange_request(loopback(), port, &key, seq, method, target, body)
                         .expect("authenticated RTSP response");
                     let (headers, payload) = response.split_once("\r\n\r\n").unwrap();
@@ -945,7 +1191,7 @@ mod tests {
                     .unwrap()
             });
             let result = std::panic::catch_unwind(|| {
-                assert!(exchange(port, &[0x42; 16], 1, "OPTIONS").is_none());
+                assert!(!exchange_raw(loopback(), port, &[0x42; 16], 1, "OPTIONS", "/", "").is_empty());
                 assert!(exchange(port, &key, 1, "PLAY")
                     .unwrap()
                     .starts_with("RTSP/1.0 455"));
@@ -1004,7 +1250,7 @@ mod tests {
                         .unwrap();
                 });
                 let result = std::panic::catch_unwind(|| {
-                    assert!(exchange_to(address, port, &[0x61; 16], 1, "OPTIONS").is_none());
+                    assert!(!exchange_raw(address, port, &[0x61; 16], 1, "OPTIONS", "/", "").is_empty());
                     assert!(exchange_to(address, port, &key, 2, "DESCRIBE")
                         .unwrap().starts_with("RTSP/1.0 200"));
                 });
