@@ -360,6 +360,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Android 0.3.309",
+    tag: "android-0.3.309",
+    date: "2026-11-30",
+    changes: ["首页可查看并展开官网公告。", "网络恢复后，已保存的 P2P 邀请可自动重建通道和恢复串流。"],
+  },
+  {
     title: "Windows 整合版 0.2.193",
     tag: "windows-0.2.193",
     date: "2026-11-30",
