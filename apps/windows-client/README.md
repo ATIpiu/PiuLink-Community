@@ -174,6 +174,14 @@ the 120-drop boundary. The Release build rendered HEVC 720p60 at 60.1 FPS
 with both stereo markers in an original-pairing loopback test. A separate
 whole-frame loss trial recovered to 60.3 FPS when the fault ended.
 
+The .45 receiver uses the shared Rust policy for modern frame-header
+recognition and for advancing IDR and reference-invalidation recovery.
+The pinned Windows C path matched all 128 RustAnything traces, including
+unknown headers and the original diagnostic. The normal Release client
+rendered a real AV1 720p60 stream at 60.1 FPS with the original Windows
+pairing and both stereo markers. The separate HEVC loss trial recovered
+to 59.94 FPS after the injected fault cleared.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

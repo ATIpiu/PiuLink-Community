@@ -31,6 +31,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_video_reconstruct_plan
         QMAKE_LFLAGS += /EXPORT:pl_client_video_transition /EXPORT:pl_client_video_should_report_gap
         QMAKE_LFLAGS += /EXPORT:pl_android_video_drop_frame_policy
+        QMAKE_LFLAGS += /EXPORT:pl_android_video_header_state
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_begin /EXPORT:pl_client_audio_sdl_submit
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_sync_new /EXPORT:pl_client_audio_sync_first_packet
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_sync_timeout /EXPORT:pl_client_audio_sync_should_drop
