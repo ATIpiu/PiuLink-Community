@@ -40,28 +40,28 @@
     "mapSha256": "eaddfcd8dda4d320dc9d2324c4daa8ffbeb259067271700cbfd4f6488894017c"
   },
   "mac-arm64": {
-    "version": "0.1.17",
-    "tag": "macos-0.1.17",
-    "name": "PiuLink-Mac-0.1.17-osx-arm64-unsigned.zip",
-    "bytes": 104812267,
-    "sha256": "90c446cd8b045d1da900f628eeb9ec3510e7b0591765ea4c067c763c8696fbaa",
-    "mapSha256": "e9a68107a7686b49931e463371f14939286a531d3007fe5a24e755aa34c9e96b"
+    "version": "0.1.18",
+    "tag": "macos-0.1.18",
+    "name": "PiuLink-Mac-0.1.18-osx-arm64-unsigned.zip",
+    "bytes": 104880256,
+    "sha256": "aef0ae92cd5a3de066a346bc6376f1b7540e421f197225e0f10cd6ddcf4c4827",
+    "mapSha256": "cd4f7dae7a466fcd85a0922bbb191f57193a9951a471727288770ba8cf802381"
   },
   "mac-x64": {
-    "version": "0.1.17",
-    "tag": "macos-0.1.17",
-    "name": "PiuLink-Mac-0.1.17-osx-x64-unsigned.zip",
-    "bytes": 106798759,
-    "sha256": "848152df93c310473e25c131f405d1bb2752baa56eab61fc6e53cbfd9e72d444",
-    "mapSha256": "30d1a7e66ee4c5b16d86a91557eaaf1a681ddf3a84792f51e8984bc41e2ee4ea"
+    "version": "0.1.18",
+    "tag": "macos-0.1.18",
+    "name": "PiuLink-Mac-0.1.18-osx-x64-unsigned.zip",
+    "bytes": 106866749,
+    "sha256": "b32f11cc90e1d265ff566af6e795053ecba638f522300e68e82ceb465d654881",
+    "mapSha256": "18709f1bf55af37f8eb73924b6076fb23972d0c11779855a1e2cdc3dcc223793"
   },
   "mac-universal": {
-    "version": "0.1.17",
-    "tag": "macos-0.1.17",
-    "name": "PiuLink-Mac-0.1.17-universal-unsigned.zip",
-    "bytes": 152432964,
-    "sha256": "6e1de55dbb356144a2e3f30c244ecfde3345d66ed8d744b1a1babb1a91fb1074",
-    "mapSha256": "38ba16af30bcb3e64b60fec7f9ef1da142fb62a7fa35b32f55af5891f0d95988"
+    "version": "0.1.18",
+    "tag": "macos-0.1.18",
+    "name": "PiuLink-Mac-0.1.18-universal-unsigned.zip",
+    "bytes": 152501105,
+    "sha256": "2a64a065039a0c6b8b8b98051d507b6dd4310b08856e8f1b8e6e22892744b151",
+    "mapSha256": "c696742b6c64aabf9f5046b642dd557990dc294a00097770583055b04d0fd0bd"
   },
   "ios-client": {
     "version": "0.1.10",
