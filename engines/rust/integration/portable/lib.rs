@@ -25,6 +25,8 @@ mod client_opus_sdp;
 #[cfg(any(target_os = "windows", test))]
 mod client_pacer;
 #[cfg(target_os = "windows")]
+mod client_rtsp_enet;
+#[cfg(target_os = "windows")]
 mod client_rtsp_handshake;
 #[cfg(target_os = "windows")]
 mod client_rtsp_record;

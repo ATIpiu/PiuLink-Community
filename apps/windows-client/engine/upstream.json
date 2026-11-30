@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 28,
+  "piulinkRevision": 29,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [

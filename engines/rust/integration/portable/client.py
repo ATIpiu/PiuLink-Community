@@ -359,6 +359,14 @@ static int32_t rtspControlEffects(PRTSP_MESSAGE response) {
 """
 
 
+def windows_rtsp(text):
+    text = rtsp_record(rtsp_tcp(opus_sdp(text)))
+    start = text.index("// Send RTSP message and get response over ENet")
+    end = text.index('#include "piulink_rtsp_tcp.inc"', start)
+    text = text[:start] + '#include "piulink_rtsp_enet.inc"\n\n' + text[end:]
+    return rtsp_handshake(text)
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
@@ -376,7 +384,7 @@ def integrate(src, platform):
         replacements["InputStream.c"] = lambda text: client_inputs(client_pointer(client_keyboard(text)))
         shutil.copy2(wire / "fec.h", src / "piulink_fec.h")
         replacements["Connection.c"] = connection
-        replacements["RtspConnection.c"] = lambda text: rtsp_handshake(rtsp_record(rtsp_tcp(opus_sdp(text))))
+        replacements["RtspConnection.c"] = windows_rtsp
         replacements["ControlStream.c"] = lambda text: control_cipher(control_interrupt(text))
         replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + client_audio(text)
         replacements["Limelight-internal.h"] = lambda text: once(
@@ -390,6 +398,7 @@ def integrate(src, platform):
         shutil.copy2(here / "client_rtsp_tcp.inc", src / "piulink_rtsp_tcp.inc")
         shutil.copy2(here / "client_rtsp_record.inc", src / "piulink_rtsp_record.inc")
         shutil.copy2(here / "client_rtsp_handshake.inc", src / "piulink_rtsp_handshake.inc")
+        shutil.copy2(here / "client_rtsp_enet.inc", src / "piulink_rtsp_enet.inc")
     updates = []
     for name, transform in replacements.items():
         path = src / name
