@@ -7,6 +7,63 @@ const MAX_KBPS: u32 = 150_000;
 const PRESSURE_WINDOWS: usize = 3;
 const DOWNGRADE_COOLDOWN_MS: u64 = 5_000;
 const RECOVERY_WINDOWS: u32 = 15;
+const MAX_SAMPLE_GAP_MS: u64 = 2_500;
+const QUEUE_DELAY_WINDOWS: u32 = 3;
+
+#[derive(Debug, Default)]
+struct QueueDelay {
+    history: [u32; 2],
+    baseline_ms: f64,
+    elevated_windows: u32,
+    clear_windows: u32,
+    rate_reduced: bool,
+}
+
+impl QueueDelay {
+    fn observe(&mut self, rtt_ms: u32, carrying_video: bool) -> bool {
+        if rtt_ms == 0 {
+            self.reset_windows();
+            return false;
+        }
+        let elevated = self.baseline_ms > 0.0
+            && f64::from(rtt_ms) > self.baseline_ms + (self.baseline_ms * 0.5).max(25.0);
+        if self.history[0] != 0 {
+            let mut samples = [self.history[0], self.history[1], rtt_ms];
+            samples.sort_unstable();
+            let median = f64::from(samples[1]);
+            if self.baseline_ms == 0.0 || median < self.baseline_ms {
+                self.baseline_ms = median;
+            } else if !elevated {
+                self.baseline_ms += ((median - self.baseline_ms) * 0.04).min(1.0);
+            }
+        }
+        self.history = [self.history[1], rtt_ms];
+        if elevated {
+            self.clear_windows = 0;
+            self.elevated_windows = if carrying_video {
+                self.elevated_windows.saturating_add(1)
+            } else {
+                0
+            };
+        } else {
+            self.elevated_windows = 0;
+            self.clear_windows = self.clear_windows.saturating_add(1);
+            if self.clear_windows >= QUEUE_DELAY_WINDOWS {
+                self.rate_reduced = false;
+            }
+        }
+        elevated
+    }
+
+    fn reset_windows(&mut self) {
+        self.elevated_windows = 0;
+        self.clear_windows = 0;
+    }
+
+    fn should_reduce(&self) -> bool {
+        !self.rate_reduced && self.elevated_windows >= QUEUE_DELAY_WINDOWS
+    }
+}
 
 #[derive(Debug)]
 pub struct AutoBitrate {
@@ -17,7 +74,9 @@ pub struct AutoBitrate {
     pending: Option<u32>,
     confirmed_startup: bool,
     pressure: VecDeque<bool>,
+    queue_delay: QueueDelay,
     healthy: u32,
+    last_sample_ms: Option<u64>,
     last_change_ms: Option<u64>,
 }
 
@@ -39,7 +98,9 @@ impl AutoBitrate {
             pending: None,
             confirmed_startup: false,
             pressure: VecDeque::with_capacity(PRESSURE_WINDOWS),
+            queue_delay: QueueDelay::default(),
             healthy: 0,
+            last_sample_ms: None,
             last_change_ms: None,
         })
     }
@@ -67,9 +128,22 @@ impl AutoBitrate {
             || rtt_ms > 10_000
         {
             self.pressure.clear();
+            self.queue_delay.reset_windows();
             self.healthy = 0;
             return 0;
         }
+
+        if let Some(last) = self.last_sample_ms {
+            if now_ms <= last {
+                return 0;
+            }
+            if now_ms - last > MAX_SAMPLE_GAP_MS {
+                self.pressure.clear();
+                self.queue_delay.reset_windows();
+                self.healthy = 0;
+            }
+        }
+        self.last_sample_ms = Some(now_ms);
 
         if !self.confirmed_startup {
             // The startup budget includes repair packets and audio. If the
@@ -104,14 +178,18 @@ impl AutoBitrate {
             || rendered_fps < self.fps as f32 * 0.88
             || network_loss >= 2.0
             || jitter_loss >= 2.0
-            || decode_ms + render_ms > frame_ms * 0.85
-            || rtt_ms >= 250;
+            || decode_ms + render_ms > frame_ms * 0.85;
+        // A static desktop may use only a fraction of its configured bitrate.
+        // Require meaningful video demand for delay-only cuts and recovery probes.
+        let carrying_video = received * 100 >= acknowledged * 55;
+        let delayed = self.queue_delay.observe(rtt_ms, carrying_video);
+        let queue_cut = self.queue_delay.should_reduce();
         self.pressure.push_back(pressure);
         while self.pressure.len() > PRESSURE_WINDOWS {
             self.pressure.pop_front();
         }
 
-        if self.pressure.iter().filter(|&&value| value).count() >= 2 {
+        if queue_cut || self.pressure.iter().filter(|&&value| value).count() >= 2 {
             self.healthy = 0;
             if self
                 .last_change_ms
@@ -122,20 +200,23 @@ impl AutoBitrate {
             let floor = (self.initial / 2).clamp(MIN_KBPS, SAFE_FLOOR_KBPS);
             let next = if severe {
                 // A collapsed renderer such as 1.2/60 FPS needs a decisive cut.
-                (acknowledged / 4)
-                    .min(10_000)
-                    .max(floor.min(acknowledged))
+                (acknowledged / 4).min(10_000).max(floor.min(acknowledged))
+            } else if queue_cut {
+                (acknowledged * 4 / 5).max(floor.min(acknowledged))
             } else {
                 (acknowledged * 3 / 4).max(floor.min(acknowledged))
             };
             if next < acknowledged {
+                if delayed {
+                    self.queue_delay.rate_reduced = true;
+                }
                 self.pending = Some(next);
                 self.pressure.clear();
                 return next;
             }
         }
 
-        if !pressure {
+        if !pressure && !delayed && carrying_video {
             self.healthy = self.healthy.saturating_add(1);
         } else {
             self.healthy = 0;
@@ -264,7 +345,7 @@ mod tests {
         decode: f32,
         render: f32,
     ) -> u32 {
-        state.observe(t, ack, 0, fps, loss, jitter, decode, render, 20)
+        state.observe(t, ack, ack, fps, loss, jitter, decode, render, 20)
     }
 
     #[test]
@@ -316,7 +397,16 @@ mod tests {
         );
         for i in 0..RECOVERY_WINDOWS {
             assert_eq!(
-                sample(&mut fixed, 7000 + u64::from(i) * 1000, 7500, 60.0, 0.0, 0.0, 2.0, 2.0),
+                sample(
+                    &mut fixed,
+                    7000 + u64::from(i) * 1000,
+                    7500,
+                    60.0,
+                    0.0,
+                    0.0,
+                    2.0,
+                    2.0
+                ),
                 if i + 1 == RECOVERY_WINDOWS { 8250 } else { 0 }
             );
         }
@@ -345,12 +435,15 @@ mod tests {
     fn confirmed_encoder_rate_keeps_recovery_inside_the_startup_budget() {
         let mut state = AutoBitrate::new(10000, 10000, 60).unwrap();
         assert_eq!(sample(&mut state, 0, 7500, 60.0, 5.0, 0.0, 2.0, 2.0), 0);
-        assert_eq!(sample(&mut state, 1000, 7500, 60.0, 5.0, 0.0, 2.0, 2.0), 5625);
+        assert_eq!(
+            sample(&mut state, 1000, 7500, 60.0, 5.0, 0.0, 2.0, 2.0),
+            5625
+        );
         assert_eq!(state.ceiling, 7500);
     }
 
     #[test]
-    fn invalid_telemetry_is_ignored_and_received_rate_never_drives_policy() {
+    fn invalid_telemetry_and_static_content_do_not_trigger_a_rate_change() {
         let mut state = AutoBitrate::new(10000, 10000, 60).unwrap();
         assert_eq!(
             state.observe(0, 10000, 500_000, f32::NAN, 0.0, 0.0, 0.0, 0.0, 10),
@@ -363,6 +456,39 @@ mod tests {
         assert_eq!(
             state.observe(2000, 10000, 500, 60.0, 0.0, 0.0, 2.0, 2.0, 10),
             0
+        );
+    }
+
+    #[test]
+    fn persistent_queue_delay_requires_a_session_baseline_and_video_demand() {
+        let mut state = AutoBitrate::new(10_000, 10_000, 60).unwrap();
+        let observe = |state: &mut AutoBitrate, t, ack, received, rtt| {
+            state.observe(t, ack, received, 60.0, 0.0, 0.0, 2.0, 2.0, rtt)
+        };
+        for tick in 0..5 {
+            assert_eq!(observe(&mut state, tick * 1000, 10_000, 7000, 280), 0);
+        }
+        for tick in 5..8 {
+            assert_eq!(observe(&mut state, tick * 1000, 10_000, 300, 520), 0);
+        }
+        for tick in 8..10 {
+            assert_eq!(observe(&mut state, tick * 1000, 10_000, 7000, 520), 0);
+        }
+        assert_eq!(observe(&mut state, 10_000, 10_000, 7000, 520), 8_000);
+        for tick in 11..30 {
+            assert_eq!(observe(&mut state, tick * 1000, 8_000, 7000, 520), 0);
+        }
+    }
+
+    #[test]
+    fn duplicated_or_stale_samples_do_not_accumulate_pressure() {
+        let mut state = AutoBitrate::new(10_000, 10_000, 60).unwrap();
+        assert_eq!(sample(&mut state, 1000, 10_000, 1.2, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 1000, 10_000, 1.2, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 5000, 10_000, 1.2, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(
+            sample(&mut state, 6000, 10_000, 1.2, 0.0, 0.0, 2.0, 2.0),
+            5_000
         );
     }
 }
