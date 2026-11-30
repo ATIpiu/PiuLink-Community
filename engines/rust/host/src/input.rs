@@ -33,6 +33,7 @@ pub struct SessionInput {
     buttons: BTreeSet<u8>,
     target: Option<PointerTarget>,
     absolute: Option<([i32; 2], [i32; 2])>,
+    pub gamepads: crate::gamepad::Gamepads,
 }
 
 pub struct PointerTarget {
@@ -146,6 +147,11 @@ fn send(event: INPUT) -> Result<()> {
     Ok(())
 }
 impl SessionInput {
+    pub fn new(gamepads: crate::gamepad::Settings) -> Self {
+        let mut input = Self::default();
+        input.gamepads = crate::gamepad::Gamepads::new(gamepads);
+        input
+    }
     pub fn select_target(&mut self, target: PointerTarget) -> Result<()> {
         // Some receivers suppress repeated absolute coordinates. Preserve the
         // remote pointer location on a new output even when the next event is only a click.
@@ -254,7 +260,11 @@ impl SessionInput {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if let Some((index, event)) = crate::gamepad_report::Event::decode(magic, body) {
+                    self.gamepads.dispatch(index, event);
+                }
+            }
         }
         Ok(())
     }

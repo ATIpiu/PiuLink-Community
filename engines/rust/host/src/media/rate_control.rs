@@ -130,7 +130,7 @@ impl RateControl {
         Ok(())
     }
 
-    fn send(
+    pub(super) fn send(
         &mut self,
         kind: u16,
         payload: &[u8],

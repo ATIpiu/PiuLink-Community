@@ -27,6 +27,8 @@ mod encoded_frame;
 mod frame_rate;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;
+mod gamepad;
+mod gamepad_report;
 mod identity;
 mod input;
 mod pointer_geometry;
@@ -394,7 +396,9 @@ fn main() -> Result<()> {
     )?;
     let host = Arc::new(Host {
         identity,
-        sessions: session::Sessions::new(bind, port, catalog.stream_audio.then(|| catalog.sinks.clone()))?,
+        sessions: session::Sessions::new(
+            bind, port, catalog.stream_audio.then(|| catalog.sinks.clone()), catalog.gamepads,
+        )?,
         catalog,
         enrollment: Enrollment::default(),
         name,

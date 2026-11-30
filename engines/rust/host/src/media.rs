@@ -999,6 +999,7 @@ pub fn stream(
     mut mode: Mode,
     output: Option<&str>,
     capture_method: Option<&str>,
+    gamepads: crate::gamepad::Settings,
     live: Arc<LiveCapture>,
     changes: mpsc::Receiver<Change>,
     stop: &AtomicBool,
@@ -1017,7 +1018,7 @@ pub fn stream(
     let mut audio_socket = Some(audio);
     let mut sound = None;
     let mut peer_id = None;
-    let mut input = crate::input::SessionInput::default();
+    let mut input = crate::input::SessionInput::new(gamepads);
     let mut refresh = Refresh::default();
     let mut rates = rate_control::RateControl::default();
     let mut dest = None;
@@ -1070,6 +1071,10 @@ pub fn stream(
             }
         }
         if let Some(id) = peer_id.filter(|_| first_sent) {
+            while let Some(feedback) = input.gamepads.feedback() {
+                let (kind, bytes, size) = feedback.payload();
+                rates.send(kind, &bytes[..size], enet.peer_mut(id), key)?;
+            }
             rates.poll(
                 &live,
                 capture.as_ref().is_some_and(Capture::native_rate),
