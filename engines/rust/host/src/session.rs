@@ -3,7 +3,7 @@ use crate::{
     rtsp_record,
 };
 use crate::{
-    audio_route::Route,
+    audio_route::{AudioRouteCoordinator, Route},
     diagnostics::{Diagnostics, Event},
     engine_config::AudioSinks,
     listener::{Bind, HostAddress},
@@ -15,7 +15,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -31,6 +31,66 @@ struct Active {
     owner: Vec<u8>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    desktop: Option<Weak<SharedDesktop>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct DesktopRoute {
+    output: Option<String>,
+    mode: Option<crate::engine_config::display_remap::ModeChange>,
+    local_playback: bool,
+}
+
+struct SharedDesktop {
+    route: DesktopRoute,
+    access: Mutex<DesktopAccess>,
+    _mode: Option<crate::display::ModeLease>,
+}
+
+struct DesktopAccess {
+    users: usize,
+    capture_changed: bool,
+}
+
+pub(crate) struct DesktopLease(Arc<SharedDesktop>);
+
+impl DesktopLease {
+    fn new(route: DesktopRoute, mode: Option<crate::display::ModeLease>) -> Self {
+        Self(Arc::new(SharedDesktop {
+            route,
+            access: Mutex::new(DesktopAccess {
+                users: 1,
+                capture_changed: false,
+            }),
+            _mode: mode,
+        }))
+    }
+
+    fn share(group: Arc<SharedDesktop>, requested: &DesktopRoute) -> Option<Self> {
+        {
+            let mut access = group.access.lock().unwrap();
+            if &group.route != requested || access.capture_changed || access.users == 0 {
+                return None;
+            }
+            access.users = access.users.checked_add(1)?;
+        }
+        Some(Self(group))
+    }
+
+    pub(crate) fn allow_capture_change(&self) -> bool {
+        let mut access = self.0.access.lock().unwrap();
+        if access.users != 1 {
+            return false;
+        }
+        access.capture_changed = true;
+        true
+    }
+}
+
+impl Drop for DesktopLease {
+    fn drop(&mut self) {
+        self.0.access.lock().unwrap().users -= 1;
+    }
 }
 pub struct Sessions {
     registry: Arc<Mutex<Registry>>,
@@ -39,6 +99,7 @@ pub struct Sessions {
     control_host: crate::control_transport::ControlHost,
     base: u16,
     audio_sinks: Option<AudioSinks>,
+    audio_route: Arc<AudioRouteCoordinator>,
     fec_percentage: u32,
     ping_timeout: Duration,
     input: crate::input::Settings,
@@ -55,23 +116,28 @@ impl Launch {
 struct Registry {
     stopping: bool,
     rtsp: Option<TcpListener>,
-    active: Option<Active>,
+    active: Vec<Active>,
     application: Option<Arc<ApplicationSession>>,
     local_playback: bool,
     used_keys: std::collections::HashSet<[u8; 32]>,
 }
 
 impl Registry {
-    fn prune_finished_active(&mut self) -> Option<Active> {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.done.load(Ordering::Acquire))
-        {
-            self.active.take()
-        } else {
-            None
+    fn prune_finished_active(&mut self) -> Vec<Active> {
+        let mut removed = Vec::new();
+        let mut index = 0;
+        while index < self.active.len() {
+            if self.active[index].done.load(Ordering::Acquire) {
+                removed.push(self.active.swap_remove(index));
+            } else {
+                index += 1;
+            }
         }
+        removed
+    }
+
+    fn active(&self) -> impl Iterator<Item = &Active> {
+        self.active.iter().filter(|session| !session.done.load(Ordering::Acquire))
     }
 }
 
@@ -80,15 +146,11 @@ fn finish_active_session(registry: &std::sync::Weak<Mutex<Registry>>, done: &Arc
     if let Some(registry) = registry.upgrade() {
         let retired = {
             let mut registry = registry.lock().unwrap();
-            if registry
+            registry
                 .active
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(&active.done, done))
-            {
-                registry.active.take()
-            } else {
-                None
-            }
+                .iter()
+                .position(|active| Arc::ptr_eq(&active.done, done))
+                .map(|index| registry.active.swap_remove(index))
         };
         drop(retired);
     }
@@ -148,21 +210,24 @@ impl NvidiaProfiles {
     }
 }
 
+#[derive(Default)]
 struct WindowsSessionSettings {
     nvidia: Option<NvidiaProfiles>,
+    platform: crate::stream_platform::Shared,
 }
 
 impl WindowsSessionSettings {
-    fn begin(&self) -> (crate::stream_platform::StreamPlatform, Option<crate::stream_mouse_keys::Lease>) {
-        let tuning = crate::stream_platform::StreamPlatform::start();
+    fn begin(&self) -> Option<crate::stream_platform::Lease> {
         if let Some(nvidia) = &self.nvidia {
             nvidia.refresh();
         }
-        let mouse = crate::stream_mouse_keys::Lease::acquire().unwrap_or_else(|error| {
-            eprintln!("Session Mouse Keys: {error:#}");
-            None
-        });
-        (tuning, mouse)
+        match self.platform.acquire() {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                eprintln!("Session Windows platform settings: {error}");
+                None
+            }
+        }
     }
 }
 
@@ -187,16 +252,18 @@ impl Sessions {
             control_host: crate::control_transport::ControlHost::default(),
             base,
             audio_sinks,
+            audio_route: Arc::default(),
             fec_percentage,
             ping_timeout,
             input,
-            windows: Arc::new(WindowsSessionSettings { nvidia: None }),
+            windows: Arc::default(),
         })
     }
 
     pub(crate) fn configure_nvidia(&mut self, high_power: bool, global_dxgi: bool) {
         self.windows = Arc::new(WindowsSessionSettings {
             nvidia: Some(NvidiaProfiles::start(high_power, global_dxgi)),
+            ..WindowsSessionSettings::default()
         });
     }
 
@@ -208,32 +275,23 @@ impl Sessions {
         &self.diagnostics
     }
 
-    pub fn status(&self) -> (Option<i32>, bool) {
+    pub fn status(&self) -> (Option<i32>, usize) {
         let mut registry = self.registry.lock().unwrap();
         let retired = registry.prune_finished_active();
-        let status = match registry
-            .active
-            .as_ref()
-            .filter(|s| !s.done.load(Ordering::Acquire))
-        {
-            Some(s) => (Some(s.app_id), s.playing.load(Ordering::Acquire)),
-            None => (
-                registry
-                    .application
-                    .as_ref()
-                    .filter(|a| !a.done.load(Ordering::Acquire))
-                    .map(|a| a.id),
-                false,
-            ),
-        };
+        let app_id = registry.active().next().map(|s| s.app_id).or_else(|| {
+            registry
+                .application
+                .as_ref()
+                .filter(|a| !a.done.load(Ordering::Acquire))
+                .map(|a| a.id)
+        });
+        let playing = registry.active().filter(|s| s.playing.load(Ordering::Acquire)).count();
         drop(registry);
         drop(retired);
-        status
+        (app_id, playing)
     }
     pub fn active_encoder(&self) -> Option<Selection> {
-        self.registry.lock().unwrap().active.as_ref()
-            .filter(|s| !s.done.load(Ordering::Acquire))
-            .map(|s| s.encoder)
+        self.registry.lock().unwrap().active().next().map(|s| s.encoder)
     }
 
     pub fn launch(
@@ -267,7 +325,7 @@ impl Sessions {
         hex::decode_to_slice(q.get("rikey").context("missing session key")?, &mut key[..])?;
         let mut registry = self.registry.lock().unwrap();
         let retired = registry.prune_finished_active();
-        if retired.is_some() {
+        if !retired.is_empty() {
             drop(registry);
             drop(retired);
             registry = self.registry.lock().unwrap();
@@ -275,23 +333,52 @@ impl Sessions {
         if registry.stopping {
             return Ok(None);
         }
-        if registry
-            .active
-            .as_ref()
-            .is_some_and(|s| !s.done.load(Ordering::Acquire))
-        {
-            return Ok(None);
-        }
         let retained = registry
             .application
             .as_ref()
             .filter(|a| !a.done.load(Ordering::Acquire))
             .cloned();
-        let app_id = match (launch, &retained) {
-            (Some(app), None) => app.id,
-            (None, Some(app)) if app.owner == owner => app.id,
-            _ => return Ok(None),
+        // The cloned listener still has one RTSP accept loop at a time.
+        // Protected display preparation retains its exclusive lease.
+        let (app_id, desktop, shared_desktop) = if let Some(current) = registry.active().next() {
+            if prepared_display
+                || launch.is_some()
+                || registry.active().any(|s| {
+                    !s.playing.load(Ordering::Acquire) || s.stop.load(Ordering::Acquire)
+                })
+            {
+                return Ok(None);
+            }
+            let Some(group) = current.desktop.as_ref().and_then(Weak::upgrade) else {
+                return Ok(None);
+            };
+            (current.app_id, true, Some(group))
+        } else {
+            match (launch, &retained) {
+                (Some(app), None) => (app.id, app.desktop_only, None),
+                (None, Some(app)) if app.owner == owner => (app.id, false, None),
+                _ => return Ok(None),
+            }
         };
+        let local_playback = playback_mode(
+            q.get("localaudioplaymode").map(String::as_str),
+            launch.is_none().then_some(registry.local_playback),
+        )?;
+        let continuous = continuous_audio(q.get("continuousaudio").map(String::as_str))?;
+        let requested_mode = q.get("mode").cloned();
+        let mode = video.display_remapping.as_ref().and_then(|mapping| {
+            let sops = q.get("sops")
+                .and_then(|value| value.parse::<i32>().ok())
+                .is_some_and(|value| value != 0);
+            match mapping.resolve_launch(requested_mode.as_deref(), sops) {
+                Ok(change) => change,
+                Err(error) => {
+                    eprintln!("Display remapping skipped: {error:#}");
+                    None
+                }
+            }
+        });
+        let route = DesktopRoute { output, mode, local_playback };
         use sha2::{Digest, Sha256};
         let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
         ensure!(
@@ -310,23 +397,19 @@ impl Sessions {
         transport.fec_percentage = self.fec_percentage;
         transport.ping_timeout = self.ping_timeout;
         transport.windows = Some(self.windows.clone());
-        transport.output = output;
+        transport.output = route.output.clone();
         transport.prepared_display = prepared_display;
         transport.capture = capture.map(str::to_owned);
         transport.capture_adapter = video.adapter.clone();
         transport.encoder_options = video.encoder_options;
         transport.input = self.input;
-        let local_playback = playback_mode(
-            q.get("localaudioplaymode").map(String::as_str),
-            launch.is_none().then_some(registry.local_playback),
-        )?;
-        let continuous = continuous_audio(q.get("continuousaudio").map(String::as_str))?;
         transport.audio_route = self.audio_sinks.clone().map(|sinks| Route {
             sinks,
             local_playback,
             continuous,
+            ownership: self.audio_route.clone(),
         });
-        transport.requested_mode = q.get("mode").cloned();
+        transport.requested_mode = requested_mode;
         transport.surround = q
             .get("surroundparams")
             .and_then(|value| crate::stream_budget::AudioLayout::custom(value));
@@ -338,26 +421,31 @@ impl Sessions {
         let worker_done = done.clone();
         let mut new_app = None;
         let mut ready = None;
-        let display_mode = video.display_remapping.as_ref().and_then(|mapping| {
-            let sops = q.get("sops")
-                .and_then(|value| value.parse::<i32>().ok())
-                .is_some_and(|value| value != 0);
-            let outcome = (|| {
-                let Some(change) = mapping.resolve_launch(transport.requested_mode.as_deref(), sops)? else {
-                    return Ok(None);
-                };
-                crate::display::ModeLease::apply(
-                    transport.output.as_deref(), transport.capture_adapter.as_deref(), change,
-                )
-            })();
-            match outcome {
-                Ok(lease) => lease,
-                Err(error) => {
-                    eprintln!("Display remapping skipped: {error:#}");
-                    None
+        let display_mode = if let Some(group) = shared_desktop {
+            let Some(lease) = DesktopLease::share(group, &route) else {
+                return Ok(None);
+            };
+            transport.desktop = Some(lease);
+            None
+        } else {
+            let mode_lease = route.mode.and_then(|change| {
+                match crate::display::ModeLease::apply(
+                    route.output.as_deref(), transport.capture_adapter.as_deref(), change,
+                ) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        eprintln!("Display remapping skipped: {error:#}");
+                        None
+                    }
                 }
+            });
+            if desktop {
+                transport.desktop = Some(DesktopLease::new(route, mode_lease));
+                None
+            } else {
+                mode_lease
             }
-        });
+        };
         if let Some(app) = launch.filter(|a| !a.desktop_only) {
             let runtime = ApplicationSession::new(app_id, owner, stop.clone());
             ready = Some(runtime.start(app, q)?);
@@ -368,7 +456,7 @@ impl Sessions {
         }
         registry.local_playback = local_playback;
         registry.used_keys.insert(fingerprint);
-        registry.active = Some(Active {
+        registry.active.push(Active {
             lease: q.get("piulinkprepared").cloned(),
             encoder,
             live: transport.live.clone(),
@@ -377,6 +465,7 @@ impl Sessions {
             owner: owner.to_vec(),
             stop: stop.clone(),
             done: done.clone(),
+            desktop: transport.desktop.as_ref().map(|lease| Arc::downgrade(&lease.0)),
         });
         drop(registry);
         let (confirm, pending) = std::sync::mpsc::channel();
@@ -437,10 +526,10 @@ impl Sessions {
         let (listener, media, application) = {
             let mut registry = self.registry.lock().unwrap();
             registry.stopping = true;
-            let media = registry.active.as_ref().map(|s| {
+            let media: Vec<_> = registry.active().map(|s| {
                 s.stop.store(true, Ordering::Release);
                 s.done.clone()
-            });
+            }).collect();
             let app = registry.application.as_ref().map(|a| {
                 a.stop.store(true, Ordering::Release);
                 a.clone()
@@ -448,14 +537,14 @@ impl Sessions {
             (registry.rtsp.take(), media, app)
         };
         drop(listener);
-        while media.as_ref().is_some_and(|s| !s.load(Ordering::Acquire))
+        while media.iter().any(|s| !s.load(Ordering::Acquire))
             || application.as_ref().is_some_and(|a| !a.done.load(Ordering::Acquire))
         {
             thread::sleep(Duration::from_millis(20));
         }
         let retired = {
             let mut registry = self.registry.lock().unwrap();
-            (registry.active.take(), registry.application.take())
+            (std::mem::take(&mut registry.active), registry.application.take())
         };
         drop(retired);
     }
@@ -468,7 +557,7 @@ impl Sessions {
     pub fn can_save_configuration(&self) -> bool {
         let registry = self.registry.lock().unwrap();
         !registry.stopping
-            && registry.active.as_ref().is_none_or(|s| s.done.load(Ordering::Acquire))
+            && registry.active().next().is_none()
             && registry.application.as_ref().is_none_or(|a| a.done.load(Ordering::Acquire))
     }
 
@@ -484,14 +573,10 @@ impl Sessions {
             }
             app.stop.store(true, Ordering::Release);
         }
-        if let Some(s) = active
-            .active
-            .as_ref()
-            .filter(|s| !s.done.load(Ordering::Acquire))
-        {
-            if s.owner != owner {
-                return false;
-            }
+        if active.active().next().is_some() && !active.active().any(|s| s.owner == owner) {
+            return false;
+        }
+        for s in active.active().filter(|s| s.owner == owner) {
             s.stop.store(true, Ordering::Release);
         }
         true
@@ -501,7 +586,7 @@ impl Sessions {
         if let Some(app) = registry.application.as_ref().filter(|app| revoked(&app.owner)) {
             app.stop.store(true, Ordering::Release);
         }
-        if let Some(active) = registry.active.as_ref().filter(|active| revoked(&active.owner)) {
+        for active in registry.active().filter(|active| revoked(&active.owner)) {
             active.stop.store(true, Ordering::Release);
         }
     }
@@ -509,11 +594,7 @@ impl Sessions {
     pub fn close_retained(&self) -> bool {
         let app = {
             let state = self.registry.lock().unwrap();
-            if state
-                .active
-                .as_ref()
-                .is_some_and(|s| !s.done.load(Ordering::Acquire))
-            {
+            if state.active().next().is_some() {
                 return false;
             }
             state.application.as_ref().map(|a| {
@@ -536,15 +617,15 @@ impl Sessions {
     ) -> Result<T> {
         use sha2::{Digest, Sha256};
         let active_capture = || {
-            self.registry.lock().unwrap().active.as_ref()
-                .filter(|active| {
-                    active.lease.as_deref() == Some(id)
-                        && active.playing.load(Ordering::Acquire)
-                        && !active.stop.load(Ordering::Acquire)
-                        && !active.done.load(Ordering::Acquire)
-                        && <[u8; 32]>::from(Sha256::digest(&active.owner)) == *owner
-                })
-                .map(|active| active.live.clone())
+            let registry = self.registry.lock().unwrap();
+            let mut sessions = registry.active();
+            let active = sessions.next()?;
+            (sessions.next().is_none()
+                && active.lease.as_deref() == Some(id)
+                && active.playing.load(Ordering::Acquire)
+                && !active.stop.load(Ordering::Acquire)
+                && <[u8; 32]>::from(Sha256::digest(&active.owner)) == *owner)
+                .then(|| active.live.clone())
         };
         let live = active_capture().context("no matching active display session")?;
         let result = action(&live)?;
@@ -558,10 +639,7 @@ impl Sessions {
     pub fn display_busy(&self, owner: &[u8; 32]) -> bool {
         use sha2::{Digest, Sha256};
         let state = self.registry.lock().unwrap();
-        state
-            .active
-            .as_ref()
-            .is_some_and(|s| !s.done.load(Ordering::Acquire))
+        state.active().next().is_some()
             || state.application.as_ref().is_some_and(|a| {
                 !a.done.load(Ordering::Acquire)
                     && (a.stop.load(Ordering::Acquire)
@@ -585,6 +663,7 @@ struct Transport {
     requested_mode: Option<String>,
     output: Option<String>,
     prepared_display: bool,
+    desktop: Option<DesktopLease>,
     windows: Option<Arc<WindowsSessionSettings>>,
     audio: crate::media_udp::Endpoint,
     video: crate::media_udp::Endpoint,
@@ -625,6 +704,7 @@ impl Transport {
             ping_timeout: crate::session_timeout::DEFAULT_PING_TIMEOUT,
             output: None,
             prepared_display: false,
+            desktop: None,
             windows: None,
             audio: media_udp.subscribe(address(11), peer, cookie, false)?,
             video: media_udp.subscribe(address(9), peer, cookie, true)?,
@@ -791,7 +871,7 @@ impl Transport {
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let _windows = self.windows.as_deref().map(WindowsSessionSettings::begin);
+                let _windows = self.windows.as_deref().and_then(WindowsSessionSettings::begin);
                 playing.store(true, Ordering::Release);
                 diagnostics.record(Event::SessionNegotiated);
                 let ping_timeout = self.ping_timeout;
@@ -809,6 +889,7 @@ impl Transport {
                     self.capture_adapter.as_deref(),
                     self.input,
                     self.prepared_display,
+                    self.desktop.as_ref(),
                     self.live,
                     self.changes,
                     stop,
@@ -965,13 +1046,14 @@ mod tests {
             owner,
             stop: Arc::new(AtomicBool::new(false)),
             done,
+            desktop: None,
         }
     }
 
     fn test_sessions(active: Active) -> Sessions {
         Sessions {
             registry: Arc::new(Mutex::new(Registry {
-                active: Some(active),
+                active: vec![active],
                 rtsp: Some(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()),
                 ..Registry::default()
             })),
@@ -980,10 +1062,11 @@ mod tests {
             control_host: crate::control_transport::ControlHost::default(),
             base: 0,
             audio_sinks: None,
+            audio_route: Arc::default(),
             fec_percentage: crate::stream_budget::DEFAULT_FEC_PERCENT,
             ping_timeout: Duration::from_secs(1),
             input: crate::input::Settings::read(""),
-            windows: Arc::new(WindowsSessionSettings { nvidia: None }),
+            windows: Arc::default(),
         }
     }
 
@@ -991,8 +1074,8 @@ mod tests {
     fn completed_session_is_removed_before_status_is_reported() {
         let done = Arc::new(AtomicBool::new(true));
         let sessions = test_sessions(active_session(vec![1, 2, 3], done));
-        assert_eq!(sessions.status(), (None, false));
-        assert!(sessions.registry.lock().unwrap().active.is_none());
+        assert_eq!(sessions.status(), (None, 0));
+        assert!(sessions.registry.lock().unwrap().active.is_empty());
     }
 
     #[test]
@@ -1002,13 +1085,12 @@ mod tests {
         let sessions = test_sessions(active_session(owner.clone(), old_done.clone()));
         old_done.store(true, Ordering::Release);
         let new_done = Arc::new(AtomicBool::new(false));
-        sessions.registry.lock().unwrap().active =
-            Some(active_session(owner.clone(), new_done.clone()));
+        sessions.registry.lock().unwrap().active.push(active_session(owner.clone(), new_done.clone()));
 
         finish_active_session(&Arc::downgrade(&sessions.registry), &old_done);
 
         let registry = sessions.registry.lock().unwrap();
-        let active = registry.active.as_ref().expect("new session remains registered");
+        let active = registry.active.first().expect("new session remains registered");
         assert_eq!(active.owner, owner);
         assert!(Arc::ptr_eq(&active.done, &new_done));
         assert!(!active.done.load(Ordering::Acquire));
@@ -1020,8 +1102,55 @@ mod tests {
             vec![0x5a; 32],
             Arc::new(AtomicBool::new(false)),
         ));
-        assert_eq!(sessions.status(), (Some(1), false));
-        assert!(sessions.registry.lock().unwrap().active.is_some());
+        assert_eq!(sessions.status(), (Some(1), 0));
+        assert_eq!(sessions.registry.lock().unwrap().active.len(), 1);
+    }
+
+    #[test]
+    fn shared_desktop_keeps_capture_stable_until_the_last_viewer() {
+        let route = DesktopRoute {
+            output: Some("first monitor".into()),
+            mode: None,
+            local_playback: false,
+        };
+        let first = DesktopLease::new(route, None);
+        let group = &first.0;
+        let other_route = DesktopRoute {
+            output: Some("second monitor".into()),
+            mode: None,
+            local_playback: false,
+        };
+        assert!(DesktopLease::share(group.clone(), &other_route).is_none());
+        let second = DesktopLease::share(group.clone(), &group.route).unwrap();
+        assert!(!first.allow_capture_change());
+        assert!(!second.allow_capture_change());
+        drop(second);
+        assert!(first.allow_capture_change());
+        assert!(DesktopLease::share(group.clone(), &group.route).is_none());
+    }
+
+    #[test]
+    fn finishing_one_viewer_preserves_the_other_and_its_owner() {
+        let first_done = Arc::new(AtomicBool::new(false));
+        let first = active_session(vec![1], first_done.clone());
+        let first_stop = first.stop.clone();
+        first.playing.store(true, Ordering::Release);
+        let second = active_session(vec![2], Arc::new(AtomicBool::new(false)));
+        let second_stop = second.stop.clone();
+        second.playing.store(true, Ordering::Release);
+        let sessions = test_sessions(first);
+        sessions.registry.lock().unwrap().active.push(second);
+        assert_eq!(sessions.status(), (Some(1), 2));
+        assert!(!sessions.cancel(&[3]));
+        assert!(sessions.cancel(&[1]));
+        assert!(first_stop.load(Ordering::Acquire));
+        assert!(!second_stop.load(Ordering::Acquire));
+
+        finish_active_session(&Arc::downgrade(&sessions.registry), &first_done);
+        assert_eq!(sessions.status(), (Some(1), 1));
+        assert!(sessions.display_busy(&[0; 32]));
+        sessions.stop_clients(|owner| owner == [2]);
+        assert!(second_stop.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1077,7 +1206,7 @@ mod tests {
             }
             assert!(reply.is_empty());
             assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_err());
-            assert_eq!(sessions.status(), (None, false));
+            assert_eq!(sessions.status(), (None, 0));
             sessions.shutdown();
         }
     }

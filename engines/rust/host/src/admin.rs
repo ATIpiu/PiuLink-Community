@@ -462,7 +462,7 @@ fn handle<R: BufRead>(
                 let (current_app, playing) = host.sessions.status();
                 (
                     200,
-                    json!({"activeStreams":u8::from(playing),"currentApplicationId":current_app.unwrap_or(0),
+                    json!({"activeStreams":playing,"currentApplicationId":current_app.unwrap_or(0),
                     "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
                 )
             }

@@ -1,6 +1,6 @@
 # PiuLink Windows Rust Host 开发入口
 
-`piulink-stream-host.exe` 是一个独立的 Windows 串流 Host 开发程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供已配置的应用列表。已配对客户端可启动桌面或配置的外部应用，由同一进程协商加密 RTSP、接受控制连接并发送视频。Windows 客户端已实播 AVC、HEVC 和 AV1 SDR。默认监听 Windows 回环地址。设置 PIULINK_BIND_ADDRESS 可选择本机的单个网卡地址，非回环监听强制启用设备授权和显示准备。支持一个活动客户端。外部应用在传输中断后可由原配对客户端通过 `/resume` 恢复。
+`piulink-stream-host.exe` 是一个独立的 Windows 串流 Host 开发程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供已配置的应用列表。已配对客户端可启动桌面或配置的外部应用，由同一进程协商加密 RTSP、接受控制连接并发送视频。Windows 客户端已实播 AVC、HEVC 和 AV1 SDR。默认监听 Windows 回环地址。设置 PIULINK_BIND_ADDRESS 可选择本机的单个网卡地址，非回环监听强制启用设备授权和显示准备。受显示准备保护的 Host 仍使用单会话。独立回环 Host 的已配对客户端可通过 `/resume` 加入同一个桌面，沿用已经建立的显示和音频路由。外部应用在传输中断后可由原配对客户端通过 `/resume` 恢复。
 
 安装模式从 `sunshine.conf` 读取 `address_family` 和 `bind_address`，默认 IPv4，设置为 `both` 可监听 IPv4 和 IPv6。管理接口仅监听本机回环。验证范围见 [Windows 双栈](audit/dual-stack/README.md)。
 
@@ -28,6 +28,8 @@ $env:PIULINK_FFMPEG = (Get-Command ffmpeg.exe -ErrorAction Stop).Source
 在本机原生客户端连接 `127.0.0.1:49889`。Host 控制台出现配对请求后，在同一控制台输入请求 UUID、一个空格和客户端显示的四位 PIN。程序把受信任的客户端记录在 `state.json` 中，并在 HTTPS 端口 49884 校验客户端证书。每个开发进程独占其配置目录。
 
 ## 已验证的边界
+
+2026-12-01，两个独立配置的 Windows 接收端使用原配对同时连接回环 Host，以 DXGI/NVENC 串流 720p60 的 HEVC 和 AVC。两路接收端报告的渲染帧率分别为 60.1 和 60.0 fps。运行中仅第一路编码器确认了 4600 kbps 的调整。断开第一路后，第二路继续解码并写出 PCM，音频路由和进程优先级保持到最后一路退出，此后恢复到初始值。实播覆盖两路编码器和独立音视频传输，画面内容未做像素验收。受显示准备保护的回环包另实播两次原配对串流，拒绝了未准备显示的请求。
 
 Windows 原生客户端通过了新 PIN 配对，错误 PIN 未产生配对记录。隔离测试也验证了匿名请求无法获取应用列表。测试客户端显式固定经核对的 Host 证书后，在独立 Rust 进程重启前后均能列出 Desktop。该版本 Qt 命令行客户端在该测试环境下自动保存 Host 证书仍有问题。
 

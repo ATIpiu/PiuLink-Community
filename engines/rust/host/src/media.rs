@@ -1084,6 +1084,7 @@ pub fn stream(
     capture_adapter: Option<&str>,
     input_settings: crate::input::Settings,
     prepared_display: bool,
+    desktop: Option<&crate::session::DesktopLease>,
     live: Arc<LiveCapture>,
     changes: mpsc::Receiver<Change>,
     stop: &AtomicBool,
@@ -1155,7 +1156,9 @@ pub fn stream(
             // A prepared route has its own authorized display control.
             input.take_display_shortcut();
         } else if first_sent && display_switch.as_ref().is_none_or(|job| job.is_finished()) {
-            if let Some(index) = input.take_display_shortcut() {
+            if let Some(index) = input.take_display_shortcut()
+                .filter(|_| desktop.is_none_or(crate::session::DesktopLease::allow_capture_change))
+            {
                 let live = live.clone();
                 let worker = thread::Builder::new()
                     .name("display-shortcut".into())

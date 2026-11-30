@@ -2,7 +2,13 @@ use crate::engine_config::AudioSinks;
 use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::{ffi::c_void, fs, io::Write, path::PathBuf};
+use std::{
+    ffi::c_void,
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use windows::{
     core::{IUnknown_Vtbl, Interface, GUID, HRESULT, HSTRING, PCWSTR, PWSTR},
     Win32::{
@@ -21,6 +27,88 @@ pub struct Route {
     pub sinks: AudioSinks,
     pub local_playback: bool,
     pub continuous: bool,
+    pub ownership: Arc<AudioRouteCoordinator>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RouteKey {
+    physical: Option<String>,
+    virtual_sink: Option<String>,
+    local_playback: bool,
+    channels: u8,
+}
+
+struct ActiveRoute<T> {
+    key: RouteKey,
+    users: usize,
+    _lease: T,
+}
+
+struct SharedRoute<T> {
+    active: Mutex<Option<ActiveRoute<T>>>,
+}
+
+impl<T> Default for SharedRoute<T> {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(None),
+        }
+    }
+}
+
+impl<T> SharedRoute<T> {
+    fn acquire(&self, key: RouteKey, create: impl FnOnce() -> Result<T>) -> Result<()> {
+        let mut active = self.active.lock().unwrap();
+        if let Some(current) = active.as_mut() {
+            ensure!(
+                current.key == key,
+                "audio output route conflicts with active stream"
+            );
+            current.users = current
+                .users
+                .checked_add(1)
+                .context("audio route user count exhausted")?;
+            return Ok(());
+        }
+        *active = Some(ActiveRoute {
+            key,
+            users: 1,
+            _lease: create()?,
+        });
+        Ok(())
+    }
+
+    fn release(&self, key: &RouteKey) {
+        let mut active = self.active.lock().unwrap();
+        let Some(current) = active.as_mut() else {
+            return;
+        };
+        if &current.key != key {
+            return;
+        }
+        current.users -= 1;
+        if current.users == 0 {
+            // Keep the mutex held through OutputLease::drop and its journaled
+            // endpoint restoration so a new route cannot race that rollback.
+            drop(active.take());
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct AudioRouteCoordinator {
+    state: SharedRoute<OutputLease>,
+}
+
+pub struct AudioRouteLease {
+    ownership: Arc<AudioRouteCoordinator>,
+    key: RouteKey,
+}
+
+impl Drop for AudioRouteLease {
+    fn drop(&mut self) {
+        self.ownership.state.release(&self.key);
+    }
 }
 
 // The Windows endpoint policy interface used by the original engine. Its methods
@@ -151,7 +239,21 @@ impl Route {
         Ok((result, false))
     }
 
-    pub fn acquire(self, channels: u8) -> Result<OutputLease> {
+    pub fn acquire(self, channels: u8) -> Result<AudioRouteLease> {
+        let key = RouteKey {
+            physical: self.sinks.physical.clone(),
+            virtual_sink: self.sinks.virtual_sink.clone(),
+            local_playback: self.local_playback,
+            channels,
+        };
+        let ownership = self.ownership.clone();
+        ownership
+            .state
+            .acquire(key.clone(), || self.acquire_output(channels))?;
+        Ok(AudioRouteLease { ownership, key })
+    }
+
+    fn acquire_output(&self, channels: u8) -> Result<OutputLease> {
         let mut lease = OutputLease::lock()?;
         lease.restore()?;
         let devices = Devices::open()?;
@@ -257,8 +359,13 @@ mod virtual_sink_tests {
     fn encoded_virtual_sink_routes_by_endpoint_id() {
         let devices = vec![
             ["{physical}", "Speakers", "speaker", "Physical"].map(str::to_owned),
-            ["{virtual}", "Virtual Speakers", "speaker", "Steam Streaming Speakers"]
-                .map(str::to_owned),
+            [
+                "{virtual}",
+                "Virtual Speakers",
+                "speaker",
+                "Steam Streaming Speakers",
+            ]
+            .map(str::to_owned),
         ];
         let route = Route {
             sinks: AudioSinks {
@@ -267,8 +374,90 @@ mod virtual_sink_tests {
             },
             local_playback: false,
             continuous: false,
+            ownership: Arc::new(AudioRouteCoordinator::default()),
         };
-        assert_eq!(route.select(&devices, "{physical}").unwrap(), ("{virtual}", true));
+        assert_eq!(
+            route.select(&devices, "{physical}").unwrap(),
+            ("{virtual}", true)
+        );
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct TestKey(u8);
+
+    impl From<TestKey> for RouteKey {
+        fn from(value: TestKey) -> Self {
+            Self {
+                physical: None,
+                virtual_sink: Some(format!("test-{}", value.0)),
+                local_playback: false,
+                channels: value.0,
+            }
+        }
+    }
+
+    struct DropCount(Arc<AtomicUsize>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn compatible_users_share_one_lease_until_the_last_release() {
+        let state = SharedRoute::default();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let key = RouteKey::from(TestKey(6));
+        state
+            .acquire(key.clone(), || Ok(DropCount(drops.clone())))
+            .unwrap();
+        state
+            .acquire(key.clone(), || panic!("compatible join reapplied route"))
+            .unwrap();
+        assert_eq!(state.active.lock().unwrap().as_ref().unwrap().users, 2);
+
+        state.release(&key);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(state.active.lock().unwrap().as_ref().unwrap().users, 1);
+
+        state.release(&key);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(state.active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn incompatible_route_is_rejected_without_releasing_incumbent() {
+        let state = SharedRoute::default();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let incumbent = RouteKey::from(TestKey(2));
+        state
+            .acquire(incumbent.clone(), || Ok(DropCount(drops.clone())))
+            .unwrap();
+        let attempted = state.acquire(RouteKey::from(TestKey(8)), || {
+            panic!("conflicting route must not change endpoint state")
+        });
+        assert!(attempted.is_err());
+        assert_eq!(state.active.lock().unwrap().as_ref().unwrap().users, 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        state.release(&incumbent);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_initial_route_does_not_leave_an_owner() {
+        let state = SharedRoute::<DropCount>::default();
+        let key = RouteKey::from(TestKey(2));
+        let result = state.acquire(key, || anyhow::bail!("simulated output switch failure"));
+        assert!(result.is_err());
+        assert!(state.active.lock().unwrap().is_none());
     }
 }
 

@@ -1,4 +1,9 @@
-use std::{ffi::c_void, io, ptr};
+use std::{
+    ffi::c_void,
+    io, ptr,
+    sync::{mpsc, Arc, Mutex},
+    thread,
+};
 use windows_sys::{
     core::GUID,
     Win32::{
@@ -27,6 +32,117 @@ pub(crate) struct StreamPlatform {
     timer: Option<TimerRequest>,
     dwm_mmcss: bool,
     _wlan: Option<Wlan>,
+}
+
+/// Process-wide stream tuning shared by overlapping stream sessions.
+///
+/// The owner thread keeps the Win32 resources on one thread and releases them
+/// only after the final session lease ends.
+#[derive(Clone, Default)]
+pub(crate) struct Shared {
+    owner: Arc<Mutex<Option<mpsc::Sender<Request>>>>,
+}
+
+enum Request {
+    Acquire(mpsc::SyncSender<io::Result<()>>),
+    Release(mpsc::SyncSender<()>),
+}
+
+/// A reference to the process-wide stream tuning and Mouse Keys leases.
+pub(crate) struct Lease {
+    owner: mpsc::Sender<Request>,
+}
+
+#[derive(Default)]
+struct Users(usize);
+
+impl Users {
+    fn acquire(&mut self) -> io::Result<bool> {
+        self.0 = self
+            .0
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("stream platform lease count overflow"))?;
+        Ok(self.0 == 1)
+    }
+
+    fn release(&mut self) -> bool {
+        if self.0 == 0 {
+            return false;
+        }
+        self.0 -= 1;
+        self.0 == 0
+    }
+}
+
+impl Shared {
+    pub(crate) fn acquire(&self) -> io::Result<Lease> {
+        let owner = {
+            let mut owner = self.owner.lock().unwrap();
+            if owner.is_none() {
+                let (send, receive) = mpsc::channel();
+                thread::Builder::new()
+                    .name("piulink-stream-platform".into())
+                    .spawn(move || own_stream_platform(receive))?;
+                *owner = Some(send);
+            }
+            owner.as_ref().unwrap().clone()
+        };
+        let (reply, response) = mpsc::sync_channel(1);
+        owner.send(Request::Acquire(reply)).map_err(|_| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "stream platform owner stopped")
+        })?;
+        response.recv().map_err(|_| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "stream platform owner stopped")
+        })??;
+        Ok(Lease { owner })
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let (reply, response) = mpsc::sync_channel(1);
+        if self.owner.send(Request::Release(reply)).is_ok() {
+            let _ = response.recv();
+        }
+    }
+}
+
+fn own_stream_platform(requests: mpsc::Receiver<Request>) {
+    let mut users = Users::default();
+    let mut tuning = None;
+    let mut mouse_keys = None;
+    while let Ok(request) = requests.recv() {
+        match request {
+            Request::Acquire(reply) => match users.acquire() {
+                Ok(first) => {
+                    if first {
+                        tuning = Some(StreamPlatform::start());
+                        mouse_keys =
+                            crate::stream_mouse_keys::Lease::acquire().unwrap_or_else(|error| {
+                                eprintln!("Session Mouse Keys: {error:#}");
+                                None
+                            });
+                    }
+                    if reply.send(Ok(())).is_err() && users.release() {
+                        drop(mouse_keys.take());
+                        drop(tuning.take());
+                    }
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            },
+            Request::Release(reply) => {
+                if users.release() {
+                    drop(mouse_keys.take());
+                    drop(tuning.take());
+                }
+                let _ = reply.send(());
+            }
+        }
+    }
+    drop(mouse_keys);
+    drop(tuning);
 }
 
 impl StreamPlatform {
@@ -284,6 +400,18 @@ impl Drop for Wlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_stream_leases_start_once_and_release_after_the_last_owner() {
+        let mut users = Users::default();
+        assert!(users.acquire().unwrap());
+        assert!(!users.acquire().unwrap());
+        assert!(!users.release());
+        assert!(users.release());
+        assert!(users.acquire().unwrap());
+        assert!(users.release());
+        assert!(!users.release());
+    }
 
     #[test]
     fn timer_resolution_uses_the_shortest_nonzero_period() {
