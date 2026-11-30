@@ -26,6 +26,7 @@
     <Compile Include="../../../../packages/windows-ui/UpdateRestart.cs" Link="Updates/UpdateRestart.cs" />
     <Compile Include="../../../../packages/windows-ui/Announcements.cs" Link="Announcements.cs" />
     <Compile Include="../../../../packages/windows-ui/DesktopClipboard.cs" Link="Services/DesktopClipboard.cs" />
+    <Compile Include="../../../../packages/windows-ui/DesktopDialog.cs" Link="Themes/DesktopDialog.cs" />
     <Compile Include="..\..\..\..\packages\windows-ui\WindowChrome.cs" Link="Themes\WindowChrome.cs" />
     <Page Include="..\..\..\..\packages\windows-ui\PiuLinkTheme.xaml" Link="Themes\PiuLinkTheme.xaml" />
   </ItemGroup>

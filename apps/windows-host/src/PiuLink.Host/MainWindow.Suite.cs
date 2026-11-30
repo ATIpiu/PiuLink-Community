@@ -115,8 +115,9 @@ public partial class MainWindow : ILocalSettings
         devices.SelectionChanged += (_, _) => remove.IsEnabled = devices.SelectedItem != null;
         remove.Click += async (_, _) => {
             if (devices.SelectedItem is not SunshineApiClient.PairedDevice selected || _sunshineCredential is not { } auth) return;
-            if (System.Windows.MessageBox.Show(InteractionWindow, $"移除“{selected.Name}”后，需要重新配对才能连接。",
-                "移除配对", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
+            if (PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, $"移除“{selected.Name}”后，需要重新配对才能连接。",
+                "移除配对", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel,
+                primaryLabel: "移除配对") != MessageBoxResult.OK) return;
             body.IsEnabled = false;
             try { await _sunshineApi.RevokePairingAsync(selected.Id, auth.Username, auth.Secret); await Load(); }
             catch (Exception ex) { status.Text = ex.Message; }

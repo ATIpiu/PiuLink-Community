@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using PiuLink.Client.Core.Models;
 using PiuLink.Client.Core.Networking;
+using PiuLink.Desktop;
 
 namespace PiuLink.Client;
 
@@ -17,7 +18,7 @@ public partial class MainWindow
             Environment.TickCount64 - prior.Issued < 30_000) return prior.Permit;
         var target = await WindowsAccessTarget.FindAsync(endpoint, host.InviteLink, token);
         if (target == null) return null;
-        if (target.RequiresComparison && MessageBox.Show(this,
+        if (target.RequiresComparison && PiuLink.Desktop.DesktopDialog.Show(this,
             $"请与对方电脑首页核对主机标识 {target.Fingerprint[..16]}。两端一致后再连接。",
             "首次使用 IP 连接", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK)
             throw new OperationCanceledException();
@@ -42,11 +43,10 @@ public partial class MainWindow
 
     private (string? Password, bool Once)? ChooseDesktopAuthorization(string name, string fingerprint, string status)
     {
-        var panel = new StackPanel { Margin = new Thickness(20) };
-        var dialog = new Window { Title = "连接授权", Owner = this, Width = 400, Content = panel,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, SizeToContent = SizeToContent.Height,
-            ResizeMode = ResizeMode.NoResize };
-        panel.Children.Add(new TextBlock { Text = $"{name} · {fingerprint[..12]}", FontSize = 18, TextWrapping = TextWrapping.Wrap });
+        var panel = new StackPanel { Margin = new Thickness(24, 20, 24, 20) };
+        var dialog = DesktopDialog.Create(this, "连接授权", new ScrollViewer { Content = panel });
+        panel.Children.Add(new TextBlock { Text = $"{name} · {fingerprint[..12]}", FontSize = 20,
+            FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
         var prompt = status switch
         {
             "PasswordRejected" => "密码不正确，可重试或请求主机授权。",
@@ -54,20 +54,42 @@ public partial class MainWindow
             "ApprovalInterrupted" => "未收到主机的授权回复。可输入连接密码继续，也可以再次请求主机授权。",
             _ => "输入连接密码，或请对方在电脑上仅允许本次连接。"
         };
-        panel.Children.Add(new TextBlock { Text = prompt,
-            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0,8,0,8) });
+        var description = new TextBlock { Text = prompt,
+            TextWrapping = TextWrapping.Wrap, LineHeight = 22, Margin = new Thickness(0, 8, 0, 16) };
+        description.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+        panel.Children.Add(description);
+        var label = new Label { Content = "连接密码", Padding = new Thickness(0, 0, 0, 6) };
+        panel.Children.Add(label);
         var password = new PasswordBox { MaxLength = 128 };
+        password.SetResourceReference(FrameworkElement.StyleProperty, "FormPasswordBoxStyle");
+        label.Target = password;
+        System.Windows.Automation.AutomationProperties.SetLabeledBy(password, label);
         panel.Children.Add(password);
         var once = new Button { Content = "请求主机授权" };
-        var submit = new Button { Content = "使用密码连接", IsDefault = true };
+        var submit = new Button { Content = "使用密码连接", IsDefault = true, IsEnabled = false };
+        submit.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryButtonStyle");
         var cancel = new Button { Content = "取消", IsCancel = true };
-        var actions = new WrapPanel { Margin = new Thickness(0,12,0,0) };
-        foreach (var button in new[] { submit, once, cancel }) actions.Children.Add(button);
+        var actions = new WrapPanel { Margin = new Thickness(0, 12, 0, 0), HorizontalAlignment = HorizontalAlignment.Right };
+        foreach (var button in new[] { cancel, once, submit })
+        {
+            button.Margin = new Thickness(6, 6, 0, 0);
+            actions.Children.Add(button);
+        }
         panel.Children.Add(actions);
         bool requested = false;
-        once.Click += (_,_) => { requested = true; dialog.DialogResult = true; };
-        submit.Click += (_,_) => { if (password.Password.Length > 0) dialog.DialogResult = true; };
-        if (dialog.ShowDialog() != true) return null;
-        return (requested ? null : password.Password, requested);
+        dialog.Loaded += (_, _) => password.Focus();
+        password.PasswordChanged += (_, _) =>
+        {
+            using var secret = password.SecurePassword;
+            submit.IsEnabled = secret.Length > 0;
+        };
+        once.Click += (_, _) => { requested = true; dialog.DialogResult = true; };
+        submit.Click += (_, _) => dialog.DialogResult = true;
+        try
+        {
+            if (dialog.ShowDialog() != true) return null;
+            return (requested ? null : password.Password, requested);
+        }
+        finally { password.Clear(); }
     }
 }

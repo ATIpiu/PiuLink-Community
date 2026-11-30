@@ -178,6 +178,14 @@ internal static class Program
             var before = (StreamProfile)Invoke("ReadProfile")!;
             Invoke("ApplyAppearance");
             content.Measure(new Size(964, 710)); content.Arrange(new Rect(0, 0, 964, 710)); content.UpdateLayout();
+            foreach (var name in new[] { "VideoRows", "AudioRows" })
+            {
+                var group = Control<StackPanel>(name);
+                var lastRow = (FrameworkElement)group.Children[group.Children.Count - 1];
+                var bottom = lastRow.TranslatePoint(new Point(0, lastRow.ActualHeight), group).Y;
+                Check(lastRow.ActualHeight >= 62 && bottom <= group.ActualHeight + 1,
+                    $"{theme}/{layout} shows the complete final row in {name}");
+            }
             Check(Control<ListBox>("ResolutionSegments").Visibility == (layout == "B" ? Visibility.Visible : Visibility.Collapsed)
                   && Control<CheckBox>("MuteOnFocusLossCheckBox").IsEnabled
                   && Equals(before, Invoke("ReadProfile")), theme + "/" + layout + " preserves media preferences");
@@ -263,6 +271,63 @@ internal static class Program
             Check(guide.ActualWidth > 200 && right <= width &&
                   topics.Children.OfType<Expander>().All(topic => topic.ActualWidth <= guide.ActualWidth),
                   $"expanded help topics fit the support column at {width}");
+        }
+        if (!SystemParameters.HighContrast)
+        {
+            var showDialog = type.Assembly.GetType("PiuLink.Desktop.DesktopDialog")!
+                .GetMethod("Show", BindingFlags.Static | BindingFlags.NonPublic)!;
+            foreach (bool accept in new[] { false, true })
+            {
+                var verify = Dispatcher.CurrentDispatcher.InvokeAsync(() =>
+                {
+                    var modal = app.Windows.OfType<Window>().Single(item => item.Title == "验证确认弹窗");
+                    try
+                    {
+                        var surface = (Border)modal.Content;
+                        var contentGrid = (Grid)surface.Child;
+                        var body = contentGrid.Children.OfType<ScrollViewer>().Single();
+                        var actions = contentGrid.Children.OfType<WrapPanel>().Single().Children.OfType<Button>().ToArray();
+                        Check(body.ExtentHeight > body.ViewportHeight && actions[0].IsDefault &&
+                              actions[0].IsCancel && !actions[1].IsDefault &&
+                              actions.All(button => button.ActualHeight >= 40),
+                            "long confirmation scrolls and leaves the full action row reachable with Cancel as default");
+                        if (accept)
+                        {
+                            var preview = new RenderTargetBitmap((int)Math.Ceiling(surface.ActualWidth),
+                                (int)Math.Ceiling(surface.ActualHeight), 96, 96, PixelFormats.Pbgra32);
+                            var canvas = new DrawingVisual();
+                            using (var drawing = canvas.RenderOpen())
+                            {
+                                var bounds = new Rect(surface.RenderSize);
+                                drawing.DrawRectangle(modal.Background, null, bounds);
+                                drawing.DrawRectangle(new VisualBrush(surface)
+                                {
+                                    ViewboxUnits = BrushMappingMode.Absolute,
+                                    Viewbox = bounds,
+                                    Stretch = Stretch.Fill,
+                                }, null, bounds);
+                            }
+                            preview.Render(canvas);
+                            var dialogEncoder = new PngBitmapEncoder();
+                            dialogEncoder.Frames.Add(BitmapFrame.Create(preview));
+                            using var file = File.Create(Path.Combine(directory, "desktop-confirmation.png"));
+                            dialogEncoder.Save(file);
+                            actions[1].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        }
+                    }
+                    finally
+                    {
+                        if (modal.IsVisible) modal.Close();
+                    }
+                }, DispatcherPriority.ApplicationIdle);
+                var result = (MessageBoxResult)showDialog.Invoke(null, [
+                    shell, string.Join("\n", Enumerable.Repeat("这里是一行长内容。", 50)), "验证确认弹窗",
+                    MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No, "继续"
+                ])!;
+                verify.Task.GetAwaiter().GetResult();
+                Check(result == (accept ? MessageBoxResult.Yes : MessageBoxResult.No),
+                    accept ? "primary action accepts confirmation" : "closing the window declines confirmation");
+            }
         }
         shell.Close();
         Console.WriteLine("UI evidence: " + directory);

@@ -41,7 +41,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
         catch (Exception error)
         {
-            System.Windows.MessageBox.Show(this, error.Message, "键盘按键映射");
+            PiuLink.Desktop.DesktopDialog.Show(this, error.Message, "键盘按键映射");
         }
     }
 
@@ -231,7 +231,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         catch (Exception exception)
         {
             if (_closed) return;
-            MessageBox.Show(
+            PiuLink.Desktop.DesktopDialog.Show(
                 this,
                 $"无法读取本地主机列表。\n\n{exception.Message}",
                 "PiuLink Client",
@@ -351,7 +351,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             AddHostError.Text = error.Message;
             AddHostError.Visibility = Visibility.Visible;
             if (!_closed && error is PublicConnectionException)
-                MessageBox.Show(this, error.Message, "跨网连接失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                PiuLink.Desktop.DesktopDialog.Show(this, error.Message, "跨网连接失败", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -634,7 +634,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (!_closed && SelectedHost?.Id == host.Id)
             {
                 AppsHintText.Text = exception.Message;
-                MessageBox.Show(this, exception.Message, "无法开始配对", MessageBoxButton.OK, MessageBoxImage.Error);
+                PiuLink.Desktop.DesktopDialog.Show(this, exception.Message, "无法开始配对", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
         finally {
@@ -658,7 +658,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             await ClientLog.WriteAsync($"Wake-on-LAN packets sent for {host.Name}");
         }
         catch (Exception error) {
-            MessageBox.Show(this, error.Message, "无法唤醒电脑", MessageBoxButton.OK, MessageBoxImage.Error);
+            PiuLink.Desktop.DesktopDialog.Show(this, error.Message, "无法唤醒电脑", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally { if (!_closed && SelectedHost?.Id == host.Id) WakeHostButton.IsEnabled = true; }
     }
@@ -682,7 +682,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             Process.Start(start);
             await ClientLog.WriteAsync($"SSH terminal opened for {info.Username}@{endpoint.Host}:{info.Port}");
         }
-        catch (Exception error) { MessageBox.Show(this, error.Message, "无法打开 SSH 终端", MessageBoxButton.OK, MessageBoxImage.Error); }
+        catch (Exception error) { PiuLink.Desktop.DesktopDialog.Show(this, error.Message, "无法打开 SSH 终端", MessageBoxButton.OK, MessageBoxImage.Error); }
         finally { if (!_closed) SshHostButton.IsEnabled = true; }
     }
 
@@ -694,7 +694,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             return;
         }
 
-        var result = MessageBox.Show(
+        var result = PiuLink.Desktop.DesktopDialog.Show(
             this,
             $"从这台电脑删除“{host.Name}”？\n\n这只删除 PiuLink 的本地记录，不会修改 Sunshine。",
             "删除电脑",
@@ -715,7 +715,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
         catch (Exception exception)
         {
-            if (!_closed) MessageBox.Show(this, exception.Message, "无法删除电脑", MessageBoxButton.OK, MessageBoxImage.Error);
+            if (!_closed) PiuLink.Desktop.DesktopDialog.Show(this, exception.Message, "无法删除电脑", MessageBoxButton.OK, MessageBoxImage.Error);
             return;
         }
         finally { _hostMutation.Release(); }
@@ -733,7 +733,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         var host = SelectedHost;
         if (host is null || _qtMoonlight is null)
         {
-            MessageBox.Show(this, "串流内核尚未就绪。", "PiuLink Client", MessageBoxButton.OK, MessageBoxImage.Warning);
+            PiuLink.Desktop.DesktopDialog.Show(this, "串流内核尚未就绪。", "PiuLink Client", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -794,7 +794,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             catch (RetainedDisplayRouteException) when (manualSettingsChange && !token.IsCancellationRequested)
             {
                 if (_closed || SelectedHost?.Id != host.Id) return;
-                var confirm = MessageBox.Show(this,
+                var confirm = PiuLink.Desktop.DesktopDialog.Show(this,
                     $"更换串流屏幕需要结束电脑上保留的应用。请确认已保存进度，再重新启动“{appName}”。",
                     "切换串流屏幕", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
                 if (confirm != MessageBoxResult.Yes)
@@ -862,7 +862,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             }
             catch (Exception exception)
             {
-                if (!_closed) MessageBox.Show(this, exception.Message, "串流已启动，但无法保存连接记录", MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (!_closed) PiuLink.Desktop.DesktopDialog.Show(this, exception.Message, "串流已启动，但无法保存连接记录", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             finally { _hostMutation.Release(); }
             await launched.WaitForExitAsync();
@@ -1391,7 +1391,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (!_closed) HomeFeedback.Text = error is IOException or TimeoutException or System.Security.Authentication.AuthenticationException || error.Message == RemoteComputer.SelfMessage
                 ? error.Message : "连接未完成。请核对邀请链接或电脑地址，并确认对方已打开远控。";
             if (!_closed && error is PublicConnectionException)
-                MessageBox.Show(this, error.Message, "跨网连接失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                PiuLink.Desktop.DesktopDialog.Show(this, error.Message, "跨网连接失败", MessageBoxButton.OK, MessageBoxImage.Warning);
             await ClientLog.WriteAsync("Connection from home failed: " + error.GetType().Name);
         }
         finally { _homeConnecting = false; RemoteButton.IsEnabled = true; }

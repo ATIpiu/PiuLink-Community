@@ -244,7 +244,7 @@ public partial class MainWindow
     {
         var mode = await OwnerConfirmation.GetModeAsync();
         if (mode == OwnerConfirmationMode.Blocked) {
-            System.Windows.MessageBox.Show(InteractionWindow, "Windows 身份验证暂不可用。请稍后重试或检查系统策略。", action);
+            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "Windows 身份验证暂不可用。请稍后重试或检查系统策略。", action);
             return false;
         }
         if ((mode == OwnerConfirmationMode.LocalClick || warnBeforeHello) &&

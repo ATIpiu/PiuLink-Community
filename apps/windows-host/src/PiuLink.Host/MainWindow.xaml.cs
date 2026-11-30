@@ -181,7 +181,7 @@ public partial class MainWindow : Window
         if (!_fileTransferServer.Start())
         {
             _ = _log.WriteAsync("File transfer listener could not bind TCP 48012.");
-            Loaded += (_, _) => System.Windows.MessageBox.Show(InteractionWindow,
+            Loaded += (_, _) => PiuLink.Desktop.DesktopDialog.Show(InteractionWindow,
                 "文件接收服务无法监听 TCP 48012。请检查端口占用后重启 Host；串流功能可继续使用。",
                 "PiuLink 文件传输", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
@@ -286,7 +286,7 @@ public partial class MainWindow : Window
         var approved = await Dispatcher.InvokeAsync(() =>
         {
             ShowFromTray();
-            var result = System.Windows.MessageBox.Show(InteractionWindow,
+            var result = PiuLink.Desktop.DesktopDialog.Show(InteractionWindow,
                 $"手机“{request.DeviceName}”正在请求 SSH 终端连接。\n\n来源：{request.RemoteAddress}\n设备指纹：{fingerprint}\n\n允许后，这部手机可连接当前 Windows 账户的终端。仅在这是你的设备时允许。",
                 "PiuLink 终端连接", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
             return result == MessageBoxResult.Yes;
@@ -310,7 +310,7 @@ public partial class MainWindow : Window
             var approved = await Dispatcher.InvokeAsync(() =>
             {
                 ShowFromTray();
-                return System.Windows.MessageBox.Show(InteractionWindow,
+                return PiuLink.Desktop.DesktopDialog.Show(InteractionWindow,
                     $"旧文件授权需要重新绑定。允许手机“{request.DeviceName}”使用这台电脑互传文件？\n\n设备证书：{request.CertificateFingerprint}",
                     "PiuLink 文件传输", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
             });
@@ -763,11 +763,12 @@ public partial class MainWindow : Window
             : allPeers;
         if (peers.Count == 0)
         {
-            System.Windows.MessageBox.Show(InteractionWindow, "请先在手机分享一个文件到这台电脑，确认一次后即可双向传输。", "PiuLink 文件传输");
+            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "请先在手机分享一个文件到这台电脑，确认一次后即可双向传输。", "PiuLink 文件传输");
             return;
         }
-        var dialog = new Window { Title = "发送到哪台手机？", Width = 440, Height = 320, Owner = this,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize };
+        var panel = new System.Windows.Controls.StackPanel { Margin = new Thickness(24, 20, 24, 20) };
+        var dialog = PiuLink.Desktop.DesktopDialog.Create(InteractionWindow, "发送到哪台手机？",
+            new System.Windows.Controls.ScrollViewer { Content = panel });
         var dialogLifetime = new CancellationTokenSource();
         bool dialogClosed = false;
         bool sendInFlight = false;
@@ -777,8 +778,13 @@ public partial class MainWindow : Window
             dialogLifetime.Cancel();
             if (!sendInFlight) dialogLifetime.Dispose();
         };
-        var panel = new System.Windows.Controls.StackPanel { Margin = new Thickness(20) };
-        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = $"已选择 {paths.Length} 个文件", Margin = new Thickness(0, 0, 0, 16) });
+        panel.Children.Add(new System.Windows.Controls.TextBlock
+        {
+            Text = $"已选择 {paths.Length} 个文件",
+            FontSize = 20,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 16),
+        });
         var progressBar = new System.Windows.Controls.ProgressBar { Height = 8, Maximum = 100 };
         var status = new System.Windows.Controls.TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 8) };
         var cancel = new System.Windows.Controls.Button { Content = "取消当前文件", IsEnabled = false };
@@ -843,7 +849,7 @@ public partial class MainWindow : Window
             };
             panel.Children.Add(button);
         }
-        dialog.Content = new System.Windows.Controls.ScrollViewer { Content = panel }; dialog.Show();
+        dialog.Show();
     }
 
     private static void UpdateStartupPreference(Forms.ToolStripMenuItem autoStart, Forms.ToolStripMenuItem silent)
