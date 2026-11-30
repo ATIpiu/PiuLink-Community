@@ -30,3 +30,10 @@ def integrate(project, core):
     if "rustAutoBitrateFeedbackStep" not in code:
         code = code.rstrip() + "\n\n" + Path(__file__).with_name("auto_bitrate_feedback.inc").read_text().rstrip() + "\n"
         native.write_text(code)
+    if "extern bool pl_android_auto_bitrate_feedback_init" in code:
+        if "#define PL_ANDROID_FEEDBACK_STATE_BYTES 88" not in code:
+            code = code.replace("extern bool pl_android_auto_bitrate_feedback_init",
+                                "#define PL_ANDROID_FEEDBACK_STATE_BYTES 88\nextern bool pl_android_auto_bitrate_feedback_init")
+        code = code.replace("GetArrayLength(env, state) != 88", "GetArrayLength(env, state) != PL_ANDROID_FEEDBACK_STATE_BYTES")
+        code = code.replace("uint8_t bytes[88]", "uint8_t bytes[PL_ANDROID_FEEDBACK_STATE_BYTES]")
+        native.write_text(code)

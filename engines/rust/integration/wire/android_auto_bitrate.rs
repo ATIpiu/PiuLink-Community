@@ -194,10 +194,14 @@ fn feedback_step(
     }
     let loss = lost as f32 / frames as f32;
     if s.clean_samples_needed > 0 {
-        s.clean_samples_needed -= 1;
+        s.clean_samples_needed = s.clean_samples_needed.wrapping_sub(1);
         return 0;
     }
-    s.lossy_windows = if loss >= 0.03 { s.lossy_windows + 1 } else { 0 };
+    s.lossy_windows = if loss >= 0.03 {
+        s.lossy_windows.wrapping_add(1)
+    } else {
+        0
+    };
     let carrying_video = (received as f32) >= (applied as f32) * 0.55_f32;
     let elevated = sustained_queue_delay(s, rtt_ms, carrying_video);
     if loss >= 0.03 || elevated || applied >= s.encoder_ceiling {
@@ -212,7 +216,7 @@ fn feedback_step(
         10
     };
     s.clean_windows = if lost == 0 && carrying_video && !elevated {
-        s.clean_windows + 1
+        s.clean_windows.wrapping_add(1)
     } else {
         0
     };
@@ -224,7 +228,7 @@ fn feedback_step(
         target = (750.min(s.encoder_ceiling))
             .max(applied.wrapping_mul(if loss >= 0.10 { 55 } else { 80 }) / 100);
         if s.last_increase_ms >= 0 && now_ms.wrapping_sub(s.last_increase_ms) < 15_000 {
-            s.recovery_delay = (s.recovery_delay + 10).min(40);
+            s.recovery_delay = s.recovery_delay.wrapping_add(10).min(40);
         }
         s.last_increase_ms = -1;
         if elevated {
@@ -242,7 +246,7 @@ fn feedback_step(
             .min(applied.wrapping_add(200.max(applied / (if fast_probe { 3 } else { 6 }))));
         if target > applied {
             if s.last_increase_ms >= 0 {
-                s.recovery_delay = (s.recovery_delay - 10).max(0);
+                s.recovery_delay = s.recovery_delay.wrapping_sub(10).max(0);
             }
             s.last_increase_ms = now_ms;
         }
@@ -283,11 +287,15 @@ fn sustained_queue_delay(s: &mut FeedbackState, rtt_ms: i32, carrying_video: boo
         s.rtt_samples += 1;
     }
     s.delayed_windows = if elevated && carrying_video {
-        s.delayed_windows + 1
+        s.delayed_windows.wrapping_add(1)
     } else {
         0
     };
-    s.clear_windows = if elevated { 0 } else { s.clear_windows + 1 };
+    s.clear_windows = if elevated {
+        0
+    } else {
+        s.clear_windows.wrapping_add(1)
+    };
     if s.clear_windows >= 3 {
         s.delay_reduction_applied = false;
     }
