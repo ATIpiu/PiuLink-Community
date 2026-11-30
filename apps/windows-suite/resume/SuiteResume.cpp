@@ -10,6 +10,7 @@
 #include <string>
 #include <BootstrapperApplicationTypes.h>
 #include <BAFunctions.h>
+#include "InstallFolder.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -25,6 +26,53 @@ struct Role {
 Role roles[] = {{L"Host", L"PiuLink.Host.exe", L"--silent"}, {L"Client", L"PiuLink.Client.exe", L""}};
 ComPtr<IBootstrapperEngine> engine;
 bool removingHost = false;
+bool interactive = false;
+bool keepInstallFolder = false;
+std::wstring defaultInstallFolder;
+std::wstring savedInstallFolder;
+HWND setupWindow = nullptr;
+
+std::wstring RoleFolder(const std::wstring& root, const Role& role) {
+    return root + L"\\PiuLink " + role.package;
+}
+
+std::wstring InstalledRoleFolder(const Role& role) {
+    const auto key = std::wstring(L"Software\\ATIPiu Labs\\PiuLink ") + role.package;
+    wchar_t path[MAX_PATH]{};
+    DWORD bytes = sizeof(path);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"InstallLocation", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                     nullptr, path, &bytes) == ERROR_SUCCESS) {
+        std::wstring folder(path);
+        while (!folder.empty() && folder.back() == L'\\') folder.pop_back();
+        if (!folder.empty()) return folder;
+    }
+    return RoleFolder(defaultInstallFolder, role);
+}
+
+void CancelInvalidLocation(BOOL& cancel) {
+    constexpr auto message = L"Choose a folder on a fixed local drive where only administrators can change program files.";
+    engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR, message);
+    if (interactive) MessageBoxW(setupWindow, message, L"PiuLink Windows", MB_OK | MB_ICONERROR);
+    cancel = TRUE;
+}
+
+void PlanInstallFolder(const Role& role, BOOL& cancel) {
+    wchar_t chosen[MAX_PATH]{};
+    SIZE_T length = ARRAYSIZE(chosen);
+    if (FAILED(engine->FormatString(L"[InstallFolder]", chosen, &length))) {
+        CancelInvalidLocation(cancel);
+        return;
+    }
+    std::wstring root = keepInstallFolder ? savedInstallFolder : chosen;
+    if (_wcsicmp(root.c_str(), defaultInstallFolder.c_str()) != 0) {
+        if (!SafeInstallFolder(root) ||
+            (!keepInstallFolder && GetFileAttributesW(RoleFolder(root, role).c_str()) != INVALID_FILE_ATTRIBUTES)) {
+            CancelInvalidLocation(cancel);
+            return;
+        }
+    }
+    if (FAILED(engine->SetVariableString(L"InstallFolder", root.c_str(), FALSE))) CancelInvalidLocation(cancel);
+}
 
 void RemoveOwnedStartup() {
     HKEY key;
@@ -40,7 +88,7 @@ void RemoveOwnedStartup() {
     RegCloseKey(key);
 }
 
-HRESULT DetectLocalHost(const std::wstring& programFiles) {
+HRESULT DetectLocalHost() {
     constexpr auto key = L"SYSTEM\\CurrentControlSet\\Services\\SunshineService";
     HKEY service = nullptr;
     auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_QUERY_VALUE, &service);
@@ -56,7 +104,7 @@ HRESULT DetectLocalHost(const std::wstring& programFiles) {
     std::wstring image(path);
     if (image.size() >= 2 && image.front() == L'"' && image.back() == L'"')
         image = image.substr(1, image.size() - 2);
-    const auto tools = programFiles + L"\\ATIPiu Labs\\PiuLink Host\\engine\\tools\\";
+    const auto tools = InstalledRoleFolder(roles[0]) + L"\\engine\\tools\\";
     const bool ours = !_wcsicmp(image.c_str(), (tools + L"PiuLink.Engine.Service.exe").c_str()) ||
                       !_wcsicmp(image.c_str(), (tools + L"sunshinesvc.exe").c_str());
     if (!ours) {
@@ -145,8 +193,25 @@ void Log(const Role& role, const wchar_t* action, unsigned long value) {
     engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, message);
 }
 
-HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID, LPVOID) {
-    if (message == BA_FUNCTIONS_MESSAGE_ONEXECUTEPACKAGEBEGIN) {
+HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID results, LPVOID) {
+    if (message == BA_FUNCTIONS_MESSAGE_ONTHEMELOADED) {
+        setupWindow = static_cast<const BA_FUNCTIONS_ONTHEMELOADED_ARGS*>(args)->hWnd;
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONDETECTCOMPLETE) {
+        if (keepInstallFolder) {
+            engine->SetVariableString(L"InstallFolder", savedInstallFolder.c_str(), FALSE);
+            engine->SetVariableNumeric(L"WixStdBASuppressOptionsUI", 1);
+        }
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONPLANPACKAGEBEGIN) {
+        const auto& pkg = *static_cast<const BA_ONPLANPACKAGEBEGIN_ARGS*>(args);
+        auto& plan = *static_cast<BA_ONPLANPACKAGEBEGIN_RESULTS*>(results);
+        if (plan.requestedState == BOOTSTRAPPER_REQUEST_STATE_PRESENT) {
+            try {
+                for (const auto& role : roles) {
+                    if (!wcscmp(pkg.wzPackageId, role.package)) PlanInstallFolder(role, plan.fCancel);
+                }
+            } catch (const std::bad_alloc&) { plan.fCancel = TRUE; }
+        }
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONEXECUTEPACKAGEBEGIN) {
         const auto& pkg = *static_cast<const BA_ONEXECUTEPACKAGEBEGIN_ARGS*>(args);
         if (pkg.fExecute && !wcscmp(pkg.wzPackageId, L"Host"))
             removingHost = pkg.action == BOOTSTRAPPER_ACTION_STATE_UNINSTALL;
@@ -178,7 +243,7 @@ HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID
             Log(role, L"desktop launch", hr);
         }
         if (SUCCEEDED(com)) CoUninitialize();
-    } else if (message != BA_FUNCTIONS_MESSAGE_ONTHEMELOADED) {
+    } else {
         return E_NOTIMPL;
     }
     return S_OK;
@@ -188,13 +253,21 @@ HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID
 extern "C" __declspec(dllexport) HRESULT WINAPI BAFunctionsCreate(const BA_FUNCTIONS_CREATE_ARGS* args,
                                                                   BA_FUNCTIONS_CREATE_RESULTS* result) {
     engine = args->pEngine;
+    interactive = args->pCommand->display == BOOTSTRAPPER_DISPLAY_FULL;
     PWSTR folder = nullptr;
     HRESULT hr = SHGetKnownFolderPath(FOLDERID_ProgramFilesX64, 0, nullptr, &folder);
     if (FAILED(hr)) return hr;
     try {
-        for (auto& role : roles)
-            role.path = std::wstring(folder) + L"\\ATIPiu Labs\\PiuLink " + role.package + L"\\" + role.executable;
-        hr = DetectLocalHost(folder);
+        defaultInstallFolder = std::wstring(folder) + L"\\ATIPiu Labs";
+        for (auto& role : roles) {
+            const auto installed = InstalledRoleFolder(role);
+            role.path = installed + L"\\" + role.executable;
+            if (GetFileAttributesW(role.path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                installed == RoleFolder(defaultInstallFolder, role)) continue;
+            savedInstallFolder = installed.substr(0, installed.find_last_of(L'\\'));
+            keepInstallFolder = true;
+        }
+        hr = DetectLocalHost();
     } catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
     CoTaskMemFree(folder);
     result->pfnBAFunctionsProc = OnMessage;

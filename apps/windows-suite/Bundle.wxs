@@ -7,23 +7,27 @@
       <Payload SourceFile="$(var.ResumeDll)" bal:BAFunctions="yes" />
       <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
           LicenseUrl="https://github.com/ATIpiu/PiuLink-Community/blob/main/LICENSE.md"
-          LaunchTarget="[ProgramFiles64Folder]ATIPiu Labs\PiuLink Client\PiuLink.Client.exe"
-          SuppressOptionsUI="yes" />
+          LaunchTarget="[InstallFolder]\PiuLink Client\PiuLink.Client.exe" />
     </BootstrapperApplication>
     <Variable Name="PiuLinkInstallHost" Type="numeric" Value="0" />
+    <Variable Name="InstallFolder" Type="formatted" Value="[ProgramFiles64Folder]ATIPiu Labs" bal:Overridable="yes" />
     <Chain>
       <?ifdef HostCacheId?>
       <MsiPackage Id="Host" InstallCondition="PiuLinkInstallHost" Name="Host\PiuLink-Host.msi" SourceFile="$(var.HostMsi)" CacheId="$(var.HostCacheId)" Compressed="yes" Vital="yes">
+        <MsiProperty Name="INSTALLFOLDER" Value="[InstallFolder]\PiuLink Host" />
         <MsiProperty Name="MSIDISABLERMRESTART" Value="1" />
       </MsiPackage>
       <MsiPackage Id="Client" Name="Client\PiuLink-Client.msi" SourceFile="$(var.ClientMsi)" CacheId="$(var.ClientCacheId)" Compressed="yes" Vital="yes">
+        <MsiProperty Name="INSTALLFOLDER" Value="[InstallFolder]\PiuLink Client" />
         <MsiProperty Name="MSIDISABLERMRESTART" Value="1" />
       </MsiPackage>
       <?else?>
       <MsiPackage Id="Host" InstallCondition="PiuLinkInstallHost" SourceFile="$(var.HostMsi)" Compressed="yes" Vital="yes">
+        <MsiProperty Name="INSTALLFOLDER" Value="[InstallFolder]\PiuLink Host" />
         <MsiProperty Name="MSIDISABLERMRESTART" Value="1" />
       </MsiPackage>
       <MsiPackage Id="Client" SourceFile="$(var.ClientMsi)" Compressed="yes" Vital="yes">
+        <MsiProperty Name="INSTALLFOLDER" Value="[InstallFolder]\PiuLink Client" />
         <MsiProperty Name="MSIDISABLERMRESTART" Value="1" />
       </MsiPackage>
       <?endif?>

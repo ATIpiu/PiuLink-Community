@@ -3,8 +3,13 @@ param([switch]$Inspect, [switch]$Uninstall, [switch]$ClearUserData)
 $ErrorActionPreference = 'Stop'
 $programs = [Environment]::GetFolderPath('ProgramFiles')
 $local = [Environment]::GetFolderPath('LocalApplicationData')
-$hostRoot = Join-Path $programs 'ATIPiu Labs\PiuLink Host'
-$clientRoot = Join-Path $programs 'ATIPiu Labs\PiuLink Client'
+function Get-RoleRoot($role) {
+    $registered = (Get-ItemProperty -LiteralPath "HKLM:\Software\ATIPiu Labs\PiuLink $role" -ErrorAction SilentlyContinue).InstallLocation
+    if ($registered) { return $registered.TrimEnd('\') }
+    Join-Path $programs "ATIPiu Labs\PiuLink $role"
+}
+$hostRoot = Get-RoleRoot 'Host'
+$clientRoot = Get-RoleRoot 'Client'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $serviceName = 'SunshineService'
 $ownedServiceFiles = @("$hostRoot\engine\tools\PiuLink.Engine.Service.exe","$hostRoot\engine\tools\sunshinesvc.exe")
@@ -56,12 +61,14 @@ function Remove-UserFolders {
         if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse }
     }
 }
-# Also runs in the administrator process. Its inputs are fixed program paths and
-# Windows rule metadata. No paths, commands or rule names come from the caller.
+# The elevated process resolves the receiver root from the MSI registration.
 $receiverFirewallRules = {
-    param([switch]$Remove)
+    param([switch]$Remove, [string]$Root)
     $ErrorActionPreference = 'Stop'
-    $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ATIPiu Labs\PiuLink Client'
+    if (!$Root) {
+        $Root = (Get-ItemProperty -LiteralPath 'HKLM:\Software\ATIPiu Labs\PiuLink Client' -ErrorAction SilentlyContinue).InstallLocation
+        if (!$Root) { $Root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ATIPiu Labs\PiuLink Client' }
+    }
     $programs = @('moonlight-qt\PiuLink-Stream.exe','moonlight-qt\PiuLink-Moonlight.exe',
                   'third_party\moonlight\PiuLink-Moonlight.exe') | ForEach-Object { Join-Path $root $_ }
     foreach ($rule in Get-NetFirewallRule -PolicyStore PersistentStore) {
@@ -76,13 +83,12 @@ $receiverFirewallRules = {
     }
 }
 function Remove-ReceiverFirewallRules {
-    if (!@(& $receiverFirewallRules).Count) { return }
+    if (!@(& $receiverFirewallRules -Root $clientRoot).Count) { return }
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         & $receiverFirewallRules -Remove
     } else {
-        # Elevate only the self-contained rule operation. The uninstaller may already
-        # have removed this script, and user-data cleanup must run as the original user.
+        # Resolve the registered location before MSI removes the registration.
         $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
         $command = '& {' + $receiverFirewallRules.ToString() + '} -Remove'
         $process = Start-Process -FilePath $shell -ArgumentList '-NoProfile','-NonInteractive','-Command',('"'+$command+'"') -Verb RunAs -WindowStyle Hidden -Wait -PassThru
@@ -92,7 +98,7 @@ function Remove-ReceiverFirewallRules {
 function Get-Inventory {
     [pscustomobject]@{ Suite = @(Get-Suite).Count; Processes = @(Get-OwnedProcesses).Count
         Service = [bool](Get-OwnedService); Startup = [bool](Get-Startup)
-        ReceiverFirewallRules = @(& $receiverFirewallRules).Count
+        ReceiverFirewallRules = @(& $receiverFirewallRules -Root $clientRoot).Count
         EngineProgram = Test-Path -LiteralPath "$hostRoot\engine\PiuLink.Engine.exe"
         HostProgram = Test-Path -LiteralPath "$hostRoot\PiuLink.Host.exe"
         ClientProgram = Test-Path -LiteralPath "$clientRoot\PiuLink.Client.exe" }
@@ -120,6 +126,7 @@ function Remove-Product {
     }
     $suites = @(Get-Suite)
     if ($suites.Count -gt 1) { throw '检测到多条安装记录，请先修复安装。' }
+    Remove-ReceiverFirewallRules
     if ($suites.Count) {
         $bundle = $suites[0]
         $id = $bundle.PSChildName
@@ -145,7 +152,6 @@ function Remove-Product {
         if ($process -and $process.Path -eq $record.ExecutablePath) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
     }
     if (Get-Startup) { Remove-ItemProperty -LiteralPath $runKey -Name 'PiuLink Host' }
-    Remove-ReceiverFirewallRules
     $after = Get-Inventory
     if ($after.ReceiverFirewallRules) { throw '仍有 PiuLink 接收端防火墙放行记录，请重试卸载与清理。' }
     if ($after.Service -or $after.Processes -or $after.Startup -or $after.Suite -or $after.EngineProgram -or $after.HostProgram -or $after.ClientProgram) {
