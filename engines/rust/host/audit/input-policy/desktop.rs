@@ -17,7 +17,7 @@ thread_local! { static EVENTS: RefCell<Vec<(u32, i16)>> = const { RefCell::new(V
 
 unsafe extern "system" fn messages(window: HWND, event: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let value = match event {
-        WM_KEYDOWN | WM_KEYUP if w.0 == 0x87 => w.0 as i16, // F24
+        WM_KEYDOWN | WM_KEYUP if matches!(w.0, 0x10 | 0x86 | 0x87) => w.0 as i16, // Shift, F23, F24
         WM_CHAR if w.0 == 0x2603 => w.0 as i16,
         WM_LBUTTONDOWN | WM_LBUTTONUP => 0,
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => (w.0 >> 16) as i16,
@@ -197,5 +197,26 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
     let mut reconnected = SessionInput::new(low_resolution);
     send(&mut reconnected, &wheel(VERTICAL_WHEEL, 1));
     send(&mut reconnected, &wheel(HORIZONTAL_WHEEL, -1));
+    assert!(collect().is_empty());
+
+    let mut remapped = SessionInput::new(Settings::read("keybindings=[0x86,0x87]\nkey_repeat_delay=0"));
+    let mut incoming = [0; 14];
+    keyboard::pl_write_key(&mut incoming, 0x86, 3, 1, 1, true);
+    send(&mut remapped, &incoming);
+    send(&mut remapped, &incoming);
+    keyboard::pl_write_key(&mut incoming, 0x86, 4, 0, 0, true);
+    send(&mut remapped, &incoming);
+    assert_eq!(collect(), [(WM_KEYDOWN, 0x10), (WM_KEYDOWN, 0x87), (WM_KEYUP, 0x10)]);
+    drop(remapped);
+    assert_eq!(collect(), [(WM_KEYUP, 0x87)]);
+
+    let mut held = SessionInput::new(Settings::read("key_repeat_delay=30"));
+    send(&mut held, &keyboard(false));
+    assert_eq!(collect(), [(WM_KEYDOWN, 0x87)]);
+    held.poll_keyboard().unwrap();
+    assert_eq!(collect(), [(WM_KEYDOWN, 0x87)]);
+    send(&mut held, &keyboard(true));
+    assert_eq!(collect(), [(WM_KEYUP, 0x87)]);
+    held.poll_keyboard().unwrap();
     assert!(collect().is_empty());
 }

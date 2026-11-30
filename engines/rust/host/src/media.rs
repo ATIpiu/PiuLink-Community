@@ -1072,6 +1072,7 @@ pub fn stream(
                 enet.socket_mut().accept(peer);
             }
         }
+        input.poll_keyboard()?;
         input.poll_pointers();
         if let Some(id) = peer_id.filter(|_| first_sent) {
             while let Some(feedback) = input.gamepads.feedback() {

@@ -50,7 +50,7 @@
 
 用 Codex CLI 的 `gpt-6-luna` 分 8 批并行复查 82 条未决项，覆盖 `video.cpp`、`video.h` 和 Windows 捕获实现。58 条获得新的分类，保留 24 条未决。另给已经归类的显示初始化函数补记多显卡选择差异。CSV 中的 `+video-targeted` 和 `+video-adapter-source-check` 对应这两类更新。
 
-| 1,161 条的最新状态 | 数量 |
+| 捕获批次后的状态 | 数量 |
 | --- | ---: |
 | `verified` 已有完整对应证据 | 2 |
 | `partial` 已有部分证据 | 194 |
@@ -67,3 +67,7 @@
 - WGC 光标控制确认缺失。原版每次采样前按当前光标状态更新 WGC 会话属性，Rust 当前使用 SDK 默认值。原版 WGC 显式释放帧并返回状态，Rust 在帧析构时调用 `Close`，释放错误未回传。[`wgc.rs`](../src/dxgi_sdr/wgc.rs#L69)
 - 原版 Windows 显示初始化可按 `adapter_name` 选显卡并遍历输出。当前原生 WGC/DDA 捕获从 DXGI 适配器索引 0 选输出。独立枚举预检和原版 DDA 拒绝访问时提前结束的分支也未沿用。[`native_stream.rs`](../src/dxgi_sdr/native_stream.rs#L172) · [`capture.rs`](../src/dxgi_sdr/capture.rs#L96)
 - 当前原生 WGC/DDA→NVENC 在捕获纹理所属的 D3D11 设备创建编码输入表面。原版重开共享纹理和管理 keyed mutex 的函数归为已找到替代路径，跨设备组合及互斥失败行为仍待对照。[`native_stream.rs`](../src/dxgi_sdr/native_stream.rs#L204) · [`nvenc.rs`](../src/dxgi_sdr/nvenc.rs#L210)
+
+## Windows 键位和长按重复
+
+已将键位映射、键码与报文标志的组合状态、修饰键补齐、长按重复接入 Windows Rust Host。9 条原先标为缺失的记录更新，其中 2 条覆盖完整，3 条采用键码与标志二元组作为替代，4 条已有实证但保留解析、扫描码、左右修饰键和调度差异。当前清单的缺失项从 39 降至 30，待追踪项仍为 578。输入报文批处理、原版显示切换快捷键、WGC 光标切换与扫描码优先仍有缺口。[键位映射与 Windows 验证](input-policy/README.md#键位映射与重复)

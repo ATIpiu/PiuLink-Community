@@ -1,8 +1,11 @@
 use crate::{input_batch, keyboard, media_crypto, native_pointer, pointer_geometry::Viewport, pointer_packet};
 use anyhow::{ensure, Result};
 use std::collections::BTreeSet;
+use std::time::Instant;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+#[path = "key_state.rs"]
+mod key_state;
 #[path = "input_policy.rs"]
 mod policy;
 use policy::{HORIZONTAL_WHEEL, VERTICAL_WHEEL};
@@ -34,7 +37,7 @@ impl Sequences {
 pub struct SessionInput {
     replay: Sequences,
     policy: policy::Policy,
-    keys: BTreeSet<u8>,
+    keys: key_state::Keyboard,
     buttons: BTreeSet<u8>,
     target: Option<PointerTarget>,
     absolute: Option<([i32; 2], [i32; 2])>,
@@ -47,6 +50,7 @@ pub struct Settings {
     gamepads: crate::gamepad::Settings,
     native_pointer: bool,
     controls: policy::Settings,
+    keyboard: key_state::Settings,
 }
 
 impl Settings {
@@ -63,6 +67,7 @@ impl Settings {
                 mouse,
                 high_resolution_scrolling: enabled(config, "high_resolution_scrolling"),
             },
+            keyboard: key_state::Settings::read(config),
         }
     }
 
@@ -186,10 +191,46 @@ fn send(event: INPUT) -> Result<()> {
     );
     Ok(())
 }
+
+fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
+    let main = key(stroke.code, stroke.release);
+    if stroke.synthetic == 0 {
+        return send(main);
+    }
+    // Submit one group so another input source cannot interleave modifier changes.
+    let mut events = [INPUT::default(); 7];
+    let count = stroke.synthetic.count_ones() as usize;
+    events[count] = main;
+    for (i, (_, code)) in key_state::MODIFIERS
+        .into_iter()
+        .filter(|(bit, _)| stroke.synthetic & bit != 0)
+        .enumerate()
+    {
+        events[i] = key(code, false);
+        events[count + 1 + i] = key(code, true);
+    }
+    let batch = &events[..count * 2 + 1];
+    let delivered = unsafe { SendInput(batch, size_of::<INPUT>() as i32) } as usize;
+    if delivered != batch.len() {
+        for i in 0..count.min(delivered) {
+            let release = count + 1 + i;
+            if release >= delivered {
+                let _ = send(events[release]);
+            }
+        }
+        if delivered > count {
+            let _ = send(key(stroke.code, true));
+        }
+        anyhow::bail!("Windows keyboard input delivery failed");
+    }
+    Ok(())
+}
+
 impl SessionInput {
     pub fn new(settings: Settings) -> Self {
         let mut input = Self::default();
         input.policy = policy::Policy::new(settings.controls);
+        input.keys = key_state::Keyboard::new(settings.keyboard);
         input.gamepads = crate::gamepad::Gamepads::new(settings.gamepads);
         input.pointers = settings.native_pointer.then(native_pointer::Pointers::default);
         input
@@ -198,6 +239,9 @@ impl SessionInput {
         if let Some(pointers) = &mut self.pointers {
             pointers.poll();
         }
+    }
+    pub fn poll_keyboard(&mut self) -> Result<()> {
+        self.keys.poll(Instant::now(), send_keyboard)
     }
     pub fn select_target(&mut self, target: PointerTarget) -> Result<()> {
         if self.target.as_ref() != Some(&target) {
@@ -258,15 +302,7 @@ impl SessionInput {
                 if !keyboard::pl_read_key(body.try_into()?, &mut k) {
                     return Ok(());
                 }
-                if k.release && !self.keys.contains(&k.code) {
-                    return Ok(());
-                }
-                send(key(k.code, k.release))?;
-                if k.release {
-                    self.keys.remove(&k.code);
-                } else {
-                    self.keys.insert(k.code);
-                }
+                self.keys.update(k, Instant::now(), send_keyboard)?;
             }
             7 => {
                 self.absolute = None;
@@ -331,8 +367,8 @@ impl SessionInput {
 }
 impl Drop for SessionInput {
     fn drop(&mut self) {
-        for &k in &self.keys {
-            let _ = send(key(k, true));
+        for stroke in self.keys.releases() {
+            let _ = send_keyboard(stroke);
         }
         for &b in &self.buttons {
             if let Some(event) = button(b, true) {
