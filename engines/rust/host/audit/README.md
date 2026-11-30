@@ -17,6 +17,8 @@
 
 核心传输文件 `src/stream.cpp` 的 38 个函数均已逐条定位到当前 Rust 调用路径和测试证据。[逐函数核验](stream-functions.md) 记录了已核验行为、部分覆盖和已确认的差异。原版发包分块、节奏及视频控制的 162 个 RustAnything 录制样例已在当前分支复跑。
 
+其余 1,161 个函数由 Codex CLI 指定 GPT-6 Luna 并行完成一次静态初审。每行均有原版职责和核验结论，已找到的实现、证据和待查分支登记在 [完整 CSV](luna-native-function-audit.csv)。[审查汇总](luna-native-function-audit.md) 记录通过边界和仍无法判定的项目。
+
 ## 已知功能差距
 
 套件 0.2.185.46 原地升级、Rust 服务拉起新工作进程和原配对平板的局域网 4K HDR 实播见 [Windows 套件验收](windows-suite18546.md)。前一版的原配对 Windows 接收器两次画面测量见 [0.2.185.45 套件验收](windows-suite18545.md)。
