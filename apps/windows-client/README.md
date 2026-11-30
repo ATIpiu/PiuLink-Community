@@ -165,6 +165,15 @@ paired loopback test, and recovered to 59.9 FPS after the controlled whole-frame
 loss ended. The 45 Mbps case used replayed telemetry; the older physical
 Windows receiver still needs a LAN retest.
 
+The .44 receiver delegates consecutive frame-drop recovery to the Rust
+policy shared with Android. Rust chooses IDR or reference invalidation and
+returns the counter and request decisions. C updates the decoder flags,
+cleans up the frame buffers and issues the request. All 112 RustAnything
+traces matched the pinned Windows C function, including both wait flags at
+the 120-drop boundary. The Release build rendered HEVC 720p60 at 60.1 FPS
+with both stereo markers in an original-pairing loopback test. A separate
+whole-frame loss trial recovered to 60.3 FPS when the fault ended.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

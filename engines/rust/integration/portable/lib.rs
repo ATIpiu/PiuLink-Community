@@ -46,6 +46,9 @@ mod client_decoder;
 mod client_video_reconstruct;
 #[cfg(any(target_os = "windows", test))]
 mod client_video_transition;
+#[cfg(any(target_os = "windows", test))]
+#[path = "../wire/android_video_recovery.rs"]
+mod client_video_recovery;
 #[cfg(target_os = "windows")]
 mod client_opus_sdp;
 #[cfg(any(target_os = "windows", test))]
