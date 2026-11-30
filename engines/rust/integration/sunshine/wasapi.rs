@@ -89,9 +89,11 @@ pub(crate) unsafe fn drain(
     }
 }
 
-// Read one continuous interleaved frame from a nonblocking Windows loopback client.
+// The RTP sender owns the clock. Consume a ready device event without making
+// a silent or stalled endpoint delay the next encrypted audio packet.
 pub(crate) fn read_continuous_frame(
     input: &IAudioCaptureClient,
+    event: *mut c_void,
     channels: u32,
     buffer: &mut [f32],
     used: &mut usize,
@@ -102,9 +104,15 @@ pub(crate) fn read_continuous_frame(
         return ERROR;
     }
     if *used < frame.len() {
-        let status = unsafe { drain(input, channels, buffer, used, report) };
-        if status != OK {
-            return status;
+        match unsafe { WaitForSingleObjectEx(event, 0, 0) } {
+            WAIT_OBJECT_0 => {
+                let status = unsafe { drain(input, channels, buffer, used, report) };
+                if status != OK {
+                    return status;
+                }
+            }
+            WAIT_TIMEOUT => {}
+            _ => return ERROR,
         }
     }
     let n = frame.len().min(*used);

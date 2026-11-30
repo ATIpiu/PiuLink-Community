@@ -21,3 +21,13 @@ The original paired M367FC also streamed from the installed service over LAN thr
 ## WASAPI format diagnostics
 
 The Rust loopback logs the format after Windows starts the audio client. The description preserves the original distinction between PCM and float, valid bit depth, sample rate, stereo, both 5.1 speaker layouts, 7.1, and the fallback for an unrecognized layout. RustAnything compared 90 format descriptions against the pinned Sunshine function. All matched. The Windows endpoint reopened during a live loopback test and reported `F32 48000 2.0` twice. The paired Windows receiver also displayed two gray changes in an isolated session on the same Host build.
+
+## Event-driven Windows capture and thread scheduling
+
+The Rust Host initializes shared-mode loopback with an auto-reset event and registers it before starting the audio client. The device event controls when the Host drains Windows samples. The sender keeps its existing RTP cadence and uses any already buffered samples before padding the remainder with silence. The audio thread registers with Pro Audio MMCSS and reverts that registration as it exits. MMCSS is best effort so failure to register still allows audio playback.
+
+The RustAnything replay against the original .21 shipping audio DLL matched all 99 cases. The 18 new cases exercise an unsignaled event and an invalid event handle across three channel layouts and three levels of buffered audio. The Windows COM callback test confirms that render notifications set the change flag, that querying it consumes it, and that capture, device state, add, remove and property notifications leave it clear. The separately run Windows endpoint test reopens a real audio endpoint after invalidation.
+
+An isolated Rust Host streamed to the original paired Windows Client .33. PCM captured by the receiver contained the three ordered markers at 719 Hz, 997 Hz and 1,433 Hz in the expected channels across a physical-output to Steam-output round trip. The Host attached three times, all three default output roles were restored, and the same video session rendered another gray value after the switch. In the 7.1 session, each of eight markers was received on the correct decoded speaker channel. Disconnect restored all three output roles and the original format without a pending journal. In a separate trial a configured but unavailable audio sink produced no audio packets, and the paired receiver still showed two desktop changes.
+
+The Host currently uses continuous audio. The original client's optional noncontinuous behavior and capture initialization failure injection remain separate coverage gaps. This candidate was exercised from an isolated directory.

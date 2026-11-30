@@ -48,7 +48,9 @@ int main(int argc,char** argv) {
     std::array<float,64> buffer{}, out{};
     for(size_t i=0;i<used;++i) buffer[i]=float(-1-int(i));
     out.fill(-100);
-    HANDLE signal=CreateEventW(nullptr,FALSE,TRUE,nullptr);
+    const std::string event(argv[3]);
+    HANDLE signal = event == "wait-error" ? nullptr :
+        CreateEventW(nullptr, FALSE, event != "unsignaled", nullptr);
     PlWasapi cap{&audio,signal,channels,0,true,buffer.data(),8*channels,&used,nullptr,
         [](void*){return false;},[](uint32_t){}};
     const auto length=4*channels;
@@ -56,6 +58,6 @@ int main(int argc,char** argv) {
     for(size_t i=0;i<length;++i) std::cout<<' '<<out[i];
     for(size_t i=0;i<used;++i) std::cout<<' '<<buffer[i];
     std::cout<<'\n';
-    CloseHandle(signal);
+    if (signal) CloseHandle(signal);
     FreeLibrary(dll);
 }

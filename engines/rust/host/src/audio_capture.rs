@@ -5,8 +5,12 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
-use windows::core::{implement, GUID, PCWSTR};
-use windows::Win32::{Foundation::PROPERTYKEY, Media::Audio::*, System::Com::*};
+use windows::core::{implement, Owned, GUID, PCWSTR};
+use windows::Win32::{
+    Foundation::{HANDLE, PROPERTYKEY},
+    Media::Audio::*,
+    System::{Com::*, Threading::CreateEventW},
+};
 
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
@@ -109,9 +113,11 @@ struct Capture {
     input: IAudioCaptureClient,
     pcm: Vec<f32>,
     used: usize,
+    event: Owned<HANDLE>,
 }
 impl Capture {
     fn open(endpoint: IMMDevice, id: Vec<u16>, count: u8, samples: usize) -> Result<Self> {
+        let event = unsafe { Owned::new(CreateEventW(None, false, false, None)?) };
         let client: IAudioClient = unsafe { endpoint.Activate(CLSCTX_ALL, None) }?;
         let channels = usize::from(count);
         let mut mask = match channels {
@@ -150,33 +156,40 @@ impl Capture {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                500000,
+                0,
                 0,
                 &format.Format,
                 None,
             )
         }
         .context("WASAPI loopback")?;
+        unsafe { client.SetEventHandle(*event) }.context("WASAPI capture event")?;
         let input: IAudioCaptureClient = unsafe { client.GetService() }?;
         let capacity = (unsafe { client.GetBufferSize()? } as usize + samples * 2) * channels;
         let pcm = vec![0.; capacity];
         unsafe {
             client.Start()?;
         }
-        eprintln!("Audio: WASAPI loopback {}", format_description(format));
+        eprintln!(
+            "Audio: WASAPI event-driven loopback {}",
+            format_description(format)
+        );
         Ok(Self {
             id,
             client,
             input,
             pcm,
             used: 0,
+            event,
         })
     }
     fn read(&mut self, channels: u8, frame: &mut [f32]) -> bool {
         wasapi::read_continuous_frame(
             &self.input,
+            self.event.0,
             channels.into(),
             &mut self.pcm,
             &mut self.used,
@@ -234,6 +247,34 @@ mod tests {
             };
             assert_eq!(format_description(format), expected);
         }
+    }
+
+    #[test]
+    fn only_default_render_notifications_mark_the_endpoint_changed() {
+        let changed = Arc::new(AtomicBool::new(false));
+        let callback: IMMNotificationClient = Notifications(changed.clone()).into();
+        unsafe {
+            callback
+                .OnDefaultDeviceChanged(eCapture, eConsole, PCWSTR::null())
+                .unwrap();
+            callback.OnDeviceAdded(PCWSTR::null()).unwrap();
+            callback.OnDeviceRemoved(PCWSTR::null()).unwrap();
+            callback
+                .OnDeviceStateChanged(PCWSTR::null(), DEVICE_STATE_ACTIVE)
+                .unwrap();
+            callback
+                .OnPropertyValueChanged(PCWSTR::null(), PROPERTYKEY::default())
+                .unwrap();
+            assert!(!changed.load(Ordering::Acquire));
+            callback
+                .OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null())
+                .unwrap();
+            callback
+                .OnDefaultDeviceChanged(eRender, eCommunications, PCWSTR::null())
+                .unwrap();
+        }
+        assert!(changed.swap(false, Ordering::AcqRel));
+        assert!(!changed.swap(false, Ordering::AcqRel));
     }
 
     #[test]

@@ -21,7 +21,10 @@ pub struct Fixture {
 pub unsafe extern "C" fn audit_frame(f: &mut Fixture, output: *mut f32, length: usize) -> i32 {
     wasapi::read_continuous_frame(
         IAudioCaptureClient::from_raw_borrowed(&f.client).unwrap(),
-        f.channels, slice::from_raw_parts_mut(f.buffer, f.capacity), &mut *f.used,
+        f.event,
+        f.channels,
+        slice::from_raw_parts_mut(f.buffer, f.capacity),
+        &mut *f.used,
         slice::from_raw_parts_mut(output, length),
     )
 }

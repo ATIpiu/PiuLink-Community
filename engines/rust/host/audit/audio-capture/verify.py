@@ -22,6 +22,7 @@ def run(*cmd, **kwargs):
     return subprocess.run(cmd, cwd=work, env=env, check=True, **kwargs)
 
 manifest = (host/"Cargo.toml").read_text().replace('default-run = "piulink-stream-host"', '')
+manifest = manifest.replace('path = ".."',f'path = {json.dumps(host.parent.as_posix())}')
 (work/"Cargo.toml").write_text(manifest+'\n[workspace]\n[lib]\nname="capture_audit"\ncrate-type=["cdylib"]\n')
 shutil.copy(host/"Cargo.lock",work)
 (work/"src").mkdir()
@@ -41,7 +42,8 @@ for name,library,symbol in [("original",a.shipping_dll.resolve(),"pl_wasapi_samp
 cases=[]
 for ch,queued,(event,frames) in itertools.product((2,6,8),(0,1,5),(
         ("ok",0),("ok",2),("ok",6),("silent",6),("empty",3),("invalidated",1),
-        ("query-error",1),("read-error",1),("release-error",1))):
+        ("query-error",1),("read-error",1),("release-error",1),
+        ("unsignaled",4),("wait-error",4))):
     cases.append({"name":f"{ch}-{queued}-{event}-{frames}","args":list(map(str,(ch,queued,event,frames)))})
 (work/"inputs.jsonl").write_text("".join(json.dumps(row)+"\n" for row in cases))
 tool=a.rust_anything.resolve()

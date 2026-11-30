@@ -16,8 +16,12 @@ use std::{
 use windows::{
     core::{Owned, HSTRING, PCSTR},
     Win32::{
-        Foundation::HMODULE,
-        System::{Com::*, LibraryLoader::*},
+        Foundation::{HANDLE, HMODULE},
+        System::{
+            Com::*,
+            LibraryLoader::*,
+            Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW},
+        },
     },
 };
 use zeroize::Zeroizing;
@@ -197,6 +201,27 @@ impl Drop for Apartment {
     }
 }
 
+struct ProAudio(HANDLE);
+impl ProAudio {
+    fn attach() -> Option<Self> {
+        let mut index = 0;
+        match unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut index) } {
+            Ok(handle) => Some(Self(handle)),
+            Err(error) => {
+                eprintln!("Audio: Pro Audio MMCSS unavailable: {error}");
+                None
+            }
+        }
+    }
+}
+impl Drop for ProAudio {
+    fn drop(&mut self) {
+        if let Err(error) = unsafe { AvRevertMmThreadCharacteristics(self.0) } {
+            eprintln!("Audio: releasing Pro Audio MMCSS: {error}");
+        }
+    }
+}
+
 fn transmit(
     socket: &UdpSocket,
     addr: SocketAddr,
@@ -216,6 +241,7 @@ fn transmit(
     let opus = unsafe { Opus::open(bitrate, layout, ms) }?;
     let samples = ms as usize * 48;
     let _output = route.acquire(layout.channels)?;
+    let _pro_audio = ProAudio::attach();
     let mut capture = crate::audio_capture::Loopback::new(layout.channels, samples);
     let mut pcm = vec![0f32; samples * channels];
     let mut enc = [0u8; MAX_OPUS_BYTES];
