@@ -36,8 +36,10 @@ def main():
         here / "original.cpp",
         env=dict(os.environ, PATH=f"{args.cxx.resolve().parent}{os.pathsep}{os.environ['PATH']}"))
     source = (host / "src/mdns.rs").as_posix()
+    addresses = (host / "src/windows_addresses.rs").as_posix()
     candidate = (here / "candidate.rs").as_posix()
-    write("main.rs", f'mod mdns {{ include!(r"{source}"); include!(r"{candidate}"); }}\n'
+    write("main.rs", f'mod windows_addresses {{ include!(r"{addresses}"); }}\n'
+          f'mod mdns {{ include!(r"{source}"); include!(r"{candidate}"); }}\n'
           "fn main() { mdns::replay(); }\n")
     manifest = (host / "Cargo.toml").read_text(encoding="utf-8").splitlines()
     deps = next(line for line in manifest if line.startswith("windows-sys ="))

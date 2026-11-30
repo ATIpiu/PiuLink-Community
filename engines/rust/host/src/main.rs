@@ -53,6 +53,9 @@ mod traffic_qos;
 mod upnp_gateway;
 mod upnp_policy;
 mod upnp_worker;
+mod upnp_v6;
+mod upnp_v6_http;
+mod windows_addresses;
 mod windows_timer;
 #[path = "../../integration/sunshine/udp.rs"]
 mod udp;
@@ -105,7 +108,7 @@ struct Host {
     port: u16,
     connections: AtomicUsize,
     gate: Option<admin::Gate>,
-    upnp: Option<upnp_worker::Worker>,
+    upnp: Vec<upnp_worker::Worker>,
     discovery: Mutex<Option<mdns::Publisher>>,
 }
 
@@ -326,13 +329,13 @@ impl Host {
     }
 
     fn shutdown(&self) -> ! {
-        if let Some(upnp) = &self.upnp {
+        for upnp in &self.upnp {
             upnp.request_stop();
         }
         let discovery = self.begin_discovery_shutdown();
         self.sessions.shutdown();
         drop(discovery);
-        if let Some(upnp) = &self.upnp {
+        for upnp in &self.upnp {
             upnp.stop();
         }
         let status = if let Err(error) = audio_route::recover_on_start() {
@@ -468,12 +471,21 @@ fn main() -> Result<()> {
     let http = bind.tcp(port)?;
     let https = bind.tcp(port - 5)?;
     let management = gated.then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1))).transpose()?;
-    let upnp = bind.upnp_ipv4().filter(|_| catalog.upnp && gated).and_then(|source| {
-        upnp_worker::Worker::start(source, port).map_err(|error| {
-            sessions.diagnostics().record(diagnostics::Event::UpnpUnavailable);
-            eprintln!("UPnP worker unavailable: {error}");
-        }).ok()
-    });
+    let mut upnp = Vec::new();
+    if catalog.upnp && gated {
+        for result in [
+            bind.upnp_ipv4().map(|source| upnp_worker::Worker::start(source, port)),
+            bind.upnp_ipv6().map(|source| upnp_worker::Worker::start_ipv6(source, port)),
+        ].into_iter().flatten() {
+            match result {
+                Ok(worker) => upnp.push(worker),
+                Err(error) => {
+                    sessions.diagnostics().record(diagnostics::Event::UpnpUnavailable);
+                    eprintln!("UPnP worker unavailable: {error}");
+                }
+            }
+        }
+    }
     let discovery = mdns::Publisher::start(name.clone(), http.local_addr()?).unwrap_or_else(|error| {
         sessions.diagnostics().record(diagnostics::Event::DiscoveryUnavailable);
         eprintln!("Windows mDNS discovery could not start: {error}");
@@ -539,11 +551,11 @@ fn main() -> Result<()> {
         })?;
     }
     let result = listen(host.clone(), http, false);
-    if let Some(upnp) = &host.upnp {
+    for upnp in &host.upnp {
         upnp.request_stop();
     }
     drop(host.begin_discovery_shutdown());
-    if let Some(upnp) = &host.upnp {
+    for upnp in &host.upnp {
         upnp.stop();
     }
     Ok(result?)

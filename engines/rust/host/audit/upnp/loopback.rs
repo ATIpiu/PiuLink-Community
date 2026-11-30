@@ -40,6 +40,7 @@ fn response(name: &str, args: &str) -> (u16, String) {
 }
 
 fn answer(mut tcp: TcpStream, router: &Mutex<Router>) {
+    tcp.set_nonblocking(false).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut reader = BufReader::new(&tcp);
     let mut request = String::new();

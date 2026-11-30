@@ -28,6 +28,27 @@ pub fn mappings(base: u16) -> [Mapping; 6] {
     })
 }
 
+pub fn refresh_pinholes(
+    status: Option<(bool, bool)>,
+    mappings: &[Mapping; 6],
+    mut should_stop: impl FnMut() -> bool,
+    mut add: impl FnMut(Mapping, u32) -> bool,
+) -> usize {
+    if status != Some((true, true)) {
+        return 0;
+    }
+    // AddPinhole renews the same tuple. Using an old UniqueID for UpdatePinhole
+    // or DeletePinhole could target an unrelated rule after a gateway restart.
+    let mut active = 0;
+    for &mapping in mappings {
+        if should_stop() {
+            break;
+        }
+        active += usize::from(add(mapping, LEASE_SECONDS));
+    }
+    active
+}
+
 #[derive(Debug)]
 pub struct Entry {
     pub destination: SocketAddrV4,

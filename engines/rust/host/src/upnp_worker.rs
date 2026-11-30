@@ -4,10 +4,10 @@ use crate::{
 };
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddrV4, SocketAddrV6},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -36,45 +36,75 @@ impl Worker {
         ssdp: SocketAddrV4,
         refresh: Duration,
     ) -> io::Result<Self> {
+        Self::spawn("piulink-upnp", move |stop, wait| {
+            let mappings = upnp_policy::mappings(base);
+            let agent = upnp_gateway::agent();
+            let mut owned = None::<Lease>;
+            while !stop.load(Ordering::Acquire) {
+                match Gateway::discover(&agent, source, ssdp) {
+                    Ok(gateway) if !stop.load(Ordering::Acquire) => {
+                        if !owned
+                            .as_ref()
+                            .is_some_and(|lease| lease.gateway.same_target(&gateway))
+                        {
+                            if let Some(old) = owned.take() {
+                                old.release(&mappings);
+                            }
+                            owned = Some(Lease {
+                                gateway,
+                                owned: [false; 6],
+                            });
+                        }
+                        owned.as_mut().unwrap().refresh(&mappings, stop);
+                    }
+                    Err(error) if !stop.load(Ordering::Acquire) => {
+                        eprintln!("UPnP unavailable: {error}")
+                    }
+                    _ => break,
+                }
+                if !matches!(wait.recv_timeout(refresh), Err(RecvTimeoutError::Timeout)) {
+                    break;
+                }
+            }
+            if let Some(lease) = owned {
+                lease.release(&mappings);
+            }
+        })
+    }
+
+    pub fn start_ipv6(source: SocketAddrV6, base: u16) -> io::Result<Self> {
+        Self::spawn("piulink-upnp-v6", move |stop, wait| {
+            let mappings = upnp_policy::mappings(base);
+            let refresh = Duration::from_secs(upnp_policy::REFRESH_SECONDS);
+            while !stop.load(Ordering::Acquire) {
+                let result = crate::upnp_v6::refresh(source, &mappings, stop);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match result {
+                    Ok(count) => {
+                        eprintln!("UPnP IPv6 pinholes available: {count}/{}", mappings.len())
+                    }
+                    Err(error) => eprintln!("UPnP IPv6 unavailable: {error}"),
+                }
+                if !matches!(wait.recv_timeout(refresh), Err(RecvTimeoutError::Timeout)) {
+                    break;
+                }
+            }
+            // No ID-based mutation after rediscovery. The IPv6 rule leases expire.
+        })
+    }
+
+    fn spawn(
+        name: &str,
+        run: impl FnOnce(&AtomicBool, Receiver<()>) + Send + 'static,
+    ) -> io::Result<Self> {
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
         let (wake, wait) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name("piulink-upnp".to_owned())
-            .spawn(move || {
-                let mappings = upnp_policy::mappings(base);
-                let agent = upnp_gateway::agent();
-                let mut owned = None::<Lease>;
-                while !stop.load(Ordering::Acquire) {
-                    match Gateway::discover(&agent, source, ssdp) {
-                        Ok(gateway) if !stop.load(Ordering::Acquire) => {
-                            if !owned
-                                .as_ref()
-                                .is_some_and(|lease| lease.gateway.same_target(&gateway))
-                            {
-                                if let Some(old) = owned.take() {
-                                    old.release(&mappings);
-                                }
-                                owned = Some(Lease {
-                                    gateway,
-                                    owned: [false; 6],
-                                });
-                            }
-                            owned.as_mut().unwrap().refresh(&mappings, &stop);
-                        }
-                        Err(error) if !stop.load(Ordering::Acquire) => {
-                            eprintln!("UPnP unavailable: {error}")
-                        }
-                        _ => break,
-                    }
-                    if !matches!(wait.recv_timeout(refresh), Err(RecvTimeoutError::Timeout)) {
-                        break;
-                    }
-                }
-                if let Some(lease) = owned {
-                    lease.release(&mappings);
-                }
-            })?;
+            .name(name.to_owned())
+            .spawn(move || run(&stop, wait))?;
         Ok(Self {
             stopping,
             wake,

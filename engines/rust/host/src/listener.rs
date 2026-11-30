@@ -120,6 +120,16 @@ impl Bind {
         }
     }
 
+    pub fn upnp_ipv6(self) -> Option<SocketAddrV6> {
+        match self.address {
+            SocketAddr::V6(address) if self.dual_stack && address.ip().is_unspecified() => {
+                Some(address)
+            }
+            SocketAddr::V6(address) if crate::upnp_v6::is_global(*address.ip()) => Some(address),
+            _ => None,
+        }
+    }
+
     pub fn tcp(self, port: u16) -> io::Result<TcpListener> {
         let mut address = self.address;
         address.set_port(port);
@@ -229,6 +239,24 @@ mod tests {
         );
         assert_eq!(Bind::development("127.0.0.1").unwrap().upnp_ipv4(), None);
         assert_eq!(Bind::development("2001:db8::2").unwrap().upnp_ipv4(), None);
+    }
+
+    #[test]
+    fn upnp_v6_requires_a_wildcard_dual_stack_or_global_ipv6_listener() {
+        assert!(Bind::configured("").unwrap().upnp_ipv6().is_none());
+        assert!(Bind::configured("address_family=both")
+            .unwrap()
+            .upnp_ipv6()
+            .unwrap()
+            .ip()
+            .is_unspecified());
+        assert_eq!(
+            Bind::development("2001:db8::2").unwrap().upnp_ipv6(),
+            Some("[2001:db8::2]:0".parse().unwrap())
+        );
+        for address in ["::1", "fd00::1", "fe80::1%10", "::ffff:192.0.2.2"] {
+            assert!(Bind::development(address).unwrap().upnp_ipv6().is_none());
+        }
     }
 
     #[test]

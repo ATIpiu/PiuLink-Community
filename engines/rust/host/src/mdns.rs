@@ -16,10 +16,6 @@ use windows_sys::Win32::{
             DNS_QUERY_REQUEST_VERSION1, DNS_SERVICE_CANCEL, DNS_SERVICE_INSTANCE,
             DNS_SERVICE_REGISTER_REQUEST, IP6_ADDRESS,
         },
-        IpHelper::{
-            FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW,
-            MIB_UNICASTIPADDRESS_TABLE,
-        },
     },
     Networking::WinSock::{GetHostNameW, AF_INET, AF_INET6, SOCKET_ERROR},
     System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
@@ -81,33 +77,8 @@ fn publication_address(addr: SocketAddr) -> io::Result<(Option<IpAddr>, u32)> {
         SocketAddr::V6(addr) if ip.is_ipv6() => addr.scope_id(),
         _ => 0,
     };
-    let mut raw = ptr::null_mut();
-    let status = unsafe { GetUnicastIpAddressTable(family, &mut raw) };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    if raw.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            "no Windows IP interfaces",
-        ));
-    }
-    struct Table(*mut MIB_UNICASTIPADDRESS_TABLE);
-    impl Drop for Table {
-        fn drop(&mut self) {
-            unsafe { FreeMibTable(self.0.cast()) };
-        }
-    }
-    let table = Table(raw);
     let mut indexes = Vec::new();
-    // Windows owns the table and supplies an inline buffer of NumEntries rows.
-    let rows = unsafe {
-        std::slice::from_raw_parts(
-            ptr::addr_of!((*table.0).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
-            (*table.0).NumEntries as usize,
-        )
-    };
-    for row in rows {
+    for row in crate::windows_addresses::unicast_rows(family)? {
         let row_ip: IpAddr = unsafe {
             match row.Address.si_family {
                 AF_INET => {

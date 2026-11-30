@@ -4,16 +4,16 @@ use roxmltree::{Document, Node};
 use std::{
     fmt::Write,
     io::ErrorKind,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket},
     time::{Duration, Instant},
 };
-use ureq::{http::Uri, Agent};
+use ureq::{config::Config, http::Uri, Agent};
 
 pub const SSDP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(650);
+pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_millis(650);
 const XML_LIMIT: u64 = 128 * 1024;
-const IGD: &str = "urn:schemas-upnp-org:device:InternetGatewayDevice:";
+pub const IGD: &str = "urn:schemas-upnp-org:device:InternetGatewayDevice:";
 const SERVICES: [&str; 3] = [
     "urn:schemas-upnp-org:service:WANIPConnection:2",
     "urn:schemas-upnp-org:service:WANIPConnection:1",
@@ -21,24 +21,49 @@ const SERVICES: [&str; 3] = [
 ];
 
 pub struct Gateway {
-    agent: Agent,
-    control: Uri,
-    service: &'static str,
+    endpoint: Endpoint,
     pub local: Ipv4Addr,
 }
 
-pub fn agent() -> Agent {
-    Agent::new_with_config(
-        Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            .build(),
-    )
+pub struct Endpoint {
+    agent: Agent,
+    control: Uri,
+    service: &'static str,
 }
 
-fn validated_uri(value: &str, responder: Ipv4Addr) -> Result<Uri> {
+pub fn config() -> Config {
+    Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .build()
+}
+
+pub fn agent() -> Agent {
+    Agent::new_with_config(config())
+}
+
+fn validated_uri(value: &str, responder: IpAddr) -> Result<Uri> {
+    // The scope string in a router's URL belongs to that router. The IPv6
+    // connector always dials the local scope from the SSDP receive socket.
+    if let IpAddr::V6(address) = responder {
+        let (literal, remainder) = value
+            .strip_prefix("http://[")
+            .and_then(|tail| tail.split_once(']'))
+            .context("UPnP requires a numeric IPv6 HTTP endpoint")?;
+        let ip = literal.split('%').next().unwrap().parse::<Ipv6Addr>()?;
+        ensure!(ip == address, "UPnP URL targets a different IPv6 host");
+        let canonical = format!("http://[{address}]{remainder}").parse::<Uri>()?;
+        ensure!(
+            canonical.host() == Some(format!("[{address}]").as_str())
+                && canonical
+                    .authority()
+                    .is_some_and(|authority| !authority.as_str().contains('@')),
+            "invalid IPv6 UPnP authority"
+        );
+        return Ok(canonical);
+    }
     let uri = value.parse::<Uri>()?;
     ensure!(
         uri.scheme_str() == Some("http")
@@ -51,7 +76,7 @@ fn validated_uri(value: &str, responder: Ipv4Addr) -> Result<Uri> {
     Ok(uri)
 }
 
-fn control_uri(value: &str, base: &Uri, responder: Ipv4Addr) -> Result<Uri> {
+fn control_uri(value: &str, base: &Uri, responder: IpAddr) -> Result<Uri> {
     ensure!(
         !value.starts_with("//") && !value.is_empty(),
         "invalid UPnP control URL"
@@ -72,7 +97,7 @@ fn control_uri(value: &str, base: &Uri, responder: Ipv4Addr) -> Result<Uri> {
     validated_uri(&format!("http://{authority}{path}"), responder)
 }
 
-fn field<'a, 'input>(parent: Node<'a, 'input>, name: &str) -> Option<&'a str> {
+pub fn field<'a, 'input>(parent: Node<'a, 'input>, name: &str) -> Option<&'a str> {
     Some(
         parent
             .children()
@@ -83,7 +108,12 @@ fn field<'a, 'input>(parent: Node<'a, 'input>, name: &str) -> Option<&'a str> {
     )
 }
 
-fn service(document: &str, description: &Uri, responder: Ipv4Addr) -> Result<(&'static str, Uri)> {
+fn service(
+    document: &str,
+    description: &Uri,
+    responder: IpAddr,
+    services: &[&'static str],
+) -> Result<(&'static str, Uri)> {
     let xml = Document::parse(document)?;
     let igd = xml
         .descendants()
@@ -98,7 +128,7 @@ fn service(document: &str, description: &Uri, responder: Ipv4Addr) -> Result<(&'
         .filter(|base| !base.is_empty())
         .map(|base| validated_uri(base, responder))
         .transpose()?;
-    for kind in SERVICES {
+    for &kind in services {
         if let Some(control) = igd
             .descendants()
             .find(|node| node.has_tag_name("service") && field(*node, "serviceType") == Some(kind))
@@ -117,7 +147,7 @@ fn service(document: &str, description: &Uri, responder: Ipv4Addr) -> Result<(&'
     anyhow::bail!("gateway has no WAN port mapping service")
 }
 
-fn description_url(packet: &[u8], responder: Ipv4Addr) -> Result<Uri> {
+pub fn description_url(packet: &[u8], responder: IpAddr) -> Result<Uri> {
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut response = httparse::Response::new(&mut headers);
     ensure!(
@@ -166,24 +196,10 @@ impl Gateway {
             {
                 continue;
             }
-            let Ok(description) = description_url(&packet[..read], ip) else {
+            let Ok(description) = description_url(&packet[..read], ip.into()) else {
                 continue;
             };
-            let Ok(mut response) = agent.get(&description).call() else {
-                continue;
-            };
-            if !response.status().is_success() {
-                continue;
-            }
-            let Ok(document) = response
-                .body_mut()
-                .with_config()
-                .limit(XML_LIMIT)
-                .read_to_string()
-            else {
-                continue;
-            };
-            let Ok((service, control)) = service(&document, &description, ip) else {
+            let Ok(endpoint) = Endpoint::discover(agent, &description, ip.into(), &SERVICES) else {
                 continue;
             };
             socket.connect(responder)?;
@@ -195,19 +211,45 @@ impl Gateway {
                 "missing gateway-facing local IPv4 address"
             );
             return Ok(Self {
-                agent: agent.clone(),
-                control,
-                service,
+                endpoint,
                 local: *local.ip(),
             });
         }
     }
 
     pub fn same_target(&self, other: &Self) -> bool {
-        self.local == other.local && self.control == other.control && self.service == other.service
+        self.local == other.local
+            && self.endpoint.control == other.endpoint.control
+            && self.endpoint.service == other.endpoint.service
+    }
+}
+
+impl Endpoint {
+    pub fn discover(
+        agent: &Agent,
+        description: &Uri,
+        responder: IpAddr,
+        services: &[&'static str],
+    ) -> Result<Self> {
+        let mut response = agent.get(description).call()?;
+        ensure!(
+            response.status().is_success(),
+            "UPnP description request failed"
+        );
+        let document = response
+            .body_mut()
+            .with_config()
+            .limit(XML_LIMIT)
+            .read_to_string()?;
+        let (service, control) = service(&document, description, responder, services)?;
+        Ok(Self {
+            agent: agent.clone(),
+            control,
+            service,
+        })
     }
 
-    fn request(&self, name: &str, args: &str) -> Result<(bool, String)> {
+    pub fn request(&self, name: &str, args: &str) -> Result<(bool, String)> {
         let service = self.service;
         let body = format!("<?xml version=\"1.0\"?>\
             <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
@@ -248,6 +290,7 @@ fn key(mapping: Mapping) -> String {
 impl Control for Gateway {
     fn lookup(&self, mapping: Mapping) -> Result<Option<Entry>, ()> {
         let (success, xml) = self
+            .endpoint
             .request("GetSpecificPortMappingEntry", &key(mapping))
             .map_err(|_| ())?;
         let document = Document::parse(&xml).map_err(|_| ())?;
@@ -293,11 +336,11 @@ impl Control for Gateway {
         write!(args, "<NewInternalPort>{}</NewInternalPort><NewInternalClient>{destination}</NewInternalClient>\
             <NewEnabled>1</NewEnabled><NewPortMappingDescription>{}</NewPortMappingDescription>\
             <NewLeaseDuration>{duration}</NewLeaseDuration>", mapping.port, mapping.description).expect("write to string");
-        self.mutate("AddPortMapping", &args)
+        self.endpoint.mutate("AddPortMapping", &args)
     }
 
     fn remove(&self, mapping: Mapping) -> bool {
-        self.mutate("DeletePortMapping", &key(mapping))
+        self.endpoint.mutate("DeletePortMapping", &key(mapping))
     }
 }
 
@@ -307,7 +350,7 @@ mod tests {
 
     #[test]
     fn upnp_description_and_control_must_stay_on_the_advertising_address() {
-        let responder = Ipv4Addr::new(192, 0, 2, 2);
+        let responder = Ipv4Addr::new(192, 0, 2, 2).into();
         let base = validated_uri("http://192.0.2.2:123/service/desc.xml", responder).unwrap();
         assert_eq!(
             control_uri("rpc", &base, responder).unwrap().to_string(),

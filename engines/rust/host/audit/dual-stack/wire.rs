@@ -101,7 +101,7 @@ fn paired_and_unpaired_https_over_both_families() {
         port: http.local_addr().unwrap().port(),
         connections: AtomicUsize::new(0),
         gate: Some(admin::Gate::default()),
-        upnp: None,
+        upnp: Vec::new(),
         discovery: Mutex::new(None),
     };
     let paired = client_config(path, "paired");

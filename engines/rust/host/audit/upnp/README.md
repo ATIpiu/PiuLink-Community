@@ -27,4 +27,18 @@ RustAnything records the original C++ `map_upnp_port` function with a scripted g
 
 The filtered `cargo test --bin piulink-stream-host upnp` tests cover opt-in, listener eligibility, discovery URL validation and the real production worker against an ephemeral Windows IPv4 loopback gateway. The fixture replies to SSDP, serves a description document and handles mapping SOAP actions over loopback. It verifies refresh, static fallback, preservation of a foreign mapping and a pre-existing static mapping, refusal of an unauthorized lookup, cleanup and preservation of a mapping replaced by another owner during runtime. No physical router was contacted.
 
-Physical router behavior, WAN streaming through a mapped port, and the legacy IPv6 firewall pinholes remain open. The legacy Sunshine HTTPS Web UI WAN option is outside this native Host mapping because the Rust management API is a loopback listener. A forced process kill cannot run lease cleanup.
+Physical router behavior and WAN streaming through a mapped port remain open. The legacy Sunshine HTTPS Web UI WAN option is outside this native Host mapping because the Rust management API is a loopback listener. A forced process kill cannot run IPv4 lease cleanup.
+
+## IPv6 firewall pinholes
+
+The same UPnP opt-in and device access gate also enable an IPv6 worker for a dual-stack wildcard listener or a public IPv6 bind. On Windows, it finds preferred local global addresses and selects one per eligible interface, with preference for a stable address. It sends scoped SSDP searches for `WANIPv6FirewallControl:1`. Any link-local responder uses the receiving interface index, including when the description URL carries a zone from the router. HTTP binds to the selected local IPv6 address used as `InternalClient`, and neither DNS nor a router-provided zone can change the dialed address.
+
+Both `FirewallEnabled` and `InboundPinholeAllowed` must be affirmative. The worker sends the same six GameStream ports listed above with numeric TCP and UDP protocol IDs, wildcard remote host and port, and a 3600-second finite lease. Every 120 seconds it reacquires the gateway and renews the exact tuples. It can continue on IPv6 if IPv4 discovery fails. On stop it ceases renewal and lets the leases expire. It does not use old IDs for update or deletion, since a rebooted router may have reused an ID and the protocol exposes no tuple lookup by ID. [UPnP WANIPv6FirewallControl service](https://upnp.org/specs/gw/UPnP-gw-WANIPv6FirewallControl-v1-Service.pdf)
+
+Run the pinned-source IPv6 replay from an x64 MSVC developer prompt:
+
+```powershell
+python verify-v6.py --source PATCHED_SUNSHINE --rustc RUSTC.EXE --rust-anything RUST-ANYTHING.EXE --output SCRATCH
+```
+
+RustAnything passed all 54 logical action traces for gateway discovery outcomes, firewall status, port ordering, refused operations and shutdown boundaries. The verifier records a deliberate difference when the firewall reports disabled but pinholes allowed. Sunshine attempts adds while Rust skips the write in that state. Windows loopback tests verify SSDP and HTTP SOAP, exact numeric protocol and lease fields, preservation of an unrelated pinhole, renewal without duplicate tuples, recovery after a refused or malformed reply, cancelable discovery and bounded HTTP. Real Windows multicast discovery, scoped physical router HTTP, router-side leases and paired IPv6 WAN streaming remain unverified.
