@@ -1,4 +1,5 @@
 mod admin;
+mod admin_browse;
 mod app_catalog;
 mod app_lifecycle;
 mod app_process;

@@ -258,7 +258,7 @@ fn change_clients(host: &Host, change: paired_clients::Change<'_>) -> Result<Val
 }
 
 enum Body {
-    Json(Value),
+    Json { value: Value, deny_frames: bool },
     Png(Arc<[u8]>),
 }
 
@@ -266,7 +266,7 @@ struct Response(u16, Body);
 
 impl From<(u16, Value)> for Response {
     fn from((status, body): (u16, Value)) -> Self {
-        Self(status, Body::Json(body))
+        Self(status, Body::Json { value: body, deny_frames: false })
     }
 }
 
@@ -315,6 +315,12 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<Resp
         return Ok((401, json!({"status":false})).into());
     }
     if req.method == Some("GET") {
+        let target = req.path.unwrap_or_default();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if path == "/api/browse" {
+            let (status, value) = crate::admin_browse::response(query);
+            return Ok(Response(status, Body::Json { value, deny_frames: true }));
+        }
         if let Some(index) = req.path.and_then(|path| path.strip_prefix("/api/covers/"))
             .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
         {
@@ -560,12 +566,13 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
                     _ => "Bad Request",
                 };
                 let json;
+                let no_frames = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none';\r\n";
                 let (content_type, framing, body): (&str, &str, &[u8]) = match &response {
-                    Body::Json(value) => {
+                    Body::Json { value, deny_frames } => {
                         json = value.to_string();
-                        ("application/json", "", json.as_bytes())
+                        ("application/json", if *deny_frames { no_frames } else { "" }, json.as_bytes())
                     }
-                    Body::Png(bytes) => ("image/png", "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none';\r\n", bytes),
+                    Body::Png(bytes) => ("image/png", no_frames, bytes),
                 };
                 write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n{framing}Cache-Control: no-store\r\nConnection: close\r\n\r\n", body.len())?;
                 stream.write_all(body)?;

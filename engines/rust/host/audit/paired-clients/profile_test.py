@@ -24,6 +24,7 @@ parser.add_argument("--check-lifecycle", action="store_true")
 parser.add_argument("--check-pairing-changes", action="store_true")
 parser.add_argument("--check-configuration", action="store_true")
 parser.add_argument("--check-readonly-management", action="store_true")
+parser.add_argument("--check-browse", action="store_true")
 parser.add_argument("--expected-vigembus-version", default="")
 args = parser.parse_args()
 if args.check_catalog or args.check_lifecycle:
@@ -36,7 +37,7 @@ assert host.with_name("piulink-device-access.required").is_file()
 env = dict(os.environ, PIULINK_BIND_ADDRESS="127.0.0.1")
 with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
     profile = Path(tmp)
-    if args.check_readonly_management:
+    if args.check_readonly_management or args.check_browse:
         env["LOCALAPPDATA"] = str(profile)
     (profile / "openssl.cnf").write_text("[req]\ndistinguished_name=dn\n[dn]\n")
     for name in ("host", "client", "held"):
@@ -64,12 +65,15 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
             tls.load_cert_chain(profile / (client + ".pem"), profile / (client + "-key.pem"))
         return http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=3)
 
-    def request(client, port, route, headers, body=None, method=None):
+    def request(client, port, route, headers, body=None, method=None, *, include_headers=False):
         conn = connection(client, port)
         try:
             conn.request(method or ("POST" if body is not None else "GET"), route, body=body, headers=headers)
             resp = conn.getresponse()
-            return resp.status, resp.read()
+            data = resp.read()
+            if include_headers:
+                return resp.status, data, dict(resp.getheaders())
+            return resp.status, data
         finally:
             conn.close()
 
@@ -165,6 +169,9 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
     if args.check_readonly_management:
         script = Path(__file__).resolve().parents[1] / "admin-readonly/wire_test.py"
         runpy.run_path(str(script))["check"](profile, args.port, request, launch, header, args.expected_vigembus_version)
+    if args.check_browse:
+        script = Path(__file__).resolve().parents[1] / "admin-browse/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
     if args.check_pairing_changes:
         script = Path(__file__).with_name("wire_test.py")
         runpy.run_path(str(script))["check"](profile, args.port, request, connection, launch, header, imported_id)

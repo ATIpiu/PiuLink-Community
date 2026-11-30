@@ -1,5 +1,5 @@
 verb,original_path,rust_handler
-GET,/api/browse,absent
+GET,/api/browse,admin-browse response replay and authenticated Windows profile test
 GET,/api/apps,app-catalog replay and Windows profile test
 POST,/api/apps,app-catalog changes replay and authenticated profile test
 DELETE,/api/apps/([0-9]+),app-catalog changes replay and authenticated profile test
