@@ -155,6 +155,16 @@ injected whole-frame loss it reduced the confirmed encoder target from
 4668 to 2334 kbps and returned to 60.4 FPS once the fault ended. These were
 isolated loopback sessions.
 
+The .43 receiver can request a bitrate reduction after one fresh sample when
+rendering is severely stalled and either video delivery remains substantial
+or transport pressure is visible. Normal pressure still needs two samples,
+and the Host acknowledgement and cooldown still apply. A 45 Mbps, 1.2 FPS
+regression with healthy delivery requested 10 Mbps. Low-FPS idle content did
+not request a cut. The Release build rendered 60.1 FPS with stereo in the
+paired loopback test, and recovered to 59.9 FPS after the controlled whole-frame
+loss ended. The 45 Mbps case used replayed telemetry; the older physical
+Windows receiver still needs a LAN retest.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

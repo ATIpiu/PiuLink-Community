@@ -179,8 +179,13 @@ impl AutoBitrate {
         let delayed = self.queue_delay.observe(rtt_ms, carrying_video);
         let queue_cut = self.queue_delay.should_reduce();
         let transport_pressure = network_loss >= 2.0 || (delayed && carrying_video);
+        // A near-stall in rendered output while the receiver is still carrying
+        // video is sufficient evidence of receiver-side overload. Requiring
+        // transport loss or RTT growth here delays the corrective trial when
+        // packets arrive normally but decode/render cannot keep up.
         let emergency = processing_ms > frame_ms * 1.5
-            || (transport_pressure && rendered_fps < self.fps as f32 * 0.35);
+            || ((transport_pressure || carrying_video)
+                && rendered_fps < self.fps as f32 * 0.35);
         let pressure = emergency
             || (carrying_video && rendered_fps < self.fps as f32 * 0.88)
             || network_loss >= 2.0
@@ -191,7 +196,7 @@ impl AutoBitrate {
             self.pressure.pop_front();
         }
 
-        if queue_cut || self.pressure.iter().filter(|&&value| value).count() >= 2 {
+        if emergency || queue_cut || self.pressure.iter().filter(|&&value| value).count() >= 2 {
             self.healthy = 0;
             if self
                 .last_change_ms
@@ -377,15 +382,14 @@ mod tests {
     #[test]
     fn collapsed_decoder_at_45mbps_gets_a_prompt_trial_at_10mbps() {
         let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
-        assert_eq!(sample(&mut state, 0, 45000, 1.2, 0.0, 0.0, 40.0, 10.0), 0);
-        let request = sample(&mut state, 1000, 45000, 1.2, 0.0, 0.0, 40.0, 10.0);
+        let request = sample(&mut state, 0, 45000, 1.2, 0.0, 0.0, 40.0, 10.0);
         assert_eq!(request, 10000);
         // Pending command is not stacked while waiting for the Host ACK.
         assert_eq!(
-            sample(&mut state, 2000, 45000, 1.2, 0.0, 0.0, 40.0, 10.0),
+            sample(&mut state, 1000, 45000, 1.2, 0.0, 0.0, 40.0, 10.0),
             0
         );
-        assert_eq!(sample(&mut state, 3000, 10000, 58.0, 0.0, 0.0, 5.0, 3.0), 0);
+        assert_eq!(sample(&mut state, 2000, 10000, 58.0, 0.0, 0.0, 5.0, 3.0), 0);
         assert!(state.pending.is_none());
     }
 
@@ -398,25 +402,47 @@ mod tests {
                 0
             );
         }
-        assert_eq!(sample(&mut state, 4000, 45000, 1.2, 0.0, 0.0, 2.0, 2.0), 0);
-        assert_eq!(sample(&mut state, 5000, 45000, 1.2, 0.0, 0.0, 2.0, 2.0), 33750);
+        assert_eq!(sample(&mut state, 4000, 45000, 30.0, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 5000, 45000, 30.0, 0.0, 0.0, 2.0, 2.0), 33750);
+    }
+
+    #[test]
+    fn one_severe_render_starvation_window_cuts_even_when_delivery_is_healthy() {
+        let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
+        // The 45 Mbps stream is still delivering >55% of the acknowledged
+        // rate, but rendering has collapsed below 35% of the requested FPS.
+        // No network loss, RTT spike, or expensive completed decode is needed
+        // to identify this as receiver-side starvation.
+        assert_eq!(
+            state.observe(0, 45000, 30000, 1.2, 0.0, 0.0, 2.0, 2.0, 20),
+            10000
+        );
+    }
+
+    #[test]
+    fn severe_low_fps_without_video_demand_does_not_cut() {
+        let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
+        assert_eq!(
+            state.observe(0, 45000, 300, 1.2, 0.0, 0.0, 2.0, 2.0, 20),
+            0
+        );
     }
 
     #[test]
     fn transport_evidence_allows_prompt_emergency_cut_from_45mbps() {
         let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
-        assert_eq!(sample(&mut state, 0, 45000, 1.2, 5.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 0, 45000, 1.2, 5.0, 0.0, 2.0, 2.0), 10000);
         assert_eq!(
             sample(&mut state, 1000, 45000, 1.2, 5.0, 0.0, 2.0, 2.0),
-            10000
+            0
         );
     }
 
     #[test]
     fn a_confirmed_encoder_rate_can_differ_from_the_request() {
         let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
-        assert_eq!(sample(&mut state, 0, 45000, 1.2, 5.0, 0.0, 2.0, 2.0), 0);
-        assert_eq!(sample(&mut state, 1000, 45000, 1.2, 5.0, 0.0, 2.0, 2.0), 10000);
+        assert_eq!(sample(&mut state, 0, 45000, 1.2, 5.0, 0.0, 2.0, 2.0), 10000);
+        assert_eq!(sample(&mut state, 1000, 45000, 1.2, 5.0, 0.0, 2.0, 2.0), 0);
         assert_eq!(sample(&mut state, 2000, 12000, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
         assert_eq!(state.target, 12000);
         assert!(state.pending.is_none());
@@ -426,12 +452,13 @@ mod tests {
     fn a_stale_positive_acknowledgement_does_not_freeze_automatic_bitrate() {
         let mut state = AutoBitrate::new(45000, 45000, 60).unwrap();
         let mut observe = |time| sample(&mut state, time, 45000, 1.2, 5.0, 0.0, 2.0, 2.0);
-        assert_eq!(observe(0), 0);
-        assert_eq!(observe(1000), 10000);
-        for tick in 2..14 {
+        assert_eq!(observe(0), 10000);
+        assert_eq!(observe(1000), 0);
+        for tick in 2..13 {
             assert_eq!(observe(tick * 1000), 0);
         }
-        assert_eq!(observe(14000), 10000);
+        assert_eq!(observe(13000), 10000);
+        assert_eq!(observe(14000), 0);
     }
 
     #[test]
@@ -530,11 +557,13 @@ mod tests {
     #[test]
     fn duplicated_or_stale_samples_do_not_accumulate_pressure() {
         let mut state = AutoBitrate::new(10_000, 10_000, 60).unwrap();
-        assert_eq!(sample(&mut state, 1000, 10_000, 1.2, 0.0, 0.0, 2.0, 2.0), 0);
-        assert_eq!(sample(&mut state, 1000, 10_000, 1.2, 0.0, 0.0, 2.0, 2.0), 0);
-        assert_eq!(sample(&mut state, 5000, 10_000, 1.2, 0.0, 0.0, 2.0, 2.0), 0);
+        // Moderate render pressure uses the ordinary two-window rule, keeping
+        // this fixture focused on duplicate/stale sample handling.
+        assert_eq!(sample(&mut state, 1000, 10_000, 30.0, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 1000, 10_000, 30.0, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 5000, 10_000, 30.0, 0.0, 0.0, 2.0, 2.0), 0);
         assert_eq!(
-            sample(&mut state, 6000, 10_000, 1.2, 0.0, 0.0, 2.0, 2.0),
+            sample(&mut state, 6000, 10_000, 30.0, 0.0, 0.0, 2.0, 2.0),
             7_500
         );
     }
