@@ -6,6 +6,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 #[path = "key_state.rs"]
 mod key_state;
+#[path = "key_scan.rs"]
+mod key_scan;
 #[path = "input_policy.rs"]
 mod policy;
 use policy::{HORIZONTAL_WHEEL, VERTICAL_WHEEL};
@@ -150,15 +152,25 @@ fn keyboard_input(code: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         },
     }
 }
-fn key(code: u8, up: bool) -> INPUT {
+fn key(code: u8, up: bool, stroke: key_state::Stroke) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS::default();
-    if matches!(code,0x21..=0x28|0x2d|0x2e|0x5b..=0x5d|0x6f|0xa3|0xa5) {
+    if key_scan::extended(code) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     if up {
         flags |= KEYEVENTF_KEYUP;
     }
-    keyboard_input(u16::from(code), 0, flags)
+    let scan = key_scan::scan_code(
+        code,
+        stroke.packet_flags,
+        stroke.always_send_scancodes,
+        |code| unsafe { MapVirtualKeyW(u32::from(code), MAPVK_VK_TO_VSC) as u16 },
+    );
+    if scan != 0 {
+        keyboard_input(0, scan, flags | KEYEVENTF_SCANCODE)
+    } else {
+        keyboard_input(u16::from(code), 0, flags)
+    }
 }
 fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
     INPUT {
@@ -193,7 +205,7 @@ fn send(event: INPUT) -> Result<()> {
 }
 
 fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
-    let main = key(stroke.code, stroke.release);
+    let main = key(stroke.code, stroke.release, stroke);
     if stroke.synthetic == 0 {
         return send(main);
     }
@@ -206,8 +218,8 @@ fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
         .filter(|(bit, _)| stroke.synthetic & bit != 0)
         .enumerate()
     {
-        events[i] = key(code, false);
-        events[count + 1 + i] = key(code, true);
+        events[i] = key(code, false, stroke);
+        events[count + 1 + i] = key(code, true, stroke);
     }
     let batch = &events[..count * 2 + 1];
     let delivered = unsafe { SendInput(batch, size_of::<INPUT>() as i32) } as usize;
@@ -219,7 +231,7 @@ fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
             }
         }
         if delivered > count {
-            let _ = send(key(stroke.code, true));
+            let _ = send(key(stroke.code, true, stroke));
         }
         anyhow::bail!("Windows keyboard input delivery failed");
     }
@@ -388,6 +400,34 @@ mod policy_desktop;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_delivery_prefers_scan_codes_and_keeps_virtual_key_fallback() {
+        let stroke = key_state::Stroke {
+            code: 0xa3,
+            release: true,
+            synthetic: 0,
+            packet_flags: 0,
+            always_send_scancodes: false,
+        };
+        let normalized = unsafe { key(stroke.code, true, stroke).Anonymous.ki };
+        assert_eq!((normalized.wVk.0, normalized.wScan), (0, 29));
+        assert_eq!(
+            normalized.dwFlags,
+            KEYEVENTF_EXTENDEDKEY | KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP
+        );
+        let local = key_state::Stroke { packet_flags: 1, ..stroke };
+        let fallback = unsafe { key(stroke.code, true, local).Anonymous.ki };
+        assert_eq!((fallback.wVk.0, fallback.wScan), (0xa3, 0));
+        assert_eq!(fallback.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+
+        let forced = key_state::Stroke { always_send_scancodes: true, ..local };
+        let excluded = unsafe { key(0x13, false, forced).Anonymous.ki };
+        assert_eq!((excluded.wVk.0, excluded.wScan), (0x13, 0));
+        let excluded = unsafe { key(0x5b, false, forced).Anonymous.ki };
+        assert_eq!((excluded.wVk.0, excluded.wScan), (0x5b, 0));
+        assert_eq!(excluded.dwFlags, KEYEVENTF_EXTENDEDKEY);
+    }
+
     #[test]
     #[ignore = "moves the physical cursor; requires an interactive secondary monitor"]
     fn absolute_input_stays_on_the_selected_monitor_including_letterbox_edges() {

@@ -21,6 +21,7 @@ pub struct Settings {
     bindings: [Option<NonZeroU8>; 256],
     delay: Duration,
     period: Duration,
+    always_send_scancodes: bool,
 }
 
 impl Default for Settings {
@@ -33,13 +34,17 @@ impl Default for Settings {
             bindings,
             delay: Duration::from_millis(500),
             period: Duration::from_secs_f64(1.0 / 24.9),
+            always_send_scancodes: true,
         }
     }
 }
 
 impl Settings {
     pub fn read(config: &str) -> Self {
-        let mut settings = Self::default();
+        let mut settings = Self {
+            always_send_scancodes: engine_config::enabled(config, "always_send_scancodes"),
+            ..Self::default()
+        };
         if let Some(list) =
             engine_config::option(config, "keybindings").and_then(|list| bindings(&list))
         {
@@ -103,6 +108,8 @@ pub struct Stroke {
     pub code: u8,
     pub release: bool,
     pub synthetic: u8,
+    pub packet_flags: u8,
+    pub always_send_scancodes: bool,
 }
 
 struct Repeat {
@@ -139,6 +146,8 @@ impl Keyboard {
             code,
             release: key.release,
             synthetic,
+            packet_flags: key.flags,
+            always_send_scancodes: self.settings.always_send_scancodes,
         }
     }
 
@@ -195,10 +204,12 @@ impl Keyboard {
     }
 
     pub fn releases(&self) -> impl Iterator<Item = Stroke> + '_ {
-        self.held.iter().map(|&(code, _)| Stroke {
+        self.held.iter().map(|&(code, flags)| Stroke {
             code: self.settings.map(code),
             release: true,
             synthetic: 0,
+            packet_flags: flags,
+            always_send_scancodes: self.settings.always_send_scancodes,
         })
     }
 }
