@@ -1,5 +1,6 @@
 #include "piulink_fec.h"
 #include "piulink_portable.h"
+#include "piulink_android_video_reconstruct.h"
 #include "Limelight-internal.h"
 #include "rs.h"
 
@@ -162,73 +163,57 @@ static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_QUEUE_ENTRY newEntry, PRTP
 // Returns 0 if the frame is completely constructed
 static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
     unsigned int totalPackets = queue->bufferDataPackets + queue->bufferParityPackets;
-    unsigned int neededPackets = queue->bufferDataPackets;
+    unsigned int neededPackets;
     int ret;
 
     LC_ASSERT(totalPackets == U16(queue->bufferHighestSequenceNumber - queue->bufferLowestSequenceNumber) + 1U);
-    
-#ifdef FEC_VALIDATION_MODE
-    // We'll need an extra packet to run in FEC validation mode, because we will
-    // be "dropping" one below and recovering it using parity. However, some frames
-    // are so large that FEC is disabled entirely, so don't wait for parity on those.
-    neededPackets += queue->fecPercentage ? 1 : 0;
-#endif
+    LC_ASSERT(totalPackets - queue->bufferDataPackets <= queue->bufferParityPackets);
 
+#ifdef FEC_VALIDATION_MODE
+    const bool validation = true;
+#else
+    const bool validation = false;
+#endif
+    neededPackets = queue->bufferDataPackets +
+            (validation && queue->fecPercentage ? 1U : 0U);
     LC_ASSERT(totalPackets - neededPackets <= queue->bufferParityPackets);
 
-    uint8_t readiness = pl_block_readiness(totalPackets, neededPackets,
-        queue->pendingFecBlockList.count, queue->missingPackets, queue->reportedLostFrame, queue->receivedOosData);
-    if (readiness != 1) {
-        // If we've never received OOS data from this host, we can predict whether this frame will be recoverable
-        // based on the packets we've received (or not) so far. If the number of missing shards exceeds the total
-        // needed shards, there is no hope of recovering the data. The only way we could recover this frame is by
-        // receiving OOS data, which is unlikely because we've not seen any recently from this host.
+    int policy = pl_android_video_reconstruct_policy(
+            queue->bufferDataPackets, queue->bufferParityPackets,
+            queue->pendingFecBlockList.count, queue->missingPackets,
+            queue->reportedLostFrame, queue->receivedOosData, queue->fecPercentage,
+            queue->receivedDataPackets, AppVersionQuad[0], validation);
+    if (policy == PL_ANDROID_VIDEO_PREDICT_LOSS) {
+        notifyFrameLost(queue->currentFrameNumber, true);
+        queue->reportedLostFrame = true;
+        return -1;
+    }
+    if (policy == PL_ANDROID_VIDEO_WAIT) {
         if (!queue->reportedLostFrame && !queue->receivedOosData) {
-            // NB: We use totalPackets - neededPackets instead of just bufferParityPackets here because we require
-            // one extra parity shard for recovery if we're in FEC validation mode.
-            if (readiness == 2) {
-                notifyFrameLost(queue->currentFrameNumber, true);
-                queue->reportedLostFrame = true;
-            }
-            else {
-                // Assert that there are enough remaining packets to possibly recover this frame.
-                LC_ASSERT(neededPackets - queue->pendingFecBlockList.count <= U16(queue->bufferHighestSequenceNumber - queue->receivedHighestSequenceNumber));
-            }
+            LC_ASSERT(neededPackets - queue->pendingFecBlockList.count <=
+                    U16(queue->bufferHighestSequenceNumber - queue->receivedHighestSequenceNumber));
         }
-
-        // Not enough data to recover yet
         return -1;
     }
 
-    // If we make it here and reported a lost frame, we lied to the host. This can happen if we happen to get
-    // unlucky and this particular frame happens to be the one with OOS data, but it should almost never happen.
+    // If we make it here and reported a lost frame, we lied to the host. This can happen if we happen
+    // to get unlucky and this particular frame happens to be the one with OOS data.
     LC_ASSERT(queue->missingPackets <= queue->bufferParityPackets);
     LC_ASSERT(!queue->reportedLostFrame || queue->receivedOosData);
     if (queue->reportedLostFrame && !queue->receivedOosData) {
-        // If it turns out that we lied to the host, stop further speculative RFI requests for a while.
         queue->receivedOosData = true;
         queue->lastOosFramePresentationTimestamp = queue->pendingFecBlockList.head->presentationTimeMs;
         Limelog("Leaving speculative RFI mode due to incorrect loss prediction of frame %u\n", queue->currentFrameNumber);
     }
 
-#ifdef FEC_VALIDATION_MODE
-    // If FEC is disabled or unsupported for this frame, we must bail early here.
-    if ((queue->fecPercentage == 0 || AppVersionQuad[0] < 5) &&
-            queue->receivedDataPackets == queue->bufferDataPackets) {
-#else
-    if (queue->receivedDataPackets == queue->bufferDataPackets) {
-#endif
-        // We've received a full frame with no need for FEC.
+    if (policy == PL_ANDROID_VIDEO_COMPLETE_WITHOUT_FEC) {
         return 0;
     }
-
-    if (AppVersionQuad[0] < 5) {
-        // Our FEC recovery code doesn't work properly until Gen 5
-        Limelog("FEC recovery not supported on Gen %d servers\n",
-                AppVersionQuad[0]);
+    if (policy == PL_ANDROID_VIDEO_FEC_UNSUPPORTED) {
+        Limelog("FEC recovery not supported on Gen %d servers\n", AppVersionQuad[0]);
         return -1;
     }
-
+    LC_ASSERT(policy == PL_ANDROID_VIDEO_RUN_FEC);
 
     unsigned char** packets = calloc(totalPackets, sizeof(unsigned char*));
     unsigned char* marks = calloc(totalPackets, sizeof(unsigned char));

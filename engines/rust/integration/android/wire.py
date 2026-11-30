@@ -99,6 +99,8 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_audio_lifecycle(native)
     from audio_decode import integrate as integrate_audio_decode
     integrate_audio_decode(native)
+    from video_reconstruct import integrate as integrate_video_reconstruct
+    integrate_video_reconstruct(native)
     from feedback import integrate as integrate_feedback
     integrate_feedback(native)
     from async_feedback import integrate as integrate_async_feedback

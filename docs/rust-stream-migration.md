@@ -92,3 +92,7 @@ An independent Host must own the process and authenticated host protocol, the pa
 The Rust wire library handles the normalized RTP sequence, the Opus payload and its CBC IV, and packet-loss concealment through the existing audio callbacks. The C adapter supplies the current session fields, invokes the codec callbacks and reports diagnostics.
 
 RustAnything compared nine scenarios against the pinned C path. Sequential clear packets, gaps, sequence wrap, loss placeholders, valid ciphertext, invalid padding and short ciphertext matched. The two remaining cases intentionally reject header-only or shorter packets before generating a sample or modifying the sequence. Rust wire tests also cover an oversized packet. The `nonRootRelease` native build linked the Rust function for ARM64, ARMv7, x86 and x86-64. Playback of this exact revision in a signed app on the physical tablet remains open.
+
+## Android video FEC reconstruction
+
+Rust decides whether to wait for shards, predict loss, complete from received data, or attempt repair. The C adapter retains packet allocation and buffer ownership. RustAnything matched all 12 pinned policy traces, including out-of-order arrivals, extra validation parity and older server generations. The `nonRootRelease` native build linked the decision function for all four ABIs. The physical tablet still needs a formally signed candidate.
