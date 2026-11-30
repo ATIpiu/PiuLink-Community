@@ -192,9 +192,14 @@ impl Catalog {
         Ok(response)
     }
 
+    pub fn configured_bind(&self) -> Result<crate::listener::Bind> {
+        crate::listener::Bind::configured(&read_settings(&self.path.with_file_name("sunshine.conf"))?)
+    }
+
     pub fn save_configuration(&self, data: &Value) -> Result<()> {
         let settings = crate::engine_config::serialize(data)?;
         global_preparation(&settings)?;
+        crate::listener::Bind::configured(&settings)?;
         let video = crate::engine_config::VideoSettings::read(&settings);
         if !matches!(video.capture.as_deref(), None | Some("wgc" | "ddx")) {
             bail!("unsupported Windows capture method");

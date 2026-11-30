@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     ffi::c_void,
     io::ErrorKind,
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -30,7 +30,7 @@ pub struct Worker {
 impl Worker {
     pub fn start(
         socket: UdpSocket,
-        peer: IpAddr,
+        peer: crate::listener::HostAddress,
         ping: &[u8],
         key: &[u8; 16],
         key_id: u32,
@@ -56,7 +56,12 @@ impl Worker {
                     }
                     ensure!(Instant::now() < deadline, "audio endpoint timed out");
                     match socket.recv_from(&mut msg) {
-                        Ok((20, addr)) if addr.ip() == peer && msg[..16] == cookie => break addr,
+                        Ok((20, addr))
+                            if crate::listener::HostAddress::from(addr) == peer
+                                && msg[..16] == cookie =>
+                        {
+                            break addr
+                        }
                         Ok(_) => continue,
                         Err(e)
                             if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>

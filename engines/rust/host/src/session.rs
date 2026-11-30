@@ -2,12 +2,16 @@ use crate::{
     app_catalog::Application, app_lifecycle::ApplicationSession, encoder_policy::Selection, enrollment::Query, media,
     rtsp_record,
 };
-use crate::{audio_route::Route, engine_config::AudioSinks};
+use crate::{
+    audio_route::Route,
+    engine_config::AudioSinks,
+    listener::{Bind, HostAddress},
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
     io::{Read, Write},
-    net::{IpAddr, TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -30,7 +34,6 @@ struct Active {
 pub struct Sessions {
     registry: Mutex<Registry>,
     rtsp: TcpListener,
-    bind: IpAddr,
     base: u16,
     audio_sinks: Option<AudioSinks>,
     input: crate::input::Settings,
@@ -63,15 +66,14 @@ fn playback_mode(request: Option<&str>, retained: Option<bool>) -> Result<bool> 
 
 impl Sessions {
     pub fn new(
-        bind: IpAddr,
+        bind: Bind,
         base: u16,
         audio_sinks: Option<AudioSinks>,
         input: crate::input::Settings,
     ) -> Result<Self> {
         Ok(Self {
             registry: Mutex::default(),
-            rtsp: TcpListener::bind((bind, base.checked_add(21).context("invalid RTSP port")?))?,
-            bind,
+            rtsp: bind.tcp(base.checked_add(21).context("invalid RTSP port")?)?,
             base,
             audio_sinks,
             input,
@@ -107,7 +109,8 @@ impl Sessions {
         owner: &[u8],
         launch: Option<&Application>,
         q: &Query,
-        peer: IpAddr,
+        peer: HostAddress,
+        local: HostAddress,
         output: Option<String>,
         capture: Option<&str>,
         encoder: Selection,
@@ -157,7 +160,7 @@ impl Sessions {
         );
         let listener = self.rtsp.try_clone()?;
         let port = listener.local_addr()?.port();
-        let mut transport = Transport::new(self.bind, Some(self.base), encoder)?;
+        let mut transport = Transport::new(local, Some(self.base), encoder)?;
         transport.output = output;
         transport.capture = capture.map(str::to_owned);
         transport.input = self.input;
@@ -390,8 +393,10 @@ struct Transport {
     id: String,
 }
 impl Transport {
-    fn new(bind: IpAddr, base: Option<u16>, encoder: Selection) -> Result<Self> {
-        let bind = |offset| UdpSocket::bind((bind, base.map_or(0, |p| p + offset)));
+    fn new(local: HostAddress, base: Option<u16>, encoder: Selection) -> Result<Self> {
+        // The authenticated local endpoint supplies the UDP family and source address.
+        // IPv4 tunnel connections use IPv4 loopback on every channel.
+        let bind = |offset| UdpSocket::bind(local.with_port(base.map_or(0, |p| p + offset)));
         let (live, changes) = media::LiveCapture::channel();
         Ok(Self {
             live,
@@ -414,7 +419,7 @@ impl Transport {
     fn run(
         self,
         listener: TcpListener,
-        peer: IpAddr,
+        peer: HostAddress,
         key: &[u8; 16],
         key_id: u32,
         stop: &AtomicBool,
@@ -436,7 +441,7 @@ impl Transport {
                 }
                 Err(e) => return Err(e.into()),
             };
-            if from.ip() != peer {
+            if HostAddress::from(from) != peer {
                 continue;
             }
             socket.set_nonblocking(false)?;
@@ -545,13 +550,12 @@ impl Transport {
                 "RTSP reply encryption failed"
             );
             socket.write_all(&record)?;
-            let local = socket.local_addr()?.ip();
             drop(socket);
             if play {
                 playing.store(true, Ordering::Release);
                 return media::stream(
                     peer,
-                    local,
+                    self.video.local_addr()?.ip(),
                     self.audio,
                     self.audio_route,
                     key_id,
@@ -595,8 +599,22 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    fn loopback() -> HostAddress {
+        "127.0.0.1".parse().unwrap()
+    }
+
     fn exchange(port: u16, key: &[u8; 16], seq: u32, method: &str) -> Option<String> {
-        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        exchange_to(loopback(), port, key, seq, method)
+    }
+
+    fn exchange_to(
+        address: HostAddress,
+        port: u16,
+        key: &[u8; 16],
+        seq: u32,
+        method: &str,
+    ) -> Option<String> {
+        let mut socket = TcpStream::connect(address.with_port(port)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -636,11 +654,11 @@ mod tests {
                     backend: crate::encoder_policy::Backend::Nvenc,
                     support: crate::codec_support::CodecSupport::AVC_ONLY,
                 };
-                Transport::new(Ipv4Addr::LOCALHOST.into(), None, encoder)
+                Transport::new(loopback(), None, encoder)
                     .unwrap()
                     .run(
                         listener,
-                        Ipv4Addr::LOCALHOST.into(),
+                        loopback(),
                         &key,
                         0,
                         &stop,
@@ -663,5 +681,51 @@ mod tests {
                 std::panic::resume_unwind(failure);
             }
         });
+    }
+
+    #[test]
+    fn authenticated_rtsp_and_udp_bindings_work_over_both_tcp_families() {
+        let listener = Bind::configured("address_family=both").unwrap().tcp(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let encoder = Selection {
+            backend: crate::encoder_policy::Backend::Nvenc,
+            support: crate::codec_support::CodecSupport::AVC_ONLY,
+        };
+        for address in [loopback(), "::1".parse().unwrap()] {
+            let transport = Transport::new(address, None, encoder).unwrap();
+            let client = UdpSocket::bind(address.with_port(0)).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            for (socket, tag) in [
+                (&transport.video, b'V'),
+                (&transport.control, b'C'),
+                (&transport.audio, b'A'),
+            ] {
+                let bound = socket.local_addr().unwrap();
+                assert_eq!(HostAddress::from(bound), address);
+                socket.send_to(&[tag], client.local_addr().unwrap()).unwrap();
+                let mut byte = [0];
+                let (received, source) = client.recv_from(&mut byte).unwrap();
+                assert_eq!((received, source, byte[0]), (1, bound, tag));
+            }
+            let peer = listener.try_clone().unwrap();
+            let stop = AtomicBool::new(false);
+            let key = [0x79; 16];
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    transport
+                        .run(peer, address, &key, 0, &stop, &AtomicBool::new(false))
+                        .unwrap();
+                });
+                let result = std::panic::catch_unwind(|| {
+                    assert!(exchange_to(address, port, &[0x61; 16], 1, "OPTIONS").is_none());
+                    assert!(exchange_to(address, port, &key, 2, "DESCRIBE")
+                        .unwrap().starts_with("RTSP/1.0 200"));
+                });
+                stop.store(true, Ordering::Release);
+                if let Err(failure) = result {
+                    std::panic::resume_unwind(failure);
+                }
+            });
+        }
     }
 }

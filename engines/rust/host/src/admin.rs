@@ -1,4 +1,4 @@
-use crate::{app_catalog::changes::Change, identity::certificate, paired_clients, Host};
+use crate::{app_catalog::changes::Change, identity::certificate, listener::HostAddress, paired_clients, Host};
 use anyhow::{ensure, Context, Result};
 use base64ct::{Base64, Encoding};
 use rustls::{ServerConnection, StreamOwned};
@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::{IpAddr, TcpListener},
+    net::TcpListener,
     sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 struct Permit {
     id: String,
     owner: [u8; 32],
-    address: IpAddr,
+    address: HostAddress,
     expires: Instant,
 }
 struct DisplayLease {
@@ -38,9 +38,9 @@ struct Grants {
 pub struct Gate(Mutex<Grants>);
 
 impl Gate {
-    fn arm(&self, id: &str, owner: [u8; 32], address: IpAddr) -> Result<()> {
+    fn arm(&self, id: &str, owner: [u8; 32], address: HostAddress) -> Result<()> {
         ensure!(
-            id.len() == 36 && uuid::Uuid::parse_str(id).is_ok() && !address.is_unspecified(),
+            id.len() == 36 && uuid::Uuid::parse_str(id).is_ok() && !address.ip().is_unspecified(),
             "invalid launch binding"
         );
         self.0.lock().unwrap().permit = Some(Permit {
@@ -126,7 +126,7 @@ impl Gate {
         &self,
         id: Option<&String>,
         cert: &[u8],
-        address: IpAddr,
+        address: HostAddress,
         mode: Option<&String>,
         start: impl FnOnce(Option<String>) -> T,
     ) -> Option<T> {
@@ -611,6 +611,16 @@ mod tests {
         ));
         assert!(attempt(b"paired", peer, Some(&mode)));
         assert!(!attempt(b"paired", peer, Some(&mode)));
+        let scope = "fe80::4%11".parse().unwrap();
+        gate.arm(&id, Sha256::digest(b"paired").into(), scope)
+            .unwrap();
+        gate.prepare(&display, || false).unwrap();
+        assert!(!attempt(
+            b"paired",
+            "fe80::4%12".parse().unwrap(),
+            Some(&mode)
+        ));
+        assert!(attempt(b"paired", scope, Some(&mode)));
     }
     #[test]
     fn accepts_chunked_dotnet_json_and_checks_body_limits() {

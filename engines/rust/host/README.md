@@ -2,6 +2,8 @@
 
 `piulink-stream-host.exe` 是一个独立的 Windows 串流 Host 开发程序。它接受原生客户端的主机信息查询和 PIN 配对，保存配对证书，并通过双向 TLS 提供已配置的应用列表。已配对客户端可启动桌面或配置的外部应用，由同一进程协商加密 RTSP、接受控制连接并发送视频。Windows 客户端已实播 AVC、HEVC 和 AV1 SDR。默认监听 Windows 回环地址。设置 PIULINK_BIND_ADDRESS 可选择本机的单个网卡地址，非回环监听强制启用设备授权和显示准备。支持一个活动客户端。外部应用在传输中断后可由原配对客户端通过 `/resume` 恢复。
 
+安装模式从 `sunshine.conf` 读取 `address_family` 和 `bind_address`，默认 IPv4，设置为 `both` 可监听 IPv4 和 IPv6。管理接口仅监听本机回环。验证范围见 [Windows 双栈](audit/dual-stack/README.md)。
+
 ## 编译与启动
 
 在仓库根目录打开 PowerShell。视频测试需要支持 ddagrab 与 libx264 的 Windows FFmpeg 程序，同一目录还需要发行包内的 opus.dll。构建需要 Rust stable 和 Visual Studio C++ x64 构建工具。

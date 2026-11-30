@@ -981,7 +981,7 @@ impl Sender {
 }
 
 pub fn stream(
-    client_ip: std::net::IpAddr,
+    client: crate::listener::HostAddress,
     local_ip: std::net::IpAddr,
     audio: UdpSocket,
     mut audio_route: Option<crate::audio_route::Route>,
@@ -1038,7 +1038,7 @@ pub fn stream(
                 Event::Connect { peer, data }
                     if data == connect
                         && peer_id.is_none()
-                        && peer.address().is_some_and(|p| p.ip() == client_ip) =>
+                        && peer.address().is_some_and(|p| crate::listener::HostAddress::from(p) == client) =>
                 {
                     peer_id = Some(peer.id());
                     accepted = peer.address();
@@ -1087,7 +1087,7 @@ pub fn stream(
         let mut msg = [0u8; 256];
         match video.recv_from(&mut msg) {
             Ok((20, addr))
-                if addr.ip() == client_ip
+                if crate::listener::HostAddress::from(addr) == client
                     && &msg[..16] == ping
                     && dest.is_none_or(|d| d == addr) =>
             {
@@ -1116,7 +1116,7 @@ pub fn stream(
                 if let Some(route) = audio_route.take() {
                     sound = crate::audio::Worker::start(
                         audio_socket.take().context("missing audio socket")?,
-                        addr.ip(),
+                        client,
                         ping,
                         key,
                         key_id,

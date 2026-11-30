@@ -40,6 +40,10 @@ mod pointer_packet;
 mod input_batch;
 #[path = "../../integration/wire/keyboard.rs"]
 mod keyboard;
+mod listener;
+#[cfg(test)]
+#[path = "../audit/dual-stack/wire.rs"]
+mod dual_stack_wire;
 mod media;
 mod network_send;
 mod traffic_qos;
@@ -71,11 +75,12 @@ mod wasapi;
 use anyhow::{ensure, Context, Result};
 use enrollment::{Enrollment, Query};
 use identity::Identity;
+use listener::{Bind, HostAddress};
 use rustls::{ServerConnection, StreamOwned};
 use std::{
     env,
     io::{self, BufRead, Read, Write},
-    net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -108,7 +113,7 @@ impl Host {
         Ok(self.video_selection()?.map_or(codec_support::CodecSupport::AVC_ONLY, |selection| selection.support))
     }
 
-    fn server_info(&self, paired: bool, local: IpAddr) -> Result<String> {
+    fn server_info(&self, paired: bool, local: HostAddress) -> Result<String> {
         let (current_app, _) = self.sessions.status();
         let codecs = self.video_support()?;
         Ok(format!(
@@ -125,7 +130,7 @@ impl Host {
             escape(&self.identity.id),
             self.port - 5,
             self.port,
-            local,u8::from(self.gate.is_some()),u8::from(paired),
+            local.advertised_ipv4(),u8::from(self.gate.is_some()),u8::from(paired),
             current_app.unwrap_or(0),
             if current_app.is_some() {
                 "SUNSHINE_SERVER_BUSY"
@@ -139,8 +144,8 @@ impl Host {
     fn request(
         &self,
         stream: &mut (impl Read + Write),
-        ip: IpAddr,
-        local: IpAddr,
+        peer: HostAddress,
+        local: HostAddress,
         owner: Option<&[u8]>,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -181,7 +186,7 @@ impl Host {
                 self.server_info(authenticated && q.contains_key("uniqueid"), local)?,
             ),
             "/pair" if self.gate.is_some() => (403, "<paired>0</paired>".into()),
-            "/pair" if !authenticated => match self.enrollment.handle(&self.identity, ip, &q) {
+            "/pair" if !authenticated => match self.enrollment.handle(&self.identity, peer.ip(), &q) {
                 Ok((tag, value)) => {
                     let mut xml = String::from("<paired>1</paired>");
                     if !tag.is_empty() {
@@ -226,7 +231,7 @@ impl Host {
                     let encoder = codec::select(settings).context("no working Windows video encoder")?;
                     let output = output.or_else(|| settings.output.as_deref().and_then(display::configured_output));
                     if resume {
-                        return self.sessions.launch(client, None, &q, ip, output, settings.capture.as_deref(), encoder);
+                        return self.sessions.launch(client, None, &q, peer, local, output, settings.capture.as_deref(), encoder);
                     }
                     let id = q
                         .get("appid")
@@ -246,11 +251,11 @@ impl Host {
                                 .flatten()
                         })
                         .context("unknown application")?;
-                    self.sessions.launch(client, Some(app), &q, ip, output, settings.capture.as_deref(), encoder)
+                    self.sessions.launch(client, Some(app), &q, peer, local, output, settings.capture.as_deref(), encoder)
                 };
                 let result = match &self.gate {
                     Some(gate) => {
-                        gate.launch(q.get("piulinkprepared"), client, ip, q.get("mode"), start)
+                        gate.launch(q.get("piulinkprepared"), client, peer, q.get("mode"), start)
                     }
                     None => Some(start(None)),
                 };
@@ -263,7 +268,7 @@ impl Host {
                         200,
                         format!(
                             "<sessionUrl0>rtspenc://{}</sessionUrl0><{field}>1</{field}>",
-                            std::net::SocketAddr::new(local, port)
+                            local.with_port(port)
                         ),
                     ),
                     Some(Ok(_)) => (503, format!("<{field}>0</{field}>")),
@@ -285,12 +290,12 @@ impl Host {
     }
 
     fn serve(&self, mut socket: TcpStream, secure: bool) -> Result<()> {
-        let ip = socket.peer_addr()?.ip();
-        let local = socket.local_addr()?.ip();
+        let peer = HostAddress::from(socket.peer_addr()?);
+        let local = HostAddress::from(socket.local_addr()?);
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         if !secure {
-            return self.request(&mut socket, ip, local, None);
+            return self.request(&mut socket, peer, local, None);
         }
         let (tls, paired) = self.identity.tls()?;
         let mut conn = ServerConnection::new(tls)?;
@@ -299,14 +304,14 @@ impl Host {
             ensure!(Instant::now() < deadline, "TLS handshake timed out");
             conn.complete_io(&mut socket)?;
         }
-        let peer = conn
+        let certificate = conn
             .peer_certificates()
             .and_then(|c| c.first())
             .context("missing client certificate")?;
-        ensure!(paired.contains(peer), "client certificate is not paired");
-        let owner = peer.as_ref().to_vec();
+        ensure!(paired.contains(certificate), "client certificate is not paired");
+        let owner = certificate.as_ref().to_vec();
         let mut tls_stream = StreamOwned::new(conn, socket);
-        self.request(&mut tls_stream, ip, local, Some(&owner))?;
+        self.request(&mut tls_stream, peer, local, Some(&owner))?;
         tls_stream.conn.send_close_notify();
         tls_stream.flush()?;
         Ok(())
@@ -371,7 +376,7 @@ fn main() -> Result<()> {
         _ => None,
     };
     let installed = stop_event.is_some() || (args.len() == 2 && args[1] == "--installed");
-    let (profile, port, name, bind, gated) = if installed {
+    let (profile, port, name, standalone_bind, gated) = if installed {
         let profile = std::path::PathBuf::from(
             env::var_os("LOCALAPPDATA").context("missing Windows user profile")?,
         )
@@ -388,7 +393,7 @@ fn main() -> Result<()> {
             profile,
             47989,
             env::var("COMPUTERNAME")?,
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            None,
             true,
         )
     } else {
@@ -398,13 +403,9 @@ fn main() -> Result<()> {
         );
         let port = args[2].parse::<u16>()?;
         ensure!(port > 5 && port <= u16::MAX - 21, "invalid base port");
-        let bind = env::var("PIULINK_BIND_ADDRESS")
-            .unwrap_or_else(|_| "127.0.0.1".into())
-            .parse::<IpAddr>()?;
-        ensure!(
-            !bind.is_unspecified() && !bind.is_multicast(),
-            "select a specific local interface address"
-        );
+        let bind = Bind::development(
+            &env::var("PIULINK_BIND_ADDRESS").unwrap_or_else(|_| "127.0.0.1".into()),
+        )?;
         let gated = !bind.is_loopback()
             || env::current_exe()?
                 .with_file_name("piulink-device-access.required")
@@ -413,7 +414,7 @@ fn main() -> Result<()> {
             std::path::PathBuf::from(&args[1]),
             port,
             args[3].clone(),
-            bind,
+            Some(bind),
             gated,
         )
     };
@@ -429,6 +430,10 @@ fn main() -> Result<()> {
             .into(),
         installed,
     )?;
+    let bind = match standalone_bind {
+        Some(bind) => bind,
+        None => catalog.configured_bind()?,
+    };
     let host = Arc::new(Host {
         identity,
         sessions: session::Sessions::new(
@@ -441,8 +446,8 @@ fn main() -> Result<()> {
         connections: AtomicUsize::new(0),
         gate: gated.then(admin::Gate::default),
     });
-    let http = TcpListener::bind((bind, port))?;
-    let https = TcpListener::bind((bind, port - 5))?;
+    let http = bind.tcp(port)?;
+    let https = bind.tcp(port - 5)?;
     if gated {
         admin::start(
             host.clone(),
