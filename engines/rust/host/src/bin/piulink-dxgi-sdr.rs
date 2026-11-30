@@ -4,12 +4,13 @@ use std::{
     sync::{atomic::{AtomicBool, Ordering}, Arc},
 };
 use std::time::{Duration, Instant};
-use windows::Win32::Graphics::{
-    Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
-    Gdi::HMONITOR,
-};
+use windows::Win32::Graphics::Gdi::HMONITOR;
 #[path = "../dxgi_sdr/capture.rs"]
 mod capture;
+#[path = "../capture_topology.rs"]
+mod capture_topology;
+#[path = "../display_power.rs"]
+mod display_power;
 #[path = "../colorspace.rs"]
 mod colorspace;
 #[path = "../dxgi_sdr/cursor.rs"]
@@ -66,6 +67,7 @@ fn run() -> Result<()> {
     if let [flag, monitor, width, height, rate] = args.as_slice() {
         if flag == "--gdi" {
             let _dpi = capture::DpiContext::per_monitor();
+            let _display_awake = display_power::DisplayAwake::acquire();
             let mut desktop = gdi::Desktop::open(
                 HMONITOR(monitor.parse::<usize>()? as _),
                 width.parse()?,
@@ -105,14 +107,9 @@ fn run() -> Result<()> {
         "unsupported capture parameters"
     );
     let _apartment = wgc.then(wgc::Apartment::initialize).transpose()?;
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
-    let adapter = unsafe { factory.EnumAdapters1(0)? };
-    let output = unsafe { adapter.EnumOutputs(index)? };
-    let desc = unsafe { output.GetDesc()? };
-    ensure!(
-        desc.Monitor.0 as usize == monitor.parse::<usize>()?,
-        "capture output was replaced"
-    );
+    let capture_topology::CaptureOutput { adapter, output, desc, .. } =
+        capture_topology::open_checked(index, monitor.parse()?)?;
+    let _display_awake = display_power::DisplayAwake::acquire();
     let scale = if scrgb && !pq {
         white::white_scale(&desc.DeviceName).context("SDR white unavailable for selected output")?
     } else {

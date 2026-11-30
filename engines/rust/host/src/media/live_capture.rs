@@ -9,6 +9,7 @@ struct Opened {
     output: Option<String>,
     mode: Mode,
     method: Option<String>,
+    adapter: Option<String>,
 }
 
 pub(crate) struct LiveCapture {
@@ -46,11 +47,18 @@ impl LiveCapture {
         )
     }
 
-    pub(super) fn initialized(&self, output: Option<&str>, mode: Mode, method: Option<&str>) {
+    pub(super) fn initialized(
+        &self,
+        output: Option<&str>,
+        mode: Mode,
+        method: Option<&str>,
+        adapter: Option<&str>,
+    ) {
         *self.opened.lock().unwrap() = Some(Opened {
             output: output.map(str::to_owned),
             mode,
             method: method.map(str::to_owned),
+            adapter: adapter.map(str::to_owned),
         });
     }
 
@@ -150,6 +158,7 @@ impl LiveCapture {
             opened.mode,
             opened.output.as_deref(),
             opened.method.as_deref(),
+            opened.adapter.as_deref(),
             Some(deadline),
         )?;
         ensure!(

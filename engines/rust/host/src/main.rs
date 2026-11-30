@@ -27,6 +27,7 @@ mod encoder_policy;
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;
 mod display;
+mod display_power;
 mod display_persistence;
 mod diagnostics;
 mod diagnostics_history;
@@ -34,6 +35,7 @@ mod enrollment;
 mod engine_config;
 mod encoded_frame;
 mod capture_queue;
+mod capture_topology;
 mod frame_rate;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;

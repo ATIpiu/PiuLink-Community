@@ -28,11 +28,14 @@ pub struct ModeLease {
 }
 
 impl ModeLease {
-    pub fn apply(output: Option<&str>, change: ModeChange) -> Result<Option<Self>> {
-        let index = output.map(super::output_index).transpose()?.unwrap_or(0);
-        let output = super::capture_output(index)?;
-        let desc = unsafe { output.GetDesc()? };
-        let name = super::text(&desc.DeviceName);
+    pub fn apply(
+        output: Option<&str>,
+        adapter: Option<&str>,
+        change: ModeChange,
+    ) -> Result<Option<Self>> {
+        let (_, output) = super::capture_target(output, adapter)?
+            .context("selected display is unavailable for mode remapping")?;
+        let name = super::text(&output.desc.DeviceName);
         let before = Topology::read()?;
         let selected = before.find_source(&name)?;
         let baseline = before.active_modes()?;
@@ -414,8 +417,8 @@ mod tests {
     #[test]
     #[ignore = "requires the interactive Windows display desktop"]
     fn windows_validates_rebuilding_capture_timing_without_applying_it() {
-        let output = super::super::capture_output(0).unwrap();
-        let descriptor = unsafe { output.GetDesc() }.unwrap();
+        let (_, output) = super::super::capture_target(None, None).unwrap().unwrap();
+        let descriptor = output.desc;
         let before = Topology::read().unwrap();
         let baseline = before.active_modes().unwrap();
         let index = before

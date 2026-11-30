@@ -437,30 +437,38 @@ impl Capture {
         m: Mode,
         output: Option<&str>,
         capture: Option<&str>,
+        adapter: Option<&str>,
         deadline: Option<Instant>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
-        Self::start_with_notice(m, output, capture, deadline, false, |_| Ok(()))
+        Self::start_with_notice(m, output, capture, adapter, deadline, false, |_| Ok(()))
     }
 
     fn start_with_notice(
         m: Mode,
         output: Option<&str>,
         capture: Option<&str>,
+        adapter: Option<&str>,
         deadline: Option<Instant>,
         wake_idle_desktop: bool,
         notify_hdr: impl FnOnce(Option<[u16; 13]>) -> Result<()>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
-        let index = output
-            .map(crate::display::output_index)
-            .transpose()?
-            .unwrap_or(0);
         use windows::core::Interface;
         use windows::Win32::Graphics::Dxgi::{
             Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, IDXGIOutput6,
         };
-        let output = crate::display::capture_output(index)?;
-        let desc = unsafe { output.GetDesc()? };
-        let space = output
+        let mut target = crate::display::capture_target(output, adapter)?;
+        let wake_delay = Duration::from_millis(500);
+        if target.is_none()
+            && wake_idle_desktop
+            && deadline.is_none_or(|until| Instant::now() + wake_delay < until)
+        {
+            crate::display_power::wake();
+            thread::sleep(wake_delay);
+            target = crate::display::capture_target(output, adapter)?;
+        }
+        let (index, selected) = target.context("no active output matches the capture selection")?;
+        let desc = selected.desc;
+        let space = selected.output
             .cast::<IDXGIOutput6>()
             .and_then(|o| unsafe { o.GetDesc1() })
             .ok();
@@ -1049,6 +1057,7 @@ pub fn stream(
     mut mode: Mode,
     output: Option<&str>,
     capture_method: Option<&str>,
+    capture_adapter: Option<&str>,
     input_settings: crate::input::Settings,
     prepared_display: bool,
     live: Arc<LiveCapture>,
@@ -1200,7 +1209,8 @@ pub fn stream(
         if let (Some(id), Some(addr)) = (peer_id, dest) {
             if capture.is_none() {
                 let (started, target) =
-                    Capture::start_with_notice(mode, output, capture_method, None, true, |hdr| {
+                    Capture::start_with_notice(
+                        mode, output, capture_method, capture_adapter, None, true, |hdr| {
                         rates.hdr(hdr, enet.peer_mut(id), key)?;
                         enet.flush();
                         Ok(())
@@ -1295,7 +1305,7 @@ pub fn stream(
                         rates.reply(1, kbps, enet.peer_mut(peer_id.unwrap()), key)?;
                     }
                     if !first_sent {
-                        live.initialized(output, mode, capture_method);
+                        live.initialized(output, mode, capture_method, capture_adapter);
                         first_sent = true;
                         diagnostics.record(crate::diagnostics::Event::FirstVideoFrameSent);
                     }
@@ -1359,7 +1369,7 @@ mod tests {
                 &format!("maxNumReferenceFrames:{limit}"),
             );
             let mode = Mode::from_sdp(&sdp, None, None).unwrap();
-            let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None).unwrap();
+            let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None, None).unwrap();
             assert!(matches!(capture.source, DesktopSource::Native { .. }));
             std::fs::write(&sample, capture.first.take().unwrap().data).unwrap();
             drop(capture);
@@ -1400,7 +1410,7 @@ mod tests {
                 .replace("encoderCscMode:3", &format!("encoderCscMode:{csc}"))
                 .replace("Format:0", "Format:2");
             let mode = Mode::from_sdp(&sdp, None, None).unwrap();
-            let (mut capture, _) = Capture::start(mode, None, Some("ddx"), None).unwrap();
+            let (mut capture, _) = Capture::start(mode, None, Some("ddx"), None, None).unwrap();
             assert!(matches!(
                 capture.source,
                 DesktopSource::Duplication { .. }
@@ -1449,7 +1459,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (mut capture, _) = Capture::start(mode, None, None, None).unwrap();
+        let (mut capture, _) = Capture::start(mode, None, None, None, None).unwrap();
         assert!(capture.first.take().unwrap().key);
         let old_pid = capture.child.id();
         let mut refresh = Refresh::default();
@@ -1479,7 +1489,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None).unwrap();
+            let (mut capture, _) = Capture::start(mode, None, Some("wgc"), None, None).unwrap();
             assert!(capture.native_rate());
             let first = capture.first.take().unwrap();
             assert!(first.key);

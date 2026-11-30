@@ -17,37 +17,20 @@ use windows_sys::Win32::{
 mod mode_lease;
 pub use mode_lease::ModeLease;
 
-pub fn capture_output(index: u32) -> anyhow::Result<windows::Win32::Graphics::Dxgi::IDXGIOutput> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
-    Ok(unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)? })
-}
-
 pub fn shortcut_output(index: usize) -> anyhow::Result<String> {
     use anyhow::Context;
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ERROR_NOT_FOUND};
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
-    let adapter = unsafe { factory.EnumAdapters1(0) }?;
     let displays = active_displays();
-    let mut eligible = Vec::new();
-    for number in 0.. {
-        let output = match unsafe { adapter.EnumOutputs(number) } {
-            Ok(output) => output,
-            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
-            Err(error) => return Err(error.into()),
-        };
-        let desc = unsafe { output.GetDesc() }?;
-        if desc.AttachedToDesktop.as_bool() {
-            let name = text(&desc.DeviceName);
-            if let Some(id) = displays.iter().find_map(|display| {
+    let eligible: Vec<_> = crate::capture_topology::enumerate()?
+        .iter()
+        .filter_map(|output| {
+            let name = text(&output.desc.DeviceName);
+            displays.iter().find_map(|display| {
                 display["display_name"].as_str()
                     .filter(|device| device.eq_ignore_ascii_case(&name))?;
                 display["device_id"].as_str()
-            }) {
-                eligible.push(id);
-            }
-        }
-    }
+            })
+        })
+        .collect();
     eligible.get(index).or_else(|| eligible.last()).map(|id| (*id).to_owned())
         .context("no active output eligible for the display shortcut")
 }
@@ -55,7 +38,7 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 fn text(buf: &[u16]) -> String {
-    String::from_utf16_lossy(&buf[..buf.iter().position(|&v| v == 0).unwrap_or(buf.len())])
+    crate::capture_topology::utf16_text(buf)
 }
 
 fn instance_and_edid(path: &str) -> Option<(String, Vec<u8>)> {
@@ -195,13 +178,16 @@ pub fn configured_output(name: &str) -> Option<String> {
     })
 }
 
-/// Resolve the saved identity to a Desktop Duplication output on FFmpeg's default adapter.
 pub fn output_index(id: &str) -> anyhow::Result<u32> {
-    use anyhow::{ensure, Context};
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ERROR_NOT_FOUND};
+    use anyhow::Context;
+    capture_target(Some(id), None)?
+        .map(|(index, _)| index)
+        .context("selected display is not available for capture")
+}
+
+fn display_name(id: &str) -> anyhow::Result<Option<String>> {
     let wanted = uuid::Uuid::parse_str(id)?;
-    let rows = active_displays();
-    let name = rows
+    Ok(active_displays()
         .iter()
         .find(|d| {
             d["device_id"]
@@ -210,26 +196,31 @@ pub fn output_index(id: &str) -> anyhow::Result<u32> {
                 == Some(wanted)
         })
         .and_then(|d| d["display_name"].as_str())
-        .context("selected display is not active")?;
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
-    let adapter = unsafe { factory.EnumAdapters1(0) }?;
-    for index in 0.. {
-        let output = match unsafe { adapter.EnumOutputs(index) } {
-            Ok(output) => output,
-            Err(err) => {
-                ensure!(
-                    err.code() == DXGI_ERROR_NOT_FOUND,
-                    "failed to enumerate capture outputs"
-                );
-                break;
-            }
-        };
-        let desc = unsafe { output.GetDesc() }?;
-        if desc.AttachedToDesktop.as_bool() && name.eq_ignore_ascii_case(&text(&desc.DeviceName)) {
-            return Ok(index);
-        }
-    }
-    anyhow::bail!("selected display is not on the capture adapter")
+        .map(str::to_owned))
+}
+
+pub(crate) fn capture_target(
+    output_id: Option<&str>,
+    adapter_name: Option<&str>,
+) -> anyhow::Result<Option<(u32, crate::capture_topology::CaptureOutput)>> {
+    let name = match output_id {
+        Some(id) => match display_name(id)? {
+            Some(name) => Some(name),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    Ok(crate::capture_topology::enumerate()?.into_iter().enumerate().find_map(
+        |(index, output)| {
+            crate::capture_topology::matches(
+                &output.adapter_name,
+                &text(&output.desc.DeviceName),
+                adapter_name,
+                name.as_deref(),
+            )
+            .then_some((index as u32, output))
+        },
+    ))
 }
 #[cfg(test)]
 mod tests {

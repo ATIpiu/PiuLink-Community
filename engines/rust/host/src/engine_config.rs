@@ -241,6 +241,7 @@ pub fn locale(config: &str) -> String {
 #[derive(Default)]
 pub struct VideoSettings {
     pub capture: Option<String>,
+    pub adapter: Option<String>,
     pub encoder: Option<String>,
     pub output: Option<String>,
     pub hevc: i32,
@@ -378,6 +379,7 @@ impl VideoSettings {
         });
         Self {
             capture: option(config, "capture"),
+            adapter: option(config, "adapter_name"),
             encoder,
             output: option(config, "output_name"),
             hevc: mode("hevc_mode"),

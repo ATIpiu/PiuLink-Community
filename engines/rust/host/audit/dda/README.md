@@ -41,3 +41,25 @@ Three isolated loopback sessions used the previous Windows pairing. WGC received
 Suite 0.2.185.43 upgraded the installed Host to 0.2.220 and preserved the same eight pairings. The previously paired Windows receiver repeated the monitor-switch and worker-recovery test. The tablet used DDA to render the 4K HDR desktop in 0.917 and 1.047 seconds on the original LAN card. The updated worker also answered six stationary-desktop keyframe requests in 9–31 ms.
 
 The updated DDA motion trial ran for 12 seconds at 4K60 HDR. The retained 3.55-second video-layer window contained 214 distinct buffers, or 60.06 per second, with a 25.08 ms P95 interval and a 33.33 ms maximum. The tablet's rising and falling gray charts reproduced the previous DDA luma values and matched WGC on the same display. The temporary capture setting was restored. The Host returned to zero active streams and applications with no pending display recovery.
+
+### Adapter selection and display wake
+
+The Rust Host enumerates attached DXGI outputs on all adapters. It applies the optional Sunshine
+`adapter_name` when opening capture, applying display remapping or replacing capture during a
+session. Saved display IDs resolve through the Win32 display name. WGC and Desktop Duplication
+workers reopen the selected ordinal and verify its monitor handle before taking frames.
+
+If initial capture finds no match, it requests a display wake and retries once after 500 ms.
+The capture worker holds its Windows display-required request on the capture thread and releases
+it when the capture exits. RustAnything matched 75 synthetic selection, wake and release traces
+against the original filter and power calls. The reference treats the fixture outputs as capturable.
+On Windows, a thread test confirmed the display-required flag was cleared after release, and the
+worker reopened both attached monitor handles while rejecting a mismatched handle.
+
+The original Windows pairing played three 720p60 HEVC sessions on the candidate Host with the
+physical adapter configured by name. WGC and DDA each opened the first enumerated monitor, and
+selecting a named second output in the configuration opened the other monitor with WGC. All
+three rendered at 60.1 FPS and decoded both stereo markers. A configured name with no matching
+adapter produced no video and the Host returned to idle. Both monitors were on one RTX 5090 D.
+Physical capture across separate GPUs, an actual asleep display, and the original duplication
+preflight fallback sequence remain open.

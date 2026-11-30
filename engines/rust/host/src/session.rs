@@ -257,6 +257,7 @@ impl Sessions {
         transport.output = output;
         transport.prepared_display = prepared_display;
         transport.capture = capture.map(str::to_owned);
+        transport.capture_adapter = video.adapter.clone();
         transport.encoder_options = video.encoder_options;
         transport.input = self.input;
         let local_playback = playback_mode(
@@ -289,7 +290,9 @@ impl Sessions {
                 let Some(change) = mapping.resolve_launch(transport.requested_mode.as_deref(), sops)? else {
                     return Ok(None);
                 };
-                crate::display::ModeLease::apply(transport.output.as_deref(), change)
+                crate::display::ModeLease::apply(
+                    transport.output.as_deref(), transport.capture_adapter.as_deref(), change,
+                )
             })();
             match outcome {
                 Ok(lease) => lease,
@@ -507,6 +510,7 @@ struct Transport {
     encoder: Selection,
     changes: std::sync::mpsc::Receiver<media::Change>,
     capture: Option<String>,
+    capture_adapter: Option<String>,
     encoder_options: crate::engine_config::EncoderOptions,
     input: crate::input::Settings,
     audio_route: Option<Route>,
@@ -536,6 +540,7 @@ impl Transport {
             encoder,
             changes,
             capture: None,
+            capture_adapter: None,
             encoder_options: Default::default(),
             input: crate::input::Settings::read(""),
             audio_route: None,
@@ -719,6 +724,7 @@ impl Transport {
                     mode.unwrap(),
                     self.output.as_deref(),
                     self.capture.as_deref(),
+                    self.capture_adapter.as_deref(),
                     self.input,
                     self.prepared_display,
                     self.live,

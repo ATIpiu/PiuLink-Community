@@ -16,7 +16,7 @@ use std::{
 use windows::Win32::Graphics::{
     Direct3D::D3D_DRIVER_TYPE_HARDWARE,
     Direct3D11::*,
-    Dxgi::{Common::*, CreateDXGIFactory1, IDXGIFactory1},
+    Dxgi::Common::*,
 };
 
 // DESCRIBE precedes codec negotiation. Check for a working native RFI path
@@ -178,11 +178,9 @@ pub fn stream(args: &[String]) -> Result<()> {
     let _apartment = matches!(source.as_str(), "wgc" | "wgc-pq")
         .then(wgc::Apartment::initialize)
         .transpose()?;
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
-    let adapter = unsafe { factory.EnumAdapters1(0)? };
-    let output = unsafe { adapter.EnumOutputs(index)? };
-    let desc = unsafe { output.GetDesc()? };
-    ensure!(desc.Monitor.0 as usize == monitor, "capture output changed");
+    let crate::capture_topology::CaptureOutput { adapter, output, desc, .. } =
+        crate::capture_topology::open_checked(index, monitor)?;
+    let _display_awake = crate::display_power::DisplayAwake::acquire();
     let inverse_rotation = (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32;
     let cursor_visible = super::capture::initial_cursor_visibility();
     let (mut desktop, white, rotation) = match source.as_str() {
