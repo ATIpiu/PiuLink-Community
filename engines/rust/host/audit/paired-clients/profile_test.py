@@ -23,6 +23,7 @@ parser.add_argument("--check-catalog", action="store_true")
 parser.add_argument("--check-lifecycle", action="store_true")
 parser.add_argument("--check-pairing-changes", action="store_true")
 parser.add_argument("--check-configuration", action="store_true")
+parser.add_argument("--check-csrf", action="store_true")
 parser.add_argument("--check-readonly-management", action="store_true")
 parser.add_argument("--check-browse", action="store_true")
 parser.add_argument("--check-logs", action="store_true")
@@ -167,6 +168,9 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
     if args.check_configuration:
         script = Path(__file__).resolve().parents[1] / "engine-config/wire_test.py"
         runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
+    if args.check_csrf:
+        script = Path(__file__).resolve().parents[1] / "admin-csrf/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, connection, launch, header)
     if args.check_readonly_management:
         script = Path(__file__).resolve().parents[1] / "admin-readonly/wire_test.py"
         runpy.run_path(str(script))["check"](profile, args.port, request, launch, header, args.expected_vigembus_version)

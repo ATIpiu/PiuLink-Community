@@ -14,6 +14,9 @@ use std::{
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+#[path = "admin_csrf.rs"]
+mod csrf;
+
 struct Permit {
     id: String,
     owner: [u8; 32],
@@ -271,7 +274,12 @@ impl From<(u16, Value)> for Response {
     }
 }
 
-fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<Response> {
+fn handle<R: BufRead>(
+    host: &Host,
+    tokens: &csrf::Tokens,
+    r: &mut R,
+    restart: &mut bool,
+) -> Result<Response> {
     let mut data = Zeroizing::new(Vec::new());
     loop {
         let next = line(r, 16384 - data.len())?;
@@ -315,6 +323,21 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<Resp
     if !authenticated(field("Authorization")?.unwrap_or(""), &state) {
         return Ok((401, json!({"status":false})).into());
     }
+    let origins_allowed = || -> Result<bool> {
+        Ok(csrf::allowed_origins(host.port + 1, field("Origin")?, field("Referer")?))
+    };
+    let mutation_rejection = || -> Result<Option<Response>> {
+        if !origins_allowed()? {
+            return Ok(Some((403, json!({"status":false})).into()));
+        }
+        if let Some(token) = field("X-CSRF-Token")? {
+            if let Err(error) = tokens.verify(csrf::scope(&state), token) {
+                let value = json!({"status":false,"status_code":400,"error":error.message()});
+                return Ok(Some(Response(400, Body::Json { value, deny_frames: true })));
+            }
+        }
+        Ok(None)
+    };
     if req.method == Some("GET") {
         let target = req.path.unwrap_or_default();
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -335,6 +358,14 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<Resp
             });
         }
         return Ok(match req.path {
+            Some("/api/csrf-token") => {
+                if !origins_allowed()? {
+                    return Ok((403, json!({"status":false})).into());
+                }
+                let token = tokens.issue(csrf::scope(&state))?;
+                let value = json!({"csrf_token":token});
+                return Ok(Response(200, Body::Json { value, deny_frames: true }));
+            }
             Some("/api/piulink/state") => {
                 let (current_app, playing) = host.sessions.status();
                 (
@@ -368,14 +399,8 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<Resp
                 read_body(r, length, encoding)?;
             }
         }
-        let port = host.port + 1;
-        let local = [format!("https://localhost:{port}"), format!("https://127.0.0.1:{port}")];
-        for (name, allow_path) in [("Origin", false), ("Referer", true)] {
-            if let Some(value) = field(name)? {
-                if !local.iter().any(|url| value == url || (allow_path && value.strip_prefix(url).is_some_and(|tail| tail.starts_with('/')))) {
-                    return Ok((403, json!({"status":false})).into());
-                }
-            }
+        if let Some(rejection) = mutation_rejection()? {
+            return Ok(rejection);
         }
         if restart_route {
             body.context("missing restart request")??;
@@ -454,11 +479,15 @@ fn handle<R: BufRead>(host: &Host, r: &mut R, restart: &mut bool) -> Result<Resp
     {
         return Ok((404, json!({"status":false})).into());
     }
-    let obj: Value = serde_json::from_slice(&read_body(
+    let data = read_body(
         r,
         field("Content-Length")?,
         field("Transfer-Encoding")?,
-    )?)?;
+    )?;
+    if let Some(rejection) = mutation_rejection()? {
+        return Ok(rejection);
+    }
+    let obj: Value = serde_json::from_slice(&data)?;
     let get = |k: &str| obj[k].as_str().context("missing device-access field");
     let gate = host.gate.as_ref().context("device access is unavailable")?;
     if req.path == Some("/api/piulink/prepared") {
@@ -544,6 +573,7 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
     let tls = host.identity.admin_tls()?;
     thread::Builder::new().name("piulink-local-admin".into()).spawn(move || {
         let workers = Arc::new(AtomicUsize::new(0));
+        let tokens = Arc::new(csrf::Tokens::default());
         for socket in listener.incoming().flatten() {
             if workers.fetch_add(1, Ordering::Relaxed) >= 16 {
                 workers.fetch_sub(1, Ordering::Relaxed);
@@ -552,6 +582,7 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
             let host = host.clone();
             let tls = tls.clone();
             let workers = workers.clone();
+            let tokens = tokens.clone();
             thread::spawn(move || {
             let mut restart = false;
             let result = (|| -> Result<()> {
@@ -559,7 +590,7 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
                 socket.set_write_timeout(Some(Duration::from_secs(4)))?;
                 let connection = ServerConnection::new(tls)?;
                 let mut stream = StreamOwned::new(connection, socket);
-                let Response(code, response) = handle(&host, &mut BufReader::new(&mut stream), &mut restart)
+                let Response(code, response) = handle(&host, &tokens, &mut BufReader::new(&mut stream), &mut restart)
                     .unwrap_or_else(|_| (400, json!({"status": false})).into());
                 let reason = match code {
                     200 => "OK",

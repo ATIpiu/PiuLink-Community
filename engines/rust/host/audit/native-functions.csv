@@ -76,17 +76,17 @@ src/confighttp.cpp,163,204,authenticate,unreviewed
 src/confighttp.cpp,212,225,not_found,unreviewed
 src/confighttp.cpp,233,247,bad_request,unreviewed
 src/confighttp.cpp,255,279,check_content_type,unreviewed
-src/confighttp.cpp,286,299,get_client_id,unreviewed
-src/confighttp.cpp,306,325,generate_csrf_token,unreviewed
-src/confighttp.cpp,335,362,validate_stored_csrf_token,unreviewed
-src/confighttp.cpp,364,421,validate_csrf_token,unreviewed
+src/confighttp.cpp,286,299,get_client_id,native credential generation binding (audit/admin-csrf)
+src/confighttp.cpp,306,325,generate_csrf_token,single account CSRF issuance replayed and HTTPS tested (audit/admin-csrf)
+src/confighttp.cpp,335,362,validate_stored_csrf_token,credential-scoped CSRF verification replayed and HTTPS tested (audit/admin-csrf)
+src/confighttp.cpp,364,421,validate_csrf_token,native header validation and origin restrictions (audit/admin-csrf)
 src/confighttp.cpp,429,443,check_app_index,unreviewed
 src/confighttp.cpp,453,475,getPage,unreviewed
 src/confighttp.cpp,484,493,getFaviconImage,unreviewed
 src/confighttp.cpp,502,511,getSunshineLogoImage,unreviewed
 src/confighttp.cpp,519,522,isChildPath,unreviewed
 src/confighttp.cpp,529,565,getAsset,unreviewed
-src/confighttp.cpp,574,587,getCSRFToken,unreviewed
+src/confighttp.cpp,574,587,getCSRFToken,authenticated CSRF response verified on loopback HTTPS (audit/admin-csrf)
 src/confighttp.cpp,596,647,getApps,unreviewed
 src/confighttp.cpp,681,747,saveApp,unreviewed
 src/confighttp.cpp,756,773,closeApp,unreviewed
