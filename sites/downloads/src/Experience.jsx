@@ -55,6 +55,7 @@ function Stars() {
 const stars = <Stars />;
 
 function Hero({ selected, setSystem, playFilm }) {
+  const title = useRef(null);
   const [device, setDevice] = useState(() =>
     recommendDevice(
       navigator.userAgent,
@@ -102,7 +103,7 @@ function Hero({ selected, setSystem, playFilm }) {
     >
       <div className="hero-atmosphere" />
       {stars}
-      <Announcements />
+      <Announcements onDismiss={() => title.current?.focus({ preventScroll: true })} />
       <div className="wrap hero-layout">
         <div className="sky-motion">
           <LunarStage selected={selected} paused={paused} />
@@ -111,7 +112,7 @@ function Hero({ selected, setSystem, playFilm }) {
           <img className="terrain" src={base + "lunar-horizon.webp"} alt="" />
         </div>
         <div className="hero-copy">
-          <h1 id="title" aria-label="PiuLink 下载中心">
+          <h1 ref={title} id="title" tabIndex={-1} aria-label="PiuLink 下载中心">
             <span className="letter-mask" aria-hidden="true">
               <span className="title-word">Piu</span>
               <em className="title-word">Link</em>
