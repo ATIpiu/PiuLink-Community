@@ -27,6 +27,8 @@
 
 套件 0.2.185.46 原地升级、Rust 服务拉起新工作进程和原配对平板的局域网 4K HDR 实播见 [Windows 套件验收](windows-suite18546.md)。前一版的原配对 Windows 接收器两次画面测量见 [0.2.185.45 套件验收](windows-suite18545.md)。
 
+0.2.185.51 已打包 NVIDIA 全局设置恢复和 ViGEmBus 安装入口。解包的 Host 和 Client 以原配对完成两次 Windows 桌面实播。已为 0.2.185.46 的八个配对记录升级基线，实际升级、重启和新版平板实播待验收。[0.2.185.51 证据](windows-suite18551.md)
+
 隔离构建的 0.2.185.48 包含文件浏览、mDNS 和 IPv4 UPnP。离线媒体校验、原配对授权失败及恢复、Windows 接收器的 56 次灰阶采样均已复测。实际安装升级、重启和平板实播仍待验收。[0.2.185.48 候选验证](windows-suite18548.md) · [上一候选的解包实播](windows-suite18547.md)
 
 候选包构建后的分支追加了诊断日志、CSRF 和 IPv6 UPnP。组合开发构建通过 62 项 Host 测试，另过 2 项采集助手测试及双栈 TLS、Windows DNS-SD 两项单独测试。原配对 Windows 客户端在隔离回环会话显示两次灰阶变化，管理接口也按顺序记录协商、首帧和退出。新功能尚需套件升级和实机网络验收。[诊断实播](admin-logs/README.md) · [IPv6 UPnP 验证](upnp/README.md)

@@ -648,9 +648,9 @@ src/platform/windows/misc.cpp,905,1011,run_command,implemented_unverified,合并
 src/platform/windows/misc.cpp,1017,1029,open_url,implemented_unverified,以默认环境启动 URL，成功后脱离子进程，失败时记录警告。,"engines/rust/host/src/app_process.rs:56 [let scheme = target.split_once(""://"").map(|(scheme, _)| scheme);] | engines/rust/host/src/app_process.rs:69 [AssocQueryStringW(]",,现有片段只显示 URL 处理器解析，未显示实际启动、脱离子进程及失败处理。 缺可复核的对应测试证据。,029
 src/platform/windows/misc.cpp,1031,1056,adjust_thread_priority,unresolved,将低、普通、高、关键优先级映射为 Windows 线程优先级，未知值或 API 失败时记录错误。,,,需要 Rust Windows 路径中设置当前线程优先级的函数及调用片段。,029
 src/platform/windows/misc.cpp,1058,1064,set_thread_name,unresolved,将 UTF-8 线程名转为宽字符并调用 SetThreadDescription，失败时记录错误。,,,需要 Rust 中设置线程描述的实现片段。,029
-src/platform/windows/misc.cpp,1066,1152,streaming_will_start,unresolved,串流开始时尽力启用 DWM MMCSS、缩短定时器周期、提升进程优先级、更新 NVIDIA 配置和 WLAN 低延迟模式，并启用鼠标键。,,,需要当前 Rust Windows 串流启动路径及相应系统设置实现片段。,029
-src/platform/windows/misc.cpp,1154,1181,enable_mouse_keys,unresolved,无鼠标时读取并启用鼠标键，记录原状态以便串流停止时恢复。,,,需要 Rust 当前串流路径中检测鼠标并设置或恢复鼠标键的实现片段。,029
-src/platform/windows/misc.cpp,1183,1214,streaming_will_stop,unresolved,串流停止时恢复进程优先级、定时器周期、DWM MMCSS、WLAN 句柄和先前鼠标键状态。,,,需要当前 Rust Windows 串流停止清理路径片段。,029
+src/platform/windows/misc.cpp,1066,1152,streaming_will_start,missing,串流开始时尽力启用 DWM MMCSS、缩短定时器周期、提升进程优先级、更新 NVIDIA 配置和 WLAN 低延迟模式，并启用鼠标键。,engines/rust/host/src/main.rs | engines/rust/host/src/windows_timer.rs,,驱动配置已在工作进程启动时应用，尚未在会话开始时重查。高精度可等待定时器用于本地期限，未接入会话级 DWM MMCSS、计时器分辨率、进程优先级、WLAN 低延迟和鼠标键。,029
+src/platform/windows/misc.cpp,1154,1181,enable_mouse_keys,missing,无鼠标时读取并启用鼠标键，记录原状态以便串流停止时恢复。,engines/rust/host/src/input.rs,,Rust 输入注入没有无鼠标检测和 Windows 鼠标键的读取或设置。需要无物理鼠标时的光标可见性与原状态恢复验证。,029
+src/platform/windows/misc.cpp,1183,1214,streaming_will_stop,missing,串流停止时恢复进程优先级、定时器周期、DWM MMCSS、WLAN 句柄和先前鼠标键状态。,engines/rust/host/src/main.rs | engines/rust/host/src/windows_timer.rs,,进程关闭时的 NVIDIA 恢复不涵盖会话级系统设置。待实现最后一条会话结束后的清理，并核对启动失败、多个会话和异常退出。,029
 src/platform/windows/misc.cpp,1216,1236,restart_on_exit,unresolved,取得当前可执行文件路径并用原命令行创建新进程，失败时记录致命错误。,,,需要 Rust Windows 进程重启实现及调用路径片段。,029
 src/platform/windows/misc.cpp,1238,1249,restart,unresolved,独立运行时注册退出回调重启自身，服务运行时请求服务重启，并异步退出以免阻塞 HTTP 线程。,,,需要 Rust 当前 Windows Host 的独立运行与服务重启分支实现片段。,029
 src/platform/windows/misc.cpp,1251,1253,set_env,unresolved,用 _putenv_s 设置进程环境变量并返回其结果码。,,,需要 Rust Windows 运行路径设置环境变量的实现片段。,029
