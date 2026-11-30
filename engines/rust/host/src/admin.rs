@@ -344,6 +344,7 @@ fn handle<R: BufRead>(
         matches!(*path, "/api/clients/update" | "/api/clients/unpair" | "/api/clients/unpair-all"));
     let clear_clients = client_change == Some("/api/clients/unpair-all");
     let reset_display = req.method == Some("POST") && req.path == Some("/api/reset-display-device-persistence");
+    let install_gamepad_driver = req.method == Some("POST") && req.path == Some("/api/vigembus/install");
     // Consume known, bounded management bodies before closing rejected connections.
     let body = (save_app || save_config || restart_route || client_change.is_some()).then(|| {
         let length = field("Content-Length")?;
@@ -354,6 +355,13 @@ fn handle<R: BufRead>(
             read_body(r, length, encoding)
         }
     });
+    if install_gamepad_driver {
+        let length = field("Content-Length")?;
+        let encoding = field("Transfer-Encoding")?;
+        if length.is_some() || encoding.is_some() {
+            transfer_body(r, length, encoding, 4096, &mut io::sink())?;
+        }
+    }
     let state = host.identity.admin_state(credentials.vault())?;
     if !authenticated(field("Authorization")?.unwrap_or(""), &state) {
         if upload_cover {
@@ -376,6 +384,17 @@ fn handle<R: BufRead>(
         }
         Ok(None)
     };
+    if install_gamepad_driver {
+        if let Some(rejection) = mutation_rejection()? {
+            return Ok(rejection);
+        }
+        if field("X-CSRF-Token")?.is_none() {
+            let value = json!({"status":false,"status_code":400,"error":"Missing CSRF token"});
+            return Ok(Response(400, Body::Json { value, deny_frames: true }));
+        }
+        let value = crate::vigembus_install::install();
+        return Ok(Response(200, Body::Json { value, deny_frames: true }));
+    }
     if let Some(body) = pin_body {
         if let Some(rejection) = mutation_rejection()? {
             return Ok(rejection);

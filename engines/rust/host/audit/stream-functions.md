@@ -49,7 +49,7 @@
 | 482 `control_server_t::get_session` | `media.rs::stream` 的 `Event::Connect` | 确认差异 | Rust 同时校验协商 IP 和连接信息，拒绝不匹配的连接，实际 ENet 和原配对实播已测。原版对缺失会话 ID 能力的旧客户端保留仅 IP 匹配路径，当前 Host 未走该回退。 |
 | 554 `control_server_t::call` | `SessionInput::receive`、`VideoRequest::decode` | 部分核验 | 加密、坏标签、重放及截断包有单测。26 条差分覆盖 IDR 和引用帧控制；旧式控制与完整事件分派仍有差距。 |
 | 573 `control_server_t::iterate` | `media.rs::stream` 的 ENet 循环、`control_transport.rs` | 确认差异 | 建连、拒绝、断开和 ENet 丢三次验证包后恢复有证据。原版授权 ENet 事件更新 `pingTimeout`，候选的流循环以有效视频端口探测刷新本地超时，须分别测静默、仅控制心跳和仅媒体探测。 |
-| 793 `send_feedback_msg` | `gamepad.rs::Feedback::payload`、`media.rs::stream` | 确认差异 | 已接入普通震动、灯光和运动上报请求。原版控制发送还支持独立扳机震动和自适应扳机配置；Rust 当前发送枚举没有这两类。物理客户端反馈也仍待测。 |
+| 793 `send_feedback_msg` | `gamepad.rs::Feedback::payload`、`media.rs::stream` | 部分核验 | 已接入普通震动、灯光和运动上报请求，补齐独立扳机震动和自适应扳机的共用报文。原 Windows ViGEm 回调没有这两类事件。物理客户端执行和发送失败恢复仍待测。 |
 | 898 `send_hdr_mode` | `RateControl::hdr`、`Capture::start_with_notice` | 部分核验 | 已确认头类型 `0x010e`、启用位和 13 个小端元数据字段的对应，且有原配对 HEVC/AV1 HDR 实播。字段极值、禁用和发送失败的直接差分仍需补齐。 |
 | 927 `send_piulink_ack` | `RateControl::reply` | 已核验 | 类型 `0x55a1`，8 字节小端操作和值，经受保护的通道发送。码率差分和实播验收见 [动态码率](bitrate/README.md)。 |
 | 938 `controlBroadcastThread` | `media.rs::stream`、`video_control.rs`、`media/rate_control.rs` | 确认差异 | 已验证 IDR、引用作废、码率调整、认证和主动终止的主要路径。原版旧式输入解密和多会话超时循环的全分支尚未覆盖。 |

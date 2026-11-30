@@ -23,4 +23,4 @@ POST,/api/piulink/device-access,present; equivalence open
 POST,/api/reset-display-device-persistence,authenticated profile-only retirement; pinned replay and isolated held/prepared lease and active application checks
 POST,/api/restart,engine-config live worker restart test
 GET,/api/vigembus/status,admin-readonly response replay and authenticated Windows driver metadata test
-POST,/api/vigembus/install,absent
+POST,/api/vigembus/install,authenticated local route; token and payload checks passed; matching signed payload extracted from Host MSI; elevated execution acceptance open

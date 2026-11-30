@@ -26,3 +26,13 @@ Xbox 用例通过 Windows XInput 读取按键、两个扳机和四个轴，并�
 Windows 套件 0.2.185.40 就地升级保留 8 个配对。原配对平板在局域网打开桌面后，通过 Android uinput 生成 Xbox 输入。Windows 观察到 A 和左摇杆 +23999、B 和左摇杆 −23998、归零和设备拔除。第二次在 A 仍按下时断开串流，Windows 收回设备。两次均回到零活动串流。原配对 Windows 客户端也用已安装的 Host 二进制在隔离端口播放 HEVC HDR。
 
 平板两次成功连接分别为 5.571 和 5.366 秒。RTSP 本身为 40 和 35 毫秒。平板在 HDR 通知后重配 AV1 解码器，重配开始到首次渲染约 4.3 秒。硬件手柄验收的输入均在首帧后发出。
+
+## 共用扳机反馈报文
+
+RustAnything 5.0.2 录制固定源码中的两个构造函数、控制类型表、紧凑结构和完整字段赋值，与现有 Rust `Feedback::payload` 比较。12/12 完整明文报文一致。独立扳机震动的类型为 `0x5500`，负载 6 字节。自适应扳机的类型为 `0x5503`，负载 25 字节。矩阵覆盖设备 ID 和马达的 16 位上下界、左右扳机异值、标志组合、类型差异，以及每侧 10 个参数字节。运行时共用原有的控制帧和加密发送路径。
+
+原版 Windows Xbox 360 和 DS4 ViGEm 回调只提供双马达和 DS4 灯光。原版的自适应扳机事件来自 Linux Inputtino。本轮复跑真实 Windows 驱动，普通震动、停止和拔除通过。两类共用扳机消息的实际外设执行需要能产生这些事件的设备路径。
+
+```powershell
+python audit/gamepad/verify_triggers.py --source $sunshine --cxx $cxx --rustc $rustc --rust-anything $rustAnything --output $work
+```

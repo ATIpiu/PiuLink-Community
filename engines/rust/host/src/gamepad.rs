@@ -86,12 +86,28 @@ impl Settings {
 #[derive(Clone, Copy)]
 pub enum Feedback {
     Rumble { index: u16, motors: [u8; 2] },
+    // The shared protocol defines trigger feedback; Windows ViGEm has no producer.
+    #[allow(dead_code)]
+    RumbleTriggers {
+        index: u16,
+        left: u16,
+        right: u16,
+    },
     Light { index: u16, color: [u8; 3] },
     Motion { index: u16, kind: u8 },
+    #[allow(dead_code)]
+    AdaptiveTriggers {
+        index: u16,
+        event_flags: u8,
+        type_left: u8,
+        type_right: u8,
+        left: [u8; 10],
+        right: [u8; 10],
+    },
 }
 impl Feedback {
-    pub fn payload(self) -> (u16, [u8; 10], usize) {
-        let mut bytes = [0; 10];
+    pub fn payload(self) -> (u16, [u8; 25], usize) {
+        let mut bytes = [0; 25];
         match self {
             Self::Rumble {
                 index,
@@ -113,6 +129,28 @@ impl Feedback {
                 bytes[2..4].copy_from_slice(&100u16.to_le_bytes());
                 bytes[4] = kind;
                 (0x5501, bytes, 5)
+            }
+            Self::RumbleTriggers { index, left, right } => {
+                bytes[..2].copy_from_slice(&index.to_le_bytes());
+                bytes[2..4].copy_from_slice(&left.to_le_bytes());
+                bytes[4..6].copy_from_slice(&right.to_le_bytes());
+                (0x5500, bytes, 6)
+            }
+            Self::AdaptiveTriggers {
+                index,
+                event_flags,
+                type_left,
+                type_right,
+                left,
+                right,
+            } => {
+                bytes[0..2].copy_from_slice(&index.to_le_bytes());
+                bytes[2] = event_flags;
+                bytes[3] = type_left;
+                bytes[4] = type_right;
+                bytes[5..15].copy_from_slice(&left);
+                bytes[15..25].copy_from_slice(&right);
+                (0x5503, bytes, 25)
             }
         }
     }
@@ -384,6 +422,43 @@ impl Pad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rumble_trigger_feedback_matches_sunshine_wire_data() {
+        let (kind, bytes, len) = Feedback::RumbleTriggers {
+            index: 0x1234,
+            left: 0x5678,
+            right: 0x9abc,
+        }
+        .payload();
+        assert_eq!(kind, 0x5500);
+        assert_eq!(len, 6);
+        assert_eq!(&bytes[..len], &[0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a]);
+    }
+
+    #[test]
+    fn adaptive_trigger_feedback_matches_sunshine_wire_data() {
+        let left = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19];
+        let right = [0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29];
+        let (kind, bytes, len) = Feedback::AdaptiveTriggers {
+            index: 0x1234,
+            event_flags: 0x08,
+            type_left: 0x01,
+            type_right: 0x02,
+            left,
+            right,
+        }
+        .payload();
+        assert_eq!(kind, 0x5503);
+        assert_eq!(len, 25);
+        assert_eq!(
+            &bytes[..len],
+            &[
+                0x34, 0x12, 0x08, 0x01, 0x02, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+                0x19, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29
+            ]
+        );
+    }
 
     #[test]
     fn windows_gamepad_options_use_the_same_list_for_configuration() {

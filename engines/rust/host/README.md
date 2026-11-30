@@ -76,6 +76,8 @@ Rust 通过 Windows 枚举已连接的活动显示器，并保留旧引擎的显
 
 用 `cargo build --release --bins` 生成服务和串流进程。运行 `Stage-WindowsDevelopmentHost.ps1` 时，通过 `-RustHost` 和 `-RustService` 指定两个 EXE。构建 Windows Host WiX 项目时把这个目录传给 `PiuLinkRustEngineDirectory`，再用 `apps/windows-suite/Build-WindowsSuite.ps1` 与 Windows Client MSI 组装套件。升级前备份原用户状态并结束串流。
 
+打包 ViGEmBus 驱动安装功能时，向暂存脚本传入 `-ViGEmBusInstaller`，使用 [安装验收记录](audit/vigembus-install/README.md) 指定的签名版本。
+
 Windows 服务 `PiuLinkRustStream` 自动启动。用户登录物理控制台后，服务在该用户的会话启动串流进程。首次连接仍需通过原配对证书、桌面访问授权和显示选择。当前服务版支持 IPv4、物理屏和 H.264 SDR 桌面。
 
 ### Windows 原配对客户端重启验收（2026-11-29）

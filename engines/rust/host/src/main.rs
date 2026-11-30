@@ -83,6 +83,7 @@ mod video_cipher;
 mod video_header;
 #[path = "../../integration/wire/video_sender.rs"]
 mod video_sender;
+mod vigembus_install;
 mod vigembus_status;
 #[path = "../../integration/sunshine/wasapi.rs"]
 mod wasapi;

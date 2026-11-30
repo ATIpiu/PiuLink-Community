@@ -13,7 +13,7 @@
 | 固定主仓库文件、依赖引用及补丁新增文件 | 533 | 逐路径见 [source-files.csv](source-files.csv)。子模块引用不展开计入此数。 |
 | 共用和 Windows C/C++ 源码、头文件和工具 | 100 个文件 | 解析到 1,250 个函数定义，位置见 [native-functions.csv](native-functions.csv)。宏展开、声明、条件编译分支及依赖内部代码仍需人工核对。 |
 | Windows HLSL 着色器 | 34 个文件 | 与上述 100 个文件合计 39,050 个物理行，含空行和注释。着色器行为需单独验证。 |
-| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 18 个有通过记录，6 个有入口但完整验收仍待补齐，ViGEmBus 安装仍缺处理器。[改密](admin-password/README.md)、[PIN](admin-pin/README.md) 和 [显示状态重置](reset-display-persistence/README.md) 记录了对应的 Windows 隔离测试。 |
+| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 18 个有通过记录，7 个已实现且仍有验收项。[ViGEmBus 安装](vigembus-install/README.md) 已通过隔离 HTTPS 和 MSI 文件核对，真实提权安装待验收。[改密](admin-password/README.md)、[PIN](admin-pin/README.md) 和 [显示状态重置](reset-display-persistence/README.md) 记录了对应的 Windows 隔离测试。 |
 
 核心传输文件 `src/stream.cpp` 的 38 个函数均已逐条定位到当前 Rust 调用路径和测试证据。[逐函数核验](stream-functions.md) 记录了已核验行为、部分覆盖和已确认的差异。原版发包分块、节奏及视频控制的 162 个 RustAnything 录制样例已在当前分支复跑。
 

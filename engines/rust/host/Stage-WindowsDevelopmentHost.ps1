@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$RustHost,
     [string]$RustService,
     [string]$RustDesktopCapture,
+    [string]$ViGEmBusInstaller,
     [Parameter(Mandatory)][string]$Ffmpeg,
     [Parameter(Mandatory)][string]$Dumpbin,
     [Parameter(Mandatory)][string]$Destination
@@ -11,6 +12,18 @@ $ErrorActionPreference = 'Stop'
 $codecSource = Split-Path (Resolve-Path -LiteralPath $Ffmpeg)
 $dump = (Resolve-Path -LiteralPath $Dumpbin).Path
 if (Test-Path -LiteralPath $Destination) { throw 'Select a new staging directory.' }
+if ($ViGEmBusInstaller) {
+    $installer = (Resolve-Path -LiteralPath $ViGEmBusInstaller).Path
+    $expected = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'vigembus-installer.sha256') -Raw).Trim()
+    if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $expected) {
+        throw 'ViGEmBus installer SHA-256 does not match the pinned release.'
+    }
+    if ((Get-AuthenticodeSignature -LiteralPath $installer).Status -ne 'Valid') {
+        throw 'ViGEmBus installer Authenticode signature could not be verified.'
+    }
+    $scripts = New-Item -ItemType Directory -Path (Join-Path $Destination 'scripts')
+    Copy-Item -LiteralPath $installer -Destination (Join-Path $scripts.FullName 'vigembus_installer.exe')
+}
 $codecDir = New-Item -ItemType Directory -Path (Join-Path $Destination 'codecs')
 Copy-Item -LiteralPath $RustHost -Destination (Join-Path $Destination 'piulink-stream-host.exe')
 if (!$RustDesktopCapture) { $RustDesktopCapture = Join-Path (Split-Path (Resolve-Path $RustHost)) 'piulink-dxgi-sdr.exe' }
