@@ -360,6 +360,16 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "检查更新优先使用官网",
+    tag: "windows-0.2.199",
+    date: "2026-11-30",
+    changes: [
+      "客户端从 PiuLink 官网获取版本清单和下载链接。安装包和增量索引由外部 CDN 提供，GitHub 作为备用。",
+      "Windows Host 修复同一捕获目标重复请求时的租约重写，并限制扩展屏会话捕获的启用条件。",
+      "已安装旧版且无法访问 GitHub 时，可用本页的 CDN 链接下载新版。",
+    ],
+  },
+  {
     title: "上传日志时可描述问题",
     tag: "windows-0.2.198",
     date: "2026-11-30",
