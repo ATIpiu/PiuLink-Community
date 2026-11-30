@@ -42,50 +42,54 @@ struct DesktopRoute {
 }
 
 struct SharedDesktop {
-    route: DesktopRoute,
     access: Mutex<DesktopAccess>,
     feeds: Arc<crate::shared_capture::CaptureFeeds>,
     _mode: Option<crate::display::ModeLease>,
 }
 
 struct DesktopAccess {
+    route: DesktopRoute,
     users: usize,
-    capture_changed: bool,
+    switching: bool,
 }
 
 pub(crate) struct DesktopLease(Arc<SharedDesktop>);
 
+// A worker finishing after disconnect must not keep the display mode leased.
+pub(crate) struct DesktopCaptureChange(Weak<SharedDesktop>);
+
 impl DesktopLease {
     fn new(route: DesktopRoute, mode: Option<crate::display::ModeLease>) -> Self {
         Self(Arc::new(SharedDesktop {
-            route,
             access: Mutex::new(DesktopAccess {
+                route,
                 users: 1,
-                capture_changed: false,
+                switching: false,
             }),
             feeds: Arc::default(),
             _mode: mode,
         }))
     }
 
-    fn share(group: Arc<SharedDesktop>) -> Option<Self> {
-        {
+    fn share(group: Arc<SharedDesktop>) -> Option<(Self, DesktopRoute)> {
+        let route = {
             let mut access = group.access.lock().unwrap();
-            if access.capture_changed || access.users == 0 {
+            if access.switching || access.users == 0 {
                 return None;
             }
             access.users = access.users.checked_add(1)?;
-        }
-        Some(Self(group))
+            access.route.clone()
+        };
+        Some((Self(group), route))
     }
 
-    pub(crate) fn allow_capture_change(&self) -> bool {
+    pub(crate) fn begin_capture_change(&self) -> Option<DesktopCaptureChange> {
         let mut access = self.0.access.lock().unwrap();
-        if access.users != 1 {
-            return false;
+        if access.users != 1 || access.switching {
+            return None;
         }
-        access.capture_changed = true;
-        true
+        access.switching = true;
+        Some(DesktopCaptureChange(Arc::downgrade(&self.0)))
     }
 
     pub(crate) fn feeds(&self) -> &Arc<crate::shared_capture::CaptureFeeds> {
@@ -98,6 +102,23 @@ impl Drop for DesktopLease {
         self.0.access.lock().unwrap().users -= 1;
     }
 }
+
+impl DesktopCaptureChange {
+    pub(crate) fn switched(self, output: String) {
+        if let Some(group) = self.0.upgrade() {
+            group.access.lock().unwrap().route.output = Some(output);
+        }
+    }
+}
+
+impl Drop for DesktopCaptureChange {
+    fn drop(&mut self) {
+        if let Some(group) = self.0.upgrade() {
+            group.access.lock().unwrap().switching = false;
+        }
+    }
+}
+
 pub struct Sessions {
     registry: Arc<Mutex<Registry>>,
     diagnostics: Arc<Diagnostics>,
@@ -359,7 +380,10 @@ impl Sessions {
             let Some(group) = current.desktop.as_ref().and_then(Weak::upgrade) else {
                 return Ok(None);
             };
-            (current.app_id, Some(group))
+            let Some(joined) = DesktopLease::share(group) else {
+                return Ok(None);
+            };
+            (current.app_id, Some(joined))
         } else {
             match (launch, &retained) {
                 (Some(app), None) => (app.id, None),
@@ -369,10 +393,10 @@ impl Sessions {
         };
         let continuous = continuous_audio(q.get("continuousaudio").map(String::as_str))?;
         let requested_mode = q.get("mode").cloned();
-        let route = if let Some(group) = &shared_desktop {
+        let (joining, route) = if let Some((lease, route)) = shared_desktop {
             // An additional receiver negotiates its own encoder mode but does
             // not change the Windows display or audio already in use.
-            group.route.clone()
+            (Some(lease), route)
         } else {
             let local_playback = playback_mode(
                 q.get("localaudioplaymode").map(String::as_str),
@@ -390,7 +414,7 @@ impl Sessions {
                     }
                 }
             });
-            DesktopRoute { output, mode, local_playback }
+            (None, DesktopRoute { output, mode, local_playback })
         };
         let local_playback = route.local_playback;
         use sha2::{Digest, Sha256};
@@ -435,10 +459,7 @@ impl Sessions {
         let worker_done = done.clone();
         let mut new_app = None;
         let mut ready = None;
-        transport.desktop = Some(if let Some(group) = shared_desktop {
-            let Some(lease) = DesktopLease::share(group) else {
-                return Ok(None);
-            };
+        transport.desktop = Some(if let Some(lease) = joining {
             lease
         } else {
             let mode_lease = route.mode.and_then(|change| {
@@ -1113,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_desktop_keeps_capture_stable_until_the_last_viewer() {
+    fn desktop_admission_pins_one_output_and_resumes_after_failed_or_successful_switch() {
         let route = DesktopRoute {
             output: Some("first monitor".into()),
             mode: None,
@@ -1121,12 +1142,27 @@ mod tests {
         };
         let first = DesktopLease::new(route, None);
         let group = &first.0;
-        let second = DesktopLease::share(group.clone()).unwrap();
-        assert!(!first.allow_capture_change());
-        assert!(!second.allow_capture_change());
-        drop(second);
-        assert!(first.allow_capture_change());
+        let change = first.begin_capture_change().unwrap();
+        assert!(first.begin_capture_change().is_none());
         assert!(DesktopLease::share(group.clone()).is_none());
+        drop(change);
+        let (second, unchanged) = DesktopLease::share(group.clone()).unwrap();
+        assert_eq!(unchanged.output.as_deref(), Some("first monitor"));
+        assert!(first.begin_capture_change().is_none());
+        assert!(second.begin_capture_change().is_none());
+        drop(second);
+        let change = first.begin_capture_change().unwrap();
+        assert!(DesktopLease::share(group.clone()).is_none());
+        change.switched("second monitor".into());
+        let (_, current) = DesktopLease::share(group.clone()).unwrap();
+        assert_eq!(current.output.as_deref(), Some("second monitor"));
+        assert!(current.mode.is_none());
+        assert!(!current.local_playback);
+        let change = first.begin_capture_change().unwrap();
+        let group = Arc::downgrade(group);
+        drop(first);
+        assert!(group.upgrade().is_none());
+        change.switched("third monitor".into());
     }
 
     #[test]

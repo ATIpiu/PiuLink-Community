@@ -1205,15 +1205,18 @@ pub fn stream(
             // A prepared route has its own authorized display control.
             input.take_display_shortcut();
         } else if first_sent && display_switch.as_ref().is_none_or(|job| job.is_finished()) {
-            if let Some(index) = input.take_display_shortcut()
-                .filter(|_| desktop.is_none_or(crate::session::DesktopLease::allow_capture_change))
-            {
+            if let Some((index, change)) = input.take_display_shortcut().and_then(|index| {
+                desktop?.begin_capture_change().map(|change| (index, change))
+            }) {
                 let live = live.clone();
                 let worker = thread::Builder::new()
                     .name("display-shortcut".into())
                     .spawn(move || {
-                        let result = crate::display::shortcut_output(index)
-                            .and_then(|output| live.select(&output));
+                        let result = crate::display::shortcut_output(index).and_then(|output| {
+                            live.select(&output)?;
+                            change.switched(output);
+                            Ok(())
+                        });
                         match result {
                             Ok(()) => eprintln!("Display shortcut applied: {index}"),
                             Err(error) => eprintln!("Display shortcut could not switch: {error:#}"),
