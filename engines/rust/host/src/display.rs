@@ -23,6 +23,34 @@ pub fn capture_output(index: u32) -> anyhow::Result<windows::Win32::Graphics::Dx
     Ok(unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)? })
 }
 
+pub fn shortcut_output(index: usize) -> anyhow::Result<String> {
+    use anyhow::Context;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ERROR_NOT_FOUND};
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+    let adapter = unsafe { factory.EnumAdapters1(0) }?;
+    let displays = active_displays();
+    let mut eligible = Vec::new();
+    for number in 0.. {
+        let output = match unsafe { adapter.EnumOutputs(number) } {
+            Ok(output) => output,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) => return Err(error.into()),
+        };
+        let desc = unsafe { output.GetDesc() }?;
+        if desc.AttachedToDesktop.as_bool() {
+            let name = text(&desc.DeviceName);
+            if let Some(id) = displays.iter().find_map(|display| {
+                display["display_name"].as_str()
+                    .filter(|device| device.eq_ignore_ascii_case(&name))?;
+                display["device_id"].as_str()
+            }) {
+                eligible.push(id);
+            }
+        }
+    }
+    eligible.get(index).or_else(|| eligible.last()).map(|id| (*id).to_owned())
+        .context("no active output eligible for the display shortcut")
+}
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }

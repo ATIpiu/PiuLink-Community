@@ -20,7 +20,10 @@ work = Path(tempfile.mkdtemp(prefix="wgc-", dir=args.output)).resolve()
 header = (platform / "display.h").read_text(encoding="utf8")
 start = header.index("  class wgc_capture_t {")
 end = header.index("\n  };", start) + len("\n  };")
-(work / "original-class.inc").write_text(header[start:end], encoding="utf8")
+test_class = header[start:end].replace("  public:", """  public:
+    bool cursor_visible() const { return capture_session.IsCursorCaptureEnabled(); }
+""", 1)
+(work / "original-class.inc").write_text(test_class, encoding="utf8")
 source = (platform / "display_wgc.cpp").read_text(encoding="utf8")
 start = source.index("namespace platf {")
 end = source.index("  int display_wgc_ram_t::init(")
@@ -40,7 +43,7 @@ rows = [
     {"name": f"{index}-{depth}-{scenario}", "args": [str(index), depth, scenario]}
     for index in args.outputs
     for depth in ("sdr", "hdr")
-    for scenario in ("normal", "invalid", "recover")
+    for scenario in ("normal", "invalid", "recover", "cursor")
 ]
 for row in rows:
     _, depth, scenario = row["args"]
@@ -51,6 +54,9 @@ for row in rows:
         assert not lines, row["name"]
     else:
         format_code = 10 if depth == "hdr" else 87
+        if scenario == "cursor":
+            assert lines[:3] == ["cursor=0", "cursor=0", "cursor=1"], row["name"]
+            del lines[:3]
         assert len(lines) == 1 and re.fullmatch(rf"[1-9]\d*x[1-9]\d* format={format_code}", lines[0]), row["name"]
 (work / "inputs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
 tool = args.rust_anything.resolve()

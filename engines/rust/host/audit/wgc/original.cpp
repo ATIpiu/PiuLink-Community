@@ -61,7 +61,7 @@ int main(int argc, char **argv) {
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
     display.device.put(), nullptr, nullptr));
   video::config_t mode {argv[2] == "hdr"sv};
-  if (argv[3] != "normal"sv) {
+  if (argv[3] == "invalid"sv || argv[3] == "recover"sv) {
     auto interop = winrt::get_activation_factory<winrt::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     winrt::GraphicsCaptureItem absent {nullptr};
     HRESULT result = interop->CreateForMonitor(
@@ -73,6 +73,12 @@ int main(int argc, char **argv) {
   }
   platf::dxgi::wgc_capture_t capture;
   if (capture.init(&display, mode)) return 3;
+  if (argv[3] == "cursor"sv) {
+    for (bool visible : {false, false, true}) {
+      if (capture.set_cursor_visible(visible)) return 6;
+      std::cout << "cursor=" << capture.cursor_visible() << '\n';
+    }
+  }
   winrt::com_ptr<ID3D11Texture2D> texture;
   uint64_t out_time;
   if (capture.next_frame(2000ms, texture.put(), out_time) != platf::capture_e::ok) return 4;

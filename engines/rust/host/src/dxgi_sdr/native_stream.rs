@@ -179,9 +179,12 @@ pub fn stream(args: &[String]) -> Result<()> {
     let desc = unsafe { output.GetDesc()? };
     ensure!(desc.Monitor.0 as usize == monitor, "capture output changed");
     let inverse_rotation = (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32;
+    let cursor_visible = super::capture::initial_cursor_visibility();
     let (mut desktop, white, rotation) = match source.as_str() {
         "wgc" | "wgc-pq" => (
-            Source::Graphics(wgc::Capture::open(&adapter, desc.Monitor, pq)?),
+            Source::Graphics(wgc::Capture::open(
+                &adapter, desc.Monitor, pq, cursor_visible,
+            )?),
             1.0,
             0,
         ),
@@ -202,6 +205,9 @@ pub fn stream(args: &[String]) -> Result<()> {
         ),
         _ => anyhow::bail!("unsupported native capture method"),
     };
+    if matches!(desktop, Source::Duplication(_)) {
+        desktop.set_cursor_visible(cursor_visible);
+    }
     let first_frame = desktop
         .next_before(Instant::now() + Duration::from_secs(2))?
         .context("capture did not deliver the initial desktop frame")?;
@@ -270,7 +276,9 @@ pub fn stream(args: &[String]) -> Result<()> {
         let mut idr = frame == 1;
         let mut recovered = false;
         for cmd in commands.try_iter() {
-            if cmd == "idr" {
+            if let Some(visible) = super::capture::cursor_command(&cmd) {
+                desktop.set_cursor_visible(visible);
+            } else if cmd == "idr" {
                 idr = true;
             } else if let Some(range) = cmd.strip_prefix("invalidate ") {
                 let parsed = range

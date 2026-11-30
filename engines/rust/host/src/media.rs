@@ -26,6 +26,8 @@ mod live_capture;
 mod rate_control;
 pub(crate) use live_capture::{Change, LiveCapture};
 
+static CURSOR_VISIBLE: AtomicBool = AtomicBool::new(true);
+
 #[derive(Clone, Copy)]
 pub struct Mode {
     control_v13: bool,
@@ -223,6 +225,7 @@ impl DesktopSource {
         mode: Mode,
         executable: &std::path::Path,
         metadata: &crate::colorspace::CodecColor,
+        cursor_visible: bool,
     ) -> Result<DesktopWorker> {
         use std::os::windows::process::CommandExt;
         let mut helper = Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"));
@@ -269,7 +272,8 @@ impl DesktopSource {
         let mut worker = DesktopWorker(
             helper
                 .creation_flags(0x08000000)
-                .stdin(Stdio::null())
+                .env("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" })
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
                 .context("starting Rust desktop capture")?,
@@ -321,7 +325,8 @@ struct Capture {
     child: Child,
     last_sent: Option<crate::video_control::SentPictures>,
     rate_request: Option<(RateRequest, Instant, mpsc::Sender<Result<bool>>)>,
-    _desktop: Option<DesktopWorker>,
+    desktop: Option<DesktopWorker>,
+    cursor_visible: bool,
     source: DesktopSource,
     hdr: Option<[u16; 13]>,
     first: Option<EncodedFrame>,
@@ -335,6 +340,23 @@ impl Drop for Capture {
     }
 }
 impl Capture {
+    fn sync_cursor(&mut self) {
+        let visible = CURSOR_VISIBLE.load(Ordering::Relaxed);
+        if visible == self.cursor_visible {
+            return;
+        }
+        let stdin = match &mut self.desktop {
+            Some(raw) => &mut raw.0.stdin,
+            None => &mut self.child.stdin,
+        };
+        if let Some(pipe) = stdin {
+            if let Err(error) = writeln!(pipe, "cursor {}", u8::from(visible)) {
+                eprintln!("Capture cursor update failed: {error}");
+            }
+        }
+        self.cursor_visible = visible;
+    }
+
     fn sent(&mut self, frame: &EncodedFrame, next_wire: u32) {
         self.last_sent = frame.native_index.map(|index| {
             crate::video_control::SentPictures::record(self.last_sent, next_wire - 1, index)
@@ -564,6 +586,7 @@ impl Capture {
         executable: &std::path::Path,
         source: &DesktopSource,
     ) -> Result<Self> {
+        let cursor_visible = CURSOR_VISIBLE.load(Ordering::Relaxed);
         if let DesktopSource::Native {
             method,
             index,
@@ -591,7 +614,8 @@ impl Capture {
                     &m.bitrate_kbps.to_string(),
                     &m.reference_limit.to_string(),
                 ])
-                .stdin(Stdio::piped());
+                .stdin(Stdio::piped())
+                .env("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" });
             if m.main10 {
                 command.arg("--main10");
             }
@@ -613,7 +637,7 @@ impl Capture {
             } else {
                 command.env_remove(SPLIT_ENV);
             }
-            return Self::launch(command, m, source, None);
+            return Self::launch(command, m, source, None, cursor_visible);
         }
         let pq = matches!(source, DesktopSource::GraphicsCapture { pq: true, .. }
                             | DesktopSource::Duplication { pq: true, .. });
@@ -627,7 +651,7 @@ impl Capture {
         };
         let mut command = Command::new(executable);
         command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        let desktop = source.input(&mut command, m, executable, &metadata)?;
+        let desktop = source.input(&mut command, m, executable, &metadata, cursor_visible)?;
         command.args([
             "-an",
             "-fps_mode",
@@ -680,13 +704,14 @@ impl Capture {
             "data",
             "pipe:1",
         ]);
-        Self::launch(command, m, source, Some(desktop))
+        Self::launch(command, m, source, Some(desktop), cursor_visible)
     }
     fn launch(
         mut command: Command,
         m: Mode,
         source: &DesktopSource,
         desktop: Option<DesktopWorker>,
+        cursor_visible: bool,
     ) -> Result<Self> {
         command.stderr(Stdio::piped()).stdout(Stdio::piped());
         #[cfg(windows)]
@@ -724,7 +749,8 @@ impl Capture {
             child,
             last_sent: None,
             rate_request: None,
-            _desktop: desktop,
+            desktop,
+            cursor_visible,
             source: source.to_owned(),
             hdr: None,
             frames,
@@ -1017,6 +1043,7 @@ pub fn stream(
     output: Option<&str>,
     capture_method: Option<&str>,
     input_settings: crate::input::Settings,
+    prepared_display: bool,
     live: Arc<LiveCapture>,
     changes: mpsc::Receiver<Change>,
     stop: &AtomicBool,
@@ -1037,6 +1064,7 @@ pub fn stream(
     let mut sound = None;
     let mut peer_id = None;
     let mut input = crate::input::SessionInput::new(input_settings);
+    let mut display_switch: Option<thread::JoinHandle<()>> = None;
     let mut refresh = Refresh::default();
     let mut rates = rate_control::RateControl::default();
     let mut dest = None;
@@ -1095,6 +1123,32 @@ pub fn stream(
             }
         }
         input.flush_input()?;
+        if input.take_cursor_toggle() {
+            let visible = !CURSOR_VISIBLE.fetch_xor(true, Ordering::Relaxed);
+            eprintln!("Stream cursor visible: {visible}");
+        }
+        if prepared_display {
+            // A prepared route has its own authorized display control.
+            input.take_display_shortcut();
+        } else if first_sent && display_switch.as_ref().is_none_or(|job| job.is_finished()) {
+            if let Some(index) = input.take_display_shortcut() {
+                let live = live.clone();
+                let worker = thread::Builder::new()
+                    .name("display-shortcut".into())
+                    .spawn(move || {
+                        let result = crate::display::shortcut_output(index)
+                            .and_then(|output| live.select(&output));
+                        match result {
+                            Ok(()) => eprintln!("Display shortcut applied: {index}"),
+                            Err(error) => eprintln!("Display shortcut could not switch: {error:#}"),
+                        }
+                    });
+                match worker {
+                    Ok(job) => display_switch = Some(job),
+                    Err(error) => eprintln!("Display shortcut worker could not start: {error}"),
+                }
+            }
+        }
         input.poll_keyboard()?;
         input.poll_pointers();
         if let Some(id) = peer_id.filter(|_| first_sent) {
@@ -1202,6 +1256,7 @@ pub fn stream(
                 refresh.request(mode, capture);
             }
             refresh.poll(capture);
+            capture.sync_cursor();
             refresh.apply_range(mode, capture);
             match capture
                 .first

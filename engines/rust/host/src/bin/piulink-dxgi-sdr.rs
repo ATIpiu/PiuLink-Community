@@ -1,5 +1,8 @@
 use anyhow::{ensure, Context, Result};
-use std::io::{self, Write};
+use std::{
+    io::{self, BufRead, Write},
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
+};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::{
     Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
@@ -68,7 +71,7 @@ fn run() -> Result<()> {
                 width.parse()?,
                 height.parse()?,
             )?;
-            return stream_gdi(&mut desktop, frame_period(rate)?);
+            return stream_gdi(&mut desktop, frame_period(rate)?, raw_cursor_control());
         }
     }
     let chroma444 = args.last().is_some_and(|arg| arg == "--444");
@@ -120,10 +123,14 @@ fn run() -> Result<()> {
     } else {
         (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32
     };
+    let desired_cursor = raw_cursor_control();
+    let mut current_cursor = desired_cursor.load(Ordering::Relaxed);
     let mut desktop = if wgc {
-        capture::Source::Graphics(wgc::Capture::open(&adapter, desc.Monitor, pq)?)
+        capture::Source::Graphics(wgc::Capture::open(&adapter, desc.Monitor, pq, current_cursor)?)
     } else {
-        capture::Source::Duplication(capture::Desktop::open(&adapter, &output, scrgb, pq)?)
+        let mut source = capture::Source::Duplication(capture::Desktop::open(&adapter, &output, scrgb, pq)?);
+        source.set_cursor_visible(current_cursor);
+        source
     };
     let first_frame = desktop
         .next_before(Instant::now() + Duration::from_secs(2))?
@@ -141,6 +148,11 @@ fn run() -> Result<()> {
         converter.read(&mut out)?;
         out.flush()?;
         due += period;
+        let desired = desired_cursor.load(Ordering::Relaxed);
+        if desired != current_cursor {
+            desktop.set_cursor_visible(desired);
+            current_cursor = desired;
+        }
         if let Some(frame) = desktop.next_for_encode(due, &timer)? {
             let (texture, slice) = frame.texture()?;
             converter.render(&texture, slice)?;
@@ -163,11 +175,24 @@ fn frame_period(rate: &str) -> Result<Duration> {
     Ok(Duration::from_nanos(1_000_000_000 * d / n))
 }
 
-fn stream_gdi(desktop: &mut gdi::Desktop, period: Duration) -> Result<()> {
+fn raw_cursor_control() -> Arc<AtomicBool> {
+    let visible = Arc::new(AtomicBool::new(capture::initial_cursor_visibility()));
+    let desired = visible.clone();
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            if let Some(value) = capture::cursor_command(&line) {
+                desired.store(value, Ordering::Relaxed);
+            }
+        }
+    });
+    visible
+}
+
+fn stream_gdi(desktop: &mut gdi::Desktop, period: Duration, cursor: Arc<AtomicBool>) -> Result<()> {
     let mut out = std::io::stdout().lock();
     let mut due = Instant::now();
     loop {
-        out.write_all(desktop.frame()?)?;
+        out.write_all(desktop.frame(cursor.load(Ordering::Relaxed))?)?;
         out.flush()?;
         due += period;
         let now = Instant::now();

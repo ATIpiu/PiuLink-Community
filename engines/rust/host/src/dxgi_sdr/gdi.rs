@@ -76,7 +76,7 @@ impl Desktop {
         Ok(desktop)
     }
 
-    pub fn frame(&mut self) -> Result<&[u8]> {
+    pub fn frame(&mut self, cursor_visible: bool) -> Result<&[u8]> {
         let rect = monitor_rect(self.monitor)?;
         ensure!(rect == self.bounds, "GDI capture output changed");
         unsafe {
@@ -92,7 +92,9 @@ impl Desktop {
                 ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
             )
             .context("copying GDI desktop pixels")?;
-            self.draw_cursor();
+            if cursor_visible {
+                self.draw_cursor();
+            }
             ensure!(GdiFlush().as_bool(), "flushing GDI capture");
             Ok(std::slice::from_raw_parts(self.bytes.as_ptr(), self.len))
         }

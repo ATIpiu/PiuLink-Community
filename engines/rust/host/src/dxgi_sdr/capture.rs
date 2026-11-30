@@ -19,6 +19,18 @@ use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
+pub(super) fn initial_cursor_visibility() -> bool {
+    std::env::var("PIULINK_CAPTURE_CURSOR").as_deref() != Ok("0")
+}
+
+pub(super) fn cursor_command(line: &str) -> Option<bool> {
+    match line {
+        "cursor 0" => Some(false),
+        "cursor 1" => Some(true),
+        _ => None,
+    }
+}
+
 pub(super) struct DpiContext(DPI_AWARENESS_CONTEXT);
 
 impl DpiContext {
@@ -58,6 +70,8 @@ pub struct Desktop {
     hdr: bool,
     desktop: Option<ID3D11Texture2D>,
     cursor: Option<Cursor>,
+    cursor_visible: bool,
+    cursor_changed: bool,
     position: Option<[i32; 2]>,
     protected_notice: Option<Instant>,
 }
@@ -135,6 +149,8 @@ impl Desktop {
             hdr,
             desktop: None,
             cursor: None,
+            cursor_visible: true,
+            cursor_changed: false,
             position: None,
             protected_notice: None,
         })
@@ -145,6 +161,11 @@ impl Desktop {
     pub fn next_before(&mut self, deadline: Instant) -> Result<Option<ID3D11Texture2D>> {
         loop {
             self.release()?;
+            if std::mem::take(&mut self.cursor_changed) {
+                if let Some(surface) = self.render_cached()? {
+                    return Ok(Some(surface));
+                }
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout = remaining.as_millis().min(u32::MAX as u128) as u32;
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -211,19 +232,8 @@ impl Desktop {
                 };
                 unsafe { self.context.CopyResource(cached, &texture) };
             }
-            if let Some(desktop) = &self.desktop {
-                if presented || pointer_moved || info.PointerShapeBufferSize != 0 {
-                    let surface = match (self.position, &mut self.cursor) {
-                        (Some(position), Some(cursor)) => cursor.composite(
-                            &self.device,
-                            &self.context,
-                            desktop,
-                            position,
-                            self.size,
-                            self.format,
-                        )?,
-                        _ => desktop.clone(),
-                    };
+            if presented || pointer_moved || info.PointerShapeBufferSize != 0 {
+                if let Some(surface) = self.render_cached()? {
                     return Ok(Some(surface));
                 }
             }
@@ -231,6 +241,19 @@ impl Desktop {
                 return Ok(None);
             }
         }
+    }
+
+    fn render_cached(&mut self) -> Result<Option<ID3D11Texture2D>> {
+        let Some(desktop) = &self.desktop else {
+            return Ok(None);
+        };
+        let surface = match (self.cursor_visible, self.position, &mut self.cursor) {
+            (true, Some(position), Some(cursor)) => cursor.composite(
+                &self.device, &self.context, desktop, position, self.size, self.format,
+            )?,
+            _ => desktop.clone(),
+        };
+        Ok(Some(surface))
     }
 
     fn pointer_shape(&self, bytes: u32) -> Result<Shape> {
@@ -276,6 +299,20 @@ pub(super) enum Source {
 }
 
 impl Source {
+    pub(super) fn set_cursor_visible(&mut self, visible: bool) {
+        match self {
+            Self::Graphics(capture) => {
+                if let Err(error) = capture.set_cursor_visible(visible) {
+                    eprintln!("WGC cursor visibility unavailable: {error}");
+                }
+            }
+            Self::Duplication(capture) => {
+                capture.cursor_changed |= capture.cursor_visible != visible;
+                capture.cursor_visible = visible;
+            }
+        }
+    }
+
     pub(super) fn next_for_encode(&mut self, deadline: Instant, timer: &Timer) -> Result<Option<DesktopFrame>> {
         let deadline = if matches!(self, Self::Duplication(_)) {
             // DXGI's blocking millisecond wait can overrun an entire frame

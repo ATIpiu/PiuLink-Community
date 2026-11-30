@@ -22,3 +22,11 @@ The previously paired Windows receiver played HEVC Main 10 in an isolated sessio
 Suite 0.2.185.41 upgraded the local Host to 0.2.218 and preserved all eight pairings and the Host identity. The Rust service was running, with Sunshine uninstalled. The M367FC tablet's previously paired LAN card rendered 3840×2160 AV1 HDR on all five attempts. From tap to first rendered frame the times were 1.332, 1.217, 1.153, 1.137, and 1.222 seconds. The Android compositor reported BT.2020 PQ in all five trials. The existing client reconfigured its decoder, then displayed a first frame in 96–137 ms.
 
 During a 60-second moving-photo workload at a negotiated 4K60 HDR, the tablet display averaged 58.37 presentations per second with a 25.01 ms P95 interval. A separate 12-second trace retained a 3.69-second buffer-history window for the video surface, with 212 unique buffers at 57.16 per second and a 25.06 ms P95 interval. Both sessions returned to idle after disconnect.
+
+## Cursor visibility
+
+The Rust worker applies the Host's current cursor setting before starting WGC and updates live sessions through the Windows cursor-capture property. The native NVENC and raw capture worker paths both carry the setting. Desktop Duplication regenerates the cached image when the cursor visibility changes, and GDI draws its cursor only while enabled. [Windows Graphics Capture cursor property](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)
+
+RustAnything replay passed all 16 Windows SDK cases. Four new cases on two outputs at SDR and HDR read back hidden, hidden and visible from both the original Sunshine setter and the Rust setter.
+
+On the Windows desktop, each raw worker started with the cursor hidden. With the mouse held still over a uniform chart, WGC changed 173 cursor pixels, Desktop Duplication changed 70 and GDI changed 243. Hiding the cursor again returned every sampled pixel to its initial value. The numbers refer to each worker's sampled output and frame size. The Windows receiver session independently confirmed delivery of both toggle commands and a primary-to-secondary-to-primary monitor switch. [Host shortcuts](../input-policy/README.md#windows-切屏和光标快捷键)

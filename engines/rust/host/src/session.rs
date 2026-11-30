@@ -122,6 +122,7 @@ impl Sessions {
         output: Option<String>,
         video: &crate::engine_config::VideoSettings,
         encoder: Selection,
+        prepared_display: bool,
     ) -> Result<Option<Launch>> {
         let capture = video.capture.as_deref();
         ensure!(
@@ -171,6 +172,7 @@ impl Sessions {
         let port = listener.local_addr()?.port();
         let mut transport = Transport::new(local, Some(self.base), encoder)?;
         transport.output = output;
+        transport.prepared_display = prepared_display;
         transport.capture = capture.map(str::to_owned);
         transport.encoder_options = video.encoder_options;
         transport.input = self.input;
@@ -426,6 +428,7 @@ struct Transport {
     surround: Option<crate::stream_budget::AudioLayout>,
     requested_mode: Option<String>,
     output: Option<String>,
+    prepared_display: bool,
     audio: UdpSocket,
     video: UdpSocket,
     control: UdpSocket,
@@ -450,6 +453,7 @@ impl Transport {
             requested_mode: None,
             surround: None,
             output: None,
+            prepared_display: false,
             audio: bind(11)?,
             video: bind(9)?,
             control: bind(10)?,
@@ -617,6 +621,7 @@ impl Transport {
                     self.output.as_deref(),
                     self.capture.as_deref(),
                     self.input,
+                    self.prepared_display,
                     self.live,
                     self.changes,
                     stop,

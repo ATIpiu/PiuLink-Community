@@ -22,15 +22,21 @@ fn main() -> Result<()> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
     let adapter = unsafe { factory.EnumAdapters1(0)? };
     let output = unsafe { adapter.EnumOutputs(index.parse()?)?.GetDesc()? };
-    if scenario != "normal" {
-        let failed = wgc::Capture::open(&adapter, HMONITOR(-1isize as _), depth == "hdr").is_err();
+    if matches!(scenario.as_str(), "invalid" | "recover") {
+        let failed = wgc::Capture::open(&adapter, HMONITOR(-1isize as _), depth == "hdr", true).is_err();
         println!("{}", if failed { "rejected" } else { "accepted" });
         anyhow::ensure!(failed, "WGC accepted the invalid monitor handle");
         if scenario == "invalid" {
             return Ok(());
         }
     }
-    let capture = wgc::Capture::open(&adapter, output.Monitor, depth == "hdr")?;
+    let capture = wgc::Capture::open(&adapter, output.Monitor, depth == "hdr", true)?;
+    if scenario == "cursor" {
+        for visible in [false, false, true] {
+            capture.set_cursor_visible(visible)?;
+            println!("cursor={}", u8::from(capture.cursor_visible()?));
+        }
+    }
     let frame = capture
         .next_before(Instant::now() + Duration::from_secs(2))?
         .context("missing WGC frame")?;

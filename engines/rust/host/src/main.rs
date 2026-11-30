@@ -242,13 +242,16 @@ impl Host {
             "/launch" | "/resume" => {
                 let client = owner.context("unpaired launch")?;
                 let resume = path == "/resume";
+                let prepared_display = self.gate.is_some();
                 let start = |output: Option<String>| {
                     ensure!(self.identity.authorized(client)?, "pairing revoked");
                     let settings = &self.catalog.video;
                     let encoder = codec::select(settings).context("no working Windows video encoder")?;
                     let output = output.or_else(|| settings.output.as_deref().and_then(display::configured_output));
                     if resume {
-                        return self.sessions.launch(client, None, &q, peer, local, output, settings, encoder);
+                        return self.sessions.launch(
+                            client, None, &q, peer, local, output, settings, encoder, prepared_display,
+                        );
                     }
                     let id = q
                         .get("appid")
@@ -268,7 +271,9 @@ impl Host {
                                 .flatten()
                         })
                         .context("unknown application")?;
-                    self.sessions.launch(client, Some(app), &q, peer, local, output, settings, encoder)
+                    self.sessions.launch(
+                        client, Some(app), &q, peer, local, output, settings, encoder, prepared_display,
+                    )
                 };
                 let result = match &self.gate {
                     Some(gate) => {

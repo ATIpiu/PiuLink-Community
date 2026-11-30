@@ -41,6 +41,8 @@ pub struct SessionInput {
     pending: VecDeque<Vec<u8>>,
     policy: policy::Policy,
     keys: key_state::Keyboard,
+    display_shortcut: Option<usize>,
+    cursor_toggled: bool,
     buttons: BTreeSet<u8>,
     target: Option<PointerTarget>,
     absolute: Option<([i32; 2], [i32; 2])>,
@@ -281,6 +283,14 @@ fn next_input(queue: &mut VecDeque<Vec<u8>>) -> Option<Vec<u8>> {
 }
 
 impl SessionInput {
+    pub fn take_display_shortcut(&mut self) -> Option<usize> {
+        self.display_shortcut.take()
+    }
+
+    pub fn take_cursor_toggle(&mut self) -> bool {
+        std::mem::take(&mut self.cursor_toggled)
+    }
+
     pub fn new(settings: Settings) -> Self {
         let mut input = Self::default();
         input.policy = policy::Policy::new(settings.controls);
@@ -433,7 +443,11 @@ impl SessionInput {
                 if !keyboard::pl_read_key(body.try_into()?, &mut k) {
                     return Ok(());
                 }
-                self.keys.update(k, Instant::now(), send_keyboard)?;
+                match self.keys.update(k, Instant::now(), send_keyboard)? {
+                    Some(key_state::Shortcut::Display(index)) => self.display_shortcut = Some(index),
+                    Some(key_state::Shortcut::ToggleCursor) => self.cursor_toggled = !self.cursor_toggled,
+                    None => {}
+                }
             }
             7 => {
                 self.absolute = None;

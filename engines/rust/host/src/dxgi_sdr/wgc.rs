@@ -85,7 +85,18 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn open(adapter: &IDXGIAdapter1, monitor: HMONITOR, hdr: bool) -> Result<Self> {
+    pub fn cursor_visible(&self) -> Result<bool> {
+        Ok(self.session.IsCursorCaptureEnabled()?)
+    }
+
+    pub fn set_cursor_visible(&self, visible: bool) -> Result<()> {
+        if self.cursor_visible()? != visible {
+            self.session.SetIsCursorCaptureEnabled(visible)?;
+        }
+        Ok(())
+    }
+
+    pub fn open(adapter: &IDXGIAdapter1, monitor: HMONITOR, hdr: bool, cursor_visible: bool) -> Result<Self> {
         ensure!(GraphicsCaptureSession::IsSupported()?, "WGC unavailable");
         let mut device = None;
         unsafe {
@@ -159,6 +170,9 @@ impl Capture {
         let _ = capture
             .session
             .SetMinUpdateInterval(TimeSpan { Duration: 40_000 });
+        if let Err(error) = capture.set_cursor_visible(cursor_visible) {
+            eprintln!("WGC cursor visibility unavailable: {error}");
+        }
         capture.session.StartCapture()?;
         Ok(capture)
     }

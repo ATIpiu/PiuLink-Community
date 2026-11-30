@@ -7,6 +7,20 @@ use std::{
 
 pub const MODIFIERS: [(u8, u8); 3] = [(1, 0x10), (2, 0x11), (4, 0x12)];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    Display(usize),
+    ToggleCursor,
+}
+
+pub fn shortcut_for_key(code: u8) -> Option<Shortcut> {
+    match code {
+        0x70..=0x7c => Some(Shortcut::Display(usize::from(code - 0x70))),
+        0x4e => Some(Shortcut::ToggleCursor),
+        _ => None,
+    }
+}
+
 fn modifier(code: u8) -> u8 {
     match code {
         0x10 | 0xa0 | 0xa1 => 1,
@@ -121,6 +135,7 @@ struct Repeat {
 pub struct Keyboard {
     settings: Settings,
     held: BTreeSet<(u8, u8)>,
+    shortcut_held: BTreeSet<u8>,
     repeat: Option<Repeat>,
 }
 
@@ -151,15 +166,33 @@ impl Keyboard {
         }
     }
 
+    fn held_modifiers(&self) -> u8 {
+        self.held.iter().fold(0, |mask, &(code, _)| {
+            mask | modifier(self.settings.map(code))
+        })
+    }
+
     pub fn update<E>(
         &mut self,
         key: Key,
         now: Instant,
         send: impl FnOnce(Stroke) -> Result<(), E>,
-    ) -> Result<(), E> {
+    ) -> Result<Option<Shortcut>, E> {
         let id = (key.code, key.flags);
+        if self.shortcut_held.contains(&key.code) {
+            if key.release {
+                self.shortcut_held.remove(&key.code);
+            }
+            return Ok(None);
+        }
         if self.held.contains(&id) != key.release {
-            return Ok(());
+            return Ok(None);
+        }
+        if !key.release {
+            if let Some(shortcut) = shortcut_for_key(key.code).filter(|_| self.held_modifiers() == 0b111) {
+                self.shortcut_held.insert(key.code);
+                return Ok(Some(shortcut));
+            }
         }
         send(self.stroke(&key))?;
         if key.release {
@@ -181,7 +214,7 @@ impl Keyboard {
                     .map(|next| Repeat { key, next })
             };
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn poll<E>(
@@ -227,6 +260,7 @@ impl Keyboard {
         &mut self,
         mut send: impl FnMut(Stroke) -> Result<(), E>,
     ) -> Result<(), E> {
+        self.shortcut_held.clear();
         while let Some(&(code, flags)) = self.held.first() {
             send(self.release(code, flags))?;
             self.held.pop_first();
@@ -246,6 +280,37 @@ mod tests {
             modifiers,
             release,
         }
+    }
+
+    #[test]
+    fn host_shortcuts_require_held_modifiers_and_consume_press_repeat_and_release() {
+        let now = Instant::now();
+        let mut keyboard = Keyboard::new(Settings::read("key_repeat_delay=0"));
+        let mut forwarded = Vec::new();
+        let mut dispatch = |packet| {
+            keyboard.update(packet, now, |stroke| {
+                forwarded.push((stroke.code, stroke.release));
+                Ok::<_, ()>(())
+            }).unwrap()
+        };
+        // Client modifier hints alone are used for normal typing.
+        assert_eq!(dispatch(key(b'N', 0, 7, false)), None);
+        assert_eq!(dispatch(key(b'N', 0, 0, true)), None);
+        for code in [0xa3, 0xa5, 0xa0, 0xa1] {
+            assert_eq!(dispatch(key(code, 0, 0, false)), None);
+        }
+        assert_eq!(dispatch(key(0xa0, 0, 0, true)), None);
+        assert_eq!(dispatch(key(0x7c, 0, 0, false)), Some(Shortcut::Display(12)));
+        assert_eq!(dispatch(key(b'N', 0, 0, false)), Some(Shortcut::ToggleCursor));
+        assert_eq!(dispatch(key(b'N', 1, 0, false)), None);
+        assert_eq!(dispatch(key(0xa1, 0, 0, true)), None);
+        assert_eq!(dispatch(key(b'N', 1, 0, true)), None);
+        assert_eq!(dispatch(key(0x7c, 0, 0, true)), None);
+        assert_eq!(
+            forwarded,
+            [(b'N', false), (b'N', true), (0xa3, false), (0xa5, false), (0xa0, false),
+             (0xa1, false), (0xa0, true), (0xa1, true)]
+        );
     }
 
     #[test]

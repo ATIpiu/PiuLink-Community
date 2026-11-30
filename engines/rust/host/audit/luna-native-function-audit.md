@@ -127,3 +127,7 @@ Rust RTSP 已对未知方法及无效 SETUP 流类型返回 `404 NOT FOUND`，�
 ## Windows 显示模式映射
 
 旧配置在授权后的 Rust Host 启动路径应用，6 条原先缺失的记录转为部分验证。RustAnything 对照 41 组规则全通过，已配对 Windows 客户端实播验证 160→60→160 Hz。两次失败实播分别覆盖非法请求 FPS 和 Windows 拒绝不支持的目标，两次均保持 160 Hz 且客户端正常显示。当前清单共有 8 条已确认缺失、222 条部分验证、193 条有实现待直接验证、475 条仍待追踪。真机覆盖范围见 [显示模式映射](display-remapping/README.md)。
+
+## Windows 切屏快捷键和光标采集
+
+输入快捷键和 WGC 光标设置两条从缺失转为部分验证。RustAnything 通过 42 个快捷键用例和 16 个 WGC SDK 用例。原配对 Windows 客户端用 WGC/NVENC、Desktop Duplication/NVENC 和 WGC/软件编码验证了切屏往返和两次光标开关。WGC、Desktop Duplication 和 GDI 的独立采集均验证了静止光标的实际像素变化。当前清单为 6 条已确认缺失、224 条部分验证、193 条有实现待直接验证、475 条待追踪。安装版、平板和多显卡输出顺序待单独验收。[切屏快捷键](input-policy/README.md#windows-切屏和光标快捷键) · [光标验证](wgc/README.md#cursor-visibility)
