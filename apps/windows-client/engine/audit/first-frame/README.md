@@ -15,3 +15,15 @@ The test used the original Windows pairing against a Rust Host on an isolated lo
 The .25 absolute-mouse trials rendered at 60.2 FPS. These timings begin when the receiver process starts. Host approval, display preparation and establishing an Internet route take place before that point.
 
 The .25 receiver also connected through the Windows CLI to the installed Host using its LAN address, original pairing and one-time approval. The receiver recorded HEVC video and 60.0 rendered FPS. A foreground window covered the source chart in this run, so the LAN result does not supply a visible-frame time.
+
+## Installed receiver comparison
+
+Windows Client 0.2.74 still ships receiver .22 on the test machine. The installed .22 and branch .30 receivers alternated against the same isolated Rust Host and saved pairing. The .31 SDP offer build repeated the same HEVC test.
+
+| Windows receiver | Start to launch request | Start to first verified visible frame | Median visible time |
+| --- | --- | --- | --- |
+| Installed .22 | 6.444, 6.467, 6.426 s | 6.861, 6.857, 6.787 s | 6.857 s |
+| Branch .30 | 1.489, 1.477, 1.730 s | 1.826, 1.824, 2.146 s | 1.826 s |
+| Branch .31 | 1.671, 1.497, 1.479 s | 2.055, 1.889, 1.850 s | 1.889 s |
+
+The matching desktop pixel appeared 0.337–0.417 s after the launch request in all nine trials. Each run verified two additional shades and clean disconnect. The installed suite was unchanged. The desktop application's route resolution, app list, authorization and display preparation precede receiver startup. The loopback results provide no click-to-frame timing for an Internet invitation or ICE route.

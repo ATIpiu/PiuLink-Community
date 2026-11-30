@@ -34,6 +34,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_handshake /EXPORT:pl_client_rtsp_video_format
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_enet
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_request
+        QMAKE_LFLAGS += /EXPORT:pl_client_sdp_offer
         LIBS += "$$rustlib" ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib
     } else {
         rustlib = $$PIULINK_STAGE/target/release/libpiulink_stream_core.a

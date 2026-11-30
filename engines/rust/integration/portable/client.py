@@ -386,6 +386,7 @@ def integrate(src, platform):
         shutil.copy2(wire / "fec.h", src / "piulink_fec.h")
         replacements["Connection.c"] = connection
         replacements["RtspConnection.c"] = windows_rtsp
+        replacements["SdpGenerator.c"] = lambda _: '#include "piulink_sdp_offer.inc"\n'
         replacements["ControlStream.c"] = lambda text: control_cipher(control_interrupt(text))
         replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + client_audio(text)
         replacements["Limelight-internal.h"] = lambda text: once(
@@ -401,6 +402,7 @@ def integrate(src, platform):
         shutil.copy2(here / "client_rtsp_handshake.inc", src / "piulink_rtsp_handshake.inc")
         shutil.copy2(here / "client_rtsp_enet.inc", src / "piulink_rtsp_enet.inc")
         shutil.copy2(here / "client_rtsp_request.inc", src / "piulink_rtsp_request.inc")
+        shutil.copy2(here / "client_sdp_offer.inc", src / "piulink_sdp_offer.inc")
     updates = []
     for name, transform in replacements.items():
         path = src / name
