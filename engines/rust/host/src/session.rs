@@ -34,7 +34,7 @@ struct Active {
     desktop: Option<Weak<SharedDesktop>>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone)]
 struct DesktopRoute {
     output: Option<String>,
     mode: Option<crate::engine_config::display_remap::ModeChange>,
@@ -68,10 +68,10 @@ impl DesktopLease {
         }))
     }
 
-    fn share(group: Arc<SharedDesktop>, requested: &DesktopRoute) -> Option<Self> {
+    fn share(group: Arc<SharedDesktop>) -> Option<Self> {
         {
             let mut access = group.access.lock().unwrap();
-            if &group.route != requested || access.capture_changed || access.users == 0 {
+            if access.capture_changed || access.users == 0 {
                 return None;
             }
             access.users = access.users.checked_add(1)?;
@@ -346,9 +346,10 @@ impl Sessions {
             .cloned();
         // The cloned listener still has one RTSP accept loop at a time.
         // Protected display preparation retains its exclusive lease.
-        let (app_id, desktop, shared_desktop) = if let Some(current) = registry.active().next() {
+        let (app_id, shared_desktop) = if let Some(current) = registry.active().next() {
             if prepared_display
                 || launch.is_some()
+                || retained.as_ref().is_some_and(|app| app.owner != owner)
                 || registry.active().any(|s| {
                     !s.playing.load(Ordering::Acquire) || s.stop.load(Ordering::Acquire)
                 })
@@ -358,33 +359,40 @@ impl Sessions {
             let Some(group) = current.desktop.as_ref().and_then(Weak::upgrade) else {
                 return Ok(None);
             };
-            (current.app_id, true, Some(group))
+            (current.app_id, Some(group))
         } else {
             match (launch, &retained) {
-                (Some(app), None) => (app.id, app.desktop_only, None),
-                (None, Some(app)) if app.owner == owner => (app.id, false, None),
+                (Some(app), None) => (app.id, None),
+                (None, Some(app)) if app.owner == owner => (app.id, None),
                 _ => return Ok(None),
             }
         };
-        let local_playback = playback_mode(
-            q.get("localaudioplaymode").map(String::as_str),
-            launch.is_none().then_some(registry.local_playback),
-        )?;
         let continuous = continuous_audio(q.get("continuousaudio").map(String::as_str))?;
         let requested_mode = q.get("mode").cloned();
-        let mode = video.display_remapping.as_ref().and_then(|mapping| {
-            let sops = q.get("sops")
-                .and_then(|value| value.parse::<i32>().ok())
-                .is_some_and(|value| value != 0);
-            match mapping.resolve_launch(requested_mode.as_deref(), sops) {
-                Ok(change) => change,
-                Err(error) => {
-                    eprintln!("Display remapping skipped: {error:#}");
-                    None
+        let route = if let Some(group) = &shared_desktop {
+            // An additional receiver negotiates its own encoder mode but does
+            // not change the Windows display or audio already in use.
+            group.route.clone()
+        } else {
+            let local_playback = playback_mode(
+                q.get("localaudioplaymode").map(String::as_str),
+                launch.is_none().then_some(registry.local_playback),
+            )?;
+            let mode = video.display_remapping.as_ref().and_then(|mapping| {
+                let sops = q.get("sops")
+                    .and_then(|value| value.parse::<i32>().ok())
+                    .is_some_and(|value| value != 0);
+                match mapping.resolve_launch(requested_mode.as_deref(), sops) {
+                    Ok(change) => change,
+                    Err(error) => {
+                        eprintln!("Display remapping skipped: {error:#}");
+                        None
+                    }
                 }
-            }
-        });
-        let route = DesktopRoute { output, mode, local_playback };
+            });
+            DesktopRoute { output, mode, local_playback }
+        };
+        let local_playback = route.local_playback;
         use sha2::{Digest, Sha256};
         let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
         ensure!(
@@ -427,12 +435,11 @@ impl Sessions {
         let worker_done = done.clone();
         let mut new_app = None;
         let mut ready = None;
-        let display_mode = if let Some(group) = shared_desktop {
-            let Some(lease) = DesktopLease::share(group, &route) else {
+        transport.desktop = Some(if let Some(group) = shared_desktop {
+            let Some(lease) = DesktopLease::share(group) else {
                 return Ok(None);
             };
-            transport.desktop = Some(lease);
-            None
+            lease
         } else {
             let mode_lease = route.mode.and_then(|change| {
                 match crate::display::ModeLease::apply(
@@ -445,20 +452,15 @@ impl Sessions {
                     }
                 }
             });
-            if desktop {
-                transport.desktop = Some(DesktopLease::new(route, mode_lease));
-                None
-            } else {
-                mode_lease
-            }
-        };
+            DesktopLease::new(route, mode_lease)
+        });
         if let Some(app) = launch.filter(|a| !a.desktop_only) {
-            let runtime = ApplicationSession::new(app_id, owner, stop.clone());
+            let runtime = ApplicationSession::new(app_id, owner, &stop);
             ready = Some(runtime.start(app, q)?);
             registry.application = Some(runtime.clone());
             new_app = Some(runtime);
         } else if let Some(app) = &retained {
-            app.attach(stop.clone())?;
+            app.attach(&stop)?;
         }
         registry.local_playback = local_playback;
         registry.used_keys.insert(fingerprint);
@@ -491,7 +493,6 @@ impl Sessions {
                     diagnostics.record(Event::SessionFailed);
                     drop(listener);
                     drop(transport);
-                    drop(display_mode);
                     finish_active_session(&worker_registry, &worker_done);
                     let _ = confirm.send(Err(e));
                     return;
@@ -515,7 +516,6 @@ impl Sessions {
                 } else {
                     diagnostics.record(Event::NegotiationEnded);
                 }
-                drop(display_mode);
                 finish_active_session(&worker_registry, &worker_done);
             });
         if let Err(e) = worker {
@@ -1121,18 +1121,12 @@ mod tests {
         };
         let first = DesktopLease::new(route, None);
         let group = &first.0;
-        let other_route = DesktopRoute {
-            output: Some("second monitor".into()),
-            mode: None,
-            local_playback: false,
-        };
-        assert!(DesktopLease::share(group.clone(), &other_route).is_none());
-        let second = DesktopLease::share(group.clone(), &group.route).unwrap();
+        let second = DesktopLease::share(group.clone()).unwrap();
         assert!(!first.allow_capture_change());
         assert!(!second.allow_capture_change());
         drop(second);
         assert!(first.allow_capture_change());
-        assert!(DesktopLease::share(group.clone(), &group.route).is_none());
+        assert!(DesktopLease::share(group.clone()).is_none());
     }
 
     #[test]

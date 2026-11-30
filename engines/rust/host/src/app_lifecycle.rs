@@ -9,7 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -20,26 +20,35 @@ pub struct ApplicationSession {
     pub owner: Vec<u8>,
     pub stop: AtomicBool,
     pub done: AtomicBool,
-    stream: Mutex<Arc<AtomicBool>>,
+    streams: Mutex<Vec<Weak<AtomicBool>>>,
 }
 impl ApplicationSession {
-    pub fn new(app_id: i32, owner: &[u8], stream: Arc<AtomicBool>) -> Arc<Self> {
+    pub fn new(app_id: i32, owner: &[u8], stream: &Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             id: app_id,
             owner: owner.into(),
             stop: false.into(),
             done: false.into(),
-            stream: Mutex::new(stream),
+            streams: Mutex::new(vec![Arc::downgrade(stream)]),
         })
     }
-    pub fn attach(&self, stream: Arc<AtomicBool>) -> Result<()> {
-        let mut current = self.stream.lock().unwrap();
+    pub fn attach(&self, stream: &Arc<AtomicBool>) -> Result<()> {
+        let mut streams = self.streams.lock().unwrap();
         ensure!(
             !self.stop.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire),
             "application is closing"
         );
-        *current = stream;
+        streams.retain(|previous| previous.strong_count() != 0);
+        streams.push(Arc::downgrade(stream));
         Ok(())
+    }
+
+    fn stop_streams(&self) {
+        self.stop.store(true, Ordering::Release);
+        let mut streams = self.streams.lock().unwrap();
+        for stream in streams.drain(..).filter_map(|stop| stop.upgrade()) {
+            stream.store(true, Ordering::Release);
+        }
     }
     pub fn start(
         self: &Arc<Self>,
@@ -63,12 +72,7 @@ impl ApplicationSession {
                                 thread::sleep(Duration::from_millis(30));
                             }
                         }
-                        session.stop.store(true, Ordering::Release);
-                        session
-                            .stream
-                            .lock()
-                            .unwrap()
-                            .store(true, Ordering::Release);
+                        session.stop_streams();
                         app.cleanup();
                     }
                     Err(e) => {
@@ -79,6 +83,28 @@ impl ApplicationSession {
                 session.done.store(true, Ordering::Release);
             })?;
         Ok(receive)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_exit_stops_each_attached_stream_and_refuses_late_joins() {
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let app = ApplicationSession::new(1, b"paired owner", &first);
+        app.attach(&disconnected).unwrap();
+        drop(disconnected);
+        app.attach(&second).unwrap();
+
+        assert_eq!(app.streams.lock().unwrap().len(), 2);
+        app.stop_streams();
+        assert!(first.load(Ordering::Acquire));
+        assert!(second.load(Ordering::Acquire));
+        assert!(app.attach(&Arc::new(AtomicBool::new(false))).is_err());
     }
 }
 
