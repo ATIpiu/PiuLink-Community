@@ -360,6 +360,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "各平台串流更新与远程演示",
+    tag: "windows-0.2.195",
+    date: "2026-11-30",
+    changes: [
+      "普通串流可在两端同时播放主机声音。主机审批未响应时，可输入连接密码继续。",
+      "Windows Host 可发起网页演示。访客默认仅观看，可以通话、聊天和申请控制权。",
+    ],
+  },
+  {
     title: "Windows 整合版 0.2.194",
     tag: "windows-0.2.194",
     date: "2026-11-30",

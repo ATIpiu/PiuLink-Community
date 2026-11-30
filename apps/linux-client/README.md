@@ -1,6 +1,6 @@
 # PiuLink Linux 客户端
 
-Ubuntu 26.04 x64 的本地开发整合包 `piulink-suite_0.1.3-1_amd64.deb` 同时提供控制端和被控端。用 `sudo apt install ./piulink-suite_0.1.3-1_amd64.deb` 安装，然后从应用菜单打开 PiuLink。控制端默认使用随包安装的 `/usr/lib/piulink-client/engine/PiuLink-Stream`，支持 Rust 整帧重组和音视频丢包恢复。被控端首次配置仍从「PiuLink 串流组件设置」进入。
+Ubuntu 26.04 x64 的整合包 `piulink-suite_0.1.4-1_amd64.deb` 同时提供控制端和被控端。用 `sudo apt install ./piulink-suite_0.1.4-1_amd64.deb` 安装，然后从应用菜单打开 PiuLink。控制端默认使用随包安装的 `/usr/lib/piulink-client/engine/PiuLink-Stream`，支持 Rust 整帧重组和音视频丢包恢复。被控端首次配置从「PiuLink 串流组件设置」进入。
 
 构建整合包时，用下面的命令准备接收引擎，再把同一 payload 目录传给 `tools/build-linux-deb.py --suite-apps`。源码检出需包含 v6.2.0 的递归子模块，构建环境使用 Ubuntu 26.04 x64、Qt 6、原生媒体开发库、libnss3-dev 和 Rust。
 
@@ -13,9 +13,9 @@ python3 apps/linux-client/build-engine.py /path/to/moonlight-qt /tmp/piulink-qt-
 在 Debian 或 Ubuntu 上，先运行 `dpkg --print-architecture` 确认架构。在下载目录执行与设备匹配的一条命令。
 
 ```sh
-sudo apt install ./piulink-client_0.1.9-1_amd64.deb
+sudo apt install ./piulink-client_0.1.15-1_amd64.deb
 # ARM64 设备
-sudo apt install ./piulink-client_0.1.9-1_arm64.deb
+sudo apt install ./piulink-client_0.1.15-1_arm64.deb
 ```
 
 安装后从应用菜单打开 PiuLink，也可以运行 `piulink-client`。串流引擎 Moonlight Qt 需单独安装。其他发行版可使用下载页的便携压缩包。
