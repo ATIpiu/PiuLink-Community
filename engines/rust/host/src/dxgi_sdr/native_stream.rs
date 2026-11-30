@@ -112,22 +112,36 @@ pub fn stream(args: &[String]) -> Result<()> {
     converter.render(first, slice)?;
     loop {
         let mut idr = frame == 0;
-        let mut ack = None;
         for cmd in commands.try_iter() {
             if cmd == "idr" {
                 idr = true;
+            } else if matches!(cmd.as_str(), "adaptive 0" | "adaptive 1") {
+                let enabled = cmd == "adaptive 1";
+                let change = if enabled {
+                    RateChange::Enable
+                } else {
+                    RateChange::Disable
+                };
+                let accepted = encoder.set_rate(change);
+                let state = if accepted { 1 + u32::from(enabled) } else { 0 };
+                eprintln!(
+                    "PLADAPT {} {state} {}",
+                    u32::from(enabled),
+                    encoder.target_kbps()
+                );
             } else if let Some(target) = cmd
                 .strip_prefix("rate ")
                 .and_then(|s| s.parse::<u32>().ok())
             {
                 let applied = encoder.set_rate(RateChange::Manual(target));
-                ack = Some((target, if applied { target } else { 0 }));
+                let confirmed = if applied { encoder.target_kbps() } else { 0 };
+                eprintln!("PLRATE {target} {confirmed}");
             }
         }
         let pts = epoch.elapsed().as_micros();
-        let (data, key, _qp) = encoder.encode(frame, idr)?;
-        if let Some((requested, confirmed)) = ack {
-            eprintln!("PLRATE {requested} {confirmed}");
+        let (data, key, qp) = encoder.encode(frame, idr)?;
+        if let Some(target) = encoder.observe(data.len(), qp, key) {
+            eprintln!("PLAUTORATE {target}");
         }
         eprintln!(
             "PLFRAME {} {} {} 1/1000000",

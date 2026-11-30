@@ -22,6 +22,52 @@ mod nvenc {
         )
     }
 }
+// Feed actual encoded sizes, frame types and QP back to the production controller.
+// This uses an offscreen texture and never opens a desktop or network session.
+fn trace(enc: &mut nvenc::Encoder, texture: &ID3D11Texture2D, pixels: &mut [u8]) -> Result<()> {
+    use piulink_stream_rate::RateChange;
+    let context = unsafe { texture.GetDevice()?.GetImmediateContext()? };
+    let mut random = 1u32;
+    for frame in 0..1080 {
+        let cmd = match frame {
+            0 | 411 => "enable",
+            400 | 1060 => "disable",
+            412 => "manual",
+            _ => "-",
+        };
+        let change = match cmd {
+            "enable" => Some(RateChange::Enable),
+            "disable" => Some(RateChange::Disable),
+            "manual" => Some(RateChange::Manual(10000)),
+            _ => None,
+        };
+        if let Some(change) = change {
+            ensure!(
+                enc.set_rate(change),
+                "driver declined trace command at {frame}"
+            );
+        }
+        if (920..1060).contains(&frame) {
+            for sample in pixels.iter_mut() {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                *sample = random as u8;
+            }
+            unsafe { context.UpdateSubresource(texture, 0, None, pixels.as_ptr().cast(), 320, 0) };
+        }
+        let (au, idr, qp) = enc.encode(frame, frame == 0 || frame == 180)?;
+        let target = enc.observe(au.len(), qp, idr).unwrap_or(0);
+        println!(
+            "{frame} {cmd} {} {qp} {} {target} {}",
+            au.len(),
+            u8::from(idr),
+            enc.target_kbps()
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [codec, initial, target, fail] = args.as_slice() else {
@@ -83,7 +129,11 @@ fn main() -> Result<()> {
         refs: 1,
         color: colorspace::Colorspace::from_client(2, 0, false).codec(),
     };
-    let mut enc = nvenc::Encoder::open(&texture.context("NV12 QA texture")?, &settings)?;
+    let texture = texture.context("NV12 QA texture")?;
+    let mut enc = nvenc::Encoder::open(&texture, &settings)?;
+    if target == "trace" {
+        return trace(&mut enc, &texture, &mut pixels);
+    }
     ensure!(enc.encode(0, true)?.1, "missing opening IDR");
     for (frame, (kbps, reject)) in [(target.parse()?, fail == "1"), (6000, false)]
         .into_iter()

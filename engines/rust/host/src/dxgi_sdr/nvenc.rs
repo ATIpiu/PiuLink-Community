@@ -249,6 +249,16 @@ impl Encoder {
         )
     }
 
+    pub fn target_kbps(&self) -> u32 {
+        self.config.rcParams.averageBitRate / 1000
+    }
+
+    pub fn observe(&mut self, bytes: usize, qp: u32, idr: bool) -> Option<u32> {
+        let target = self.controller.observe(bytes as u64, qp, idr)?;
+        self.set_rate(RateChange::Adaptive(target))
+            .then(|| self.target_kbps())
+    }
+
     pub fn encode(&mut self, frame: u64, idr: bool) -> Result<(Vec<u8>, bool, u32)> {
         unsafe {
             let api = &self.api;
