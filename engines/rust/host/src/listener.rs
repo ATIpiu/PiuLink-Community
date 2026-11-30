@@ -110,6 +110,10 @@ impl Bind {
         HostAddress::from(self.address).ip().is_loopback()
     }
 
+    pub fn is_ipv4_loopback(self) -> bool {
+        self.address.is_ipv4() && self.is_loopback()
+    }
+
     pub fn upnp_ipv4(self) -> Option<Ipv4Addr> {
         match HostAddress::from(self.address).ip() {
             IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast() => {

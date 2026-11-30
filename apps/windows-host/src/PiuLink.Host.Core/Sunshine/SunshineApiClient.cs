@@ -318,6 +318,9 @@ public sealed class SunshineApiClient : IDisposable
             {
                 using var response = await _httpClient.SendAsync(request, cancellationToken);
                 response.EnsureSuccessStatusCode();
+                using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+                if (!result.RootElement.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.True)
+                    throw new InvalidOperationException("The engine did not accept the pairing PIN.");
                 return;
             }
             catch (HttpRequestException exception) when (exception.StatusCode is null &&

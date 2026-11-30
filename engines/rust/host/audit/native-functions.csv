@@ -105,7 +105,7 @@ src/confighttp.cpp,1231,1262,preparePiuLinkDisplay,unreviewed
 src/confighttp.cpp,1264,1280,getPiuLinkState,unreviewed
 src/confighttp.cpp,1282,1295,getLogs,headers and text replayed with paired history restart verified; legacy log path intentionally excluded (audit/admin-logs)
 src/confighttp.cpp,1314,1376,savePassword,standalone Windows profile Rust replay and HTTPS test (installed vault synchronization deferred)
-src/confighttp.cpp,1392,1427,savePin,unreviewed
+src/confighttp.cpp,1392,1427,savePin,replayed and Windows standalone HTTPS tested; gated refusal retained (audit/admin-pin)
 src/confighttp.cpp,1436,1451,resetDisplayDevicePersistence,unreviewed
 src/confighttp.cpp,1460,1474,restart,unreviewed
 src/confighttp.cpp,1483,1532,getViGEmBusStatus,driver metadata response replayed and Windows HTTPS tested (audit/admin-readonly)
@@ -411,7 +411,7 @@ src/nvhttp.cpp,575,623,clientpairingsecret,unreviewed
 src/nvhttp.cpp,639,656,print_req,unreviewed
 src/nvhttp.cpp,659,675,not_found,unreviewed
 src/nvhttp.cpp,678,779,pair,unreviewed
-src/nvhttp.cpp,781,832,pin,unreviewed
+src/nvhttp.cpp,781,832,pin,held standalone request selection and gated refusal verified (audit/admin-pin)
 src/nvhttp.cpp,835,932,serverinfo,unreviewed
 src/nvhttp.cpp,934,947,get_all_clients,unreviewed
 src/nvhttp.cpp,949,975,applist,unreviewed

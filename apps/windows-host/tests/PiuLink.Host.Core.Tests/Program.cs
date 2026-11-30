@@ -292,6 +292,7 @@ static async Task TestPairingRemoval()
 static async Task TestSunshinePairing()
 {
     string? requestBody = null;
+    var accepted = true;
     using var httpClient = new HttpClient(new FakeHttpHandler(async (request, cancellationToken) =>
     {
         AssertEqual(HttpMethod.Post, request.Method);
@@ -299,7 +300,10 @@ static async Task TestSunshinePairing()
         requestBody = request.Content is null
             ? null
             : await request.Content.ReadAsStringAsync(cancellationToken);
-        return new HttpResponseMessage(HttpStatusCode.OK);
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new { status = accepted }))
+        };
     }));
     using var client = new SunshineApiClient(httpClient, new Uri("https://localhost:47990/"));
 
@@ -310,6 +314,17 @@ static async Task TestSunshinePairing()
         !requestBody.Contains("\"name\":\"PiuLink tablet\"", StringComparison.Ordinal))
     {
         throw new InvalidOperationException($"Unexpected pairing payload: {requestBody}");
+    }
+
+    accepted = false;
+    try
+    {
+        await client.SubmitPinAsync("1234", "PiuLink tablet", "admin", "secret");
+        throw new Exception("Expected the engine's HTTP 200 pairing refusal to fail the request.");
+    }
+    catch (InvalidOperationException exception)
+    {
+        AssertEqual("The engine did not accept the pairing PIN.", exception.Message);
     }
 }
 

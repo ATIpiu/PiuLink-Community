@@ -1,6 +1,7 @@
 mod admin;
 mod admin_browse;
 mod admin_password;
+mod admin_pin;
 mod app_catalog;
 mod app_lifecycle;
 mod app_process;
@@ -409,6 +410,7 @@ fn main() -> Result<()> {
     let installed = stop_event.is_some() || (args.len() == 2 && args[1] == "--installed");
     let managed_profile = env::var_os("LOCALAPPDATA")
         .map(|path| std::path::PathBuf::from(path).join("PiuLink").join("RustHost"));
+    let standalone_pin_admin = args.get(4).is_some_and(|arg| arg == "--local-pin-admin");
     let (profile, port, name, standalone_bind, gated) = if installed {
         let profile = managed_profile.clone().context("missing Windows user profile")?;
         ensure!(
@@ -427,8 +429,8 @@ fn main() -> Result<()> {
         )
     } else {
         ensure!(
-            args.len() == 4,
-            "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME or --installed"
+            args.len() == 4 || args.len() == 5 && standalone_pin_admin,
+            "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME [--local-pin-admin] or --installed"
         );
         let port = args[2].parse::<u16>()?;
         ensure!(port > 5 && port <= u16::MAX - 21, "invalid base port");
@@ -447,6 +449,15 @@ fn main() -> Result<()> {
             gated,
         )
     };
+    // Keep optional PIN management out of the installed Windows profile.
+    let managed = installed || managed_profile
+        .and_then(|managed| managed.canonicalize().ok())
+        .is_some_and(|managed| profile.canonicalize().is_ok_and(|path| path == managed));
+    ensure!(
+        !standalone_pin_admin
+            || (!gated && !managed && standalone_bind.is_some_and(Bind::is_ipv4_loopback)),
+        "local PIN management requires an ungated standalone loopback profile"
+    );
     let identity = Identity::open(&profile)?;
     let audio_recovery = audio_route::recover_on_start();
     if let Err(error) = &audio_recovery {
@@ -476,7 +487,9 @@ fn main() -> Result<()> {
     }
     let http = bind.tcp(port)?;
     let https = bind.tcp(port - 5)?;
-    let management = gated.then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1))).transpose()?;
+    let management = (gated || standalone_pin_admin)
+        .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1)))
+        .transpose()?;
     let mut upnp = Vec::new();
     if catalog.upnp && gated {
         for result in [
@@ -511,11 +524,6 @@ fn main() -> Result<()> {
     });
     host.sessions.diagnostics().record(diagnostics::Event::ListenersReady);
     if let Some(management) = management {
-        // A managed profile also needs its vault credential when opened with
-        // the explicit development arguments.
-        let managed = installed || managed_profile
-            .and_then(|managed| managed.canonicalize().ok())
-            .is_some_and(|managed| profile.canonicalize().is_ok_and(|path| path == managed));
         admin::start(host.clone(), management, !managed)?;
     }
     let admin = host.clone();
