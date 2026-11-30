@@ -336,7 +336,7 @@ src/network.cpp,157,164,encryption_mode_for_address,unreviewed
 src/network.cpp,166,183,host_create,unreviewed
 src/network.cpp,185,195,free_host,unreviewed
 src/network.cpp,197,207,map_port,unreviewed
-src/network.cpp,214,235,mdns_instance_name,unreviewed
+src/network.cpp,214,235,mdns_instance_name,mDNS name replayed (audit/mdns)
 src/nvenc/nvenc_base.cpp,29,57,quality_preset_guid_from_number,unreviewed
 src/nvenc/nvenc_base.cpp,59,61,equal_guids,unreviewed
 src/nvenc/nvenc_base.cpp,63,86,quality_preset_string_from_guid,unreviewed
@@ -766,12 +766,12 @@ src/platform/windows/nvprefs/undo_file.cpp,80,92,undo_file_t::delete_file,unrevi
 src/platform/windows/nvprefs/undo_file.cpp,94,123,undo_file_t::write_undo_data,unreviewed
 src/platform/windows/nvprefs/undo_file.cpp,125,156,undo_file_t::read_undo_data,unreviewed
 src/platform/windows/nvprefs/undo_file.h,29,29,undo_file_t,unreviewed
-src/platform/windows/publish.cpp,96,104,register_cb,unreviewed
-src/platform/windows/publish.cpp,106,170,service,unreviewed
-src/platform/windows/publish.cpp,174,182,mdns_registration_t,unreviewed
-src/platform/windows/publish.cpp,184,193,~mdns_registration_t,unreviewed
-src/platform/windows/publish.cpp,199,215,load_funcs,unreviewed
-src/platform/windows/publish.cpp,217,226,start,unreviewed
+src/platform/windows/publish.cpp,96,104,register_cb,mDNS completion replayed and Windows tested (audit/mdns)
+src/platform/windows/publish.cpp,106,170,service,mDNS descriptor and operations replayed and Windows tested (audit/mdns)
+src/platform/windows/publish.cpp,174,182,mdns_registration_t,mDNS registration Windows tested (audit/mdns)
+src/platform/windows/publish.cpp,184,193,~mdns_registration_t,mDNS deregistration Windows tested (audit/mdns)
+src/platform/windows/publish.cpp,199,215,load_funcs,mDNS dynamic loading Windows tested (audit/mdns)
+src/platform/windows/publish.cpp,217,226,start,mDNS worker Windows tested (audit/mdns)
 src/platform/windows/utf_utils.cpp,15,39,from_utf8,unreviewed
 src/platform/windows/utf_utils.cpp,41,65,to_utf8,unreviewed
 src/process.cpp,50,52,~deinit_t,unreviewed

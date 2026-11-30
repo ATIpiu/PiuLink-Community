@@ -53,6 +53,8 @@
 | Windows 音视频 UDP 优先级 | 42/42，覆盖 IPv4 映射地址、协商关闭、注册、系统拒绝和清理。真实 LAN 验证 qWAVE 注册与移除，原配对 Windows 实播验证回环失败后的继续发送。 | [traffic-qos](traffic-qos/README.md) |
 | Windows ENet 控制通道优先级 | 161/161，覆盖连接确认与无回复退回普通 UDP。实际 ENet 丢弃三次握手回复后恢复，原配对 Windows 实播三次。 | [control-qos](control-qos/README.md) |
 | Windows 双栈监听和会话端点 | 46/46，覆盖默认监听、显式地址、IPv4 映射和 IPv6 作用域。真实套接字验证同端口 HTTP、配对 HTTPS、RTSP 和三路 UDP 的源端点。 | [dual-stack](dual-stack/README.md) |
+| Windows mDNS 发现 | 156/156，覆盖实例名、端口、TXT 和注销。Windows 实测可解析临时服务，停服后可确认记录移除。 | [mdns](mdns/README.md) |
+| Windows IPv4 UPnP | 72/72，覆盖协议端口、租期和回退。实际 SSDP/SOAP 回环网关验证续租和归属清理。 | [upnp](upnp/README.md) |
 | RTSP ANNOUNCE、视频带宽预留和音频质量 | 96/96，覆盖 2、6、8 声道，与原 .21 DLL 和音频码率表比对 | [announce](announce/README.md) |
 | 整数和分数刷新率（含 59.94 Hz） | 70/70，与原视频接口和编解码库比对 | [frame-rate](frame-rate/README.md) |
 

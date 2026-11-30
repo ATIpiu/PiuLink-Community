@@ -45,6 +45,7 @@ mod listener;
 #[cfg(test)]
 #[path = "../audit/dual-stack/wire.rs"]
 mod dual_stack_wire;
+mod mdns;
 mod media;
 mod network_send;
 mod traffic_qos;
@@ -87,7 +88,7 @@ use std::{
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -104,6 +105,7 @@ struct Host {
     connections: AtomicUsize,
     gate: Option<admin::Gate>,
     upnp: Option<upnp_worker::Worker>,
+    discovery: Mutex<Option<mdns::Publisher>>,
 }
 
 impl Host {
@@ -326,7 +328,9 @@ impl Host {
         if let Some(upnp) = &self.upnp {
             upnp.request_stop();
         }
+        let discovery = self.begin_discovery_shutdown();
         self.sessions.shutdown();
+        drop(discovery);
         if let Some(upnp) = &self.upnp {
             upnp.stop();
         }
@@ -337,6 +341,14 @@ impl Host {
             0
         };
         std::process::exit(status);
+    }
+
+    fn begin_discovery_shutdown(&self) -> Option<mdns::Publisher> {
+        let publisher = self.discovery.lock().unwrap().take();
+        if let Some(publisher) = &publisher {
+            publisher.request_stop();
+        }
+        publisher
     }
 }
 
@@ -456,6 +468,10 @@ fn main() -> Result<()> {
             eprintln!("UPnP worker unavailable: {error}");
         }).ok()
     });
+    let discovery = mdns::Publisher::start(name.clone(), http.local_addr()?).unwrap_or_else(|error| {
+        eprintln!("Windows mDNS discovery could not start: {error}");
+        None
+    });
     let host = Arc::new(Host {
         identity,
         sessions,
@@ -466,6 +482,7 @@ fn main() -> Result<()> {
         connections: AtomicUsize::new(0),
         gate: gated.then(admin::Gate::default),
         upnp,
+        discovery: Mutex::new(discovery),
     });
     if let Some(management) = management {
         admin::start(host.clone(), management)?;
@@ -508,6 +525,10 @@ fn main() -> Result<()> {
         })?;
     }
     let result = listen(host.clone(), http, false);
+    if let Some(upnp) = &host.upnp {
+        upnp.request_stop();
+    }
+    drop(host.begin_discovery_shutdown());
     if let Some(upnp) = &host.upnp {
         upnp.stop();
     }

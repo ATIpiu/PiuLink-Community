@@ -17,6 +17,7 @@ An isolated Host bound to loopback with the suite's mandatory access control mar
 | --- | --- |
 | Three prepared HEVC 720p60 connections | 2.811, 2.644, 1.962 s |
 | Prepared retry after a paired launch denied with 403 | 1.954 s |
+| Same denial and recovery using executables extracted from the actual bundle | 2.109 s |
 | Grayscale run | 1.969 s |
 
 The grayscale run sampled nine pixels per presentation marker and checked each RGB channel against the source. All 56 presentations across eight grayscale levels (16–240) met the tolerance of five codes per channel. The greatest median blue-channel error and the widest sampled blue-channel spread were both three codes. The receiver reported 60.0 rendered FPS for this controlled run. The source patch and viewer remained unobstructed in the successful runs. Each completed stream returned the isolated Host to idle. These measurements cover the sampled SDR receiver patch over loopback.

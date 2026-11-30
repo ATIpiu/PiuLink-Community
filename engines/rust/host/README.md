@@ -4,6 +4,8 @@
 
 安装模式从 `sunshine.conf` 读取 `address_family` 和 `bind_address`，默认 IPv4，设置为 `both` 可监听 IPv4 和 IPv6。管理接口仅监听本机回环。验证范围见 [Windows 双栈](audit/dual-stack/README.md)。
 
+非回环 HTTP 监听使用 Windows DNS-SD 发布局域网发现记录。记录使用 Host 的服务名和实际 HTTP 端口，退出时注销。验证范围见 [Windows mDNS](audit/mdns/README.md)。
+
 ## 编译与启动
 
 在仓库根目录打开 PowerShell。视频测试需要支持 ddagrab 与 libx264 的 Windows FFmpeg 程序，同一目录还需要发行包内的 opus.dll。构建需要 Rust stable 和 Visual Studio C++ x64 构建工具。

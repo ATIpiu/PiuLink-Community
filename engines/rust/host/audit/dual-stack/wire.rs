@@ -102,6 +102,7 @@ fn paired_and_unpaired_https_over_both_families() {
         connections: AtomicUsize::new(0),
         gate: Some(admin::Gate::default()),
         upnp: None,
+        discovery: Mutex::new(None),
     };
     let paired = client_config(path, "paired");
     let unpaired = client_config(path, "unpaired");
