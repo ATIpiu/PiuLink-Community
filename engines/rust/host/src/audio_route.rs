@@ -41,7 +41,7 @@ struct RouteKey {
 struct ActiveRoute<T> {
     key: RouteKey,
     users: usize,
-    _lease: T,
+    lease: T,
 }
 
 struct SharedRoute<T> {
@@ -73,7 +73,7 @@ impl<T> SharedRoute<T> {
         *active = Some(ActiveRoute {
             key,
             users: 1,
-            _lease: create()?,
+            lease: create()?,
         });
         Ok(())
     }
@@ -103,6 +103,16 @@ pub struct AudioRouteCoordinator {
 pub struct AudioRouteLease {
     ownership: Arc<AudioRouteCoordinator>,
     key: RouteKey,
+}
+
+impl AudioRouteLease {
+    pub(crate) fn restore_stream_output(&self) -> Result<()> {
+        let mut active = self.ownership.state.active.lock().unwrap();
+        let route = active.as_mut()
+            .filter(|route| route.key == self.key)
+            .context("audio route is no longer active")?;
+        route.lease.restore_stream_output()
+    }
 }
 
 impl Drop for AudioRouteLease {
@@ -320,6 +330,7 @@ impl Route {
             devices.roles()?.iter().all(|d| d == &pending.target),
             "audio output switch was not applied"
         );
+        lease.managed_virtual = virtual_device;
         eprintln!("Audio: session output selected");
         Ok(lease)
     }
@@ -518,6 +529,19 @@ struct FormatChange {
     selected: Vec<u8>,
 }
 
+impl Pending {
+    fn remember_external_roles(&mut self, current: &[String; 3]) -> bool {
+        let mut changed = false;
+        for (previous, actual) in self.previous.iter_mut().zip(current) {
+            if actual != &self.target {
+                previous.clone_from(actual);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 fn recovery_path() -> Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing LocalAppData")?)
@@ -531,6 +555,7 @@ pub struct OutputLease {
     _lock: fs::File,
     path: PathBuf,
     owned: bool,
+    managed_virtual: bool,
 }
 
 impl OutputLease {
@@ -550,6 +575,7 @@ impl OutputLease {
             _lock: lock,
             path,
             owned: false,
+            managed_virtual: false,
         })
     }
 
@@ -564,6 +590,49 @@ impl OutputLease {
             temp.persist_noclobber(&self.path)?;
         }
         self.owned = true;
+        Ok(())
+    }
+
+    fn restore_stream_output(&mut self) -> Result<()> {
+        if !self.managed_virtual {
+            return Ok(());
+        }
+        let mut pending: Pending = serde_json::from_slice(&fs::read(&self.path)?)?;
+        let devices = Devices::open()?;
+        let current = devices.roles()?;
+        if !pending.remember_external_roles(&current) {
+            return Ok(());
+        }
+        let device = unsafe { devices.0.GetDevice(&HSTRING::from(&pending.target)) }?;
+        ensure!(
+            unsafe { device.GetState()? } == DEVICE_STATE_ACTIVE,
+            "virtual stream output is unavailable"
+        );
+        // Keep later Windows selections recoverable if any role write fails
+        // or the Host stops before the audio worker can release the lease.
+        self.record(&pending)?;
+        let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
+        let mut first_error = None;
+        for role in ROLES {
+            let result = devices.role(role).and_then(|id| {
+                if id == pending.target {
+                    Ok(())
+                } else {
+                    set_default(&policy, &pending.target, role)
+                }
+            });
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        ensure!(
+            devices.roles()?.iter().all(|id| id == &pending.target),
+            "virtual stream output restoration incomplete"
+        );
+        eprintln!("Audio: reselected virtual stream output");
         Ok(())
     }
 
@@ -633,4 +702,23 @@ pub fn recover_on_start() -> Result<()> {
     let result = lease.restore();
     unsafe { CoUninitialize() };
     result
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn reselecting_virtual_output_preserves_later_external_choices() {
+        let mut pending = Pending {
+            previous: ["speakers", "speakers", "headset"].map(str::to_owned),
+            target: "virtual".into(),
+            format: None,
+        };
+        assert!(!pending.remember_external_roles(&["virtual"; 3].map(str::to_owned)));
+        assert!(pending.remember_external_roles(&["virtual", "virtual", "monitor"].map(str::to_owned)));
+        assert!(pending.remember_external_roles(&["headphones", "headphones", "virtual"].map(str::to_owned)));
+        assert!(!pending.remember_external_roles(&["virtual"; 3].map(str::to_owned)));
+        assert_eq!(pending.previous, ["headphones", "headphones", "monitor"]);
+    }
 }

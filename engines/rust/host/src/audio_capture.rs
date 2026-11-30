@@ -14,6 +14,7 @@ use windows::Win32::{
 
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const RETRY_DELAY: Duration = Duration::from_millis(250);
 
 fn format_description(format: WAVEFORMATEXTENSIBLE) -> String {
     let subtype = format.SubFormat;
@@ -214,6 +215,7 @@ pub struct Loopback {
     samples: usize,
     continuous: bool,
     unavailable: bool,
+    route_pending: bool,
 }
 
 #[cfg(test)]
@@ -285,7 +287,7 @@ mod tests {
         capture.invalidate();
         capture.retry_at = Instant::now() + Duration::from_secs(1);
         let mut frame = [1.; 480];
-        assert!(capture.read(&mut frame));
+        assert!(capture.read(&mut frame, || panic!("retry ran before its deadline")));
         assert_eq!(frame, [0.; 480]);
         assert!(capture.monitor.is_none() && capture.capture.is_none());
     }
@@ -299,12 +301,12 @@ mod tests {
         {
             let mut capture = Loopback::new(2, 240, true);
             let mut frame = [0.; 480];
-            capture.read(&mut frame);
+            capture.read(&mut frame, || Ok(()));
             let original = capture.capture.as_ref().unwrap().id.clone();
             capture.invalidate();
             assert!(capture.capture.is_none());
             capture.retry_at = Instant::now();
-            capture.read(&mut frame);
+            capture.read(&mut frame, || Ok(()));
             assert_eq!(capture.capture.as_ref().unwrap().id, original);
         }
         unsafe {
@@ -322,6 +324,7 @@ impl Loopback {
             samples,
             continuous,
             unavailable: false,
+            route_pending: false,
         }
     }
     fn refresh(&mut self) -> Result<()> {
@@ -341,21 +344,32 @@ impl Loopback {
     fn invalidate(&mut self) {
         self.capture = None;
         self.monitor = None;
-        self.retry_at = Instant::now() + Duration::from_millis(250);
+        self.retry_at = Instant::now() + RETRY_DELAY;
         if !self.unavailable {
             eprintln!("Audio: render endpoint unavailable, retrying capture");
             self.unavailable = true;
         }
     }
-    pub fn read(&mut self, frame: &mut [f32]) -> bool {
+    pub fn read(&mut self, frame: &mut [f32], restore_output: impl FnOnce() -> Result<()>) -> bool {
         let changed = self
             .monitor
             .as_ref()
             .is_some_and(|m| m.changed.swap(false, Ordering::AcqRel));
-        if (changed || (self.capture.is_none() && Instant::now() >= self.retry_at))
-            && self.refresh().is_err()
+        if (changed && !self.route_pending)
+            || ((self.capture.is_none() || self.route_pending) && Instant::now() >= self.retry_at)
         {
-            self.invalidate();
+            if let Err(error) = restore_output() {
+                if !self.route_pending {
+                    eprintln!("Audio: virtual stream output could not be selected, retrying: {error:#}");
+                }
+                self.route_pending = true;
+                self.retry_at = Instant::now() + RETRY_DELAY;
+            } else {
+                self.route_pending = false;
+            }
+            if self.refresh().is_err() {
+                self.invalidate();
+            }
         }
         if let Some(capture) = self.capture.as_mut() {
             match capture.read(self.channels, frame, self.continuous) {
