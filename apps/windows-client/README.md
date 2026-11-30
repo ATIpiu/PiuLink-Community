@@ -221,6 +221,16 @@ as it exits. The regression helper exited after a 650 ms delay and the
 launcher reported it in 701 ms. The helper also exercised a connected
 pipe and cancellation while waiting for a missing pipe.
 
+The .49 receiver logs monotonic startup landmarks on the Windows
+application launch path. Two Release streams reached app selection in
+the same measured millisecond as starting the app-list wait with the
+original paired profile. Host discovery took 187 and 189 ms. There were
+214 and 227 ms between app selection and session initialization, and
+initialization took 328 and 341 ms. Host launch HTTP took 16 ms in both
+trials and RTSP took 42 and 57 ms. The first video packet arrived after
+1.975 and 1.773 seconds from process start. These were direct Qt
+loopback trials with existing display leases.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

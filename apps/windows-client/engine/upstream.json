@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 48,
+  "piulinkRevision": 49,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [
@@ -28,7 +28,8 @@
     "patches/0017-request-continuous-audio.patch",
     "patches/0018-rust-bridge-policy.patch",
     "patches/0019-rust-render-color-policy.patch",
-    "patches/0020-rust-receiver-loss-telemetry.patch"
+    "patches/0020-rust-receiver-loss-telemetry.patch",
+    "patches/0021-startup-phase-timing.patch"
   ],
   "dependencyPatches": [
     {

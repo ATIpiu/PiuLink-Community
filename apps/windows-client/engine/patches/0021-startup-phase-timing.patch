@@ -1,0 +1,274 @@
+diff --git a/app/main.cpp b/app/main.cpp
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -12,6 +12,7 @@
+ #include <QElapsedTimer>
+ #include <QTemporaryFile>
+ #include <QRegularExpression>
++#include <atomic>
+
+ // Don't let SDL hook our main function, since Qt is already
+ // doing the same thing. This needs to be before any headers
+@@ -47,6 +48,7 @@
+ #include "streaming/session.h"
+ #include "settings/streamingpreferences.h"
+ #include "gui/sdlgamepadkeynavigation.h"
++#include "piulinkstartuptiming.h"
+
+ #if defined(Q_OS_WIN32)
+ #define IS_UNSPECIFIED_HANDLE(x) ((x) == INVALID_HANDLE_VALUE || (x) == NULL)
+@@ -61,6 +63,8 @@
+ #endif
+
+ static QElapsedTimer s_LoggerTime;
++static QElapsedTimer s_PiuLinkStartupTime;
++static std::atomic_bool s_PiuLinkStartupTimingEnabled(false);
+ static QTextStream s_LoggerStream(stderr);
+ static QMutex s_LoggerLock;
+ static bool s_SuppressVerboseOutput;
+@@ -117,6 +121,53 @@
+     s_LoggerStream.flush();
+ }
+
++void PiuLinkStartupTimingEnable()
++{
++#if defined(Q_OS_WIN32)
++    s_PiuLinkStartupTimingEnabled.store(true, std::memory_order_relaxed);
++    PiuLinkStartupTimingMark("stream_command_begin");
++#endif
++}
++
++void PiuLinkStartupTimingMark(const char* phase)
++{
++#if defined(Q_OS_WIN32)
++    if (s_PiuLinkStartupTimingEnabled.load(std::memory_order_relaxed)) {
++        QString message = QString("PIULINK_STARTUP phase=%1 elapsed_ms=%2\n")
++                .arg(QString::fromLatin1(phase))
++                .arg(s_PiuLinkStartupTime.elapsed());
++        // Use the normal log sink directly so release verbosity settings do
++        // not suppress startup measurements.
++        logToLoggerStream(message);
++    }
++#else
++    Q_UNUSED(phase);
++#endif
++}
++
++void PiuLinkStartupTimingMark(const char* phase, int detail)
++{
++#if defined(Q_OS_WIN32)
++    if (s_PiuLinkStartupTimingEnabled.load(std::memory_order_relaxed)) {
++        QString message = QString("PIULINK_STARTUP phase=%1 elapsed_ms=%2 detail=%3\n")
++                .arg(QString::fromLatin1(phase))
++                .arg(s_PiuLinkStartupTime.elapsed())
++                .arg(detail);
++        logToLoggerStream(message);
++    }
++#else
++    Q_UNUSED(phase);
++    Q_UNUSED(detail);
++#endif
++}
++
++void PiuLinkStartupTimingStop()
++{
++#if defined(Q_OS_WIN32)
++    s_PiuLinkStartupTimingEnabled.store(false, std::memory_order_relaxed);
++#endif
++}
++
+ void sdlLogToDiskHandler(void*, int category, SDL_LogPriority priority, const char* message)
+ {
+     QString priorityTxt;
+@@ -292,6 +343,7 @@
+
+ int main(int argc, char *argv[])
+ {
++    s_PiuLinkStartupTime.start();
+     SDL_SetMainReady();
+
+     // Set the app version for the QCommandLineParser's showVersion() command
+diff --git a/app/cli/startstream.cpp b/app/cli/startstream.cpp
+--- a/app/cli/startstream.cpp
++++ b/app/cli/startstream.cpp
+@@ -2,6 +2,7 @@
+ #include "backend/computermanager.h"
+ #include "backend/computerseeker.h"
+ #include "streaming/session.h"
++#include "../piulinkstartuptiming.h"
+
+ #include <QCoreApplication>
+ #include <QTimer>
+@@ -58,6 +59,7 @@
+         // Occurs when CliStartStreamSegue becomes visible and the UI calls launcher's execute()
+         case Event::Executed:
+             if (m_State == StateInit) {
++                PiuLinkStartupTimingEnable();
+                 m_State = StateSeekComputer;
+                 m_ComputerManager = event.computerManager;
+
+@@ -79,9 +81,11 @@
+         // Occurs when searched computer is found
+         case Event::ComputerFound:
+             if (m_State == StateSeekComputer) {
++                PiuLinkStartupTimingMark("computer_found");
+                 if (event.computer->pairState == NvComputer::PS_PAIRED) {
+                     m_State = StateSeekApp;
+                     m_Computer = event.computer;
++                    PiuLinkStartupTimingMark("app_list_wait_begin");
+                     m_TimeoutTimer->start(APP_SEEK_TIMEOUT);
+                     emit q->searchingApp();
+                 } else {
+@@ -98,6 +102,7 @@
+             if (m_State == StateSeekApp) {
+                 int index = getAppIndex();
+                 if (-1 != index) {
++                    PiuLinkStartupTimingMark("app_selected");
+                     app = m_Computer->appList[index];
+                     m_TimeoutTimer->stop();
+                     if (isNotStreaming() || isStreamingApp(app)) {
+diff --git a/app/backend/computerseeker.cpp b/app/backend/computerseeker.cpp
+--- a/app/backend/computerseeker.cpp
++++ b/app/backend/computerseeker.cpp
+@@ -1,5 +1,6 @@
+ #include "computerseeker.h"
+ #include "computermanager.h"
++#include "../piulinkstartuptiming.h"
+ #include <QTimer>
+
+ ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, QObject *parent)
+@@ -22,6 +23,7 @@
+
+ void ComputerSeeker::start(int timeout)
+ {
++    PiuLinkStartupTimingMark("computer_seek_begin");
+     m_TimeoutTimer->start(timeout);
+     // Seek desired computer by both connecting to it directly (this may fail
+     // if m_ComputerName is UUID, or the name that doesn't resolve to an IP
+@@ -37,6 +39,7 @@
+         return;
+     }
+     if (matchComputer(computer) && isOnline(computer)) {
++        PiuLinkStartupTimingMark("saved_host_online");
+         m_ComputerManager->stopPollingAsync();
+         m_TimeoutTimer->stop();
+         emit computerFound(computer);
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -57,6 +57,7 @@
+ #include <QScreen>
+
+ #include "piulink_client_termination.h"
++#include "../piulinkstartuptiming.h"
+
+ static_assert(ML_ERROR_GRACEFUL_TERMINATION == 0 && ML_ERROR_NO_VIDEO_TRAFFIC == -100 &&
+               ML_ERROR_NO_VIDEO_FRAME == -101 && ML_ERROR_UNEXPECTED_EARLY_TERMINATION == -102 &&
+@@ -469,15 +470,18 @@
+                                 StreamingPreferences::VideoDecoderSelection vds,
+                                 int videoFormat, int width, int height, int frameRate)
+ {
++    PiuLinkStartupTimingMark("decoder_probe_begin", videoFormat);
+     IVideoDecoder* decoder;
+
+     if (!chooseDecoder(vds, window, videoFormat, width, height, frameRate, false, false, true, decoder)) {
++        PiuLinkStartupTimingMark("decoder_probe_end", 0);
+         return DecoderAvailability::None;
+     }
+
+     bool hw = decoder->isHardwareAccelerated();
+
+     delete decoder;
++    PiuLinkStartupTimingMark("decoder_probe_end", hw ? 1 : 2);
+
+     return hw ? DecoderAvailability::Hardware : DecoderAvailability::Software;
+ }
+@@ -874,7 +878,9 @@
+
+     // Check for validation errors/warnings and emit
+     // signals for them, if appropriate
++    PiuLinkStartupTimingMark("decoder_validation_begin");
+     bool ret = validateLaunch(testWindow);
++    PiuLinkStartupTimingMark("decoder_validation_end", ret ? 1 : 0);
+
+     if (ret) {
+         // Video format is now locked in
+@@ -882,7 +888,9 @@
+
+         // Populate decoder-dependent properties.
+         // Must be done after validateLaunch() since m_StreamConfig is finalized.
++        PiuLinkStartupTimingMark("decoder_properties_begin", m_SupportedVideoFormats.front());
+         ret = populateDecoderProperties(testWindow);
++        PiuLinkStartupTimingMark("decoder_properties_end", ret ? 1 : 0);
+     }
+
+     SDL_DestroyWindow(testWindow);
+@@ -1118,11 +1126,15 @@
+     }
+
+     // Test if audio works at the specified audio configuration
++    PiuLinkStartupTimingMark("audio_probe_begin", m_StreamConfig.audioConfiguration);
+     bool audioTestPassed = testAudio(m_StreamConfig.audioConfiguration);
++    PiuLinkStartupTimingMark("audio_probe_end", audioTestPassed ? 1 : 0);
+
+     // Gracefully degrade to stereo if surround sound doesn't work
+     if (!audioTestPassed && CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(m_StreamConfig.audioConfiguration) > 2) {
++        PiuLinkStartupTimingMark("audio_fallback_begin", AUDIO_CONFIGURATION_STEREO);
+         audioTestPassed = testAudio(AUDIO_CONFIGURATION_STEREO);
++        PiuLinkStartupTimingMark("audio_fallback_end", audioTestPassed ? 1 : 0);
+         if (audioTestPassed) {
+             m_StreamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
+             emitLaunchWarning(tr("Your selected surround sound setting is not supported by the current audio device."));
+@@ -1549,6 +1561,7 @@
+
+     QString rtspSessionUrl;
+
++    PiuLinkStartupTimingMark("host_launch_request_begin");
+     try {
+         NvHTTP http(m_Computer);
+         http.startApp(m_Computer->currentGameId != 0 ? "resume" : "launch",
+@@ -1559,13 +1572,19 @@
+                       m_InputHandler->getAttachedGamepadMask(),
+                       !m_Preferences->multiController,
+                       rtspSessionUrl);
++        PiuLinkStartupTimingMark("host_launch_request_end");
+     } catch (const GfeHttpResponseException& e) {
++        PiuLinkStartupTimingMark("host_launch_request_failed");
++        PiuLinkStartupTimingStop();
+         emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));
+         return false;
+     } catch (const QtNetworkReplyException& e) {
++        PiuLinkStartupTimingMark("host_launch_request_failed");
++        PiuLinkStartupTimingStop();
+         emit displayLaunchError(e.toQString());
+         return false;
+     }
++    PiuLinkStartupTimingStop();
+
+     QByteArray hostnameStr = m_Computer->activeAddress.address().toLatin1();
+     QByteArray siAppVersion = m_Computer->appVersion.toLatin1();
+@@ -1771,7 +1790,10 @@
+     //
+     // NB: This initializes the SDL video subsystem, so it must be
+     // called on the main thread.
+-    if (!initialize()) {
++    PiuLinkStartupTimingMark("session_initialize_begin");
++    const bool initialized = initialize();
++    PiuLinkStartupTimingMark("session_initialize_end", initialized ? 1 : 0);
++    if (!initialized) {
+         emit sessionFinished(0);
+         emit readyForDeletion();
+         return;
+diff --git a/app/piulinkstartuptiming.h b/app/piulinkstartuptiming.h
+new file mode 100644
+--- /dev/null
++++ b/app/piulinkstartuptiming.h
+@@ -0,0 +1,8 @@
++#pragma once
++
++// Windows startup diagnostics are enabled only for the stream command. The
++// implementation records elapsed time from the Qt child process entry point.
++void PiuLinkStartupTimingEnable();
++void PiuLinkStartupTimingMark(const char* phase);
++void PiuLinkStartupTimingMark(const char* phase, int detail);
++void PiuLinkStartupTimingStop();
