@@ -13,7 +13,7 @@
 | 固定主仓库文件、依赖引用及补丁新增文件 | 533 | 逐路径见 [source-files.csv](source-files.csv)。子模块引用不展开计入此数。 |
 | 共用和 Windows C/C++ 源码、头文件和工具 | 100 个文件 | 解析到 1,250 个函数定义，位置见 [native-functions.csv](native-functions.csv)。宏展开、声明、条件编译分支及依赖内部代码仍需人工核对。 |
 | Windows HLSL 着色器 | 34 个文件 | 与上述 100 个文件合计 39,050 个物理行，含空行和注释。着色器行为需单独验证。 |
-| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 15 个有通过记录，6 个有入口但完整等价验收仍待补齐，4 个缺处理器。配置、令牌与工作进程重启见 [配置验收](engine-config/README.md) 和 [CSRF 验收](admin-csrf/README.md)，封面见 [读取验收](app-cover/README.md) 与 [上传验收](cover-upload/README.md)，其余见 [只读状态](admin-readonly/README.md)、[文件浏览](admin-browse/README.md) 和 [诊断日志](admin-logs/README.md)。 |
+| 管理 HTTP API | 25 个方法与路径组合 | [management-routes.csv](management-routes.csv) 中 16 个有通过记录，6 个有入口但完整验收仍待补齐，3 个缺处理器。配置、令牌与密码见 [配置验收](engine-config/README.md)、[CSRF 验收](admin-csrf/README.md) 和 [独立配置改密](admin-password/README.md)，封面见 [读取验收](app-cover/README.md) 与 [上传验收](cover-upload/README.md)，其余见 [只读状态](admin-readonly/README.md)、[文件浏览](admin-browse/README.md) 和 [诊断日志](admin-logs/README.md)。 |
 
 ## 已知功能差距
 
@@ -24,6 +24,8 @@
 候选包构建后的分支追加了诊断日志、CSRF 和 IPv6 UPnP。组合开发构建通过 62 项 Host 测试，另过 2 项采集助手测试及双栈 TLS、Windows DNS-SD 两项单独测试。原配对 Windows 客户端在隔离回环会话显示两次灰阶变化，管理接口也按顺序记录协商、首帧和退出。新功能尚需套件升级和实机网络验收。[诊断实播](admin-logs/README.md) · [IPv6 UPnP 验证](upnp/README.md)
 
 0.2.185.49 将上述三项打入同一个 Windows 套件。直接使用解包的 Host 和 Client，以已有 Windows 配对两次显示桌面。八级 SDR 灰阶的 56 组采样均匹配，实际安装升级、重启和平板实播待验收。[0.2.185.49 证据](windows-suite18549.md)
+
+0.2.185.49 构建后，分支又加入跨进程诊断记录、封面写入与独立配置改密。合并后的开发构建通过 67 项 Host 测试及 2 项采集助手测试。隔离 HTTPS 一并通过日志重启保留、封面写入回滚、改密并发与重启、旧配对复用和管理功能回归。已有 Windows 配对再次实播并验证 RTSP、首帧与退出记录跨工作进程保留。已安装服务改密、真实 IGDB 下载和套件升级重启仍需验收。[日志](admin-logs/README.md) · [封面](cover-upload/README.md) · [密码](admin-password/README.md)
 
 2026-11-29 在 Windows 上使用 RustAnything 5.0.2 对原始 C++ 行为进行录制和回放。
 

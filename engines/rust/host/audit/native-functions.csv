@@ -99,7 +99,7 @@ src/confighttp.cpp,984,1003,getConfig,unreviewed
 src/confighttp.cpp,1012,1021,getLocale,locale response replayed and Windows HTTPS tested (audit/admin-readonly)
 src/confighttp.cpp,1038,1076,saveConfig,unreviewed
 src/confighttp.cpp,1087,1141,getCover,cover status and payload replayed with Windows HTTPS integration (audit/app-cover)
-src/confighttp.cpp,1157,1204,uploadCover,unreviewed
+src/confighttp.cpp,1157,1204,uploadCover,replay and Windows TLS replacement rollback and paired retrieval verified; live CDN open (audit/cover-upload)
 src/confighttp.cpp,1214,1229,managePiuLinkDeviceAccess,unreviewed
 src/confighttp.cpp,1231,1262,preparePiuLinkDisplay,unreviewed
 src/confighttp.cpp,1264,1280,getPiuLinkState,unreviewed

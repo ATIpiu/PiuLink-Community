@@ -14,7 +14,7 @@ GET,/api/configLocale,admin-readonly response replay and authenticated Windows p
 GET,/api/covers/([0-9]+),app-cover replay and authenticated Windows profile test
 POST,/api/covers/upload,cover-upload response replay and authenticated Windows upload/rollback test; live IGDB transport parity open
 GET,/api/csrf-token,authenticated loopback HTTPS token issuance and lifecycle verified
-POST,/api/password,standalone Windows profile rotation replay and HTTPS test (installed rotation deferred)
+POST,/api/password,standalone Windows profile rotation replay and HTTPS test; installed rotation open
 POST,/api/pin,absent
 GET,/api/logs,admin-logs response replay and authenticated live worker diagnostics test; bounded redacted history retained across isolated Windows Host restart
 GET,/api/piulink/state,present; equivalence open
