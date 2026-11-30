@@ -41,14 +41,14 @@
 
 | Sunshine 行号和函数 | Rust 调用路径 | 核验 | 证据及剩余边界 |
 | --- | --- | --- | --- |
-| 269 `control_server_t::bind` | `session.rs::Transport::new`、`media.rs::stream` | 部分核验 | 已实测同一会话三路端口和双栈来源。Rust 在协商时绑定会话套接字；原版常驻共享监听。端口冲突下的原版返回和恢复未直接对照。 |
+| 269 `control_server_t::bind` | `control_transport/shared.rs::ControlHost` | 部分核验 | 共享 ENet 在协商时按实际本地地址绑定，释放最后一路后可重新绑定。Windows IPv4、IPv6 同端口双客户端已验证。 |
 | 296 `control_server_t::map` | `input.rs::SessionInput::receive`、`VideoRequest::decode`、`media.rs::stream` | 部分核验 | 原版运行时注册表由 Rust 固定分派取代，IDR 和引用作废的 26 个回调已回放，限于已映射报文。完整注册表含其他控制包，仍需逐项对照。 |
 | 300 `control_server_t::send` | `media/rate_control.rs::send` | 部分核验 | 两条现有路径都在 ENet 通道 0 发可靠包。码率 ACK 及连接恢复实测通过；发送失败时各类反馈的恢复没有完整原版对照。 |
 | 311 `control_server_t::flush` | `media.rs` 的 `enet.flush()` | 部分核验 | 已确认首次采集及切换采集时的 HDR 通知，以及主动结束调用 flush。完整发送时序及异常退出验证仍需补充。 |
 | 427 `encode_control` | `RateControl::send`、`wire/media_crypto.rs::control_packet` | 确认差异 | Rust 共用库能生成现代与旧式 nonce，但独立 Host 的实际控制入口固定走现代的 12 字节 nonce。Sunshine 还可以采用 16 字节旧式 nonce，且可发送明文控制包。 |
-| 482 `control_server_t::get_session` | `media.rs::stream` 的 `Event::Connect` | 确认差异 | Rust 同时校验协商 IP 和连接信息，拒绝不匹配的连接，实际 ENet 和原配对实播已测。原版对缺失会话 ID 能力的旧客户端保留仅 IP 匹配路径，当前 Host 未走该回退。 |
+| 482 `control_server_t::get_session` | `control_transport/shared.rs::Routes::event` | 部分核验 | 36 组原版连接令牌和已建连 peer 选择匹配，另有双客户端、错令牌、错来源和 PLAY 前连接的真实控制测试。旧客户端 IP 匹配仍缺。 |
 | 554 `control_server_t::call` | `SessionInput::receive`、`VideoRequest::decode` | 部分核验 | 加密、坏标签、重放及截断包有单测。26 条差分覆盖 IDR 和引用帧控制；旧式控制与完整事件分派仍有差距。 |
-| 573 `control_server_t::iterate` | `media.rs::stream` 的 ENet 循环、`control_transport.rs` | 确认差异 | 建连、拒绝、断开和 ENet 丢三次验证包后恢复有证据。原版授权 ENet 事件更新 `pingTimeout`，候选的流循环以有效视频端口探测刷新本地超时，须分别测静默、仅控制心跳和仅媒体探测。 |
+| 573 `control_server_t::iterate` | `control_transport/shared.rs::dispatch`、`media.rs::stream` | 部分核验 | 每个 ENet peer 独立分发、重试及清理。实测一路退出后另一路仍能解密报文。流循环按已配对控制事件及有效视频探测刷新期限。静默和单类探测仍需独立复测。 |
 | 793 `send_feedback_msg` | `gamepad.rs::Feedback::payload`、`media.rs::stream` | 部分核验 | 已接入普通震动、灯光和运动上报请求，补齐独立扳机震动和自适应扳机的共用报文。原 Windows ViGEm 回调没有这两类事件。物理客户端执行和发送失败恢复仍待测。 |
 | 898 `send_hdr_mode` | `RateControl::hdr`、`Capture::start_with_notice` | 部分核验 | 已确认头类型 `0x010e`、启用位和 13 个小端元数据字段的对应，且有原配对 HEVC/AV1 HDR 实播。字段极值、禁用和发送失败的直接差分仍需补齐。 |
 | 927 `send_piulink_ack` | `RateControl::reply` | 已核验 | 类型 `0x55a1`，8 字节小端操作和值，经受保护的通道发送。码率差分和实播验收见 [动态码率](bitrate/README.md)。 |
@@ -61,7 +61,7 @@
 | Sunshine 行号和函数 | Rust 调用路径 | 核验 | 证据及剩余边界 |
 | --- | --- | --- | --- |
 | 261 `while_starting_do_nothing` | `session.rs::Sessions::launch`、`Transport::run` | 部分核验 | Rust 通过协商和启动完成信号控制进程顺序，RTSP 提前播放拒绝已有测试。启动尚未完成时停服及并发竞争仍需对照。 |
-| 1786 `start_broadcast` | `media_udp.rs`、`Transport::new` | 部分核验 | Rust 音频和视频现在按实际本地地址及固定端口共享套接字。会话准入、ENet 控制和桌面采集仍需共享化。 |
+| 1786 `start_broadcast` | `media_udp.rs`、`control_transport/shared.rs`、`Transport::new` | 部分核验 | Rust 音频、视频及 ENet 按实际本地地址及固定端口共享。会话准入和桌面采集共享仍需接入。 |
 | 1853 `end_broadcast` | `Sessions::shutdown`、`media.rs` 退出、`audio.rs::Drop` | 部分核验 | 同机客户端断开后可回到空闲，实机停服曾验证恢复音频及清理测试应用。最新候选的安装版重启和卡住线程等异常路径仍需测量。 |
 | 1940 `videoThread` | `media.rs::stream` 的 Cookie、qWAVE 与 `Capture::start_with_notice` | 部分核验 | 确认视频探测成功后才绑定输出及启动采集。qWAVE 拒绝时有原配对实播证据。缺少探测或协商超时时的完整 Windows 恢复矩阵待补。 |
 | 1962 `audioThread` | `audio.rs::start`、`transmit` | 部分核验 | 校验 Cookie 后开音频并注册 qWAVE，声音切换和断开恢复有实播。未收到探测、采集失败、并发关闭与原版的组合仍未完整对照。 |

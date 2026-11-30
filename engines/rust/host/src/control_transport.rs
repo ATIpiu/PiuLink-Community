@@ -4,40 +4,67 @@ use crate::{
 };
 use rusty_enet::{PacketReceived, Socket, SocketOptions, MTU_MAX};
 use std::{
+    collections::{HashMap, HashSet},
     io,
     net::{SocketAddr, UdpSocket},
 };
 mod qos;
+mod shared;
 use qos::{Decision, Handshake};
+pub(crate) use shared::{ControlHost, Endpoint, Incoming};
 
-pub(super) struct ControlSocket<'a> {
+struct ControlSocket<'a> {
     socket: &'a UdpSocket,
-    client: HostAddress,
-    candidate: Option<SocketAddr>,
+    clients: HashMap<SocketAddr, usize>,
+    tags: HashMap<SocketAddr, PeerQos<'a>>,
+}
+
+struct PeerQos<'a> {
     handshake: Handshake,
     flow: Option<Flow<'a>>,
 }
 
 impl<'a> ControlSocket<'a> {
-    pub(super) fn new(socket: &'a UdpSocket, client: HostAddress) -> Self {
+    fn new(socket: &'a UdpSocket) -> Self {
         Self {
             socket,
-            client,
-            candidate: None,
-            handshake: Handshake::Starting,
-            flow: None,
+            clients: HashMap::new(),
+            tags: HashMap::new(),
         }
     }
 
-    pub(super) fn accept(&mut self, peer: SocketAddr) {
-        if self.candidate != Some(peer) {
-            self.flow = None;
+    fn allow(&mut self, client: HostAddress) {
+        *self.clients.entry(client.with_port(0)).or_default() += 1;
+    }
+
+    fn remove_client(&mut self, client: HostAddress) {
+        let addr = client.with_port(0);
+        if let Some(count) = self.clients.get_mut(&addr) {
+            *count -= 1;
+            if *count == 0 {
+                self.clients.remove(&addr);
+                self.tags
+                    .retain(|peer, _| HostAddress::from(*peer) != client);
+            }
         }
-        self.handshake.accept();
+    }
+
+    fn accept(&mut self, peer: SocketAddr) {
+        if let Some(tag) = self.tags.get_mut(&peer) {
+            tag.handshake.accept();
+        }
+    }
+
+    fn discard(&mut self, peer: SocketAddr) {
+        self.tags.remove(&peer);
+    }
+
+    fn retain_peers(&mut self, live: &HashSet<SocketAddr>) {
+        self.tags.retain(|peer, _| live.contains(peer));
     }
 }
 
-// The dedicated ENet Host uses no checksum or compression. VERIFY_CONNECT
+// The ENet Host uses no checksum or compression. VERIFY_CONNECT
 // is its first command in a server handshake datagram. A timestamp adds two
 // bytes to the header. Inspect only datagrams produced by the local Host.
 fn verification(packet: &[u8]) -> bool {
@@ -60,26 +87,34 @@ impl Socket for ControlSocket<'_> {
     }
 
     fn send(&mut self, peer: SocketAddr, packet: &[u8]) -> io::Result<usize> {
-        let verify = HostAddress::from(peer) == self.client
-            && self.candidate.is_none_or(|address| address == peer)
+        let verify = self
+            .clients
+            .contains_key(&HostAddress::from(peer).with_port(0))
             && verification(packet);
-        if verify {
-            match self.handshake.before_verification() {
+        let mut tag = verify.then(|| {
+            self.tags.entry(peer).or_insert_with(|| PeerQos {
+                handshake: Handshake::Starting,
+                flow: None,
+            })
+        });
+        if let Some(tag) = tag.as_deref_mut() {
+            match tag.handshake.before_verification() {
                 Decision::Register => {
-                    self.candidate = Some(peer);
-                    self.flow = Flow::enable(self.socket, peer, Traffic::Control, true);
+                    tag.flow = Flow::enable(self.socket, peer, Traffic::Control, true);
                 }
                 Decision::Keep => {}
                 Decision::Remove => {
-                    self.flow = None;
+                    tag.flow = None;
                     eprintln!("ENet control handshake retry without qWAVE");
                 }
             }
         }
         match self.socket.send_to(packet, peer) {
             Ok(size) => {
-                if verify && size == packet.len() {
-                    self.handshake.sent();
+                if size == packet.len() {
+                    if let Some(tag) = tag {
+                        tag.handshake.sent();
+                    }
                 }
                 Ok(size)
             }
@@ -94,7 +129,17 @@ impl Socket for ControlSocket<'_> {
     ) -> io::Result<Option<(SocketAddr, PacketReceived)>> {
         match self.socket.recv_from(buffer) {
             Ok((size, peer)) => Ok(Some((peer, PacketReceived::Complete(size)))),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::Interrupted
+                ) || error.raw_os_error() == Some(10040) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
@@ -143,16 +188,23 @@ mod tests {
         let settings = || {
             let now = now.clone();
             HostSettings {
-                peer_limit: 1,
+                peer_limit: 2,
                 time: Box::new(move || now.get()),
                 ..Default::default()
             }
         };
-        let mut server =
-            Host::new(ControlSocket::new(&socket, address.into()), settings()).unwrap();
+        let mut server = Host::new(ControlSocket::new(&socket), settings()).unwrap();
+        server.socket_mut().allow(address.into());
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_addr = udp.local_addr().unwrap();
         let mut client = Host::new(DropVerification(udp, 0), settings()).unwrap();
+        let unaffected_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let unaffected_addr = unaffected_socket.local_addr().unwrap();
+        let mut unaffected = Host::new(unaffected_socket, settings()).unwrap();
+        unaffected.connect(address, 1, 456).unwrap();
         client.connect(address, 1, 123).unwrap();
+        let mut recovered = false;
+        let mut unaffected_arrived = false;
         for tick in 0..1200 {
             now.set(Duration::from_millis(tick * 10));
             while let Some(event) = client.service().unwrap() {
@@ -161,22 +213,54 @@ mod tests {
                         .unwrap();
                 }
             }
+            while let Some(event) = unaffected.service().unwrap() {
+                if let Event::Connect { peer, .. } = event {
+                    peer.send(0, &Packet::reliable(b"unaffected".as_slice()))
+                        .unwrap();
+                }
+            }
             while let Some(event) = server.service().unwrap() {
                 match event {
                     Event::Connect { peer, data } => {
-                        assert_eq!(data, 123);
                         let peer = peer.address().unwrap();
-                        assert!(server.socket().handshake == Handshake::Untagged);
+                        assert_eq!(
+                            peer,
+                            if data == 123 {
+                                client_addr
+                            } else {
+                                unaffected_addr
+                            }
+                        );
                         server.socket_mut().accept(peer);
+                        match data {
+                            123 => assert!(
+                                server.socket().tags[&client_addr].handshake == Handshake::Untagged
+                            ),
+                            456 => assert!(
+                                server.socket().tags[&unaffected_addr].handshake
+                                    == Handshake::Confirmed
+                            ),
+                            _ => panic!("unknown connect data"),
+                        }
                     }
-                    Event::Receive { packet, .. } => {
-                        assert_eq!(client.socket().1, 3);
-                        assert_eq!(packet.data(), b"recovered");
-                        assert!(server.socket().handshake == Handshake::Untagged);
-                        return;
+                    Event::Receive { peer, packet, .. } => {
+                        if peer.address() == Some(client_addr) {
+                            assert_eq!(packet.data(), b"recovered");
+                            recovered = true;
+                        } else {
+                            assert_eq!(peer.address(), Some(unaffected_addr));
+                            assert_eq!(packet.data(), b"unaffected");
+                            unaffected_arrived = true;
+                        }
                     }
                     _ => {}
                 }
+            }
+            if recovered && unaffected_arrived {
+                assert_eq!(client.socket().1, 3);
+                assert!(server.socket().tags[&client_addr].handshake == Handshake::Untagged);
+                assert!(server.socket().tags[&unaffected_addr].handshake == Handshake::Confirmed);
+                return;
             }
         }
         panic!(

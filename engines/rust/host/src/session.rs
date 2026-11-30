@@ -12,7 +12,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
     io::{Read, Write},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -36,6 +36,7 @@ pub struct Sessions {
     registry: Arc<Mutex<Registry>>,
     diagnostics: Arc<Diagnostics>,
     media_udp: crate::media_udp::MediaUdp,
+    control_host: crate::control_transport::ControlHost,
     base: u16,
     audio_sinks: Option<AudioSinks>,
     fec_percentage: u32,
@@ -183,6 +184,7 @@ impl Sessions {
             })),
             diagnostics: Arc::new(diagnostics),
             media_udp: crate::media_udp::MediaUdp::default(),
+            control_host: crate::control_transport::ControlHost::default(),
             base,
             audio_sinks,
             fec_percentage,
@@ -302,7 +304,9 @@ impl Sessions {
             .context("RTSP listener closed")?
             .try_clone()?;
         let port = listener.local_addr()?.port();
-        let mut transport = Transport::new(&self.media_udp, local, peer, Some(self.base), encoder)?;
+        let mut transport = Transport::new(
+            &self.media_udp, &self.control_host, local, peer, Some(self.base), encoder,
+        )?;
         transport.fec_percentage = self.fec_percentage;
         transport.ping_timeout = self.ping_timeout;
         transport.windows = Some(self.windows.clone());
@@ -584,7 +588,7 @@ struct Transport {
     windows: Option<Arc<WindowsSessionSettings>>,
     audio: crate::media_udp::Endpoint,
     video: crate::media_udp::Endpoint,
-    control: UdpSocket,
+    control: crate::control_transport::Endpoint,
     ping: String,
     connect: u32,
     id: String,
@@ -593,6 +597,7 @@ const MAX_RTSP_PAYLOAD_SIZE: u32 = 65_536;
 impl Transport {
     fn new(
         media_udp: &crate::media_udp::MediaUdp,
+        control_host: &crate::control_transport::ControlHost,
         local: HostAddress,
         peer: HostAddress,
         base: Option<u16>,
@@ -603,6 +608,7 @@ impl Transport {
         let address = |offset| local.with_port(base.map_or(0, |p| p + offset));
         let ping = format!("{:016X}", OsRng.next_u64());
         let cookie = ping.as_bytes().try_into()?;
+        let connect = OsRng.next_u32();
         let (live, changes) = media::LiveCapture::channel();
         Ok(Self {
             live,
@@ -622,9 +628,9 @@ impl Transport {
             windows: None,
             audio: media_udp.subscribe(address(11), peer, cookie, false)?,
             video: media_udp.subscribe(address(9), peer, cookie, true)?,
-            control: UdpSocket::bind(address(10))?,
+            control: control_host.register(address(10), peer, connect)?,
             ping,
-            connect: OsRng.next_u32(),
+            connect,
             id: uuid::Uuid::new_v4().simple().to_string(),
         })
     }
@@ -710,21 +716,21 @@ impl Transport {
                         .next()
                         .unwrap_or("");
                     let stream = match kind {
-                        "audio" => Some((1, self.audio.socket(), format!("X-SS-Ping-Payload: {}", self.ping))),
-                        "video" => Some((2, self.video.socket(), format!("X-SS-Ping-Payload: {}", self.ping))),
+                        "audio" => Some((1, self.audio.socket().local_addr()?.port(), format!("X-SS-Ping-Payload: {}", self.ping))),
+                        "video" => Some((2, self.video.socket().local_addr()?.port(), format!("X-SS-Ping-Payload: {}", self.ping))),
                         "control" => Some((
                             4,
-                            &self.control,
+                            self.control.local_addr().port(),
                             format!("X-SS-Connect-Data: {}", self.connect),
                         )),
                         _ => None,
                     };
-                    if let Some((bit, sock, hdr)) = stream {
+                    if let Some((bit, port, hdr)) = stream {
                         setup |= bit;
                         extra = format!(
                             "Session: {};timeout = 90\r\nTransport: server_port={}\r\n{hdr}\r\n",
                             self.id,
-                            sock.local_addr()?.port()
+                            port
                         );
                         200
                     } else {
@@ -775,6 +781,9 @@ impl Transport {
                 rtsp_record::seal(key, true, outgoing, &mut record),
                 "RTSP reply encryption failed"
             );
+            if play && !stop.load(Ordering::Acquire) {
+                self.control.activate()?;
+            }
             socket.write_all(&record)?;
             drop(socket);
             if play {
@@ -787,14 +796,12 @@ impl Transport {
                 diagnostics.record(Event::SessionNegotiated);
                 let ping_timeout = self.ping_timeout;
                 return media::stream(
-                    peer,
                     self.video.socket().local_addr()?.ip(),
                     self.audio,
                     self.audio_route,
                     key_id,
                     self.control,
                     self.video,
-                    self.connect,
                     key,
                     mode.unwrap(),
                     self.output.as_deref(),
@@ -942,7 +949,7 @@ fn read_exact_before(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Shutdown};
+    use std::net::{Ipv4Addr, Shutdown, UdpSocket};
 
     fn active_session(owner: Vec<u8>, done: Arc<AtomicBool>) -> Active {
         let (live, _changes) = media::LiveCapture::channel();
@@ -970,6 +977,7 @@ mod tests {
             })),
             diagnostics: Arc::new(Diagnostics::default()),
             media_udp: crate::media_udp::MediaUdp::default(),
+            control_host: crate::control_transport::ControlHost::default(),
             base: 0,
             audio_sinks: None,
             fec_percentage: crate::stream_budget::DEFAULT_FEC_PERCENT,
@@ -1103,7 +1111,11 @@ mod tests {
     }
 
     fn test_transport(address: HostAddress, encoder: Selection) -> Transport {
-        Transport::new(&crate::media_udp::MediaUdp::default(), address, address, None, encoder)
+        Transport::new(
+            &crate::media_udp::MediaUdp::default(),
+            &crate::control_transport::ControlHost::default(),
+            address, address, None, encoder,
+        )
             .unwrap()
     }
 
@@ -1315,7 +1327,7 @@ mod tests {
         let ports = [
             ("audio", transport.audio.socket().local_addr().unwrap().port()),
             ("video", transport.video.socket().local_addr().unwrap().port()),
-            ("control", transport.control.local_addr().unwrap().port()),
+            ("control", transport.control.local_addr().port()),
         ];
 
         thread::scope(|scope| {
@@ -1516,7 +1528,6 @@ mod tests {
             client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             for (socket, tag) in [
                 (transport.video.socket(), b'V'),
-                (&transport.control, b'C'),
                 (transport.audio.socket(), b'A'),
             ] {
                 let bound = socket.local_addr().unwrap();

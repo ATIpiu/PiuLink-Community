@@ -1,6 +1,6 @@
 use crate::{
     codec::Codec,
-    control_transport::ControlSocket,
+    control_transport::{Endpoint, Incoming},
     encoded_frame::EncodedFrame,
     encoder_policy::{Backend, Selection},
     video_cipher::VideoCipher,
@@ -9,7 +9,6 @@ use crate::{
     video_sender::{pl_video_shard, pl_video_source},
 };
 use anyhow::{ensure, Context, Result};
-use rusty_enet::{Event, Host, HostSettings};
 use std::{
     io::{BufReader, Write},
     net::{SocketAddr, UdpSocket},
@@ -1072,14 +1071,12 @@ impl Sender {
 }
 
 pub fn stream(
-    client: crate::listener::HostAddress,
     local_ip: std::net::IpAddr,
     audio: crate::media_udp::Endpoint,
     mut audio_route: Option<crate::audio_route::Route>,
     key_id: u32,
-    control: UdpSocket,
+    control: Endpoint,
     video: crate::media_udp::Endpoint,
-    connect: u32,
     key: &[u8; 16],
     mut mode: Mode,
     output: Option<&str>,
@@ -1094,19 +1091,11 @@ pub fn stream(
     ping_timeout: Duration,
 ) -> Result<()> {
     let video_socket = video.socket();
-    let mut enet = Host::new(
-        ControlSocket::new(&control, client),
-        HostSettings {
-            peer_limit: 2,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| anyhow::anyhow!("ENet initialization: {e:?}"))?;
     let mut capture = None;
     let mut first_sent = false;
     let mut audio_socket = Some(audio);
     let mut sound = None;
-    let mut peer_id = None;
+    let mut connected = false;
     let mut input = crate::input::SessionInput::new(input_settings);
     let mut display_switch: Option<thread::JoinHandle<()>> = None;
     let mut refresh = Refresh::default();
@@ -1128,28 +1117,19 @@ pub fn stream(
         cipher: VideoCipher::new(key).context("invalid video key")?,
     };
     while !stop.load(Ordering::Acquire) && !last.expired() {
-        while let Some(event) = enet.service().context("servicing control channel")? {
-            let mut accepted = None;
-            let mut authenticated_event = false;
+        while let Some(event) = control.poll() {
             match event {
-                Event::Connect { peer, data }
-                    if data == connect
-                        && peer_id.is_none()
-                        && peer.address().is_some_and(|p| crate::listener::HostAddress::from(p) == client) =>
-                {
-                    peer_id = Some(peer.id());
-                    accepted = peer.address();
-                    authenticated_event = true;
+                Incoming::Connected => {
+                    connected = true;
                     eprintln!("Control connected");
                 }
-                Event::Connect { peer, .. } => peer.disconnect_now(0),
-                Event::Disconnect { peer, .. } if Some(peer.id()) == peer_id => return Ok(()),
-                Event::Receive { peer, packet, .. } if Some(peer.id()) == peer_id => {
+                Incoming::Disconnected => return Ok(()),
+                Incoming::Packet(packet) => {
                     use crate::video_control::VideoRequest;
-                    match input.receive(key, packet.data())? {
+                    match input.receive(key, &packet)? {
                         Some(VideoRequest::Extension { operation, value }) => {
                             if mode.control_v13 {
-                                rates.receive(operation, value, peer, key)?;
+                                rates.receive(operation, value, &control, key)?;
                             }
                         }
                         Some(VideoRequest::Invalidate { first, last }) => {
@@ -1162,16 +1142,9 @@ pub fn stream(
                         }
                         None => {}
                     }
-                    authenticated_event = true;
                 }
-                _ => {}
             }
-            if authenticated_event {
-                last = crate::session_timeout::Deadline::new(ping_timeout);
-            }
-            if let Some(peer) = accepted {
-                enet.socket_mut().accept(peer);
-            }
+            last = crate::session_timeout::Deadline::new(ping_timeout);
         }
         input.flush_input()?;
         if input.take_cursor_toggle() {
@@ -1202,15 +1175,15 @@ pub fn stream(
         }
         input.poll_keyboard()?;
         input.poll_pointers();
-        if let Some(id) = peer_id.filter(|_| first_sent) {
+        if connected && first_sent {
             while let Some(feedback) = input.gamepads.feedback() {
                 let (kind, bytes, size) = feedback.payload();
-                rates.send(kind, &bytes[..size], enet.peer_mut(id), key)?;
+                rates.send(kind, &bytes[..size], &control, key)?;
             }
             rates.poll(
                 &live,
                 capture.as_ref().is_some_and(Capture::native_rate),
-                enet.peer_mut(id),
+                &control,
                 key,
             )?;
         }
@@ -1223,13 +1196,13 @@ pub fn stream(
             dest = Some(addr);
             last = crate::session_timeout::Deadline::new(ping_timeout);
         }
-        if let (Some(id), Some(addr)) = (peer_id, dest) {
+        if let Some(addr) = dest.filter(|_| connected) {
             if capture.is_none() {
                 let (started, target) =
                     Capture::start_with_notice(
                         mode, output, capture_method, capture_adapter, None, true, |hdr| {
-                        rates.hdr(hdr, enet.peer_mut(id), key)?;
-                        enet.flush();
+                        rates.hdr(hdr, &control, key)?;
+                        control.flush();
                         Ok(())
                     })?;
                 input.select_target(target)?;
@@ -1268,13 +1241,13 @@ pub fn stream(
                     let keyframe = next.first.take().context("missing switch keyframe")?;
                     let captured = next.presentation_time(keyframe.pts);
                     if next_mode.main10 && next.hdr != capture.hdr {
-                        rates.hdr(next.hdr, enet.peer_mut(peer_id.unwrap()), key)?;
-                        enet.flush();
+                        rates.hdr(next.hdr, &control, key)?;
+                        control.flush();
                     }
                     sender.send(video_socket, addr, &keyframe, captured, next_mode)?;
                     next.sent(&keyframe, sender.frame);
                     if let Some(kbps) = keyframe.target_update {
-                        rates.reply(1, kbps, enet.peer_mut(peer_id.unwrap()), key)?;
+                        rates.reply(1, kbps, &control, key)?;
                     }
                     mode = next_mode;
                     refresh = Refresh::default();
@@ -1317,7 +1290,7 @@ pub fn stream(
                         }
                     }
                     if let Some(kbps) = frame.target_update {
-                        rates.reply(1, kbps, enet.peer_mut(peer_id.unwrap()), key)?;
+                        rates.reply(1, kbps, &control, key)?;
                     }
                     if !first_sent {
                         live.initialized(output, mode, capture_method, capture_adapter);
@@ -1356,13 +1329,13 @@ pub fn stream(
             .timer
             .wait_until(Instant::now() + Duration::from_millis(1))?;
     }
-    if let Some(id) = peer_id.filter(|_| stop.load(Ordering::Acquire)) {
+    if connected && stop.load(Ordering::Acquire) {
         // GameStream's graceful termination reason is big endian inside the control record.
         let reason = 0x80030023_u32.to_be_bytes();
-        if let Err(error) = rates.send(0x0109, &reason, enet.peer_mut(id), key) {
+        if let Err(error) = rates.send(0x0109, &reason, &control, key) {
             eprintln!("Control termination could not be sent: {error}");
         }
-        enet.flush();
+        control.flush();
     }
     Ok(())
 }

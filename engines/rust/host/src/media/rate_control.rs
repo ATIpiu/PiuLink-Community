@@ -1,8 +1,7 @@
 use super::LiveCapture;
-use crate::control_transport::ControlSocket;
+use crate::control_transport::Endpoint;
 use crate::video_control::{extension, Extension, RateRequest};
 use anyhow::{ensure, Context, Result};
-use rusty_enet::{Packet, Peer};
 use std::{
     collections::VecDeque,
     sync::{mpsc, Arc},
@@ -23,11 +22,11 @@ impl RateControl {
         &mut self,
         operation: u32,
         value: u32,
-        peer: &mut Peer<ControlSocket<'_>>,
+        endpoint: &Endpoint,
         key: &[u8; 16],
     ) -> Result<()> {
         match extension(operation, value) {
-            Some(Extension::Reply(value)) => self.reply(operation, value, peer, key)?,
+            Some(Extension::Reply(value)) => self.reply(operation, value, endpoint, key)?,
             Some(Extension::Capabilities) => self.capabilities_requested = true,
             Some(Extension::CurrentBitrate) => self.bitrate_requested = true,
             Some(Extension::Change(request)) => {
@@ -39,7 +38,7 @@ impl RateControl {
                 } else if self.pending.len() < 16 {
                     self.pending.push_back(request);
                 } else {
-                    self.reply(operation, 0, peer, key)?;
+                    self.reply(operation, 0, endpoint, key)?;
                 }
             }
             None => {}
@@ -51,11 +50,11 @@ impl RateControl {
         &mut self,
         live: &Arc<LiveCapture>,
         native: bool,
-        peer: &mut Peer<ControlSocket<'_>>,
+        endpoint: &Endpoint,
         key: &[u8; 16],
     ) -> Result<()> {
         if self.capabilities_requested {
-            self.reply(0, if native { 5 } else { 1 }, peer, key)?;
+            self.reply(0, if native { 5 } else { 1 }, endpoint, key)?;
             self.capabilities_requested = false;
         }
         if let Some((operation, result)) = &self.applying {
@@ -66,11 +65,11 @@ impl RateControl {
             };
             let op = *operation;
             self.applying = None;
-            self.reply(op, confirmed, peer, key)?;
+            self.reply(op, confirmed, endpoint, key)?;
         }
         if self.bitrate_requested {
             if let Some(bitrate) = live.bitrate() {
-                self.reply(2, bitrate, peer, key)?;
+                self.reply(2, bitrate, endpoint, key)?;
                 eprintln!("Live encoder bitrate readback {bitrate} kbps");
                 self.bitrate_requested = false;
             }
@@ -96,7 +95,7 @@ impl RateControl {
             if started.is_ok() {
                 self.applying = Some((op, result));
             } else {
-                self.reply(op, 0, peer, key)?;
+                self.reply(op, 0, endpoint, key)?;
             }
         }
         Ok(())
@@ -106,13 +105,13 @@ impl RateControl {
         &mut self,
         operation: u32,
         value: u32,
-        peer: &mut Peer<ControlSocket<'_>>,
+        endpoint: &Endpoint,
         key: &[u8; 16],
     ) -> Result<()> {
         let mut payload = [0; 8];
         payload[..4].copy_from_slice(&operation.to_le_bytes());
         payload[4..].copy_from_slice(&value.to_le_bytes());
-        self.send(0x55a1, &payload, peer, key)?;
+        self.send(0x55a1, &payload, endpoint, key)?;
         if operation == 1 {
             eprintln!("Live encoder bitrate ACK {value} kbps");
         } else if operation == 3 {
@@ -124,7 +123,7 @@ impl RateControl {
     pub(super) fn hdr(
         &mut self,
         metadata: Option<[u16; 13]>,
-        peer: &mut Peer<ControlSocket<'_>>,
+        endpoint: &Endpoint,
         key: &[u8; 16],
     ) -> Result<()> {
         let mut payload = [0; 27];
@@ -134,7 +133,7 @@ impl RateControl {
                 field.copy_from_slice(&value.to_le_bytes());
             }
         }
-        self.send(0x010e, &payload, peer, key)?;
+        self.send(0x010e, &payload, endpoint, key)?;
         eprintln!("HDR display mode: {}", metadata.is_some());
         Ok(())
     }
@@ -143,7 +142,7 @@ impl RateControl {
         &mut self,
         kind: u16,
         payload: &[u8],
-        peer: &mut Peer<ControlSocket<'_>>,
+        endpoint: &Endpoint,
         key: &[u8; 16],
     ) -> Result<()> {
         let seq = self
@@ -160,8 +159,6 @@ impl RateControl {
             crate::media_crypto::control(key, true, true, seq, &mut record),
             "encoding control reply"
         );
-        peer.send(0, &Packet::reliable(record))
-            .context("sending control reply")
-            .map(|_| ())
+        endpoint.send(record).context("sending control reply")
     }
 }
