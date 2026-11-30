@@ -33,7 +33,7 @@ struct Active {
     done: Arc<AtomicBool>,
 }
 pub struct Sessions {
-    registry: Mutex<Registry>,
+    registry: Arc<Mutex<Registry>>,
     diagnostics: Arc<Diagnostics>,
     rtsp: TcpListener,
     base: u16,
@@ -57,6 +57,39 @@ struct Registry {
     application: Option<Arc<ApplicationSession>>,
     local_playback: bool,
     used_keys: std::collections::HashSet<[u8; 32]>,
+}
+
+impl Registry {
+    fn prune_finished_active(&mut self) -> Option<Active> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.done.load(Ordering::Acquire))
+        {
+            self.active.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn finish_active_session(registry: &std::sync::Weak<Mutex<Registry>>, done: &Arc<AtomicBool>) {
+    done.store(true, Ordering::Release);
+    if let Some(registry) = registry.upgrade() {
+        let retired = {
+            let mut registry = registry.lock().unwrap();
+            if registry
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.done, done))
+            {
+                registry.active.take()
+            } else {
+                None
+            }
+        };
+        drop(retired);
+    }
 }
 
 fn playback_mode(request: Option<&str>, retained: Option<bool>) -> Result<bool> {
@@ -142,7 +175,7 @@ impl Sessions {
         diagnostics: Diagnostics,
     ) -> Result<Self> {
         Ok(Self {
-            registry: Mutex::default(),
+            registry: Arc::new(Mutex::default()),
             diagnostics: Arc::new(diagnostics),
             rtsp: bind.tcp(base.checked_add(21).context("invalid RTSP port")?)?,
             base,
@@ -169,8 +202,9 @@ impl Sessions {
     }
 
     pub fn status(&self) -> (Option<i32>, bool) {
-        let registry = self.registry.lock().unwrap();
-        match registry
+        let mut registry = self.registry.lock().unwrap();
+        let retired = registry.prune_finished_active();
+        let status = match registry
             .active
             .as_ref()
             .filter(|s| !s.done.load(Ordering::Acquire))
@@ -184,7 +218,10 @@ impl Sessions {
                     .map(|a| a.id),
                 false,
             ),
-        }
+        };
+        drop(registry);
+        drop(retired);
+        status
     }
     pub fn active_encoder(&self) -> Option<Selection> {
         self.registry.lock().unwrap().active.as_ref()
@@ -222,6 +259,12 @@ impl Sessions {
         let mut key = Zeroizing::new([0; 16]);
         hex::decode_to_slice(q.get("rikey").context("missing session key")?, &mut key[..])?;
         let mut registry = self.registry.lock().unwrap();
+        let retired = registry.prune_finished_active();
+        if retired.is_some() {
+            drop(registry);
+            drop(retired);
+            registry = self.registry.lock().unwrap();
+        }
         if registry.stopping {
             return Ok(None);
         }
@@ -325,6 +368,7 @@ impl Sessions {
         drop(registry);
         let (confirm, pending) = std::sync::mpsc::channel();
         let diagnostics = self.diagnostics.clone();
+        let worker_registry = Arc::downgrade(&self.registry);
         let worker = thread::Builder::new()
             .name("piulink-session".into())
             .spawn(move || {
@@ -337,8 +381,9 @@ impl Sessions {
                 })();
                 if let Err(e) = started {
                     diagnostics.record(Event::SessionFailed);
+                    drop(transport);
                     drop(display_mode);
-                    worker_done.store(true, Ordering::Release);
+                    finish_active_session(&worker_registry, &worker_done);
                     let _ = confirm.send(Err(e));
                     return;
                 }
@@ -362,14 +407,14 @@ impl Sessions {
                     diagnostics.record(Event::NegotiationEnded);
                 }
                 drop(display_mode);
-                worker_done.store(true, Ordering::Release);
+                finish_active_session(&worker_registry, &worker_done);
             });
         if let Err(e) = worker {
             self.diagnostics.record(Event::SessionFailed);
             if let Some(app) = new_app {
                 app.stop.store(true, Ordering::Release);
             }
-            done.store(true, Ordering::Release);
+            finish_active_session(&Arc::downgrade(&self.registry), &done);
             return Err(e.into());
         }
         Ok(Some(Launch(pending)))
@@ -854,6 +899,77 @@ fn read_exact_before(socket: &mut TcpStream, buffer: &mut [u8], deadline: Instan
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Shutdown};
+
+    fn active_session(owner: Vec<u8>, done: Arc<AtomicBool>) -> Active {
+        let (live, _changes) = media::LiveCapture::channel();
+        Active {
+            lease: None,
+            encoder: Selection {
+                backend: crate::encoder_policy::Backend::Nvenc,
+                support: crate::codec_support::CodecSupport::AVC_ONLY,
+            },
+            live,
+            app_id: 1,
+            playing: Arc::new(AtomicBool::new(false)),
+            owner,
+            stop: Arc::new(AtomicBool::new(false)),
+            done,
+        }
+    }
+
+    fn test_sessions(active: Active) -> Sessions {
+        Sessions {
+            registry: Arc::new(Mutex::new(Registry {
+                active: Some(active),
+                ..Registry::default()
+            })),
+            diagnostics: Arc::new(Diagnostics::default()),
+            rtsp: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            base: 0,
+            audio_sinks: None,
+            fec_percentage: crate::stream_budget::DEFAULT_FEC_PERCENT,
+            ping_timeout: Duration::from_secs(1),
+            input: crate::input::Settings::read(""),
+            windows: Arc::new(WindowsSessionSettings { nvidia: None }),
+        }
+    }
+
+    #[test]
+    fn completed_session_is_removed_before_status_is_reported() {
+        let done = Arc::new(AtomicBool::new(true));
+        let sessions = test_sessions(active_session(vec![1, 2, 3], done));
+        assert_eq!(sessions.status(), (None, false));
+        assert!(sessions.registry.lock().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn late_old_session_completion_cannot_prune_same_owner_reconnect() {
+        let owner = vec![0xa1; 32];
+        let old_done = Arc::new(AtomicBool::new(false));
+        let sessions = test_sessions(active_session(owner.clone(), old_done.clone()));
+        old_done.store(true, Ordering::Release);
+        let new_done = Arc::new(AtomicBool::new(false));
+        sessions.registry.lock().unwrap().active =
+            Some(active_session(owner.clone(), new_done.clone()));
+
+        finish_active_session(&Arc::downgrade(&sessions.registry), &old_done);
+
+        let registry = sessions.registry.lock().unwrap();
+        let active = registry.active.as_ref().expect("new session remains registered");
+        assert_eq!(active.owner, owner);
+        assert!(Arc::ptr_eq(&active.done, &new_done));
+        assert!(!active.done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pending_session_is_not_pruned() {
+        let sessions = test_sessions(active_session(
+            vec![0x5a; 32],
+            Arc::new(AtomicBool::new(false)),
+        ));
+        assert_eq!(sessions.status(), (Some(1), false));
+        assert!(sessions.registry.lock().unwrap().active.is_some());
+    }
 
     fn loopback() -> HostAddress {
         "127.0.0.1".parse().unwrap()

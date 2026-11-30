@@ -44,3 +44,18 @@ PLAY returns 455 after the rejected proposal. The same connection then
 accepts valid ANNOUNCE and PLAY. The normal .46 receiver used its original
 pairing to negotiate and render HEVC 720p60 at 60.0 FPS with both stereo
 markers.
+
+## Completed sessions and reconnect
+
+The Rust Host removes completed media sessions from the registry after
+transport and display teardown. Status and launch also discard a completed
+entry if they observe it before the worker removes it. Pending sessions
+remain visible. Removal uses the identity of the completed worker, so late
+cleanup cannot remove a new session from the same paired device.
+
+RustAnything matched both running and stopping states from the pinned
+Sunshine cleanup function. Eleven session tests passed, including cleanup,
+pending state and a late old worker. Two successive streams with the
+original Windows pairing each rendered 60.1 FPS with stereo markers from
+the secondary SDR output. Disconnecting after each run restored that
+output and returned the Host to idle.
