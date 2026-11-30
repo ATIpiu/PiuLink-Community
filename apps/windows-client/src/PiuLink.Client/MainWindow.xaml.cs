@@ -56,7 +56,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 UpdateMessage.Text = "正在下载安装包…";
                 var file = await PiuLink.Updates.ReleaseDownload.PrepareAsync(channel, _availableUpdate);
                 _installer = file.Path;
-                UpdateMessage.Text = "安装包已校验。";
+                UpdateMessage.Text = $"{_availableUpdate.Version} 安装包已校验。";
                 UpdateButton.Content = "打开安装程序";
             } else {
                 UpdateMessage.Text = "正在检查更新…";
@@ -66,7 +66,15 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 if (_availableUpdate != null) UpdateButton.Content = "下载更新";
             }
         }
-        catch (Exception ex) { UpdateMessage.Text = ex.Message; }
+        catch (Exception ex)
+        {
+            if (_installer == null)
+            {
+                _availableUpdate = null;
+                UpdateButton.Content = "检查更新";
+            }
+            UpdateMessage.Text = ex.Message;
+        }
         finally { UpdateButton.IsEnabled = true; }
     }
 

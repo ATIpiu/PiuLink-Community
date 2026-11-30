@@ -52,20 +52,22 @@ public class UpdateActivity extends ThemedActivity {
                 String json = Mobile.checkUpdate(channel, BuildConfig.VERSION_NAME);
                 if ("null".equals(json)) runOnUiThread(() -> offer(getString(R.string.update_current), getString(android.R.string.ok), this::finish));
                 else {
-                    String version = new JSONObject(json).getString("version");
-                    runOnUiThread(() -> offer(getString(R.string.update_available, version), getString(R.string.update_download), this::download));
+                    JSONObject release = new JSONObject(json);
+                    String version = release.getString("version");
+                    String sha256 = release.getString("sha256");
+                    runOnUiThread(() -> offer(getString(R.string.update_available, version), getString(R.string.update_download), () -> download(version, sha256)));
                 }
             } catch (Exception e) { failed(e); }
         }, "PiuLink update check").start();
     }
-    private void download() {
+    private void download(String version, String sha256) {
         busy(getString(R.string.update_preparing));
         new Thread(() -> {
             try {
-                JSONObject result = new JSONObject(Mobile.prepareUpdate(channel, BuildConfig.VERSION_NAME,
-                        new File(getCacheDir(), "updates").getAbsolutePath(), getApplicationInfo().sourceDir));
+                JSONObject result = new JSONObject(Mobile.prepareConfirmedUpdate(channel, BuildConfig.VERSION_NAME,
+                        new File(getCacheDir(), "updates").getAbsolutePath(), getApplicationInfo().sourceDir, version, sha256));
                 File apk = new File(result.getString("path"));
-                String text = getString(R.string.update_verified,
+                String text = getString(R.string.update_available, version) + "\n" + getString(R.string.update_verified,
                         result.getLong("downloaded") / 1048576.0, result.getLong("reused") / 1048576.0);
                 runOnUiThread(() -> { verified = apk; offer(text, getString(R.string.update_install), this::install); });
             } catch (Exception e) { failed(e); }

@@ -44,6 +44,7 @@ type hostPoll struct {
 	cert         string
 	until        time.Time
 	publicDirect string
+	busy         bool
 }
 
 var punches = punchState{calls: map[string]*call{}, hosts: map[string]hostPoll{}}
@@ -117,7 +118,12 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		if status != "enabled" && status != "disabled" {
 			status = ""
 		}
-		s.hosts[room] = hostPoll{cert: req.Cert, until: now.Add(15 * time.Second), publicDirect: status}
+		busy := r.Header.Get("X-PiuLink-Host-Busy") == "1"
+		s.hosts[room] = hostPoll{cert: req.Cert, until: now.Add(15 * time.Second), publicDirect: status, busy: busy}
+		if busy {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		// Receiving the Host's authenticated ICE description acknowledges the offer.
 		// A lost poll reply must not consume it. New offers take precedence over retries.
 		var next *call
@@ -164,7 +170,8 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		s.Lock()
 		defer s.Unlock()
 		s.prune(now)
-		if _, ok := s.hosts[key]; !ok {
+		host, ok := s.hosts[key]
+		if !ok {
 			w.WriteHeader(404)
 			return
 		}
@@ -176,6 +183,11 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 				return
 			}
 			w.WriteHeader(409)
+			return
+		}
+		if host.busy {
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		n := 0

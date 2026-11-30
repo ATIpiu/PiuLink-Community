@@ -10,7 +10,8 @@ namespace PiuLink.Host.Core.Access;
 public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
     Func<X509Certificate2, DeviceAccessChannel, string?, DeviceAccessResult, CancellationToken, Task<bool>>? onAuthorized = null,
     Func<string, string, CancellationToken, Task<OwnerDecision>>? confirmOwner = null,
-    Action<string, string>? notify = null, Action<string>? invitationPresented = null)
+    Action<string, string>? notify = null, Action<string>? invitationPresented = null,
+    SemaphoreSlim? enrollmentGate = null)
 {
     public async Task HandleAsync(Stream transport, X509Certificate2 hostCertificate, Guid routeId, bool isPublic,
         CancellationToken cancellationToken = default)
@@ -56,6 +57,7 @@ public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
                 invitationTag = null;
             }
             DeviceAccessResult result;
+            bool deferEnrollment = onAuthorized is not null;
             try
             {
                 if (proof.RequestApproval && confirmOwner is not null)
@@ -65,10 +67,11 @@ public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
                         proof.Name, proof.Invitation, proof.DirectAddress, (name, key, ct) => {
                             PresentInvitation();
                             return confirmOwner(name, key, ct);
-                        }, token).ConfigureAwait(false);
+                        }, token, deferEnrollment).ConfigureAwait(false);
                 }
                 else
-                    result = authority.Authorize(channel, proof.Key ?? [], proof.Signature ?? [], proof.Name, proof.Password, proof.Invitation, proof.DirectAddress);
+                    result = authority.Authorize(channel, proof.Key ?? [], proof.Signature ?? [], proof.Name, proof.Password, proof.Invitation,
+                        proof.DirectAddress, deferEnrollment);
             }
             finally
             {
@@ -77,11 +80,25 @@ public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
             if (result.Status is DeviceAccessStatus.Authorized or DeviceAccessStatus.PasswordRequired) PresentInvitation();
             if (result.Status == DeviceAccessStatus.Authorized && onAuthorized is not null)
             {
-                using var clientCertificate = new X509Certificate2(peer);
-                if (!await onAuthorized(clientCertificate, channel, proof.Name, result, token).ConfigureAwait(false))
+                var permit = result.LaunchPermit!;
+                bool gateHeld = false;
+                try
                 {
-                    authority.ConsumeLaunchPermit(result.LaunchPermit, channel.StreamCertificate, channel.RouteId);
-                    result = new(DeviceAccessStatus.Unavailable);
+                    if (enrollmentGate is not null)
+                    {
+                        await enrollmentGate.WaitAsync(token).ConfigureAwait(false);
+                        gateHeld = true;
+                    }
+                    using var clientCertificate = new X509Certificate2(peer);
+                    if (!authority.CanEnroll(permit) ||
+                        !await onAuthorized(clientCertificate, channel, proof.Name, result, token).ConfigureAwait(false) ||
+                        !authority.CompleteEnrollment(permit))
+                        result = new(DeviceAccessStatus.Unavailable);
+                }
+                finally
+                {
+                    authority.DiscardEnrollment(permit);
+                    if (gateHeld) enrollmentGate!.Release();
                 }
             }
             if (result.Status == DeviceAccessStatus.Authorized && proof.Key is not null && notify is not null)

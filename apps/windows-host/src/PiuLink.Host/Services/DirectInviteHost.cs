@@ -31,34 +31,35 @@ internal static class DirectInviteHost
             {
                 bool waited = false;
                 running.RemoveAll(task => task.IsCompleted);
-                if (running.Count < 4)
+                bool atCapacity = running.Count >= 4;
+                try
                 {
-                    try
-                    {
-                        using var request = invite.Post("host", owner, 2);
+                    using var request = invite.Post("host", owner, 2);
+                    if (atCapacity)
+                        request.Headers.TryAddWithoutValidation("X-PiuLink-Host-Busy", "1");
+                    else
                         request.Headers.TryAddWithoutValidation("Prefer", "wait=2");
-                        if (allowDeviceAccess is not null)
-                            request.Headers.TryAddWithoutValidation("X-PiuLink-Public-Direct", allowDeviceAccess() ? "enabled" : "disabled");
-                        request.Content = JsonContent.Create(new {hostId = invite.HostId, cert});
-                        using var response = await HostInvite.DirectoryClient.SendAsync(request,token);
-                        registrationChanged?.Invoke(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent);
-                        waited = response.IsSuccessStatusCode && response.Headers.TryGetValues("Preference-Applied", out var applied) && applied.Contains("wait=2");
-                        if (response.StatusCode == HttpStatusCode.OK)
-                        {
-                            var job = await response.Content.ReadFromJsonAsync<Pending>(Json,token);
-                            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                            foreach(var id in seen.Where(p=>p.Value < now-120).Select(p=>p.Key).ToArray()) seen.Remove(id);
-                            if (job != null && job.Offer.Id.Length == 32 && job.Offer.Id.All(char.IsAsciiHexDigit) &&
-                                job.Offer.Time >= now-65 && job.Offer.Time <= now+45 && seen.TryAdd(job.Offer.Id,now))
-                                running.Add(ServeAsync(job,invite,identity,approve,log,lifetime.Token,allowDeviceAccess));
-                        }
-                        else if (response.StatusCode != HttpStatusCode.NoContent) await Task.Delay(2500,token);
-                    }
-                    catch (Exception) when (!token.IsCancellationRequested)
+                    if (allowDeviceAccess is not null)
+                        request.Headers.TryAddWithoutValidation("X-PiuLink-Public-Direct", allowDeviceAccess() ? "enabled" : "disabled");
+                    request.Content = JsonContent.Create(new {hostId = invite.HostId, cert});
+                    using var response = await HostInvite.DirectoryClient.SendAsync(request,token);
+                    registrationChanged?.Invoke(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent);
+                    waited = !atCapacity && response.IsSuccessStatusCode && response.Headers.TryGetValues("Preference-Applied", out var applied) && applied.Contains("wait=2");
+                    if (response.StatusCode == HttpStatusCode.OK && !atCapacity)
                     {
-                        registrationChanged?.Invoke(false);
-                        await Task.Delay(2500,token);
+                        var job = await response.Content.ReadFromJsonAsync<Pending>(Json,token);
+                        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                        foreach(var id in seen.Where(p=>p.Value < now-120).Select(p=>p.Key).ToArray()) seen.Remove(id);
+                        if (job != null && job.Offer.Id.Length == 32 && job.Offer.Id.All(char.IsAsciiHexDigit) &&
+                            job.Offer.Time >= now-65 && job.Offer.Time <= now+45 && seen.TryAdd(job.Offer.Id,now))
+                            running.Add(ServeAsync(job,invite,identity,approve,log,lifetime.Token,allowDeviceAccess));
                     }
+                    else if (!response.IsSuccessStatusCode) await Task.Delay(2500,token);
+                }
+                catch (Exception) when (!token.IsCancellationRequested)
+                {
+                    registrationChanged?.Invoke(false);
+                    await Task.Delay(2500,token);
                 }
                 if (!waited) await Task.Delay(1400,token);
             }

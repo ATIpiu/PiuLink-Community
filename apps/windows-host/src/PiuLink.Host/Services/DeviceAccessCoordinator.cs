@@ -25,18 +25,12 @@ internal sealed class DeviceAccessCoordinator
         using var certificate = PairedDisplaySecurity.LoadServerCertificate();
         HostKey = Convert.ToHexString(SHA256.HashData(certificate.PublicKey.ExportSubjectPublicKeyInfo()));
         Authority = new(HostKey, statePath);
-        _endpoint = new(Authority, async (peer, channel, name, _, token) =>
+        _endpoint = new(Authority, (peer, channel, name, _, token) =>
         {
             var normalized = name?.Trim();
             var label = normalized is { Length: > 0 and <= 80 } && !normalized.Any(char.IsControl) ? normalized : "PiuLink";
-            await _changes.WaitAsync(token);
-            try
-            {
-                return Authority.GetDevices().Any(d => d.StreamCertificate == channel.StreamCertificate)
-                    && await EngineAsync("enroll", channel.StreamCertificate, token, name: label, certificate: peer.ExportCertificatePem());
-            }
-            finally { _changes.Release(); }
-        }, confirmOwner, notify, invitationPresented);
+            return EngineAsync("enroll", channel.StreamCertificate, token, name: label, certificate: peer.ExportCertificatePem());
+        }, confirmOwner, notify, invitationPresented, _changes);
     }
 
     public DeviceAccessAuthority Authority { get; }

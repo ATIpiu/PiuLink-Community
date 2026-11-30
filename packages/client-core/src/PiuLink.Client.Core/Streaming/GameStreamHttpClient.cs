@@ -18,7 +18,7 @@ public sealed class GameStreamHttpClient
     internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> PreparedRequests = new();
     private readonly HostEndpoint _endpoint;
     private readonly GameStreamIdentity _identity;
-    private X509Certificate2? _serverCertificate;
+    private byte[]? _serverCertificate;
     public GameStreamHttpClient(HostEndpoint endpoint, GameStreamIdentity identity) { _endpoint = endpoint; _identity = identity; LoadServerCertificate(); }
     private string ServerCertPath => Path.Combine(_identity.Directory, Sanitize(_endpoint.Host) + "-server.cer");
 
@@ -29,7 +29,7 @@ public sealed class GameStreamHttpClient
         var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
         handler.ClientCertificates.Add(_identity.Certificate);
         handler.ServerCertificateCustomValidationCallback = (_, certificate, _, _) => certificate != null &&
-            CryptographicOperations.FixedTimeEquals(certificate.RawData, pinned.RawData);
+            CryptographicOperations.FixedTimeEquals(certificate.RawData, pinned);
         return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
     }
 
@@ -67,7 +67,7 @@ public sealed class GameStreamHttpClient
         var stage1 = await stage1Task;
         EnsurePaired(stage1, 1);
         var serverPem = Convert.FromHexString(Value(stage1, "plaincert"));
-        _serverCertificate = X509Certificate2.CreateFromPem(Encoding.ASCII.GetString(serverPem));
+        using var candidateCertificate = X509Certificate2.CreateFromPem(Encoding.ASCII.GetString(serverPem));
 
         var randomChallenge = RandomNumberGenerator.GetBytes(16);
         var stage2 = await PairCommand("clientchallenge=" + Convert.ToHexString(AesEcb(randomChallenge, aesKey, true)), false, token);
@@ -85,20 +85,22 @@ public sealed class GameStreamHttpClient
         var secretAndSignature = Convert.FromHexString(Value(stage3, "pairingsecret"));
         var serverSecret = secretAndSignature[..16];
         var serverSignature = secretAndSignature[16..];
-        using var serverKey = _serverCertificate.GetRSAPublicKey() ?? throw new CryptographicException("Host pairing key is not RSA.");
+        using var serverKey = candidateCertificate.GetRSAPublicKey() ?? throw new CryptographicException("Host pairing key is not RSA.");
         if (!serverKey.VerifyData(serverSecret, serverSignature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)) throw new CryptographicException("Host pairing signature is invalid.");
-        var expected = Hash(major, randomChallenge.Concat(CertificateSignature(_serverCertificate)).Concat(serverSecret).ToArray());
+        var expected = Hash(major, randomChallenge.Concat(CertificateSignature(candidateCertificate)).Concat(serverSecret).ToArray());
         if (!CryptographicOperations.FixedTimeEquals(expected, serverResponse)) throw new InvalidOperationException("Incorrect pairing PIN.");
         using var clientKey = _identity.Certificate.GetRSAPrivateKey() ?? throw new CryptographicException("Client key is missing.");
         var signedSecret = clientSecret.Concat(clientKey.SignData(clientSecret, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)).ToArray();
         EnsurePaired(await PairCommand("clientpairingsecret=" + Convert.ToHexString(signedSecret), false, token), 4);
-        EnsurePaired(await PairCommand("phrase=pairchallenge", true, token), 5);
+        EnsurePaired(await PairCommand("phrase=pairchallenge", true, token, candidateCertificate), 5);
         // Persist only completed pairing; never leave a partially paired host certificate on disk.
         var temporary = ServerCertPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllBytes(temporary, _serverCertificate.Export(X509ContentType.Cert));
+            var certificateBytes = candidateCertificate.Export(X509ContentType.Cert);
+            File.WriteAllBytes(temporary, certificateBytes);
             File.Move(temporary, ServerCertPath, overwrite: true);
+            _serverCertificate = certificateBytes;
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
@@ -157,13 +159,14 @@ public sealed class GameStreamHttpClient
     }
 
     private async Task<GameStreamHostInfo> HostInfo(CancellationToken token) => ParseServerInfo(await GetPublicServerInfoAsync(token));
-    private async Task<string> PairCommand(string args, bool tls, CancellationToken token) =>
-        await GetAsync(tls, tls ? (await HostInfo(token)).HttpsPort : _endpoint.Port, "pair", "devicename=roth&updateState=1&" + args, token);
-    private async Task<string> GetAsync(bool tls, int port, string command, string? args, CancellationToken token)
+    private async Task<string> PairCommand(string args, bool tls, CancellationToken token, X509Certificate2? candidate = null) =>
+        await GetAsync(tls, tls ? (await HostInfo(token)).HttpsPort : _endpoint.Port, "pair", "devicename=roth&updateState=1&" + args, token, candidate);
+    private async Task<string> GetAsync(bool tls, int port, string command, string? args, CancellationToken token, X509Certificate2? candidate = null)
     {
         using var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
         handler.ClientCertificates.Add(_identity.Certificate);
-        handler.ServerCertificateCustomValidationCallback = (_, cert, _, errors) => !tls || (cert is not null && _serverCertificate is not null && CryptographicOperations.FixedTimeEquals(cert.RawData, _serverCertificate.RawData));
+        var pinnedCertificate = candidate?.RawData ?? _serverCertificate;
+        handler.ServerCertificateCustomValidationCallback = (_, cert, _, _) => !tls || (cert is not null && pinnedCertificate is not null && CryptographicOperations.FixedTimeEquals(cert.RawData, pinnedCertificate));
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(command == "pair" ? 30 : 8) };
         var query = $"uniqueid={Uri.EscapeDataString(_identity.UniqueId)}&uuid={Guid.NewGuid():N}" + (args is null ? "" : "&" + args);
         using var response = await client.GetAsync(new UriBuilder(tls ? "https" : "http", _endpoint.Host, port, command) { Query = query }.Uri, token);
@@ -172,7 +175,12 @@ public sealed class GameStreamHttpClient
         EnsureXmlStatusOk(body);
         return body;
     }
-    private void LoadServerCertificate() { if (File.Exists(ServerCertPath)) _serverCertificate = new X509Certificate2(File.ReadAllBytes(ServerCertPath)); }
+    private void LoadServerCertificate()
+    {
+        if (!File.Exists(ServerCertPath)) return;
+        using var certificate = new X509Certificate2(File.ReadAllBytes(ServerCertPath));
+        _serverCertificate = certificate.RawData;
+    }
     private void EnsureCertificate() { if (_serverCertificate is null) throw new InvalidOperationException("Host is not paired with this PiuLink identity."); }
     private static string Sanitize(string value) => string.Concat(value.Select(c => char.IsLetterOrDigit(c) || c is '.' or '-' ? c : '_'));
     private static string Value(string xml, string name) => Optional(xml, name) ?? throw new IOException($"Sunshine response is missing {name}.");

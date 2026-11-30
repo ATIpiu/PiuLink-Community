@@ -35,9 +35,15 @@ internal static class DeviceAccessTlsTests
             authority.SetInvitation(invite, DateTimeOffset.UtcNow.AddMinutes(10));
             var allow = false;
             var approved = OwnerDecision.AllowOnce;
+            var engineReady = true;
             Action? beforeDecision = null;
             string? notifiedInvite = null;
-            var endpoint = new DeviceAccessEndpoint(authority, confirmOwner: (name, key, token) => {
+            var endpoint = new DeviceAccessEndpoint(authority, onAuthorized: (_, channel, _, result, _) =>
+            {
+                Require(!authority.ConsumeLaunchPermit(result.LaunchPermit, channel.StreamCertificate, channel.RouteId),
+                    "The launch permit became usable before engine enrollment.");
+                return Task.FromResult(engineReady);
+            }, confirmOwner: (name, key, token) => {
                 beforeDecision?.Invoke();
                 return Task.FromResult(allow && name == "Tablet" && key == fingerprint && !token.IsCancellationRequested ? approved : OwnerDecision.Decline);
             }, invitationPresented: tag => notifiedInvite = tag);
@@ -88,6 +94,14 @@ internal static class DeviceAccessTlsTests
             Require((await Connect(deviceKey, hostKey, null, null)).Status == "PasswordRequired", "Single approval trusted the device.");
             Require(authority.RemoveDeviceFromLocalOwner(fingerprint), "Test device could not be reset.");
             approved = OwnerDecision.TrustDevice;
+            engineReady = false;
+            var unavailable = await Connect(deviceKey, hostKey, null, null, true, true);
+            Require(unavailable.Status == "Unavailable" && unavailable.LaunchPermit is null,
+                "Failed engine enrollment returned a permit.");
+            Require(authority.GetDevices().Length == 0 &&
+                new DeviceAccessAuthority(hostKey, Path.Combine(folder, "devices.json"), clock).GetDevices().Length == 0,
+                "Failed engine enrollment retained the approved device or its trust.");
+            engineReady = true;
             var permanent = await Connect(deviceKey, hostKey, null, null, true, true);
             Require(permanent.Method == "trusted" && authority.GetDevices().Single().Trusted, "Local trust decision was lost.");
             Require((await Connect(deviceKey, hostKey, null, null)).Method == "trusted", "Trusted reconnect prompted again.");
