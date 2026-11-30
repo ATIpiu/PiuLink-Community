@@ -52,7 +52,8 @@ inline bool SafeInstallFolder(std::wstring& path) {
     if (path.size() < 4 || path[1] != L':' || path[2] != L'\\' ||
         path.find_first_of(L":/\"<>|?*[]", 2) != std::wstring::npos) return false;
     while (path.size() > 3 && path.back() == L'\\') path.pop_back();
-    if (path.size() < 4 || path.size() > MAX_PATH - 80) return false;
+    // Leave room for the role directories and the longest bundled Qt and engine paths.
+    if (path.size() < 4 || path.size() > MAX_PATH - 120) return false;
     for (size_t start = 3; start < path.size();) {
         auto end = path.find(L'\\', start);
         if (end == std::wstring::npos) end = path.size();
