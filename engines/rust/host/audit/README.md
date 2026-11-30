@@ -49,6 +49,7 @@
 | 编码输出的帧边界、关键帧标记和有效负载 | 6/6，覆盖 42 个实际编码包 | [encoded-packets](encoded-packets/README.md) |
 | Windows 视频分批发送和等待时间 | 28/28，与原 .21 DLL 比对 | [pacing](pacing/README.md) |
 | Windows 音视频 UDP 优先级 | 30/30，覆盖协商关闭、注册、系统拒绝和流清理。真实 LAN 验证 qWAVE 成功注册与移除，原配对 Windows 实播验证回环失败后的继续发送。 | [traffic-qos](traffic-qos/README.md) |
+| Windows ENet 控制通道优先级 | 161/161，覆盖连接确认与无回复退回普通 UDP。实际 ENet 丢弃三次握手回复后恢复，原配对 Windows 实播三次。 | [control-qos](control-qos/README.md) |
 | RTSP ANNOUNCE、视频带宽预留和音频质量 | 96/96，覆盖 2、6、8 声道，与原 .21 DLL 和音频码率表比对 | [announce](announce/README.md) |
 | 整数和分数刷新率（含 59.94 Hz） | 70/70，与原视频接口和编解码库比对 | [frame-rate](frame-rate/README.md) |
 

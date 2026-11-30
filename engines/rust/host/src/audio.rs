@@ -67,7 +67,7 @@ impl Worker {
                     }
                 };
                 let _flow = crate::traffic_qos::Flow::enable(
-                    &socket, addr, crate::traffic_qos::Media::Audio, qos,
+                    &socket, addr, crate::traffic_qos::Traffic::Audio, qos,
                 );
                 transmit(
                     &socket,

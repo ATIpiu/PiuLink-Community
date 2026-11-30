@@ -2,9 +2,9 @@ pub(super) fn replay() {
     let args: Vec<_> = std::env::args().collect();
     assert_eq!(args.len(), 7);
     let media = if args[1] == "audio" {
-        Media::Audio
+        Traffic::Audio
     } else {
-        Media::Video
+        Traffic::Video
     };
     let port = args[4].parse().unwrap();
     let ip: std::net::IpAddr = args[2].parse().unwrap();

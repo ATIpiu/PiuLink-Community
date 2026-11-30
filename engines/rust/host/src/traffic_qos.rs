@@ -9,8 +9,8 @@ use windows_sys::{
     Win32::{
         Foundation::{FreeLibrary, HANDLE, HMODULE},
         NetworkManagement::QoS::{
-            QOSTrafficTypeAudioVideo, QOSTrafficTypeVoice, QOS_NON_ADAPTIVE_FLOW, QOS_TRAFFIC_TYPE,
-            QOS_VERSION,
+            QOSTrafficTypeAudioVideo, QOSTrafficTypeControl, QOSTrafficTypeVoice,
+            QOS_NON_ADAPTIVE_FLOW, QOS_TRAFFIC_TYPE, QOS_VERSION,
         },
         Networking::WinSock::{
             AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR, SOCKADDR_IN,
@@ -21,9 +21,10 @@ use windows_sys::{
 };
 
 #[derive(Clone, Copy, Debug)]
-pub enum Media {
+pub enum Traffic {
     Audio,
     Video,
+    Control,
 }
 
 type Create = unsafe extern "system" fn(*const QOS_VERSION, *mut HANDLE) -> BOOL;
@@ -109,26 +110,26 @@ pub struct Flow<'a> {
     _socket: &'a UdpSocket,
     api: Qwave,
     id: u32,
-    media: Media,
+    traffic: Traffic,
 }
 
 impl<'a> Flow<'a> {
     pub fn enable(
         socket: &'a UdpSocket,
         peer: SocketAddr,
-        media: Media,
+        traffic: Traffic,
         requested: bool,
     ) -> Option<Self> {
         if !requested {
             return None;
         }
-        match Qwave::open().and_then(|api| Self::register(socket, peer, media, api)) {
+        match Qwave::open().and_then(|api| Self::register(socket, peer, traffic, api)) {
             Ok(flow) => {
-                eprintln!("qWAVE {media:?} flow registered");
+                eprintln!("qWAVE {traffic:?} flow registered");
                 Some(flow)
             }
             Err(error) => {
-                eprintln!("qWAVE {media:?} unavailable: {error}");
+                eprintln!("qWAVE {traffic:?} unavailable: {error}");
                 None
             }
         }
@@ -137,12 +138,13 @@ impl<'a> Flow<'a> {
     fn register(
         socket: &'a UdpSocket,
         peer: SocketAddr,
-        media: Media,
+        traffic: Traffic,
         api: Qwave,
     ) -> io::Result<Self> {
-        let class = match media {
-            Media::Audio => QOSTrafficTypeVoice,
-            Media::Video => QOSTrafficTypeAudioVideo,
+        let class = match traffic {
+            Traffic::Audio => QOSTrafficTypeVoice,
+            Traffic::Video => QOSTrafficTypeAudioVideo,
+            Traffic::Control => QOSTrafficTypeControl,
         };
         let mut id = 0;
         let add = |address, id| unsafe {
@@ -193,7 +195,7 @@ impl<'a> Flow<'a> {
             _socket: socket,
             api,
             id,
-            media,
+            traffic,
         })
     }
 }
@@ -204,11 +206,11 @@ impl Drop for Flow<'_> {
         if unsafe { (self.api.remove)(self.api.handle, 0, self.id, 0) } == 0 {
             eprintln!(
                 "qWAVE {:?} flow removal failed: {}",
-                self.media,
+                self.traffic,
                 io::Error::last_os_error()
             );
         } else {
-            eprintln!("qWAVE {:?} flow removed", self.media);
+            eprintln!("qWAVE {:?} flow removed", self.traffic);
         }
     }
 }

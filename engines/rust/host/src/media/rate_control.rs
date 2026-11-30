@@ -1,10 +1,10 @@
 use super::LiveCapture;
+use crate::control_transport::ControlSocket;
 use crate::video_control::{extension, Extension, RateRequest};
 use anyhow::{ensure, Context, Result};
 use rusty_enet::{Packet, Peer};
 use std::{
     collections::VecDeque,
-    net::UdpSocket,
     sync::{mpsc, Arc},
     thread,
 };
@@ -22,7 +22,7 @@ impl RateControl {
         &mut self,
         operation: u32,
         value: u32,
-        peer: &mut Peer<UdpSocket>,
+        peer: &mut Peer<ControlSocket<'_>>,
         key: &[u8; 16],
     ) -> Result<()> {
         match extension(operation, value) {
@@ -49,7 +49,7 @@ impl RateControl {
         &mut self,
         live: &Arc<LiveCapture>,
         native: bool,
-        peer: &mut Peer<UdpSocket>,
+        peer: &mut Peer<ControlSocket<'_>>,
         key: &[u8; 16],
     ) -> Result<()> {
         if self.capabilities_requested {
@@ -97,7 +97,7 @@ impl RateControl {
         &mut self,
         operation: u32,
         value: u32,
-        peer: &mut Peer<UdpSocket>,
+        peer: &mut Peer<ControlSocket<'_>>,
         key: &[u8; 16],
     ) -> Result<()> {
         let mut payload = [0; 8];
@@ -115,7 +115,7 @@ impl RateControl {
     pub(super) fn hdr(
         &mut self,
         metadata: Option<[u16; 13]>,
-        peer: &mut Peer<UdpSocket>,
+        peer: &mut Peer<ControlSocket<'_>>,
         key: &[u8; 16],
     ) -> Result<()> {
         let mut payload = [0; 27];
@@ -134,7 +134,7 @@ impl RateControl {
         &mut self,
         kind: u16,
         payload: &[u8],
-        peer: &mut Peer<UdpSocket>,
+        peer: &mut Peer<ControlSocket<'_>>,
         key: &[u8; 16],
     ) -> Result<()> {
         let seq = self

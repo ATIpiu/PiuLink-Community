@@ -18,6 +18,7 @@ mod audio_route;
 mod colorspace;
 mod codec;
 mod codec_support;
+mod control_transport;
 mod encoder_policy;
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;

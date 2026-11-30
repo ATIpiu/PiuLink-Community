@@ -1,5 +1,6 @@
 use crate::{
     codec::Codec,
+    control_transport::ControlSocket,
     encoded_frame::EncodedFrame,
     encoder_policy::{Backend, Selection},
     video_cipher::VideoCipher,
@@ -1000,7 +1001,7 @@ pub fn stream(
 ) -> Result<()> {
     video.set_nonblocking(true)?;
     let mut enet = Host::new(
-        control,
+        ControlSocket::new(&control, client_ip),
         HostSettings {
             peer_limit: 2,
             ..Default::default()
@@ -1032,6 +1033,7 @@ pub fn stream(
     };
     while !stop.load(Ordering::Acquire) && last.elapsed() < Duration::from_secs(12) {
         while let Some(event) = enet.service().context("servicing control channel")? {
+            let mut accepted = None;
             match event {
                 Event::Connect { peer, data }
                     if data == connect
@@ -1039,6 +1041,7 @@ pub fn stream(
                         && peer.address().is_some_and(|p| p.ip() == client_ip) =>
                 {
                     peer_id = Some(peer.id());
+                    accepted = peer.address();
                     eprintln!("Control connected");
                 }
                 Event::Connect { peer, .. } => peer.disconnect_now(0),
@@ -1064,6 +1067,9 @@ pub fn stream(
                 }
                 _ => {}
             }
+            if let Some(peer) = accepted {
+                enet.socket_mut().accept(peer);
+            }
         }
         input.poll_pointers();
         if let Some(id) = peer_id.filter(|_| first_sent) {
@@ -1087,7 +1093,7 @@ pub fn stream(
             {
                 if dest.is_none() {
                     _video_qos = crate::traffic_qos::Flow::enable(
-                        &video, addr, crate::traffic_qos::Media::Video, mode.video_qos,
+                        &video, addr, crate::traffic_qos::Traffic::Video, mode.video_qos,
                     );
                 }
                 dest = Some(addr);
