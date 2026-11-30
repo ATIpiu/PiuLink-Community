@@ -24,6 +24,7 @@ import (
 const official = "https://piulink.atipiu.org:8443/updates/"
 const raw = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/"
 const release = "https://github.com/ATIpiu/PiuLink-Community/releases/download/"
+const cdn = "https://gh-proxy.org/"
 const maxSize = 1 << 30
 
 var errDownloadSource = errors.New("update download source failed")
@@ -35,7 +36,8 @@ var httpClient = &http.Client{Timeout: 10 * time.Minute, Transport: downloadTran
 	origin := via[0].URL.Hostname()
 	official := origin == "piulink.atipiu.org" && r.URL.Host == "piulink.atipiu.org:8443"
 	github := origin != "piulink.atipiu.org" && (h == "github.com" || strings.HasSuffix(h, ".githubusercontent.com"))
-	if len(via) > 6 || r.URL.Scheme != "https" || (!official && !github) {
+	cdnHost := origin == "gh-proxy.org" && r.URL.Host == "gh-proxy.org"
+	if len(via) > 6 || r.URL.Scheme != "https" || (!official && !github && !cdnHost) {
 		return errors.New("unexpected release redirect")
 	}
 	return nil
@@ -54,6 +56,7 @@ type Release struct {
 	Bytes     int64  `json:"bytes"`
 	SHA256    string `json:"sha256"`
 	MapSHA256 string `json:"mapSha256"`
+	CDNURL    string `json:"cdnUrl,omitempty"`
 }
 type Result struct {
 	Path       string `json:"path"`
@@ -127,7 +130,8 @@ func checkCatalog(origin, channel, installed string) (*Release, error) {
 	a, valid := version(r.Version)
 	b, current := version(installed)
 	if !ok || !valid || !current || !safeName.MatchString(r.Tag) || !safeName.MatchString(r.Name) ||
-		!hashRE.MatchString(r.SHA256) || !hashRE.MatchString(r.MapSHA256) || r.Bytes < 1 || r.Bytes > maxSize {
+		!hashRE.MatchString(r.SHA256) || !hashRE.MatchString(r.MapSHA256) || r.Bytes < 1 || r.Bytes > maxSize ||
+		(r.CDNURL != "" && r.CDNURL != cdn+releasePath(release, r)) {
 		return nil, errors.New("invalid release or unsupported update channel")
 	}
 	for i := range a {
@@ -193,11 +197,15 @@ func Prepare(channel, installed, cache, seed string) (*Result, error) {
 	if r == nil {
 		return nil, errors.New("already up to date")
 	}
-	out, primary := prepare(*r, channel, cache, seed, official+"releases/")
+	address := r.CDNURL
+	if address == "" {
+		address = cdn + releasePath(release, *r)
+	}
+	out, primary := prepare(*r, channel, cache, seed, address)
 	if primary == nil || !errors.Is(primary, errDownloadSource) {
 		return out, primary
 	}
-	out, backup := prepare(*r, channel, cache, seed, release)
+	out, backup := prepare(*r, channel, cache, seed, releasePath(release, *r))
 	if backup != nil {
 		return nil, errors.Join(primary, backup)
 	}
@@ -205,7 +213,7 @@ func Prepare(channel, installed, cache, seed string) (*Result, error) {
 }
 
 func loadMap(r Release) ([]Block, error) {
-	primary, err := readMap(official, r)
+	primary, err := readMap(cdn+raw, r)
 	if err == nil {
 		return primary, nil
 	}
@@ -246,7 +254,11 @@ func readMap(origin string, r Release) ([]Block, error) {
 	return blocks, nil
 }
 
-func prepare(r Release, channel, cache, seed, assets string) (*Result, error) {
+func releasePath(origin string, r Release) string {
+	return origin + url.PathEscape(r.Tag) + "/" + url.PathEscape(r.Name)
+}
+
+func prepare(r Release, channel, cache, seed, address string) (*Result, error) {
 	dir := filepath.Join(cache, channel)
 	if !safeName.MatchString(channel) || !filepath.IsAbs(cache) {
 		return nil, errors.New("invalid update directory")
@@ -313,7 +325,6 @@ func prepare(r Release, channel, cache, seed, assets string) (*Result, error) {
 		}
 		pos += int64(b.Size)
 	}
-	address := assets + url.PathEscape(r.Tag) + "/" + url.PathEscape(r.Name)
 	for _, s := range spans {
 		full, err := fetchRange(address, tmp, s, r.Bytes)
 		if err != nil {

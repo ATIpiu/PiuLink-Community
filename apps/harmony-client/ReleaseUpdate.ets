@@ -8,9 +8,10 @@ import { zlib } from '@kit.BasicServicesKit';
 const official = 'https://piulink.atipiu.org:8443/updates/';
 const raw = 'https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/';
 const assets = 'https://github.com/ATIpiu/PiuLink-Community/releases/download/';
+const cdn = 'https://gh-proxy.org/';
 const maxBlock = 256 * 1024;
 const hashPattern = /^[a-f0-9]{64}$/;
-export interface HapRelease { version: string; name: string; tag: string; bytes: number; sha256: string; mapSha256: string }
+export interface HapRelease { version: string; name: string; tag: string; bytes: number; sha256: string; mapSha256: string; cdnUrl?: string }
 interface Block { n: number; h: string }
 interface Span { start: number; end: number }
 export interface HapResult { path: string; downloaded: number; reused: number }
@@ -45,7 +46,8 @@ async function checkCatalog(origin: string, installed: string): Promise<HapRelea
       r.name !== 'PiuLink-HarmonyOS-' + r.version + '-unsigned.hap' ||
       !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,150}$/.test(r.tag) ||
       !hashPattern.test(r.sha256) || !hashPattern.test(r.mapSha256) ||
-      !Number.isSafeInteger(r.bytes) || r.bytes < 1 || r.bytes > 1024 * 1024 * 1024) {
+      !Number.isSafeInteger(r.bytes) || r.bytes < 1 || r.bytes > 1024 * 1024 * 1024 ||
+      (r.cdnUrl !== undefined && r.cdnUrl !== cdn + assets + r.tag + '/' + r.name)) {
     throw new Error('鸿蒙更新目录数据有误');
   }
   const a = r.version.split('.');
@@ -66,7 +68,7 @@ async function sha(bytes: Uint8Array): Promise<string> {
 }
 
 async function blocks(r: HapRelease): Promise<Block[]> {
-  try { return await readBlocks(official, r); }
+  try { return await readBlocks(cdn + raw, r); }
   catch { return await readBlocks(raw, r); }
 }
 
@@ -233,9 +235,9 @@ async function prepare(r: HapRelease, cache: string, installed: string, bundleDi
   const old = selected || (fs.accessSync(cached) ? cached : (fs.accessSync(installedHap) ? installedHap : ''));
   const tmp = dir + '/.part-' + util.generateRandomUUID();
   try {
-    try { return await reconstruct(r, dir, old, tmp, progress, official + 'releases/'); }
+    try { return await reconstruct(r, dir, old, tmp, progress, cdn + assets); }
     catch {
-      progress('官网更新下载失败，正在尝试备用源');
+      progress('CDN 下载失败，正在尝试 GitHub 备用源');
       return await reconstruct(r, dir, old, tmp, progress, assets);
     }
   } finally { if (fs.accessSync(tmp)) fs.unlinkSync(tmp); }

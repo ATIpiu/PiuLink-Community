@@ -38,7 +38,7 @@ func TestVerifiedRangeUpdate(t *testing.T) {
 	if e = z.Close(); e != nil {
 		t.Fatal(e)
 	}
-	rel := Release{"0.2.10", "release-10", "installer.zip", int64(len(target)), hash(target), hash(packed.Bytes())}
+	rel := Release{"0.2.10", "release-10", "installer.zip", int64(len(target)), hash(target), hash(packed.Bytes()), ""}
 	cat, _ := json.Marshal(map[string]Release{"client": rel})
 	saved := httpClient
 	t.Cleanup(func() { httpClient = saved })
@@ -62,15 +62,18 @@ func TestVerifiedRangeUpdate(t *testing.T) {
 				status := 200
 				h := make(http.Header)
 				address := r.URL.String()
-				mirror := strings.HasPrefix(address, official)
+				mirror := strings.HasPrefix(address, official) || strings.HasPrefix(address, cdn)
 				if mirror {
 					if mode != "mirror" && mode != "mirror-corrupt" {
 						return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
 					}
-					path := strings.TrimPrefix(address, official)
-					address = raw + path
-					if strings.HasPrefix(path, "releases/") {
-						address = release + strings.TrimPrefix(path, "releases/")
+					if strings.HasPrefix(address, official) {
+						if address != official+"channels.json" {
+							t.Fatalf("VPS was asked for an update payload: %s", address)
+						}
+						address = raw + "channels.json"
+					} else {
+						address = strings.TrimPrefix(address, cdn)
 					}
 				} else if mode == "mirror" {
 					t.Fatalf("healthy website still requested GitHub: %s", address)

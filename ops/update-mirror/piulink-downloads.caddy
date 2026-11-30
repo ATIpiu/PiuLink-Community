@@ -1,11 +1,11 @@
-handle_path /updates/* {
-	root * /srv/piulink-downloads/public
-	@catalog path /channels.json
-	header @catalog Cache-Control "no-cache"
-	@versioned path /maps/* /releases/*
-	header @versioned Cache-Control "public, max-age=86400, immutable"
-	@installer path /releases/*
-	header @installer Content-Disposition attachment
-	header Access-Control-Allow-Origin "*"
-	file_server
+@update_catalog {
+    method GET HEAD
+    path /updates/channels.json
+}
+handle @update_catalog {
+    root * /srv/piulink-update-catalog
+    rewrite * /channels.json
+    header Cache-Control "no-cache"
+    header Access-Control-Allow-Origin "*"
+    file_server
 }
