@@ -124,6 +124,10 @@ impl Identity {
                 .with_single_cert(vec![certificate(&self.public_pem)?], key)?,
         ))
     }
+    pub fn profile(&self) -> &Path {
+        self.path.parent().expect("identity state is stored in a profile")
+    }
+
     pub fn state(&self) -> Result<Value> {
         let _writer = self.writer.lock().unwrap();
         read_profile(&self.path)

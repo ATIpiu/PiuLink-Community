@@ -321,6 +321,7 @@ fn handle<R: BufRead>(
     let client_change = req.path.filter(|path| req.method == Some("POST") &&
         matches!(*path, "/api/clients/update" | "/api/clients/unpair" | "/api/clients/unpair-all"));
     let clear_clients = client_change == Some("/api/clients/unpair-all");
+    let reset_display = req.method == Some("POST") && req.path == Some("/api/reset-display-device-persistence");
     // Consume known, bounded management bodies before closing rejected connections.
     let body = (save_app || save_config || restart_route || client_change.is_some()).then(|| {
         let length = field("Content-Length")?;
@@ -449,6 +450,23 @@ fn handle<R: BufRead>(
             Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
         };
         return Ok(Response(status, Body::Json { value, deny_frames: true }));
+    }
+    if reset_display {
+        let length = field("Content-Length")?;
+        let encoding = field("Transfer-Encoding")?;
+        if length.is_some() || encoding.is_some() {
+            transfer_body(r, length, encoding, 4096, &mut io::sink())?;
+        }
+        if let Some(rejection) = mutation_rejection()? {
+            return Ok(rejection);
+        }
+        let gate = host.gate.as_ref().context("device access is unavailable")?;
+        // Serialize with launch and restart. A reservation or prepared display
+        // may belong to the caller and is left intact.
+        let _grants = gate.0.lock().unwrap();
+        let status = host.sessions.can_save_configuration()
+            && crate::display_persistence::reset(host.identity.profile()).is_ok();
+        return Ok((200, json!({"status":status})).into());
     }
     let close_app = req.method == Some("POST") && req.path == Some("/api/apps/close");
     let delete_app = req

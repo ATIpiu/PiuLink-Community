@@ -20,7 +20,7 @@ GET,/api/logs,admin-logs response replay and authenticated live worker diagnosti
 GET,/api/piulink/state,present; equivalence open
 POST,/api/piulink/prepared,present; equivalence open
 POST,/api/piulink/device-access,present; equivalence open
-POST,/api/reset-display-device-persistence,absent
+POST,/api/reset-display-device-persistence,authenticated profile-only retirement; pinned replay and isolated held/prepared lease and active application checks
 POST,/api/restart,engine-config live worker restart test
 GET,/api/vigembus/status,admin-readonly response replay and authenticated Windows driver metadata test
 POST,/api/vigembus/install,absent

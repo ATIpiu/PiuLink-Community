@@ -29,9 +29,10 @@ parser.add_argument("--check-readonly-management", action="store_true")
 parser.add_argument("--check-browse", action="store_true")
 parser.add_argument("--check-logs", action="store_true")
 parser.add_argument("--check-cover-upload", action="store_true")
+parser.add_argument("--check-reset-display-persistence", action="store_true")
 parser.add_argument("--expected-vigembus-version", default="")
 args = parser.parse_args()
-if args.check_catalog or args.check_lifecycle:
+if args.check_catalog or args.check_lifecycle or args.check_reset_display_persistence:
     # A launch binds the media sockets even when the test only requests negotiation.
     for offset in (9, 10, 11):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -42,7 +43,7 @@ env = dict(os.environ, PIULINK_BIND_ADDRESS="127.0.0.1")
 with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
     profile = Path(tmp)
     if any((args.check_readonly_management, args.check_browse, args.check_logs,
-            args.check_cover_upload, args.check_password)):
+            args.check_cover_upload, args.check_password, args.check_reset_display_persistence)):
         env["LOCALAPPDATA"] = str(profile)
     (profile / "openssl.cnf").write_text("[req]\ndistinguished_name=dn\n[dn]\n")
     for name in ("host", "client", "held"):
@@ -179,6 +180,9 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
         runpy.run_path(str(script))["check"](profile, args.port, request, launch, header, args.expected_vigembus_version)
     if args.check_browse:
         script = Path(__file__).resolve().parents[1] / "admin-browse/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
+    if args.check_reset_display_persistence:
+        script = Path(__file__).resolve().parents[1] / "reset-display-persistence/wire_test.py"
         runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
     if args.check_logs:
         script = Path(__file__).resolve().parents[1] / "admin-logs/wire_test.py"

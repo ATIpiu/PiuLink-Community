@@ -275,6 +275,8 @@ internal static class DisplayRecoveryJournal
     internal static async Task RetireObsoleteSuperScreenStateAsync(SunshineApiClient api, SunshineDeviceCredential credential,
         string selectedId, SunshineDisplay[] displays, CancellationToken token)
     {
+        // The Rust worker has no Sunshine restore job. The native journal owns recovery.
+        if (PairedDisplaySecurity.IsRustHost) return;
         var path = Path.Combine(AppContext.BaseDirectory, "engine", "config", "display_device.state");
         if (!File.Exists(path)) return;
         var contents = await File.ReadAllBytesAsync(path, token);
