@@ -128,7 +128,7 @@ pub struct Catalog {
     global: Vec<Preparation>,
     pub stream_audio: bool,
     pub sinks: crate::engine_config::AudioSinks,
-    pub gamepads: crate::gamepad::Settings,
+    pub input: crate::input::Settings,
     cached: Mutex<(Vec<u8>, Arc<Vec<Application>>)>,
 }
 
@@ -172,7 +172,7 @@ impl Catalog {
             engine,
             global: global_preparation(&settings)?,
             sinks: crate::engine_config::AudioSinks::read(&settings),
-            gamepads: crate::gamepad::Settings::read(&settings),
+            input: crate::input::Settings::read(&settings),
             stream_audio: crate::engine_config::stream_audio(&settings),
             cached: Mutex::default(),
         })

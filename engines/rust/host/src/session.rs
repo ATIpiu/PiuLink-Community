@@ -33,7 +33,7 @@ pub struct Sessions {
     bind: IpAddr,
     base: u16,
     audio_sinks: Option<AudioSinks>,
-    gamepads: crate::gamepad::Settings,
+    input: crate::input::Settings,
 }
 pub struct Launch(std::sync::mpsc::Receiver<Result<u16>>);
 impl Launch {
@@ -66,7 +66,7 @@ impl Sessions {
         bind: IpAddr,
         base: u16,
         audio_sinks: Option<AudioSinks>,
-        gamepads: crate::gamepad::Settings,
+        input: crate::input::Settings,
     ) -> Result<Self> {
         Ok(Self {
             registry: Mutex::default(),
@@ -74,7 +74,7 @@ impl Sessions {
             bind,
             base,
             audio_sinks,
-            gamepads,
+            input,
         })
     }
 
@@ -160,7 +160,7 @@ impl Sessions {
         let mut transport = Transport::new(self.bind, Some(self.base), encoder)?;
         transport.output = output;
         transport.capture = capture.map(str::to_owned);
-        transport.gamepads = self.gamepads;
+        transport.input = self.input;
         let local_playback = playback_mode(
             q.get("localaudioplaymode").map(String::as_str),
             launch.is_none().then_some(registry.local_playback),
@@ -355,7 +355,7 @@ struct Transport {
     encoder: Selection,
     changes: std::sync::mpsc::Receiver<media::Change>,
     capture: Option<String>,
-    gamepads: crate::gamepad::Settings,
+    input: crate::input::Settings,
     audio_route: Option<Route>,
     surround: Option<crate::stream_budget::AudioLayout>,
     requested_mode: Option<String>,
@@ -376,7 +376,7 @@ impl Transport {
             encoder,
             changes,
             capture: None,
-            gamepads: crate::gamepad::Settings::default(),
+            input: crate::input::Settings::read(""),
             audio_route: None,
             requested_mode: None,
             surround: None,
@@ -457,7 +457,7 @@ impl Transport {
                 "OPTIONS" => 200,
                 "DESCRIBE" => {
                     described = true;
-                    payload.push_str(&format!("a=x-ss-general.featureFlags:{}\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\n", self.gamepads.feature_flags()));
+                    payload.push_str(&format!("a=x-ss-general.featureFlags:{}\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\n", self.input.feature_flags()));
                     self.encoder.support.describe(&mut payload);
                     crate::stream_budget::AudioLayout::describe_all(self.surround, &mut payload);
                     200
@@ -541,7 +541,7 @@ impl Transport {
                     mode.unwrap(),
                     self.output.as_deref(),
                     self.capture.as_deref(),
-                    self.gamepads,
+                    self.input,
                     self.live,
                     self.changes,
                     stop,

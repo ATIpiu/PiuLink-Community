@@ -43,6 +43,7 @@
 | 分块和纠错包数量 | 108/108，覆盖 2,448 种帧布局 | [video-fec](video-fec/README.md) |
 | 编码能力通告和 RTSP 描述 | 25/25，覆盖 400 组能力组合 | [codec-support](codec-support/README.md) |
 | Windows 编码器选择、配置约束和回退 | 672/672。隔离 Host 使用本机驱动校验自动选择、显式软件及 Media Foundation、AMD/Intel 缺失时的回退。 | [encoder-policy](encoder-policy/README.md) |
+| Windows 原生触摸与笔 | 141/141。副屏真实窗口验证两指接触、持续刷新、释放、笔压、笔倾斜及侧键。 | [pen-touch](pen-touch/README.md) |
 | 编码输出的帧边界、关键帧标记和有效负载 | 6/6，覆盖 42 个实际编码包 | [encoded-packets](encoded-packets/README.md) |
 | Windows 视频分批发送和等待时间 | 28/28，与原 .21 DLL 比对 | [pacing](pacing/README.md) |
 | RTSP ANNOUNCE、视频带宽预留和音频质量 | 96/96，覆盖 2、6、8 声道，与原 .21 DLL 和音频码率表比对 | [announce](announce/README.md) |
@@ -90,7 +91,7 @@ Windows 本机升级至开发套件 0.2.185.14（Host 0.2.193）后保留了七�
 | 应用目录、进程生命周期和恢复会话 | `process.cpp`、`nvhttp.cpp` | 可从现有配置读取应用、封面及原始 ID。桌面型条目和带外部进程的条目已验证。应用级准备命令失败可回滚，传输中断后可恢复同一应用。支持全局准备命令及按应用跳过，已验证全局和应用级命令的执行、失败与撤销。UWP 和真实 Steam 行为待验证。 |
 | HEVC、AV1、HDR、色度格式 | `video.cpp`、`video_colorspace.cpp`、Windows 着色器 | Windows 客户端已实播 AVC、HEVC、AV1 SDR，HEVC、AV1 10 位 HDR，以及 AVC 8 位、HEVC 8 位和 HEVC 10 位 HDR 4:4:4。本机 NVENC 驱动拒绝 AV1 4:4:4，其他显卡和编码后端仍需验证。 |
 | 音频布局 | `audio.cpp`、`platform/windows/audio.cpp` | 支持 2、6、8 声道、普通及高音质和自定义映射。已测 RTSP、WASAPI 与 Opus 多流。已验证全局音频开关、默认输出切换及切回，已验证物理与虚拟端点选择策略及逐声道传输，物理环绕扬声器仍待核对。 |
-| 输入回传 | `input.cpp`、`platform/windows/input.cpp` | 键盘、鼠标、滚轮和文字输入已验证。绝对鼠标已验证副屏定位、黑边和不同 DPI。Xbox 360 / DS4 回传已接入，Windows 驱动验证覆盖状态、触控板、陀螺仪和反馈。原生屏幕触摸、笔及物理手柄执行反馈仍需实机验收。 |
+| 输入回传 | `input.cpp`、`platform/windows/input.cpp` | 键盘、鼠标、滚轮和文字输入已验证。绝对鼠标已验证副屏定位、黑边和不同 DPI。Xbox 360 / DS4 回传已接入，Windows 驱动验证覆盖状态、触控板、陀螺仪和反馈。原生触摸及笔通过副屏窗口验证。物理平板输入及物理手柄执行反馈仍需实机验收。 |
 | 运行中调整 | `stream.cpp`、`video.cpp`、`live_capture.h` 及 PiuLink 补丁 | Windows 活跃会话可切换物理采集屏，并从新编码器发送关键帧。可在原会话内调整编码分辨率和帧率。原配对 Windows 接收端已验证 NVENC 会话内修改码率、按画面内容调整与故障恢复。 |
 | 网络和设备差异 | `network.cpp`、`upnp.cpp`、`src/nvenc`、`platform/windows` | 本机物理屏上通过的 IPv4、单显卡和单会话路径只覆盖原功能的一部分。其他网卡、GPU 和多用户场景仍需逐项核对。 |
 

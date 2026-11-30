@@ -32,7 +32,9 @@ mod gamepad;
 mod gamepad_report;
 mod identity;
 mod input;
+mod native_pointer;
 mod pointer_geometry;
+mod pointer_packet;
 #[path = "../../integration/wire/input_batch.rs"]
 mod input_batch;
 #[path = "../../integration/wire/keyboard.rs"]
@@ -410,7 +412,7 @@ fn main() -> Result<()> {
     let host = Arc::new(Host {
         identity,
         sessions: session::Sessions::new(
-            bind, port, catalog.stream_audio.then(|| catalog.sinks.clone()), catalog.gamepads,
+            bind, port, catalog.stream_audio.then(|| catalog.sinks.clone()), catalog.input,
         )?,
         catalog,
         enrollment: Enrollment::default(),

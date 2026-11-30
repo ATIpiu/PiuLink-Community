@@ -1,4 +1,4 @@
-use crate::{input_batch, keyboard, media_crypto};
+use crate::{input_batch, keyboard, media_crypto, native_pointer, pointer_geometry::Viewport, pointer_packet};
 use anyhow::{ensure, Result};
 use std::collections::BTreeSet;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -33,16 +33,40 @@ pub struct SessionInput {
     buttons: BTreeSet<u8>,
     target: Option<PointerTarget>,
     absolute: Option<([i32; 2], [i32; 2])>,
+    pointers: Option<native_pointer::Pointers>,
     pub gamepads: crate::gamepad::Gamepads,
 }
 
+#[derive(Clone, Copy)]
+pub struct Settings {
+    gamepads: crate::gamepad::Settings,
+    native_pointer: bool,
+}
+
+impl Settings {
+    pub fn read(config: &str) -> Self {
+        use crate::engine_config::enabled;
+        Self {
+            gamepads: crate::gamepad::Settings::read(config),
+            native_pointer: enabled(config, "native_pen_touch")
+                && enabled(config, "mouse")
+                && native_pointer::available(),
+        }
+    }
+
+    pub fn feature_flags(self) -> u8 {
+        self.gamepads.feature_flags() | u8::from(self.native_pointer)
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub struct PointerTarget {
     pub monitor: usize,
     pub video: [u32; 2],
 }
 
 impl PointerTarget {
-    fn send_absolute(&self, point: [i32; 2], extent: [i32; 2]) -> Result<()> {
+    fn with_viewport<T>(&self, f: impl FnOnce(Option<Viewport>) -> T) -> T {
         use windows_sys::Win32::{
             Graphics::Gdi::{GetMonitorInfoW, MONITORINFO},
             UI::{
@@ -58,7 +82,7 @@ impl PointerTarget {
         unsafe {
             let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             if previous.is_null() {
-                return Ok(());
+                return f(None);
             }
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
@@ -66,7 +90,7 @@ impl PointerTarget {
             };
             let found = GetMonitorInfoW(self.monitor as _, &mut info);
             let r = info.rcMonitor;
-            let viewport = crate::pointer_geometry::Viewport {
+            let viewport = Viewport {
                 origin: [
                     r.left - GetSystemMetrics(SM_XVIRTUALSCREEN),
                     r.top - GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -78,18 +102,22 @@ impl PointerTarget {
                 ],
                 video: self.video,
             };
-            let result = match (found != 0, viewport.absolute(point, extent)) {
-                (true, Some([x, y])) => send(mouse(
-                    MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK,
-                    x,
-                    y,
-                    0,
-                )),
-                _ => Ok(()),
-            };
+            let result = f((found != 0).then_some(viewport));
             SetThreadDpiAwarenessContext(previous);
             result
         }
+    }
+
+    fn send_absolute(&self, point: [i32; 2], extent: [i32; 2]) -> Result<()> {
+        self.with_viewport(|viewport| match viewport.and_then(|v| v.absolute(point, extent)) {
+            Some([x, y]) => send(mouse(
+                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK,
+                x,
+                y,
+                0,
+            )),
+            None => Ok(()),
+        })
     }
 }
 fn keyboard_input(code: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -147,12 +175,23 @@ fn send(event: INPUT) -> Result<()> {
     Ok(())
 }
 impl SessionInput {
-    pub fn new(gamepads: crate::gamepad::Settings) -> Self {
+    pub fn new(settings: Settings) -> Self {
         let mut input = Self::default();
-        input.gamepads = crate::gamepad::Gamepads::new(gamepads);
+        input.gamepads = crate::gamepad::Gamepads::new(settings.gamepads);
+        input.pointers = settings.native_pointer.then(native_pointer::Pointers::default);
         input
     }
+    pub fn poll_pointers(&mut self) {
+        if let Some(pointers) = &mut self.pointers {
+            pointers.poll();
+        }
+    }
     pub fn select_target(&mut self, target: PointerTarget) -> Result<()> {
+        if self.target.as_ref() != Some(&target) {
+            if let Some(pointers) = &mut self.pointers {
+                pointers.cancel();
+            }
+        }
         // Some receivers suppress repeated absolute coordinates. Preserve the
         // remote pointer location on a new output even when the next event is only a click.
         if let Some((point, extent)) = self.absolute {
@@ -260,6 +299,13 @@ impl SessionInput {
                     }
                 }
             }
+            pointer_packet::TOUCH | pointer_packet::PEN => {
+                if let (Some(pointers), Some(packet)) = (&mut self.pointers, pointer_packet::Packet::decode(body)) {
+                    if let Some(target) = &self.target {
+                        target.with_viewport(|viewport| pointers.update(packet, viewport));
+                    }
+                }
+            }
             _ => {
                 if let Some((index, event)) = crate::gamepad_report::Event::decode(magic, body) {
                     self.gamepads.dispatch(index, event);
@@ -281,6 +327,10 @@ impl Drop for SessionInput {
         }
     }
 }
+#[cfg(test)]
+#[path = "../audit/pen-touch/desktop.rs"]
+mod pointer_desktop;
+
 #[cfg(test)]
 mod tests {
     use super::*;

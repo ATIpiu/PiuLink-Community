@@ -9,19 +9,37 @@ pub struct Viewport {
 }
 
 impl Viewport {
+    fn scale(self) -> Option<f32> {
+        let valid = |axis: usize| {
+            self.video[axis] > 0
+                && self.display[axis] > 0
+                && self.origin[axis] >= 0
+                && self.origin[axis]
+                    .checked_add(self.display[axis])
+                    .is_some_and(|end| end <= self.desktop[axis])
+        };
+        (valid(0) && valid(1)).then(|| {
+            (self.video[0] as f32 / self.display[0] as f32)
+                .min(self.video[1] as f32 / self.display[1] as f32)
+        })
+    }
+
+    pub fn pointer_pixel(self, point: [f32; 2]) -> Option<[i32; 2]> {
+        let scale = self.scale()?;
+        Some(std::array::from_fn(|axis| {
+            let video = self.video[axis] as f32;
+            let margin = ((video - scale * self.display[axis] as f32) * 0.5).max(0.0);
+            let fitted = (point[axis] * video).clamp(margin, video - margin) - margin;
+            let pixel = (fitted * scale.recip()) as i32;
+            self.origin[axis] + pixel.clamp(0, self.display[axis] - 1)
+        }))
+    }
+
     pub fn absolute(self, point: [i32; 2], extent: [i32; 2]) -> Option<[i32; 2]> {
-        for axis in 0..2 {
-            if extent[axis] <= 0
-                || self.video[axis] == 0
-                || self.display[axis] <= 0
-                || self.origin[axis] < 0
-                || self.origin[axis].checked_add(self.display[axis])? > self.desktop[axis]
-            {
-                return None;
-            }
+        if extent.iter().any(|&value| value <= 0) {
+            return None;
         }
-        let scale = (self.video[0] as f32 / self.display[0] as f32)
-            .min(self.video[1] as f32 / self.display[1] as f32);
+        let scale = self.scale()?;
         let mut result = [0; 2];
         for axis in 0..2 {
             let video = self.video[axis] as f32;

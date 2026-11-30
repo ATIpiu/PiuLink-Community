@@ -65,7 +65,11 @@ pub fn option(config: &str, name: &str) -> Option<String> {
 
 // Match bool_f for existing Sunshine profiles, including legacy values containing '1'.
 pub fn stream_audio(config: &str) -> bool {
-    option(config, "stream_audio").is_none_or(|value| {
+    enabled(config, "stream_audio")
+}
+
+pub fn enabled(config: &str, key: &str) -> bool {
+    option(config, key).is_none_or(|value| {
         matches!(value.as_str(), "true" | "yes" | "enable" | "enabled" | "on") || value.contains('1')
     })
 }
