@@ -35,7 +35,7 @@ jobs:
             & $wix build apps/windows-client/installers/PiuLink.Client.Setup/Package.wxs -arch x64 -d "PublishDir=$payload" -d "ClientVersion=$version" -o "$qa/Client-$version.msi"
             if ($LASTEXITCODE) { throw 'Client MSI build failed' }
             $cmake = (Get-Command cmake.exe).Source
-            dotnet build $suite -c Release -o $qa "-p:SuiteVersion=$version" "-p:HostMsi=$qa/Host-$version.msi" "-p:ClientMsi=$qa/Client-$version.msi" "-p:CMakeExe=$cmake" -p:NuGetAudit=false
+            dotnet build $suite -c Release -o $qa "-p:SuiteVersion=$version" "-p:HostMsi=$qa/Host-$version.msi" "-p:ClientMsi=$qa/Client-$version.msi" "-p:CMakeExe=$cmake" "-p:IntermediateOutputPath=$qa/obj-$version/" -p:NuGetAudit=false
             if ($LASTEXITCODE) { throw 'Bundle build failed' }
           }
           function Invoke-Setup($version,$arguments,$expected = 0) {
