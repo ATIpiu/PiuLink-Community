@@ -14,7 +14,9 @@ Windows 服务在 Session 0 监督使用交互用户令牌启动的无窗口工�
 python engines/rust/host/audit/admin-logs/verify.py --source <Sunshine源码> --cxx <g++.exe> --rustc <rustc.exe> --rust-anything <rust-anything.exe> --output <隔离输出目录>
 ```
 
-隔离运行使用临时用户数据目录、证书、配对、管理凭据和监听端口。测试核对实际启动和编码器探测事件、空和错误凭据、无缓存与禁止嵌入头，以及配对串流 HTTPS 端口的协议级 404。合成旧日志、自定义配置字段、带路径的查询参数和管理凭据均未进入输出。实播时的首帧事件本次使用合成差分夹具，真实 HTTPS 验收覆盖启动与编码器探测。
+隔离运行使用临时用户数据目录、证书、配对、管理凭据和监听端口。测试核对实际启动和编码器探测事件、空和错误凭据、无缓存与禁止嵌入头，以及配对串流 HTTPS 端口的协议级 404。合成旧日志、自定义配置字段、带路径的查询参数和管理凭据均未进入输出。
+
+组合日志和 CSRF 后，使用已有 Windows 配对身份连接隔离的 WGC Host。无显示租约的启动被拒绝并保持空闲。获得租约后，接收窗口在启动接收程序约 3.0 秒后显示首个实测灰阶，并匹配随后两次切换。断开后 Host 恢复空闲。通过固定 Host 证书的管理 HTTPS 确认 RTSP 开始、协商通过、首帧发送和会话结束事件依次出现。实播为该开发分支的同机回环测试。
 
 ```powershell
 python engines/rust/host/audit/paired-clients/profile_test.py --host <带访问控制标记的隔离Host.exe> --openssl <openssl.exe> --port <空闲基准端口> --check-logs
