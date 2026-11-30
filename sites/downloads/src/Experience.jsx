@@ -360,6 +360,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 整合版 0.2.194",
+    tag: "windows-0.2.194",
+    date: "2026-11-30",
+    changes: ["控制端首页和被控端概览新增动态官网公告。"],
+  },
+  {
     title: "Android 0.3.309",
     tag: "android-0.3.309",
     date: "2026-11-30",
