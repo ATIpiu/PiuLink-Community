@@ -137,6 +137,14 @@ encoder acknowledged 4,668 → 2,334 kbps and playback recovered to 59.8 FPS
 after delivery resumed. A complete transport outage supplies no loss sample
 until another frame arrives. This trial used a diagnostic sender on loopback.
 
+The .41 receiver uses Rust to choose whether an incomplete FEC block should
+wait, notify the Host of a predicted loss, deliver complete data directly or
+attempt repair. The original C decisions matched in 17 RustAnything cases.
+The ordinary receiver rendered paired HEVC 720p60 at 60.1 FPS with both stereo
+markers. A receiver with FEC logging and the same Rust policy recovered the
+deliberately omitted data shard in frame 1 and observed out-of-order traffic.
+The diagnostic sender and receiver ran on loopback.
+
 ## Physical-host smoke test
 
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts

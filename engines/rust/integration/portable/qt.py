@@ -27,6 +27,7 @@ def prepare(platform, source, build):
         shutil.copyfile(HERE / "piulink_client_video_loss.h", stage / "piulink_client_video_loss.h")
         shutil.copyfile(HERE / "piulink_client_pacer.h", stage / "piulink_client_pacer.h")
         shutil.copyfile(HERE / "piulink_client_decoder.h", stage / "piulink_client_decoder.h")
+        shutil.copyfile(HERE / "piulink_client_video_reconstruct.h", stage / "piulink_client_video_reconstruct.h")
         shutil.copyfile(HERE / "piulink_client_render_color.h", stage / "piulink_client_render_color.h")
         shutil.copyfile(HERE / "piulink_client_soundio.h", stage / "piulink_client_soundio.h")
         shutil.copyfile(HERE / "piulink_client_termination.h", stage / "piulink_client_termination.h")

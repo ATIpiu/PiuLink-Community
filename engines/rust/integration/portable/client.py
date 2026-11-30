@@ -7,6 +7,7 @@ import sys
 from nal_adapter import convert_payload
 from windows_audio_sync_adapter import audio_sync
 from windows_video_receive_adapter import control_video_loss, video_loss_complete, video_receive
+from windows_video_reconstruct_adapter import video_reconstruct
 
 
 def once(text, old, new):
@@ -64,7 +65,7 @@ def stage_frame(text):
                 }""")
 
 
-def video(text):
+def video(text, readiness_policy=True):
     text = once(text, "    reed_solomon_init();", "")
     text = once(text, "    reed_solomon* rs = NULL;", "")
     start = text.index("    rs = reed_solomon_new(")
@@ -78,7 +79,9 @@ def video(text):
             break
     else:
         raise ValueError("Unknown video recovery call")
-    return '#include "piulink_portable.h"\n' + stage_frame(readiness(text))
+    if readiness_policy:
+        text = readiness(text)
+    return '#include "piulink_portable.h"\n' + stage_frame(text)
 
 
 def audio(text):
@@ -397,7 +400,8 @@ def integrate(src, platform):
         from pointer_adapter import client as client_pointer
 
         replacements["RtpVideoQueue.h"] = lambda text: frame_header(block_header(text))
-        replacements["RtpVideoQueue.c"] = lambda text: video_loss_complete(video(block_queue(text)))
+        replacements["RtpVideoQueue.c"] = lambda text: video_loss_complete(
+            video(block_queue(video_reconstruct(text)), readiness_policy=False))
         replacements["VideoStream.c"] = video_receive
         shutil.copy2(wire / "block.h", src / "piulink_block.h")
         audio_bridge = (here.parent / "android" / "audio_queue.c").read_text()
@@ -421,6 +425,7 @@ def integrate(src, platform):
         shutil.copy2(here / "piulink_client_audio_sync.h", src)
         shutil.copy2(here / "piulink_video_receive.h", src)
         shutil.copy2(here / "piulink_client_video_loss.h", src)
+        shutil.copy2(here / "piulink_client_video_reconstruct.h", src)
         shutil.copy2(here / "piulink_client_connection.h", src)
         shutil.copy2(here / "piulink_client_termination.h", src)
         shutil.copy2(here / "piulink_client_control_cipher.h", src)

@@ -42,6 +42,8 @@ mod client_connection;
 mod client_control_cipher;
 #[cfg(any(target_os = "windows", test))]
 mod client_decoder;
+#[cfg(any(target_os = "windows", test))]
+mod client_video_reconstruct;
 #[cfg(target_os = "windows")]
 mod client_opus_sdp;
 #[cfg(any(target_os = "windows", test))]
