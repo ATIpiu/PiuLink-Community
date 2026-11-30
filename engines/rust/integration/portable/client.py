@@ -230,6 +230,28 @@ def control_cipher(text):
 """ + text[end:]
 
 
+def opus_sdp(text):
+    start = text.index("static int parseOpusConfigFromParamString(")
+    end = text.index("// Parse the server port from the Transport header", start)
+    text = text[:start] + text[end:]
+    start = text.index("// Parses the Opus configuration from an RTSP DESCRIBE response")
+    end = text.index("static bool parseUrlAddrFromRtspUrlString", start)
+    return text[:start] + """int32_t pl_client_opus_sdp(const char*, int32_t, POPUS_MULTISTREAM_CONFIGURATION,
+                             POPUS_MULTISTREAM_CONFIGURATION, bool*);
+typedef char PlClientOpusMappingSizeCheck[AUDIO_CONFIGURATION_MAX_CHANNEL_COUNT == 8 ? 1 : -1];
+
+static int parseOpusConfigurations(PRTSP_MESSAGE response) {
+    int channels = CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(StreamConfig.audioConfiguration);
+    int result = pl_client_opus_sdp(response->payload, channels, &NormalQualityOpusConfig,
+                                    &HighQualityOpusConfig, &HighQualitySurroundSupported);
+    if (result != 0)
+        Limelog("Invalid RTSP Opus configuration for %d channels: %d\\n", channels, result);
+    return result;
+}
+
+""" + text[end:]
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
@@ -247,6 +269,7 @@ def integrate(src, platform):
         replacements["InputStream.c"] = lambda text: client_inputs(client_pointer(client_keyboard(text)))
         shutil.copy2(wire / "fec.h", src / "piulink_fec.h")
         replacements["Connection.c"] = connection
+        replacements["RtspConnection.c"] = opus_sdp
         replacements["ControlStream.c"] = lambda text: control_cipher(control_interrupt(text))
         replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + client_audio(text)
         replacements["Limelight-internal.h"] = lambda text: once(
