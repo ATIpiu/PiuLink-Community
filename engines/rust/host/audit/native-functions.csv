@@ -80,7 +80,7 @@ src/confighttp.cpp,286,299,get_client_id,native credential generation binding (a
 src/confighttp.cpp,306,325,generate_csrf_token,single account CSRF issuance replayed and HTTPS tested (audit/admin-csrf)
 src/confighttp.cpp,335,362,validate_stored_csrf_token,credential-scoped CSRF verification replayed and HTTPS tested (audit/admin-csrf)
 src/confighttp.cpp,364,421,validate_csrf_token,native header validation and origin restrictions (audit/admin-csrf)
-src/confighttp.cpp,429,443,check_app_index,unreviewed
+src/confighttp.cpp,429,443,check_app_index,cover index boundaries replayed (audit/app-cover)
 src/confighttp.cpp,453,475,getPage,unreviewed
 src/confighttp.cpp,484,493,getFaviconImage,unreviewed
 src/confighttp.cpp,502,511,getSunshineLogoImage,unreviewed
@@ -96,24 +96,24 @@ src/confighttp.cpp,862,898,updateClient,unreviewed
 src/confighttp.cpp,913,948,unpair,unreviewed
 src/confighttp.cpp,957,975,unpairAll,unreviewed
 src/confighttp.cpp,984,1003,getConfig,unreviewed
-src/confighttp.cpp,1012,1021,getLocale,unreviewed
+src/confighttp.cpp,1012,1021,getLocale,locale response replayed and Windows HTTPS tested (audit/admin-readonly)
 src/confighttp.cpp,1038,1076,saveConfig,unreviewed
-src/confighttp.cpp,1087,1141,getCover,unreviewed
+src/confighttp.cpp,1087,1141,getCover,cover status and payload replayed with Windows HTTPS integration (audit/app-cover)
 src/confighttp.cpp,1157,1204,uploadCover,unreviewed
 src/confighttp.cpp,1214,1229,managePiuLinkDeviceAccess,unreviewed
 src/confighttp.cpp,1231,1262,preparePiuLinkDisplay,unreviewed
 src/confighttp.cpp,1264,1280,getPiuLinkState,unreviewed
-src/confighttp.cpp,1282,1295,getLogs,unreviewed
+src/confighttp.cpp,1282,1295,getLogs,headers and text replayed with paired history restart verified; legacy log path intentionally excluded (audit/admin-logs)
 src/confighttp.cpp,1314,1376,savePassword,unreviewed
 src/confighttp.cpp,1392,1427,savePin,unreviewed
 src/confighttp.cpp,1436,1451,resetDisplayDevicePersistence,unreviewed
 src/confighttp.cpp,1460,1474,restart,unreviewed
-src/confighttp.cpp,1483,1532,getViGEmBusStatus,unreviewed
+src/confighttp.cpp,1483,1532,getViGEmBusStatus,driver metadata response replayed and Windows HTTPS tested (audit/admin-readonly)
 src/confighttp.cpp,1541,1602,installViGEmBus,unreviewed
-src/confighttp.cpp,1610,1621,is_browsable_executable,unreviewed
+src/confighttp.cpp,1610,1621,is_browsable_executable,browse filters replayed with Windows filesystem fixture (audit/admin-browse)
 src/confighttp.cpp,1628,1643,get_windows_drives,unreviewed
-src/confighttp.cpp,1652,1704,build_browse_entries,unreviewed
-src/confighttp.cpp,1715,1789,browseDirectory,unreviewed
+src/confighttp.cpp,1652,1704,build_browse_entries,Windows directory entries replayed; UNC and restricted paths open (audit/admin-browse)
+src/confighttp.cpp,1715,1789,browseDirectory,Windows roots and fallback replayed; UNC and restricted paths open (audit/admin-browse)
 src/confighttp.cpp,1791,1899,start,unreviewed
 src/crypto.cpp,15,18,cert_chain_t::cert_chain_t,unreviewed
 src/crypto.cpp,20,25,cert_chain_t::add,unreviewed
@@ -704,7 +704,7 @@ src/platform/windows/misc.cpp,1731,1735,~win32_high_precision_timer,unreviewed
 src/platform/windows/misc.cpp,1737,1755,sleep_for,unreviewed
 src/platform/windows/misc.cpp,1757,1759,() override,unreviewed
 src/platform/windows/misc.cpp,1765,1767,create_high_precision_timer,unreviewed
-src/platform/windows/misc.cpp,1769,1794,getFileVersionInfo,unreviewed
+src/platform/windows/misc.cpp,1769,1794,getFileVersionInfo,ViGEm driver version boundaries replayed and installed version read (audit/admin-readonly)
 src/platform/windows/misc.cpp,1796,1798,resolve_render_device,unreviewed
 src/platform/windows/nvprefs/driver_settings.cpp,16,20,nvapi_error_message,unreviewed
 src/platform/windows/nvprefs/driver_settings.cpp,22,25,fill_nvapi_string,unreviewed
@@ -788,8 +788,8 @@ src/process.cpp,378,380,proc_t::get_last_run_app_name,unreviewed
 src/process.cpp,382,389,proc_t::~proc_t,unreviewed
 src/process.cpp,391,410,find_match,unreviewed
 src/process.cpp,412,465,parse_env_val,unreviewed
-src/process.cpp,472,499,check_valid_png,unreviewed
-src/process.cpp,501,546,validate_app_image_path,unreviewed
+src/process.cpp,472,499,check_valid_png,PNG signature and invalid cover paths replayed (audit/app-cover)
+src/process.cpp,501,546,validate_app_image_path,default and custom cover paths replayed (audit/app-cover)
 src/process.cpp,548,581,calculate_sha256,unreviewed
 src/process.cpp,583,587,calculate_crc32,unreviewed
 src/process.cpp,589,618,calculate_app_id,unreviewed
