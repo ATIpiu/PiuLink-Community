@@ -60,7 +60,9 @@
 | `out_of_scope` 属于其他平台 | 4 |
 | `unresolved` 仍需追踪 | 578 |
 
-用当前 Rust 分支重新编译候选程序并回放四组 RustAnything 录制，863 项全通过，无跳过。色彩 96 项覆盖范围、位深、转换参数与信令，能力通告 25 项覆盖 HEVC、AV1、4:4:4 和参考帧失效支持的组合，分数帧率 70 项核对数值换算，编码器选择 672 项使用注入的探测结果核对选择和回退。平板实际画面、连续帧流畅度、AMD/Intel 驱动初始化以及故障切换仍需实机验收。[色彩](colorspace/README.md) · [能力通告](codec-support/README.md) · [分数帧率](frame-rate/README.md) · [编码器策略](encoder-policy/README.md)
+用当前 Rust 分支重新编译候选程序并回放四组 RustAnything 录制，863 项全通过，无跳过。色彩 96 项覆盖范围、位深、转换参数与信令，能力通告 25 项覆盖 HEVC、AV1、4:4:4 和参考帧失效支持的组合，分数帧率 70 项核对数值换算，编码器选择 672 项使用注入的探测结果核对选择和回退。[色彩](colorspace/README.md) · [能力通告](codec-support/README.md) · [分数帧率](frame-rate/README.md) · [编码器策略](encoder-policy/README.md)
+
+后续实播复验覆盖本机已安装的 0.2.185.46 套件。用户确认日常使用中的花屏和过曝已消失。原配对平板在 Rust Host 上复连通过，4K HDR 灰阶与短时连续画面均有实测记录。其他显卡及故障切换仍保留为逐函数验收项。[平板实播复验](windows-suite18546.md#picture-quality-follow-up)
 
 - WGC 光标控制确认缺失。原版每次采样前按当前光标状态更新 WGC 会话属性，Rust 当前使用 SDK 默认值。原版 WGC 显式释放帧并返回状态，Rust 在帧析构时调用 `Close`，释放错误未回传。[`wgc.rs`](../src/dxgi_sdr/wgc.rs#L69)
 - 原版 Windows 显示初始化可按 `adapter_name` 选显卡并遍历输出。当前原生 WGC/DDA 捕获从 DXGI 适配器索引 0 选输出。独立枚举预检和原版 DDA 拒绝访问时提前结束的分支也未沿用。[`native_stream.rs`](../src/dxgi_sdr/native_stream.rs#L172) · [`capture.rs`](../src/dxgi_sdr/capture.rs#L96)
