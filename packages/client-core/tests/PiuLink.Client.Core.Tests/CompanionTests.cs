@@ -189,12 +189,16 @@ internal static class CompanionTests
         var idDir = Path.Combine(Path.GetTempPath(), "piulink-id-" + Guid.NewGuid().ToString("N"));
         try
         {
-            using (var created = GameStreamIdentity.LoadOrCreate(idDir))
+            var identities = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => Task.Run(() =>
             {
-                Check(!string.IsNullOrWhiteSpace(created.UniqueId) && created.PemCertificate.Length > 0, "created identity must be valid");
-            }
+                using var identity = GameStreamIdentity.LoadOrCreate(idDir);
+                return (identity.UniqueId, Certificate: Convert.ToHexString(identity.PemCertificate));
+            })));
+            Check(identities.Distinct().Count() == 1, "concurrent initialization must return the same persisted identity");
             using var reloaded = GameStreamIdentity.LoadOrCreate(idDir);
-            Check(!string.IsNullOrWhiteSpace(reloaded.UniqueId), "reloaded identity must be valid");
+            Check(!string.IsNullOrWhiteSpace(reloaded.UniqueId) &&
+                (reloaded.UniqueId, Convert.ToHexString(reloaded.PemCertificate)) == identities[0],
+                "reloading must preserve the identity created by concurrent callers");
         }
         finally { if (Directory.Exists(idDir)) Directory.Delete(idDir, true); }
     }

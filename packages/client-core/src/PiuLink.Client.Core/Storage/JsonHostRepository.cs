@@ -25,13 +25,16 @@ public sealed class JsonHostRepository
 
     public async Task<IReadOnlyList<HostProfile>> LoadAsync(CancellationToken cancellationToken = default)
     {
-        if (!File.Exists(FilePath))
+        FileStream snapshot;
+        try
         {
-            return [];
+            // Readers can finish an existing snapshot while another process replaces the file.
+            snapshot = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         }
+        catch (FileNotFoundException) { return []; }
+        catch (DirectoryNotFoundException) { return []; }
 
-        // Readers can finish an existing snapshot while another process replaces the file.
-        await using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        await using var stream = snapshot;
         var hosts = await JsonSerializer.DeserializeAsync<List<HostProfile>>(
             stream,
             SerializerOptions,

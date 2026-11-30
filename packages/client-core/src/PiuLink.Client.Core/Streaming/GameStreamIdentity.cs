@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 
 namespace PiuLink.Client.Core.Streaming;
 
@@ -25,28 +26,55 @@ public sealed class GameStreamIdentity : IDisposable
     public static GameStreamIdentity LoadOrCreate(string? directory = null)
     {
         directory ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiuLink", "GameStream");
+        directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        var lockPath = OperatingSystem.IsWindows() ? directory.ToUpperInvariant() : directory;
+        using var identityLock = new Mutex(false, "PiuLink-GameStream-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(lockPath))));
+        try
+        {
+            if (!identityLock.WaitOne(TimeSpan.FromSeconds(15)))
+                throw new IOException("Timed out waiting for the local GameStream identity.");
+        }
+        catch (AbandonedMutexException)
+        {
+            // The previous process exited while initializing the identity. Inspect the files under the acquired lock.
+        }
+        try { return LoadOrCreateLocked(directory); }
+        finally { identityLock.ReleaseMutex(); }
+    }
+
+    private static GameStreamIdentity LoadOrCreateLocked(string directory)
+    {
         System.IO.Directory.CreateDirectory(directory);
         var certPath = Path.Combine(directory, CertificateFile);
         var keyPath = Path.Combine(directory, PrivateKeyFile);
         var idPath = Path.Combine(directory, UniqueIdFile);
-        X509Certificate2 certificate;
-        if (File.Exists(certPath) && File.Exists(keyPath))
-        {
-            using var loaded = X509Certificate2.CreateFromPemFile(certPath, keyPath);
-            certificate = PersistForSchannel(loaded);
-        }
-        else
+        if (!File.Exists(certPath) || !File.Exists(keyPath))
         {
             using var rsa = RSA.Create(2048);
             var request = new CertificateRequest("CN=NVIDIA GameStream Client", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             using var created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddYears(20));
-            certificate = PersistForSchannel(created);
-            File.WriteAllText(certPath, certificate.ExportCertificatePem());
-            File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+            WriteAtomically(certPath, created.ExportCertificatePem());
+            WriteAtomically(keyPath, rsa.ExportPkcs8PrivateKeyPem());
         }
-        var uniqueId = File.Exists(idPath) ? File.ReadAllText(idPath).Trim() : Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
-        if (!File.Exists(idPath)) File.WriteAllText(idPath, uniqueId);
-        return new GameStreamIdentity(directory, certificate, uniqueId);
+        using var certificate = X509Certificate2.CreateFromPemFile(certPath, keyPath);
+        var uniqueId = File.Exists(idPath) ? File.ReadAllText(idPath).Trim() : "";
+        if (uniqueId.Length == 0)
+        {
+            uniqueId = Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
+            WriteAtomically(idPath, uniqueId);
+        }
+        return new GameStreamIdentity(directory, PersistForSchannel(certificate), uniqueId);
+    }
+
+    private static void WriteAtomically(string path, string contents)
+    {
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, contents);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally { File.Delete(temporary); }
     }
 
     private static X509Certificate2 PersistForSchannel(X509Certificate2 certificate)

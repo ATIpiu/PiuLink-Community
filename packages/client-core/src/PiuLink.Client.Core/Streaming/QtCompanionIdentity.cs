@@ -62,7 +62,8 @@ internal static class QtCompanionIdentity
         using var hosts = settings?.OpenSubKey("hostsbackup") ?? settings?.OpenSubKey("hosts");
         var pinnedHosts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in hosts?.GetSubKeyNames() ?? []) {
-            using var entry = hosts!.OpenSubKey(name)!;
+            using var entry = hosts!.OpenSubKey(name);
+            if (entry is null) continue;
             var uuid = entry.GetValue("uuid") as string;
             if (!string.Equals(uuid, hostId, StringComparison.OrdinalIgnoreCase)) continue;
             var pem = Pem(entry.GetValue("srvcert"));
