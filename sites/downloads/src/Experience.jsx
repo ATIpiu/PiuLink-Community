@@ -366,7 +366,7 @@ const updates = [
     tag: "windows-0.2.200",
     date: "2026-11-30",
     changes: [
-      "Windows、Android、iPhone、iPad 和鸿蒙客户端新增映射列表，可以搜索键位，逐条新增、编辑和删除。",
+      "Windows、Android、macOS、Linux、iOS 和鸿蒙客户端新增映射列表，可以搜索键位，逐条新增、编辑和删除。",
       "配置保存在当前客户端，重新连接串流后生效。",
     ],
   },

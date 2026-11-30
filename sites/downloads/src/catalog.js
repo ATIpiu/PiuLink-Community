@@ -9,7 +9,7 @@ function published(tag, file) {
   return `${repository}/releases/download/${tag}/${file}`;
 }
 export function unixDownload(file) {
-  return published("linux-client-0.1.17", file);
+  return published("linux-client-0.1.18", file);
 }
 
 export const platforms = [
@@ -65,18 +65,18 @@ export const platforms = [
       {
         id: "mac-arm64", title: "Apple Silicon 控制端", role: "client",
         description: "适用于 M 系列 Mac，内置串流接收引擎和直连工具。",
-        version: "0.1.17", arch: "ARM64", format: "ZIP", bytes: 104812267,
-        url: published("macos-0.1.17", "PiuLink-Mac-0.1.17-osx-arm64-unsigned.zip"),
+        version: "0.1.18", arch: "ARM64", format: "ZIP", bytes: 104880256,
+        url: published("macos-0.1.18", "PiuLink-Mac-0.1.18-osx-arm64-unsigned.zip"),
       },
       {
         id: "mac-x64", title: "Intel 控制端", role: "client",
         description: "适用于 Intel Mac，内置串流接收引擎和直连工具。",
-        version: "0.1.17", arch: "x64", format: "ZIP", bytes: 106798759,
-        url: published("macos-0.1.17", "PiuLink-Mac-0.1.17-osx-x64-unsigned.zip"),
+        version: "0.1.18", arch: "x64", format: "ZIP", bytes: 106866749,
+        url: published("macos-0.1.18", "PiuLink-Mac-0.1.18-osx-x64-unsigned.zip"),
       },
     ],
     note: "应用未签名、未公证。已在 macOS 构建机验证接收器可启动，个人 Mac 的桌面与音频尚待实测。",
-    source: repository + "/tree/macos-0.1.17/apps/macos-client",
+    source: repository + "/tree/macos-0.1.18/apps/macos-client",
   },
   {
     id: "ios",
@@ -122,26 +122,26 @@ export const platforms = [
         title: "整合版",
         role: "linux",
         description: "Ubuntu 26.04 x64。控制端内置 Rust 接收引擎，被控端首次设置需联网。",
-        version: "0.1.6",
+        version: "0.1.7",
         arch: "Ubuntu 26.04 x64",
         format: "DEB",
-        bytes: 41258152,
-        url: published("linux-client-0.1.17", "piulink-suite_0.1.6-1_amd64.deb"),
+        bytes: 41304296,
+        url: published("linux-client-0.1.18", "piulink-suite_0.1.7-1_amd64.deb"),
       },
       {
         id: "linux-x64",
         title: "控制端",
         role: "client",
         description: "适用于 Intel 或 AMD 64 位桌面设备。",
-        version: "0.1.17",
+        version: "0.1.18",
         arch: "x64",
         format: "DEB",
-        bytes: 36803960,
-        url: published("linux-client-0.1.17", "piulink-client_0.1.17-1_amd64.deb"),
+        bytes: 38480620,
+        url: published("linux-client-0.1.18", "piulink-client_0.1.18-1_amd64.deb"),
         portable: {
           format: "TAR.GZ",
-          bytes: 44549983,
-          url: published("linux-client-0.1.17", "PiuLink-Client-0.1.17-linux-x64.tar.gz"),
+          bytes: 46476841,
+          url: published("linux-client-0.1.18", "PiuLink-Client-0.1.18-linux-x64.tar.gz"),
         },
       },
       {
@@ -149,15 +149,15 @@ export const platforms = [
         title: "控制端",
         role: "client",
         description: "适用于 ARM 64 位桌面设备。",
-        version: "0.1.17",
+        version: "0.1.18",
         arch: "ARM64",
         format: "DEB",
-        bytes: 33447392,
-        url: published("linux-client-0.1.17", "piulink-client_0.1.17-1_arm64.deb"),
+        bytes: 35023632,
+        url: published("linux-client-0.1.18", "piulink-client_0.1.18-1_arm64.deb"),
         portable: {
           format: "TAR.GZ",
-          bytes: 42159206,
-          url: published("linux-client-0.1.17", "PiuLink-Client-0.1.17-linux-arm64.tar.gz"),
+          bytes: 44012585,
+          url: published("linux-client-0.1.18", "PiuLink-Client-0.1.18-linux-arm64.tar.gz"),
         },
       },
       {
@@ -177,7 +177,7 @@ export const platforms = [
         },
       },
     ],
-    note: "Ubuntu 26.04 x64 可用 apt 安装整合版，控制端可直接从应用菜单启动。独立控制端需另装 Moonlight Qt。Ubuntu 26.04 x64 被控端安装后，请用桌面用户运行 piulink-host-setup-user 配置运行环境。",
+    note: "Ubuntu 26.04 x64 可用 apt 安装整合版，控制端可直接从应用菜单启动。独立控制端内置接收引擎，使用 Ubuntu 26.04 系统库构建。Ubuntu 26.04 x64 被控端安装后，请用桌面用户运行 piulink-host-setup-user 配置运行环境。",
     source: repository + "/tree/main/apps/linux-suite",
   },
 ];
