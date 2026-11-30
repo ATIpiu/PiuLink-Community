@@ -119,6 +119,13 @@ fn configured_tuning() -> super::nvenc::Tuning {
     )
 }
 
+fn apply_invalidation_result(result: Option<bool>, idr: &mut bool, recovered: &mut bool) {
+    match result {
+        Some(changed) => *recovered |= changed,
+        None => *idr = true,
+    }
+}
+
 pub fn stream(args: &[String]) -> Result<()> {
     let adaptive = args.last().is_some_and(|s| s == "--adaptive");
     let args = if adaptive {
@@ -286,10 +293,11 @@ pub fn stream(args: &[String]) -> Result<()> {
                 let parsed = range
                     .split_once(' ')
                     .and_then(|(f, l)| Some((f.parse().ok()?, l.parse().ok()?)));
-                match parsed.and_then(|(f, l)| encoder.invalidate(f, l)) {
-                    Some(changed) => recovered |= changed,
-                    None => idr = true,
-                }
+                apply_invalidation_result(
+                    parsed.and_then(|(f, l)| encoder.invalidate(f, l)),
+                    &mut idr,
+                    &mut recovered,
+                );
             } else if matches!(cmd.as_str(), "adaptive 0" | "adaptive 1") {
                 let enabled = cmd == "adaptive 1";
                 let change = if enabled {
@@ -348,5 +356,44 @@ pub fn stream(args: &[String]) -> Result<()> {
             due = now;
         }
         timer.wait_until(due)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_invalidation_result;
+
+    #[test]
+    fn declined_or_unavailable_reference_invalidation_forces_idr() {
+        let (mut idr, mut recovered) = (false, false);
+        apply_invalidation_result(None, &mut idr, &mut recovered);
+        assert!(idr);
+        assert!(!recovered);
+    }
+
+    #[test]
+    fn successful_and_duplicate_reference_invalidation_keep_expected_frame_kind() {
+        let (mut idr, mut recovered) = (false, false);
+        apply_invalidation_result(Some(false), &mut idr, &mut recovered);
+        assert!(!idr);
+        assert!(!recovered);
+
+        let (mut idr, mut recovered) = (false, false);
+        apply_invalidation_result(Some(true), &mut idr, &mut recovered);
+        assert!(!idr);
+        assert!(recovered);
+
+        apply_invalidation_result(Some(false), &mut idr, &mut recovered);
+        assert!(!idr);
+        assert!(recovered);
+    }
+
+    #[test]
+    fn declined_invalidation_does_not_clear_an_existing_idr_request() {
+        let (mut idr, mut recovered) = (true, false);
+        apply_invalidation_result(Some(true), &mut idr, &mut recovered);
+        apply_invalidation_result(None, &mut idr, &mut recovered);
+        assert!(idr);
+        assert!(recovered);
     }
 }

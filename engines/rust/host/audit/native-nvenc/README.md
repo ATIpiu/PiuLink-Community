@@ -41,3 +41,24 @@ M367FC running 0.3.297/317 opened its original LAN card twice, rendering 3840×2
 With the installed Windows receiver's original pairing on an isolated loopback Host, H.264, HEVC and AV1 each completed the following in a single RTSP session. A mostly uniform captured display reduced 13,000 kbps to 7,800. Turning adaptation off restored 13,000. After setting a manual ceiling of 10,000, a quiet display reduced it to 6,000, rapidly changing textures restored 10,000, and the quiet display reduced it again. Each codec kept its encoder PID throughout these transitions. Stopping only the isolated GPU worker caused a replacement at the 10,000 ceiling, with adaptation enabled. Each recovered session reduced to 6,000 again, restored 10,000 when turned off, displayed a new color and returned to idle on disconnect. On the initial H.264 run with an uncontrolled desktop behind a small test window, the target remained at 13,000 throughout the observation period. The reduction timings from the controlled display apply to that workload.
 
 With the native helper omitted from an isolated copy, the installed receiver received a zero reply for enabling adaptation on the FFmpeg backend. The active encoder remained alive. The same session subsequently applied a 7,200 kbps manual target and rendered a changed desktop color.
+
+## Invalid reference recovery
+
+The live Rust NVENC worker uses one result handler for applied, duplicate,
+and declined reference invalidation. A decline schedules an IDR. An applied
+request marks the next applicable frame as recovered, while a duplicate
+adds no marker and preserves any earlier one.
+
+RustAnything compiled the pinned NVENC range and encode-session functions.
+All six parity cases matched, covering a valid request, an unavailable
+feature, a driver refusal, a reversed range, the DPB boundary and a duplicate.
+Two deliberate differences remain for stale and future timestamps. Rust
+requests an IDR when the requested timestamp cannot belong to the current
+reference chain. The Rust range helper only records the range after all
+driver calls succeed.
+
+The Release helper successfully invalidated a real NVENC reference in its
+hardware probe. In a second test, an out-of-range request to a running
+Desktop Duplication encoder produced a HEVC IDR in the next observed access
+unit. FFmpeg decoded that access unit independently at 1280×720. No recovery
+marker was sent for the rejected range.
