@@ -3,15 +3,13 @@ using System.Text.RegularExpressions;
 
 namespace PiuLink.Host.Linux;
 
-internal sealed record X11Display(int CaptureIndex, string DeviceId, string Name, bool IsPrimary, bool IsVirtual,
-    int Width, int Height, int RefreshRate, X11Display.Rectangle Bounds)
+internal static class X11Display
 {
-    internal sealed record Rectangle(int X, int Y, int Width, int Height);
     private static readonly Regex Output = new(@"^(\S+) (connected|disconnected|unknown connection)\b(.*)$");
     private static readonly Regex Geometry = new(@"\b(\d+)x(\d+)([+-]\d+)([+-]\d+)\b");
     private static readonly Regex CurrentRate = new(@"(\d+(?:\.\d+)?)\*");
 
-    internal static async Task<X11Display?> ReadAsync(CancellationToken token)
+    internal static async Task<LinuxDisplay?> ReadAsync(CancellationToken token)
     {
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY"))) return null;
         var configured = Environment.GetEnvironmentVariable("PIULINK_OUTPUT_INDEX");
@@ -35,9 +33,9 @@ internal sealed record X11Display(int CaptureIndex, string DeviceId, string Name
         }
         finally { if (!process.HasExited) process.Kill(); }
     }
-    internal static X11Display? Select(string query, int? outputIndex, bool headless)
+    internal static LinuxDisplay? Select(string query, int? outputIndex, bool headless)
     {
-        var displays = new List<X11Display>();
+        var displays = new List<LinuxDisplay>();
         int index = -1;
         bool active = false;
         foreach (var line in query.Split('\n'))
@@ -54,7 +52,8 @@ internal sealed record X11Display(int CaptureIndex, string DeviceId, string Name
                 var name = output.Groups[1].Value;
                 var width = int.Parse(geometry.Groups[1].Value);
                 var height = int.Parse(geometry.Groups[2].Value);
-                displays.Add(new(index, "linux-x11-" + name, headless ? "PiuLink Headless Desktop" : name,
+                displays.Add(new(index.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "linux-x11-" + name, headless ? "PiuLink Headless Desktop" : name,
                     headless || properties.Contains(" primary "), headless, width, height, 60,
                     new(int.Parse(geometry.Groups[3].Value), int.Parse(geometry.Groups[4].Value), width, height)));
             }

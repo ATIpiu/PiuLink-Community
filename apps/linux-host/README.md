@@ -12,9 +12,10 @@ Linux Host 由用户级 systemd 服务、命令行和 Sunshine 组成。现有 P
 | 模式 | 行为 | 使用条件 |
 | --- | --- | --- |
 | `headless` | 在独立的 Xvfb 屏幕上运行 Openbox 和终端。默认 1920×1080，使用 CPU 编码，串流键鼠事件通过 XTEST 进入该桌面。 | 用户级 systemd、Xvfb、X11 工具和私有输入适配库。主机音频使用 PipeWire 的 PulseAudio 接口及专用虚拟输出。 |
-| `desktop` | 采集当前已登录 X11 会话的一个输出。默认让 Sunshine 探测编码器。 | 本机 X11 登录会话、`DISPLAY` 和可访问的 Xauthority。安装了支持的驱动与设备权限时可使用硬件编码。 |
+| `desktop` | 采集当前已登录 X11 会话的一个输出。检测到 niri 会话时改用 niri 后端。 | X11 需 `DISPLAY` 和可访问的 Xauthority；niri 需 Wayland 和 niri IPC 套接字。 |
+| `niri` | 通过 Sunshine 的 Wayland screencopy 采集 niri 的显示器，通过 `/dev/uinput` 控制桌面。 | 已登录的 niri 会话、支持 `wlr` 采集的 Sunshine、可写的 `/dev/uinput`。 |
 
-两种模式都在启动时确定采集输出。客户端能够读取该屏幕的名称、坐标和模式。Windows Host 的多屏热切换、独占显示、窗口集中、缩放恢复和虚拟麦克风暂未移植。Wayland 桌面及 GPU 编码需要另做实机验证。HDR 取决于图形会话和编码器，本轮 headless 验证使用 SDR。
+各模式都在启动时确定采集输出。客户端能够读取该屏幕的名称、坐标和模式。Windows Host 的多屏热切换、独占显示、窗口集中、缩放恢复和虚拟麦克风暂未移植。HDR 取决于图形会话和编码器。
 
 服务启动时优先采集 X11 的活动主屏，未指定主屏时使用第一个有画面的输出。可用 `piulink-host capture-index` 检查选择，或用 `PIULINK_OUTPUT_INDEX` 指定 Sunshine 的输出编号。显式指定到断开的端口时，启动会报告原因。
 
@@ -51,6 +52,18 @@ systemctl --user enable --now piulink-host.service
 Bootstrap 校验固定版本的 Sunshine AppImage 和 .NET 8 Runtime，将依赖解包到当前用户目录。已有发行版 Sunshine 和 .NET 8 Runtime 的环境可以直接执行 `install-user.sh`。有多套环境时，可用 systemd 用户服务的 `Environment=` 指定 `PIULINK_SUNSHINE`、`PIULINK_DOTNET`、`PIULINK_HEADLESS_DISPLAY`、`PIULINK_HEADLESS_MODE`、`PIULINK_OUTPUT_INDEX` 或 `PIULINK_ENCODER`。
 
 要采集现有 X11 桌面，请在该桌面的终端把模式切到 `desktop`。先停止服务，再执行 `systemctl --user import-environment DISPLAY`。如果该会话设置了 `XAUTHORITY`，把它一并导入，然后启动服务。登录后显示环境发生变化时重新导入。
+
+在 Arch Linux 的 niri 桌面上，使用发行版 Sunshine 包提供的可执行文件和 udev 规则，并确保该桌面账户可写入 `/dev/uinput`。在已登录的 niri 终端中运行：
+
+```sh
+systemctl --user stop piulink-host.service
+piulink-host setup niri
+systemctl --user import-environment WAYLAND_DISPLAY NIRI_SOCKET
+systemctl --user start piulink-host.service
+piulink-host doctor
+```
+
+`doctor` 会显示 `captureBackend: wlr` 和输入后端。默认采集启动时焦点所在的输出；用 `niri msg outputs` 查看名称，可在用户服务的 `Environment=` 中以 `PIULINK_OUTPUT_NAME=DP-1` 等方式固定输出。连接后仍无画面时，可在 `journalctl --user -u piulink-host.service -b` 检查 Sunshine 报告的采集和编码错误。niri 的 `block-out-from` 规则仍适用于屏幕共享。
 
 Headless 模式通过私有 X11 连接接收已配对串流的键盘和鼠标事件。启动时必须能打开 XTEST 并初始化相对鼠标、绝对鼠标和键盘，`doctor` 应回读 `inputBackend: xtest`。手柄和数位笔需要独立的输入后端。实体 X11 桌面继续使用 Sunshine 的标准 `/dev/uinput` 路径，应通过发行版软件包配置权限并实测。 [X.Org XTEST 接口](https://xorg.freedesktop.org/releases/current/doc/libXtst/xtestlib.html) · [Sunshine Linux 安装说明](https://docs.lizardbyte.dev/projects/sunshine/v2026.516.143833/md_docs_2getting__started.html)
 
