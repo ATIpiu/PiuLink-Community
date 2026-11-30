@@ -39,6 +39,8 @@ mod android_video_rfi;
 mod android_video_recovery;
 #[cfg(any(target_os = "android", test))]
 mod android_video_header_state;
+#[cfg(any(target_os = "android", test))]
+mod android_video_packet_sequence;
 mod decode_unit;
 mod display_queue;
 mod feedback;

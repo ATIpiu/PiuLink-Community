@@ -109,6 +109,8 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_video_recovery(native)
     from video_header_state import integrate as integrate_video_header_state
     integrate_video_header_state(native)
+    from video_packet_sequence import integrate as integrate_video_packet_sequence
+    integrate_video_packet_sequence(native)
     from feedback import integrate as integrate_feedback
     integrate_feedback(native)
     from async_feedback import integrate as integrate_async_feedback

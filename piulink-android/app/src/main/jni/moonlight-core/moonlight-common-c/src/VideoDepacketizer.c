@@ -2,6 +2,7 @@
 #include "Limelight-internal.h"
 #include "piulink_android_video_recovery.h"
 #include "piulink_android_video_header_state.h"
+#include "piulink_android_video_packet_sequence.h"
 
 // Uncomment to test 3 byte Annex B start sequences with GFE
 //#define FORCE_3_BYTE_START_SEQUENCES
@@ -494,16 +495,18 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
 
     streamPacketIndex = videoPacket->streamPacketIndex;
     
+    uint32_t packetAction = pl_android_video_packet_sequence(frameIndex, nextFrameNumber,
+            streamPacketIndex, lastPacketInStream, (flags & FLAG_SOF) != 0, firstPacket);
+
     // Drop packets from a previously corrupt frame
-    if (isBefore32(frameIndex, nextFrameNumber)) {
+    if (packetAction & PL_ANDROID_VIDEO_DROP_OLD_FRAME) {
         return;
     }
 
     // The FEC queue can sometimes recover corrupt frames (see comments in RtpFecQueue).
     // It almost always detects them before they get to us, but in case it doesn't
     // the streamPacketIndex not matching correctly should find nearly all of the rest.
-    if (isBefore24(streamPacketIndex, U24(lastPacketInStream + 1)) ||
-            (!(flags & FLAG_SOF) && streamPacketIndex != U24(lastPacketInStream + 1))) {
+    if (packetAction & PL_ANDROID_VIDEO_CORRUPT_STREAM_SEQUENCE) {
         Limelog("Depacketizer detected corrupt frame: %d", frameIndex);
         decodingFrame = false;
         nextFrameNumber = frameIndex + 1;
@@ -524,7 +527,7 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
     // miss one in between
     if (firstPacket) {
         // Make sure this is the next consecutive frame
-        if (isBefore32(nextFrameNumber, frameIndex)) {
+        if (packetAction & PL_ANDROID_VIDEO_FRAME_GAP) {
             if (nextFrameNumber + 1 == frameIndex) {
                 Limelog("Network dropped 1 frame (frame %d)\n", frameIndex - 1);
             }
