@@ -214,7 +214,10 @@ impl Converter {
             ensure!(
                 matches!(
                     desc.Format,
-                    DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_B8G8R8A8_UNORM
+                    DXGI_FORMAT_R16G16B16A16_FLOAT
+                        | DXGI_FORMAT_B8G8R8A8_UNORM
+                        | DXGI_FORMAT_B8G8R8X8_UNORM
+                        | DXGI_FORMAT_R8G8B8A8_UNORM
                 ) && desc.Width > 0
                     && desc.Height > 0,
                 "unsupported desktop texture format"
@@ -277,10 +280,10 @@ impl Converter {
                 colors: color.vectors(!yuv444),
                 offset: [1. / fw, 1. / fh],
                 rotation,
-                white: if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
-                    0.0
-                } else {
+                white: if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
                     white
+                } else {
+                    0.0
                 },
             };
             let init = D3D11_SUBRESOURCE_DATA {

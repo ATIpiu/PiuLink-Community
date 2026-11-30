@@ -113,3 +113,28 @@ luma values `16, 46, 92, 137` in that Windows display configuration. Both runs
 restored 2560×1440 at 180 Hz and the original monitor position. The candidate
 observed the stale factory during the physical change. The rare SDK status
 values were covered through replay.
+
+## Duplication format negotiation
+
+The Rust worker supplies the SDR BGRA, BGRX and RGBA formats in the
+pinned order, filtered to the formats the selected D3D11 device can
+sample and blend. The scRGB path requires an FP16 surface so the
+linear-color conversion can use the original precision. The worker
+learns the actual format from the first desktop texture and reopens if
+the dimensions or format subsequently change.
+
+The modern DXGI interface gets two attempts with a 200 ms pause between
+them. The worker uses the legacy BGRA interface only when DXGI 1.5 is
+unavailable and the BGRA path is supported. It omits the original's
+trailing wait after the second failure. RustAnything matched 112
+attempt and compatibility traces from the original initialization block
+on the common SDR cases. No compatible format, first and second attempt
+success, both attempts failing, and a missing legacy interface were
+included. Desktop synchronization across alternate Windows desktops remains
+an independent parity item.
+
+RTX 5090 D offscreen tests created render targets from all three SDR
+formats. Real shader conversion of the black, red, green and white
+quadrants yielded byte-identical NV12 output. The paired Windows .45 build
+also streamed via the native Desktop Duplication path from the secondary
+SDR monitor at 60.2 FPS with both stereo markers.

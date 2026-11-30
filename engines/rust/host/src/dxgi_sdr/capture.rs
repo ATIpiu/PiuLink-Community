@@ -71,7 +71,8 @@ pub struct Desktop {
     context: ID3D11DeviceContext,
     held: bool,
     size: (u32, u32),
-    format: DXGI_FORMAT,
+    formats: Vec<DXGI_FORMAT>,
+    format: Option<DXGI_FORMAT>,
     rotation: u32,
     hdr: bool,
     desktop: Option<ID3D11Texture2D>,
@@ -120,6 +121,33 @@ fn classify_release(status: HRESULT) -> Release {
     }
 }
 
+fn capture_formats(scrgb: bool, supports: impl Fn(DXGI_FORMAT) -> bool) -> Vec<DXGI_FORMAT> {
+    let formats: &[DXGI_FORMAT] = if scrgb {
+        &[DXGI_FORMAT_R16G16B16A16_FLOAT]
+    } else {
+        &[
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_B8G8R8X8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        ]
+    };
+    formats
+        .iter()
+        .copied()
+        .filter(|&format| supports(format))
+        .collect()
+}
+
+fn retry_open<T, E>(
+    mut open: impl FnMut() -> std::result::Result<T, E>,
+    wait: impl FnOnce(),
+) -> std::result::Result<T, E> {
+    open().or_else(|_| {
+        wait();
+        open()
+    })
+}
+
 impl Desktop {
     pub fn open(
         adapter: &IDXGIAdapter1,
@@ -147,26 +175,32 @@ impl Desktop {
         super::scheduling::tune(adapter, &device);
         let context = unsafe { device.GetImmediateContext()? };
         let unknown: IUnknown = device.cast()?;
-        let format = if scrgb {
-            DXGI_FORMAT_R16G16B16A16_FLOAT
-        } else {
-            DXGI_FORMAT_B8G8R8A8_UNORM
-        };
-        let output5 = output.cast::<IDXGIOutput5>();
-        let create = || match &output5 {
-            Ok(output) => unsafe { output.DuplicateOutput1(&unknown, 0, &[format]) },
-            Err(error) if !scrgb && error.code() == windows::Win32::Foundation::E_NOINTERFACE => {
+        let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0
+            | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0
+            | D3D11_FORMAT_SUPPORT_RENDER_TARGET.0
+            | D3D11_FORMAT_SUPPORT_BLENDABLE.0) as u32;
+        let mut formats = capture_formats(scrgb, |format| {
+            unsafe { device.CheckFormatSupport(format) }
+                .is_ok_and(|supported| supported & required == required)
+        });
+        ensure!(!formats.is_empty(), "No compatible Desktop Duplication formats");
+        let pause = || thread::sleep(Duration::from_millis(200));
+        let duplication = match output.cast::<IDXGIOutput5>() {
+            Ok(output) => retry_open(
+                || unsafe { output.DuplicateOutput1(&unknown, 0, &formats) },
+                pause,
+            )
+            .context("opening Desktop Duplication with IDXGIOutput5")?,
+            Err(error)
+                if formats.contains(&DXGI_FORMAT_B8G8R8A8_UNORM)
+                    && error.code() == windows::Win32::Foundation::E_NOINTERFACE =>
+            {
                 let output: IDXGIOutput1 = output.cast()?;
-                unsafe { output.DuplicateOutput(&unknown) }
+                formats = vec![DXGI_FORMAT_B8G8R8A8_UNORM];
+                retry_open(|| unsafe { output.DuplicateOutput(&unknown) }, pause)
+                    .context("opening legacy Desktop Duplication")?
             }
-            Err(error) => Err(error.clone()),
-        };
-        let duplication = match create() {
-            Ok(active) => active,
-            Err(_) => {
-                thread::sleep(Duration::from_millis(200));
-                create().context("opening DXGI desktop duplication")?
-            }
+            Err(error) => return Err(error).context("querying the Desktop Duplication output"),
         };
         let dup = unsafe { duplication.GetDesc() };
         let output = unsafe { output.GetDesc()? };
@@ -189,7 +223,8 @@ impl Desktop {
             context,
             held: false,
             size,
-            format,
+            formats,
+            format: None,
             rotation,
             hdr,
             desktop: None,
@@ -267,12 +302,16 @@ impl Desktop {
                 unsafe { texture.GetDesc(&mut desc) };
                 ensure!(
                     (desc.Width, desc.Height) == self.size
-                        && desc.Format == self.format
+                        && self.format.map_or_else(
+                            || self.formats.contains(&desc.Format),
+                            |format| desc.Format == format,
+                        )
                         && desc.ArraySize == 1
                         && desc.MipLevels == 1,
                     "Desktop Duplication texture changed: expected {:?} {:?}, got {}x{} {:?} (array {}, mip {})",
                     self.size, self.format, desc.Width, desc.Height, desc.Format, desc.ArraySize, desc.MipLevels
                 );
+                self.format = Some(desc.Format);
                 let cached = match &self.desktop {
                     Some(cached) => cached,
                     None => self.desktop.insert(super::gpu::texture(
@@ -305,7 +344,12 @@ impl Desktop {
         };
         let surface = match (self.cursor_visible, self.position, &mut self.cursor) {
             (true, Some(position), Some(cursor)) => cursor.composite(
-                &self.device, &self.context, desktop, position, self.size, self.format,
+                &self.device,
+                &self.context,
+                desktop,
+                position,
+                self.size,
+                self.format.context("missing cached desktop format")?,
             )?,
             _ => desktop.clone(),
         };
@@ -366,6 +410,109 @@ mod tests {
         assert!(status.is_ok());
         assert_eq!(classify_acquisition(status), Acquisition::Reinitialize);
         assert_eq!(classify_acquisition(S_OK), Acquisition::Frame);
+    }
+
+    #[test]
+    fn duplication_formats_preserve_order_and_do_not_downgrade_scrgb() {
+        assert_eq!(
+            capture_formats(false, |format| format != DXGI_FORMAT_B8G8R8X8_UNORM),
+            [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM]
+        );
+        assert_eq!(
+            capture_formats(true, |_| true),
+            [DXGI_FORMAT_R16G16B16A16_FLOAT]
+        );
+        assert!(capture_formats(true, |format| format == DXGI_FORMAT_B8G8R8A8_UNORM).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D11 GPU and the bundled shader compiler"]
+    fn duplication_sdr_textures_convert_to_equal_nv12() {
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let device = device.unwrap();
+        let mut frames = Vec::new();
+        let size = 64;
+        let colors = [[0, 0, 0], [240, 20, 40], [30, 180, 55], [255, 255, 255]];
+        for format in capture_formats(false, |_| true) {
+            let mut pixels = Vec::with_capacity(size * size * 4);
+            for y in 0..size {
+                for x in 0..size {
+                    let quadrant = usize::from(x >= size / 2) + 2 * usize::from(y >= size / 2);
+                    let [red, green, blue] = colors[quadrant];
+                    let pixel = if format == DXGI_FORMAT_R8G8B8A8_UNORM {
+                        [red, green, blue, 255u8]
+                    } else {
+                        [blue, green, red, 255u8]
+                    };
+                    pixels.extend_from_slice(&pixel);
+                }
+            }
+            let mut texture = None;
+            unsafe {
+                device
+                    .CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: size as u32,
+                            Height: size as u32,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                            ..Default::default()
+                        },
+                        Some(&D3D11_SUBRESOURCE_DATA {
+                            pSysMem: pixels.as_ptr().cast(),
+                            SysMemPitch: size as u32 * 4,
+                            ..Default::default()
+                        }),
+                        Some(&mut texture),
+                    )
+                    .unwrap()
+            };
+            let texture = texture.unwrap();
+            let mut render_target = None;
+            unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut render_target)) }
+                .unwrap();
+            let converter = super::super::gpu::Converter::raw(
+                &texture,
+                size as u32,
+                size as u32,
+                super::super::colorspace::Colorspace::from_client(2, 0, false),
+                0.55,
+                0,
+                false,
+            )
+            .unwrap();
+            converter.render(&texture, 0).unwrap();
+            let mut frame = Vec::new();
+            converter.read(&mut frame).unwrap();
+            assert_eq!(frame.len(), size * size * 3 / 2);
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0], frames[1]);
+        assert_eq!(frames[0], frames[2]);
+        assert_eq!(frames[0][16 * size + 16], 16);
+        assert_eq!(frames[0][48 * size + 48], 235);
+        assert_ne!(frames[0][16 * size + 48], frames[0][48 * size + 16]);
     }
 }
 
