@@ -90,6 +90,26 @@ def stage_publish(source, payload, executable):
             path.chmod(0o755 if path.name in (executable, "piulink-direct") else 0o644)
 
 
+QT_RUNTIME = ("qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtquick-layouts, "
+              "qml6-module-qtqml-workerscript, qml6-module-qtquick-window, qml6-module-qtquick, qt6-qpa-plugins")
+
+
+def native_dependencies(root, *executables):
+    debian = root / "debian"
+    debian.mkdir()
+    (debian / "control").touch()
+    try:
+        deps = subprocess.check_output(
+            ["dpkg-shlibdeps", "-O", *("-e" + str(exe.resolve()) for exe in executables)],
+            cwd=root, text=True).strip().removeprefix("shlibs:Depends=")
+        if not deps:
+            raise ValueError("Could not determine native stream engine dependencies")
+        return deps
+    finally:
+        (debian / "control").unlink()
+        debian.rmdir()
+
+
 def client(root, docs, arch, version, args):
     rid = "linux-x64" if arch == "amd64" else "linux-arm64"
     payload = root / "usr/lib/piulink-client"
@@ -203,15 +223,8 @@ def suite(root, docs, arch, version, args):
           "PiuLink Linux receiver uses Moonlight Qt v6.2.0 (GNU GPL v3).\n"
           "Upstream: https://github.com/moonlight-stream/moonlight-qt/tree/v6.2.0\n"
           "PiuLink integration: apps/linux-client/build-engine.py and engines/rust/integration/portable.\n")
-    (root / "debian").mkdir()
-    (root / "debian/control").touch()
     sender = root / "usr/lib/piulink-host/native/sunshine"
-    native_deps = subprocess.check_output(["dpkg-shlibdeps", "-O", "-e" + str(engine.resolve()), "-e" + str(sender.resolve())],
-                                          cwd=root, text=True).strip().removeprefix("shlibs:Depends=")
-    if not native_deps:
-        raise ValueError("Could not determine native stream engine dependencies")
-    (root / "debian/control").unlink()
-    (root / "debian").rmdir()
+    native_deps = native_dependencies(root, engine, sender)
     host_dir = root / "usr/lib/piulink-host/app"
     for path in host_dir.rglob("*"):
         shared = client_dir / path.relative_to(host_dir)
@@ -240,15 +253,17 @@ def build(role, arch, version, args):
         if role == "suite":
             native_deps = suite(root, docs, arch, version, args)
             desc = "PiuLink streaming client and host for Ubuntu 26.04 x86-64"
-            qml_deps = ("qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtquick-layouts, "
-                        "qml6-module-qtqml-workerscript, qml6-module-qtquick-window, qml6-module-qtquick, qt6-qpa-plugins")
-            deps = ", ".join(dict.fromkeys((", ".join((CLIENT_DEPS, HOST_DEPS, SUITE_DEPS, native_deps, qml_deps))).split(", ")))
+            deps = ", ".join(dict.fromkeys((", ".join((CLIENT_DEPS, HOST_DEPS, SUITE_DEPS, native_deps, QT_RUNTIME))).split(", ")))
             relations = ("Provides: piulink-client (= " + component_version("client") + "-1), piulink-host (= " + component_version("host") + "-1)\n"
                          "Conflicts: piulink-client, piulink-host\nReplaces: piulink-client, piulink-host\n")
         elif role == "client":
             client(root, docs, arch, version, args)
             desc = "Remote desktop streaming client for PiuLink"
             deps = CLIENT_DEPS
+            engine = root / "usr/lib/piulink-client/engine/PiuLink-Stream"
+            if engine.is_file():
+                verify_elf(engine, arch)
+                deps = ", ".join(dict.fromkeys((", ".join((deps, native_dependencies(root, engine), QT_RUNTIME))).split(", ")))
         else:
             host(root, docs, arch, version, args)
             desc = "PiuLink streaming host with per-user setup for Ubuntu 26.04 x86-64"
@@ -284,9 +299,12 @@ if __name__ == "__main__":
     parser.add_argument("--licenses", type=Path, required=True, help="licenses directory from the public source release")
     parser.add_argument("--client-notices", type=Path, required=True, help="notices for this release's NuGet libraries")
     parser.add_argument("--suite-apps", type=Path, help="Build only the integrated amd64 DEB from self-contained client/host publishes and the X11 bridge")
+    parser.add_argument("--client-arch", choices=("amd64", "arm64"), help="Build only the client DEB on its native architecture")
     args = parser.parse_args()
     if args.suite_apps:
         build("suite", "amd64", (ROOT / "apps/linux-suite/VERSION").read_text().strip(), args)
+    elif args.client_arch:
+        build("client", args.client_arch, component_version("client"), args)
     else:
         for role, arches in (("client", ("amd64", "arm64")), ("host", ("amd64",))):
             for arch in arches:
