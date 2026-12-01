@@ -1,0 +1,126 @@
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -58,29 +58,6 @@
+ #define MAX_SPS_EXTRA_SIZE 16
+ 
+ 
+-// Note: This is NOT an exhaustive list of all decoders
+-// that Moonlight could pick. It will pick any working
+-// decoder that matches the codec ID and outputs one of
+-// the pixel formats that we have a renderer for.
+-static const QMap<QString, int> k_NonHwaccelCodecInfo = {
+-    // H.264
+-    {"h264_mmal", 0},
+-    {"h264_rkmpp", 0},
+-    {"h264_nvv4l2", 0},
+-    {"h264_nvmpi", 0},
+-    {"h264_v4l2m2m", 0},
+-    {"h264_omx", 0},
+-
+-    // HEVC
+-    {"hevc_rkmpp", 0},
+-    {"hevc_nvv4l2", CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC},
+-    {"hevc_nvmpi", 0},
+-    {"hevc_v4l2m2m", 0},
+-    {"hevc_omx", 0},
+-
+-    // AV1
+-};
+-
+ bool FFmpegVideoDecoder::isHardwareAccelerated()
+ {
+     return m_HwDecodeCfg != nullptr ||
+@@ -109,49 +86,31 @@
+ 
+ int FFmpegVideoDecoder::getDecoderCapabilities()
+ {
+-    bool ok;
+-
+-    int capabilities = qEnvironmentVariableIntValue("DECODER_CAPS", &ok);
+-    if (ok) {
++    static_assert(MAX_SLICES == 4 && CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC == 0x4 &&
++                  CAPABILITY_PULL_RENDERER == 0x20 && CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1 == 0x40 &&
++                  CAPABILITY_SLICES_PER_FRAME(1) == (1 << 24), "Rust decoder capability ABI");
++    bool overridden;
++    const int overrideValue = qEnvironmentVariableIntValue("DECODER_CAPS", &overridden);
++    const int base = overridden ? overrideValue : m_BackendRenderer->getDecoderCapabilities();
++    const bool hardware = !overridden && isHardwareAccelerated();
++    const int cpuCount = !overridden && !hardware ? SDL_GetCPUCount() : 0;
++    const char* codec = hardware && !m_HwDecodeCfg ? m_VideoDecoderCtx->codec->name : nullptr;
++    const int capabilities = pl_client_decoder_capabilities(overridden, base, hardware,
++                                                           m_HwDecodeCfg != nullptr, cpuCount, codec);
++    if (overridden) {
+         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+-                    "Using decoder capability override: 0x%x",
+-                    capabilities);
+-    }
+-    else {
+-        // Start with the backend renderer's capabilities
+-        capabilities = m_BackendRenderer->getDecoderCapabilities();
+-
+-        if (!isHardwareAccelerated()) {
+-            // Slice up to 4 times for parallel CPU decoding, once slice per core
+-            int slices = qMin(MAX_SLICES, SDL_GetCPUCount());
+-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+-                        "Encoder configured for %d slices per frame",
+-                        slices);
+-            capabilities |= CAPABILITY_SLICES_PER_FRAME(slices);
+-
+-            // Enable HEVC RFI when using the FFmpeg software decoder
+-            capabilities |= CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC;
+-
+-            // Enable AV1 RFI when using the libdav1d software decoder
+-            capabilities |= CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
+-        }
+-        else if (m_HwDecodeCfg == nullptr) {
+-            // We have a non-hwaccel hardware decoder. This will always
+-            // be using SDLRenderer/DrmRenderer/PlVkRenderer so we will
+-            // pick decoder capabilities based on the decoder name.
+-            capabilities = k_NonHwaccelCodecInfo.value(m_VideoDecoderCtx->codec->name, 0);
+-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+-                        "Using capabilities table for decoder: %s -> %d",
+-                        m_VideoDecoderCtx->codec->name,
+-                        capabilities);
+-        }
+-    }
+-
+-    // We use our own decoder thread with the "pull" model. This cannot
+-    // be overridden using the by the user because it is critical to
+-    // our operation.
+-    capabilities |= CAPABILITY_PULL_RENDERER;
+-
++                    "Using decoder capability override: 0x%x", base);
++    }
++    else if (!hardware) {
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                    "Encoder configured for %d slices per frame",
++                    pl_client_decoder_threads(false, cpuCount));
++    }
++    else if (codec) {
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                    "Using capabilities table for decoder: %s -> %d",
++                    codec, capabilities & ~CAPABILITY_PULL_RENDERER);
++    }
+     return capabilities;
+ }
+ 
+@@ -469,15 +428,11 @@
+     // runs out of output buffers.
+     m_VideoDecoderCtx->err_recognition = AV_EF_EXPLODE;
+ 
+-    // Enable slice multi-threading for software decoding
+-    if (!isHardwareAccelerated()) {
++    const bool hardwareDecode = isHardwareAccelerated();
++    if (!hardwareDecode) {
+         m_VideoDecoderCtx->thread_type = FF_THREAD_SLICE;
+-        m_VideoDecoderCtx->thread_count = qMin(MAX_SLICES, SDL_GetCPUCount());
+-    }
+-    else {
+-        // No threading for HW decode
+-        m_VideoDecoderCtx->thread_count = 1;
+-    }
++    }
++    m_VideoDecoderCtx->thread_count = pl_client_decoder_threads(hardwareDecode, hardwareDecode ? 0 : SDL_GetCPUCount());
+ 
+     // Setup decoding parameters
+     m_VideoDecoderCtx->width = params->width;

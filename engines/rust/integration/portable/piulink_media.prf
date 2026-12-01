@@ -29,7 +29,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_auto_bitrate_new_with_options
         QMAKE_LFLAGS += /EXPORT:pl_client_auto_bitrate_observe /EXPORT:pl_client_auto_bitrate_free
         QMAKE_LFLAGS += /EXPORT:pl_client_throughput_new /EXPORT:pl_client_throughput_observe /EXPORT:pl_client_throughput_free
-        QMAKE_LFLAGS += /EXPORT:pl_client_decoder_observe /EXPORT:pl_client_decoder_decoded /EXPORT:pl_client_decoder_attempt
+        QMAKE_LFLAGS += /EXPORT:pl_client_decoder_observe /EXPORT:pl_client_decoder_decoded /EXPORT:pl_client_decoder_attempt /EXPORT:pl_client_decoder_capabilities /EXPORT:pl_client_decoder_threads
         QMAKE_LFLAGS += /EXPORT:pl_client_video_reconstruct_plan
         QMAKE_LFLAGS += /EXPORT:pl_client_video_transition /EXPORT:pl_client_video_should_report_gap
         QMAKE_LFLAGS += /EXPORT:pl_android_video_drop_frame_policy

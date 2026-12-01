@@ -49,6 +49,39 @@ pub extern "C" fn pl_client_decoder_attempt(
     DecoderAttempt { kind, pass }
 }
 
+const MAX_CPU_SLICES: i32 = 4;
+const RFI_HEVC: i32 = 0x4;
+const PULL_RENDERER: i32 = 0x20;
+const RFI_AV1: i32 = 0x40;
+
+#[no_mangle]
+pub extern "C" fn pl_client_decoder_threads(hardware: bool, cpu_count: i32) -> i32 {
+    if hardware { 1 } else { cpu_count.min(MAX_CPU_SLICES) }
+}
+
+/// The codec pointer, when supplied, is FFmpeg's NUL-terminated AVCodec name.
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_decoder_capabilities(
+    overridden: bool,
+    base: i32,
+    hardware: bool,
+    has_hwaccel: bool,
+    cpu_count: i32,
+    codec: *const std::ffi::c_char,
+) -> i32 {
+    let caps = if overridden || has_hwaccel {
+        base
+    } else if !hardware {
+        let slices = pl_client_decoder_threads(false, cpu_count) as u8;
+        base | (i32::from(slices) << 24) | RFI_HEVC | RFI_AV1
+    } else if !codec.is_null() && std::ffi::CStr::from_ptr(codec).to_bytes() == b"hevc_nvv4l2" {
+        RFI_HEVC
+    } else {
+        0
+    };
+    caps | PULL_RENDERER
+}
+
 #[derive(Default)]
 pub struct DecoderState {
     pending: VecDeque<FrameInfo>,

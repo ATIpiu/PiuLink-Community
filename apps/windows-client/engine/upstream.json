@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 61,
+  "piulinkRevision": 62,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [
@@ -35,7 +35,8 @@
     "patches/0024-zero-video-decoder-padding.patch",
     "patches/0025-rust-virtual-gamepad-bridge.patch",
     "patches/0026-rust-host-selection.patch",
-    "patches/0027-rust-decoder-fallback.patch"
+    "patches/0027-rust-decoder-fallback.patch",
+    "patches/0028-rust-decoder-capabilities.patch"
   ],
   "dependencyPatches": [
     {

@@ -35,6 +35,9 @@ typedef struct {
 
 PiuLinkDecoderAttempt pl_client_decoder_attempt(bool allow_hardware, bool allow_software,
                                                 uint8_t last_hwaccel_pass, uint32_t index);
+int32_t pl_client_decoder_threads(bool hardware, int32_t cpu_count);
+int32_t pl_client_decoder_capabilities(bool overridden, int32_t base, bool hardware,
+                                       bool has_hwaccel, int32_t cpu_count, const char* codec);
 DecoderState* pl_client_decoder_new(void);
 void pl_client_decoder_free(DecoderState* state);
 void pl_client_decoder_clear_pending(DecoderState* state);
