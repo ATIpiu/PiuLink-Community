@@ -10,6 +10,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.ArrayList;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -41,6 +42,7 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.SystemClock;
+import android.preference.PreferenceManager;
 
 import org.xmlpull.v1.XmlPullParserException;
 
@@ -81,6 +83,7 @@ public class ComputerManagerService extends Service {
     private static final int INITIAL_POLL_TRIES = 2;
     private static final int EMPTY_LIST_THRESHOLD = 3;
     private static final int POLL_DATA_TTL_MS = 30000;
+    private static final String PREF_PRECHECK_SAVED_HOSTS = "precheck_saved_hosts";
     // Give a real Wi-Fi/Ethernet route a bounded chance to answer before an
     // overlay route wins. All candidates are probed concurrently.
     private static final int DIRECT_LAN_PREFERENCE_WINDOW_MS = 750;
@@ -100,6 +103,9 @@ public class ComputerManagerService extends Service {
     private volatile ComputerManagerListener listener = null;
     private final AtomicInteger activePolls = new AtomicInteger(0);
     private volatile boolean pollingActive = false;
+    private volatile boolean precheckSavedHosts;
+    private final AtomicInteger networkGeneration = new AtomicInteger();
+    private final Semaphore precheckSlots = new Semaphore(2);
     private final Lock defaultNetworkLock = new ReentrantLock();
     private final AddressProbeBackoff addressProbeBackoff =
             new AddressProbeBackoff(SystemClock::elapsedRealtime);
@@ -128,11 +134,16 @@ public class ComputerManagerService extends Service {
 
     // Returns true if the details object was modified
     private boolean runPoll(ComputerDetails details, boolean newPc, int offlineCount) throws InterruptedException {
-        return runPoll(details, newPc, offlineCount, null);
+        return runPoll(details, newPc, offlineCount, null, null);
     }
 
     private boolean runPoll(ComputerDetails details, boolean newPc, int offlineCount,
                             ComputerDetails.AddressTuple exact) throws InterruptedException {
+        return runPoll(details, newPc, offlineCount, exact, null);
+    }
+
+    private boolean runPoll(ComputerDetails details, boolean newPc, int offlineCount,
+                            ComputerDetails.AddressTuple exact, ComputerDetails prechecked) throws InterruptedException {
         if (!getLocalDatabaseReference()) return false;
         final int pollTriesBeforeOffline = details.state == ComputerDetails.State.UNKNOWN ?
                 INITIAL_POLL_TRIES : OFFLINE_POLL_TRIES;
@@ -143,7 +154,8 @@ public class ComputerManagerService extends Service {
         try {
             ComputerDetails found = exact == null ? null : pollAddresses(details, java.util.Collections.singletonList(exact));
             if (found != null) details.update(found);
-            if (exact == null ? !pollComputer(details) : found == null) {
+            if (prechecked != null) details.update(prechecked);
+            if (exact == null ? prechecked == null && !pollComputer(details) : found == null) {
                 if (!newPc && offlineCount < pollTriesBeforeOffline) {
                     // Return without calling the listener
                     releaseLocalDatabaseReference();
@@ -213,12 +225,26 @@ public class ComputerManagerService extends Service {
             public void run() {
 
                 int offlineCount = 0;
+                int precheckedGeneration = -1;
                 while (!isInterrupted() && pollingActive && tuple.thread == this) {
                     try {
                         // Only allow one request to the machine at a time
                         synchronized (tuple.networkLock) {
+                            ComputerDetails prechecked = null;
+                            int generation = networkGeneration.get();
+                            if (precheckSavedHosts && tuple.computer.serverCert != null &&
+                                    precheckedGeneration != generation && precheckSlots.tryAcquire()) {
+                                try {
+                                    precheckedGeneration = generation;
+                                    prechecked = binder.probeDesktopRoute(new ComputerDetails(tuple.computer), null, 10_000);
+                                    if (generation != networkGeneration.get()) continue;
+                                    if (prechecked != null) LimeLog.info("PiuLink startup route precheck verified a paired Host");
+                                } finally {
+                                    precheckSlots.release();
+                                }
+                            }
                             // Check if this poll has modified the details
-                            if (!runPoll(tuple.computer, false, offlineCount)) {
+                            if (!runPoll(tuple.computer, false, offlineCount, null, prechecked)) {
                                 LimeLog.warning(tuple.computer.name + " is offline (try " + offlineCount + ")");
                                 offlineCount++;
                             } else {
@@ -242,6 +268,8 @@ public class ComputerManagerService extends Service {
     public class ComputerManagerBinder extends Binder {
         public void startPolling(ComputerManagerListener listener) {
             // Polling is active
+            precheckSavedHosts = PreferenceManager.getDefaultSharedPreferences(ComputerManagerService.this)
+                    .getBoolean(PREF_PRECHECK_SAVED_HOSTS, true);
             pollingActive = true;
 
             // Set the listener
@@ -470,15 +498,23 @@ public class ComputerManagerService extends Service {
                 throws InterruptedException, IOException {
             ComputerDetails current = getComputer(uuid);
             if (current == null || current.serverCert == null) return null;
-            ConnectivityManager connectivity = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-            if (connectivity.getActiveNetworkInfo() == null) return null;
+            return probeDesktopRoute(new ComputerDetails(current), progress, 40_000);
+        }
 
-            ComputerDetails saved = new ComputerDetails(current);
+        private ComputerDetails probeDesktopRoute(ComputerDetails saved, java.util.function.IntConsumer progress,
+                                                  long invitationTimeoutMs) throws InterruptedException {
+            ConnectivityManager connectivity = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (connectivity.getActiveNetwork() == null) return null;
+
+            String uuid = saved.uuid;
             ConnectionHistory history = ConnectionHistory.snapshot(ComputerManagerService.this, uuid, saved.name);
             LinkedHashSet<ComputerDetails.AddressTuple> addresses = new LinkedHashSet<>();
             // The current paired endpoint may have changed since the last connection history entry.
             if (saved.activeAddress != null) addresses.add(saved.activeAddress);
             if (saved.localAddress != null) addresses.add(saved.localAddress);
+            if (saved.manualAddress != null) addresses.add(saved.manualAddress);
+            if (saved.remoteAddress != null) addresses.add(saved.remoteAddress);
+            if (saved.ipv6Address != null) addresses.add(saved.ipv6Address);
             String accepted = savedInvitation(uuid);
             HostInvite invite = HostInvite.parseUri(accepted) == null ? null : HostInvite.parse(accepted);
             if (invite != null) {
@@ -508,7 +544,7 @@ public class ComputerManagerService extends Service {
             queue.addAll(addresses);
             return DesktopRouteSelector.firstVerified(queue, preferredLan, address -> verifyDesktopEndpoint(saved, address),
                     invite == null ? null : () -> verifyInvitation(saved, invite, false, progress),
-                    lanHeadStart, invite == null ? 10_000 : 40_000);
+                    lanHeadStart, invite == null ? 10_000 : invitationTimeoutMs);
         }
 
         private ComputerDetails verifyInvitation(ComputerDetails saved, HostInvite invite, boolean explicit,
@@ -1441,6 +1477,7 @@ public class ComputerManagerService extends Service {
                 @Override
                 public void onAvailable(Network network) {
                     LimeLog.info("Resetting PC state for new available network");
+                    networkGeneration.incrementAndGet();
                     NetHelper.resetDirectNetworkBindingState();
                     selectedRoutes.clear();
                     inviteRetries.clear();
@@ -1463,6 +1500,7 @@ public class ComputerManagerService extends Service {
                 @Override
                 public void onLost(Network network) {
                     LimeLog.info("Offlining PCs due to network loss");
+                    networkGeneration.incrementAndGet();
                     NetHelper.resetDirectNetworkBindingState();
                     selectedRoutes.clear();
                     inviteRetries.clear();

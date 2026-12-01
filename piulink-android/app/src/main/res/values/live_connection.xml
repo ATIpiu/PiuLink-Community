@@ -1,4 +1,10 @@
 <resources>
+    <string name="precheck_saved_hosts">Check paired computers at startup</string>
+    <string name="precheck_saved_hosts_summary">Check saved connection routes in parallel when opening PiuLink or switching networks.</string>
+    <string name="file_receiver_starting">Starting file receiver…</string>
+    <string name="file_receiver_ready">Ready to receive files from your computers</string>
+    <string name="file_receiver_port_busy">TCP port 48012 is still in use. Free the port, then reopen PiuLink to receive files.</string>
+    <string name="file_receiver_unavailable">File receiver stopped. Reopen PiuLink to try again.</string>
     <string name="connection_probe_lan">LAN · Checking the local network…</string>
     <string name="connection_lookup_invite">Invitation · Looking up published addresses…</string>
     <string name="connection_verify_invite_identity">P2P · Checking the Host identity…</string>
@@ -59,4 +65,10 @@
     <string name="connection_verifying_saved_host">Checking the paired computer…</string>
     <string name="connection_waiting_first_frame">Connected. Waiting for the first video frame…</string>
     <string name="pc_win_key_hint">Tap to open Start. Long press to use Win with another key.</string>
+    <string name="stream_takeover_title">Computer is already streaming</string>
+    <string name="stream_takeover_message">End the current session and connect here? Other controllers will disconnect and the current streamed app may close.</string>
+    <string name="stream_takeover_end">End session and connect</string>
+    <string name="stream_takeover_wait">Keep waiting</string>
+    <string name="stream_takeover_stopping">Ending the previous stream…</string>
+    <string name="stream_takeover_failed">The computer could not end the previous stream.</string>
 </resources>

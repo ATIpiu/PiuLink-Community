@@ -87,6 +87,12 @@ public class ServerHelper {
     public static void doStart(Activity parent, NvApp app, ComputerDetails computer,
                                ComputerManagerService.ComputerManagerBinder managerBinder,
                                boolean superScreen, java.util.function.Consumer<Intent> launch) {
+        doStart(parent, app, computer, managerBinder, superScreen, 0, launch);
+    }
+
+    public static void doStart(Activity parent, NvApp app, ComputerDetails computer,
+                               ComputerManagerService.ComputerManagerBinder managerBinder,
+                               boolean superScreen, int confirmedRunningAppId, java.util.function.Consumer<Intent> launch) {
         if (Game.resumeActiveStream(parent, computer.uuid, app.getAppId(), superScreen)) {
             return;
         }
@@ -99,8 +105,15 @@ public class ServerHelper {
             return;
         }
         final String preparedAddress = computer.activeAddress.address;
+        ComputerDetails paired = new ComputerDetails(computer);
         com.limelight.piulink.MonitorSelection.connectDefault(parent, computer.uuid,
-                preparedAddress, superScreen, (index, width, height, fps, requestId) -> {
+                preparedAddress, superScreen, () -> {
+                    if (paired.serverCert == null) throw new IOException("Host is not paired");
+                    NvHTTP http = new NvHTTP(paired.activeAddress, paired.httpsPort, managerBinder.getUniqueId(),
+                            paired.serverCert, PlatformBinding.getCryptoProvider(parent));
+                    NetHelper.bindToDirectLocalNetwork(parent, http, preparedAddress);
+                    return http;
+                }, confirmedRunningAppId, (index, width, height, fps, requestId) -> {
             if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null ||
                     !preparedAddress.equals(computer.activeAddress.address)) {
                 com.limelight.piulink.MonitorSelection.release(parent, preparedAddress, requestId);

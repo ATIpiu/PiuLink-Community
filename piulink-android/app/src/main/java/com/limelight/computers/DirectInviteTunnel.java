@@ -40,6 +40,8 @@ import java.security.spec.MGF1ParameterSpec;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.locks.ReentrantLock;
 import javax.crypto.Cipher;
 import javax.crypto.spec.OAEPParameterSpec;
 import javax.crypto.spec.PSource;
@@ -103,6 +105,17 @@ public final class DirectInviteTunnel {
 
     private static final ConcurrentHashMap<String, Path> sessions = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Path> preferredPaths = new ConcurrentHashMap<>();
+    private static final Semaphore sessionSlots = new Semaphore(4);
+    private static final ReentrantLock[] connectionLocks = new ReentrantLock[64];
+
+    static {
+        Arrays.setAll(connectionLocks, index -> new ReentrantLock());
+    }
+
+    private static ReentrantLock connectionLock(String uuid) {
+        int hash = uuid.toLowerCase(java.util.Locale.ROOT).hashCode();
+        return connectionLocks[Math.floorMod(hash, connectionLocks.length)];
+    }
 
     public static boolean recoveryNetworkReady(Context context) {
         ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
@@ -236,15 +249,18 @@ public final class DirectInviteTunnel {
 
     private static String encode(byte[] bytes) { return Base64.encodeToString(bytes, Base64.NO_WRAP); }
 
-    static synchronized Path connect(Context ctx, HostInvite invite, X509Certificate pinned, Path failedProbe)
+    static Path connect(Context ctx, HostInvite invite, X509Certificate pinned, Path failedProbe)
             throws IOException, InterruptedException {
         return connect(ctx, invite, pinned, failedProbe, null);
     }
 
-    static synchronized Path connect(Context ctx, HostInvite invite, X509Certificate pinned, Path failedProbe,
+    static Path connect(Context ctx, HostInvite invite, X509Certificate pinned, Path failedProbe,
                                      java.util.function.IntConsumer progress)
             throws IOException, InterruptedException {
         byte[] key = new byte[32];
+        ReentrantLock lock = connectionLock(invite.uuid);
+        lock.lockInterruptibly();
+        boolean reserved = false;
         long start = SystemClock.elapsedRealtime();
         try {
             String inviteKey = pathKey(invite);
@@ -252,20 +268,17 @@ public final class DirectInviteTunnel {
             String listener = "127." + (1 + (tag[0] & 0xff) % 254) + "." + (tag[1] & 0xff) + "." + (1 + (tag[2] & 0xff) % 254);
             AddressTuple address = new AddressTuple(listener, NvHTTP.DEFAULT_HTTP_PORT);
             Path existing = sessions.get(inviteKey);
-            if (existing != null && existing.session.alive()) {
+            if (existing != null) {
                 // A second caller may already have replaced the exact path we probed.
                 if (existing != failedProbe && existing.current(ctx)) return existing;
                 stopPath(inviteKey, existing);
                 LimeLog.info("PiuLink P2P reconnecting after Host discovery failed on the previous tunnel");
             }
-            sessions.entrySet().removeIf(e -> {
-                if (e.getValue().session.alive()) return false;
-                Path expired = e.getValue();
-                preferredPaths.remove(expired.hostId, expired);
-                expired.session.stop();
-                return true;
+            sessions.forEach((id, path) -> {
+                if (!path.session.alive()) stopPath(id, path);
             });
-            if (sessions.size() >= 4) throw new IOException("Too many active P2P hosts");
+            reserved = sessionSlots.tryAcquire();
+            if (!reserved) throw new IOException("Too many active P2P hosts");
             LimeLog.info("PiuLink P2P starting at " + start);
             // Only the holder of this exact Host key can decrypt and authenticate
             // the session. A paired device already has the trusted certificate.
@@ -322,6 +335,7 @@ public final class DirectInviteTunnel {
             Path path = new Path(session, invite.uuid, address, defaultNetwork, network, preferPhysical, route);
             sessions.put(inviteKey, path);
             preferredPaths.put(invite.uuid, path);
+            reserved = false; // The registered path now owns the slot.
             monitor(inviteKey, path);
             LimeLog.info("PiuLink P2P media route " + route.name());
             LimeLog.info("PiuLink P2P ready in " + (SystemClock.elapsedRealtime()-start) + " ms, selected peer " + session.peerAddress());
@@ -331,7 +345,11 @@ public final class DirectInviteTunnel {
             LimeLog.warning("PiuLink P2P failed: " + failure.getMessage());
             if (failure instanceof IOException) throw (IOException)failure;
             throw new IOException("Could not establish a direct P2P session", failure);
-        } finally { Arrays.fill(key,(byte)0); }
+        } finally {
+            if (reserved) sessionSlots.release();
+            Arrays.fill(key, (byte) 0);
+            lock.unlock();
+        }
     }
 
     private static Session startTransport(String config, HostInvite invite, X509Certificate cert, String publicDirect)
@@ -383,17 +401,28 @@ public final class DirectInviteTunnel {
                 .put("listenHost", listener).put("lease", lease).toString();
     }
 
-    static synchronized void close(String uuid) {
+    static void close(String uuid) {
         if (uuid == null) return;
         String id = uuid.toLowerCase(java.util.Locale.ROOT);
-        for (java.util.Map.Entry<String, Path> entry : sessions.entrySet())
-            if (id.equals(entry.getValue().hostId)) stopPath(entry.getKey(), entry.getValue());
+        ReentrantLock lock = connectionLock(id);
+        lock.lock();
+        try {
+            sessions.forEach((key, path) -> {
+                if (id.equals(path.hostId)) stopPath(key, path);
+            });
+        } finally {
+            lock.unlock();
+        }
     }
 
     private static void stopPath(String key, Path path) {
         if (sessions.remove(key, path)) {
             preferredPaths.remove(path.hostId, path);
-            path.session.stop();
+            try {
+                path.session.stop();
+            } finally {
+                sessionSlots.release();
+            }
         }
     }
 
@@ -413,7 +442,7 @@ public final class DirectInviteTunnel {
                 }
             } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             catch (JSONException ignored) { }
-            finally { synchronized (DirectInviteTunnel.class) { stopPath(id, path); } }
+            finally { stopPath(id, path); }
         }, "PiuLink P2P session");
         worker.setDaemon(true);
         worker.start();

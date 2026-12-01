@@ -812,8 +812,7 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
     }
 
     private void startStreamApp(NvApp app, int confirmedRunningAppId, boolean superScreen) {
-        ServerHelper.doStart(this, app, computer, managerBinder, superScreen, intent -> {
-            if (confirmedRunningAppId > 0) intent.putExtra(Game.EXTRA_CONFIRMED_SWITCH_FROM, confirmedRunningAppId);
+        ServerHelper.doStart(this, app, computer, managerBinder, superScreen, confirmedRunningAppId, intent -> {
             stopComputerUpdates();
             try { startActivity(intent); }
             catch (RuntimeException error) { startComputerUpdates(); throw error; }

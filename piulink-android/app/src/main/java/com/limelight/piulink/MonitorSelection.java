@@ -93,6 +93,9 @@ public final class MonitorSelection {
         String session;
         String address;
         ReminderNotifications.Progress progress;
+        java.util.concurrent.Callable<com.limelight.nvstream.http.NvHTTP> takeover;
+        int confirmedRunningAppId;
+        boolean takeoverOffered;
         String preparedId;
         GuardedSelection(Activity activity, Selected delegate, int generation) {
             this.activity = activity; this.delegate = delegate; this.generation = generation;
@@ -123,6 +126,14 @@ public final class MonitorSelection {
     }
     public static void connectDefault(Activity activity, String host, String address, boolean virtualApp, Selected selected) {
         connectDefaultRequest(activity, displayProfile(host, virtualApp), address, virtualApp, guard(activity, selected));
+    }
+    public static void connectDefault(Activity activity, String host, String address, boolean virtualApp,
+                                      java.util.concurrent.Callable<com.limelight.nvstream.http.NvHTTP> takeover,
+                                      int confirmedRunningAppId, Selected selected) {
+        GuardedSelection guarded = guard(activity, selected);
+        guarded.takeover = takeover;
+        guarded.confirmedRunningAppId = confirmedRunningAppId;
+        connectDefaultRequest(activity, displayProfile(host, virtualApp), address, virtualApp, guarded);
     }
     private static void connectDefaultRequest(Activity activity, String host, String address, boolean virtualApp, Selected selected) {
         ReminderNotifications.Progress loading = ReminderNotifications.connectionProgress(activity, R.string.screen_connecting,
@@ -829,15 +840,25 @@ public final class MonitorSelection {
                     throw new java.io.IOException("请更新 Host，以使用集中窗口功能。");
                 int shownWaitReason = 0;
                 String permit = null;
-                for (int attempt = 0; ; attempt++) {
+                long permitIssued = 0;
+                long busySince = 0;
+                for (;;) {
                     if (!isCurrent(activity, selected)) throw new java.io.IOException("Display request cancelled");
                     try {
                         // Resolution and FPS always reach the Android stream. Only a virtual
                         // display accepts a Host-side desktop mode; physical displays keep
                         // their Windows mode even when they are the only active display.
-                        if (permit == null)
+                        if (permit == null) {
                             permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
                                     hostAddress, accessPassword, askOwner);
+                            permitIssued = android.os.SystemClock.elapsedRealtime();
+                        }
+                        if (guarded.confirmedRunningAppId > 0 && guarded.takeover != null) {
+                            int expectedApp = guarded.confirmedRunningAppId;
+                            guarded.confirmedRunningAppId = 0;
+                            guarded.takeoverOffered = true;
+                            endExistingStream(activity, selected, preparing, guarded.takeover.call(), expectedApp);
+                        }
                         DisplayInventoryClient.select(activity, hostAddress,
                                 display == null ? null : display.deviceId, exclusive,
                                 display != null && display.virtual && exclusive ? width : 0,
@@ -851,6 +872,21 @@ public final class MonitorSelection {
                         break;
                     } catch (DisplayInventoryClient.StreamActiveException busy) {
                         if (!busy.retrySamePermit) permit = null;
+                        if (!busy.recovering && guarded.takeover != null && !guarded.takeoverOffered) {
+                            guarded.takeoverOffered = true;
+                            com.limelight.nvstream.http.NvHTTP http = guarded.takeover.call();
+                            int running = http.getPairedCurrentGame();
+                            if (running > 0 && confirmTakeover(activity, selected)) {
+                                if (!busy.retrySamePermit || android.os.SystemClock.elapsedRealtime() - permitIssued >= 30_000) {
+                                    permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
+                                            hostAddress, accessPassword, askOwner);
+                                    permitIssued = android.os.SystemClock.elapsedRealtime();
+                                }
+                                endExistingStream(activity, selected, preparing, http, running);
+                                busySince = 0;
+                                continue;
+                            }
+                        }
                         int reason = busy.recovering ? R.string.screen_wait_restore : R.string.screen_wait_active;
                         if (reason != shownWaitReason) {
                             shownWaitReason = reason;
@@ -859,8 +895,11 @@ public final class MonitorSelection {
                                     preparing.setMessage(activity.getString(reason));
                             });
                         }
-                        if (attempt >= 39) throw busy;
-                        Thread.sleep(500);
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        if (busySince == 0) busySince = now;
+                        long waiting = now - busySince;
+                        if (waiting >= 20_000) throw busy;
+                        Thread.sleep(busy.recovering && waiting < 1_200 ? 150 : 500);
                     }
                 }
                 LimeLog.info("PiuLink display prepared in " +
@@ -920,6 +959,45 @@ public final class MonitorSelection {
                 }
             });
         }, "PiuLink display preparation").start();
+    }
+
+    private static boolean confirmTakeover(Activity activity, Selected selected) throws Exception {
+        java.util.concurrent.CompletableFuture<Boolean> choice = new java.util.concurrent.CompletableFuture<>();
+        activity.runOnUiThread(() -> {
+            if (!isCurrent(activity, selected) || activity.isFinishing() || activity.isDestroyed()) {
+                choice.completeExceptionally(new java.util.concurrent.CancellationException());
+                return;
+            }
+            Runnable cancel = () -> {
+                cancelReconnect(activity);
+                choice.completeExceptionally(new java.util.concurrent.CancellationException());
+            };
+            new TouchDialog(activity).setTitle(R.string.stream_takeover_title)
+                    .setMessage(R.string.stream_takeover_message)
+                    .setPositiveButton(R.string.stream_takeover_end, (dialog, button) -> choice.complete(true))
+                    .setNeutralButton(R.string.stream_takeover_wait, (dialog, button) -> choice.complete(false))
+                    .setNegativeButton(android.R.string.cancel, (dialog, button) -> cancel.run())
+                    .setOnCancelListener(dialog -> cancel.run()).show();
+        });
+        while (isCurrent(activity, selected) && !activity.isFinishing() && !activity.isDestroyed()) {
+            try { return choice.get(250, java.util.concurrent.TimeUnit.MILLISECONDS); }
+            catch (java.util.concurrent.TimeoutException waiting) { }
+        }
+        throw new java.util.concurrent.CancellationException();
+    }
+
+    private static void endExistingStream(Activity activity, Selected selected, ReminderNotifications.Progress progress,
+                                          com.limelight.nvstream.http.NvHTTP http, int expectedApp) throws Exception {
+        if (!isCurrent(activity, selected)) throw new java.util.concurrent.CancellationException();
+        int current = http.getPairedCurrentGame();
+        if (current == 0) return;
+        if (current != expectedApp) throw new java.io.IOException(activity.getString(R.string.stream_running_app_changed));
+        activity.runOnUiThread(() -> progress.setMessage(activity.getText(R.string.stream_takeover_stopping)));
+        if (!isCurrent(activity, selected)) throw new java.util.concurrent.CancellationException();
+        long started = android.os.SystemClock.elapsedRealtime();
+        if (!http.quitApp(true)) throw new java.io.IOException(activity.getString(R.string.stream_takeover_failed));
+        LimeLog.info("PiuLink previous stream ended in " + (android.os.SystemClock.elapsedRealtime() - started) + " ms");
+        activity.runOnUiThread(() -> progress.setMessage(activity.getText(R.string.monitor_preparing)));
     }
 
     private static void promptConnectionPassword(Activity activity, int prompt,

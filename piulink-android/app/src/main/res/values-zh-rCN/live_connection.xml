@@ -1,4 +1,10 @@
 <resources>
+    <string name="precheck_saved_hosts">启动时预检已配对电脑</string>
+    <string name="precheck_saved_hosts_summary">打开 PiuLink 或切换网络时，并行检查已保存的连接路径。</string>
+    <string name="file_receiver_starting">正在启动文件接收服务…</string>
+    <string name="file_receiver_ready">已准备好接收电脑文件</string>
+    <string name="file_receiver_port_busy">TCP 48012 端口仍被占用。请释放端口，再打开 PiuLink 接收文件。</string>
+    <string name="file_receiver_unavailable">文件接收服务已停止，请重新打开 PiuLink 重试。</string>
     <string name="connection_probe_lan">局域网 · 正在探测本地地址…</string>
     <string name="connection_lookup_invite">邀请连接 · 正在查询发布地址…</string>
     <string name="connection_verify_invite_identity">打洞 · 正在核对主机身份…</string>
@@ -59,4 +65,10 @@
     <string name="connection_verifying_saved_host">正在验证已配对的电脑…</string>
     <string name="connection_waiting_first_frame">连接已建立，正在等待桌面首帧…</string>
     <string name="pc_win_key_hint">轻点打开开始菜单，长按后可与其他键组合。</string>
+    <string name="stream_takeover_title">电脑已有串流会话</string>
+    <string name="stream_takeover_message">要结束当前会话并连接吗？其他控制端会断开，正在串流的应用可能会关闭。</string>
+    <string name="stream_takeover_end">结束旧会话并连接</string>
+    <string name="stream_takeover_wait">继续等待</string>
+    <string name="stream_takeover_stopping">正在结束旧会话…</string>
+    <string name="stream_takeover_failed">电脑未能结束旧会话。</string>
 </resources>
