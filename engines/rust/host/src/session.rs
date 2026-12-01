@@ -1106,7 +1106,8 @@ fn read_request_with_timeout(
     let deadline = Instant::now() + timeout;
     let mut header = [0; rtsp_record::HEADER];
     read_exact_before(socket, &mut header, deadline, stop)?;
-    let length = u32::from_be_bytes(header[..4].try_into()?) ^ (1 << 31);
+    let length = rtsp_record::encrypted_payload_length(header[..4].try_into()?)
+        .context("unencrypted RTSP record")?;
     ensure!((1..=MAX_RTSP_PAYLOAD_SIZE).contains(&length), "invalid RTSP record size");
     let seq = u32::from_be_bytes(header[4..8].try_into()?);
     let mut record = header.to_vec();

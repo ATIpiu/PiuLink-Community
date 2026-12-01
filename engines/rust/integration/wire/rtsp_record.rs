@@ -6,6 +6,11 @@ use std::{cmp::Ordering, slice};
 pub(crate) const HEADER: usize = 24;
 const ENCRYPTED: u32 = 1 << 31;
 
+pub(crate) fn encrypted_payload_length(type_and_length: [u8; 4]) -> Option<u32> {
+    let word = u32::from_be_bytes(type_and_length);
+    (word & ENCRYPTED != 0).then_some(word & !ENCRYPTED)
+}
+
 pub(crate) enum OpenError {
     ShortHeader,
     Unencrypted,
@@ -47,11 +52,9 @@ pub(crate) fn open_checked(key: &[u8], host: bool, msg: &mut [u8]) -> Result<(),
         return Err(OpenError::ShortHeader);
     }
     let (hdr, body) = msg.split_at_mut(HEADER);
-    let size_and_flag = u32::from_be_bytes(hdr[..4].try_into().unwrap());
-    if size_and_flag & ENCRYPTED == 0 {
-        return Err(OpenError::Unencrypted);
-    }
-    match ((size_and_flag & !ENCRYPTED) as usize).cmp(&body.len()) {
+    let length = encrypted_payload_length(hdr[..4].try_into().unwrap())
+        .ok_or(OpenError::Unencrypted)?;
+    match (length as usize).cmp(&body.len()) {
         Ordering::Greater => return Err(OpenError::Partial),
         Ordering::Less => return Err(OpenError::Excess),
         Ordering::Equal => {}

@@ -76,3 +76,13 @@ The encrypted loopback test
 sent four invalid SETUP targets, then both ordinary and URI-form targets for audio,
 video and control. It checked each assigned port, session and ping or connect identifier
 before ANNOUNCE and PLAY succeeded in the same session.
+
+## Encrypted record header
+
+The TCP reader and the authenticated record decoder now call the same function
+to read the encryption flag and the 31-bit payload length. The TCP reader checks
+its configured size limit before reading the body. In `../verify-wire-utilities.py`,
+RustAnything compares the compiled pinned C++ header accessors with that production
+Rust function for 13 lengths, each with the encryption flag set and clear. All 26
+cases matched, including zero, byte boundaries and the largest 31-bit value. These
+cases test the field interpretation without allocating a message of the declared size.

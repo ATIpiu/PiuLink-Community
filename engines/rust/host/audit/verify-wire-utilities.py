@@ -17,6 +17,12 @@ source = subprocess.check_output(
     ["git", "-C", checkout, "show", "14ffa6fdaa53f7b51512be2b3d24f3939695403c:src/utility.h"],
     encoding="utf-8",
 )
+rtsp = subprocess.check_output(
+    ["git", "-C", checkout, "show", "14ffa6fdaa53f7b51512be2b3d24f3939695403c:src/rtsp.cpp"],
+    encoding="utf-8",
+)
+header_start = rtsp.index("  struct encrypted_rtsp_header_t {")
+header = rtsp[header_start:rtsp.index("#pragma pack(pop)", header_start)]
 conversion = source[source.index("  template<class T>\n  class Hex"):source.index("  template<class T>\n  class hash")]
 endian = source[source.index("  namespace endian {"):source.index("}  // namespace util", source.index("  namespace endian {"))]
 original = r"""
@@ -25,6 +31,7 @@ original = r"""
 #include <cctype>
 #include <cstdint>
 #include <iostream>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,6 +41,7 @@ template<template<class...> class U, class T> constexpr bool instantiation_of_v 
 template<template<class...> class U, class... T> constexpr bool instantiation_of_v<U, U<T...>> = true;
 """ + conversion + endian + r"""
 }
+""" + header + r"""
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     std::string mode(argv[1]), value(argv[2]);
@@ -50,6 +58,12 @@ int main(int argc, char **argv) {
         auto bytes = util::from_hex<std::array<uint8_t, 2>>(value, true);
         uint16_t raw = bytes[0] | (uint16_t(bytes[1]) << 8);
         std::cout << int16_t(util::endian::big(raw));
+    } else if (mode == "rtsp-size") {
+        auto bytes = util::from_hex<std::array<uint8_t, 4>>(value, true);
+        encrypted_rtsp_header_t header {};
+        std::memcpy(&header.typeAndLength, bytes.data(), bytes.size());
+        if (header.is_encrypted()) std::cout << header.payload_length();
+        else std::cout << "plaintext";
     } else if (mode == "int32-cookie") {
         auto bytes = util::from_hex<std::array<uint8_t, 4>>(value, true);
         uint32_t raw = 0;
@@ -82,6 +96,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             hex::decode_to_slice(value, &mut bytes)?;
             println!("{}", i16::from_be_bytes(bytes));
         }
+        "rtsp-size" => {
+            let mut bytes = [0u8; 4];
+            hex::decode_to_slice(value, &mut bytes)?;
+            match rtsp_record::encrypted_payload_length(bytes) {
+                Some(size) => println!("{size}"),
+                None => println!("plaintext"),
+            }
+        }
         "int32-cookie" => {
             let mut bytes = [0u8; 4];
             hex::decode_to_slice(value, &mut bytes)?;
@@ -100,8 +122,9 @@ def run(*command, **kwargs):
 
 (work / "original.cpp").write_text(original, encoding="utf-8")
 (work / "src").mkdir()
-(work / "src/main.rs").write_text(candidate, encoding="utf-8")
-(work / "Cargo.toml").write_text('[package]\nname="wire-utility-replay"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nhex="0.4.3"\n', encoding="utf-8")
+record = Path(__file__).resolve().parents[2] / "integration/wire/rtsp_record.rs"
+(work / "src/main.rs").write_text(f'#[path = "{record.as_posix()}"] mod rtsp_record;\n' + candidate, encoding="utf-8")
+(work / "Cargo.toml").write_text('[package]\nname="wire-utility-replay"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nhex="0.4.3"\naes-gcm="0.10"\n', encoding="utf-8")
 cases = []
 seen = set()
 for mode, lengths in {
@@ -117,6 +140,10 @@ for mode, lengths in {
                 if (mode, data) not in seen:
                     seen.add((mode, data))
                     cases.append({"name": f"{mode}-{size}-{seed}-{stride}", "args": [mode, data]})
+for size in (0, 1, 23, 24, 255, 256, 2047, 2048, 65535, 65536, 65537, 0x12345678, 0x7fffffff):
+    for flag in (0, 0x80000000):
+        word = (size | flag).to_bytes(4, "big").hex()
+        cases.append({"name": f"rtsp-size-{word}", "args": ["rtsp-size", word]})
 (work / "inputs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in cases), encoding="utf-8")
 run(cxx, "-std=c++20", "-O2", "-static", "original.cpp", "-o", "original.exe")
 run(cargo, "build", "--offline", "--release")
