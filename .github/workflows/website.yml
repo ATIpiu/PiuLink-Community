@@ -45,5 +45,11 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
       - id: deployment
         uses: actions/deploy-pages@v5
+      - name: Check published raw HTML on both sites
+        run: node sites/downloads/tools/check-live-seo.mjs
