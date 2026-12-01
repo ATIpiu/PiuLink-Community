@@ -78,3 +78,24 @@ of successful, missing, invalid and failed role writes with the pinned
 outputs, linked role changes, a restart after partial restoration, and a
 previous generation without an ID. These failure and recovery tests used
 injected endpoints. A real multi-output unplug/replug is still pending.
+
+An isolated Windows Sandbox Host then started twice with a dedicated legacy
+record referring to a nonexistent endpoint. Windows returned
+`0x80070490` and Console, Multimedia and Communications remained on their
+original shared endpoint. The old retry left a replacement generation intact
+for 4.403 seconds. In the second run, correcting the same generation's saved
+endpoint to the real one let the running Host complete recovery autonomously
+in 1.531 seconds. The fixture changed its private journal to exercise the retry.
+
+The same Release binary subsequently streamed to the previous Sandbox Qt
+pairing without a new PIN. The H.264 renderer reported 33.301 FPS. Of the
+2,505,600 bytes of decoded float PCM, eight 100 ms windows per channel
+matched the 419 Hz left marker and the 529 Hz right marker. Closing that
+playback window removed it in 102 ms. The Host was idle at 333 ms and the
+viewer exited at 462 ms. This timing starts when the test requests a window
+close. It does not include the WPF control panel's final reconnect status.
+
+The local Sandbox results are `audio-route-startup-recovery.json`,
+`audio-route-known-client-53419.json` and the corresponding `.raw` PCM under
+`work/windows-sandbox-qa/0.2.185.68/results` in the QA workspace. Both tests
+used SHA-256 `B993039BFCB062D563C3CF01C9DB4378BA75C3640EE82B92AFA1C9AC824E786D`.
