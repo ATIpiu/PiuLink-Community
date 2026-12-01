@@ -11,7 +11,17 @@ const staticContent = `<main class="static-content"><h1>PiuLink：远程桌面�
 <p><a href="./help/beginners.html">中文安装指南</a> · <a href="./help/beginners-en.html">English installation guide</a> · <a href="./help/about-en.html">About PiuLink in English</a></p>
 <h2 id="downloads">下载 PiuLink</h2><p>以下是 GitHub 发布包的直接下载链接；启用 JavaScript 后可使用平台选择、CDN 下载与校验。</p><ul>${platformLinks}</ul><p><a href="${repository}/releases">全部版本与校验信息</a> · <a href="${repository}">GitHub 源码</a> · <a href="https://blog.atipiu.org/community/">QQ 社群与问题反馈</a></p></main>`;
 
+let buildBase = '/';
 export default defineConfig({
   publicDir: "static",
-  plugins: [{ name: "static-search-content", transformIndexHtml(html) { return html.replace("<!-- STATIC_CONTENT -->", staticContent); } }],
+  plugins: [{
+    name: "static-search-content",
+    configResolved(config) { buildBase = config.base; },
+    transformIndexHtml(html) { return html.replace("<!-- STATIC_CONTENT -->", staticContent); },
+    generateBundle() {
+      if (buildBase !== '/piulink/') return;
+      const pages = ['', 'help/beginners.html', 'help/beginners-en.html', 'help/about-en.html'];
+      this.emitFile({ type: 'asset', fileName: 'sitemap.xml', source: `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${pages.map(path => `<url><loc>https://blog.atipiu.org/piulink/${path}</loc></url>`).join('')}</urlset>` });
+    },
+  }],
 });
