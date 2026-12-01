@@ -147,6 +147,21 @@ lease release, invitation route cleanup, and WPF rendering of the reconnect
 message still need a two-computer UI trial. The single network-disabled
 Sandbox rejected its own address in the normal home flow.
 
+Two additional batches reused one registry pairing and one running Rust Host
+per batch. After each authenticated idle confirmation, the harness dispatched
+the next launch in 65–98 ms. All six immediate reconnects presented their own
+desktop marker in a new viewer window, with 321 matching sampled pixels per
+reconnect. From previous idle confirmation to the new marker, the first three
+took 3.912, 4.099 and 3.932 s. The second three took 4.150, 6.307 and 4.819 s.
+On these six reconnects, the subsequent close request reached authenticated
+idle in 427–525 ms. Guest device lists were restored afterward.
+
+In the three instrumented reconnects, Qt took 0.88–1.86 s to find the saved
+Host. Client initialization then took 0.70–1.12 s. The Host launch request
+returned in 18–27 ms. The Rust Host measured 406–514 ms from RTSP acceptance
+to its first sent video frame. The receiver's independent pixel check includes
+process startup, capture, encode, transmission, decode and presentation.
+
 Run on Windows with MSVC, the Windows SDK, Python, MSVC-target Rust and RustAnything
 5.0.2. The output directory receives the C++ recording and `replay.json`.
 
