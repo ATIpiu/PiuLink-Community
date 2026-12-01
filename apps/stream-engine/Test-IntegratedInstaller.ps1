@@ -187,9 +187,22 @@ if ($UseThisComputersMicrophone) {
 $view = $database.OpenView('SELECT `Action`, `Type`, `Target` FROM `CustomAction`')
 $view.Execute()
 $actions = @()
+$displayActions = @{
+    InstallBundledVirtualDisplay = @{Type = 0xC22; Command = '--msi-install-display [ProductCode]'}
+    RollbackBundledVirtualDisplay = @{Type = 0xD22; Command = '--msi-rollback-display [ProductCode]'}
+    CommitBundledVirtualDisplay = @{Type = 0xE62; Command = '--msi-commit-display [ProductCode]'}
+    RemoveOwnedVirtualDisplay = @{Type = 0xE62; Command = '/remove-device "ROOT\DISPLAY\PIULINK"'}
+}
 while ($record = $view.Fetch()) {
     $action = $record.StringData(1)
     $actions += $action
+    if ($displayActions.ContainsKey($action)) {
+        $expected = $displayActions[$action]
+        if (!$WithVirtualDisplay -or $record.IntegerData(2) -ne $expected.Type -or
+            !$record.StringData(3).EndsWith($expected.Command, [StringComparison]::Ordinal)) {
+            throw "Unexpected virtual display custom action: $action"
+        }
+    }
     if ($packageVersion -ge [version]'0.2.102') {
         if ($action -eq 'RegisterPiuLinkShareTarget' -and ($record.IntegerData(2) -band 64)) {
             throw 'Share registration failures must be reported to Windows Installer.'
@@ -214,17 +227,37 @@ if ($nativeMicrophone) { $requiredActions += @('InstallBundledMicrophone','Rollb
 foreach ($requiredAction in $requiredActions) {
     if ($requiredAction -notin $actions) { throw "Share target custom action is missing: $requiredAction" }
 }
-if ($nativeMicrophone) {
-    $view = $database.OpenView('SELECT `Action`, `Sequence` FROM `InstallExecuteSequence`')
+if ($nativeMicrophone -or $WithVirtualDisplay) {
+    $view = $database.OpenView('SELECT `Action`, `Sequence`, `Condition` FROM `InstallExecuteSequence`')
     $view.Execute()
     $order = @{}
-    while ($record = $view.Fetch()) { $order[$record.StringData(1)] = $record.IntegerData(2) }
+    $conditions = @{}
+    while ($record = $view.Fetch()) {
+        $order[$record.StringData(1)] = $record.IntegerData(2)
+        $conditions[$record.StringData(1)] = $record.StringData(3)
+    }
     $view.Close()
+    $sequence = @('InstallFiles')
+    if ($nativeMicrophone) { $sequence += 'RollbackBundledMicrophone','InstallBundledMicrophone','CommitBundledMicrophone' }
+    if ($WithVirtualDisplay) {
+        $sequence += 'RollbackBundledVirtualDisplay','InstallBundledVirtualDisplay','CommitBundledVirtualDisplay','RemoveOwnedVirtualDisplay'
+        if ($conditions['RemoveOwnedVirtualDisplay'] -ne 'Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PIULINK_DISPLAY_DEVICE_NAME="PiuLink Virtual Display"') {
+            throw 'The virtual display removal must target the PiuLink-owned device only on complete uninstall.'
+        }
+        if ($conditions['InstallBundledVirtualDisplay'] -ne 'NOT (REMOVE~="ALL")' -or
+            !$order.ContainsKey('StartServices') -or $order['InstallBundledVirtualDisplay'] -ge $order['StartServices']) {
+            throw 'Virtual display provisioning must complete before starting the installed Host service.'
+        }
+        foreach ($action in $displayActions.Keys) {
+            if ($action -notin $actions) { throw "Missing virtual display custom action: $action" }
+        }
+    }
+    $sequence += 'InstallFinalize'
     $previous = 0
-    foreach ($action in 'InstallFiles','RollbackBundledMicrophone','InstallBundledMicrophone','CommitBundledMicrophone','InstallFinalize') {
-        if ($order[$action] -le $previous) { throw "Unexpected MSI microphone action order: $action" }
+    foreach ($action in $sequence) {
+        if ($order[$action] -le $previous) { throw "Unexpected MSI driver action order: $action" }
         $previous = $order[$action]
     }
-    Write-Output 'PASS bundled PiuLink microphone, install and rollback sequence.'
+    Write-Output 'PASS bundled driver install and rollback sequence.'
 }
 Write-Output 'PASS embedded engine, share target, service registration, migration guard, persistent identity, no nested installer or runtime config'

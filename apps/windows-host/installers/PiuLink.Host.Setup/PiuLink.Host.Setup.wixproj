@@ -50,7 +50,9 @@
       <EnginePublishArgument Condition="'$(RustEngine)' == '1'">-p:PiuLinkRustEngineDirectory=&quot;$(PiuLinkRustEngineDirectory)&quot;</EnginePublishArgument>
       <DriverLayoutTest>0</DriverLayoutTest>
       <DriverLayoutTest Condition="'$(MicrophoneLayoutTest)' == '1' Or '$(VirtualDisplayLayoutTest)' == '1'">1</DriverLayoutTest>
-      <DefineConstants>RustEngine=$(RustEngine);PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);DriverLayoutTest=$(DriverLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone)</DefineConstants>
+      <BundleVirtualDisplay>0</BundleVirtualDisplay>
+      <BundleVirtualDisplay Condition="'$(PiuLinkVirtualDisplayPackage)' != ''">1</BundleVirtualDisplay>
+      <DefineConstants>RustEngine=$(RustEngine);PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);DriverLayoutTest=$(DriverLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone);BundleVirtualDisplay=$(BundleVirtualDisplay)</DefineConstants>
       <LayoutArgument Condition="'$(MicrophoneLayoutTest)' == '1'">-LayoutTest</LayoutArgument>
       <DisplayLayoutArgument Condition="'$(VirtualDisplayLayoutTest)' == '1'">-LayoutTest</DisplayLayoutArgument>
     </PropertyGroup>

@@ -254,6 +254,13 @@ internal sealed partial class VirtualDisplayControlService
         return deviceKey is not null && HasAllowedHardwareId(deviceKey);
     }
 
+    internal static bool IsBundledAdapter()
+    {
+        using var device = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + VirtualDisplaySetup.InstanceId);
+        return device is not null && HasAllowedHardwareId(device) &&
+            string.Equals(device.GetValue("FriendlyName") as string, VirtualDisplaySetup.Name, StringComparison.Ordinal);
+    }
+
     private static bool HasAllowedHardwareId(RegistryKey deviceKey)
     {
         var value = deviceKey.GetValue("HardwareID");
@@ -271,7 +278,7 @@ internal sealed partial class VirtualDisplayControlService
     private static VirtualDisplayDeviceStatus MissingStatus() =>
         new(false, false, null, "Virtual Display Driver", null);
 
-    [GeneratedRegex(@"^ROOT\\DISPLAY\\[0-9A-F]{4}$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^ROOT\\DISPLAY\\(?:[0-9A-F]{4}|PIULINK)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex AllowedInstanceId();
 
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]

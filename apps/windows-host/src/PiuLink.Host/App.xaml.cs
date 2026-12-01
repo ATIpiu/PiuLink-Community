@@ -23,12 +23,35 @@ public partial class App : System.Windows.Application
             return;
         }
         Guid product = default;
+        if (e.Args.Length == 2 && Guid.TryParse(e.Args[1], out product) &&
+            e.Args[0] is "--msi-install-display" or "--msi-rollback-display" or "--msi-commit-display")
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            try
+            {
+                switch (e.Args[0])
+                {
+                    case "--msi-install-display": VirtualDisplaySetup.Install(product); break;
+                    case "--msi-rollback-display": VirtualDisplaySetup.Rollback(product); break;
+                    case "--msi-commit-display": VirtualDisplaySetup.Finish(product); break;
+                }
+                Shutdown(0);
+            }
+            catch (Exception error)
+            {
+                using var log = new LocalLog();
+                await log.WriteAsync("Virtual display installation failed: " + error.Message);
+                Shutdown(1);
+            }
+            return;
+        }
         if ((e.Args.Length == 1 && e.Args[0] == "--install-virtual-microphone") ||
             (e.Args.Length == 2 && Guid.TryParse(e.Args[1], out product) &&
                 e.Args[0] is "--msi-install-microphone" or "--msi-rollback-microphone" or "--msi-commit-microphone")) {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             try {
                 var action = e.Args[0];
+                if (e.Args.Length == 2) VirtualDisplaySetup.SetupSetNonInteractiveMode(true);
                 if (action == "--msi-commit-microphone") VirtualMicrophoneDevice.FinishSetup(product);
                 else if (action == "--msi-rollback-microphone") VirtualMicrophoneDevice.RollbackSetup(product);
                 else {
