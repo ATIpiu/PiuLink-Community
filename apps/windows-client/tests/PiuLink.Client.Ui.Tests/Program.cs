@@ -9,6 +9,7 @@ using PiuLink.Client;
 using PiuLink.Client.Core.Models;
 using PiuLink.Client.Core.Networking;
 using PiuLink.Client.Core.Storage;
+using PiuLink.Client.Core.Streaming;
 
 internal static class Program
 {
@@ -63,7 +64,9 @@ internal static class Program
             Source = new Uri("pack://application:,,,/PiuLink.Client;component/Themes/PiuLinkTheme.xaml")
         });
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
-        string directory = Path.GetFullPath(args.FirstOrDefault() ?? Path.Combine(Path.GetTempPath(), "piulink-ui-" + Guid.NewGuid()));
+        bool disconnectOnly = args is ["--home-disconnect"];
+        var requestedDirectory = disconnectOnly ? null : args.FirstOrDefault();
+        string directory = Path.GetFullPath(requestedDirectory ?? Path.Combine(Path.GetTempPath(), "piulink-ui-" + Guid.NewGuid()));
         Directory.CreateDirectory(directory);
         var repository = new JsonHostRepository(Path.Combine(directory, "hosts.json"));
         var window = new MainWindow(repository);
@@ -84,6 +87,29 @@ internal static class Program
             task.GetAwaiter().GetResult();
         }
         void Save() => Pump((Task)Invoke("SaveDraftsAsync")!);
+        var disconnect = Control<Button>("HomeDisconnectButton");
+        var homeConnect = Control<Button>("RemoteButton");
+        Invoke("UpdateStreamAction");
+        Check(disconnect.Visibility == Visibility.Collapsed && homeConnect.Visibility == Visibility.Visible,
+            "idle home shows Connect and hides End stream");
+        var session = new StopRecordingSession();
+        Set("_activeStream", session);
+        Invoke("UpdateStreamAction");
+        Check(disconnect.Visibility == Visibility.Visible && disconnect.IsEnabled && homeConnect.Visibility == Visibility.Collapsed,
+            "active stream exposes the home End stream action");
+        disconnect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        disconnect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Check(session.StopCount == 1 && !disconnect.IsEnabled, "repeated home clicks stop the session once");
+        // Viewer exit precedes Host quit and display cleanup. The home action must stay disabled in this interval.
+        Set("_activeStream", null);
+        Invoke("UpdateStreamAction");
+        Check(disconnect.Visibility == Visibility.Visible && !disconnect.IsEnabled && homeConnect.Visibility == Visibility.Collapsed,
+            "pending host cleanup keeps Connect hidden after viewer exit");
+        Set("_disconnectRequestedAt", null);
+        Invoke("UpdateStreamAction");
+        Check(disconnect.Visibility == Visibility.Collapsed && homeConnect.Visibility == Visibility.Visible && homeConnect.IsEnabled,
+            "finished cleanup restores the home Connect action");
+        if (disconnectOnly) { window.Close(); return; }
         var first = new HostProfile(Guid.NewGuid(), "测试电脑：长名称仍应完整保留", "127.0.0.1", DateTimeOffset.UtcNow);
         var second = new HostProfile(Guid.NewGuid(), "另一台电脑", "127.0.0.2", DateTimeOffset.UtcNow);
         window.Hosts.Add(first); window.Hosts.Add(second);
@@ -284,6 +310,21 @@ internal static class Program
         shell.Close();
         Console.WriteLine("UI evidence: " + directory);
     }
+    private sealed class StopRecordingSession : IStreamSession
+    {
+        public int StopCount { get; private set; }
+        public void Stop() => StopCount++;
+        public int ExitCode => 0;
+        public Task WaitForExitAsync(CancellationToken token = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public int MousePosition(short x, short y, short width, short height) => 0;
+        public int MouseMove(short x, short y) => 0;
+        public int MouseButton(int action, int button) => 0;
+        public int Scroll(short amount) => 0;
+        public int HScroll(short amount) => 0;
+        public int Keyboard(short key, int action, byte modifiers) => 0;
+    }
+
     private sealed class LocalSections : PiuLink.Desktop.ILocalSettings
     {
         private readonly Dictionary<string, FrameworkElement> _sections = new();

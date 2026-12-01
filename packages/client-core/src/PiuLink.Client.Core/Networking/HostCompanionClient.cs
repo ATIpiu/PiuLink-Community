@@ -128,17 +128,26 @@ public sealed class HostCompanionClient : IDisposable
     }
     public async Task<string> PrepareAsync(HostEndpoint endpoint, HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit = null) {
         using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
+        return await PrepareAsync(endpoint, paired ?? _http, null, display, profile, token, accessPermit);
+    }
+
+    public Task<string> PrepareAsync(Streaming.GameStreamSessionControl control, HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit = null) =>
+        PrepareAsync(control.Endpoint, control.Client, control, display, profile, token, accessPermit);
+
+    private static async Task<string> PrepareAsync(HostEndpoint endpoint, HttpClient http, Streaming.GameStreamSessionControl? control,
+        HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit) {
         var selection = Selection(display, profile);
         string sessionId = Guid.NewGuid().ToString();
         selection["requestId"] = sessionId;
         if (accessPermit != null) selection["accessPermit"] = accessPermit;
+        control?.RememberPreparedRequest(sessionId);
         Streaming.GameStreamHttpClient.PreparedRequests[endpoint.Host] = sessionId;
         for (int attempt = 0; ; attempt++) {
             var payload = JsonSerializer.Serialize(selection, Json);
             using var request = new HttpRequestMessage(HttpMethod.Post, new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/select").Uri) {
                 Content = new StringContent(payload, Encoding.UTF8, "application/json")
             };
-            using var response = await (paired ?? _http).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
             if (response.StatusCode == HttpStatusCode.Conflict) {
                 var body = await ReadBounded(response, 4096, token);
                 string? reason = null;
@@ -238,10 +247,22 @@ public sealed class HostCompanionClient : IDisposable
         if (!Streaming.GameStreamHttpClient.PreparedRequests.TryRemove(endpoint.Host, out var id)) return;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, timeout.Token) : null;
+        await AbortRequestAsync(endpoint, id, paired ?? _http, timeout.Token);
+    }
+
+    public async Task AbortAsync(Streaming.GameStreamSessionControl control) {
+        if (control.TakePreparedRequest() is not { } id) return;
+        // The engine's host lookup may already identify a newer preparation.
+        Streaming.GameStreamHttpClient.PreparedRequests.TryRemove(new KeyValuePair<string, string>(control.Endpoint.Host, id));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await AbortRequestAsync(control.Endpoint, id, control.Client, timeout.Token);
+    }
+
+    private static async Task AbortRequestAsync(HostEndpoint endpoint, string id, HttpClient http, CancellationToken token) {
         using var request = new HttpRequestMessage(HttpMethod.Post, new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/lease").Uri) {
             Content = new StringContent(JsonSerializer.Serialize(new { requestId = id, action = "abort" }, Json), Encoding.UTF8, "application/json")
         };
-        using var response = await (paired ?? _http).SendAsync(request, timeout.Token);
+        using var response = await http.SendAsync(request, token);
         CheckResponse(response);
     }
     private static void CheckResponse(HttpResponseMessage response)

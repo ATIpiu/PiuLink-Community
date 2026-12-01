@@ -181,6 +181,7 @@ internal static class CompanionTests
 
     public static async Task VerifyGameStreamShutdown()
     {
+        await VerifyCompanionSessionControl();
         const string hostId = "a47234ea-2ec0-4ad3-bccf-5ebfe664cf79";
         const int httpsPort = 49184;
         const string pending = "<cancel>0</cancel><cancelpending>1</cancelpending>";
@@ -245,6 +246,58 @@ internal static class CompanionTests
             }
             catch (Exception error) when (error is IOException or HttpRequestException) { }
             Check(count == expectedCalls, "shutdown must stop on a rejected cancel or invalid authenticated state");
+        }
+    }
+
+    private static async Task VerifyCompanionSessionControl()
+    {
+        var endpoint = HostEndpoint.Parse("paired.example:49189");
+        using var unrelated = new HttpClient(new Handler(_ => throw new InvalidOperationException("Unexpected credential fallback")));
+        using var companion = new HostCompanionClient(unrelated);
+        foreach (var scenario in new[] { "success", "forbidden", "tls-failure" })
+        {
+            var paths = new List<string>();
+            string? prepared = null;
+            using var control = new GameStreamSessionControl(endpoint, "paired-host-id", 49184, new HttpClient(new Handler(async request =>
+            {
+                var uri = request.RequestUri!;
+                Check(uri.Scheme == "https" && uri.Host == endpoint.Host && uri.Port == 48011 &&
+                    request.Method == HttpMethod.Post, "display requests must use the captured control address");
+                paths.Add(uri.AbsolutePath);
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                var id = body.RootElement.GetProperty("requestId").GetString();
+                if (uri.AbsolutePath == "/v1/displays/select")
+                {
+                    Check(Guid.TryParse(id, out _) && body.RootElement.GetProperty("accessPermit").GetString() == "test-permit",
+                        "selection retains its grant and request identity");
+                    prepared = id;
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"status\":\"ready\"}") };
+                }
+                Check(uri.AbsolutePath == "/v1/displays/lease" && id == prepared &&
+                    body.RootElement.GetProperty("action").GetString() == "abort",
+                    "release must address the selected display lease");
+                if (scenario == "tls-failure") throw new HttpRequestException("TLS authentication failed");
+                return new HttpResponseMessage(scenario == "forbidden" ? HttpStatusCode.Forbidden : HttpStatusCode.OK);
+            })));
+            await companion.AbortAsync(control);
+            var id = await companion.PrepareAsync(control, null, StreamProfile.Default, default, "test-permit");
+            Check(id == prepared, "prepared request must match the selection the paired Host received");
+            // Another launch may publish a newer ID while this control is closing.
+            var newer = Guid.NewGuid().ToString();
+            GameStreamHttpClient.PreparedRequests[endpoint.Host] = newer;
+            try
+            {
+                await companion.AbortAsync(control);
+                Check(scenario == "success", "an unavailable or denying paired channel must fail");
+            }
+            catch (HttpRequestException error) when (
+                (scenario == "forbidden" && error.StatusCode == HttpStatusCode.Forbidden) ||
+                (scenario == "tls-failure" && error.StatusCode == null)) { }
+            await companion.AbortAsync(control);
+            Check(paths.SequenceEqual(["/v1/displays/select", "/v1/displays/lease"]),
+                "reuse the paired control, including after denial, and only release once");
+            Check(GameStreamHttpClient.PreparedRequests.TryRemove(endpoint.Host, out var remaining) && remaining == newer,
+                "an older session must leave the newer preparation available to its viewer");
         }
     }
 

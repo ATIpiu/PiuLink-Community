@@ -72,7 +72,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     private Task? _streamFinished;
     private bool _launchingQt;
     private bool _saveFailed;
-    private bool _userRequestedDisconnect;
+    private long? _disconnectRequestedAt;
+    private bool UserRequestedDisconnect => _disconnectRequestedAt.HasValue;
     private bool _restarting;
     private readonly HostProbeService _probeService = new();
     private readonly LanHostDiscoveryService _discoveryService = new();
@@ -225,7 +226,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 await SaveDraftsAsync();
                 _closed = true;
                 CancelAutomaticReconnect();
-                _userRequestedDisconnect = true;
+                _disconnectRequestedAt ??= Stopwatch.GetTimestamp();
                 if (!_launchingQt) _launchCancellation?.Cancel();
                 await RequestViewerStopAsync();
                 if (_streamFinished != null) await _streamFinished;
@@ -708,7 +709,6 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         using var clipboardCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         Task? clipboard = null;
         IStreamSession? launched = null;
-        HostEndpoint? sessionEndpoint = null;
         GameStreamSessionControl? gameStreamControl = null;
         bool scheduleReconnect = false;
         try
@@ -727,7 +727,6 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             }
 
             var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token);
-            sessionEndpoint = endpoint;
             var accessPermit = await RequestDesktopGrantAsync(host, endpoint, token);
             await ClientLog.WriteAsync($"Stream preparation started for {host.Name}, app {appName}");
             var selectedDisplayId = HostDisplayCombo.SelectedItem is ComboBoxItem choice ? choice.Tag as string : host.DisplayId;
@@ -739,7 +738,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 : HostCompanionClient.ResolveStreamDisplay(inventory, selectedDisplayId, profile);
             ScreenStatusText.Text = "正在打开对方的桌面…";
             string sessionId;
-            try { sessionId = await _companion.PrepareAsync(endpoint, display, profile, token, accessPermit); }
+            try { sessionId = await _companion.PrepareAsync(control, display, profile, token, accessPermit); }
             catch (RetainedDisplayRouteException) when (manualSettingsChange && !token.IsCancellationRequested)
             {
                 if (_closed || SelectedHost?.Id != host.Id) return;
@@ -753,7 +752,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 }
                 token.ThrowIfCancellationRequested();
                 await control.QuitAsync(token);
-                sessionId = await _companion.PrepareAsync(endpoint, display, profile, token,
+                sessionId = await _companion.PrepareAsync(control, display, profile, token,
                     await RequestDesktopGrantAsync(host, endpoint, token));
             }
             token.ThrowIfCancellationRequested();
@@ -813,14 +812,14 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             finally { _hostMutation.Release(); }
             await launched.WaitForExitAsync();
             await ClientLog.WriteAsync($"PiuLink stream exited for {host.Name} with code {launched.ExitCode}");
-            if (launched.ExitCode != 0 && !_userRequestedDisconnect) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:launched.ExitCode);
+            if (launched.ExitCode != 0 && !UserRequestedDisconnect) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:launched.ExitCode);
             scheduleReconnect = StreamReconnectPolicy.ShouldReconnect(
-                launched.ExitCode, _closed || _restarting || _userRequestedDisconnect || token.IsCancellationRequested, reconnectAttempt);
-            if (!_userRequestedDisconnect && !_closed && SelectedHost?.Id == host.Id)
+                launched.ExitCode, _closed || _restarting || UserRequestedDisconnect || token.IsCancellationRequested, reconnectAttempt);
+            if (!UserRequestedDisconnect && !_closed && SelectedHost?.Id == host.Id)
                 ScreenStatusText.Text = launched.ExitCode == 0 ? "远控已结束，可以重新连接。" : scheduleReconnect
                     ? "检测到串流异常中断，正在等待网络恢复…"
                     : $"串流异常退出（{launched.ExitCode}）。请检查 Host 和网络后重试。";
-            if (!_userRequestedDisconnect && !_closed && SelectedHost?.Id == host.Id && _lastEngineTelemetry is { } finalSample && !scheduleReconnect)
+            if (!UserRequestedDisconnect && !_closed && SelectedHost?.Id == host.Id && _lastEngineTelemetry is { } finalSample && !scheduleReconnect)
             {
                 ScreenStatusText.Text = launched.ExitCode == 0
                     ? $"串流已结束 · 最后 {finalSample.FramesPerSecond:F1} FPS，网络丢帧 {finalSample.NetworkDroppedPercent:F2}%，RTT {finalSample.RoundTripTimeMs} ms。"
@@ -841,7 +840,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             using var disposeControl = gameStreamControl;
             clipboardCancellation.Cancel();
             if (clipboard != null) await clipboard;
-            var endRequested = _userRequestedDisconnect;
+            var endRequested = UserRequestedDisconnect;
             await ResetVirtualGamepadAsync();
             StreamSurface.SetInputCapture(false);
             if (ReferenceEquals(_activeStream, launched)) { _activePrivacy = false; _activeStream = null; _activeHost = null; _activeApp = null; _activeEngineChannel = null; }
@@ -855,12 +854,12 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             var hostConfirmed = await StreamHostCleanup.RunAsync(
                 endRequested && launched != null && gameStreamControl != null
                     ? () => gameStreamControl.QuitAsync(CancellationToken.None) : null,
-                sessionEndpoint != null ? () => _companion.AbortAsync(sessionEndpoint) : null,
+                gameStreamControl != null ? () => _companion.AbortAsync(gameStreamControl) : null,
                 endRequested ? () => HostEndpoint.DisconnectInviteAsync(host.InviteLink) : null,
                 message => ClientLog.WriteAsync(message));
+            var cleanupElapsed = Stopwatch.GetElapsedTime(hostCleanupStarted);
             if (endRequested)
             {
-                await ClientLog.WriteAsync($"Stream shutdown cleanup took {Stopwatch.GetElapsedTime(hostCleanupStarted).TotalMilliseconds:F0} ms, hostConfirmed={hostConfirmed}");
                 if (!_closed && SelectedHost?.Id == host.Id)
                     ScreenStatusText.Text = hostConfirmed
                         ? "远控已结束，可以重新连接。"
@@ -869,9 +868,12 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             _streamingHosts.Remove(host.Id);
             if (!_closed) VirtualGamepadOverlay.IsOpen = false;
             ToggleVirtualGamepadButton.IsEnabled = false;
-            _userRequestedDisconnect = false;
+            var disconnectStarted = _disconnectRequestedAt;
+            _disconnectRequestedAt = null;
             CancelPreparationButton.Visibility = Visibility.Collapsed;
             if (!_closed) UpdateStreamAction();
+            if (disconnectStarted is long started)
+                await ClientLog.WriteAsync($"Stream shutdown cleanup took {cleanupElapsed.TotalMilliseconds:F0} ms, hostConfirmed={hostConfirmed}, totalFromRequestMs={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}");
             if (scheduleReconnect && !_closed) _ = ReconnectAfterNetworkRecoveryAsync(host, appName, reconnectAttempt, privacy);
         }
     }
@@ -1181,6 +1183,10 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     }
 
     private void UpdateStreamAction() {
+        bool showDisconnect = _activeStream != null || UserRequestedDisconnect;
+        HomeDisconnectButton.Visibility = showDisconnect ? Visibility.Visible : Visibility.Collapsed;
+        HomeDisconnectButton.IsEnabled = _activeStream != null && !UserRequestedDisconnect;
+        RemoteButton.Visibility = showDisconnect ? Visibility.Collapsed : Visibility.Visible;
         var canApplyToCurrentStream = _activeHost?.Id == SelectedHost?.Id && _activeStream is not null;
         ApplySettingsButton.Content = "应用并重连";
         ApplySettingsButton.Visibility = canApplyToCurrentStream ? Visibility.Visible : Visibility.Collapsed;
@@ -1299,7 +1305,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
     private async Task ConnectHomeAsync(HostProfile? target)
     {
-        if (_homeConnecting) return;
+        if (_homeConnecting || _activeStream != null || UserRequestedDisconnect) return;
         var input = ConnectAddress.Text.Trim();
         if (target == null && input.Length == 0)
         {
@@ -1551,8 +1557,9 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
     private async void DisconnectStream_Click(object sender, RoutedEventArgs e)
     {
-        if (_userRequestedDisconnect) return;
-        _userRequestedDisconnect = true;
+        if (UserRequestedDisconnect || _activeStream is null) return;
+        _disconnectRequestedAt = Stopwatch.GetTimestamp();
+        HomeDisconnectButton.IsEnabled = false;
         CancelAutomaticReconnect();
         StreamFrameText.Text = "正在结束串流…";
         _launchCancellation?.Cancel();

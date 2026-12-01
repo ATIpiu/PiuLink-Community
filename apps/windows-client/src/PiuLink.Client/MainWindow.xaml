@@ -172,6 +172,8 @@
                   </TextBlock>
                   <Button x:Name="RemoteButton" Grid.Column="1" Content="连接" MinWidth="80" Height="44" VerticalAlignment="Center" Margin="8,0,0,0"
                           Style="{StaticResource PrimaryButtonStyle}" Click="ConnectHome_Click"/>
+                  <Button x:Name="HomeDisconnectButton" Grid.Column="1" Content="结束串流" MinWidth="80" Height="44" VerticalAlignment="Center" Margin="8,0,0,0"
+                          Visibility="Collapsed" Style="{StaticResource PrimaryButtonStyle}" Click="DisconnectStream_Click"/>
                 </Grid>
                 <CheckBox x:Name="HomePrivacy" Content="本次使用隐私屏" Foreground="White"
                           ToolTip="仅在对方的虚拟屏上显示桌面。连接期间物理屏幕停用，断开后恢复。">

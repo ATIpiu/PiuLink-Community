@@ -9,19 +9,22 @@ namespace PiuLink.Client.Core.Streaming;
 /// <summary>Ends a session using the same Host certificate and client identity as the packaged Qt engine.</summary>
 public sealed class GameStreamSessionControl : IDisposable
 {
-    private readonly HostEndpoint _endpoint;
     private readonly string _hostId;
     private readonly int? _httpsPort;
+    private string? _preparedRequest;
 
     internal GameStreamSessionControl(HostEndpoint endpoint, string hostId, int? httpsPort, HttpClient client)
     {
-        _endpoint = endpoint;
+        Endpoint = endpoint;
         _hostId = hostId;
         _httpsPort = httpsPort;
         Client = client;
     }
 
     internal HttpClient Client { get; }
+    internal HostEndpoint Endpoint { get; }
+    internal void RememberPreparedRequest(string id) => Interlocked.Exchange(ref _preparedRequest, id);
+    internal string? TakePreparedRequest() => Interlocked.Exchange(ref _preparedRequest, null);
 
     public static async Task<GameStreamSessionControl> ConnectAsync(HostEndpoint endpoint, CancellationToken token)
     {
@@ -67,7 +70,7 @@ public sealed class GameStreamSessionControl : IDisposable
 
     private async Task<HttpResponseMessage> SendRequestAsync(int port, string command, CancellationToken token)
     {
-        var uri = new UriBuilder("https", _endpoint.Host, port, command)
+        var uri = new UriBuilder("https", Endpoint.Host, port, command)
         {
             Query = $"uniqueid=0123456789ABCDEF&uuid={Guid.NewGuid():N}"
         }.Uri;
