@@ -751,7 +751,7 @@ function Community() {
   return (
     <section id="community" className="wrap community" aria-labelledby="community-title">
       <div className="community-heading">
-        <div><h2 id="community-title">一起交流</h2><p>加入 ATIPIU 的 QQ 社群，聊算法、工具与创作。</p></div>
+        <div><h2 id="community-title">一起交流</h2><p>加入 ATIPIU 的 QQ 社群，聊算法、工具与创作，也可以在群里反馈 PiuLink 的使用问题和 BUG。</p></div>
         <a href="https://blog.atipiu.org/community/">查看博客社群页面 <Icon name="external" size={14} /></a>
       </div>
       <div className="community-grid">
