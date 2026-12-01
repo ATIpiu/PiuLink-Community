@@ -164,8 +164,8 @@ impl Worker {
         let token = unsafe { OwnedHandle::from_raw_handle(raw) };
         let id = uuid::Uuid::new_v4();
         let name = wide(OsStr::new(&format!("Global\\PiuLinkRustStop-{id}")));
-        // Session 0 signals the event. The interactive worker can only wait on it.
-        let dacl = wide(OsStr::new("D:P(A;;GA;;;SY)(A;;0x00100000;;;IU)"));
+        // Session 0 owns and signals the event. The worker can wait and verify its owner.
+        let dacl = wide(OsStr::new("O:SYD:P(A;;GA;;;SY)(A;;0x00120000;;;IU)"));
         let mut descriptor = null_mut();
         checked(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(

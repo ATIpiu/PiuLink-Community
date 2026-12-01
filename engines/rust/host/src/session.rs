@@ -8,11 +8,12 @@ use crate::{
     display_modes::{DisplayModes, StreamDisplayMode},
     engine_config::AudioSinks,
     listener::{Bind, HostAddress},
+    teardown_watchdog::{SessionStop, Watchdog},
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -30,7 +31,7 @@ struct Active {
     app_id: i32,
     playing: Arc<AtomicBool>,
     owner: Vec<u8>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<SessionStop>,
     done: Arc<AtomicBool>,
     desktop: Option<Weak<SharedDesktop>>,
 }
@@ -133,6 +134,7 @@ pub struct Sessions {
     ping_timeout: Duration,
     input: crate::input::Settings,
     windows: Arc<WindowsSessionSettings>,
+    teardown_watchdog: Option<Watchdog>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -294,7 +296,13 @@ impl Sessions {
             ping_timeout,
             input,
             windows: Arc::default(),
+            teardown_watchdog: None,
         })
+    }
+
+    pub(crate) fn enable_teardown_watchdog(&mut self) -> io::Result<()> {
+        self.teardown_watchdog = Some(Watchdog::start()?);
+        Ok(())
     }
 
     pub(crate) fn configure_nvidia(&mut self, high_power: bool, global_dxgi: bool) {
@@ -386,7 +394,7 @@ impl Sessions {
                 || launch.is_some()
                 || retained.as_ref().is_some_and(|app| app.owner != owner)
                 || registry.active().any(|s| {
-                    !s.playing.load(Ordering::Acquire) || s.stop.load(Ordering::Acquire)
+                    !s.playing.load(Ordering::Acquire) || s.stop.flag().load(Ordering::Acquire)
                 })
             {
                 return Ok(None);
@@ -443,8 +451,10 @@ impl Sessions {
             .context("RTSP listener closed")?
             .try_clone()?;
         let port = listener.local_addr()?.port();
+        let stop = Arc::new(SessionStop::new(self.teardown_watchdog.as_ref()));
         let mut transport = Transport::new(
             &self.media_udp, &self.control_host, local, peer, Some(self.base), encoder,
+            Arc::downgrade(&stop),
         )?;
         transport.fec_percentage = self.fec_percentage;
         transport.ping_timeout = self.ping_timeout;
@@ -465,7 +475,6 @@ impl Sessions {
         transport.surround = q
             .get("surroundparams")
             .and_then(|value| crate::stream_budget::AudioLayout::custom(value));
-        let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let playing = Arc::new(AtomicBool::new(false));
         let worker_playing = playing.clone();
@@ -526,14 +535,16 @@ impl Sessions {
                     if let Some(ready) = ready {
                         ready.recv().context("application launch interrupted")??;
                     }
-                    ensure!(!worker_stop.load(Ordering::Acquire), "session cancelled");
+                    ensure!(!worker_stop.flag().load(Ordering::Acquire), "session cancelled");
                     Ok(())
                 })();
                 if let Err(e) = started {
+                    worker_stop.begin_teardown();
                     diagnostics.record(Event::SessionFailed);
                     drop(listener);
                     drop(transport);
                     finish_active_session(&worker_registry, &worker_done);
+                    worker_stop.finish();
                     let _ = confirm.send(Err(e));
                     return;
                 }
@@ -557,6 +568,7 @@ impl Sessions {
                     diagnostics.record(Event::NegotiationEnded);
                 }
                 finish_active_session(&worker_registry, &worker_done);
+                worker_stop.finish();
             });
         if let Err(e) = worker {
             self.diagnostics.record(Event::SessionFailed);
@@ -564,6 +576,7 @@ impl Sessions {
                 app.stop.store(true, Ordering::Release);
             }
             finish_active_session(&Arc::downgrade(&self.registry), &done);
+            stop.finish();
             return Err(e.into());
         }
         Ok(Some(Launch(pending)))
@@ -573,7 +586,7 @@ impl Sessions {
             let mut registry = self.registry.lock().unwrap();
             registry.stopping = true;
             let media: Vec<_> = registry.active().map(|s| {
-                s.stop.store(true, Ordering::Release);
+                s.stop.request();
                 s.done.clone()
             }).collect();
             let app = registry.application.as_ref().map(|a| {
@@ -619,7 +632,7 @@ impl Sessions {
                 return CancelOutcome::NotOwner;
             }
             let streams = registry.active().filter(|s| s.owner == owner).map(|s| {
-                s.stop.store(true, Ordering::Release);
+                s.stop.request();
                 s.done.clone()
             }).collect::<Vec<_>>();
             if let Some(app) = application {
@@ -647,7 +660,7 @@ impl Sessions {
             app.stop.store(true, Ordering::Release);
         }
         for active in registry.active().filter(|active| revoked(&active.owner)) {
-            active.stop.store(true, Ordering::Release);
+            active.stop.request();
         }
     }
 
@@ -683,7 +696,7 @@ impl Sessions {
             (sessions.next().is_none()
                 && active.lease.as_deref() == Some(id)
                 && active.playing.load(Ordering::Acquire)
-                && !active.stop.load(Ordering::Acquire)
+                && !active.stop.flag().load(Ordering::Acquire)
                 && <[u8; 32]>::from(Sha256::digest(&active.owner)) == *owner)
                 .then(|| active.live.clone())
         };
@@ -741,6 +754,7 @@ impl Transport {
         peer: HostAddress,
         base: Option<u16>,
         encoder: Selection,
+        stop: Weak<SessionStop>,
     ) -> Result<Self> {
         // The authenticated local endpoint supplies the UDP family and source address.
         // IPv4 tunnel connections use IPv4 loopback on every channel.
@@ -768,7 +782,7 @@ impl Transport {
             windows: None,
             audio: media_udp.subscribe(address(11), peer, cookie, false)?,
             video: media_udp.subscribe(address(9), peer, cookie, true)?,
-            control: control_host.register(address(10), peer, connect)?,
+            control: control_host.register(address(10), peer, connect, stop)?,
             ping,
             connect,
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -780,10 +794,12 @@ impl Transport {
         peer: HostAddress,
         key: &[u8; 16],
         key_id: u32,
-        stop: &AtomicBool,
+        termination: &SessionStop,
         playing: &AtomicBool,
         diagnostics: &Diagnostics,
     ) -> Result<()> {
+        let _teardown = termination.on_teardown();
+        let stop = termination.flag();
         listener.set_nonblocking(true)?;
         let deadline = crate::session_timeout::Deadline::new(self.ping_timeout);
         let mut incoming = 0;
@@ -922,6 +938,7 @@ impl Transport {
                 "RTSP reply encryption failed"
             );
             if play && !stop.load(Ordering::Acquire) {
+                termination.start_media();
                 self.control.activate()?;
             }
             socket.write_all(&record)?;
@@ -932,6 +949,7 @@ impl Transport {
                     return Ok(());
                 }
                 let _windows = self.windows.as_deref().and_then(WindowsSessionSettings::begin);
+                let _teardown = termination.on_teardown();
                 playing.store(true, Ordering::Release);
                 diagnostics.record(Event::SessionNegotiated);
                 let ping_timeout = self.ping_timeout;
@@ -952,7 +970,7 @@ impl Transport {
                     self.desktop.as_ref(),
                     self.live,
                     self.changes,
-                    stop,
+                    termination,
                     diagnostics,
                     ping_timeout,
                 );
@@ -1104,7 +1122,7 @@ mod tests {
             app_id: 1,
             playing: Arc::new(AtomicBool::new(false)),
             owner,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(SessionStop::default()),
             done,
             desktop: None,
         }
@@ -1128,6 +1146,7 @@ mod tests {
             ping_timeout: Duration::from_secs(1),
             input: crate::input::Settings::read(""),
             windows: Arc::default(),
+            teardown_watchdog: None,
         }
     }
 
@@ -1213,14 +1232,14 @@ mod tests {
         assert_eq!(sessions.status(), (Some(1), 2));
         assert_eq!(sessions.cancel(&[3], Duration::ZERO), CancelOutcome::NotOwner);
         assert_eq!(sessions.cancel(&[1], Duration::ZERO), CancelOutcome::StillStopping);
-        assert!(first_stop.load(Ordering::Acquire));
-        assert!(!second_stop.load(Ordering::Acquire));
+        assert!(first_stop.flag().load(Ordering::Acquire));
+        assert!(!second_stop.flag().load(Ordering::Acquire));
 
         finish_active_session(&Arc::downgrade(&sessions.registry), &first_done);
         assert_eq!(sessions.status(), (Some(1), 1));
         assert!(sessions.display_busy(&[0; 32]));
         sessions.stop_clients(|owner| owner == [2]);
-        assert!(second_stop.load(Ordering::Acquire));
+        assert!(second_stop.flag().load(Ordering::Acquire));
     }
 
     #[test]
@@ -1332,7 +1351,7 @@ mod tests {
         Transport::new(
             &crate::media_udp::MediaUdp::default(),
             &crate::control_transport::ControlHost::default(),
-            address, address, None, encoder,
+            address, address, None, encoder, Weak::new(),
         )
             .unwrap()
     }
@@ -1524,7 +1543,7 @@ mod tests {
     fn negotiated_rtsp_session_reports_capabilities_and_recovers_from_a_rejected_offer() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let stop = AtomicBool::new(false);
+        let stop = SessionStop::default();
         let playing = AtomicBool::new(false);
         let key = [0x37; 16];
         let transport = test_transport(
@@ -1644,7 +1663,7 @@ mod tests {
                 let play = request(11, "PLAY", "/", "", "200");
                 assert!(play.starts_with("RTSP/1.0 200 OK\r\n"));
             });
-            stop.store(true, Ordering::Release);
+            stop.request();
             if let Err(failure) = result {
                 std::panic::resume_unwind(failure);
             }
@@ -1686,7 +1705,7 @@ mod tests {
     fn rtsp_rejects_unauthenticated_records_replays_and_premature_play() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let stop = AtomicBool::new(false);
+        let stop = SessionStop::default();
         let key = [0x41; 16];
         thread::scope(|scope| {
             scope.spawn(|| {
@@ -1725,7 +1744,7 @@ mod tests {
                 assert!(reply.starts_with("RTSP/1.0 200"));
                 assert!(reply.contains("\r\nCSeq: 5\r\n"));
             });
-            stop.store(true, Ordering::Release);
+            stop.request();
             if let Err(failure) = result {
                 std::panic::resume_unwind(failure);
             }
@@ -1756,7 +1775,7 @@ mod tests {
                 assert_eq!((received, source, byte[0]), (1, bound, tag));
             }
             let peer = listener.try_clone().unwrap();
-            let stop = AtomicBool::new(false);
+            let stop = SessionStop::default();
             let key = [0x79; 16];
             thread::scope(|scope| {
                 scope.spawn(|| {
@@ -1769,7 +1788,7 @@ mod tests {
                     assert!(exchange_to(address, port, &key, 2, "DESCRIBE")
                         .unwrap().starts_with("RTSP/1.0 200"));
                 });
-                stop.store(true, Ordering::Release);
+                stop.request();
                 if let Err(failure) = result {
                     std::panic::resume_unwind(failure);
                 }

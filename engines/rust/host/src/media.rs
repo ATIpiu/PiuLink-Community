@@ -1146,7 +1146,7 @@ pub fn stream(
     desktop: Option<&crate::session::DesktopLease>,
     live: Arc<LiveCapture>,
     changes: mpsc::Receiver<Change>,
-    stop: &AtomicBool,
+    termination: &crate::teardown_watchdog::SessionStop,
     diagnostics: &crate::diagnostics::Diagnostics,
     ping_timeout: Duration,
 ) -> Result<()> {
@@ -1164,6 +1164,9 @@ pub fn stream(
     let mut rates = rate_control::RateControl::default();
     let mut dest = None;
     let mut _video_qos = None;
+    // Arm before input, capture and audio destructors can block on their workers.
+    let _teardown = termination.on_teardown();
+    let stop = termination.flag();
     let session_started = Instant::now();
     let mut last = crate::session_timeout::Deadline::at(session_started, ping_timeout);
     let mut received_frame = Instant::now();

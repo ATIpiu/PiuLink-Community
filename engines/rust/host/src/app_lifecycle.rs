@@ -2,6 +2,7 @@ use crate::{
     app_catalog::{Application, LaunchPlan},
     app_process::Process,
     enrollment::Query,
+    teardown_watchdog::SessionStop,
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -20,10 +21,10 @@ pub struct ApplicationSession {
     pub owner: Vec<u8>,
     pub stop: AtomicBool,
     pub done: AtomicBool,
-    streams: Mutex<Vec<Weak<AtomicBool>>>,
+    streams: Mutex<Vec<Weak<SessionStop>>>,
 }
 impl ApplicationSession {
-    pub fn new(app_id: i32, owner: &[u8], stream: &Arc<AtomicBool>) -> Arc<Self> {
+    pub(crate) fn new(app_id: i32, owner: &[u8], stream: &Arc<SessionStop>) -> Arc<Self> {
         Arc::new(Self {
             id: app_id,
             owner: owner.into(),
@@ -32,7 +33,7 @@ impl ApplicationSession {
             streams: Mutex::new(vec![Arc::downgrade(stream)]),
         })
     }
-    pub fn attach(&self, stream: &Arc<AtomicBool>) -> Result<()> {
+    pub(crate) fn attach(&self, stream: &Arc<SessionStop>) -> Result<()> {
         let mut streams = self.streams.lock().unwrap();
         ensure!(
             !self.stop.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire),
@@ -47,7 +48,7 @@ impl ApplicationSession {
         self.stop.store(true, Ordering::Release);
         let mut streams = self.streams.lock().unwrap();
         for stream in streams.drain(..).filter_map(|stop| stop.upgrade()) {
-            stream.store(true, Ordering::Release);
+            stream.request();
         }
     }
     pub fn start(
@@ -92,9 +93,9 @@ mod tests {
 
     #[test]
     fn application_exit_stops_each_attached_stream_and_refuses_late_joins() {
-        let first = Arc::new(AtomicBool::new(false));
-        let second = Arc::new(AtomicBool::new(false));
-        let disconnected = Arc::new(AtomicBool::new(false));
+        let first = Arc::new(SessionStop::default());
+        let second = Arc::new(SessionStop::default());
+        let disconnected = Arc::new(SessionStop::default());
         let app = ApplicationSession::new(1, b"paired owner", &first);
         app.attach(&disconnected).unwrap();
         drop(disconnected);
@@ -102,9 +103,9 @@ mod tests {
 
         assert_eq!(app.streams.lock().unwrap().len(), 2);
         app.stop_streams();
-        assert!(first.load(Ordering::Acquire));
-        assert!(second.load(Ordering::Acquire));
-        assert!(app.attach(&Arc::new(AtomicBool::new(false))).is_err());
+        assert!(first.flag().load(Ordering::Acquire));
+        assert!(second.flag().load(Ordering::Acquire));
+        assert!(app.attach(&Arc::new(SessionStop::default())).is_err());
     }
 }
 

@@ -1,5 +1,5 @@
 use super::ControlSocket;
-use crate::listener::HostAddress;
+use crate::{listener::HostAddress, teardown_watchdog::SessionStop};
 use rusty_enet::{EventNoRef, Host, HostSettings, Packet, PeerID, PeerState};
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
@@ -91,7 +91,7 @@ impl IncomingQueue<Receiver<Incoming>> {
 }
 
 enum Command {
-    Register(u32, HostAddress, IncomingQueue<SyncSender<Incoming>>, Reply),
+    Register(u32, Route, Reply),
     Activate(u32, Reply),
     Send(u32, Vec<u8>, Reply),
     Flush(Reply),
@@ -165,6 +165,7 @@ impl ControlHost {
         address: SocketAddr,
         client: HostAddress,
         token: u32,
+        stop: Weak<SessionStop>,
     ) -> io::Result<Endpoint> {
         let mut ports = self.0.lock().unwrap();
         let port = match ports.get(&address).and_then(Weak::upgrade) {
@@ -172,7 +173,14 @@ impl ControlHost {
             None => Arc::new(Port::bind(address)?),
         };
         let (notify, events) = incoming_queue(256);
-        port.request(|reply| Command::Register(token, client, notify, reply))?;
+        let route = Route {
+            client,
+            accepting: false,
+            events: Some(notify),
+            connection: None,
+            stop,
+        };
+        port.request(|reply| Command::Register(token, route, reply))?;
         ports.insert(port.address, Arc::downgrade(&port));
         Ok(Endpoint {
             port: Some(port),
@@ -240,6 +248,23 @@ struct Route {
     accepting: bool,
     events: Option<IncomingQueue<SyncSender<Incoming>>>,
     connection: Option<(PeerID, SocketAddr)>,
+    stop: Weak<SessionStop>,
+}
+
+impl Route {
+    fn begin_teardown(&self) {
+        if let Some(stop) = self.stop.upgrade() {
+            stop.begin_teardown();
+        }
+    }
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        if self.connection.is_some() {
+            self.begin_teardown();
+        }
+    }
 }
 
 fn can_claim(client: HostAddress, address: SocketAddr, available: bool) -> bool {
@@ -256,6 +281,7 @@ impl Routes {
     fn detach(&mut self, host: &mut Host<ControlSocket<'_>>, peer: PeerID, terminate: bool) {
         if let Some(token) = self.by_peer.remove(&peer) {
             let route = self.by_token.get_mut(&token).unwrap();
+            route.begin_teardown();
             if let Some(events) = route.events.take() {
                 if terminate {
                     events.abort();
@@ -324,15 +350,10 @@ impl Routes {
 
     fn command(&mut self, host: &mut Host<ControlSocket<'_>>, command: Command) -> bool {
         match command {
-            Command::Register(token, client, events, reply) => {
+            Command::Register(token, route, reply) => {
                 let result = match self.by_token.entry(token) {
                     Entry::Vacant(entry) => {
-                        entry.insert(Route {
-                            client,
-                            accepting: false,
-                            events: Some(events),
-                            connection: None,
-                        });
+                        entry.insert(route);
                         Ok(())
                     }
                     Entry::Occupied(_) => Err(io::Error::new(
@@ -412,6 +433,7 @@ fn dispatch(host: &mut Host<ControlSocket<'_>>, work: Receiver<Command>) {
                 }
                 Ok(None) => break,
                 Err(error) => {
+                    drop(routes);
                     eprintln!("Shared ENet host failed: {error}");
                     return;
                 }
@@ -568,11 +590,14 @@ mod tests {
             let here: HostAddress = here.parse().unwrap();
             let foreign: HostAddress = foreign.parse().unwrap();
             let hub = ControlHost::default();
-            let a = hub.register(here.with_port(0), here, 111).unwrap();
+            let (watchdog, armed) = crate::teardown_watchdog::Watchdog::record_arms();
+            let first_stop = Arc::new(SessionStop::new(Some(&watchdog)));
+            let second_stop = Arc::new(SessionStop::new(Some(&watchdog)));
+            let a = hub.register(here.with_port(0), here, 111, Arc::downgrade(&first_stop)).unwrap();
             let address = a.local_addr();
-            let b = hub.register(address, here, 222).unwrap();
-            let deny = hub.register(address, foreign, 333).unwrap();
-            assert!(hub.register(address, here, 111).is_err());
+            let b = hub.register(address, here, 222, Arc::downgrade(&second_stop)).unwrap();
+            let deny = hub.register(address, foreign, 333, Weak::new()).unwrap();
+            assert!(hub.register(address, here, 111, Weak::new()).is_err());
             assert_eq!(
                 a.send(Vec::new()).unwrap_err().kind(),
                 ErrorKind::NotConnected
@@ -581,6 +606,8 @@ mod tests {
             let mut early = client(address, 111);
             until(|| pump(&mut early, |_| panic!("control before RTSP PLAY")));
             assert!(a.poll().is_none());
+            first_stop.start_media();
+            second_stop.start_media();
             a.activate().unwrap();
             b.activate().unwrap();
             deny.activate().unwrap();
@@ -638,6 +665,12 @@ mod tests {
             first.peer_mut(PeerID(0)).disconnect(0);
             until(|| {
                 pump(&mut first, |_| ());
+                armed()
+            });
+            assert!(first_stop.armed());
+            assert!(!second_stop.armed());
+            until(|| {
+                pump(&mut first, |_| ());
                 matches!(a.poll(), Some(Incoming::Disconnected))
             });
             assert_eq!(
@@ -645,6 +678,7 @@ mod tests {
                 ErrorKind::NotConnected
             );
             drop(a);
+            first_stop.finish();
             b.send(encrypted(&key_b, true, 0, b"surviving peer"))
                 .unwrap();
             b.flush();
@@ -669,7 +703,7 @@ mod tests {
             });
             drop(b);
             drop(deny);
-            let _fresh = hub.register(address, here, 111).unwrap();
+            let _fresh = hub.register(address, here, 111, Weak::new()).unwrap();
         }
     }
 }

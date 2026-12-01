@@ -86,6 +86,7 @@ mod recovery;
 mod rtsp_record;
 mod session;
 mod session_timeout;
+mod teardown_watchdog;
 mod stream_mouse_keys;
 mod stream_platform;
 mod paired_clients;
@@ -316,7 +317,7 @@ impl Host {
                 owner.context("unpaired cancel")?, Duration::from_secs(4),
             ) {
                 session::CancelOutcome::Finished => (200, "<cancel>1</cancel>".into()),
-                session::CancelOutcome::StillStopping => (503, "<cancel>0</cancel>".into()),
+                session::CancelOutcome::StillStopping => (503, "<cancel>0</cancel><cancelpending>1</cancelpending>".into()),
                 session::CancelOutcome::NotOwner => (403, String::new()),
             },
             _ => (404, String::new()),
@@ -423,17 +424,6 @@ fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()
     Ok(())
 }
 
-fn open_service_stop(id: uuid::Uuid) -> io::Result<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
-    let name: Vec<_> = format!("Global\\PiuLinkRustStop-{id}").encode_utf16().chain(Some(0)).collect();
-    let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
-    if handle.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-}
-
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     if args.len() == 2 && args[1] == "--recover-audio" {
@@ -463,7 +453,7 @@ fn main() -> Result<()> {
     }
     let stop_event = match &args[1..] {
         [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
-            Some(open_service_stop(uuid::Uuid::parse_str(id)?)?)
+            Some(teardown_watchdog::open_service_stop(uuid::Uuid::parse_str(id)?)?)
         }
         _ => None,
     };
@@ -546,6 +536,9 @@ fn main() -> Result<()> {
         catalog.input,
         diagnostics_history::open(&profile),
     )?;
+    if stop_event.as_ref().is_some_and(|stop| stop.system_owned) {
+        sessions.enable_teardown_watchdog()?;
+    }
     sessions.recover_display_on_start();
     if installed {
         sessions.configure_nvidia(catalog.nvidia_high_power, catalog.nvidia_global_dxgi);
@@ -635,7 +628,7 @@ fn main() -> Result<()> {
         // drains all media and application workers before ending the process.
         let managed = host.clone();
         thread::Builder::new().name("piulink-service-stop".into()).spawn(move || {
-            if unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+            if unsafe { WaitForSingleObject(event.event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
                 std::process::exit(1);
             }
             managed.shutdown();
