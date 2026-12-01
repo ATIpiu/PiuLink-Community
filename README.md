@@ -1,16 +1,16 @@
 # PiuLink
 
-PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑，远程使用桌面和应用，也可以用手柄玩游戏。主机端基于 Sunshine，客户端兼容 Moonlight。分辨率、画面比例和帧率取决于显示器、编解码硬件和网络条件。
+PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑，远程使用桌面和应用，也可以用手柄玩游戏。串流兼容 Moonlight 客户端。分辨率、画面比例和帧率取决于显示器、编解码硬件和网络条件。
 
 [![播放 PiuLink 产品短片《让你的电脑，随时回到身边》，时长 1 分 03 秒](sites/downloads/static/media/film-banner.jpg)](https://blog.atipiu.org/piulink/#film)
 
 [观看短片（1:03）](https://blog.atipiu.org/piulink/#film) · [前往官网下载](https://blog.atipiu.org/piulink/#downloads)
 
-## Windows 开发分支
+## Rust 开发主线
 
-Windows 整合版在 `main` 上使用基于 Sunshine 的串流引擎，并保留已集成的 Rust 组件。独立 Windows Rust 主机在 [codex/windows-rust-standalone](https://github.com/ATIpiu/PiuLink-Community/tree/codex/windows-rust-standalone) 分支继续开发。
+本仓库的 `main` 已集成 Windows Rust Host、Windows Client 和 Android 的 Rust 串流代码。三端的构建入口和分支协作方式见[贡献说明](CONTRIBUTING.md)。
 
-[本次大版本说明](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) · [Rust 串流核心](engines/rust/) · [贡献说明](CONTRIBUTING.md) · [旧主线存档](https://github.com/ATIpiu/PiuLink-Community/tree/history/pre-rust-main-20261127)
+[Rust 串流核心](engines/rust/) · [旧主线存档](https://github.com/ATIpiu/PiuLink-Community/tree/history/pre-rust-main-20261127)
 
 ## 下载与连接
 

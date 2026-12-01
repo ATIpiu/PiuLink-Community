@@ -88,11 +88,11 @@ Windows 原生客户端通过了新 PIN 配对，错误 PIN 未产生配对记�
 Rust 通过 Windows 枚举已连接的活动显示器，并保留旧引擎的显示设备 UUID。实测两块物理屏的 UUID、桌面位置、主屏标志、分辨率和刷新率均匹配。使用准备阶段选定的 UUID 启动会话，Rust 在采集前重新查找 DXGI 输出。两次独立跨机开发测试分别选择副屏和主屏，确认对应的源色块在接收端完成四次黑白变化。当前支持默认采集显卡上的已连接输出，尚未验收虚拟屏上线、流内换屏和断线恢复。
 
 `Stage-WindowsDevelopmentHost.ps1` 在新的本地目录组装 Rust Host、强制授权标记、FFmpeg、Opus 及同目录依赖。开发包默认从自身的 `codecs` 目录启动 FFmpeg。可以在仅含 System32 的 PATH 下编码。安装版 Windows 接收端与另一台局域网电脑均已对独立目录的音视频版本完成实播。最新选屏开发包的管理读回已通过。在本机针对新可执行文件出现 Windows 安全对话框后，屏幕标记被遮挡，新目录的跨机复测也未连通。该次未计作整包通过。生产套件仍需完成服务、安装升级、重启和卸载验收。
-### Windows 套件开发安装
+### Windows 套件构建
 
-集成分支的常规 Windows 构建仍由 main 的 Sunshine 打包路径提供。Rust 候选包通过 `PiuLinkRustEngineDirectory` 显式选择，并沿用 Host UI 的授权、配对撤销和显示准备流程。两个引擎需要各自的服务和配对状态目录，打包时只能指定其中一个。
+本目录由 Community `main` 维护。从 0.2.226 起，Windows 整合版使用独立 Rust Host。Host MSI 通过 `PiuLinkRustEngineDirectory` 选择 Rust 运行时，并沿用 Host UI 的授权、配对撤销和显示准备流程。正式套件的编码组件和组装入口见[Windows 整合版](../../../apps/windows-suite/README.md)。
 
-Rust 管理端目前覆盖状态、显示清单、应用列表和关闭、配对列表和撤销、设备授权与显示准备。完整配置写入、重启管理和其他 Sunshine 专用操作仍需要单独实现与验收，不能用此候选包替代正式部署。
+管理端及 Sunshine 历史功能的逐项验证记录见[兼容性核验](audit/README.md)。
 
 在原 Host 所属的 Windows 用户下运行 `Import-WindowsHostProfile.ps1`，把已配对身份迁入该用户的本地配置目录。脚本复制原 Host 证书、私钥和配对数据库，在写入凭据前设置私有 ACL。升级已迁移的套件时沿用该目录。
 
