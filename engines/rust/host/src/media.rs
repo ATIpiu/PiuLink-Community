@@ -459,6 +459,21 @@ impl Refresh {
         });
     }
 
+    fn on_missing_frame(
+        &mut self,
+        mode: Mode,
+        active: &Capture,
+        output: Option<&str>,
+        elapsed: Duration,
+        error: mpsc::TryRecvError,
+    ) -> Result<()> {
+        ensure!(elapsed < Duration::from_secs(10), "desktop capture timed out");
+        if error == mpsc::TryRecvError::Disconnected || elapsed >= Duration::from_secs(3) {
+            self.recover(mode, active, output);
+        }
+        Ok(())
+    }
+
     fn request_source(
         &mut self,
         mode: Mode,
@@ -788,19 +803,9 @@ pub fn stream(
                     received_frame = Instant::now();
                     continue;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("capture/encoder stopped"),
-                Err(mpsc::TryRecvError::Empty) => {
-                    // WGC may emit nothing on a completely stationary desktop.
-                    // Recover on the same display with a capture source that
-                    // produces frames even when there is no damage notification.
-                    if received_frame.elapsed() >= Duration::from_secs(3) {
-                        refresh.recover(mode, capture, output);
-                    }
-                    ensure!(
-                        received_frame.elapsed() < Duration::from_secs(10),
-                        "desktop capture timed out"
-                    );
-                }
+                Err(error) => refresh.on_missing_frame(
+                    mode, capture, output, received_frame.elapsed(), error,
+                )?,
             }
         }
         sender
@@ -862,6 +867,31 @@ mod tests {
         for _ in 0..3 {
             assert!(!capture.frames.recv_timeout(Duration::from_secs(2)).unwrap().key);
         }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and the bundled FFmpeg"]
+    fn exited_encoder_recovers_without_waiting_for_the_stall_threshold() {
+        let mode = Mode::from_sdp(&SDP, None, None).unwrap();
+        let mut capture = Capture::start(mode, None).unwrap();
+        let old_pid = capture.child.id();
+        capture.child.kill().unwrap();
+        capture.child.wait().unwrap();
+        let mut refresh = Refresh::default();
+        let started = Instant::now();
+        while capture.child.id() == old_pid && started.elapsed() < Duration::from_secs(3) {
+            if let Err(error) = capture.frames.try_recv() {
+                refresh.on_missing_frame(mode, &capture, None, started.elapsed(), error).unwrap();
+            }
+            refresh.poll(&mut capture);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_ne!(capture.child.id(), old_pid);
+        assert!(capture.first.take().unwrap().key);
+        assert!(capture.frames.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(refresh.on_missing_frame(
+            mode, &capture, None, Duration::from_secs(10), mpsc::TryRecvError::Disconnected,
+        ).is_err());
     }
 
     #[test]
