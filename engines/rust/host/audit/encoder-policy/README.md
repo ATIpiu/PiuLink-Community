@@ -20,6 +20,18 @@ python audit/encoder-policy/verify.py --source $patchedSunshine --cxx $gpp --rus
 
 验证程序从 `video.cpp` 提取 Windows 后端顺序、原选择分支及 HEVC/AV1 模式计算，给两端输入相同的驱动探测结果。672 个用例全部一致，覆盖显式指定、格式约束、无可用后端与回退。该回放验证选择逻辑。逐驱动初始化、每个后端的全部配置项及实际采集条件需要实机验证。
 
+## AMD AMF 与 Intel Quick Sync 的能力限制
+
+Windows Host 在实际编码探测前应用原 Sunshine 的编码器限制。Quick Sync 的 H.264 和 AV1 不通告 4:4:4，HEVC 保留驱动探测。AMD AMF 低于 1.4.30.0 时跳过 AV1，低于 1.4.23.0 时跳过 10 位 HDR。Host 只从 Windows 系统目录加载 AMF 驱动库。遇到库缺失、导出缺失或版本查询失败时，由实际编码探测决定。
+
+当前 FFmpeg 路径可把 CPU 回读的画面送到另一块显卡上的编码器。此检查针对编码后端，不限制采集显卡厂商。原版 QSV 和 AMF 的 D3D11 硬件帧及 Intel 派生硬件上下文仍待迁移。真实 AMD、Intel 串流仍待验证。
+
+```powershell
+python audit/encoder-policy/verify-hardware-profiles.py --source $patchedSunshine --cxx $gpp --rustc $rustc --rust-anything $rustAnythingExe --output $outputDir
+```
+
+RustAnything 5.0.2 将固定版 Sunshine 的 Windows `display_vram_t::is_codec_supported` 与生产 Rust 能力判断对照，192/192 项一致。用例提供合成的适配器和驱动返回值，覆盖三种编码、位深和色度组合、两个版本边界及三种查询失败。
+
 ## Windows 本机验证
 
 - 在独立回环 Host 上验证八种配置。RTX 5090 D 自动选 NVENC。显式软件通告 H.264、HEVC SDR/HDR 和 4:4:4。禁用 HEVC 后通告移除该格式。Media Foundation 探测成功并通告 H.264、HEVC 和 AV1 的 8 位模式。当前编解码库缺少 AMD AMF 与 Intel Quick Sync，显式指定这两个后端时回退至 NVENC。

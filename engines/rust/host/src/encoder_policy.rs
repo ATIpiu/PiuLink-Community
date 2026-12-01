@@ -1,6 +1,13 @@
 use crate::codec_support::CodecSupport;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    Avc,
+    Hevc,
+    Av1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Nvenc,
     QuickSync,
@@ -26,6 +33,27 @@ impl Backend {
             Self::MediaFoundation => "mediafoundation",
             Self::Software => "software",
         }
+    }
+}
+
+const fn amf_version(release: u16) -> u64 {
+    (1 << 48) | (4 << 32) | ((release as u64) << 16)
+}
+
+pub(crate) fn windows_hardware_profile_allowed(
+    backend: Backend,
+    codec: Codec,
+    main10: bool,
+    chroma444: bool,
+    amf_runtime_version: Option<u64>,
+) -> bool {
+    match (backend, amf_runtime_version) {
+        (Backend::QuickSync, _) => !chroma444 || codec == Codec::Hevc,
+        (Backend::AmdVce, Some(version)) => {
+            (codec != Codec::Av1 || version >= amf_version(30))
+                && (!main10 || version >= amf_version(23))
+        }
+        _ => true,
     }
 }
 
@@ -97,4 +125,43 @@ pub fn select(
             invalidate: caps.invalidate,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_hardware_profile_limits_match_known_driver_versions() {
+        let allowed = |backend, codec, main10, chroma444, version| {
+            windows_hardware_profile_allowed(backend, codec, main10, chroma444, version)
+        };
+        for codec in [Codec::Avc, Codec::Hevc, Codec::Av1] {
+            for main10 in [false, true] {
+                assert!(allowed(Backend::QuickSync, codec, main10, false, None));
+                assert_eq!(
+                    allowed(Backend::QuickSync, codec, main10, true, None),
+                    codec == Codec::Hevc
+                );
+                // An unavailable runtime query leaves the real encoder probe in control.
+                assert!(allowed(Backend::AmdVce, codec, main10, false, None));
+            }
+        }
+        for version in [amf_version(30) - 1, amf_version(30)] {
+            for main10 in [false, true] {
+                assert_eq!(
+                    allowed(Backend::AmdVce, Codec::Av1, main10, false, Some(version)),
+                    version == amf_version(30)
+                );
+            }
+        }
+        for version in [amf_version(23) - 1, amf_version(23)] {
+            assert!(allowed(Backend::AmdVce, Codec::Hevc, false, false, Some(version)));
+            assert_eq!(
+                allowed(Backend::AmdVce, Codec::Hevc, true, false, Some(version)),
+                version == amf_version(23)
+            );
+            assert!(allowed(Backend::Nvenc, Codec::Hevc, true, true, Some(version)));
+        }
+    }
 }

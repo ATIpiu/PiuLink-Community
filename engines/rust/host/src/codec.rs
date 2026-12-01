@@ -9,14 +9,16 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::{
+    core::{s, w},
+    Win32::{
+        Foundation::FreeLibrary,
+        Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    },
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Codec {
-    Avc,
-    Hevc,
-    Av1,
-}
+pub use encoder_policy::Codec;
 
 impl Codec {
     pub fn format(self) -> &'static str {
@@ -277,6 +279,7 @@ pub(crate) fn configure_nvenc_worker(command: &mut Command, options: crate::engi
 }
 
 fn probe_backend(backend: Backend, options: EncoderOptions) -> Probe {
+    let amf_version = if backend == Backend::AmdVce { amf_runtime_version() } else { None };
     let native = |args: &[&str]| {
         backend == Backend::Nvenc
             && crate::media::encoder_path().is_ok_and(|path| {
@@ -286,6 +289,11 @@ fn probe_backend(backend: Backend, options: EncoderOptions) -> Probe {
             })
     };
     let check = |codec: Codec, main10, chroma444| {
+        // FFmpeg can encode CPU-backed frames on a different GPU than the capture
+        // adapter. Apply the encoder's restrictions without binding it to that adapter.
+        if !encoder_policy::windows_hardware_profile_allowed(backend, codec, main10, chroma444, amf_version) {
+            return false;
+        }
         let id = &codec.index().to_string();
         let supported = if chroma444 {
             native(&["--probe-444", id, if main10 { "10" } else { "8" }])
@@ -325,6 +333,26 @@ fn probe_backend(backend: Backend, options: EncoderOptions) -> Probe {
         }
     }
     probe
+}
+
+fn amf_runtime_version() -> Option<u64> {
+    #[cfg(target_pointer_width = "64")]
+    let runtime_name = w!("amfrt64.dll");
+    #[cfg(target_pointer_width = "32")]
+    let runtime_name = w!("amfrt32.dll");
+
+    // Factory.h defines AMFQueryVersion_Fn as a C calling convention function
+    // returning AMF_RESULT, with an amf_uint64 output pointer.
+    unsafe {
+        let library = LoadLibraryExW(runtime_name, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let version = GetProcAddress(library, s!("AMFQueryVersion")).and_then(|symbol| {
+            let query = std::mem::transmute::<_, unsafe extern "C" fn(*mut u64) -> i32>(symbol);
+            let mut version = 0;
+            (query(&mut version) == 0).then_some(version)
+        });
+        let _ = FreeLibrary(library);
+        version
+    }
 }
 
 fn probe_ffmpeg(backend: Backend, codec: Codec, main10: bool, chroma444: bool, options: EncoderOptions) -> bool {
