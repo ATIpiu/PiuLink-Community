@@ -43,8 +43,57 @@ disappeared in 95 ms, the Host reported idle at 312 ms and the client
 process exited at 506 ms. The QA workspace contains
 `work/windows-sandbox-qa/0.2.185.68/results/qt-opus-ten-ms-0d5c5514-53419-verified.json`,
 its guest report and decoded PCM. The normal Windows Qt offer selects 5
-or 10 ms. Coverage for 20, 40 and 60 ms currently comes from codec and
-sender tests. Paired live playback at those durations remains open.
+or 10 ms.
+
+## Paired Windows playback at 20, 40 and 60 ms
+
+Three real Windows Sandbox sessions reused that previous guest pairing over
+loopback with the release Rust Host built at `298d3c8`. A SHA-256 comparison
+matched the installed Qt receiver to its retained qmake release build.
+The diagnostic receiver links those release objects and libraries with one
+substitute SDP translation unit. It starts from the normal 4 Mbps video
+offer, changes the 10 ms SDP attribute to an explicitly requested long
+duration, and records that same value in the normal receiver state.
+The release client continues to select 5 or 10 ms automatically.
+
+The staged Qt `AudioStream.c` accepts datagrams up to 1,400 bytes and passes
+`48 * AudioPacketDuration` sample frames per channel to the renderer.
+The RTP queue passes the duration to its normal Rust reordering code.
+The Qt Opus decoder provides that buffer capacity to
+`opus_multistream_decode_float` and submits the returned number of samples.
+SDL allocates a packet-sized buffer using the channel count and sample type.
+Those receive, decrypt, reorder, decode and render objects come directly
+from the matching release build.
+
+At 48 kHz stereo and 96 kbps the Host logged the requested duration and
+encrypted RTP in each session. The previously paired receiver reported
+first audio, displayed the desktop, and wrote its decoded samples through
+SDL's disk driver. The test played independent 419 Hz left and 529 Hz right
+markers through the Windows render endpoint.
+
+| Packet ms | Frames per channel | Left / right matching 100 ms windows | Renderer FPS | Close to Host idle ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 20 | 960 | 8 / 8 | 32.901 | 411 |
+| 40 | 1,920 | 8 / 8 | 32.803 | 596 |
+| 60 | 2,880 | 9 / 7 | 33.531 | 683 |
+
+All three clients exited with code zero. Each timing is one sample. The
+receipt covers decoded stereo in the sandbox. The physical speaker output,
+long-duration 5.1/7.1 playback and performance on a remote network remain
+unmeasured by this run. The guest's WASAPI capture reported discontinuities
+in all three sessions and zero capture-buffer overflows.
+
+`long-duration-sandbox.json` records the hashes, marker counts and timings.
+To rebuild the diagnostic receiver, open an x64 MSVC developer shell and run
+`python build_long_duration_receiver.py QMAKE_RELEASE SCRATCH --installed-sha256 HASH`.
+Use the retained release objects whose original executable matches the guest.
+The guest fixture delta is `long-duration-sandbox.patch`; its parent fixture is
+`work/windows-sandbox-qa/0.2.185.68/input/route-restart-proof/Test-KnownAudioClient.ps1`.
+The runnable copies in the QA workspace are under `input/long-opus-proof`.
+Use `-Port 53419 -Capture wgc -VideoDecoder hardware -DisconnectOnly -StreamBitrateKbps 4000`
+with `-DiagnosticDuration` set to each duration and a unique `-ResultTag`.
+To recheck the three retained receipts and PCM files, run
+`python verify_long_duration_capture.py PATH/TO/results long-opus-1a9cbfe9`.
 
 ## Two paired viewers during an encoder failure
 
