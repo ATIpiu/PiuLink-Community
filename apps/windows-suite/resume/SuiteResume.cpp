@@ -126,7 +126,8 @@ void RemoveOwnedStartup() {
     DWORD bytes = sizeof(command);
     if (RegGetValueW(key, nullptr, L"PiuLink Host", RRF_RT_REG_SZ, nullptr, command, &bytes) == ERROR_SUCCESS) {
         const auto quoted = L"\"" + roles[0].path + L"\"";
-        if (!_wcsicmp(command, quoted.c_str()) || !_wcsicmp(command, (quoted + L" --silent").c_str()))
+        if (!_wcsicmp(command, quoted.c_str()) || !_wcsicmp(command, (quoted + L" --silent").c_str()) ||
+            !_wcsicmp(command, (quoted + L" --sign-in").c_str()))
             RegDeleteValueW(key, L"PiuLink Host");
     }
     RegCloseKey(key);

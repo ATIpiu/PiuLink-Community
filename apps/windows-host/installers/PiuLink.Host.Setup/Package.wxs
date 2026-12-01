@@ -24,6 +24,12 @@
                       Name="InstallLocation" Type="raw" Bitness="always64" />
     </Property>
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
+    <?if $(var.RustEngine) = 1 ?>
+    <Property Id="PIULINK_HOST_TRAY_STARTUP_DEFAULT" Secure="yes">
+      <RegistrySearch Id="ExistingTrayStartupDefault" Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host"
+                      Name="TrayStartupDefault" Type="raw" Bitness="always64" />
+    </Property>
+    <?endif?>
     <?if $(var.PublicPreview) = 1 ?>
     <Property Id="PIULINK_REGISTER_SHARE" Secure="yes" />
     <?endif?>
@@ -82,6 +88,14 @@
             <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host" Name="InstallLocation"
                            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
           </Component>
+          <?if $(var.RustEngine) = 1 ?>
+          <!-- An absent HKCU Run entry was the old opt-out. Default on only for fresh installations. -->
+          <Component Id="HostTrayStartupDefault" Guid="2E13CE10-D5E5-4938-A463-A4C65A54BB4D"
+                     Condition="(NOT Installed AND NOT WIX_UPGRADE_DETECTED) OR PIULINK_HOST_TRAY_STARTUP_DEFAULT">
+            <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host" Name="TrayStartupDefault"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+          <?endif?>
           <Files Include="$(var.PublishDir)\**">
             <Exclude Files="$(var.PublishDir)\**\*.pdb" />
             <?if $(var.EmbeddedEngine) = 1 ?>

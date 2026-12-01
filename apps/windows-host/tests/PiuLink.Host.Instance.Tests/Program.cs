@@ -75,4 +75,14 @@ using (var crashed = Start("--hold", name))
     finally { if (!crashed.HasExited) crashed.Kill(entireProcessTree: true); }
 }
 Console.WriteLine("PASS crash permits a new primary");
+
+Require(StartupService.ResolveEnabled(null, false, true, null), "Fresh installation did not default to starting at sign-in");
+Require(!StartupService.ResolveEnabled(null, false, false, null), "Legacy per-user opt-out was lost");
+Require(StartupService.ResolveEnabled(null, true, false, null), "Legacy Run opt-in was lost");
+Require(!StartupService.ResolveEnabled(0, true, true, null), "Explicit opt-out did not override installation and Run state");
+Require(StartupService.ResolveEnabled(1, false, false, null), "Explicit opt-in needed a Run entry");
+Require(!StartupService.ResolveEnabled(1, true, true, [3, 0, 0, 0]), "Windows Startup Apps opt-out was ignored");
+Require(!StartupService.ResolveEnabled(null, true, true, [7, 0, 0, 0]), "Alternate Windows Startup Apps opt-out was ignored");
+Require(StartupService.ResolveEnabled(null, true, false, [2, 0, 0, 0]), "Windows Startup Apps opt-in was ignored");
+Console.WriteLine("PASS sign-in defaults and opt-outs");
 return 0;

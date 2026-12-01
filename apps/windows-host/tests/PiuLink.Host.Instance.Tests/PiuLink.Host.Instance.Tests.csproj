@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/PiuLink.Host/Services/SingleInstanceService.cs" Link="SingleInstanceService.cs" />
+    <Compile Include="../../src/PiuLink.Host/Services/StartupService.cs" Link="StartupService.cs" />
   </ItemGroup>
 </Project>
