@@ -244,7 +244,7 @@ src/input.cpp,460,506,client_to_touchport,unreviewed
 src/input.cpp,515,526,multiply_polar_by_cartesian_scalar,unreviewed
 src/input.cpp,528,539,scale_client_contact_area,unreviewed
 src/input.cpp,541,589,passthrough,absolute mouse gate replayed; geometry recorded at audit/absolute-pointer (audit/input-policy)
-src/input.cpp,591,650,passthrough,mouse button gate replayed and Windows delivery checked; timing branches open (audit/input-policy)
+src/input.cpp,591,650,passthrough,absolute-pointer release timing replayed and encrypted Windows Sandbox delivery checked (audit/input-policy)
 src/input.cpp,652,659,map_keycode,unreviewed
 src/input.cpp,664,694,update_shortcutFlags,unreviewed
 src/input.cpp,696,711,is_modifier,unreviewed

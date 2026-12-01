@@ -19,7 +19,7 @@ unsafe extern "system" fn messages(window: HWND, event: u32, w: WPARAM, l: LPARA
     let value = match event {
         WM_KEYDOWN | WM_KEYUP if matches!(w.0, 0x10 | 0x86 | 0x87) => w.0 as i16, // Shift, F23, F24
         WM_CHAR => w.0 as i16,
-        WM_LBUTTONDOWN | WM_LBUTTONUP => 0,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => 0,
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => (w.0 >> 16) as i16,
         _ => return unsafe { DefWindowProcW(window, event, w, l) },
     };
@@ -147,6 +147,7 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
     };
     let unicode = packet(0x17, "☃".as_bytes(), 11);
     let click = |release| packet(if release { 9 } else { 8 }, &[1], 9);
+    let relative = packet(7, &[0, 0, 0, 0], 12);
     let wheel = |magic, delta: i16| {
         packet(
             magic,
@@ -238,6 +239,7 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
     assert!(collect().is_empty());
 
     let mut batched = SessionInput::new(Settings::read(""));
+    send(&mut batched, &relative);
     queue(&mut batched, &wheel(VERTICAL_WHEEL, 30));
     queue(&mut batched, &wheel(VERTICAL_WHEEL, 45));
     queue(&mut batched, &click(false));
@@ -251,6 +253,7 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
     );
 
     let mut interrupted = SessionInput::new(Settings::read("key_repeat_delay=30"));
+    send(&mut interrupted, &relative);
     send(&mut interrupted, &keyboard(false));
     send(&mut interrupted, &click(false));
     assert_eq!(collect(), [(WM_KEYDOWN, 0x87), (WM_LBUTTONDOWN, 0)]);
@@ -271,5 +274,18 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
         collect(),
         [(WM_KEYUP, 0x87), (WM_LBUTTONUP, 0), (WM_LBUTTONDOWN, 0), (WM_LBUTTONUP, 0)],
         "the same encrypted session must release held input before accepting a fresh tap"
+    );
+
+    let mut absolute = SessionInput::new(Settings::read(""));
+    queue(&mut absolute, &click(false));
+    queue(&mut absolute, &click(true));
+    queue(&mut absolute, &packet(8, &[3], 9));
+    absolute.flush_input().unwrap();
+    thread::sleep(Duration::from_millis(15));
+    absolute.poll_mouse().unwrap();
+    assert_eq!(
+        collect(),
+        [(WM_LBUTTONDOWN, 0), (WM_RBUTTONDOWN, 0), (WM_RBUTTONUP, 0), (WM_LBUTTONUP, 0)],
+        "a client long press must complete its right-click before releasing the left mouse button"
     );
 }

@@ -1250,6 +1250,7 @@ pub fn stream(
             }
         }
         input.poll_keyboard()?;
+        input.poll_mouse()?;
         input.poll_pointers();
         if connected && first_sent {
             while let Some(feedback) = input.gamepads.feedback() {

@@ -10,6 +10,8 @@ mod key_state;
 mod key_scan;
 #[path = "input_policy.rs"]
 mod policy;
+#[path = "input_mouse_buttons.rs"]
+mod mouse_buttons;
 use policy::{HORIZONTAL_WHEEL, VERTICAL_WHEEL};
 
 #[derive(Default)]
@@ -43,9 +45,10 @@ pub struct SessionInput {
     keys: key_state::Keyboard,
     display_shortcut: Option<usize>,
     cursor_toggled: bool,
-    buttons: BTreeSet<u8>,
+    buttons: mouse_buttons::MouseButtons,
     target: Option<PointerTarget>,
     absolute: Option<([i32; 2], [i32; 2])>,
+    relative_pointer: bool,
     pointers: Option<native_pointer::Pointers>,
     needs_recovery: bool,
     last_rejection: Option<Instant>,
@@ -201,6 +204,9 @@ fn button(code: u8, up: bool) -> Option<INPUT> {
     };
     Some(mouse(if up { release } else { down }, 0, 0, data))
 }
+fn send_button(code: u8, released: bool) -> Result<()> {
+    button(code, released).map_or(Ok(()), send)
+}
 #[derive(Debug)]
 struct InputRejected;
 
@@ -340,6 +346,10 @@ impl SessionInput {
         let result = self.keys.poll(Instant::now(), send_keyboard);
         self.input_result(result).map(|_| ())
     }
+    pub fn poll_mouse(&mut self) -> Result<bool> {
+        let result = self.buttons.poll(Instant::now(), send_button);
+        self.input_result(result)
+    }
     pub fn select_target(&mut self, target: PointerTarget) -> Result<()> {
         if self.target.as_ref() != Some(&target) {
             if let Some(pointers) = &mut self.pointers {
@@ -416,19 +426,16 @@ impl SessionInput {
             }
             self.needs_recovery = false;
         }
+        if !self.poll_mouse()? {
+            return Ok(false);
+        }
         let result = self.input(body);
         self.input_result(result)
     }
 
     fn release_held_input(&mut self) -> Result<()> {
         self.keys.release_held(send_keyboard)?;
-        while let Some(&code) = self.buttons.first() {
-            if let Some(event) = button(code, true) {
-                send(event)?;
-            }
-            self.buttons.pop_first();
-        }
-        Ok(())
+        self.buttons.release_all(send_button)
     }
 
     fn input_result(&mut self, result: Result<()>) -> Result<bool> {
@@ -437,6 +444,7 @@ impl SessionInput {
             Err(error) if error.is::<InputRejected>() => {
                 if !self.needs_recovery {
                     self.keys.cancel_repeat();
+                    self.buttons.cancel_pending();
                     self.absolute = None;
                     self.policy.clear_wheel_remainders();
                     if let Some(pointers) = &mut self.pointers {
@@ -483,6 +491,8 @@ impl SessionInput {
             }
             7 => {
                 self.absolute = None;
+                self.relative_pointer = true;
+                self.buttons.relative_motion();
                 send(mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0))?;
             }
             5 => {
@@ -492,22 +502,14 @@ impl SessionInput {
                     if extent.iter().all(|&v| v > 0) {
                         target.send_absolute(point, extent)?;
                         self.absolute = Some((point, extent));
+                        self.relative_pointer = false;
                     }
                 }
             }
             8 | 9 => {
                 let code = body[8];
-                let up = magic == 9;
-                if up && !self.buttons.contains(&code) {
-                    return Ok(());
-                }
-                if let Some(event) = button(code, up) {
-                    send(event)?;
-                    if up {
-                        self.buttons.remove(&code);
-                    } else {
-                        self.buttons.insert(code);
-                    }
+                if (1..=5).contains(&code) {
+                    self.buttons.update(code, magic == 9, !self.relative_pointer, Instant::now(), send_button)?;
                 }
             }
             VERTICAL_WHEEL | HORIZONTAL_WHEEL => {
@@ -540,10 +542,8 @@ impl Drop for SessionInput {
         for stroke in self.keys.releases() {
             let _ = send_keyboard(stroke);
         }
-        for &b in &self.buttons {
-            if let Some(event) = button(b, true) {
-                let _ = send(event);
-            }
+        for b in self.buttons.held() {
+            let _ = send_button(b, true);
         }
     }
 }
