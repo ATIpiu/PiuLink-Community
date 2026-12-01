@@ -6,9 +6,11 @@
 <style>
 [hidden]{display:none!important}.session-body{display:flex;flex:1;min-height:0}.chat{width:min(320px,34vw);display:flex;flex-direction:column;background:#1b1c1e;padding:12px;gap:8px}.chat ol{flex:1;overflow:auto;margin:0;padding:0;list-style:none}.chat li{padding:6px 0;overflow-wrap:anywhere;white-space:pre-wrap}.chat form{display:flex;gap:6px}.chat input{flex:1;min-width:0;width:auto}.chat button{padding-inline:8px}canvas[data-view]{cursor:default;touch-action:auto}#modeStatus{color:#ead2ab}
 @media(max-width:660px){.session-body{flex-direction:column}.chat{width:100%;min-height:126px;max-height:32dvh}.stage{min-height:100px}}
+#status{border:1px solid #514534;border-radius:10px;background:#211d18;padding:10px 14px;margin-top:16px;overflow-wrap:anywhere}
+#status:empty{display:none}
 </style></head><body>
 <main id="lobby"><header>PiuLink</header><h1 id="lobbyTitle">连接远程桌面</h1><p id="lobbyDetail">请求连接后，在被控电脑上核对同一个确认码。对方允许后，你可以查看桌面并使用键盘和鼠标。</p>
-<button class="primary" id="connect" type="button">请求连接</button> <output id="code"></output><p id="status" role="status"></p></main>
+<button class="primary" id="connect" type="button">请求连接</button> <button id="cancelConnect" type="button" hidden>取消连接</button> <output id="code"></output><p id="status" role="status"></p></main>
 <section id="session" hidden><nav><strong id="sessionTitle">PiuLink · 直连桌面</strong><span id="modeStatus" role="status" hidden></span><button id="voice" type="button" hidden>加入通话</button><button id="requestControl" type="button" hidden>申请控制</button><form id="textForm"><input aria-label="输入到主机" id="text" maxlength="256" placeholder="中文或手机输入"><button>输入到主机</button></form><button id="disconnect">断开</button></nav>
 <div class="session-body"><div class="stage"><canvas id="screen" tabindex="0" aria-label="远程桌面，点击后使用键盘和鼠标"></canvas></div>
 <aside class="chat" id="chat" aria-label="演示聊天" hidden><ol id="messages" aria-live="polite"></ol><form id="chatForm"><input aria-label="聊天消息" id="chatText" maxlength="256" placeholder="发送消息"><button>发送</button></form></aside></div>

@@ -58,6 +58,7 @@
     if (presentation) leaveCall();
     pc?.close(); frame = null; pendingImage = null;
     screen.width = 1; el("session").hidden = true; el("lobby").hidden = false;
+    el("cancelConnect").hidden = true;
     el("code").textContent = ""; status(message);
   }
   async function receive(event) {
@@ -97,8 +98,11 @@
   }
   async function connect() {
     el("connect").disabled = true;
+    el("cancelConnect").hidden = false;
+    status("WebRTC 直连 · 正在准备安全连接…");
     const [_, room, secret, suffix = ""] = match, id = hex(crypto.getRandomValues(new Uint8Array(32)));
     const key = await crypto.subtle.importKey("raw", bytes(secret), {name:"HMAC",hash:"SHA-256"}, false, ["sign","verify"]);
+    if (stopped) return;
     const payload = (role,sdp) => new TextEncoder().encode("piulink-web-1\n"+role+suffix+"\n"+id+"\n"+sdp);
     async function signal(body) {
       const res=await fetch("./web/v1/connect",{method:"POST",cache:"no-store",redirect:"error",referrerPolicy:"no-referrer",
@@ -116,29 +120,41 @@
       };
     }
     channel=pc.createDataChannel("desktop",{ordered:true}); channel.binaryType="arraybuffer";
+    channel.onopen=()=>{if(!stopped && el("session").hidden) status("WebRTC 直连 · 已连接，正在等待首帧…");};
     channel.onmessage=e=>receive(e).catch(()=>end("接收到无效画面，请重新连接。"));
     channel.onclose=()=>end("网页访问已结束，请向 Host 索取新链接。");
     pc.onconnectionstatechange=()=>{
       if (pc.connectionState==="failed") end("没有建立可用的直连路径。");
       if (presentation && pc.connectionState==="disconnected") selectControl("");
     };
-    status("正在收集直连地址…"); await pc.setLocalDescription(await pc.createOffer());
+    status("WebRTC 直连 · 正在收集候选地址…");
+    const offer = await pc.createOffer();
+    if (stopped) return;
+    await pc.setLocalDescription(offer);
     const gather=Date.now()+5500;
     while (!stopped && pc.iceGatheringState!=="complete" && Date.now()<gather) await pause(100);
     if (stopped) return;
     const sdp=pc.localDescription.sdp, mac=hex(await crypto.subtle.sign("HMAC",key,payload("offer",sdp)));
+    if (stopped) return;
+    status("WebRTC 直连 · 正在向主机提交连接请求…");
     let response=await signal({action:"offer",id,description:{sdp,mac}});
+    if (stopped) return;
     el("code").textContent=id.slice(0,6).toUpperCase();
     status(presentation ? "等待主机核对确认码并允许观看…" : "等待 Host 确认此码并允许键鼠控制…");
     const deadline=Date.now()+65000;
-    while (!stopped && response.action==="waiting" && Date.now()<deadline) { await pause(900); response=await signal({action:"poll",id}); }
+    while (!stopped && response.action==="waiting" && Date.now()<deadline) {
+      await pause(900);
+      if (!stopped) response=await signal({action:"poll",id});
+    }
     if (stopped) return;
     if (response.action==="reject") throw Error("Host 已拒绝或取消本次请求。");
     if (response.id!==id || response.action!=="answer") throw Error("等待确认超时，请让 Host 重新生成邀请。");
     const answer=response.description;
     if (!/^[a-f0-9]{64}$/.test(answer.mac) || !await crypto.subtle.verify("HMAC",key,bytes(answer.mac),payload("answer",answer.sdp)))
       throw Error("Host 身份校验失败。");
-    await pc.setRemoteDescription({type:"answer",sdp:answer.sdp});status("已获允许，正在连接桌面…");
+    if (stopped) return;
+    status("WebRTC 直连 · 主机已允许，正在协商传输…");
+    await pc.setRemoteDescription({type:"answer",sdp:answer.sdp});
     setTimeout(()=>{if(!stopped && el("session").hidden)end("未收到桌面画面，请检查两端网络并重新生成邀请。");},22000);
   }
   function pointer(e,type) {
@@ -187,6 +203,7 @@
       if (!stopped) el("voiceStatus").textContent="无法使用麦克风，请检查浏览器权限。";
     } finally { button.disabled=false; }
   };
+  el("cancelConnect").onclick=()=>end("已取消连接。要再次连接，请向主机索取新链接。");
   el("disconnect").onclick=()=>end("你已断开连接。");window.addEventListener("pagehide",()=>end("已断开。"));
   if (!match || !window.isSecureContext || !window.RTCPeerConnection || !window.crypto?.subtle) {
     el("connect").disabled=true;status(match?"请使用支持 WebRTC 的现代 HTTPS 浏览器。":"请打开 Host 生成的完整网页访问链接。");
