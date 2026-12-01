@@ -98,6 +98,12 @@ impl DesktopLease {
     pub(crate) fn feeds(&self) -> &Arc<crate::shared_capture::CaptureFeeds> {
         &self.0.feeds
     }
+
+    pub(crate) fn first_frame_sent(&self) {
+        if let Some(mode) = &self.0._mode {
+            mode.first_frame_sent();
+        }
+    }
 }
 
 impl Drop for DesktopLease {
@@ -353,7 +359,6 @@ impl Sessions {
         local: HostAddress,
         output: Option<String>,
         video: &crate::engine_config::VideoSettings,
-        encoder: Selection,
         prepared_display: bool,
     ) -> Result<Option<Launch>> {
         let capture = video.capture.as_deref();
@@ -457,6 +462,39 @@ impl Sessions {
             .try_clone()?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(SessionStop::new(self.teardown_watchdog.as_ref()));
+        let launch_app = launch.filter(|app| !app.desktop_only);
+        let new_app = launch_app.map(|_| ApplicationSession::new(app_id, owner, &stop));
+        let application = new_app.as_ref().or(retained.as_ref());
+        let output = route.output.clone();
+        let desktop = if let Some(lease) = joining {
+            lease
+        } else {
+            let mode_lease = if prepared_display {
+                None
+            } else {
+                let mut hdr = route.requested_hdr;
+                if hdr.is_some() && video.output.is_some() && route.output.is_none() {
+                    eprintln!("Desktop HDR skipped: configured output is not available");
+                    hdr = None;
+                }
+                self.display_modes
+                    .begin(
+                        route.output.clone(),
+                        video.adapter.clone(),
+                        route.mode,
+                        hdr,
+                        video.display_release,
+                        application,
+                    )
+                    .unwrap_or_else(|error| {
+                        eprintln!("Display preparation skipped: {error:#}");
+                        None
+                    })
+            };
+            DesktopLease::new(route, mode_lease)
+        };
+        // The first viewer's display must be configured before probing capture/encoding.
+        let encoder = crate::codec::select(video).context("no working Windows video encoder")?;
         let mut transport = Transport::new(
             &self.media_udp, &self.control_host, local, peer, Some(self.base), encoder,
             Arc::downgrade(&stop),
@@ -464,7 +502,8 @@ impl Sessions {
         transport.fec_percentage = self.fec_percentage;
         transport.ping_timeout = self.ping_timeout;
         transport.windows = Some(self.windows.clone());
-        transport.output = route.output.clone();
+        transport.output = output;
+        transport.desktop = Some(desktop);
         transport.prepared_display = prepared_display;
         transport.capture = capture.map(str::to_owned);
         transport.capture_adapter = video.adapter.clone();
@@ -485,34 +524,7 @@ impl Sessions {
         let worker_playing = playing.clone();
         let worker_stop = stop.clone();
         let worker_done = done.clone();
-        let launch_app = launch.filter(|app| !app.desktop_only);
-        let new_app = launch_app.map(|_| ApplicationSession::new(app_id, owner, &stop));
-        let application = new_app.as_ref().or(retained.as_ref());
         let mut ready = None;
-        transport.desktop = Some(if let Some(lease) = joining {
-            lease
-        } else {
-            if let Some(hdr) = route.requested_hdr {
-                eprintln!("Initial desktop HDR request: {}", if hdr { "HDR" } else { "SDR" });
-            }
-            let mode_lease = if prepared_display {
-                None
-            } else {
-                self.display_modes
-                    .begin(
-                        route.output.clone(),
-                        transport.capture_adapter.clone(),
-                        route.mode,
-                        video.display_release,
-                        application,
-                    )
-                    .unwrap_or_else(|error| {
-                        eprintln!("Display remapping skipped: {error:#}");
-                        None
-                    })
-            };
-            DesktopLease::new(route, mode_lease)
-        });
         if let Some((app, runtime)) = launch_app.zip(new_app.as_ref()) {
             ready = Some(runtime.start(app, q)?);
             registry.application = Some(runtime.clone());

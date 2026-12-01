@@ -1366,6 +1366,9 @@ pub fn stream(
                             capture.output_id.as_deref(), mode, capture_method, capture_adapter, feeds,
                         );
                         first_sent = true;
+                        if let Some(desktop) = desktop {
+                            desktop.first_frame_sent();
+                        }
                         diagnostics.record(crate::diagnostics::Event::FirstVideoFrameSent);
                     }
                     if refresh.pending.is_some() && frame.key {

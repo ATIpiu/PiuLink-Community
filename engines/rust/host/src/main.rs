@@ -262,11 +262,10 @@ impl Host {
                 let start = |output: Option<String>| {
                     ensure!(self.identity.authorized(client)?, "pairing revoked");
                     let settings = &self.catalog.video;
-                    let encoder = codec::select(settings).context("no working Windows video encoder")?;
                     let output = output.or_else(|| settings.output.as_deref().and_then(display::configured_output));
                     if resume {
                         return self.sessions.launch(
-                            client, None, &q, peer, local, output, settings, encoder, prepared_display,
+                            client, None, &q, peer, local, output, settings, prepared_display,
                         );
                     }
                     let id = q
@@ -288,7 +287,7 @@ impl Host {
                         })
                         .context("unknown application")?;
                     self.sessions.launch(
-                        client, Some(app), &q, peer, local, output, settings, encoder, prepared_display,
+                        client, Some(app), &q, peer, local, output, settings, prepared_display,
                     )
                 };
                 let result = match &self.gate {
@@ -378,8 +377,8 @@ impl Host {
             eprintln!("Mouse Keys restoration at service stop: {error:#}");
             status = 1;
         }
-        if let Err(error) = display::ModeLease::recover_pending() {
-            eprintln!("Display mode restoration at service stop: {error:#}");
+        if let Err(error) = display_modes::recover_pending() {
+            eprintln!("Display restoration at service stop: {error:#}");
             status = 1;
         }
         if let Err(error) = self.sessions.restore_nvidia() {
@@ -436,7 +435,7 @@ fn main() -> Result<()> {
         let audio = audio_route::recover_on_start();
         let graphics = nvprefs::restore_legacy_undo();
         let mouse_keys = stream_mouse_keys::recover();
-        let display_mode = display::ModeLease::recover_pending();
+        let display_mode = display_modes::recover_pending();
         if let Err(ref error) = audio {
             eprintln!("Audio worker recovery: {error:#}");
         }
@@ -447,7 +446,7 @@ fn main() -> Result<()> {
             eprintln!("Mouse Keys worker recovery: {error:#}");
         }
         if let Err(ref error) = display_mode {
-            eprintln!("Display mode worker recovery: {error:#}");
+            eprintln!("Display worker recovery: {error:#}");
         }
         return audio.and(graphics).and(mouse_keys).and(display_mode);
     }
@@ -646,7 +645,7 @@ fn main() -> Result<()> {
     }
     let restored = host.sessions.restore_nvidia();
     let mouse_keys = stream_mouse_keys::recover();
-    let display_mode = display::ModeLease::recover_pending();
+    let display_mode = display_modes::recover_pending();
     result?;
     restored.and(mouse_keys).and(display_mode)
 }

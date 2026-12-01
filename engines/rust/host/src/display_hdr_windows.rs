@@ -2,7 +2,7 @@ use super::ccd;
 use anyhow::{ensure, Context, Result};
 use std::mem::size_of;
 use windows_sys::Win32::{
-    Devices::Display::*, Foundation::LUID, Graphics::Gdi::DISPLAYCONFIG_COLOR_ENCODING,
+    Devices::Display::*, Foundation::{ERROR_GEN_FAILURE, LUID}, Graphics::Gdi::DISPLAYCONFIG_COLOR_ENCODING,
     System::SystemInformation::OSVERSIONINFOW,
 };
 
@@ -75,7 +75,8 @@ impl HdrApi {
                 info.header = target.header::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(
                     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
                 );
-                ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })?;
+                ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })
+                    .context("querying Windows advanced color state")?;
                 unsafe { info.Anonymous.value }
             }
             Self::DedicatedHdr => {
@@ -86,7 +87,8 @@ impl HdrApi {
                     bits_per_channel: 0,
                     active_color_mode: 0,
                 };
-                ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })?;
+                ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })
+                    .context("querying Windows desktop HDR state")?;
                 info.flags
             }
         };
@@ -182,20 +184,33 @@ impl ActiveTarget {
         };
         match prepare() {
             Ok(Some(packet)) => {
-                let result = ccd::sdk(unsafe { DisplayConfigSetDeviceInfo(&packet.header) })
-                    .and_then(|()| {
-                        ensure!(
-                            self.state()? == Some(desired),
-                            "Windows did not apply the requested HDR state"
-                        );
-                        Ok(())
-                    });
+                let code = unsafe { DisplayConfigSetDeviceInfo(&packet.header) };
+                let result = confirm_write(code, desired, self.state()).with_context(|| {
+                    match packet.header.r#type {
+                        SET_HDR_STATE => "setting Windows desktop HDR state",
+                        _ => "setting Windows advanced color state",
+                    }
+                });
                 (true, result)
             }
             Ok(None) => (false, Ok(())),
             Err(error) => (false, Err(error)),
         }
     }
+}
+
+fn confirm_write(code: i32, desired: bool, observed: Result<Option<bool>>) -> Result<()> {
+    // The Sandbox display driver can apply a setting while returning ERROR_GEN_FAILURE.
+    // Only accept this status if a fresh read confirms it on the exact same route.
+    if code == ERROR_GEN_FAILURE as i32
+        && observed.as_ref().is_ok_and(|state| *state == Some(desired))
+    {
+        eprintln!("Windows HDR write returned error 31. Readback confirmed the requested state");
+        return Ok(());
+    }
+    ccd::sdk(code)?;
+    ensure!(observed? == Some(desired), "Windows did not apply the requested HDR state");
+    Ok(())
 }
 
 fn monitor_path(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String> {
@@ -206,7 +221,8 @@ fn monitor_path(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String> {
         adapterId: path.targetInfo.adapterId,
         id: path.targetInfo.id,
     };
-    ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })?;
+    ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })
+        .context("querying the Windows HDR monitor interface")?;
     Ok(ccd::text(&info.monitorDevicePath))
 }
 
@@ -281,6 +297,18 @@ pub(crate) fn active_targets(source_name: &str) -> Result<Vec<ActiveTarget>> {
 mod tests {
     use super::*;
     use std::mem::offset_of;
+
+    #[test]
+    fn general_failure_is_accepted_only_when_the_same_target_reads_back_the_request() {
+        let general_failure = ERROR_GEN_FAILURE as i32;
+        assert!(confirm_write(general_failure, true, Ok(Some(true))).is_ok());
+        assert!(confirm_write(general_failure, false, Ok(Some(false))).is_ok());
+        assert!(confirm_write(general_failure, true, Ok(Some(false))).is_err());
+        assert!(confirm_write(general_failure, true, Ok(None)).is_err());
+        assert!(confirm_write(general_failure, true, Err(anyhow::anyhow!("route changed"))).is_err());
+        assert!(confirm_write(5, true, Ok(Some(true))).is_err());
+        assert!(confirm_write(0, true, Ok(Some(false))).is_err());
+    }
 
     #[test]
     fn packet_sizes_and_offsets_match_windows_sdk_26100() {

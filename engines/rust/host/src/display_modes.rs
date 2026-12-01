@@ -1,12 +1,15 @@
 use crate::{
     app_lifecycle::ApplicationSession,
-    display::{ModeLease, ModeRetry},
+    display::{self, HdrLease, ModeLease, ModeRetry},
     display_release::{DisplayRelease, RETRY_INTERVAL},
     engine_config::display_remap::ModeChange,
 };
 use anyhow::{ensure, Result};
 use std::{
-    sync::{atomic::Ordering, Arc, Condvar, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, Weak,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -32,12 +35,24 @@ struct State {
 struct Target {
     output: Option<String>,
     adapter: Option<String>,
-    change: ModeChange,
+    change: Option<ModeChange>,
+    hdr: Option<bool>,
 }
 
 struct Applied {
     target: Target,
-    lease: ModeLease,
+    mode: Option<ModeLease>,
+    hdr: Option<HdrLease>,
+}
+
+impl Applied {
+    fn still_applied(&self) -> bool {
+        self.mode.as_ref().is_none_or(ModeLease::still_applied)
+            && self
+                .target
+                .hdr
+                .is_none_or(|_| self.hdr.as_ref().is_some_and(HdrLease::still_applied))
+    }
 }
 
 struct Pending {
@@ -75,6 +90,13 @@ pub struct StreamDisplayMode {
     applied: Option<Applied>,
     application: Option<Weak<ApplicationSession>>,
     release: DisplayRelease,
+    first_frame: AtomicBool,
+}
+
+impl StreamDisplayMode {
+    pub(crate) fn first_frame_sent(&self) {
+        self.first_frame.store(true, Ordering::Release);
+    }
 }
 
 impl DisplayModes {
@@ -88,6 +110,7 @@ impl DisplayModes {
         output: Option<String>,
         adapter: Option<String>,
         change: Option<ModeChange>,
+        hdr: Option<bool>,
         release: DisplayRelease,
         application: Option<&Arc<ApplicationSession>>,
     ) -> Result<Option<StreamDisplayMode>> {
@@ -96,16 +119,17 @@ impl DisplayModes {
         let application = application.map(Arc::downgrade);
         let mut pending = state.pending.take();
         self.0.changed.notify_one();
-        let Some(change) = change else {
+        if change.is_none() && hdr.is_none() {
             if let Some(pending) = pending {
-                self.0.restore(&mut state, Some(pending.applied.lease));
+                self.0.restore(&mut state, Some(pending.applied));
             }
             return Ok(None);
-        };
+        }
         let target = Target {
             output,
             adapter,
             change,
+            hdr,
         };
         let matching = |pending: &mut Pending| {
             let same_app = match (pending.application.as_ref(), application.as_ref()) {
@@ -116,31 +140,52 @@ impl DisplayModes {
             same_app
                 && pending.applied.target == target
                 && !pending.remaining(Instant::now()).is_zero()
-                && pending.applied.lease.still_applied()
+                && pending.applied.still_applied()
         };
-        let applied = if pending.as_mut().is_some_and(matching) {
+        let reused = pending.as_mut().is_some_and(matching);
+        let applied = if reused {
             pending.unwrap().applied
         } else {
             // Complete the previous restoration before taking a new baseline.
             if let Some(pending) = pending {
-                self.0.restore(&mut state, Some(pending.applied.lease));
+                self.0.restore(&mut state, Some(pending.applied));
             }
-            let result = ModeLease::apply(target.output.as_deref(), target.adapter.as_deref(), change);
-            if result.is_ok() {
-                state.retry = None;
-            } else if state.retry.is_none() {
-                self.0.restore(&mut state, None);
-            }
-            let Some(lease) = result? else {
-                return Ok(None);
+            ensure!(state.retry.is_none(), "a previous display restoration is pending");
+            let mode = match target.change {
+                Some(change) => ModeLease::apply(target.output.as_deref(), target.adapter.as_deref(), change),
+                None => Ok(None),
             };
-            Applied { target, lease }
+            let mode = match mode {
+                Ok(mode) => mode,
+                Err(error) => {
+                    self.0.restore(&mut state, None);
+                    return Err(error);
+                }
+            };
+            let mut applied = Applied { target, mode, hdr: None };
+            let hdr = match applied.target.hdr {
+                Some(desired) => display::hdr_targets(applied.target.output.as_deref())
+                    .and_then(|targets| HdrLease::apply(targets, desired)),
+                None => Ok(None),
+            };
+            match hdr {
+                Ok(hdr) => applied.hdr = hdr,
+                Err(error) => {
+                    self.0.restore(&mut state, Some(applied));
+                    return Err(error);
+                }
+            }
+            if applied.mode.is_none() && applied.hdr.is_none() {
+                return Ok(None);
+            }
+            applied
         };
         Ok(Some(StreamDisplayMode {
             reversion: self.0.clone(),
             applied: Some(applied),
             application,
             release,
+            first_frame: AtomicBool::new(reused),
         }))
     }
 
@@ -148,7 +193,7 @@ impl DisplayModes {
         let mut state = self.0.state.lock().unwrap();
         state.closed = true;
         if let Some(pending) = state.pending.take() {
-            restore_once(pending.applied.lease);
+            restore_once(pending.applied);
         }
         state.retry = None;
         self.0.changed.notify_one();
@@ -169,11 +214,12 @@ impl Drop for StreamDisplayMode {
             .release
             .wait_for_application(application_running(self.application.as_ref()));
         if state.closed {
-            restore_once(applied.lease);
+            restore_once(applied);
             return;
         }
-        if !hold && self.release.delay.is_zero() {
-            self.reversion.restore(&mut state, Some(applied.lease));
+        let unplayed_hdr = applied.hdr.is_some() && !self.first_frame.load(Ordering::Acquire);
+        if unplayed_hdr || (!hold && self.release.delay.is_zero()) {
+            self.reversion.restore(&mut state, Some(applied));
             return;
         }
         if hold {
@@ -194,9 +240,25 @@ impl Drop for StreamDisplayMode {
     }
 }
 
-fn restore_once(lease: ModeLease) {
-    if let Err(error) = lease.restore() {
-        eprintln!("Display remapping restore failed: {error:#}");
+fn restore_applied(applied: Option<Applied>) -> Result<Option<ModeLease>> {
+    let (hdr, mode) = applied.map_or((None, None), |applied| (applied.hdr, applied.mode));
+    match hdr {
+        Some(hdr) => hdr.restore()?,
+        None => HdrLease::recover_pending()?,
+    }
+    Ok(mode)
+}
+
+pub(crate) fn recover_pending() -> Result<()> {
+    restore_applied(None)?;
+    ModeLease::recover_pending()
+}
+
+fn restore_once(applied: Applied) {
+    if let Err(error) = restore_applied(Some(applied)).and_then(|mode| {
+        mode.map_or_else(ModeLease::recover_pending, ModeLease::restore)
+    }) {
+        eprintln!("Display restoration failed: {error:#}");
     }
 }
 
@@ -212,7 +274,7 @@ impl Reversion {
                 Err(error) => {
                     eprintln!("Display restoration timer was unavailable: {error}");
                     if let Some(pending) = state.pending.take() {
-                        restore_once(pending.applied.lease);
+                        restore_once(pending.applied);
                     }
                     state.retry = None;
                 }
@@ -221,17 +283,17 @@ impl Reversion {
         self.changed.notify_one();
     }
 
-    fn attempt(mut retry: ModeRetry, lease: Option<ModeLease>) -> Option<(Instant, ModeRetry)> {
-        match retry.attempt(lease) {
+    fn attempt(mut retry: ModeRetry, applied: Option<Applied>) -> Option<(Instant, ModeRetry)> {
+        match restore_applied(applied).and_then(|mode| retry.attempt(mode)) {
             Ok(true) => return None,
             Ok(false) => {}
-            Err(error) => eprintln!("Display mode restoration pending: {error:#}"),
+            Err(error) => eprintln!("Display restoration pending: {error:#}"),
         }
         Some((Instant::now() + RETRY_INTERVAL, retry))
     }
 
-    fn restore(self: &Arc<Self>, state: &mut State, lease: Option<ModeLease>) {
-        state.retry = Self::attempt(ModeRetry::default(), lease);
+    fn restore(self: &Arc<Self>, state: &mut State, applied: Option<Applied>) {
+        state.retry = Self::attempt(ModeRetry::default(), applied);
         if state.retry.is_some() {
             self.start_worker(state);
         }
@@ -250,7 +312,7 @@ impl Reversion {
             };
             if remaining.is_zero() {
                 if let Some(pending) = state.pending.take() {
-                    self.restore(&mut state, Some(pending.applied.lease));
+                    self.restore(&mut state, Some(pending.applied));
                 } else if let Some((_, retry)) = state.retry.take() {
                     state.retry = Self::attempt(retry, None);
                 }

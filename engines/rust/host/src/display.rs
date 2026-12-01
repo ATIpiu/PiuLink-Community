@@ -18,8 +18,10 @@ mod mode_lease;
 #[path = "display_ccd.rs"]
 mod ccd;
 #[path = "display_hdr_windows.rs"]
-#[allow(dead_code)] // Connected to the recoverable display transaction separately.
 pub(crate) mod hdr_windows;
+#[path = "display_hdr_lease.rs"]
+mod hdr_lease;
+pub(crate) use hdr_lease::HdrLease;
 pub use mode_lease::ModeLease;
 pub(crate) use mode_lease::ModeRetry;
 
@@ -182,6 +184,31 @@ pub fn configured_output(name: &str) -> Option<String> {
         };
         matches.then(|| device_id.to_owned())
     })
+}
+
+pub(crate) fn hdr_targets(output_id: Option<&str>) -> anyhow::Result<Vec<hdr_windows::ActiveTarget>> {
+    use anyhow::{ensure, Context};
+
+    if let Some(id) = output_id {
+        let wanted = uuid::Uuid::parse_str(id)?;
+        let source = display_name(id)?.context("the configured HDR display is not active")?;
+        let mut targets = hdr_windows::active_targets(&source)?;
+        targets.retain(|target| {
+            let path = &target.monitor_path;
+            let identity = display_id(path, instance_and_edid(path).as_ref());
+            uuid::Uuid::parse_str(&identity).ok() == Some(wanted)
+        });
+        ensure!(targets.len() == 1, "the configured HDR display is not unique");
+        return Ok(targets);
+    }
+
+    let mut primary = (0..).map_while(|index| device(null(), index, 0)).filter(|adapter| {
+        let flags = DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE;
+        adapter.StateFlags & flags == flags
+    });
+    let source = primary.next().context("the primary HDR display is not active")?;
+    ensure!(primary.next().is_none(), "the primary HDR source is not unique");
+    hdr_windows::active_targets(&text(&source.DeviceName))
 }
 
 pub fn output_index(id: &str) -> anyhow::Result<u32> {
