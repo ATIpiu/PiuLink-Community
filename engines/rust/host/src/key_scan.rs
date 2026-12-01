@@ -27,7 +27,11 @@ pub fn scan_code(
     local_layout: impl FnOnce(u8) -> u16,
 ) -> u16 {
     const NON_NORMALIZED: u8 = 0x01;
-    if packet_flags & NON_NORMALIZED == 0 {
+    // PiuLink's Qt client sets this only for numeric keypad input. Deliver the
+    // explicit virtual key so the server's Num Lock cannot turn it into navigation.
+    if packet_flags & KEYPAD_CHARACTER != 0 && matches!(code, 0x60..=0x69 | 0x6e) {
+        0
+    } else if packet_flags & NON_NORMALIZED == 0 {
         u16::from(US_SCAN[usize::from(code)])
     } else if always_send_scancodes && !matches!(code, 0x13 | 0x5b | 0x5c) {
         local_layout(code)
@@ -35,6 +39,8 @@ pub fn scan_code(
         0
     }
 }
+
+pub const KEYPAD_CHARACTER: u8 = 0x02;
 
 pub fn extended(code: u8) -> bool {
     matches!(code, 0x21..=0x28 | 0x2d | 0x2e | 0x5b..=0x5d | 0x6f | 0xa3 | 0xa5)

@@ -15,7 +15,7 @@ def insert(path, anchor, contents):
         raise ValueError(f"Unexpected key mapping integration point in {path}")
     path.write_bytes(data.replace(anchor, contents))
 
-def prepare(root):
+def prepare(root, windows_keypad=False):
     app = root / "app"
     target = app / "key-mapping"
     target.mkdir(exist_ok=True)
@@ -35,6 +35,8 @@ RESOURCES += key-mapping/editor.qrc""")
     header = app / "streaming/input/input.h"
     insert(header, "class SdlInputHandler\n", '#include "key-mapping/KeyMapping.h"\n\nclass SdlInputHandler\n')
     legacy = b"QSet<short> m_KeysDown;" in header.read_bytes()
+    if windows_keypad and not legacy:
+        raise ValueError("The pinned Windows keypad integration expects the short key-state set")
     key_state = "    QSet<short> m_KeysDown;" if legacy else "    QSet<uint32_t> m_KeysDown;"
     insert(header, key_state, key_state + """
     PLKeyMapping m_PiuLinkMapping{};
@@ -45,6 +47,13 @@ RESOURCES += key-mapping/editor.qrc""")
     mapped_key = "short(mapped.key)" if legacy else "short(0x8000 | mapped.key)"
     mapped_flags = "" if legacy else "    flags = char(mapped.flags);\n"
     mapped_modifiers = "char(mapped.modifiers & 0x0F)" if legacy else "char(mapped.modifiers)"
+    keypad_state = "" if not windows_keypad else """    if (pl_keypad_character(uint8_t(keyCode)) &&
+            (event->state == SDL_PRESSED
+                ? (event->keysym.mod & KMOD_NUM) && !(event->keysym.mod & KMOD_SHIFT)
+                : m_KeysDown.contains(short(keyCode | PL_KEYPAD_CHARACTER_HELD)))) {
+        keyCode |= PL_KEYPAD_CHARACTER_HELD;
+    }
+"""
     insert(source, "    // Track the key state so we always know which keys are down", f"""    if (!m_PiuLinkMappingLoaded) {{
         m_PiuLinkMapping = plLoadKeyMapping();
         m_PiuLinkMappingLoaded = true;
@@ -54,17 +63,26 @@ RESOURCES += key-mapping/editor.qrc""")
     if (!mapped.send) return;
     keyCode = {mapped_key};
     modifiers = {mapped_modifiers};
-{mapped_flags}
+{mapped_flags}{keypad_state}
     // Track the key state so we always know which keys are down""")
     cleanup = source.with_name("input.cpp") if legacy else source
     insert(cleanup, "void SdlInputHandler::raiseAllKeys()\n{", """void SdlInputHandler::raiseAllKeys()
 {
     pl_key_mapping_clear_keys(&m_PiuLinkMapping);""")
-    if legacy:
+    if windows_keypad:
+        insert(source, "LiSendKeyboardEvent(0x8000 | keyCode,", "LiSendKeyboardEvent2(0x8000 | (keyCode & 0xff),")
+        insert(source, "                        modifiers);", """                        modifiers,
+                        (keyCode & PL_KEYPAD_CHARACTER_HELD) ? PL_KEYPAD_CHARACTER_FLAG : 0);""")
+        insert(cleanup, "LiSendKeyboardEvent(keyDown, KEY_ACTION_UP, 0);",
+               """LiSendKeyboardEvent2(0x8000 | (keyDown & 0xff), KEY_ACTION_UP, 0,
+                             (keyDown & PL_KEYPAD_CHARACTER_HELD) ? PL_KEYPAD_CHARACTER_FLAG : 0);""")
+    elif legacy:
         insert(cleanup, "LiSendKeyboardEvent(keyDown, KEY_ACTION_UP, 0);",
                "LiSendKeyboardEvent(0x8000 | keyDown, KEY_ACTION_UP, 0);")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path)
-    prepare(parser.parse_args().source)
+    parser.add_argument("--windows-keypad", action="store_true")
+    args = parser.parse_args()
+    prepare(args.source, args.windows_keypad)

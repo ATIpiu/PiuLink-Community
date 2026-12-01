@@ -9,7 +9,10 @@ use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::*,
+        UI::{
+            Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_NUMLOCK},
+            WindowsAndMessaging::*,
+        },
     },
 };
 
@@ -66,6 +69,110 @@ fn packet(magic: u32, payload: &[u8], len: usize) -> Vec<u8> {
     body[4..8].copy_from_slice(&magic.to_le_bytes());
     body[8..8 + payload.len()].copy_from_slice(payload);
     body
+}
+
+fn exercise_standard_password_field(
+    parent: HWND,
+    instance: HINSTANCE,
+    send: impl Fn(&mut SessionInput, &[u8]),
+) {
+    let edit = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                | WINDOW_STYLE(ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32),
+            12,
+            12,
+            250,
+            25,
+            Some(parent),
+            None,
+            Some(instance),
+            None,
+        )
+    }
+    .unwrap();
+    let _ = unsafe { SetFocus(Some(edit)) };
+    assert_eq!(
+        unsafe { GetFocus() },
+        edit,
+        "password fixture must own keyboard focus"
+    );
+    let read_text = || {
+        let mut content = [0; 64];
+        let count = unsafe { GetWindowTextW(edit, &mut content) };
+        String::from_utf16(&content[..count as usize]).unwrap()
+    };
+    let clear = || unsafe { SetWindowTextW(edit, w!("")).unwrap() };
+    let mut input = SessionInput::new(Settings::read("key_repeat_delay=0"));
+    let send_key = |input: &mut SessionInput, code, action, modifiers, flags| {
+        let mut report = [0; 14];
+        keyboard::pl_write_key(&mut report, 0x8000 | code, action, modifiers, flags, true);
+        send(input, &report);
+    };
+    let tap = |input: &mut SessionInput, code, modifiers| {
+        send_key(input, code, 3, modifiers, 0);
+        send_key(input, code, 4, modifiers, 0);
+    };
+
+    tap(&mut input, 0x4b, 0);
+    send_key(&mut input, 0xa1, 3, 1, 0);
+    tap(&mut input, 0x52, 1);
+    send_key(&mut input, 0xa1, 4, 0, 0);
+    tap(&mut input, 0x32, 0);
+    tap(&mut input, 0x31, 1);
+    collect();
+    assert_eq!(
+        read_text(),
+        "kR2!",
+        "physical keys must reach a standard password edit"
+    );
+    clear();
+
+    for character in ["k", "É", "🚀", "2", "!"] {
+        send(
+            &mut input,
+            &packet(0x17, character.as_bytes(), 8 + character.len()),
+        );
+    }
+    collect();
+    assert_eq!(
+        read_text(),
+        "kÉ🚀2!",
+        "explicit text packets must reach a standard password edit"
+    );
+    clear();
+
+    let numlock = || unsafe { GetKeyState(i32::from(VK_NUMLOCK.0)) & 1 != 0 };
+    let previous_numlock = numlock();
+    if previous_numlock {
+        tap(&mut input, VK_NUMLOCK.0, 0);
+        collect();
+    }
+    assert!(!numlock(), "fixture could not turn Num Lock off");
+    tap(&mut input, 0x61, 0);
+    collect();
+    let unflagged_text = read_text();
+    for number in [0x61, 0x62, 0x63] {
+        send_key(&mut input, number, 3, 0, super::key_scan::KEYPAD_CHARACTER);
+        send_key(&mut input, number, 4, 0, super::key_scan::KEYPAD_CHARACTER);
+    }
+    collect();
+    let digits = read_text();
+    if previous_numlock {
+        tap(&mut input, VK_NUMLOCK.0, 0);
+        collect();
+    }
+    assert!(
+        unflagged_text.is_empty(),
+        "unflagged keypad must retain its host-side navigation behavior"
+    );
+    assert_eq!(
+        digits, "123",
+        "numeric keypad input must work with a different Num Lock state on the host"
+    );
 }
 
 #[test]
@@ -288,4 +395,5 @@ fn configured_encrypted_input_reaches_only_enabled_windows_controls() {
         [(WM_LBUTTONDOWN, 0), (WM_RBUTTONDOWN, 0), (WM_RBUTTONUP, 0), (WM_LBUTTONUP, 0)],
         "a client long press must complete its right-click before releasing the left mouse button"
     );
+    exercise_standard_password_field(handle, instance, send);
 }
