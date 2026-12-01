@@ -7,7 +7,7 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="RadioButton">
-            <Border x:Name="Surface" Background="Transparent" CornerRadius="9" BorderThickness="1" BorderBrush="Transparent">
+            <Border x:Name="Surface" Background="Transparent" CornerRadius="10" BorderThickness="1" BorderBrush="Transparent">
               <Grid MinHeight="40" Margin="2,0,10,0">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="8"/><ColumnDefinition Width="31"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                 <art:HostArtwork x:Name="NavArt" Grid.Column="1" Symbol="{TemplateBinding Tag}"
@@ -20,10 +20,11 @@
               <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="{DynamicResource RaisedPanelBrush}"/></Trigger>
               <Trigger Property="IsChecked" Value="True">
                 <Setter TargetName="Surface" Property="Background" Value="{DynamicResource NavigationActiveBrush}"/>
+                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
                 <Setter TargetName="NavArt" Property="Opacity" Value="1"/>
                 <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
               </Trigger>
-              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource SubtleBrush}"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource PrimaryBrush}"/></Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
@@ -39,7 +40,7 @@
         <Setter.Value>
           <ControlTemplate TargetType="Expander">
             <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                    BorderThickness="1" CornerRadius="12">
+                    BorderThickness="1" CornerRadius="14">
               <StackPanel>
                 <Grid>
                   <ToggleButton x:Name="SectionToggle" Content="{TemplateBinding Header}" Tag="{TemplateBinding Tag}" Foreground="{TemplateBinding Foreground}"

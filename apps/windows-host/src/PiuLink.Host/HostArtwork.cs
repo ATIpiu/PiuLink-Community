@@ -42,8 +42,8 @@ public sealed class HostArtwork : FrameworkElement
     private static readonly Dictionary<string, Geometry> Shapes = new(StringComparer.Ordinal);
     private static readonly Ink[] Palette =
     [
-        MakeInk(145, 228, 199), MakeInk(132, 209, 247), MakeInk(255, 183, 132), MakeInk(161, 188, 255),
-        MakeInk(200, 167, 252), MakeInk(248, 202, 116), MakeInk(170, 218, 189), MakeInk(115, 218, 225)
+        MakeInk(234, 188, 162), MakeInk(216, 198, 184), MakeInk(234, 188, 162), MakeInk(206, 204, 198),
+        MakeInk(226, 184, 158), MakeInk(218, 205, 184), MakeInk(204, 200, 194), MakeInk(224, 194, 174)
     ];
     private static Ink Inks(HostSymbol symbol) => Palette[symbol switch
     {
@@ -98,9 +98,11 @@ public sealed class HostArtwork : FrameworkElement
         if (art.IsLoaded) art.Replay();
     }
 
+    private static readonly Brush BrandPlate = Freeze(new SolidColorBrush(Color.FromRgb(243, 236, 226)));
+
     private void UpdatePlate()
     {
-        Brush plate = Symbol == HostSymbol.Brand ? Brushes.White : Inks(Symbol).Plate;
+        Brush plate = Symbol == HostSymbol.Brand ? BrandPlate : Inks(Symbol).Plate;
         if (SystemParameters.HighContrast) plate = Symbol == HostSymbol.Brand ? SystemColors.WindowTextBrush : SystemColors.WindowBrush;
         SetValue(PlateBrushKey, plate);
     }

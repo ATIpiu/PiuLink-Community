@@ -15,7 +15,7 @@
          Establish DPI awareness in the manifest before WPF creates any HWND. -->
     <NoWarn>$(NoWarn);WFAC010</NoWarn>
     <ApplicationIcon>Assets\PiuLink.ico</ApplicationIcon>
-    <Version>0.2.206</Version>
+    <Version>0.2.207</Version>
     <Authors>Ryan</Authors>
     <Company>ATIPiu Labs</Company>
     <Product>PiuLink Host</Product>
@@ -45,6 +45,7 @@
     <Content Include="..\..\installers\licenses\NAudio-MIT.txt" Link="third_party\NAudio\LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Resource Include="Assets\PiuLink.ico" />
     <Resource Include="Assets\PiuLink-256.png" />
+    <Resource Include="..\..\..\windows-client\src\PiuLink.Client\Assets\ConnectionHorizon.jpg" Link="Assets\ConnectionHorizon.jpg" />
     <Compile Remove="HostArtwork.cs;HostLayout.cs;SettingsIconSheet.cs" />
     <ProjectReference Include="../../../../packages/windows-ui/Artwork/PiuLink.Desktop.Artwork.csproj" GlobalPropertiesToRemove="Version" />
   </ItemGroup>
