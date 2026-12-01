@@ -36,11 +36,12 @@ Run Windows candidate installations and service tests in Windows
 Sandbox. Use New-WindowsSandboxCheck.ps1 with the suite EXE and an
 empty work location. Open the generated WSB once Windows Sandbox
 is available. Its sign-in command runs the installer with restart
-suppressed and verifies the installed version, automatic Rust service,
-loopback listener and worker replacement after a service restart.
+suppressed and verifies the installed version, automatic Rust service
+and its process replacement after a service restart. First-run identity
+creation, authorization and a desktop stream are separate guest checks.
 
 The configuration mounts the package and test script read-only. A
 separate empty results folder receives the installer log and JSON
-receipt. The default check uses only guest loopback. Keep local Host
+receipt. The default check keeps the guest network disabled. Keep local Host
 accounts, saved pairings and production credentials outside the mapped
 folders. Treat guest display and network tests as guest results.

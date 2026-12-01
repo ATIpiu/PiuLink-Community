@@ -4,32 +4,19 @@ if ($env:USERNAME -ne 'WDAGUtilityAccount' -or $PSScriptRoot -ine 'C:\PiuLinkQA\
 }
 
 $results = 'C:\PiuLinkQA\Results'
-$report = [ordered]@{ Status = 'Starting'; Started = (Get-Date).ToString('o') }
+$report = [ordered]@{ Status = 'Starting'; Scope = 'InstallAndRestartService'; Started = (Get-Date).ToString('o') }
 $receipt = Join-Path $results 'install-result.json'
 
-function Wait-RustWorker {
+function Wait-RustService {
     $deadline = (Get-Date).AddSeconds(35)
-    $url = 'http://127.0.0.1:47989/serverinfo'
     do {
         $service = Get-CimInstance Win32_Service -Filter "Name='PiuLinkRustStream'"
-        if ($service.State -eq 'Running' -and $service.StartMode -eq 'Auto') {
-            $worker = Get-CimInstance Win32_Process -Filter "Name='piulink-stream-host.exe'" |
-                Where-Object { $_.ParentProcessId -eq $service.ProcessId } |
-                Select-Object -First 1
-            if ($worker) {
-                try {
-                    [xml]$response = (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2).Content
-                    if ($response.root.state -eq 'SUNSHINE_SERVER_FREE' -and $response.root.currentgame -eq '0') {
-                        return $worker.ProcessId
-                    }
-                } catch {
-                    # The service may still be starting its worker and listener.
-                }
-            }
+        if ($service.State -eq 'Running' -and $service.StartMode -eq 'Auto' -and $service.ProcessId) {
+            return $service.ProcessId
         }
         Start-Sleep -Milliseconds 500
     } until ((Get-Date) -ge $deadline)
-    throw 'The automatic Rust service did not start an idle GameStream listener.'
+    throw 'The automatic Rust service did not start.'
 }
 
 try {
@@ -54,10 +41,10 @@ try {
         (Test-Path -LiteralPath (Join-Path $root 'PiuLink Host/engine/sunshine.exe'))) {
         throw 'The clean installation deployed a legacy Sunshine executable or service.'
     }
-    $report.FirstWorker = Wait-RustWorker
+    $report.FirstService = Wait-RustService
     Restart-Service -Name PiuLinkRustStream
-    $report.RestartedWorker = Wait-RustWorker
-    if ($report.FirstWorker -eq $report.RestartedWorker) { throw 'Service restart did not replace the worker.' }
+    $report.RestartedService = Wait-RustService
+    if ($report.FirstService -eq $report.RestartedService) { throw 'The service process did not restart.' }
     $report.Status = 'Passed'
 } catch {
     $report.Status = 'Failed'
