@@ -3,7 +3,7 @@ import socket from '@ohos.net.socket';
 import { buffer } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { huks } from '@kit.UniversalKeystoreKit';
-import { deviceInfo } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { UI } from '../common/UI';
 import { StringUtil } from '../utils/StringUtil';
@@ -137,7 +137,15 @@ async function signProof(hostKey: string, nonce: string, streamPin: string): Pro
     { tag: huks.HuksTag.HUKS_TAG_PURPOSE, value: huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_SIGN },
     { tag: huks.HuksTag.HUKS_TAG_DIGEST, value: huks.HuksKeyDigest.HUKS_DIGEST_SHA256 }
   ];
-  if (!await huks.isKeyItemExist(alias, { properties: [] })) await huks.generateKeyItem(alias, { properties: props });
+  let keyExists = false;
+  try {
+    keyExists = await huks.isKeyItemExist(alias, { properties: [] });
+  } catch (error) {
+    if ((error as BusinessError).code !== huks.HuksErrorCode.HUKS_ERR_CODE_ITEM_NOT_EXIST) {
+      throw error as BusinessError;
+    }
+  }
+  if (!keyExists) await huks.generateKeyItem(alias, { properties: props });
   const pub = (await huks.exportKeyItem(alias, { properties: [] })).outData;
   if (!pub || pub.length !== 91) throw new Error('设备公钥格式无效。');
   const session = await huks.initSession(alias, { properties: props });
