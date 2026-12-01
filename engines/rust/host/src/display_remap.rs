@@ -13,6 +13,113 @@ pub struct ModeChange {
     pub refresh_rate: Option<RefreshRate>,
 }
 
+pub(crate) struct ModeOptions {
+    resolution: ModeOption,
+    refresh: ModeOption,
+    remapping: Option<Remapping>,
+}
+
+enum ModeOption {
+    Disabled,
+    Automatic,
+    Manual(String),
+}
+
+impl ModeOption {
+    fn read(option: Option<&str>, manual: String) -> Self {
+        match option {
+            None | Some("auto") => Self::Automatic,
+            Some("manual") => Self::Manual(manual),
+            _ => Self::Disabled,
+        }
+    }
+
+    fn automatic(&self) -> bool {
+        matches!(self, Self::Automatic)
+    }
+}
+
+impl ModeOptions {
+    pub(crate) fn read(
+        resolution_option: Option<&str>,
+        manual_resolution: String,
+        refresh_option: Option<&str>,
+        manual_refresh: String,
+        remapping: Option<&str>,
+    ) -> Result<Self> {
+        let resolution = ModeOption::read(resolution_option, manual_resolution);
+        let refresh = ModeOption::read(refresh_option, manual_refresh);
+        let remapping = match remapping {
+            Some(json) => Remapping::read(json, resolution.automatic(), refresh.automatic())?,
+            None => None,
+        };
+        Ok(Self {
+            resolution,
+            refresh,
+            remapping,
+        })
+    }
+
+    pub(crate) fn resolve_launch(
+        &self,
+        mode: Option<&str>,
+        sops: bool,
+    ) -> Result<Option<ModeChange>> {
+        let automatic_resolution = sops && self.resolution.automatic();
+        let automatic_refresh = self.refresh.automatic();
+        let mut requested = [0; 3];
+        if automatic_resolution || automatic_refresh {
+            let mut fields = mode.unwrap_or("0x0x0").split('x');
+            for (index, field) in requested.iter_mut().enumerate() {
+                let text = fields.next().context("missing launch display mode field")?;
+                if (index < 2 && automatic_resolution) || (index == 2 && automatic_refresh) {
+                    *field = u32::try_from(text.parse::<i32>()?)?;
+                }
+            }
+            ensure!(
+                fields.next().is_none(),
+                "unexpected launch display mode field"
+            );
+        }
+
+        let [width, height, fps] = requested;
+        let mut change = ModeChange {
+            resolution: if sops {
+                match &self.resolution {
+                    ModeOption::Automatic => Some([width, height]),
+                    ModeOption::Manual(text) => {
+                        Some(resolution(text)?.context("manual resolution must be specified")?)
+                    }
+                    ModeOption::Disabled => None,
+                }
+            } else {
+                None
+            },
+            refresh_rate: match &self.refresh {
+                ModeOption::Automatic => Some(RefreshRate {
+                    numerator: fps,
+                    denominator: 1,
+                }),
+                ModeOption::Manual(text) => Some(
+                    refresh_rate(text, true)?.context("manual refresh rate must be specified")?,
+                ),
+                ModeOption::Disabled => None,
+            },
+        };
+        if let Some(mapped) = self
+            .remapping
+            .as_ref()
+            .map(|rules| rules.resolve(change, sops))
+            .transpose()?
+            .flatten()
+        {
+            change.resolution = mapped.resolution.or(change.resolution);
+            change.refresh_rate = mapped.refresh_rate.or(change.refresh_rate);
+        }
+        Ok((change != ModeChange::default()).then_some(change))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Mixed,
@@ -47,26 +154,13 @@ impl Kind {
     }
 }
 
-pub struct Remapping {
+struct Remapping {
     kind: Kind,
     entries: Vec<Value>,
 }
 
 impl Remapping {
-    pub fn resolve_launch(&self, mode: Option<&str>, sops: bool) -> Result<Option<ModeChange>> {
-        let mut fields = mode.unwrap_or("0x0x0").split('x');
-        let mut requested = [0; 3];
-        for field in &mut requested {
-            *field = unsigned(fields.next().context("missing launch display mode field")?)?;
-        }
-        ensure!(
-            fields.next().is_none(),
-            "unexpected launch display mode field"
-        );
-        self.resolve(requested, sops)
-    }
-
-    pub fn read(
+    fn read(
         json: &str,
         automatic_resolution: bool,
         automatic_refresh: bool,
@@ -88,8 +182,7 @@ impl Remapping {
         Ok(Some(Self { kind, entries }))
     }
 
-    pub fn resolve(&self, requested: [u32; 3], sops: bool) -> Result<Option<ModeChange>> {
-        let [width, height, fps] = requested;
+    fn resolve(&self, requested: ModeChange, sops: bool) -> Result<Option<ModeChange>> {
         for (index, entry) in self.entries.iter().enumerate() {
             let rule = Rule::parse(entry, self.kind).with_context(|| {
                 format!(
@@ -103,8 +196,14 @@ impl Remapping {
             }
             if rule
                 .requested_resolution
-                .is_some_and(|resolution| resolution != [width, height])
-                || rule.requested_fps.is_some_and(|value| value != fps)
+                .is_some_and(|resolution| Some(resolution) != requested.resolution)
+                || rule.requested_fps.is_some_and(|fps| {
+                    requested.refresh_rate
+                        != Some(RefreshRate {
+                            numerator: fps,
+                            denominator: 1,
+                        })
+                })
             {
                 continue;
             }
@@ -218,7 +317,13 @@ mod tests {
             "resolution_only":[{"final_resolution":"1280x720","final_refresh_rate":"invalid"}],
             "refresh_rate_only":[{"final_refresh_rate":"50","requested_resolution":"invalid"}]
         }"#;
-        let mode = [1920, 1080, 60];
+        let mode = ModeChange {
+            resolution: Some([1920, 1080]),
+            refresh_rate: Some(RefreshRate {
+                numerator: 60,
+                denominator: 1,
+            }),
+        };
         let check = |r, f, sops| {
             Remapping::read(json, r, f)
                 .unwrap()
@@ -246,7 +351,13 @@ mod tests {
     #[test]
     fn rejects_a_bad_earlier_rule_and_leaves_unmatched_modes_alone() {
         let parse = |json| Remapping::read(json, true, true).unwrap().unwrap();
-        let mode = [1920, 1080, 60];
+        let mode = ModeChange {
+            resolution: Some([1920, 1080]),
+            refresh_rate: Some(RefreshRate {
+                numerator: 60,
+                denominator: 1,
+            }),
+        };
         assert_eq!(
             parse(r#"{"mixed":[{"requested_fps":"24","final_refresh_rate":"48"}]}"#)
                 .resolve(mode, true)

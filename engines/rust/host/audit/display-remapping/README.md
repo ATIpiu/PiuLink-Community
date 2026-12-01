@@ -1,12 +1,14 @@
 # Windows 显示模式映射
 
-Windows Host 读取现有 `dd_mode_remapping`。允许显示设备配置且存在规则时，根据 `dd_resolution_option` 和 `dd_refresh_rate_option` 选择 `mixed`、`resolution_only` 或 `refresh_rate_only`。规则按既有顺序处理，匹配字段为空时接受任意请求值。原客户端的 SOPS 设置决定是否允许含分辨率条件或结果的规则。要求请求 FPS 为整数，目标刷新率按有理数保留。坏规则或 Windows 不支持的模式会记录原因并沿用当前桌面模式。
+Windows Host 在启用显示准备时读取 `dd_resolution_option` 和 `dd_refresh_rate_option`。两个选项都默认为自动，分别使用客户端请求的分辨率和 FPS。手动模式读取 `dd_manual_resolution` 和 `dd_manual_refresh_rate`。客户端关闭 SOPS 时跳过分辨率修改，仍可修改刷新率。禁用选项保留对应的原桌面设置。
+
+Host 根据仍为自动的选项选择 `dd_mode_remapping` 的 `mixed`、`resolution_only` 或 `refresh_rate_only` 列表。规则按原顺序匹配，空匹配字段接受任意值。首条匹配规则覆盖指定字段，其余字段沿用自动或手动设置。请求 FPS 要求为整数，目标刷新率按有理数保留。配置解析失败或 Windows 拒绝变更时，Host 记录原因，以当前桌面继续串流。
 
 匹配后，Rust 使用与画面采集相同的 DXGI 输出。在授权会话打开、启动应用之前，通过 Windows CCD 验证并临时应用新的显示模式。原始视频协商参数继续用于 RTSP 和编码。应用后读回各显示路径、桌面尺寸和刷新率。会话退出时，如果路径和模式仍与应用时一致，恢复原拓扑。安装版已有的显示恢复日志仍负责自己的事务和故障恢复，规则不会写入 Windows 的持久显示数据库。[Windows CCD 刷新率与目标模式](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_path_target_info)
 
 ## RustAnything 差分
 
-对照程序从锁定版 Sunshine 的 `config.h`、`config.cpp` 和 `display_device.cpp` 提取并编译原函数。Rust 候选直接调用生产解析和匹配代码。41 组全部通过，覆盖三种列表、SOPS、优先顺序、空字段、无匹配、整数溢出、非法输入和小数刷新率。Rust 允许只写实际用到的列表。超出 Windows 有理数表示范围的小数会被拒绝。
+对照程序从 Sunshine 提交 `14ffa6fd` 的 Git 对象中直接提取并编译原函数，包括 `parse_configuration`。142 组全部通过，比较显示准备方式、HDR、分辨率和刷新率。覆盖原 41 组规则，再补充自动、手动、禁用、识别失败、SOPS 开关、空值、最大值、负数、零和整数溢出。Rust 允许只配置实际用到的规则列表。目标刷新率小数超出 Windows 有理数表示范围时拒绝该值。
 
 ```powershell
 cargo build --release --locked --example display-remapping-replay
@@ -14,6 +16,18 @@ python audit/display-remapping/verify.py --source $pinnedSunshine --cxx $gpp --c
 ```
 
 ## Windows 实播
+
+2026-12-01 在 Windows Sandbox 使用独立配对档案，WGC 采集、H.264 串流、Windows 播放器硬件解码，协商 1280×720、30 FPS。下表从对播放进程调用 `CloseMainWindow` 开始计时。窗口消失由窗口句柄确认，Host 空闲由同一 Host 的 `serverinfo` 返回 FREE 且 currentgame 为 0 确认。每组均先观测到播放帧率，最后确认播放器正常退出。计时单位为毫秒，状态轮询间隔 25 毫秒。
+
+| 本轮独立会话 | 实际渲染 FPS | 窗口消失 | Host 空闲 | 播放进程退出 |
+| --- | ---: | ---: | ---: | ---: |
+| 手动选择当前分辨率 | 32.85 | 79 | 298 | 456 |
+| 手动分辨率溢出 | 33.27 | 77 | 356 | 544 |
+| 手动 541.125 Hz，驱动拒绝 | 32.35 | 86 | 335 | 490 |
+| 自动请求 30 Hz，驱动拒绝 | 31.90 | 113 | 329 | 517 |
+| 指定已断开的显示输出 | 32.45 | 76 | 324 | 481 |
+
+五场在启动前、实播中、结束后均读到相同的沙盒桌面模式。配置缺失的输出时，Host 明确记录跳过显示变更，仍能采集桌面。会话回归同时验证配置解析失败会保留上一场待恢复的桌面，显式禁用配置则进入恢复流程。早期手动刷新率试验有一次配对失败；表中数据来自复核修正版，五次均完成。沙盒驱动拒绝异于现状的目标模式，物理屏幕成功切换和还原仍需在这版上复测。首页按钮到 WPF 显示可重连的完整计时另行验收。
 
 隔离的候选 Host 使用既有配对身份，通过本机 Windows 客户端 rev.31 播放 HEVC 720p/60。每次都显示了第一帧和两次后续灰阶变化。SDK 验证确认 4K 显示器支持 160 Hz 与 60 Hz，实播读回如下。
 

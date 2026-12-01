@@ -253,7 +253,7 @@ pub struct VideoSettings {
     pub hevc: i32,
     pub av1: i32,
     pub encoder_options: EncoderOptions,
-    pub display_remapping: Option<display_remap::Remapping>,
+    pub(crate) display_mode: Option<anyhow::Result<display_remap::ModeOptions>>,
     pub(crate) display_preparation: Option<Preparation>,
     pub(crate) display_hdr: DisplayHdrPolicy,
     pub display_release: crate::display_release::DisplayRelease,
@@ -375,22 +375,14 @@ impl VideoSettings {
         let software_av1 = encoder.as_deref() == Some("software") && av1 >= 2;
         let display_preparation = option(config, "dd_configuration_option");
         let preparation = Preparation::read(display_preparation.as_deref());
-        let display_remapping = option(config, "dd_mode_remapping").and_then(|mapping| {
-            if preparation.is_none() {
-                return None;
-            }
-            let automatic = |key| matches!(option(config, key).as_deref(), None | Some("auto"));
-            match display_remap::Remapping::read(
-                &mapping,
-                automatic("dd_resolution_option"),
-                automatic("dd_refresh_rate_option"),
-            ) {
-                Ok(remapping) => remapping,
-                Err(error) => {
-                    eprintln!("Display remapping configuration ignored: {error:#}");
-                    None
-                }
-            }
+        let display_mode = preparation.map(|_| {
+            display_remap::ModeOptions::read(
+                option(config, "dd_resolution_option").as_deref(),
+                option(config, "dd_manual_resolution").unwrap_or_default(),
+                option(config, "dd_refresh_rate_option").as_deref(),
+                option(config, "dd_manual_refresh_rate").unwrap_or_default(),
+                option(config, "dd_mode_remapping").as_deref(),
+            )
         });
         Self {
             capture: option(config, "capture"),
@@ -400,7 +392,7 @@ impl VideoSettings {
             hevc: mode("hevc_mode"),
             av1,
             encoder_options: EncoderOptions::read(config, software_av1),
-            display_remapping,
+            display_mode,
             display_preparation: preparation,
             display_hdr: DisplayHdrPolicy::read(
                 display_preparation.as_deref(),
@@ -421,11 +413,13 @@ mod display_config_tests {
     #[test]
     fn configured_display_policy_reaches_the_authenticated_launch_mode() {
         let mapping = r#"dd_mode_remapping={"mixed":[{"requested_fps":"60","final_resolution":"1600x900"}]}"#;
-        assert!(VideoSettings::read(mapping).display_remapping.is_none());
+        assert!(VideoSettings::read(mapping).display_mode.is_none());
         let enabled = format!("dd_configuration_option=ensure_active\n{mapping}");
         let settings = VideoSettings::read(&enabled);
-        let rules = settings.display_remapping.unwrap();
-        assert!(rules.resolve_launch(Some("1920x1080x60"), false).unwrap().is_none());
+        let rules = settings.display_mode.unwrap().unwrap();
+        let sops_off = rules.resolve_launch(Some("1920x1080x60"), false).unwrap().unwrap();
+        assert_eq!(sops_off.resolution, None);
+        assert_eq!(sops_off.refresh_rate.unwrap().numerator, 60);
         let mapped = rules.resolve_launch(Some("1920x1080x60"), true).unwrap().unwrap();
         assert_eq!(mapped.resolution, Some([1600, 900]));
         assert!(rules.resolve_launch(Some("1920x1080"), true).is_err());
@@ -437,7 +431,7 @@ mod display_config_tests {
         let settings = VideoSettings::read(
             "dd_configuration_option = verify_only\ndd_resolution_option = disabled\ndd_refresh_rate_option = disabled",
         );
-        assert!(settings.display_remapping.is_none());
+        assert!(settings.display_mode.unwrap().unwrap().resolve_launch(None, true).unwrap().is_none());
         assert_eq!(settings.display_hdr.requested(Some("1"), false), Some(true));
         assert_eq!(settings.display_hdr.requested(None, false), Some(false));
         let disabled = VideoSettings::read("dd_configuration_option=verify_only\ndd_hdr_option=disabled");

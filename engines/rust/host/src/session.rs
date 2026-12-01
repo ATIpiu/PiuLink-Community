@@ -6,7 +6,7 @@ use crate::{
     audio_route::{AudioRouteCoordinator, Route},
     diagnostics::{Diagnostics, Event},
     display_modes::{DisplayModes, StreamDisplayMode},
-    engine_config::AudioSinks,
+    engine_config::{display_preparation::Preparation, display_remap::ModeChange, AudioSinks, VideoSettings},
     listener::{Bind, HostAddress},
     teardown_watchdog::{SessionStop, Watchdog},
 };
@@ -39,9 +39,49 @@ struct Active {
 #[derive(Clone)]
 struct DesktopRoute {
     output: Option<String>,
-    mode: Option<crate::engine_config::display_remap::ModeChange>,
-    requested_hdr: Option<bool>,
+    display: Option<NativeDisplay>,
     local_playback: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct NativeDisplay {
+    mode: Option<ModeChange>,
+    hdr: Option<bool>,
+    preparation: Option<Preparation>,
+}
+
+impl NativeDisplay {
+    fn for_launch(video: &VideoSettings, output: Option<&str>, prepared: bool, q: &Query) -> Option<Self> {
+        if prepared {
+            return None;
+        }
+        let Some(options) = &video.display_mode else {
+            // Disabled configuration retains the coordinator's normal recovery path.
+            return Some(Self::default());
+        };
+        if video.output.is_some() && output.is_none() {
+            eprintln!("Display configuration skipped: configured output is not available");
+            return None;
+        }
+        let sops = q.get("sops")
+            .and_then(|value| value.parse::<i32>().ok())
+            .is_some_and(|value| value != 0);
+        let mode = match options.as_ref().map_err(|error| anyhow!("{error:#}"))
+            .and_then(|options| options.resolve_launch(q.get("mode").map(String::as_str), sops))
+        {
+            Ok(mode) => mode,
+            Err(error) => {
+                // A failed configuration must also leave an earlier session's recovery pending.
+                eprintln!("Display configuration skipped: {error:#}");
+                return None;
+            }
+        };
+        Some(Self {
+            mode,
+            hdr: video.display_hdr.requested(q.get("hdrmode").map(String::as_str), false),
+            preparation: video.display_preparation.filter(|choice| *choice != Preparation::Verify),
+        })
+    }
 }
 
 struct SharedDesktop {
@@ -437,23 +477,8 @@ impl Sessions {
                 q.get("localaudioplaymode").map(String::as_str),
                 launch.is_none().then_some(registry.local_playback),
             )?;
-            let mode = video.display_remapping.as_ref().and_then(|mapping| {
-                let sops = q.get("sops")
-                    .and_then(|value| value.parse::<i32>().ok())
-                    .is_some_and(|value| value != 0);
-                match mapping.resolve_launch(requested_mode.as_deref(), sops) {
-                    Ok(change) => change,
-                    Err(error) => {
-                        eprintln!("Display remapping skipped: {error:#}");
-                        None
-                    }
-                }
-            });
-            let requested_hdr = video.display_hdr.requested(
-                q.get("hdrmode").map(String::as_str),
-                prepared_display,
-            );
-            (None, DesktopRoute { output, mode, requested_hdr, local_playback })
+            let display = NativeDisplay::for_launch(video, output.as_deref(), prepared_display, q);
+            (None, DesktopRoute { output, display, local_playback })
         };
         let local_playback = route.local_playback;
         use sha2::{Digest, Sha256};
@@ -479,24 +504,14 @@ impl Sessions {
             }
             lease
         } else {
-            let mode_lease = if prepared_display {
-                None
-            } else {
-                let mut hdr = route.requested_hdr;
-                if hdr.is_some() && video.output.is_some() && route.output.is_none() {
-                    eprintln!("Desktop HDR skipped: configured output is not available");
-                    hdr = None;
-                }
+            let mode_lease = route.display.and_then(|display| {
                 self.display_modes
                     .begin(
                         route.output.clone(),
                         video.adapter.clone(),
-                        route.mode,
-                        hdr,
-                        video.display_preparation.filter(|preparation| {
-                            *preparation != crate::engine_config::display_preparation::Preparation::Verify
-                                && (video.output.is_none() || route.output.is_some())
-                        }),
+                        display.mode,
+                        display.hdr,
+                        display.preparation,
                         video.display_release,
                         application,
                         &stop,
@@ -505,7 +520,7 @@ impl Sessions {
                         eprintln!("Display preparation skipped: {error:#}");
                         None
                     })
-            };
+            });
             DesktopLease::new(route, mode_lease)
         };
         // The first viewer's display must be configured before probing capture/encoding.
@@ -1225,11 +1240,54 @@ mod tests {
     }
 
     #[test]
+    fn native_display_never_applies_an_unavailable_explicit_output_to_the_default() {
+        let request = Query::from([
+            ("mode".into(), "1280x720x60".into()),
+            ("sops".into(), "1".into()),
+        ]);
+        let config = "dd_configuration_option=verify_only";
+        let default_output = VideoSettings::read(config);
+        let default = NativeDisplay::for_launch(&default_output, None, false, &request).unwrap();
+        assert_eq!(default.mode.unwrap().resolution, Some([1280, 720]));
+        let selected_output = VideoSettings::read(&format!("{config}\noutput_name=external"));
+        assert_eq!(NativeDisplay::for_launch(&selected_output, None, false, &request), None);
+        assert_eq!(
+            NativeDisplay::for_launch(&selected_output, Some("selected-id"), false, &request),
+            Some(default),
+        );
+        assert_eq!(
+            NativeDisplay::for_launch(&selected_output, Some("selected-id"), true, &request),
+            None,
+        );
+    }
+
+    #[test]
+    fn invalid_display_requests_leave_pending_recovery_alone_while_disabled_requests_revert() {
+        let request = Query::from([
+            ("mode".into(), "-1x720x60".into()),
+            ("sops".into(), "1".into()),
+        ]);
+        for config in [
+            "dd_configuration_option=ensure_primary",
+            "dd_configuration_option=ensure_primary\ndd_resolution_option=manual\ndd_manual_resolution=invalid",
+            "dd_configuration_option=ensure_primary\ndd_mode_remapping={invalid",
+        ] {
+            assert_eq!(
+                NativeDisplay::for_launch(&VideoSettings::read(config), None, false, &request),
+                None,
+            );
+        }
+        assert_eq!(
+            NativeDisplay::for_launch(&VideoSettings::read("dd_configuration_option=disabled"), None, false, &request),
+            Some(NativeDisplay::default()),
+        );
+    }
+
+    #[test]
     fn desktop_admission_pins_one_output_and_resumes_after_failed_or_successful_switch() {
         let route = DesktopRoute {
             output: Some("first monitor".into()),
-            mode: None,
-            requested_hdr: Some(true),
+            display: Some(NativeDisplay { hdr: Some(true), ..Default::default() }),
             local_playback: false,
         };
         let first = DesktopLease::new(route, None);
@@ -1240,7 +1298,7 @@ mod tests {
         drop(change);
         let (second, unchanged) = DesktopLease::share(group.clone()).unwrap();
         assert_eq!(unchanged.output.as_deref(), Some("first monitor"));
-        assert_eq!(unchanged.requested_hdr, Some(true));
+        assert_eq!(unchanged.display.unwrap().hdr, Some(true));
         assert!(first.begin_capture_change().is_none());
         assert!(second.begin_capture_change().is_none());
         drop(second);
@@ -1249,7 +1307,7 @@ mod tests {
         change.switched("second monitor".into());
         let (_, current) = DesktopLease::share(group.clone()).unwrap();
         assert_eq!(current.output.as_deref(), Some("second monitor"));
-        assert!(current.mode.is_none());
+        assert!(current.display.unwrap().mode.is_none());
         assert!(!current.local_playback);
         let change = first.begin_capture_change().unwrap();
         let group = Arc::downgrade(group);

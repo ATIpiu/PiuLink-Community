@@ -16,24 +16,33 @@ args.output.mkdir(parents=True, exist_ok=True)
 work = Path(tempfile.mkdtemp(prefix="display-remapping-", dir=args.output)).resolve()
 here = Path(__file__).resolve().parent
 env = dict(os.environ, PATH=str(args.cxx.resolve().parent) + os.pathsep + os.environ["PATH"])
+revision = "14ffa6fdaa53f7b51512be2b3d24f3939695403c"
+sources = {
+    path: subprocess.check_output(["git", "-C", str(args.source), "show", f"{revision}:{path}"], encoding="utf-8")
+    for path in ("src/config.h", "src/config.cpp", "src/display_device.cpp")
+}
 
 
 def extract(source, start, end, filename):
-    text = (args.source / source).read_text(encoding="utf-8")
+    text = sources[source]
     first = text.index(start)
     last = text.index(end, first)
     (work / filename).write_text(text[first:last], encoding="utf-8")
 
 
-extract("src/config.h", "enum class resolution_option_e", "config_option_e configuration_option;", "config_types.inc")
-extract("src/config.cpp", "video_t::dd_t::mode_remapping_t mode_remapping_from_view", "  }  // namespace dd", "config_parser.inc")
+extract("src/config.h", "enum class config_option_e", "config_option_e configuration_option;", "config_types.inc")
+extract("src/config.cpp", "video_t::dd_t::config_option_e config_option_from_view", "  }  // namespace dd", "config_parser.inc")
 extract("src/display_device.cpp", "unsigned int stou(", "     * @brief Parse device preparation", "mode_parsers.tmp")
 # Drop the start of the documentation comment for the next function.
 part = (work / "mode_parsers.tmp").read_text(encoding="utf-8")
 (work / "mode_parsers.inc").write_text(re.sub(r"/\*\*\s*$", "", part), encoding="utf-8")
+extract("src/display_device.cpp", "std::optional<SingleDisplayConfiguration::DevicePreparation> parse_device_prep_option(", "     * @brief Indicates which remapping", "mode_options.tmp")
+part = (work / "mode_options.tmp").read_text(encoding="utf-8")
+(work / "mode_options.inc").write_text(re.sub(r"/\*\*\s*$", "", part), encoding="utf-8")
 extract("src/display_device.cpp", "enum class remapping_type_e", "     * @brief Construct a settings manager", "remapping.tmp")
 part = (work / "remapping.tmp").read_text(encoding="utf-8")
 (work / "remapping.inc").write_text(re.sub(r"/\*\*\s*$", "", part), encoding="utf-8")
+extract("src/display_device.cpp", "std::variant<failed_to_parse_tag_t, configuration_disabled_tag_t, SingleDisplayConfiguration> parse_configuration(", "}  // namespace display_device", "parse_configuration.inc")
 
 
 def run(*command, **kwargs):
@@ -45,10 +54,15 @@ shutil.copy2(args.candidate.resolve(), work / "candidate.exe")
 cases = []
 
 
-def case(name, *, groups=None, flags=(1, 1, 1), mode=(1920, 1080, 60)):
+def case(name, *, groups=None, flags=(1, 1, 1), mode=(1920, 1080, 60),
+         prep="verify_only", hdr="auto", request_hdr=1, manual=("2560x1440", "59.9400")):
     tree = dict(mixed=[], resolution_only=[], refresh_rate_only=[])
     tree.update(groups or {})
-    cases.append({"name": name, "args": [*map(str, flags + mode), json.dumps(tree)]})
+    modes = {0: "disabled", 1: "auto", 2: "manual", 3: "unrecognized"}
+    res, fps, sops = flags
+    args = [prep, modes[res], modes[fps], hdr, *map(str, (sops, request_hdr, *mode)),
+            *manual, json.dumps(tree)]
+    cases.append({"name": name, "args": args})
 
 
 mixed = [
@@ -85,6 +99,24 @@ case("sops-off-requested-resolution", flags=(1, 1, 0), groups=dict(mixed=[
 case("sops-off-final-resolution", flags=(1, 1, 0), groups=dict(mixed=[
       dict(final_resolution="1280x720", final_refresh_rate="90"), dict(final_refresh_rate="120")]))
 case("zero-decimal", groups=dict(mixed=[dict(final_refresh_rate="0.00000")]))
+for prep in ("disabled", "verify_only", "ensure_active", "ensure_primary", "ensure_only_display", "unknown"):
+    for sops in (0, 1):
+        for res, fps in ((2, 2), (2, 1), (1, 2), (2, 0), (0, 2), (3, 3)):
+            flags = (res, fps, sops)
+            case(f"manual-{prep}-{flags}", prep=prep, flags=flags, groups=all_groups)
+for label, value in (("empty", " "), ("zero", "0x0"), ("too-large", "4294967296x720"),
+                     ("max", "4294967295x1"), ("upper-x", "1280X720"), ("spaced", " 001280x0720 ")):
+    for sops in (0, 1):
+        case(f"manual-resolution-{label}-{sops}", flags=(2, 1, sops), manual=(value, "60"))
+for label, value in (("empty", ""), ("zero", "0.000000000000"), ("too-large", "4294967296"),
+                     ("max", "4294967295"), ("leading-dot", ".06"), ("trailing-dot", "59.")):
+    case(f"manual-refresh-{label}", flags=(1, 2, 0), manual=("2560x1440", value))
+for mode in ((-1, 1080, 60), (1920, -1, 60), (1920, 1080, -60), (0, 0, 0)):
+    for sops in (0, 1):
+        case(f"launch-dimensions-{mode}-{sops}", flags=(1, 1, sops), mode=mode)
+case("hdr-off-automatic", request_hdr=0)
+case("hdr-ignored-explicit-off", hdr="disabled")
+case("hdr-ignored-unrecognized", hdr="invalid")
 (work / "inputs.jsonl").write_text("".join(json.dumps(case) + "\n" for case in cases), encoding="utf-8")
 run(args.rust_anything.resolve(), "app", "record", ".", "--no-traps", "--name", "display-remapping",
     "--inputs", "inputs.jsonl", "--", "./original.exe")
