@@ -9,7 +9,7 @@ use windows::{
     core::{HRESULT, PCWSTR},
     Win32::{
         Foundation::RPC_E_CHANGED_MODE,
-        Media::Audio::{ERole, DEVICE_STATE_ACTIVE},
+        Media::Audio::{ERole, DEVICE_STATE, DEVICE_STATE_ACTIVE},
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
         },
@@ -65,18 +65,7 @@ impl DisplayAudioContext {
         let changes: [Option<Change>; 3] = com(|| {
             let devices = Devices::open()?;
             let after = host_defaults(&devices)?;
-            let endpoints = active_endpoint_ids(&devices)?;
-            Ok(std::array::from_fn(|index| {
-                let before = self.before[index].as_ref()?;
-                let fallback = &after[index];
-                if fallback.as_ref() == Some(before) || endpoints.contains(before) {
-                    return None;
-                }
-                Some(Change {
-                    before: before.clone(),
-                    fallback: fallback.clone(),
-                })
-            }))
+            observed_changes(&self.before, &after, |id| is_active(&devices, id))
         })?;
         let observed = self
             .observed
@@ -230,7 +219,7 @@ fn attempt(generation: &str) -> Result<()> {
 fn restoration(
     changes: &[Option<Change>; 3],
     current: &Defaults,
-    available: impl Fn(&str) -> bool,
+    available: impl Fn(&str) -> Result<bool>,
 ) -> Result<Defaults> {
     let mut desired = current.clone();
     for (index, change) in changes.iter().enumerate() {
@@ -239,7 +228,7 @@ fn restoration(
             .filter(|change| current[index] == change.fallback)
         {
             ensure!(
-                available(&change.before),
+                available(&change.before)?,
                 "waiting for the pre-topology audio endpoint"
             );
             desired[index] = Some(change.before.clone());
@@ -288,26 +277,41 @@ fn read_role(devices: &Devices, role: ERole) -> Result<Option<String>> {
     }
 }
 
-fn is_active(devices: &Devices, id: &str) -> bool {
+fn observed_changes(
+    before: &Defaults,
+    after: &Defaults,
+    active: impl Fn(&str) -> Result<bool>,
+) -> Result<[Option<Change>; 3]> {
+    let mut changes = std::array::from_fn(|_| None);
+    for (i, previous) in before.iter().enumerate() {
+        if let Some(id) = previous {
+            if after[i].as_ref() != Some(id) && !active(id)? {
+                changes[i] = Some(Change {
+                    before: id.clone(),
+                    fallback: after[i].clone(),
+                });
+            }
+        }
+    }
+    Ok(changes)
+}
+
+fn is_active(devices: &Devices, id: &str) -> Result<bool> {
     let id = windows::core::HSTRING::from(id);
-    unsafe {
+    endpoint_availability(unsafe {
         devices
             .0
             .GetDevice(PCWSTR(id.as_ptr()))
             .and_then(|device| device.GetState())
-    }
-    .is_ok_and(|state| state == DEVICE_STATE_ACTIVE)
+    })
 }
 
-fn active_endpoint_ids(devices: &Devices) -> Result<Vec<String>> {
-    let active = unsafe {
-        devices
-            .0
-            .EnumAudioEndpoints(windows::Win32::Media::Audio::eRender, DEVICE_STATE_ACTIVE)?
-    };
-    (0..unsafe { active.GetCount()? })
-        .map(|index| super::take_string(unsafe { active.Item(index)?.GetId()? }))
-        .collect()
+fn endpoint_availability(state: windows::core::Result<DEVICE_STATE>) -> Result<bool> {
+    match state {
+        Ok(state) => Ok(state == DEVICE_STATE_ACTIVE),
+        Err(error) if error.code() == NO_ENDPOINT => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(super) fn com<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -331,6 +335,40 @@ mod tests {
     }
 
     #[test]
+    fn observes_only_changed_defaults_and_preserves_endpoint_errors() {
+        let before = defaults([Some("unchanged"), Some("detached"), Some("still-active")]);
+        let after = defaults([Some("unchanged"), None, Some("new")]);
+        let changes = observed_changes(&before, &after, |id| match id {
+            "detached" => Ok(false),
+            "still-active" => Ok(true),
+            _ => panic!("unrelated or unchanged endpoint queried"),
+        })
+        .unwrap();
+        assert!(changes[0].is_none() && changes[2].is_none());
+        let changed = changes[1].as_ref().unwrap();
+        assert_eq!(changed.before, "detached");
+        assert!(changed.fallback.is_none());
+        let failed_query = |_: &str| -> Result<bool> { anyhow::bail!("Core Audio unavailable") };
+        assert!(observed_changes(&before, &after, failed_query).is_err());
+        assert!(restoration(&changes, &after, failed_query).is_err());
+    }
+
+    #[test]
+    fn endpoint_state_distinguishes_absence_from_a_failed_query() {
+        use windows::Win32::Media::Audio::{
+            DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED,
+        };
+        assert!(endpoint_availability(Ok(DEVICE_STATE_ACTIVE)).unwrap());
+        for state in [DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED] {
+            assert!(!endpoint_availability(Ok(state)).unwrap());
+        }
+        assert!(!endpoint_availability(Err(NO_ENDPOINT.into())).unwrap());
+        let denied = HRESULT(0x8007_0005u32 as i32);
+        let error = endpoint_availability(Err(denied.into())).unwrap_err();
+        assert_eq!(error.downcast_ref::<windows::core::Error>().unwrap().code(), denied);
+    }
+
+    #[test]
     fn display_restoration_waits_for_its_endpoint_and_preserves_other_roles() {
         let changes = [
             Some(Change {
@@ -347,9 +385,9 @@ mod tests {
             }),
         ];
         let current = defaults([Some("fallback"), Some("user-selected"), None]);
-        assert!(restoration(&changes, &current, |endpoint| endpoint != "hdmi").is_err());
+        assert!(restoration(&changes, &current, |endpoint| Ok(endpoint != "hdmi")).is_err());
         assert_eq!(
-            restoration(&changes, &current, |_| true).unwrap(),
+            restoration(&changes, &current, |_| Ok(true)).unwrap(),
             defaults([Some("hdmi"), Some("user-selected"), Some("speaker")]),
         );
         let superseded = defaults([
@@ -358,7 +396,7 @@ mod tests {
             Some("headphones"),
         ]);
         assert_eq!(
-            restoration(&changes, &superseded, |_| false).unwrap(),
+            restoration(&changes, &superseded, |_| Ok(false)).unwrap(),
             superseded
         );
     }
@@ -373,7 +411,21 @@ mod tests {
         let captured = DisplayAudioContext::capture().unwrap();
         let (before, ids) = com(|| {
             let devices = Devices::open()?;
-            Ok((read_defaults(&devices)?, active_endpoint_ids(&devices)?))
+            let endpoints = devices.endpoints()?;
+            assert!(!endpoints.is_empty());
+            for fields in &endpoints {
+                assert!(is_active(&devices, &fields[0])?);
+                assert_eq!(
+                    super::super::matched(&endpoints, &fields[0], false),
+                    Some(fields[0].as_str())
+                );
+                for attribute in fields.iter().skip(1).filter(|value| !value.is_empty()) {
+                    assert!(super::super::matched(&endpoints, attribute, false).is_some());
+                }
+            }
+            let absent = format!("{{0.0.0.00000000}}.{{{}}}", uuid::Uuid::new_v4());
+            assert!(!is_active(&devices, &absent)?);
+            Ok((read_defaults(&devices)?, endpoints))
         })
         .unwrap();
         assert_eq!(captured.before, before);
@@ -381,7 +433,7 @@ mod tests {
             generation: "old-generation".to_owned(),
             roles: [
                 Some(Change {
-                    before: format!("sandbox-detached-{}", uuid::Uuid::new_v4()),
+                    before: format!("{{0.0.0.00000000}}.{{{}}}", uuid::Uuid::new_v4()),
                     fallback: before[0].clone(),
                 }),
                 None,

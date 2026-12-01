@@ -214,6 +214,9 @@ impl Devices {
 }
 
 fn matched<'a>(devices: &'a [[String; 4]], name: &str, adapter_only: bool) -> Option<&'a str> {
+    if name.is_empty() {
+        return None;
+    }
     for index in (if adapter_only { 3 } else { 0 })..4 {
         if let Some(device) = devices.iter().find(|d| d[index] == name) {
             return Some(&device[0]);

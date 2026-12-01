@@ -1,0 +1,14 @@
+@matched@
+fn main() {
+    let mask = std::env::args().nth(1).unwrap().parse::<usize>().unwrap();
+    let inventory = [
+        ["D1","Friendly","Desc","Steam Streaming Speakers"], ["D2","D1","Friendly","Desc"],
+        ["D3","Shared","","Adapter"], ["D4","Shared","Desc","Adapter"]
+    ].into_iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, d)| d.map(str::to_owned)).collect::<Vec<_>>();
+    for name in ["D1","D2","D3","D4","Friendly","Desc","Shared","Adapter","Steam Streaming Speakers","unknown","shared",""] {
+        let found = matched(&inventory, name, false);
+        println!("{}:{}", u8::from(found.is_some()), found.unwrap_or("-"));
+    }
+    println!("steam:{}", matched(&inventory,"Steam Streaming Speakers",true).unwrap_or("-"));
+}

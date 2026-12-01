@@ -99,3 +99,62 @@ The local Sandbox results are `audio-route-startup-recovery.json`,
 `audio-route-known-client-53419.json` and the corresponding `.raw` PCM under
 `work/windows-sandbox-qa/0.2.185.68/results` in the QA workspace. Both tests
 used SHA-256 `B993039BFCB062D563C3CF01C9DB4378BA75C3640EE82B92AFA1C9AC824E786D`.
+
+## Windows sink availability and audio control startup
+
+Pinned Sunshine `14ffa6fdaa53f7b51512be2b3d24f3939695403c` asks
+`IMMDeviceEnumerator::EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)`.
+Its preferred match is endpoint ID, then device friendly name, description,
+and finally adapter friendly name. For automatic Steam selection it searches
+only the adapter field. The native Host's `Devices::endpoints`, `matched` and
+`Route::select` apply those rules to configured route names.
+
+`verify_sink_availability.py` compiled the pinned `is_sink_available`,
+`match_steam_speakers`, `match_all_fields` and `find_device_id` against a
+fixture implementing the Windows collection and property reads. RustAnything
+5.0.2 compared them with the production Rust matcher across all 16 active
+subsets of four endpoints. Each case checked 12 queries and the Steam adapter
+selection, including competing field priorities, duplicate friendly names, a
+missing property, case mismatches and unknown or empty names. All 208 results
+agreed. Rust explicitly rejects an empty selector so unreadable properties
+represented as empty strings cannot count as an available device.
+
+For display recovery, Sunshine keeps an audio context and polls for the saved
+Host endpoint or its configured fallback. Rust takes the actual default ID
+for each role, observes a role falling back when its device goes away, and
+recovers only recorded changes. It now queries the changed role's saved ID
+directly using `GetDevice` and `GetState`. An unrelated endpoint disappearing
+during enumeration can no longer abort that observation. An inactive state or
+`ERROR_NOT_FOUND` means unavailable. Failures such as access denied propagate
+so a failed query cannot create a false disappearance record.
+
+The three focused tests cover active, disabled, not-present and unplugged
+states, missing devices, failed reads and independent user choices. All 17
+audio route unit tests passed. A separate Windows Sandbox run read one real
+active endpoint, checked its ID and returned properties, and confirmed that a
+well-formed missing ID returned unavailable. A private recovery journal
+waited for the missing device and retired stale work while preserving all
+three actual Windows defaults. Windows returned `E_INVALIDARG` for a
+malformed endpoint ID during fixture development. The final guest test passed
+in 0.11 s. The workspace receipt is
+`work/windows-sandbox-qa/0.2.185.68/results/readonly-audio-endpoint-recovery.log`.
+
+Sunshine's audio-control constructor creates the policy object and enumerator
+up front. Rust creates the enumerator for discovery and creates the policy
+object when a selection or recovery requires writes. An unmodified default
+capture can therefore proceed without opening the policy writer. The Host
+uses DXGI in capture discovery and initializes the COM apartment for the
+audio worker or recovery operation. Its startup recovery requires an owned
+journal. The successful paired Windows route and restart receipts above cover
+the normal COM paths. Injection of both constructor failures and independent
+physical HDMI hotplug remain open.
+
+One distinct factory behavior remains missing. On x64 Sunshine defaults
+`install_steam_audio_drivers` to true. With no active Steam adapter it tries
+the vendor's local `SteamStreamingSpeakers.inf` via `DiInstallDriverW`;
+failure still permits normal playback. The native Rust Host uses a previously
+installed Steam adapter but has no equivalent driver installation path.
+The PiuLink virtual microphone installer handles a separate device.
+
+To replay the field selection, run
+`python verify_sink_availability.py --source SUNSHINE_GIT --cxx G++.EXE --rustc RUSTC.EXE --rust-anything RUST-ANYTHING.EXE --output SCRATCH`.
