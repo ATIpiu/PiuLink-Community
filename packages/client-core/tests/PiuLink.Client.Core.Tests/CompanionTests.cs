@@ -185,12 +185,17 @@ internal static class CompanionTests
         const int httpsPort = 49184;
         const string pending = "<cancel>0</cancel><cancelpending>1</cancelpending>";
         var endpoint = HostEndpoint.Parse("127.24.19.7:49189");
-        static HttpResponseMessage Reply(string xml, HttpStatusCode status = HttpStatusCode.OK) =>
-            new(status) { Content = new StringContent($"<root status_code=\"{(int)status}\">{xml}</root>") };
+        static HttpResponseMessage Reply(string xml, HttpStatusCode status = HttpStatusCode.OK, int? xmlStatus = null) =>
+            new(status) { Content = new StringContent($"<root status_code=\"{xmlStatus ?? (int)status}\">{xml}</root>") };
         static string Status(string id, int app, string state, int pair = 1) =>
             $"<uniqueid>{id}</uniqueid><PairStatus>{pair}</PairStatus><currentgame>{app}</currentgame><state>{state}</state>";
 
-        foreach (var slow in new[] { false, true })
+        foreach (var cancelReply in new[]
+        {
+            Reply("<cancel>1</cancel>"),
+            Reply(pending, xmlStatus: 503),
+            Reply(pending, HttpStatusCode.ServiceUnavailable)
+        })
         {
             var requests = new List<string>();
             using var control = new GameStreamSessionControl(endpoint, hostId, httpsPort, new HttpClient(new Handler(request =>
@@ -202,8 +207,7 @@ internal static class CompanionTests
                 requests.Add(uri.AbsolutePath);
                 return Task.FromResult(requests.Count switch
                 {
-                    1 when slow => Reply(pending, HttpStatusCode.ServiceUnavailable),
-                    1 => Reply("<cancel>1</cancel>"),
+                    1 => cancelReply,
                     2 => Reply(Status(hostId, 42, "SUNSHINE_SERVER_BUSY")),
                     _ => Reply(Status(hostId.ToUpperInvariant(), 0, "SUNSHINE_SERVER_FREE"))
                 });
@@ -216,9 +220,12 @@ internal static class CompanionTests
         foreach (var (response, expectedCalls) in new[]
         {
             (Reply("<cancel>0</cancel>", HttpStatusCode.ServiceUnavailable), 1),
+            (Reply("<cancel>0</cancel>", xmlStatus: 503), 1),
+            (Reply(pending), 1),
+            (Reply(pending, xmlStatus: 403), 1),
             (Reply("<cancel>0</cancel><cancelpending>0</cancelpending>", HttpStatusCode.ServiceUnavailable), 1),
-            (Reply(pending, HttpStatusCode.Unauthorized), 1),
-            (Reply(pending, HttpStatusCode.Forbidden), 1),
+            (Reply(pending, HttpStatusCode.Unauthorized, xmlStatus: 503), 1),
+            (Reply(pending, HttpStatusCode.Forbidden, xmlStatus: 503), 1),
             (Reply(Status(Guid.NewGuid().ToString(), 0, "SUNSHINE_SERVER_FREE")), 2),
             (Reply(Status(hostId, 0, "SUNSHINE_SERVER_FREE", pair: 0)), 2),
             (Reply($"<uniqueid>{hostId}</uniqueid><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state>"), 2)

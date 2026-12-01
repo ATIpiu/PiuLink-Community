@@ -52,12 +52,15 @@ public sealed class GameStreamSessionControl : IDisposable
     private async Task SendCancelAsync(int port, CancellationToken token)
     {
         using var response = await SendRequestAsync(port, "cancel", token).ConfigureAwait(false);
-        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
-        {
-            var pending = await QtCompanionIdentity.ReadXmlBodyAsync(response, token).ConfigureAwait(false);
-            if (IsPendingCancel(pending)) return;
-        }
-        var xml = await ReadSuccessXmlAsync(response, token).ConfigureAwait(false);
+        var status = response.StatusCode;
+        if (!response.IsSuccessStatusCode && status != HttpStatusCode.ServiceUnavailable)
+            response.EnsureSuccessStatusCode();
+        var xml = await QtCompanionIdentity.ReadXmlBodyAsync(response, token).ConfigureAwait(false);
+        // GameStream carries its own status in XML even when the HTTP envelope is 200.
+        if (status is (HttpStatusCode.OK or HttpStatusCode.ServiceUnavailable) && IsPendingCancel(xml))
+            return;
+        response.EnsureSuccessStatusCode();
+        GameStreamHttpClient.EnsureXmlStatusOk(xml);
         if (!GameStreamHttpClient.IsQuitAccepted(xml))
             throw new IOException("Host 未接受结束串流的请求。");
     }
