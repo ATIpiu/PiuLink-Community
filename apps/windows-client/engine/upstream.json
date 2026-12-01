@@ -34,6 +34,7 @@
     "patches/0023-rust-throughput-history.patch",
     "patches/0024-zero-video-decoder-padding.patch",
     "patches/0025-rust-virtual-gamepad-bridge.patch",
+    "patches/0026-rust-host-selection.patch",
     "patches/0027-rust-decoder-fallback.patch"
   ],
   "dependencyPatches": [

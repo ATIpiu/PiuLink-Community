@@ -50,6 +50,8 @@ mod client_render_color;
 mod client_auto_bitrate;
 #[cfg(any(target_os = "windows", test))]
 mod client_connection;
+#[cfg(any(target_os = "windows", test))]
+mod client_host;
 #[cfg(target_os = "windows")]
 mod client_control_cipher;
 #[cfg(any(target_os = "windows", test))]
