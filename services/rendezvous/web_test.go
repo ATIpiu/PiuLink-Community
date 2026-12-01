@@ -65,6 +65,16 @@ func TestWebInviteRolesAndExpiry(t *testing.T) {
 	if got := call("connect", room, webSignal{Action: "poll", ID: id}, 200); got.Action != "reject" {
 		t.Fatal("missing rejection")
 	}
+	call("host", owner, webSignal{Action: "close"}, 204)
+	call("host", owner, webSignal{Action: "poll"}, 200)
+	call("connect", room, offer, 200)
+	call("connect", room, webSignal{Action: "cancel", ID: strings.Repeat("c", 64)}, 409)
+	call("connect", room, webSignal{Action: "cancel", ID: id}, 204)
+	call("connect", room, webSignal{Action: "cancel", ID: id}, 204)
+	if got := call("host", owner, webSignal{Action: "poll"}, 200); got.Action != "cancelled" || got.ID != id {
+		t.Fatal("host did not observe the cancelled request")
+	}
+	call("host", owner, webSignal{"answer", id, desc}, 409)
 	now = now.Add(100 * time.Second)
 	call("connect", room, offer, 404)
 }

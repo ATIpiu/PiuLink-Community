@@ -149,6 +149,8 @@ func (d *directory) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 	case host && q.Action == "poll":
 		if room.state == "waiting" {
 			reply("offer", room.offer)
+		} else if room.state == "cancelled" {
+			reply("cancelled", webDescription{})
 		} else {
 			reply("idle", webDescription{})
 		}
@@ -167,6 +169,13 @@ func (d *directory) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 		}
 		room.state = q.Action
 		room.answer = q.Description
+		w.WriteHeader(204)
+	case connect && q.Action == "cancel":
+		if !credential.MatchString(q.ID) || room.id != q.ID || (room.state != "waiting" && room.state != "cancelled") {
+			w.WriteHeader(409)
+			break
+		}
+		room.state = "cancelled"
 		w.WriteHeader(204)
 	case connect && (q.Action == "offer" || q.Action == "poll"):
 		if !credential.MatchString(q.ID) {

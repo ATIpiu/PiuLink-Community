@@ -9,6 +9,7 @@
   const hex = data => Array.from(new Uint8Array(data), x => x.toString(16).padStart(2, "0")).join("");
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   let pc, channel, stopped = false, frame, pendingImage = null, decoding = false;
+  let cancelOffer;
   let grant = "", requestPending = false, voiceSender, microphone, callGeneration = 0;
   let lastChat = -Infinity;
   const screen = el("screen");
@@ -137,8 +138,11 @@
     const sdp=pc.localDescription.sdp, mac=hex(await crypto.subtle.sign("HMAC",key,payload("offer",sdp)));
     if (stopped) return;
     status("WebRTC 直连 · 正在向主机提交连接请求…");
+    cancelOffer = () => fetch("./web/v1/connect", {method:"POST", cache:"no-store", redirect:"error",
+      referrerPolicy:"no-referrer", keepalive:true, headers:{"Authorization":"Bearer "+room,"Content-Type":"application/json"},
+      body:JSON.stringify({action:"cancel",id})}).catch(()=>{});
     let response=await signal({action:"offer",id,description:{sdp,mac}});
-    if (stopped) return;
+    if (stopped) { cancelOffer(); return; }
     el("code").textContent=id.slice(0,6).toUpperCase();
     status(presentation ? "等待主机核对确认码并允许观看…" : "等待 Host 确认此码并允许键鼠控制…");
     const deadline=Date.now()+65000;
@@ -203,7 +207,10 @@
       if (!stopped) el("voiceStatus").textContent="无法使用麦克风，请检查浏览器权限。";
     } finally { button.disabled=false; }
   };
-  el("cancelConnect").onclick=()=>end("已取消连接。要再次连接，请向主机索取新链接。");
+  el("cancelConnect").onclick=()=>{
+    end("已取消连接。要再次连接，请向主机索取新链接。");
+    cancelOffer?.();
+  };
   el("disconnect").onclick=()=>end("你已断开连接。");window.addEventListener("pagehide",()=>end("已断开。"));
   if (!match || !window.isSecureContext || !window.RTCPeerConnection || !window.crypto?.subtle) {
     el("connect").disabled=true;status(match?"请使用支持 WebRTC 的现代 HTTPS 浏览器。":"请打开 Host 生成的完整网页访问链接。");

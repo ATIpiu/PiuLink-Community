@@ -140,18 +140,33 @@ func run(ctx context.Context, base string, presentation bool, decisions <-chan d
 					return errors.New("网页邀请校验失败，已关闭此次访问")
 				}
 				notify("approval", reply.ID)
-				select {
-				case <-ctx.Done():
-					return nil
-				case <-time.After(40 * time.Second):
-					reject(reply.ID)
-					return errors.New("等待本机确认超时")
-				case v := <-decisions:
-					if v.ID != reply.ID || !v.Allow {
-						reject(reply.ID)
+				approvalTimeout := time.NewTimer(40 * time.Second)
+				poll := time.NewTicker(time.Second)
+				defer approvalTimeout.Stop()
+				defer poll.Stop()
+			approval:
+				for {
+					select {
+					case <-ctx.Done():
 						return nil
+					case <-approvalTimeout.C:
+						reject(reply.ID)
+						return errors.New("等待本机确认超时")
+					case <-poll.C:
+						check, err := dir.post(ctx, signal{Action: "poll"})
+						if err == nil && check.Action == "cancelled" && check.ID == reply.ID {
+							return errors.New("浏览器已取消连接")
+						}
+					case v := <-decisions:
+						if v.ID != reply.ID || !v.Allow {
+							reject(reply.ID)
+							return nil
+						}
+						break approval
 					}
 				}
+				poll.Stop()
+				approvalTimeout.Stop()
 				return servePeer(ctx, u, dir, key, reply, suffix, decisions)
 			}
 		}
