@@ -46,8 +46,9 @@ struct DesktopRoute {
 
 struct SharedDesktop {
     access: Mutex<DesktopAccess>,
-    feeds: Arc<crate::shared_capture::CaptureFeeds>,
+    // Publish the lease's final owner before the capture feeds can disappear.
     _mode: Option<StreamDisplayMode>,
+    feeds: Arc<crate::shared_capture::CaptureFeeds>,
 }
 
 struct DesktopAccess {
@@ -69,8 +70,8 @@ impl DesktopLease {
                 users: 1,
                 switching: false,
             }),
-            feeds: Arc::default(),
             _mode: mode,
+            feeds: Arc::default(),
         }))
     }
 

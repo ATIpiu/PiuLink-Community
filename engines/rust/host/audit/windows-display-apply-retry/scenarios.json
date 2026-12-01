@@ -16,6 +16,6 @@
   {"name":"terminal-replacement-cancels-older-apply","first":"wait,ok","replacement":"mode","action":"replace","trace":["A:wait","replace","B:mode"],"delays":[250,0]},
   {"name":"shutdown-replaces-apply-with-revert","first":"wait,ok","replacement":"","action":"shutdown","trace":["A:wait","shutdown","restore"],"delays":[250,0]},
   {"name":"additional-viewer-before-capture-bind","first":"wait,ok","replacement":"","action":"share","trace":["A:wait","share","A:ok"],"delays":[250,4750]},
-  {"name":"last-viewer-with-retained-app","first":"wait,ok","replacement":"","action":"retained","trace":["A:wait","retained","A:ok"],"delays":[250,4750],"candidate":["A:wait","retained"]},
-  {"name":"capture-binds-before-retry","first":"wait,ok","replacement":"","action":"bind","trace":["A:wait","bind","A:ok"],"delays":[250,4750],"candidate":["A:wait","bind"]}
+  {"name":"last-viewer-with-retained-app","first":"wait,ok","replacement":"","action":"retained","trace":["A:wait","retained","A:ok"],"delays":[250,4750]},
+  {"name":"capture-binds-before-retry","first":"wait,ok","replacement":"","action":"bind","trace":["A:wait","bind","A:ok"],"delays":[250,4750]}
 ]

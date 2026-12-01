@@ -53,14 +53,36 @@ type AppliedLease = Mutex<Option<Applied>>;
 struct PendingApply {
     target: Target,
     deadline: Instant,
-    lease: Weak<AppliedLease>,
-    stops: Vec<Weak<SessionStop>>,
-    capture: Option<Weak<CaptureFeeds>>,
+    owner: ApplyOwner,
+}
+
+enum ApplyOwner {
+    Viewers {
+        lease: Weak<AppliedLease>,
+        stops: Vec<Weak<SessionStop>>,
+        capture: Option<Weak<CaptureFeeds>>,
+    },
+    Application {
+        application: Weak<ApplicationSession>,
+        release_delay: Duration,
+    },
 }
 
 impl PendingApply {
     fn belongs_to(&self, lease: &Arc<AppliedLease>) -> bool {
-        self.lease.ptr_eq(&Arc::downgrade(lease))
+        matches!(&self.owner, ApplyOwner::Viewers { lease: current, .. }
+            if current.ptr_eq(&Arc::downgrade(lease)))
+    }
+}
+
+impl ApplyOwner {
+    fn permits_write(&self) -> bool {
+        match self {
+            Self::Viewers { lease, stops, .. } => {
+                lease.strong_count() > 0 && has_live_receiver(stops)
+            }
+            Self::Application { application, .. } => application_accepts_apply(application),
+        }
     }
 }
 
@@ -71,17 +93,31 @@ fn has_live_receiver(stops: &[Weak<SessionStop>]) -> bool {
 }
 
 impl State {
-    fn cancel_apply(&mut self, lease: &Arc<AppliedLease>) -> bool {
-        if self
-            .apply
-            .as_ref()
-            .is_some_and(|pending| pending.belongs_to(lease))
-        {
-            self.apply = None;
-            true
-        } else {
-            false
+    fn finish_apply_lease(
+        &mut self,
+        lease: &Arc<AppliedLease>,
+        application: Option<&Weak<ApplicationSession>>,
+        release: DisplayRelease,
+    ) -> bool {
+        let Some(pending) = self.apply.as_mut().filter(|pending| pending.belongs_to(lease))
+        else {
+            return false;
+        };
+        // Only a session that reached PLAY can leave an application-owned request.
+        if !self.closed && matches!(pending.owner, ApplyOwner::Viewers { capture: Some(_), .. }) {
+            if let Some(application) =
+                application.filter(|app| release.wait_for_application(application_accepts_apply(app)))
+            {
+                pending.owner = ApplyOwner::Application {
+                    application: application.clone(),
+                    release_delay: release.delay,
+                };
+                eprintln!("Display apply retry retained for the running application");
+                return true;
+            }
         }
+        self.apply = None;
+        true
     }
 }
 
@@ -106,6 +142,12 @@ fn application_running(application: Option<&Weak<ApplicationSession>>) -> bool {
     application
         .and_then(Weak::upgrade)
         .is_some_and(|app| !app.done.load(Ordering::Acquire))
+}
+
+fn application_accepts_apply(application: &Weak<ApplicationSession>) -> bool {
+    application.upgrade().is_some_and(|app| {
+        !app.stop.load(Ordering::Acquire) && !app.done.load(Ordering::Acquire)
+    })
 }
 
 impl Pending {
@@ -136,15 +178,19 @@ pub struct StreamDisplayMode {
 impl StreamDisplayMode {
     pub(crate) fn add_viewer(&self, stop: &Arc<SessionStop>) {
         let mut state = self.reversion.state.lock().unwrap();
-        if let Some(pending) = state.apply.as_mut().filter(|pending| pending.belongs_to(&self.applied)) {
-            pending.stops.push(Arc::downgrade(stop));
+        if let Some(PendingApply { owner: ApplyOwner::Viewers { stops, .. }, .. }) =
+            state.apply.as_mut().filter(|pending| pending.belongs_to(&self.applied))
+        {
+            stops.push(Arc::downgrade(stop));
         }
     }
 
     pub(crate) fn bind_capture(&self, feeds: &Arc<CaptureFeeds>) {
         let mut state = self.reversion.state.lock().unwrap();
-        if let Some(pending) = state.apply.as_mut().filter(|pending| pending.belongs_to(&self.applied)) {
-            pending.capture = Some(Arc::downgrade(feeds));
+        if let Some(PendingApply { owner: ApplyOwner::Viewers { capture, .. }, .. }) =
+            state.apply.as_mut().filter(|pending| pending.belongs_to(&self.applied))
+        {
+            *capture = Some(Arc::downgrade(feeds));
         }
     }
 
@@ -216,9 +262,11 @@ impl DisplayModes {
                 state.apply = Some(PendingApply {
                     target,
                     deadline: Instant::now() + RETRY_INTERVAL,
-                    lease: Arc::downgrade(&lease),
-                    stops: vec![Arc::downgrade(stop)],
-                    capture: None,
+                    owner: ApplyOwner::Viewers {
+                        lease: Arc::downgrade(&lease),
+                        stops: vec![Arc::downgrade(stop)],
+                        capture: None,
+                    },
                 });
                 self.0.start_worker(&mut state);
                 lease
@@ -259,7 +307,7 @@ impl Drop for DisplayModes {
 impl Drop for StreamDisplayMode {
     fn drop(&mut self) {
         let mut state = self.reversion.state.lock().unwrap();
-        if state.cancel_apply(&self.applied) {
+        if state.finish_apply_lease(&self.applied, self.application.as_ref(), self.release) {
             self.reversion.changed.notify_one();
         }
         let Some(applied) = self.applied.lock().unwrap().take() else {
@@ -347,10 +395,7 @@ impl Reversion {
     }
 
     fn retry_apply(self: &Arc<Self>, state: &mut State, mut pending: PendingApply) {
-        let Some(lease) = pending.lease.upgrade() else {
-            return;
-        };
-        if !has_live_receiver(&pending.stops) {
+        if !pending.owner.permits_write() {
             return;
         }
         if let Err(error) = display::validate_current_database() {
@@ -359,10 +404,9 @@ impl Reversion {
             state.apply = Some(pending);
             return;
         }
-        let during_capture = pending.capture.is_some();
-        let PendingApply { target, stops, capture, .. } = pending;
+        let PendingApply { target, owner, .. } = pending;
         let apply = || {
-            if !has_live_receiver(&stops) {
+            if !owner.permits_write() {
                 return (Ok(None), false);
             }
             let result = self.apply(state, target);
@@ -370,22 +414,37 @@ impl Reversion {
             let changed = !matches!(&result, Ok(None));
             (result, changed)
         };
-        let result = match capture {
-            Some(feeds) => {
-                let Some(feeds) = feeds.upgrade() else { return };
+        let result = match &owner {
+            ApplyOwner::Viewers { capture: Some(capture), .. } => {
+                let Some(feeds) = capture.upgrade() else { return };
                 feeds.reconfigure(apply)
             }
-            None => apply().0,
+            _ => apply().0,
         };
         match result {
-            Ok(Some(applied)) => {
-                *lease.lock().unwrap() = Some(applied);
-                if during_capture {
-                    eprintln!("Display apply retry completed during capture");
-                } else {
-                    eprintln!("Display apply retry completed before capture binding");
+            Ok(Some(applied)) => match owner {
+                ApplyOwner::Viewers { lease, capture, .. } => {
+                    if let Some(lease) = lease.upgrade() {
+                        *lease.lock().unwrap() = Some(applied);
+                        if capture.is_some() {
+                            eprintln!("Display apply retry completed during capture");
+                        } else {
+                            eprintln!("Display apply retry completed before capture binding");
+                        }
+                    } else {
+                        self.restore(state, Some(applied));
+                    }
                 }
-            }
+                ApplyOwner::Application { application, release_delay } => {
+                    state.pending = Some(Pending {
+                        applied,
+                        application: Some(application),
+                        delay: release_delay,
+                        deadline: None,
+                    });
+                    eprintln!("Display apply retry completed for the retained application");
+                }
+            },
             Ok(None) => {}
             Err(error) => eprintln!("Display apply retry failed: {error:#}"),
         }
@@ -470,16 +529,57 @@ mod tests {
             apply: Some(PendingApply {
                 target: Target { output: None, adapter: None, change: None, hdr: Some(true) },
                 deadline: Instant::now(),
-                lease: Arc::downgrade(&current),
-                stops: vec![Arc::downgrade(&stop)],
-                capture: None,
+                owner: ApplyOwner::Viewers {
+                    lease: Arc::downgrade(&current),
+                    stops: vec![Arc::downgrade(&stop)],
+                    capture: None,
+                },
             }),
             ..State::default()
         };
-        assert!(!state.cancel_apply(&old));
+        assert!(!state.finish_apply_lease(&old, None, DisplayRelease::default()));
         assert!(state.apply.is_some());
-        assert!(state.cancel_apply(&current));
+        assert!(state.finish_apply_lease(&current, None, DisplayRelease::default()));
         assert!(state.apply.is_none());
+    }
+
+    #[test]
+    fn late_apply_transfers_only_from_play_to_a_retained_application() {
+        let lease = Arc::new(Mutex::new(None));
+        let stop = Arc::new(SessionStop::new(None));
+        let capture = Arc::new(CaptureFeeds::default());
+        let application = ApplicationSession::new(1, &[0], &stop);
+        let app = Arc::downgrade(&application);
+        let deadline = Instant::now() + RETRY_INTERVAL;
+        let new_state = |capture| State {
+            apply: Some(PendingApply {
+                target: Target { output: None, adapter: None, change: None, hdr: Some(true) },
+                deadline,
+                owner: ApplyOwner::Viewers {
+                    lease: Arc::downgrade(&lease),
+                    stops: vec![Arc::downgrade(&stop)],
+                    capture,
+                },
+            }),
+            ..State::default()
+        };
+        let mut retained = new_state(Some(Arc::downgrade(&capture)));
+        let mut disconnected = new_state(Some(Arc::downgrade(&capture)));
+        let mut unplayed = new_state(None);
+        let default_release = DisplayRelease::default();
+        stop.request();
+        assert!(retained.finish_apply_lease(&lease, Some(&app), default_release));
+        let replacement = retained.apply.unwrap();
+        assert!(matches!(&replacement.owner, ApplyOwner::Application { .. }));
+        assert_eq!(replacement.deadline, deadline);
+        assert!(replacement.owner.permits_write());
+        application.stop.store(true, Ordering::Release);
+        assert!(!replacement.owner.permits_write());
+        application.stop.store(false, Ordering::Release);
+        assert!(disconnected.finish_apply_lease(&lease, Some(&app), DisplayRelease::read(None, Some("true"))));
+        assert!(disconnected.apply.is_none());
+        assert!(unplayed.finish_apply_lease(&lease, Some(&app), default_release));
+        assert!(unplayed.apply.is_none());
     }
 
     #[test]
