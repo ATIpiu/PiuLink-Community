@@ -238,3 +238,6 @@ Two streams reached first frame in 1.240 and 0.933 seconds. In each,
 the Windows test window received the tablet's taps, swipes, and F8. Both
 streams returned the installed Host to idle. This exact revision's
 controller motion and legacy wheel cases were exercised by replay.
+The same signed build also forwarded the tablet IME's 好 and 😂 to
+a Windows text field. Eight grayscale levels remained distinct in
+both chart orders on the tablet. All 128 Android unit tests passed.

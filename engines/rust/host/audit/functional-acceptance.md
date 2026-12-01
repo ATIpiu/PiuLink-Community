@@ -20,3 +20,9 @@
 Rust 二进制完成音频位深实播。候选客户端用原配对实播了 HEVC、AV1 和
 H.264。新套件的实际升级和整机重启仍待验收。
 [音频](audio-route/README.md) · [客户端协商](../../../../apps/windows-client/engine/audit/rtsp-handshake/README.md)
+
+后一版 0.2.185.63 打入新版显示模式恢复及 Windows 接收器
+`6.1.0-piulink.57`。Host 0.2.238、Client 0.2.87 的套件离线检查通过，
+两个引擎都与本轮实播二进制一致。Windows 已安装版本仍为 0.2.185.51。
+[强制退出后的显示恢复](display-remapping/README.md#host-工作进程恢复) ·
+[接收器音频实播](../../../../apps/windows-client/engine/audit/audio-decode/README.md)
