@@ -1,4 +1,7 @@
 #[allow(dead_code)]
+#[path = "../../src/display_release.rs"]
+mod display_release;
+#[allow(dead_code)]
 #[path = "../../src/engine_config.rs"]
 mod engine_config;
 #[allow(dead_code)]
