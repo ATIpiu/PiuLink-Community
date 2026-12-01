@@ -130,6 +130,12 @@ impl ModeLease {
         self.recovery.clear()
     }
 
+    pub(crate) fn still_applied(&self) -> bool {
+        Topology::read()
+            .and_then(|topology| topology.active_modes())
+            .is_ok_and(|current| current == self.applied)
+    }
+
     pub fn recover_pending() -> Result<()> {
         let path = ModeRecovery::path()?;
         if path.try_exists()? {

@@ -248,6 +248,7 @@ pub struct VideoSettings {
     pub av1: i32,
     pub encoder_options: EncoderOptions,
     pub display_remapping: Option<display_remap::Remapping>,
+    pub display_release: crate::display_release::DisplayRelease,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -393,6 +394,10 @@ impl VideoSettings {
             av1,
             encoder_options: EncoderOptions::read(config, software_av1),
             display_remapping,
+            display_release: crate::display_release::DisplayRelease::read(
+                option(config, "dd_config_revert_delay").as_deref(),
+                option(config, "dd_config_revert_on_disconnect").as_deref(),
+            ),
         }
     }
 }

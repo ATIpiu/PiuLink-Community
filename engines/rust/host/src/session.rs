@@ -5,6 +5,7 @@ use crate::{
 use crate::{
     audio_route::{AudioRouteCoordinator, Route},
     diagnostics::{Diagnostics, Event},
+    display_modes::{DisplayModes, StreamDisplayMode},
     engine_config::AudioSinks,
     listener::{Bind, HostAddress},
 };
@@ -44,7 +45,7 @@ struct DesktopRoute {
 struct SharedDesktop {
     access: Mutex<DesktopAccess>,
     feeds: Arc<crate::shared_capture::CaptureFeeds>,
-    _mode: Option<crate::display::ModeLease>,
+    _mode: Option<StreamDisplayMode>,
 }
 
 struct DesktopAccess {
@@ -59,7 +60,7 @@ pub(crate) struct DesktopLease(Arc<SharedDesktop>);
 pub(crate) struct DesktopCaptureChange(Weak<SharedDesktop>);
 
 impl DesktopLease {
-    fn new(route: DesktopRoute, mode: Option<crate::display::ModeLease>) -> Self {
+    fn new(route: DesktopRoute, mode: Option<StreamDisplayMode>) -> Self {
         Self(Arc::new(SharedDesktop {
             access: Mutex::new(DesktopAccess {
                 route,
@@ -127,6 +128,7 @@ pub struct Sessions {
     base: u16,
     audio_sinks: Option<AudioSinks>,
     audio_route: Arc<AudioRouteCoordinator>,
+    display_modes: DisplayModes,
     fec_percentage: u32,
     ping_timeout: Duration,
     input: crate::input::Settings,
@@ -280,6 +282,7 @@ impl Sessions {
             base,
             audio_sinks,
             audio_route: Arc::default(),
+            display_modes: DisplayModes::default(),
             fec_percentage,
             ping_timeout,
             input,
@@ -457,29 +460,34 @@ impl Sessions {
         let worker_playing = playing.clone();
         let worker_stop = stop.clone();
         let worker_done = done.clone();
-        let mut new_app = None;
+        let launch_app = launch.filter(|app| !app.desktop_only);
+        let new_app = launch_app.map(|_| ApplicationSession::new(app_id, owner, &stop));
+        let application = new_app.as_ref().or(retained.as_ref());
         let mut ready = None;
         transport.desktop = Some(if let Some(lease) = joining {
             lease
         } else {
-            let mode_lease = route.mode.and_then(|change| {
-                match crate::display::ModeLease::apply(
-                    route.output.as_deref(), transport.capture_adapter.as_deref(), change,
-                ) {
-                    Ok(lease) => lease,
-                    Err(error) => {
+            let mode_lease = if prepared_display {
+                None
+            } else {
+                self.display_modes
+                    .begin(
+                        route.output.clone(),
+                        transport.capture_adapter.clone(),
+                        route.mode,
+                        video.display_release,
+                        application,
+                    )
+                    .unwrap_or_else(|error| {
                         eprintln!("Display remapping skipped: {error:#}");
                         None
-                    }
-                }
-            });
+                    })
+            };
             DesktopLease::new(route, mode_lease)
         });
-        if let Some(app) = launch.filter(|a| !a.desktop_only) {
-            let runtime = ApplicationSession::new(app_id, owner, &stop);
+        if let Some((app, runtime)) = launch_app.zip(new_app.as_ref()) {
             ready = Some(runtime.start(app, q)?);
             registry.application = Some(runtime.clone());
-            new_app = Some(runtime);
         } else if let Some(app) = &retained {
             app.attach(&stop)?;
         }
@@ -574,6 +582,7 @@ impl Sessions {
             (std::mem::take(&mut registry.active), registry.application.take())
         };
         drop(retired);
+        self.display_modes.close();
     }
 
     pub fn begin_restart(&self) -> bool {
@@ -1090,6 +1099,7 @@ mod tests {
             base: 0,
             audio_sinks: None,
             audio_route: Arc::default(),
+            display_modes: DisplayModes::default(),
             fec_percentage: crate::stream_budget::DEFAULT_FEC_PERCENT,
             ping_timeout: Duration::from_secs(1),
             input: crate::input::Settings::read(""),

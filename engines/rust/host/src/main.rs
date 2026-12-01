@@ -27,6 +27,8 @@ mod encoder_policy;
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;
 mod display;
+mod display_modes;
+mod display_release;
 mod display_power;
 mod display_persistence;
 mod diagnostics;
