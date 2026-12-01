@@ -16,3 +16,15 @@ cargo test --release --locked --bin piulink-stream-host paired_and_unpaired_http
 The Windows suite passed 49 normal tests. The new tests use actual sockets to check IPv4-only selection, both TCP families, encrypted RTSP over both families, and the source addresses of audio, video and control UDP packets. The separate wire fixture generated disposable certificates and exercised the production HTTP and HTTPS handlers over both families. It verified paired HTTPS and rejection of an unpaired certificate. Scope encoding and prepared-grant checks use representative interface indices. The installed service, firewall, and device profiles were untouched. Paired rendering over IPv6 on a separate machine, app-to-app P2P rendering, and acceptance after installation remain pending.
 
 After integrating ENet control QoS, mapped-address qWAVE recovery and the management endpoints, 50 default Host tests passed. The separate paired and unpaired HTTPS test and the executable's authenticated read-only management checks also passed. The original Windows pairing streamed with the final Host executable on explicit IPv4 and IPv6 loopback listeners. IPv4 first visible frames were 2.049, 2.021 and 2.479 seconds after receiver startup. IPv6 first visible frames were 2.011, 2.191 and 2.014 seconds. Each successful trial matched two more grayscale changes and returned to idle. An initial IPv4 attempt received video packets but missed the visible marker before timeout. The cause of that attempt was undetermined. The paired loopback results use separate explicit listeners. The simultaneous dual-stack proof comes from the socket and wire tests above.
+
+## IPv6 video batch send
+
+Windows video sends now pass both matching IPv4 and IPv6 source/destination pairs to the common Winsock sender. The IPv6 path supplies `IPV6_PKTINFO` and retains the scope of the destination. Equal-sized packets can use UDP segmentation. The existing per-datagram sender remains the fallback for a rejected native request or unequal packet sizes.
+
+The offline tests `ipv6_sockaddr_preserves_flow_and_scope` and `udp_segment_spans_preserve_packet_order_and_reject_out_of_bounds` cover address conversion and the packet span layout. Build the release unit-test executable with `cargo test --locked --release --bin piulink-stream-host --no-run`, copy it into a Windows Sandbox, and run the socket test there.
+
+```powershell
+& $hostTestExe --ignored --nocapture windows_sandbox_ipv6_video_batch_preserves_source_packets_and_fallback
+```
+
+The guest test verifies received source address and port, packet bytes and order, Windows support for segmented IPv6 send, and the unequal-size fallback. It uses only ephemeral sockets within the guest and reports whether Windows accepted UDP segmentation.

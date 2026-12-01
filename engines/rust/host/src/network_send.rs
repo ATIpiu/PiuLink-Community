@@ -42,6 +42,47 @@ mod pacing_tests {
         assert!(keyframe.interval * 800 >= Duration::from_millis(33));
         assert_eq!(LinkPacing::new(1400, 1, 1000, 30).batch_size, 1);
     }
+
+    #[test]
+    #[ignore = "run Windows socket integration explicitly in Sandbox"]
+    fn windows_sandbox_ipv6_video_batch_preserves_source_packets_and_fallback() {
+        assert_eq!(
+            std::env::var("USERNAME").as_deref(),
+            Ok("WDAGUtilityAccount")
+        );
+        let tx = UdpSocket::bind("[::]:0").unwrap();
+        let rx = UdpSocket::bind("[::1]:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let source = "::1".parse().unwrap();
+        let target = rx.local_addr().unwrap();
+        let verify = |packets: &[Vec<u8>]| {
+            for packet in packets {
+                let mut received = [0; 1500];
+                let (count, sender) = rx.recv_from(&mut received).unwrap();
+                assert_eq!(sender.ip(), source);
+                assert_eq!(sender.port(), tx.local_addr().unwrap().port());
+                assert_eq!(&received[..count], packet);
+            }
+        };
+
+        let single = [vec![9; 1200]];
+        assert!(crate::udp::send_datagrams(&tx, source, target, &single));
+        verify(&single);
+
+        let batch = [vec![1; 1200], vec![2; 1200], vec![3; 1200]];
+        let segmented = crate::udp::send_datagrams(&tx, source, target, &batch);
+        println!("Windows accepted IPv6 UDP segmentation: {segmented}");
+        if segmented {
+            verify(&batch);
+        }
+        send(&tx, source, target, &batch).unwrap();
+        verify(&batch);
+
+        let unequal = [vec![4; 1200], vec![5; 1299]];
+        assert!(!crate::udp::send_datagrams(&tx, source, target, &unequal));
+        send(&tx, source, target, &unequal).unwrap();
+        verify(&unequal);
+    }
 }
 pub fn send(
     socket: &UdpSocket,
@@ -49,10 +90,8 @@ pub fn send(
     target: SocketAddr,
     packets: &[Vec<u8>],
 ) -> Result<()> {
-    if let (IpAddr::V4(src), SocketAddr::V4(dst)) = (source, target) {
-        if crate::udp::send_ipv4(socket, dst, src, packets) {
-            return Ok(());
-        }
+    if crate::udp::send_datagrams(socket, source, target, packets) {
+        return Ok(());
     }
     // If the adapter rejects segmented sends, preserve the sealed bytes and sequence.
     for packet in packets {
