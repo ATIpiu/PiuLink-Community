@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$InstallerPath, [switch]$LayoutOnly, [switch]$UseThisComputersMicrophone, [switch]$PublicPreview, [switch]$WithPreviewMicrophone, [switch]$RequireCli)
+param([Parameter(Mandatory)][string]$InstallerPath, [switch]$LayoutOnly, [switch]$UseThisComputersMicrophone, [switch]$PublicPreview, [switch]$WithPreviewMicrophone, [switch]$RequireCli, [switch]$RequireVendorCodecs)
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path -LiteralPath $InstallerPath).Path
 $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -38,6 +38,7 @@ while ($record = $view.Fetch()) { $files += ($record.StringData(1) -split '\|')[
 $view.Close()
 $requiredFiles = @('PiuLink.Engine.exe', 'PiuLink.Engine.Service.exe', 'dxgi-info.exe', 'piulink-engine.json', 'PiuLink.ShareTarget.exe', 'PiuLink.Share.msix', 'Register-ShareTarget.ps1')
 $rust = 'piulink-stream-service.exe' -in $files
+if ($RequireVendorCodecs -and !$rust) { throw 'Expected a native Rust Host for vendor codec verification.' }
 if ($rust) {
     if (@($files | Where-Object { $_ -in @('PiuLink.Engine.exe','PiuLink.Engine.Service.exe','piulink_nvenc_rate.dll') }).Count) { throw 'Mixed Rust and Sunshine engine payloads.' }
     $requiredFiles = @('piulink-stream-host.exe','piulink-stream-service.exe','piulink-dxgi-sdr.exe','ffmpeg.exe','opus.dll','piulink-device-access.required','PiuLink.ShareTarget.exe','PiuLink.Share.msix','Register-ShareTarget.ps1')
@@ -47,6 +48,9 @@ if ($driverFree -and ($LayoutOnly -or ($files -match '\.(sys|cat|inf)$'))) {
     throw 'A driver-free installer must not contain drivers or use the layout-only mode.'
 }
 if ($nativeMicrophone) { $requiredFiles += @('PiuLinkMic.sys','PiuLinkMic.inf','PiuLinkMic.cat') }
+if ($RequireVendorCodecs) {
+    $requiredFiles += @('ffmpeg-vendor.exe','libvpl.dll','FFmpeg-LGPL-2.1.txt','Intel-libvpl-MIT.txt','AMD-AMF-LICENSE.txt','corresponding-source.tar.gz','Vendor-Codecs-NOTICE.md')
+}
 foreach ($required in $requiredFiles) {
     if (@($files | Where-Object { $_ -eq $required }).Count -ne 1) { throw "Expected one embedded $required" }
 }

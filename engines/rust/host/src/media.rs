@@ -761,7 +761,7 @@ impl Capture {
         } else {
             "smpte170m"
         };
-        let mut command = Command::new(executable);
+        let mut command = Command::new(crate::codec::ffmpeg_for_backend(executable, m.encoder));
         command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         if let EncoderInput::Hardware(vendor) = input {
             vendor.device(&mut command);

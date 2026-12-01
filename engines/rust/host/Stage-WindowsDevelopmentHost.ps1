@@ -5,6 +5,7 @@ param(
     [string]$RustDesktopCapture,
     [string]$ViGEmBusInstaller,
     [Parameter(Mandatory)][string]$Ffmpeg,
+    [string]$VendorCodecsDirectory,
     [Parameter(Mandatory)][string]$Dumpbin,
     [Parameter(Mandatory)][string]$Destination
 )
@@ -12,6 +13,10 @@ $ErrorActionPreference = 'Stop'
 $codecSource = Split-Path (Resolve-Path -LiteralPath $Ffmpeg)
 $dump = (Resolve-Path -LiteralPath $Dumpbin).Path
 if (Test-Path -LiteralPath $Destination) { throw 'Select a new staging directory.' }
+if ($VendorCodecsDirectory) {
+    $vendor = (Resolve-Path -LiteralPath $VendorCodecsDirectory).Path
+    & (Join-Path $PSScriptRoot 'vendor-codecs/Test-VendorCodecs.ps1') -Directory $vendor
+}
 
 function Get-NativeImports([string]$Binary) {
     $imports = & $dump /nologo /dependents $Binary
@@ -53,6 +58,10 @@ if ($ViGEmBusInstaller) {
     Copy-Item -LiteralPath $installer -Destination (Join-Path $scripts.FullName 'vigembus_installer.exe')
 }
 $codecDir = New-Item -ItemType Directory -Path (Join-Path $Destination 'codecs')
+if ($VendorCodecsDirectory) {
+    $vendorDir = New-Item -ItemType Directory -Path (Join-Path $codecDir.FullName 'vendor')
+    Get-ChildItem -LiteralPath $vendor -File | Copy-Item -Destination $vendorDir.FullName
+}
 Copy-Item -LiteralPath $RustHost -Destination (Join-Path $Destination 'piulink-stream-host.exe')
 if (!$RustDesktopCapture) { $RustDesktopCapture = Join-Path (Split-Path (Resolve-Path $RustHost)) 'piulink-dxgi-sdr.exe' }
 Copy-Item -LiteralPath $RustDesktopCapture -Destination $codecDir.FullName

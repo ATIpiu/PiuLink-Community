@@ -58,6 +58,55 @@ pub fn pixel_format(main10: bool, chroma444: bool) -> &'static str {
     }
 }
 
+pub(crate) fn ffmpeg_for_backend(primary: &std::path::Path, backend: Backend) -> std::path::PathBuf {
+    if VendorFrames::for_backend(backend).is_some() {
+        let vendor = primary.with_file_name("vendor").join("ffmpeg-vendor.exe");
+        if vendor.is_file() {
+            return vendor;
+        }
+    }
+    primary.to_owned()
+}
+
+#[test]
+fn vendor_encoders_use_the_staged_worker_and_old_installations_use_primary() {
+    let root = tempfile::tempdir().unwrap();
+    let primary = root.path().join("ffmpeg.exe");
+    let vendor = root.path().join("vendor").join("ffmpeg-vendor.exe");
+    assert_eq!(ffmpeg_for_backend(&primary, Backend::QuickSync), primary);
+    std::fs::create_dir(vendor.parent().unwrap()).unwrap();
+    std::fs::write(&vendor, []).unwrap();
+    for backend in Backend::ORDER {
+        let expected = match backend {
+            Backend::AmdVce | Backend::QuickSync => &vendor,
+            _ => &primary,
+        };
+        assert_eq!(&ffmpeg_for_backend(&primary, backend), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires a staged vendor worker, bundled primary FFmpeg and no AMD or Intel GPU"]
+fn staged_vendor_probes_fall_back_to_software_without_vendor_hardware() {
+    let primary = crate::media::encoder_path().unwrap();
+    assert_ne!(ffmpeg_for_backend(&primary, Backend::QuickSync), primary);
+    assert!(!adapter_present(0x1002) && !adapter_present(0x8086));
+    for preferred in [Backend::AmdVce, Backend::QuickSync] {
+        let settings = VideoSettings::read(&format!("encoder={}", preferred.name()));
+        let selection = select_for_displays(true, &settings, |backend| match backend {
+            Backend::AmdVce | Backend::QuickSync => {
+                let result = caps(backend, settings.encoder_options).profile;
+                assert!(!result.avc);
+                result
+            }
+            Backend::Software => caps(backend, settings.encoder_options).profile,
+            // Restrict this fixture to the two missing vendors and the software fallback.
+            _ => Probe::default(),
+        }).unwrap().unwrap();
+        assert_eq!(selection.backend, Backend::Software);
+    }
+}
+
 impl Backend {
     pub fn encoder(self, codec: Codec) -> Option<&'static str> {
         let encoders = match self {
@@ -488,7 +537,7 @@ fn probe_ffmpeg(
         (Backend::Software, true, false) => "yuv420p10le",
         _ => pixel_format(main10, chroma444),
     };
-    let mut command = Command::new(path);
+    let mut command = Command::new(ffmpeg_for_backend(&path, backend));
     if let Some(vendor) = vendor {
         vendor.device(&mut command);
     }
