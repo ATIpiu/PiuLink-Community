@@ -50,3 +50,14 @@ bash apps/linux-host/tests/invite-service.sh apps/linux-host/src/PiuLink.Host.Li
 ```
 
 Avalonia 检查会打开窗口并输出截图，需要图形会话。Windows 留存的共享界面截图只能说明本次实际渲染的结果。macOS 原生运行需要 macOS 和 Xcode，iOS XCTest 需要 Apple 模拟器，Linux 原生主机与桌面测试需运行实际 Linux 图形会话。
+
+## Windows Rust Host 0.2.191 实机升级
+
+| 检查 | 结果 |
+| --- | --- |
+| 从 Sunshine 0.2.190 升级 | Windows Installer 返回 0，已安装 Host 的文件版本为 0.2.191.0。Rust Windows 服务与交互会话中的 Rust 引擎均启动。 |
+| 继承主机身份 | 已安装引擎的 GameStream `/serverinfo` 返回 200，主机 ID 与迁移状态文件一致。GameStream TLS 握手提供的证书与迁移前的证书一致。 |
+| 配对记录、应用与显示信息 | 已安装引擎的管理接口返回 2 条配对记录、2 个应用及本机物理屏幕。记录可读。已配对设备重新建立串流仍需验证。 |
+| Android 首次核对和授权超时 | 模拟器显示的主机公钥标识与迁移证书一致。「请求主机授权」等待结束后显示超时及重试说明。主机「仅允许本次」、画面、声音、输入、断开和重连仍需实测。 |
+| Windows Client 已配对显示读取 | 本机测试客户端没有对应地址的唯一已配对 Host。需要使用独立的已配对 Windows Client 库存来测试。 |
+| 实际失败回滚 | 确认旧版 MSI 及所需 CAB 文件存在，候选包把旧版卸载安排在安装事务内。尚未执行升级失败注入或实机回滚。 |
