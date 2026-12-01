@@ -362,6 +362,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Android 显示公网连接进度并修复 Win 键",
+    tag: "android-0.3.336",
+    date: "2026-12-01",
+    changes: [
+      "页面提示当前连接阶段和已等待时间，可以取消。显示桌面首帧后提示自动收起。",
+      "内置电脑键盘轻点 Win 可打开开始菜单，长按后可与其他键组合。",
+    ],
+  },
+  {
     title: "Android 连接提醒移到系统通知栏",
     tag: "android-0.3.335",
     date: "2026-12-01",
