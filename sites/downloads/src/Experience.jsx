@@ -362,6 +362,14 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "整合版支持更新较早的 Windows 预览版",
+    tag: "windows-0.2.203",
+    date: "2026-12-01",
+    changes: [
+      "被控端安装版本提升至 0.2.203。原来使用独立预览版的电脑可安装此整合包更新。",
+    ],
+  },
+  {
     title: "恢复扫码配对和公网直连",
     tag: "windows-0.2.202",
     date: "2026-12-01",
