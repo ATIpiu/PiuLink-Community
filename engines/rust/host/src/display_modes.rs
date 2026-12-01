@@ -3,6 +3,7 @@ use crate::{
     display::{self, HdrLease, ModeLease, ModeRetry},
     display_release::{DisplayRelease, RETRY_INTERVAL},
     engine_config::display_remap::ModeChange,
+    shared_capture::CaptureFeeds,
     teardown_watchdog::SessionStop,
 };
 use anyhow::{ensure, Result};
@@ -53,7 +54,20 @@ struct PendingApply {
     target: Target,
     deadline: Instant,
     lease: Weak<AppliedLease>,
-    stop: Weak<SessionStop>,
+    stops: Vec<Weak<SessionStop>>,
+    capture: Option<Weak<CaptureFeeds>>,
+}
+
+impl PendingApply {
+    fn belongs_to(&self, lease: &Arc<AppliedLease>) -> bool {
+        self.lease.ptr_eq(&Arc::downgrade(lease))
+    }
+}
+
+fn has_live_receiver(stops: &[Weak<SessionStop>]) -> bool {
+    stops.iter().any(|stop| {
+        stop.upgrade().is_some_and(|stop| !stop.flag().load(Ordering::Acquire))
+    })
 }
 
 impl State {
@@ -61,7 +75,7 @@ impl State {
         if self
             .apply
             .as_ref()
-            .is_some_and(|pending| pending.lease.ptr_eq(&Arc::downgrade(lease)))
+            .is_some_and(|pending| pending.belongs_to(lease))
         {
             self.apply = None;
             true
@@ -120,11 +134,17 @@ pub struct StreamDisplayMode {
 }
 
 impl StreamDisplayMode {
-    pub(crate) fn bind_capture(&self) {
+    pub(crate) fn add_viewer(&self, stop: &Arc<SessionStop>) {
         let mut state = self.reversion.state.lock().unwrap();
-        if state.cancel_apply(&self.applied) {
-            eprintln!("Display apply retry cancelled at capture binding");
-            self.reversion.changed.notify_one();
+        if let Some(pending) = state.apply.as_mut().filter(|pending| pending.belongs_to(&self.applied)) {
+            pending.stops.push(Arc::downgrade(stop));
+        }
+    }
+
+    pub(crate) fn bind_capture(&self, feeds: &Arc<CaptureFeeds>) {
+        let mut state = self.reversion.state.lock().unwrap();
+        if let Some(pending) = state.apply.as_mut().filter(|pending| pending.belongs_to(&self.applied)) {
+            pending.capture = Some(Arc::downgrade(feeds));
         }
     }
 
@@ -197,7 +217,8 @@ impl DisplayModes {
                     target,
                     deadline: Instant::now() + RETRY_INTERVAL,
                     lease: Arc::downgrade(&lease),
-                    stop: Arc::downgrade(stop),
+                    stops: vec![Arc::downgrade(stop)],
+                    capture: None,
                 });
                 self.0.start_worker(&mut state);
                 lease
@@ -326,10 +347,10 @@ impl Reversion {
     }
 
     fn retry_apply(self: &Arc<Self>, state: &mut State, mut pending: PendingApply) {
-        let (Some(lease), Some(stop)) = (pending.lease.upgrade(), pending.stop.upgrade()) else {
+        let Some(lease) = pending.lease.upgrade() else {
             return;
         };
-        if stop.flag().load(Ordering::Acquire) {
+        if !has_live_receiver(&pending.stops) {
             return;
         }
         if let Err(error) = display::validate_current_database() {
@@ -338,14 +359,34 @@ impl Reversion {
             state.apply = Some(pending);
             return;
         }
-        if stop.flag().load(Ordering::Acquire) {
-            return;
-        }
-        match self.apply(state, pending.target) {
-            Ok(applied) => {
-                *lease.lock().unwrap() = applied;
-                eprintln!("Display apply retry completed before capture binding");
+        let during_capture = pending.capture.is_some();
+        let PendingApply { target, stops, capture, .. } = pending;
+        let apply = || {
+            if !has_live_receiver(&stops) {
+                return (Ok(None), false);
             }
+            let result = self.apply(state, target);
+            // A failed transaction may briefly have changed Windows before rollback.
+            let changed = !matches!(&result, Ok(None));
+            (result, changed)
+        };
+        let result = match capture {
+            Some(feeds) => {
+                let Some(feeds) = feeds.upgrade() else { return };
+                feeds.reconfigure(apply)
+            }
+            None => apply().0,
+        };
+        match result {
+            Ok(Some(applied)) => {
+                *lease.lock().unwrap() = Some(applied);
+                if during_capture {
+                    eprintln!("Display apply retry completed during capture");
+                } else {
+                    eprintln!("Display apply retry completed before capture binding");
+                }
+            }
+            Ok(None) => {}
             Err(error) => eprintln!("Display apply retry failed: {error:#}"),
         }
     }
@@ -430,7 +471,8 @@ mod tests {
                 target: Target { output: None, adapter: None, change: None, hdr: Some(true) },
                 deadline: Instant::now(),
                 lease: Arc::downgrade(&current),
-                stop: Arc::downgrade(&stop),
+                stops: vec![Arc::downgrade(&stop)],
+                capture: None,
             }),
             ..State::default()
         };
@@ -438,5 +480,16 @@ mod tests {
         assert!(state.apply.is_some());
         assert!(state.cancel_apply(&current));
         assert!(state.apply.is_none());
+    }
+
+    #[test]
+    fn a_second_viewer_keeps_the_desktop_request_alive() {
+        let first = Arc::new(SessionStop::new(None));
+        let second = Arc::new(SessionStop::new(None));
+        let stops = [Arc::downgrade(&first), Arc::downgrade(&second)];
+        first.request();
+        assert!(has_live_receiver(&stops));
+        second.request();
+        assert!(!has_live_receiver(&stops));
     }
 }

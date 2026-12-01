@@ -107,7 +107,7 @@ impl DesktopLease {
 
     fn bind_capture(&self) {
         if let Some(mode) = &self.0._mode {
-            mode.bind_capture();
+            mode.bind_capture(&self.0.feeds);
         }
     }
 }
@@ -473,6 +473,9 @@ impl Sessions {
         let application = new_app.as_ref().or(retained.as_ref());
         let output = route.output.clone();
         let desktop = if let Some(lease) = joining {
+            if let Some(mode) = &lease.0._mode {
+                mode.add_viewer(&stop);
+            }
             lease
         } else {
             let mode_lease = if prepared_display {

@@ -1117,6 +1117,37 @@ impl Sender {
     }
 }
 
+#[derive(Default)]
+struct CaptureRecovery {
+    worker: Option<thread::JoinHandle<()>>,
+    last_attempt: Option<Instant>,
+}
+
+impl CaptureRecovery {
+    fn schedule(&mut self, live: &Arc<LiveCapture>, deadline: Instant, display_changed: bool) -> Result<()> {
+        let now = Instant::now();
+        ensure!(now < deadline, "desktop capture did not recover");
+        if self.worker.as_ref().is_none_or(|job| job.is_finished())
+            && self.last_attempt.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(300))
+        {
+            self.last_attempt = Some(now);
+            let live = live.clone();
+            let attempt_deadline = deadline.min(now + Duration::from_secs(2));
+            match thread::Builder::new()
+                .name("capture-recovery".into())
+                .spawn(move || match live.recover(attempt_deadline, display_changed) {
+                    Ok(()) => eprintln!("Desktop capture recovered on the same display"),
+                    Err(error) => eprintln!("Reopening desktop capture: {error:#}"),
+                })
+            {
+                Ok(job) => self.worker = Some(job),
+                Err(error) => eprintln!("Capture recovery worker could not start: {error}"),
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn stream(
     local_ip: std::net::IpAddr,
     audio: crate::media_udp::Endpoint,
@@ -1140,14 +1171,14 @@ pub fn stream(
 ) -> Result<()> {
     let video_socket = video.socket();
     let mut capture = None;
+    let mut capture_generation = 0;
     let mut first_sent = false;
     let mut audio_socket = Some(audio);
     let mut sound = None;
     let mut connected = false;
     let mut input = crate::input::SessionInput::new(input_settings);
     let mut display_switch: Option<thread::JoinHandle<()>> = None;
-    let mut capture_recovery: Option<thread::JoinHandle<()>> = None;
-    let mut last_recovery_attempt: Option<Instant> = None;
+    let mut capture_recovery = CaptureRecovery::default();
     let mut refresh = Refresh::default();
     let mut rates = rate_control::RateControl::default();
     let mut dest = None;
@@ -1265,6 +1296,17 @@ pub fn stream(
             last = crate::session_timeout::Deadline::new(ping_timeout);
         }
         if let Some(addr) = dest.filter(|_| connected) {
+            let generation_guard = match feeds {
+                Some(feeds) => match feeds.try_display_generation()? {
+                    Some(guard) => Some(guard),
+                    None => {
+                        sender.timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let display_generation = generation_guard.as_deref().copied().unwrap_or_default();
             if capture.is_none() {
                 let (started, target) =
                     Capture::start_with_notice(
@@ -1276,6 +1318,7 @@ pub fn stream(
                     })?;
                 input.select_target(target)?;
                 capture = Some(started);
+                capture_generation = display_generation;
                 if let Some(route) = audio_route.take() {
                     sound = crate::audio::Worker::start(
                         audio_socket.take().context("missing audio socket")?,
@@ -1302,10 +1345,14 @@ pub fn stream(
             let capture = capture.as_mut().unwrap();
             match changes.try_recv() {
                 Ok(Change::Rate { request, reply }) => {
-                    refresh = Refresh::default();
-                    capture.request_rate(request, reply);
+                    if capture_generation == display_generation {
+                        refresh = Refresh::default();
+                        capture.request_rate(request, reply);
+                    } else {
+                        let _ = reply.send(Err(anyhow::anyhow!("desktop capture is being rebuilt")));
+                    }
                 }
-                Ok(Change::Replace(change)) => change.apply(|mut next, target, next_mode| {
+                Ok(Change::Replace(change)) => change.apply(display_generation, |mut next, target, next_mode| {
                     ensure!(!stop.load(Ordering::Acquire), "session ended");
                     let keyframe = next.first.take().context("missing switch keyframe")?;
                     let captured = next.presentation_time(keyframe.pts);
@@ -1323,9 +1370,19 @@ pub fn stream(
                     *capture = next;
                     input.select_target(target)?;
                     received_frame = Instant::now();
+                    if capture_generation != display_generation {
+                        eprintln!("Desktop capture replaced after display settings changed");
+                        capture_generation = display_generation;
+                    }
                     Ok(())
                 })?,
                 Err(_) => {}
+            }
+            if capture_generation != display_generation {
+                capture_recovery.schedule(&live, received_frame + Duration::from_secs(8), true)?;
+                drop(generation_guard);
+                sender.timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                continue;
             }
             if capture
                 .rate_request
@@ -1378,31 +1435,12 @@ pub fn stream(
                     continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    let now = Instant::now();
                     let deadline = received_frame + Duration::from_secs(8);
-                    ensure!(
-                        now < deadline,
-                        "desktop capture did not recover"
-                    );
                     if !first_sent || capture.output_id.is_none() {
+                        ensure!(Instant::now() < deadline, "desktop capture did not recover");
                         refresh.request(mode, capture);
-                    } else if capture_recovery.as_ref().is_none_or(|job| job.is_finished())
-                        && last_recovery_attempt
-                            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(300))
-                    {
-                        last_recovery_attempt = Some(now);
-                        let live = live.clone();
-                        let attempt_deadline = deadline.min(now + Duration::from_secs(2));
-                        let worker = thread::Builder::new()
-                            .name("capture-recovery".into())
-                            .spawn(move || match live.recover(attempt_deadline) {
-                                Ok(()) => eprintln!("Desktop capture recovered on the same display"),
-                                Err(error) => eprintln!("Reopening desktop capture: {error:#}"),
-                            });
-                        match worker {
-                            Ok(job) => capture_recovery = Some(job),
-                            Err(error) => eprintln!("Capture recovery worker could not start: {error}"),
-                        }
+                    } else {
+                        capture_recovery.schedule(&live, deadline, false)?;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {

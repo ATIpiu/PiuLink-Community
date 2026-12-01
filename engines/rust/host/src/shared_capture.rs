@@ -5,7 +5,7 @@ use std::{
     os::windows::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{mpsc, Arc, Mutex, TryLockError, Weak},
+    sync::{mpsc, Arc, Mutex, RwLock, RwLockReadGuard, TryLockError, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -18,9 +18,34 @@ pub(crate) struct Output {
 }
 
 #[derive(Default)]
-pub(crate) struct CaptureFeeds(Mutex<HashMap<Output, Weak<Publisher>>>);
+pub(crate) struct CaptureFeeds {
+    publishers: Mutex<HashMap<Output, Weak<Publisher>>>,
+    display_generation: RwLock<u64>,
+}
 
 impl CaptureFeeds {
+    /// Holding the read guard pins the display generation during capture work.
+    pub(crate) fn try_display_generation(&self) -> Result<Option<RwLockReadGuard<'_, u64>>> {
+        match self.display_generation.try_read() {
+            Ok(generation) => Ok(Some(generation)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => {
+                anyhow::bail!("shared capture display generation failed")
+            }
+        }
+    }
+
+    /// A changed display invalidates existing publishers before readers can resume.
+    pub(crate) fn reconfigure<T>(&self, operation: impl FnOnce() -> (T, bool)) -> T {
+        let mut generation = self.display_generation.write().unwrap();
+        let (result, changed) = operation();
+        if changed {
+            self.publishers.lock().unwrap().clear();
+            *generation = generation.wrapping_add(1);
+        }
+        result
+    }
+
     pub(crate) fn acquire(
         &self,
         helper: &Path,
@@ -32,7 +57,7 @@ impl CaptureFeeds {
         let mut feeds = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "shared capture startup expired");
-            match self.0.try_lock() {
+            match self.publishers.try_lock() {
                 Ok(guard) => break guard,
                 Err(TryLockError::WouldBlock) => {
                     thread::sleep(Duration::from_millis(5).min(remaining));
@@ -143,7 +168,7 @@ mod tests {
     #[test]
     fn waiting_for_another_publisher_counts_against_the_deadline() {
         let feeds = CaptureFeeds::default();
-        let locked = feeds.0.lock().unwrap();
+        let locked = feeds.publishers.lock().unwrap();
         let result = feeds.acquire(
             Path::new("unused.exe"),
             Output { method: "ddx", index: 0, monitor: 1 },
@@ -153,5 +178,34 @@ mod tests {
         );
         assert!(matches!(result, Err(error) if error.to_string() == "shared capture startup expired"));
         assert!(locked.is_empty());
+    }
+
+    #[test]
+    fn display_reconfiguration_excludes_readers_and_only_invalidates_on_change() {
+        let feeds = CaptureFeeds::default();
+        let output = Output { method: "ddx", index: 0, monitor: 1 };
+        feeds.publishers.lock().unwrap().insert(output, Weak::new());
+
+        assert_eq!(feeds.reconfigure(|| ("unchanged", false)), "unchanged");
+        assert_eq!(*feeds.try_display_generation().unwrap().unwrap(), 0);
+        assert!(feeds.publishers.lock().unwrap().contains_key(&output));
+
+        let feeds = &feeds;
+        thread::scope(|scope| {
+            let (send, received) = mpsc::channel();
+            let blocked = feeds.reconfigure(|| {
+                scope.spawn(move || {
+                    let blocked = feeds
+                        .try_display_generation()
+                        .map(|generation| generation.is_none());
+                    let _ = send.send(blocked);
+                });
+                (received.recv_timeout(Duration::from_secs(1)), true)
+            });
+            assert!(blocked.unwrap().unwrap());
+        });
+
+        assert_eq!(*feeds.try_display_generation().unwrap().unwrap(), 1);
+        assert!(feeds.publishers.lock().unwrap().is_empty());
     }
 }

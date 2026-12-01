@@ -33,6 +33,7 @@ pub(crate) struct Replacement {
     deadline: Instant,
     cancelled: Arc<Mutex<bool>>,
     reply: mpsc::Sender<()>,
+    display_generation: u64,
 }
 
 impl LiveCapture {
@@ -159,26 +160,34 @@ impl LiveCapture {
         self.replace_before(opened, Instant::now() + timeout)
     }
 
-    pub(super) fn recover(&self, deadline: Instant) -> Result<()> {
+    pub(super) fn recover(&self, deadline: Instant, display_changed: bool) -> Result<()> {
         let _change = self
             .changing
             .try_lock()
             .map_err(|_| anyhow::anyhow!("capture change in progress"))?;
         let opened = self.current()?;
-        ensure!(opened.output.is_some(), "capture has no stable display identity");
+        ensure!(display_changed || opened.output.is_some(), "capture has no stable display identity");
         self.replace_before(opened, deadline)
     }
 
     fn replace_before(&self, opened: Opened, deadline: Instant) -> Result<()> {
         ensure!(Instant::now() < deadline, "capture change expired");
-        let (next, target) = Capture::start(
-            opened.mode,
-            opened.output.as_deref(),
-            opened.method.as_deref(),
-            opened.adapter.as_deref(),
-            Some(deadline),
-            opened.feeds.as_ref(),
-        )?;
+        let (next, target, display_generation) = {
+            // Do not keep this guard while waiting for the media-thread acknowledgement.
+            let generation = match &opened.feeds {
+                Some(feeds) => Some(feeds.try_display_generation()?.context("display settings are changing")?),
+                None => None,
+            };
+            let (next, target) = Capture::start(
+                opened.mode,
+                opened.output.as_deref(),
+                opened.method.as_deref(),
+                opened.adapter.as_deref(),
+                Some(deadline),
+                opened.feeds.as_ref(),
+            )?;
+            (next, target, generation.as_deref().copied().unwrap_or_default())
+        };
         ensure!(
             next.first.as_ref().is_some_and(|f| f.key),
             "new encoder did not start with a keyframe"
@@ -193,6 +202,7 @@ impl LiveCapture {
                 deadline,
                 cancelled: cancelled.clone(),
                 reply,
+                display_generation,
             }))
             .map_err(|_| anyhow::anyhow!("media session unavailable"))?;
         if rx
@@ -212,10 +222,11 @@ impl LiveCapture {
 impl Replacement {
     pub(super) fn apply(
         self,
+        display_generation: u64,
         commit: impl FnOnce(Capture, PointerTarget, Mode) -> Result<()>,
     ) -> Result<()> {
         let cancelled = self.cancelled.lock().unwrap();
-        if !*cancelled && Instant::now() < self.deadline {
+        if !*cancelled && Instant::now() < self.deadline && self.display_generation == display_generation {
             if let Some(id) = self.next.output_id.as_deref() {
                 let same_monitor = crate::display::capture_target(Some(id), None)
                     .is_ok_and(|output| {
