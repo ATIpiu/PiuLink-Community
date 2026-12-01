@@ -23,6 +23,7 @@
     <string name="route_remove">Remove from history</string>
     <string name="route_remove_prompt">Remove “%1$s” from the connection history on this device?</string>
     <string name="route_connecting">Connecting to %1$s…</string>
+    <string name="connection_progress_detail">Route · %1$s\nCurrent step · %2$s</string>
     <string name="route_choose_after_failure">Couldn’t connect. Choose a connection method</string>
     <string name="open_invite_named">Open %1$s desktop with the saved P2P invitation</string>
     <string name="direct_invite_network">P2P outside the VPN</string>

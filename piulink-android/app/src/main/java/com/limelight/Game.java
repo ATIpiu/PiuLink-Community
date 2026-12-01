@@ -273,6 +273,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private static final int CONTENT_ADAPTIVE_MAX_ATTEMPTS = 8;
     private AutoBitrateManager.Session autoBitrateSession;
     private String inviteRouteStatus = "";
+    private int connectionRouteLabel = R.string.route_address;
     private int lastRequestedNetworkBitrate;
     private final Runnable restoreInviteBitrate = this::restoreNetworkTargetAfterModeChange;
 
@@ -578,6 +579,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         pcName = Game.this.getIntent().getStringExtra(EXTRA_PC_NAME);
 
         String host = Game.this.getIntent().getStringExtra(EXTRA_HOST);
+        connectionRouteLabel = com.limelight.computers.DirectInviteTunnel.isEndpoint(host)
+                ? R.string.route_invitation
+                : NetHelper.isPrivateHostAddress(host) ? R.string.route_lan : R.string.route_address;
+        spinner.setMessage(getString(R.string.connection_progress_detail,
+                getString(connectionRouteLabel), getString(R.string.conn_establishing_msg)));
         if (com.limelight.computers.DirectInviteTunnel.isEndpoint(host) && NetHelper.isActiveNetworkVpn(this)) {
             inviteRouteStatus = "\n" + getString(com.limelight.computers.DirectInviteTunnel.routeLabel(host));
         }
@@ -3512,9 +3518,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void offerInviteRecoveryRetry(int attempt) {
-        com.limelight.utils.ReminderPreferences.retryNotice(this, R.string.monitor_unavailable,
-                R.string.conn_terminated_title, getString(R.string.p2p_recovery_failed), R.string.screen_retry_connection,
-                () -> prepareReplacementStream(attempt), this::cancelTvReconnect);
+        new TouchDialog(this)
+                .setTitle(R.string.conn_terminated_title)
+                .setMessage(R.string.p2p_recovery_failed)
+                .setNeutralButton(R.string.diag_upload, (dialog, which) -> {
+                    startActivity(new Intent(this, com.limelight.preferences.LogActivity.class));
+                    cancelTvReconnect();
+                })
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelTvReconnect())
+                .setPositiveButton(R.string.screen_retry_connection, (dialog, which) -> prepareReplacementStream(attempt))
+                .setOnCancelListener(dialog -> cancelTvReconnect())
+                .show();
     }
 
     private void prepareReplacementDisplay(int attempt) {
@@ -4954,7 +4968,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             @Override
             public void run() {
                 if (spinner != null) {
-                    spinner.setMessage(getResources().getString(R.string.conn_starting) + " " + stage);
+                    spinner.setMessage(getString(R.string.connection_progress_detail,
+                            getString(connectionRouteLabel), stage));
                 }
             }
         });

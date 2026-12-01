@@ -1,4 +1,5 @@
 <resources>
+    <string name="connection_progress_detail">連線路徑 · %1$s\n目前步驟 · %2$s</string>
     <string name="connection_history">連線記錄</string>
     <string name="history_empty">新增電腦後，可以在這裡選擇它的連線方式。</string>
     <string name="history_invite">P2P 邀請 %1$d · %2$s</string>
