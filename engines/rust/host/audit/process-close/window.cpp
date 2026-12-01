@@ -1,0 +1,55 @@
+#include <windows.h>
+#include <filesystem>
+#include <fstream>
+#include <string_view>
+
+static bool ignore_close;
+static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_CLOSE) {
+        std::ofstream("requested") << "close\n";
+        if (!ignore_close) {
+            std::ofstream("finished") << "voluntary\n";
+            PostQuitMessage(0);
+        }
+        return 0;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    std::string_view mode(argv[1]);
+    if (mode == "descendant") {
+        wchar_t path[MAX_PATH];
+        if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return 5;
+        std::wstring command = L"\"" + std::wstring(path) + L"\" filtered";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION child{};
+        if (!CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0,
+                            nullptr, nullptr, &startup, &child)) return 6;
+        CloseHandle(child.hThread);
+        auto result = WaitForSingleObject(child.hProcess, 15000);
+        CloseHandle(child.hProcess);
+        return result == WAIT_OBJECT_0 ? 0 : 7;
+    }
+    if (mode == "windowless") {
+        std::ofstream("ready") << "no window\n";
+        Sleep(15000);
+        return 3;
+    }
+    ignore_close = mode == "ignore";
+    WNDCLASSW cls{};
+    cls.lpfnWndProc = window_proc;
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.lpszClassName = L"PiuLinkQaClose";
+    if (!RegisterClassW(&cls) ||
+        !CreateWindowExW(0, cls.lpszClassName, L"QA", WS_OVERLAPPED, 0, 0, 0, 0,
+                         nullptr, nullptr, cls.hInstance, nullptr)) return 4;
+    std::ofstream("ready") << "window\n";
+    MSG msg;
+    // Sent messages run in the target procedure even when GetMessage filters posted messages.
+    const UINT filter = mode == "filtered" ? WM_APP : 0;
+    while (GetMessageW(&msg, nullptr, filter, filter) > 0) DispatchMessageW(&msg);
+    return 0;
+}
