@@ -114,30 +114,46 @@ public final class DeviceAccessFlow {
 
     public static DeviceAccessClient.Result authorize(Context context, String address, String pin,
             String password, byte[] invitation, boolean askOwner, boolean directAddress) throws Exception {
+        return authorize(context, address, pin, password, invitation, askOwner, directAddress, null);
+    }
+
+    public static DeviceAccessClient.Result authorize(Context context, String address, String pin,
+            String password, byte[] invitation, boolean askOwner, boolean directAddress,
+            android.os.CancellationSignal cancellation) throws Exception {
         DeviceAccessKey identity = DeviceAccessKey.openOrCreate();
         Network network = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(address));
         try {
-            return authorizeAt(context, address, pin, password, invitation, identity, network, askOwner, directAddress);
+            return authorizeAt(context, address, pin, password, invitation, identity, network, askOwner, directAddress, cancellation);
         } catch (Exception error) {
-            if (network == null || !NetHelper.isNetworkBindingDenied(error)) throw error;
+            if (network == null || cancellation != null && cancellation.isCanceled() || !NetHelper.isNetworkBindingDenied(error)) throw error;
             NetHelper.noteDirectNetworkBindingDenied(network);
-            return authorizeAt(context, address, pin, password, invitation, identity, null, askOwner, directAddress);
+            return authorizeAt(context, address, pin, password, invitation, identity, null, askOwner, directAddress, cancellation);
         }
     }
 
     private static DeviceAccessClient.Result authorizeAt(Context context, String address, String pin,
                                                          String password, byte[] invitation, DeviceAccessKey identity,
-                                                         Network network, boolean askOwner, boolean directAddress) throws Exception {
+                                                         Network network, boolean askOwner, boolean directAddress,
+                                                         android.os.CancellationSignal cancellation) throws Exception {
         try (Socket socket = network == null ? new Socket() : network.getSocketFactory().createSocket()) {
-            socket.connect(new InetSocketAddress(address, PORT), 3000);
-            if (localApprovalRoute(socket)) {
-                if (invitation == null) directAddress = true;
-                askOwner |= password == null;
+            if (cancellation != null) {
+                cancellation.setOnCancelListener(() -> {
+                    try { socket.close(); } catch (IOException ignored) { }
+                });
             }
-            DeviceAccessClient.Result result = DeviceAccessClient.authorize(socket, pin, PlatformBinding.getCryptoProvider(context),
-                    identity, android.os.Build.MODEL, password, invitation, askOwner, directAddress);
-            if (!"Authorized".equals(result.status)) throw new AuthRequired(result.status);
-            return result;
+            try {
+                socket.connect(new InetSocketAddress(address, PORT), 3000);
+                if (localApprovalRoute(socket)) {
+                    if (invitation == null) directAddress = true;
+                    askOwner |= password == null;
+                }
+                DeviceAccessClient.Result result = DeviceAccessClient.authorize(socket, pin, PlatformBinding.getCryptoProvider(context),
+                        identity, android.os.Build.MODEL, password, invitation, askOwner, directAddress);
+                if (!"Authorized".equals(result.status)) throw new AuthRequired(result.status);
+                return result;
+            } finally {
+                if (cancellation != null) cancellation.setOnCancelListener(null);
+            }
         }
     }
 

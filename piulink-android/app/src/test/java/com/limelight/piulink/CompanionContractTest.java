@@ -14,17 +14,19 @@ public class CompanionContractTest {
         JSONObject current = new JSONObject().put("width", 2560).put("height", 1440).put("fps", 120);
         JSONObject desktop = new JSONObject().put("key", "capture").put("current", current);
         JSONObject state = new JSONObject().put("virtualDesktop", desktop).put("encodedVideo", current);
-        assertEquals(120, DisplayInventoryClient.confirmedVirtualMode(state, "capture", requested).fps);
+        assertEquals(120, DisplayInventoryClient.confirmedDesktopMode(state, "capture", requested, "virtualDesktop").fps);
+        assertEquals(120, DisplayInventoryClient.confirmedDesktopMode(new JSONObject().put("captureDesktop", desktop)
+                .put("encodedVideo", current), "capture", requested, "captureDesktop").fps);
         try {
-            DisplayInventoryClient.confirmedVirtualMode(new JSONObject().put("virtualDesktop", desktop)
-                    .put("encodedVideo", new JSONObject().put("width", 1920).put("height", 1080)), "capture", requested);
+            DisplayInventoryClient.confirmedDesktopMode(new JSONObject().put("virtualDesktop", desktop)
+                    .put("encodedVideo", new JSONObject().put("width", 1920).put("height", 1080)), "capture", requested, "virtualDesktop");
             fail("Desktop-only resize accepted as encoded video");
         } catch (DisplayInventoryClient.SessionError error) { assertEquals("outputs_changed", error.reason); }
         for (JSONObject invalid : new JSONObject[] { new JSONObject(), new JSONObject().put("virtualDesktop",
                 new JSONObject().put("key", "stale").put("current", current)), new JSONObject().put("virtualDesktop",
                 new JSONObject().put("key", "capture").put("current", new JSONObject().put("width", 1920).put("height", 1080))) }) {
             try {
-                DisplayInventoryClient.confirmedVirtualMode(invalid, "capture", requested);
+                DisplayInventoryClient.confirmedDesktopMode(invalid, "capture", requested, "virtualDesktop");
                 fail("Unconfirmed resize updated the viewport");
             } catch (DisplayInventoryClient.SessionError error) { assertEquals("outputs_changed", error.reason); }
         }

@@ -31,7 +31,7 @@
     <string name="hold_loss_summary">Hold the last intact frame during recovery and keep the encoder bitrate.</string>
     <string name="session_picture">Picture</string>
     <string name="session_displays">Displays</string>
-    <string name="session_resolution">Resolution</string>
+    <string name="session_resolution">Video resolution</string>
     <string name="session_fps">Frame rate</string>
     <string name="route_bound_media">P2P · physical network</string>
     <string name="route_system_vpn">P2P · VPN route (direct preference off)</string>
@@ -43,4 +43,5 @@
     <string name="invite_vpn_next_session">Route saved. Reopen the invitation to apply.</string>
     <string name="invite_vpn_no_network">P2P · VPN route (no available direct network)</string>
     <string name="invite_vpn_punch_failed">P2P · VPN route (direct connection failed)</string>
+    <string name="screen_desktop_resize_unavailable">Desktop resizing is unavailable for this display or Host version.</string>
 </resources>

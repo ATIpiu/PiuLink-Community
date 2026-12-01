@@ -31,7 +31,7 @@
     <string name="hold_loss_summary">保留最后的完整画面，恢复期间保持编码码率。</string>
     <string name="session_picture">画面</string>
     <string name="session_displays">显示器</string>
-    <string name="session_resolution">分辨率</string>
+    <string name="session_resolution">视频分辨率</string>
     <string name="session_fps">帧率</string>
     <string name="route_bound_media">P2P · 物理网络直连</string>
     <string name="route_system_vpn">P2P · 系统 VPN 路由（优先直连已关）</string>
@@ -43,4 +43,5 @@
     <string name="invite_vpn_next_session">已保存，重新打开邀请后生效。</string>
     <string name="invite_vpn_no_network">P2P · 系统 VPN 路由（无可用直连网络）</string>
     <string name="invite_vpn_punch_failed">P2P · 系统 VPN 路由（直连建链失败）</string>
+    <string name="screen_desktop_resize_unavailable">当前显示器或电脑端版本不支持切换桌面分辨率。</string>
 </resources>

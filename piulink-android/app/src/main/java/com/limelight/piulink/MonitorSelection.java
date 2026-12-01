@@ -377,10 +377,10 @@ public final class MonitorSelection {
 
     private static void showSessionPanel(Activity activity, String host, String address, GuardedSelection selection,
             DisplayInventoryClient.Inventory initial) {
-        SessionDisplayControls.show(activity, address, selection.session, initial, selection.streamMode, selection.canDecodeSize, mode -> {
+        SessionDisplayControls.show(activity, address, selection.session, initial, selection.streamMode, selection.canDecodeSize, (mode, virtual) -> {
             if (!isCurrent(activity, selection)) return;
             selection.captureChanged.move(mode.width, mode.height);
-            preferences(activity).edit().putString(key(host) + RESOLUTION_SUFFIX, mode.resolution())
+            if (virtual) preferences(activity).edit().putString(key(host) + RESOLUTION_SUFFIX, mode.resolution())
                     .putInt(key(host) + REFRESH_RATE_SUFFIX, mode.fps).apply();
         }, (panel, inventory) -> {
             int current = currentScreen(activity, host, inventory.displays);
