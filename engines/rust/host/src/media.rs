@@ -910,15 +910,27 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the Windows desktop and packaged HEVC codecs"]
-    fn hevc_hardware_and_software_produce_decodable_access_units() {
+    #[ignore = "requires an interactive Windows desktop and libx265"]
+    fn hevc_software_recovery_produces_decodable_access_units() {
+        let (_, output) = Capture::output(None).unwrap();
+        let desc = unsafe { output.GetDesc() }.unwrap();
+        assert_decodable_hevc(DesktopSource::Gdi(desc.DeviceName), false);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and HEVC NVENC"]
+    fn hevc_nvenc_produces_decodable_access_units() {
+        assert_decodable_hevc(DesktopSource::GraphicsCapture(
+            "gfxcapture=monitor_idx=0:width=1280:height=720:resize_mode=scale_aspect:output_fmt=bgra".into(),
+        ), true);
+    }
+
+    fn assert_decodable_hevc(source: DesktopSource, hardware: bool) {
         use std::io::Write;
         let mode = Mode::from_sdp(&SDP.replace("Format:0", "Format:1"), None, None).unwrap();
         let exe = encoder_path().unwrap();
-        for hardware in [true, false] {
-            let capture = Capture::spawn(mode, &exe,
-                &DesktopSource::GraphicsCapture("gfxcapture=monitor_idx=0:width=1280:height=720:resize_mode=scale_aspect:output_fmt=bgra".into()),
-                hardware).unwrap();
+        {
+            let capture = Capture::spawn(mode, &exe, &source, hardware).unwrap();
             let first = capture.frames.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(first.key && mode.codec.random_access(&first.data));
             let mut bytes = first.data;
