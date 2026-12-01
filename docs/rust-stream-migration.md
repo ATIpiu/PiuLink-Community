@@ -241,3 +241,21 @@ controller motion and legacy wheel cases were exercised by replay.
 The same signed build also forwarded the tablet IME's 好 and 😂 to
 a Windows text field. Eight grayscale levels remained distinct in
 both chart orders on the tablet. All 128 Android unit tests passed.
+
+## Android connection admission
+
+Android 0.3.332 (352) performs the public connection preflight in Rust
+before its existing Rust stage runner. The new path validates decoder
+and audio settings, parses the legacy server version, aligns transport
+packets, normalizes odd video heights and applies the old AVC reference
+frame rule. Rust also decides when to notify the app and how to unwind
+a failed start. The Android adapter retains the NDK and network calls.
+
+RustAnything matched 70 traces from the complete pinned C connection
+flow. Three extra assertions cover missing version information,
+address allocation failure and negative packet sizes. All 102 wire
+tests passed and the new entry points linked for all four Android ABIs.
+The formally signed APK upgraded M367FC in place with the saved
+pairing. Two connections reached the first frame in 1.230 and 0.968
+seconds. Both sent touch, swipe and F8 to the Windows test window and
+returned the Host to idle on disconnect.

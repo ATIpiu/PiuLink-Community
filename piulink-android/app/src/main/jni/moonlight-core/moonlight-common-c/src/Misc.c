@@ -67,25 +67,6 @@ int gracefullyDisconnectEnetPeer(ENetHost* host, ENetPeer* peer, enet_uint32 lin
     }
 }
 
-int extractVersionQuadFromString(const char* string, int* quad) {
-    const char* nextNumber = string;
-    for (int i = 0; i < 4; i++) {
-        // Parse the next component
-        quad[i] = (int)strtol(nextNumber, (char**)&nextNumber, 10);
-
-        // Skip the dot if we still have version components left.
-        //
-        // We continue looping even when we're at the end of the
-        // input string to ensure all subsequent version components
-        // are zeroed.
-        if (*nextNumber != 0) {
-            nextNumber++;
-        }
-    }
-    
-    return 0;
-}
-
 void* extendBuffer(void* ptr, size_t newSize) {
     void* newBuf = realloc(ptr, newSize);
     if (newBuf == NULL && ptr != NULL) {
