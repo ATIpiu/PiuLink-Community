@@ -362,6 +362,14 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Android 公告适配窄屏和宽屏",
+    tag: "android-0.3.340",
+    date: "2026-12-01",
+    changes: [
+      "首页使用紧凑的公告横条，支持窄屏文字换行，并与平板横竖屏的设备区对齐。",
+    ],
+  },
+  {
     title: "Android 首页公告可以关闭",
     tag: "android-0.3.339",
     date: "2026-12-01",
