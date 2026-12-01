@@ -130,15 +130,6 @@ public partial class MainWindow
         bool stacked = segmented || SettingsScroll.ActualWidth is > 0 and < 520;
         LocalSettingsBody.Resources["LocalGroupDock"] = stacked ? Dock.Top : Dock.Left;
         LocalSettingsBody.Resources["LocalGroupWidth"] = stacked ? double.NaN : 108d;
-        foreach (var (column, title, rows) in new[]
-        {
-            (VideoColumn, VideoTitle, VideoRows), (AudioColumn, AudioTitle, AudioRows)
-        })
-        {
-            column.Width = new GridLength(stacked ? 0 : 108);
-            Grid.SetColumn(title, stacked ? 1 : 0);
-            Grid.SetRow(rows, stacked ? 1 : 0);
-        }
         _syncingModes = true;
         try
         {

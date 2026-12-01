@@ -219,6 +219,9 @@ public partial class MainWindow : Window
         var version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
         VersionText.Text = $"ATIPiu Labs · v{version}";
         (_trayIcon, _trayNetworkStatus, _traySunshineStatus, _trayAutoStart, _trayStartSilently) = CreateTrayMenu();
+        BindStartupOption(AutoStartCheck, _trayAutoStart);
+        BindStartupOption(SilentStartCheck, _trayStartSilently);
+        SilentStartCheck.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding("IsChecked") { Source = AutoStartCheck });
         LocalizationService.Instance.LanguageChanged += Localization_LanguageChanged;
         ApplyLiteralLocalization();
         Loaded += async (_, _) =>
@@ -866,6 +869,17 @@ public partial class MainWindow : Window
             panel.Children.Add(button);
         }
         dialog.Show();
+    }
+
+    private static void BindStartupOption(System.Windows.Controls.CheckBox option, Forms.ToolStripMenuItem command)
+    {
+        option.IsChecked = command.Checked;
+        command.CheckedChanged += (_, _) => option.IsChecked = command.Checked;
+        option.Click += (_, _) =>
+        {
+            if (option.IsChecked != command.Checked) command.PerformClick();
+            option.IsChecked = command.Checked;
+        };
     }
 
     private static void UpdateStartupPreference(Forms.ToolStripMenuItem autoStart, Forms.ToolStripMenuItem silent)

@@ -813,6 +813,10 @@
                       CanContentScroll="False"
                       PanningMode="VerticalOnly">
           <StackPanel Margin="0,0,0,8">
+            <StackPanel x:Name="StartupOptions" Margin="0,8">
+              <CheckBox x:Name="AutoStartCheck" Content="登录 Windows 后自动启动 PiuLink" Margin="0,5"/>
+              <CheckBox x:Name="SilentStartCheck" Content="自动启动时收起到系统托盘" Margin="0,5"/>
+            </StackPanel>
             <Expander Header="{i18n:Loc Section.Terminal}" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Terminal}">
               <StackPanel>
                 <StackPanel>

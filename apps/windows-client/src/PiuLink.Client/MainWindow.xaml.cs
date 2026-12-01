@@ -179,7 +179,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             InviteLocal.Visibility = Visibility.Collapsed;
             InviteHint.Text = "要从其他设备连接本机，请安装或修复 PiuLink Windows 套件。";
         }
-        LocalSettingsHint.Text = local ? "通过邀请或本机 IP 连接，核对对方身份后选择授权方式。" : InviteHint.Text;
+        LocalSettingsHint.Text = "安装或修复 PiuLink Windows 套件后，即可更改这台电脑的设置。";
         ApplyAppearance();
         SectionMarker.Track(HomeNav);
 
@@ -468,6 +468,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         MoreHostActions.IsChecked = false;
         var host = SelectedHost;
         var hasSelection = host is not null;
+        SettingsCard.Visibility = hasSelection ? Visibility.Visible : Visibility.Collapsed;
+        SelectDeviceHint.Visibility = hasSelection ? Visibility.Collapsed : Visibility.Visible;
         EmptyStatePanel.Visibility = hasSelection ? Visibility.Collapsed : Visibility.Visible;
         HostDetailPanel.Visibility = hasSelection ? Visibility.Visible : Visibility.Collapsed;
         if (host is null)
@@ -1314,23 +1316,18 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
     private void SelectSettingsTab(string tab)
     {
+        if (tab is "Picture" or "Input") tab = "Common";
         ShowSection(SettingsPage);
-        var localSection = tab is "Access" or "Screen" or "Network" or "Service";
+        var localSection = tab is "Startup" or "Access" or "Screen" or "Network" or "Service";
         LocalSettingsBody.Visibility = localSection ? Visibility.Visible : Visibility.Collapsed;
         LocalSettingsHint.Visibility = localSection && _localSettings == null ? Visibility.Visible : Visibility.Collapsed;
         SettingsAccessOptions.Content = tab == "Access" ? _localSettings?.GetAccessOptions() : null;
         if (localSection && _localSettings != null) HomeReceiverBody.Content = null;
         if (localSection && _localSettings != null)
             LocalSettingsBody.Content = _localSettings.GetSection(tab);
-        var category = tab switch
-        {
-            "Picture" or "Input" => ControlCategory,
-            "Screen" or "Network" or "Service" => ReceiverCategory,
-            "Appearance" or "Support" => GeneralCategory,
-            _ => null
-        };
-        if (category != null) category.IsExpanded = true;
-        foreach (var item in new (RadioButton, FrameworkElement?)[] { (DevicesTab, DevicesPage), (AccessTab, null), (ScreenTab,null), (NetworkTab,null), (ServiceTab,null), (PictureTab, PictureGroup), (InputTab, InputGroup), (SupportTab, SupportGroup), (AppearanceTab, AppearanceGroup) })
+        if (tab is "Startup" or "Tuning" or "Screen" or "Network" or "Service" or "Appearance")
+            AdvancedCategory.IsExpanded = true;
+        foreach (var item in new (RadioButton, FrameworkElement?)[] { (DevicesTab, DevicesPage), (AccessTab, null), (ScreenTab,null), (NetworkTab,null), (ServiceTab,null), (CommonTab, CommonGroup), (TuningTab, TuningGroup), (StartupTab, null), (SupportTab, SupportGroup), (AppearanceTab, AppearanceGroup) })
         {
             bool selected = item.Item1.Name == tab + "Tab";
             item.Item1.IsChecked = selected;
@@ -1342,9 +1339,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 SectionArt.Replay();
             }
         }
-        DeviceSettings.Visibility = tab is "Picture" or "Input" ? Visibility.Visible : Visibility.Collapsed;
-        SettingsCard.Visibility = SelectedHost == null ? Visibility.Collapsed : Visibility.Visible;
-        SelectDeviceHint.Visibility = SelectedHost == null ? Visibility.Visible : Visibility.Collapsed;
+        DeviceSettings.Visibility = tab is "Common" or "Tuning" ? Visibility.Visible : Visibility.Collapsed;
         SettingsScroll.ScrollToTop();
     }
 

@@ -227,6 +227,7 @@ public partial class MainWindow
 
     private void BuildSections()
     {
+        _sections["Startup"] = Inline(StartupOptions);
         _sections["Language"] = Inline(LanguageSelector);
         var deviceAccess = DeviceAccessRequested();
         var connectionActions = Row("邀请设置与历史", Buttons(InviteSettingsButton, StopInviteButton));

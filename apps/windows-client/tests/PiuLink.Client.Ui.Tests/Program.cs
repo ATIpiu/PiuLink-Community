@@ -236,7 +236,9 @@ internal static class Program
                 var group = Control<StackPanel>(name);
                 var lastRow = (FrameworkElement)group.Children[group.Children.Count - 1];
                 var bottom = lastRow.TranslatePoint(new Point(0, lastRow.ActualHeight), group).Y;
-                Check(lastRow.ActualHeight >= 62 && bottom <= group.ActualHeight + 1,
+                var section = (Border)((StackPanel)group.Parent).Parent;
+                var sectionBottom = lastRow.TranslatePoint(new Point(0, lastRow.ActualHeight), section).Y;
+                Check(lastRow.ActualHeight >= 62 && bottom <= group.ActualHeight + 1 && sectionBottom <= section.ActualHeight + 1,
                     $"{theme}/{layout} shows the complete final row in {name}");
             }
             Check(Control<ListBox>("ResolutionSegments").Visibility == (layout == "B" ? Visibility.Visible : Visibility.Collapsed)
@@ -272,7 +274,7 @@ internal static class Program
         window.Show();
         Pump(WaitForAsync(() => window.IsLoaded && (bool)type.GetField("_hostsLoaded",
             BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!));
-        foreach (var route in new[] { "Devices", "Picture", "Input", "Access", "Screen", "Network", "Service", "Appearance", "Support" })
+        foreach (var route in new[] { "Devices", "Common", "Tuning", "Startup", "Access", "Screen", "Network", "Service", "Appearance", "Support" })
         {
             var option = Control<RadioButton>(route + "Tab");
             option.IsChecked = true;
@@ -289,9 +291,21 @@ internal static class Program
         var manageAccess = (Button)shell.FindName("ManageAccessButton");
         var settingsOptions = (ContentControl)shell.FindName("SettingsAccessOptions");
         Check(manageAccess.IsEnabled && settingsOptions.Content == null, "home provides a dedicated access settings action");
-        foreach (var group in new[] { "ControlCategory", "ReceiverCategory", "GeneralCategory" })
-            Check(!((Expander)shell.FindName(group)).IsExpanded, group + " starts collapsed on the connection home");
-        foreach (var route in new[] { "Access", "Screen", "Network", "Service", "Access" }) {
+        var advanced = (Expander)shell.FindName("AdvancedCategory");
+        Check(!advanced.IsExpanded, "advanced settings start collapsed on the connection home");
+        shell.OpenSection("Common");
+        Check(!advanced.IsExpanded, "opening common settings leaves advanced settings collapsed");
+        bool InGroup(string control, string group)
+        {
+            for (var node = (DependencyObject)shell.FindName(control); node != null; node = LogicalTreeHelper.GetParent(node))
+                if (ReferenceEquals(node, shell.FindName(group))) return true;
+            return false;
+        }
+        foreach (var control in new[] { "DesktopMouseCheckBox", "CaptureSystemKeysCombo", "DisplayModeCombo", "ResolutionCombo", "FpsCombo", "MuteOnFocusLossCheckBox" })
+            Check(InGroup(control, "CommonGroup"), control + " is on the common settings page");
+        foreach (var control in new[] { "CodecCombo", "GamepadDeadzoneCombo", "HostDisplayCombo" })
+            Check(InGroup(control, "TuningGroup"), control + " is on the advanced device page");
+        foreach (var route in new[] { "Access", "Startup", "Screen", "Network", "Service", "Access" }) {
             shell.OpenSection(route);
             Check(ReferenceEquals(settingsOptions.Content, route == "Access" ? local.GetAccessOptions() : null),
                 "device management moves only to access settings");
@@ -300,10 +314,12 @@ internal static class Program
                   ((RadioButton)shell.FindName(route + "Tab")).IsChecked == true &&
                   Application.Current.Windows.Count == windows, route + " presents the live settings inside the shell");
         }
-        foreach (var route in new[] { "Devices", "Input", "Picture", "Appearance", "Support" }) {
+        Check(advanced.IsExpanded, "opening advanced settings through a shortcut reveals its navigation");
+        foreach (var route in new[] { "Devices", "Input", "Picture", "Common", "Tuning", "Appearance", "Support" }) {
+            string destination = route is "Picture" or "Input" ? "Common" : route;
             shell.OpenSection(route);
             Check(((UIElement)shell.FindName("LocalSettingsBody")).Visibility == Visibility.Collapsed &&
-                  ((RadioButton)shell.FindName(route + "Tab")).IsChecked == true,
+                  ((RadioButton)shell.FindName(destination + "Tab")).IsChecked == true,
                   route + " selects the matching navigation item and hides local controls");
         }
         shell.OpenSection("Home");
