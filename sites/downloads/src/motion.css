@@ -312,6 +312,24 @@ h1 {
   font-size: .9rem;
   color: var(--paper);
 }
+.quark-alternative {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin: 18px 0 4px 5px;
+  color: #d4cbc4;
+  font-size: 14px;
+  line-height: 1.6;
+  text-shadow: 0 1px 8px #0b0b0e;
+}
+.quark-alternative a {
+  color: #f5d3a8;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.quark-alternative a:hover { color: #fff; }
 .watch-icon {
   display: grid;
   place-items: center;

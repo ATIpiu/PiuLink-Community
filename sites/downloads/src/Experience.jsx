@@ -150,6 +150,10 @@ function Hero({ selected, setSystem, playFilm }) {
               <small>{device.detail}{device.file?.bytes && ` · ${(device.file.bytes / 1048576).toFixed(1)} MiB`}</small>
             </span>
           </div>
+          <div className="quark-alternative">
+            <a href="https://pan.quark.cn/s/90799fc7723a">网速慢？前往夸克网盘下载</a>
+            <span>网盘提供安装包归档，请优先选择适合设备的最新版本。</span>
+          </div>
           <a className="watch-link" href="#film" onClick={playFilm}>
             <span className="watch-icon" aria-hidden="true">▶</span>
             观看产品短片 <time dateTime="PT1M3S">1:03</time>
