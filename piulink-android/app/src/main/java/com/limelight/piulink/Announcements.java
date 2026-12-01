@@ -1,20 +1,30 @@
 package com.limelight.piulink;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.AttributeSet;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import com.limelight.R;
 import com.limelight.utils.TouchDialog;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -28,15 +38,18 @@ import org.json.JSONObject;
 
 public final class Announcements extends LinearLayout {
     private static final int BYTE_LIMIT = 16_384;
+    private static final String DISMISSED = "dismissed_items";
     private static final OkHttpClient HTTP = new OkHttpClient.Builder()
             .followRedirects(false).followSslRedirects(false).callTimeout(5, TimeUnit.SECONDS).build();
     private static final Request FEED = new Request.Builder()
             .url("https://atipiu.github.io/PiuLink-Community/announcements.json")
             .header("Cache-Control", "no-cache").build();
+    private final SharedPreferences preferences;
     private long lastAttempt = -60_000;
 
     public Announcements(Context context, AttributeSet attrs) {
         super(context, attrs);
+        preferences = context.getSharedPreferences("official_announcements", Context.MODE_PRIVATE);
         setOrientation(VERTICAL);
         setVisibility(GONE);
     }
@@ -81,22 +94,42 @@ public final class Announcements extends LinearLayout {
     }
 
     private void showItems(List<Item> items) {
+        Set<String> dismissed = preferences.getStringSet(DISMISSED, Collections.emptySet());
+        List<Item> visible = new ArrayList<>(items.size());
+        for (Item item : items) {
+            if (!dismissed.contains(item.key)) visible.add(item);
+        }
+
         removeAllViews();
-        if (items.isEmpty()) {
+        if (visible.isEmpty()) {
             setVisibility(View.GONE);
             return;
         }
         int inset = Math.round(14 * getResources().getDisplayMetrics().density);
-        setPadding(inset, inset, inset, inset / 2);
+        setPadding(inset, inset / 2, inset, inset / 2);
         setBackgroundResource(R.drawable.bg_empty_state);
+        LinearLayout header = new LinearLayout(getContext());
+        header.setGravity(Gravity.CENTER_VERTICAL);
         TextView label = new TextView(getContext());
         label.setText(R.string.official_announcements);
         label.setTextSize(14);
         label.setTypeface(null, Typeface.BOLD);
         label.setTextColor(getContext().getColor(R.color.piulink_text_secondary));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) label.setAccessibilityHeading(true);
-        addView(label);
-        for (Item item : items) {
+        header.addView(label, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+        ImageButton close = TouchDialog.closeButton(getContext());
+        close.setContentDescription(getContext().getText(R.string.dismiss_official_announcements));
+        close.setOnClickListener(view -> {
+            Set<String> updated = new HashSet<>(preferences.getStringSet(DISMISSED, Collections.emptySet()));
+            for (Item item : visible) updated.add(item.key);
+            preferences.edit().putStringSet(DISMISSED, updated).apply();
+            setVisibility(View.GONE);
+            removeAllViews();
+        });
+        int touchTarget = Math.round(48 * getResources().getDisplayMetrics().density);
+        header.addView(close, touchTarget, touchTarget);
+        addView(header);
+        for (Item item : visible) {
             LinearLayout row = new LinearLayout(getContext());
             row.setOrientation(VERTICAL);
             row.setPadding(0, inset / 2, 0, inset / 2);
@@ -131,6 +164,19 @@ public final class Announcements extends LinearLayout {
     private static final class Item {
         final String title;
         final String body;
-        Item(String title, String body) { this.title = title; this.body = body; }
+        final String key;
+
+        Item(String title, String body) {
+            this.title = title;
+            this.body = body;
+            try {
+                // The feed has no item IDs. An edited announcement should be visible again.
+                String content = title.length() + ":" + title + body;
+                byte[] digest = MessageDigest.getInstance("SHA-256").digest(content.getBytes(StandardCharsets.UTF_8));
+                key = Base64.getEncoder().encodeToString(digest);
+            } catch (NoSuchAlgorithmException unavailable) {
+                throw new AssertionError(unavailable);
+            }
+        }
     }
 }
