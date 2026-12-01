@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct RefreshRate {
     pub numerator: u32,
     pub denominator: u32,

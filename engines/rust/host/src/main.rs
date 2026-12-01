@@ -371,6 +371,10 @@ impl Host {
             eprintln!("Mouse Keys restoration at service stop: {error:#}");
             status = 1;
         }
+        if let Err(error) = display::ModeLease::recover_pending() {
+            eprintln!("Display mode restoration at service stop: {error:#}");
+            status = 1;
+        }
         if let Err(error) = self.sessions.restore_nvidia() {
             eprintln!("NVIDIA global profile restoration at service stop: {error:#}");
             status = 1;
@@ -436,6 +440,7 @@ fn main() -> Result<()> {
         let audio = audio_route::recover_on_start();
         let graphics = nvprefs::restore_legacy_undo();
         let mouse_keys = stream_mouse_keys::recover();
+        let display_mode = display::ModeLease::recover_pending();
         if let Err(ref error) = audio {
             eprintln!("Audio worker recovery: {error:#}");
         }
@@ -445,7 +450,10 @@ fn main() -> Result<()> {
         if let Err(ref error) = mouse_keys {
             eprintln!("Mouse Keys worker recovery: {error:#}");
         }
-        return audio.and(graphics).and(mouse_keys);
+        if let Err(ref error) = display_mode {
+            eprintln!("Display mode worker recovery: {error:#}");
+        }
+        return audio.and(graphics).and(mouse_keys).and(display_mode);
     }
     let stop_event = match &args[1..] {
         [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
@@ -511,6 +519,9 @@ fn main() -> Result<()> {
     }
     if let Err(error) = stream_mouse_keys::recover() {
         eprintln!("Mouse Keys: pending session restoration: {error:#}");
+    }
+    if let Err(error) = display::ModeLease::recover_pending() {
+        eprintln!("Display remapping: pending mode restoration: {error:#}");
     }
     let catalog = app_catalog::Catalog::open(
         &profile,
@@ -644,6 +655,7 @@ fn main() -> Result<()> {
     }
     let restored = host.sessions.restore_nvidia();
     let mouse_keys = stream_mouse_keys::recover();
+    let display_mode = display::ModeLease::recover_pending();
     result?;
-    restored.and(mouse_keys)
+    restored.and(mouse_keys).and(display_mode)
 }

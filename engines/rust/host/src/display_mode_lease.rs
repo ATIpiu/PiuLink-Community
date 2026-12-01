@@ -1,6 +1,8 @@
 use crate::engine_config::display_remap::{ModeChange, RefreshRate};
 use anyhow::{ensure, Context, Result};
-use std::{io, mem::size_of, ptr::null_mut};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{fs, io, io::Write, mem::size_of, path::PathBuf, ptr::null_mut};
 use windows_sys::Win32::{
     Devices::Display::*,
     Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID},
@@ -12,7 +14,7 @@ struct Topology {
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 struct ActiveMode {
     route: [u32; 6],
     size: [u32; 2],
@@ -25,6 +27,7 @@ pub struct ModeLease {
     before: Topology,
     baseline: Vec<ActiveMode>,
     applied: Vec<ActiveMode>,
+    recovery: ModeRecovery,
 }
 
 impl ModeLease {
@@ -33,6 +36,8 @@ impl ModeLease {
         adapter: Option<&str>,
         change: ModeChange,
     ) -> Result<Option<Self>> {
+        let recovery = ModeRecovery::lock(ModeRecovery::path()?)?;
+        recovery.restore_interrupted()?;
         let (_, output) = super::capture_target(output, adapter)?
             .context("selected display is unavailable for mode remapping")?;
         let name = super::text(&output.desc.DeviceName);
@@ -55,16 +60,31 @@ impl ModeLease {
         proposed
             .write(SDC_VALIDATE)
             .context("validating the mapped display mode")?;
-        ensure!(
-            Topology::read()?.active_modes()? == baseline,
-            "desktop changed during display mode validation"
-        );
-        proposed
-            .write(SDC_APPLY)
-            .context("applying the mapped display mode")?;
+        let mut pending = PendingMode {
+            baseline: baseline.clone(),
+            selected,
+            resolution: size,
+            refresh,
+            applied: None,
+        };
+        recovery.record(&pending)?;
+        if Topology::read()?.active_modes()? != baseline {
+            recovery.archive()?;
+            anyhow::bail!("desktop changed during display mode validation");
+        }
+        if let Err(error) = proposed.write(SDC_APPLY) {
+            if let Err(recovery_error) = recovery.restore_interrupted() {
+                eprintln!("Display remapping recovery pending: {recovery_error:#}");
+            }
+            return Err(error).context("applying the mapped display mode");
+        }
         let readback = Topology::read().and_then(|topology| topology.active_modes());
         match readback {
             Ok(applied) if matching_change(&baseline, &applied, selected, size, refresh) => {
+                pending.applied = Some(applied.clone());
+                if let Err(error) = recovery.record(&pending) {
+                    eprintln!("Display remapping exact readback could not be saved: {error:#}");
+                }
                 eprintln!(
                     "Display remapped: {name} {}x{} at {}/{} Hz",
                     size[0], size[1], refresh.numerator, refresh.denominator
@@ -73,6 +93,7 @@ impl ModeLease {
                     before,
                     baseline,
                     applied,
+                    recovery,
                 }))
             }
             result => {
@@ -87,6 +108,7 @@ impl ModeLease {
                         Topology::read()?.active_modes()? == baseline,
                         "display mode rollback readback did not match"
                     );
+                    recovery.clear()?;
                 }
                 result.context("reading the mapped display mode")?;
                 anyhow::bail!("Windows did not apply the requested display mode without changing other outputs")
@@ -95,13 +117,131 @@ impl ModeLease {
     }
 
     fn restore(&self) -> Result<()> {
-        if Topology::read()?.active_modes()? == self.applied {
+        let current = Topology::read()?.active_modes()?;
+        if current == self.applied {
             self.before.write(SDC_APPLY)?;
             ensure!(
                 Topology::read()?.active_modes()? == self.baseline,
                 "display mode restoration readback did not match"
             );
+        } else if current != self.baseline {
+            return self.recovery.archive();
         }
+        self.recovery.clear()
+    }
+
+    pub fn recover_pending() -> Result<()> {
+        let path = ModeRecovery::path()?;
+        if path.try_exists()? {
+            ModeRecovery::lock(path)?.restore_interrupted()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct PendingMode {
+    baseline: Vec<ActiveMode>,
+    selected: usize,
+    resolution: [u32; 2],
+    refresh: RefreshRate,
+    applied: Option<Vec<ActiveMode>>,
+}
+
+impl PendingMode {
+    fn owns(&self, current: &[ActiveMode]) -> bool {
+        if let Some(applied) = &self.applied {
+            return current == applied;
+        }
+        matching_change(
+            &self.baseline,
+            current,
+            self.selected,
+            self.resolution,
+            self.refresh,
+        )
+    }
+}
+
+struct ModeRecovery {
+    _lock: fs::File,
+    path: PathBuf,
+}
+
+impl ModeRecovery {
+    fn path() -> Result<PathBuf> {
+        Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing LocalAppData")?)
+            .join("PiuLink")
+            .join("RustDisplayModeRecovery")
+            .join("mode.json"))
+    }
+
+    fn lock(path: PathBuf) -> Result<Self> {
+        let directory = path.parent().context("missing display recovery directory")?;
+        fs::create_dir_all(directory)?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("mode.lock"))?;
+        lock.try_lock_exclusive().context("display mode is owned by another Host")?;
+        Ok(Self { _lock: lock, path })
+    }
+
+    fn record(&self, pending: &PendingMode) -> Result<()> {
+        let mut temporary = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+        serde_json::to_writer(&mut temporary, pending)?;
+        temporary.flush()?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&self.path)?;
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<()> {
+        fs::remove_file(&self.path)?;
+        Ok(())
+    }
+
+    fn archive(&self) -> Result<()> {
+        let leaf = format!("superseded-{}.json", uuid::Uuid::new_v4().simple());
+        fs::rename(&self.path, self.path.with_file_name(leaf))?;
+        eprintln!("Display remapping left the externally changed desktop in place");
+        Ok(())
+    }
+
+    fn restore_interrupted(&self) -> Result<()> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let pending: PendingMode = serde_json::from_slice(&bytes)?;
+        let original = pending
+            .baseline
+            .get(pending.selected)
+            .context("invalid display recovery entry")?;
+        let mut topology = Topology::read()?;
+        let current = topology.active_modes()?;
+        if current == pending.baseline {
+            return self.clear();
+        }
+        if !pending.owns(&current) {
+            return self.archive();
+        }
+        topology.change_mode(pending.selected, original.size, original.refresh)?;
+        topology.write(SDC_VALIDATE)?;
+        ensure!(
+            Topology::read()?.active_modes()? == current,
+            "desktop changed during recovery"
+        );
+        topology.write(SDC_APPLY)?;
+        ensure!(
+            Topology::read()?.active_modes()? == pending.baseline,
+            "display mode recovery readback did not match"
+        );
+        self.clear()?;
+        eprintln!("Display remapping recovered the previous output mode");
         Ok(())
     }
 }
@@ -320,6 +460,55 @@ impl Topology {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_owns_only_the_intended_or_committed_mode() {
+        let refresh = RefreshRate { numerator: 60, denominator: 1 };
+        let original = ActiveMode {
+            route: [1, 2, 3, 4, 5, 6],
+            size: [3840, 2160],
+            position: [0, 0],
+            orientation: [1, 4, 1, 1],
+            refresh: RefreshRate { numerator: 160, denominator: 1 },
+        };
+        let other = ActiveMode {
+            route: [7, 8, 9, 10, 11, 12],
+            position: [-2560, 379],
+            ..original
+        };
+        let mut pending = PendingMode {
+            baseline: vec![original, other],
+            selected: 0,
+            resolution: [1920, 1080],
+            refresh,
+            applied: None,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mode.json");
+        let journal = ModeRecovery::lock(path.clone()).unwrap();
+        assert!(ModeRecovery::lock(path.clone()).is_err());
+        journal.record(&pending).unwrap();
+        let applied = ActiveMode { size: pending.resolution, refresh, ..original };
+        let moved = ActiveMode { position: [-2560, 0], ..other };
+        let near_refresh = ActiveMode {
+            refresh: RefreshRate { numerator: 60001, denominator: 1000 },
+            ..applied
+        };
+        let recoverable: PendingMode = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(recoverable.owns(&[applied, other]));
+        assert!(recoverable.owns(&[near_refresh, other]));
+        assert!(!recoverable.owns(&[applied, moved]));
+        assert!(!recoverable.owns(&[other, applied]));
+        pending.applied = Some(vec![applied, other]);
+        journal.record(&pending).unwrap();
+        let committed: PendingMode = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(committed.owns(&[applied, other]));
+        assert!(!committed.owns(&[near_refresh, other]));
+        assert!(!committed.owns(&[applied, moved]));
+        journal.archive().unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn a_mapped_mode_keeps_other_paths_and_preserves_fractional_timing() {
