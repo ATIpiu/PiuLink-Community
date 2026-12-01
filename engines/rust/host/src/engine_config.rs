@@ -8,6 +8,9 @@ pub const DEFAULT_PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[path = "display_remap.rs"]
 pub mod display_remap;
+#[path = "display_hdr_policy.rs"]
+mod display_hdr_policy;
+use display_hdr_policy::{display_preparation_enabled, DisplayHdrPolicy};
 
 fn structured(value: &str) -> bool {
     value.starts_with('[')
@@ -248,6 +251,7 @@ pub struct VideoSettings {
     pub av1: i32,
     pub encoder_options: EncoderOptions,
     pub display_remapping: Option<display_remap::Remapping>,
+    pub(crate) display_hdr: DisplayHdrPolicy,
     pub display_release: crate::display_release::DisplayRelease,
 }
 
@@ -365,11 +369,9 @@ impl VideoSettings {
         // Keep automatic fallback off the CPU AV1 encoder. An explicit AV1
         // mode with the software backend opts into this experimental path.
         let software_av1 = encoder.as_deref() == Some("software") && av1 >= 2;
+        let display_preparation = option(config, "dd_configuration_option");
         let display_remapping = option(config, "dd_mode_remapping").and_then(|mapping| {
-            if !matches!(
-                option(config, "dd_configuration_option").as_deref(),
-                Some("verify_only" | "ensure_active" | "ensure_primary" | "ensure_only_display")
-            ) {
+            if !display_preparation_enabled(display_preparation.as_deref()) {
                 return None;
             }
             let automatic = |key| matches!(option(config, key).as_deref(), None | Some("auto"));
@@ -394,6 +396,10 @@ impl VideoSettings {
             av1,
             encoder_options: EncoderOptions::read(config, software_av1),
             display_remapping,
+            display_hdr: DisplayHdrPolicy::read(
+                display_preparation.as_deref(),
+                option(config, "dd_hdr_option").as_deref(),
+            ),
             display_release: crate::display_release::DisplayRelease::read(
                 option(config, "dd_config_revert_delay").as_deref(),
                 option(config, "dd_config_revert_on_disconnect").as_deref(),
@@ -418,6 +424,19 @@ mod display_config_tests {
         assert_eq!(mapped.resolution, Some([1600, 900]));
         assert!(rules.resolve_launch(Some("1920x1080"), true).is_err());
         assert!(rules.resolve_launch(Some("1920x1080x60x1"), true).is_err());
+    }
+
+    #[test]
+    fn hdr_auto_is_read_independently_of_resolution_remapping() {
+        let settings = VideoSettings::read(
+            "dd_configuration_option = verify_only\ndd_resolution_option = disabled\ndd_refresh_rate_option = disabled",
+        );
+        assert!(settings.display_remapping.is_none());
+        assert_eq!(settings.display_hdr.requested(Some("1"), false), Some(true));
+        assert_eq!(settings.display_hdr.requested(None, false), Some(false));
+        let disabled = VideoSettings::read("dd_configuration_option=verify_only\ndd_hdr_option=disabled");
+        assert_eq!(disabled.display_hdr.requested(Some("1"), false), None);
+        assert_eq!(VideoSettings::read("dd_hdr_option=auto").display_hdr.requested(Some("1"), false), None);
     }
 
     #[test]

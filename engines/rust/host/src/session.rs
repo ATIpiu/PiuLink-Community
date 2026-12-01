@@ -40,6 +40,7 @@ struct Active {
 struct DesktopRoute {
     output: Option<String>,
     mode: Option<crate::engine_config::display_remap::ModeChange>,
+    requested_hdr: Option<bool>,
     local_playback: bool,
 }
 
@@ -436,7 +437,11 @@ impl Sessions {
                     }
                 }
             });
-            (None, DesktopRoute { output, mode, local_playback })
+            let requested_hdr = video.display_hdr.requested(
+                q.get("hdrmode").map(String::as_str),
+                prepared_display,
+            );
+            (None, DesktopRoute { output, mode, requested_hdr, local_playback })
         };
         let local_playback = route.local_playback;
         use sha2::{Digest, Sha256};
@@ -487,6 +492,9 @@ impl Sessions {
         transport.desktop = Some(if let Some(lease) = joining {
             lease
         } else {
+            if let Some(hdr) = route.requested_hdr {
+                eprintln!("Initial desktop HDR request: {}", if hdr { "HDR" } else { "SDR" });
+            }
             let mode_lease = if prepared_display {
                 None
             } else {
@@ -1191,6 +1199,7 @@ mod tests {
         let route = DesktopRoute {
             output: Some("first monitor".into()),
             mode: None,
+            requested_hdr: Some(true),
             local_playback: false,
         };
         let first = DesktopLease::new(route, None);
@@ -1201,6 +1210,7 @@ mod tests {
         drop(change);
         let (second, unchanged) = DesktopLease::share(group.clone()).unwrap();
         assert_eq!(unchanged.output.as_deref(), Some("first monitor"));
+        assert_eq!(unchanged.requested_hdr, Some(true));
         assert!(first.begin_capture_change().is_none());
         assert!(second.begin_capture_change().is_none());
         drop(second);
