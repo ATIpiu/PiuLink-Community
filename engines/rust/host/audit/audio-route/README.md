@@ -39,3 +39,19 @@ A second RustAnything replay matched 105 original format outcomes, including the
 Real paired Windows streams covered automatic and explicit virtual endpoint selection. In both cases, after changing the Console and Communications roles, the Host reacquired the Steam virtual endpoint and the existing receiver decoded new left and right markers. Two concurrent viewers received the same post-change markers after a single reselect. A host-playback session followed the original default, an alternate output and the restored default, decoding three ordered tones in the same session. Finally, terminating the isolated Rust Host left its latest choices in the actual recovery file. Restarting it restored those choices and the prior virtual format, then cleared the recovery file. Each trial returned Windows audio to its test baseline.
 
 In the live format trials, a Console change moved the Steam endpoint from 24 to 16 valid bits. A Communications-only change kept 16 bits. Two concurrent viewers reopened WASAPI after one format change, decoded new stereo markers and rendered at 60 fps with both RTSP sessions intact. In a separate session the actual format readback was 24 → 16 → 24 → 16. After forced termination and restart the isolated Host restored the latest Windows role choices and the exact original virtual format. The 32-bit path and driver errors were exercised with modeled endpoints.
+
+## Restoring an endpoint that returns after disconnect
+
+On final release the Rust Host tries to restore the owned route. A
+failed attempt leaves its recovery record in place and starts up to
+15 delayed attempts two seconds apart. Each attempt takes the endpoint
+lock again and stops if its journal generation has been replaced. The
+last attempt leaves the journal available for the existing startup
+recovery path if the device is still absent.
+
+RustAnything replayed the pinned Sunshine availability behavior against
+the Rust retry loop at 46 boundaries. Seven additional cases covered
+journal replacement, unrelated role and format changes, linked Windows
+roles, and preservation after retry exhaustion. The comparisons used
+simulated endpoints. Physical disconnect and endpoint return remain
+an end-to-end check.

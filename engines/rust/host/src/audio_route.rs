@@ -8,6 +8,8 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
+    thread,
+    time::Duration,
 };
 use windows::{
     core::{IUnknown_Vtbl, Interface, GUID, HRESULT, HSTRING, PCWSTR, PWSTR},
@@ -283,6 +285,7 @@ impl Route {
         }
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
         let mut pending = Pending {
+            generation: Some(uuid::Uuid::new_v4().to_string()),
             target,
             previous,
             format: None,
@@ -494,6 +497,8 @@ fn set_default(policy: &IPolicyConfig, id: &str, role: ERole) -> Result<()> {
 
 #[derive(Serialize, Deserialize)]
 struct Pending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
     previous: [String; 3],
     target: String,
     #[serde(default)]
@@ -549,7 +554,10 @@ pub struct OutputLease {
 
 impl OutputLease {
     fn lock() -> Result<Self> {
-        let path = recovery_path()?;
+        Self::lock_path(recovery_path()?)
+    }
+
+    fn lock_path(path: PathBuf) -> Result<Self> {
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
         let lock = fs::OpenOptions::new()
@@ -673,11 +681,27 @@ impl OutputLease {
         Ok(())
     }
 
+    fn pending(&self) -> Result<Option<Pending>> {
+        match fs::read(&self.path) {
+            Ok(contents) => Ok(Some(serde_json::from_slice(&contents)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn restore(&mut self) -> Result<()> {
-        if !self.path.try_exists()? {
+        self.restore_matching(None)
+    }
+
+    fn restore_matching(&mut self, generation: Option<&str>) -> Result<()> {
+        let Some(pending) = self.pending()? else {
+            return Ok(());
+        };
+        // A retry may wake after another stream has already recovered the old
+        // endpoint and recorded its own route.
+        if generation.is_some_and(|id| pending.generation.as_deref() != Some(id)) {
             return Ok(());
         }
-        let pending: Pending = serde_json::from_slice(&fs::read(&self.path)?)?;
         let devices = Devices::open()?;
         let current = devices.roles()?;
         // Windows may link roles. Preserve any independent user choice even when
@@ -725,20 +749,58 @@ impl Drop for OutputLease {
         if self.owned {
             if let Err(e) = self.restore() {
                 eprintln!("Audio: output restoration pending: {e}");
+                if let Ok(Some(Pending { generation: Some(id), .. })) = self.pending() {
+                    let path = self.path.clone();
+                    if let Err(error) = thread::Builder::new()
+                        .name("audio-output-restore".into())
+                        .spawn(move || retry_restoration(&path, &id))
+                    {
+                        eprintln!("Audio: could not schedule output restoration: {error}");
+                    }
+                }
             }
         }
     }
 }
 
 pub fn recover_on_start() -> Result<()> {
-    if !recovery_path()?.try_exists()? {
+    let path = recovery_path()?;
+    if !path.try_exists()? {
         return Ok(());
     }
-    let mut lease = OutputLease::lock()?;
+    recover_output(&path, None)
+}
+
+fn recover_output(path: &std::path::Path, generation: Option<&str>) -> Result<()> {
+    let mut lease = OutputLease::lock_path(path.to_owned())?;
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-    let result = lease.restore();
+    let result = lease.restore_matching(generation);
     unsafe { CoUninitialize() };
     result
+}
+
+const RESTORE_RETRIES: usize = 15;
+const RESTORE_INTERVAL: Duration = Duration::from_secs(2);
+
+fn retry_restoration(path: &std::path::Path, generation: &str) {
+    let result = retry_delayed(thread::sleep, || recover_output(path, Some(generation)));
+    if let Err(error) = result {
+        eprintln!("Audio: output restoration still pending: {error}");
+    }
+}
+
+fn retry_delayed(
+    mut sleep: impl FnMut(Duration),
+    mut attempt: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    for _ in 1..RESTORE_RETRIES {
+        sleep(RESTORE_INTERVAL);
+        if attempt().is_ok() {
+            return Ok(());
+        }
+    }
+    sleep(RESTORE_INTERVAL);
+    attempt()
 }
 
 #[cfg(test)]
@@ -748,6 +810,7 @@ mod recovery_tests {
     #[test]
     fn reselecting_virtual_output_preserves_later_external_choices() {
         let mut pending = Pending {
+            generation: None,
             previous: ["speakers", "speakers", "headset"].map(str::to_owned),
             target: "virtual".into(),
             format: None,
@@ -774,5 +837,47 @@ mod recovery_tests {
         let legacy: FormatChange = serde_json::from_str(r#"{"original":[10],"selected":[11]}"#).unwrap();
         assert!(legacy.owns(&[11]));
         assert!(!legacy.owns(&[12]));
+    }
+
+    #[test]
+    fn delayed_restoration_uses_the_original_retry_budget() {
+        use std::cell::Cell;
+        for successful_attempt in [Some(1), Some(5), Some(15), None] {
+            let time = Cell::new(Duration::ZERO);
+            let mut attempts = 0;
+            let result = retry_delayed(
+                |duration| time.set(time.get() + duration),
+                || {
+                    attempts += 1;
+                    assert_eq!(time.get(), Duration::from_secs(2 * attempts));
+                    ensure!(successful_attempt == Some(attempts), "endpoint unavailable");
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_ok(), successful_attempt.is_some());
+            assert_eq!(attempts, successful_attempt.unwrap_or(15));
+        }
+    }
+
+    #[test]
+    fn delayed_restoration_cannot_take_over_a_new_journal_or_an_active_lease() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("route.json");
+        let mut new = OutputLease::lock_path(path.clone())?;
+        let pending = Pending {
+            generation: Some("new".into()),
+            previous: ["speaker".into(), "multimedia".into(), "communications".into()],
+            target: "virtual".into(),
+            format: None,
+        };
+        new.record(&pending)?;
+        assert!(recover_output(&path, Some("expired")).is_err());
+        // Keep the simulated acquisition from trying to change Windows endpoints.
+        new.owned = false;
+        drop(new);
+        let mut check = OutputLease::lock_path(path.clone())?;
+        check.restore_matching(Some("expired"))?;
+        assert_eq!(check.pending()?.unwrap().generation, pending.generation);
+        Ok(())
     }
 }
