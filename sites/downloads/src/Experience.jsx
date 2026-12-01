@@ -362,6 +362,23 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Android 启动时预检历史连接",
+    tag: "android-0.3.338",
+    date: "2026-12-01",
+    changes: [
+      "打开应用或切换网络时，并行预检已配对电脑的连接路径。可在设置里关闭。",
+      "电脑正在串流时，可以选择结束旧会话并连接。文件接收服务会重试暂时被占用的端口。",
+    ],
+  },
+  {
+    title: "Windows 安装程序可切回默认目录",
+    tag: "windows-0.2.204",
+    date: "2026-12-01",
+    changes: [
+      "首次安装选择了权限不合适的目录时，可以直接改用默认程序目录。升级会保留安全的原安装位置。",
+    ],
+  },
+  {
     title: "Android 显示公网连接进度并修复 Win 键",
     tag: "android-0.3.336",
     date: "2026-12-01",
