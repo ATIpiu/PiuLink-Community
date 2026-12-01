@@ -15,6 +15,11 @@ use windows_sys::Win32::{
 
 #[path = "display_mode_lease.rs"]
 mod mode_lease;
+#[path = "display_ccd.rs"]
+mod ccd;
+#[path = "display_hdr_windows.rs"]
+#[allow(dead_code)] // Connected to the recoverable display transaction separately.
+pub(crate) mod hdr_windows;
 pub use mode_lease::ModeLease;
 pub(crate) use mode_lease::ModeRetry;
 

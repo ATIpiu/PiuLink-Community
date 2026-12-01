@@ -13,3 +13,9 @@ python audit/windows-hdr-policy/verify.py --sunshine $SunshineSource --libdispla
 ```
 
 结果目录内的 `summary.json` 记录参与编译的 Rust 模块 SHA-256，`replay.json` 记录每项对照。Windows Host 的现有单元测试还覆盖配置入口和共享会话。桌面 HDR 写入、显示器身份变更和崩溃恢复需要独立验收。
+
+## Win32 适配层
+
+`display_hdr_windows.rs` 用活动 CCD 源、目标适配器 LUID、目标 ID 和监视器接口路径核对显示器身份。Windows 11 24H2 起使用桌面 HDR 专用查询和设置，旧版本走高级色彩包。Win32 结构测试覆盖 Windows SDK 26100 的大小、位掩码、字段偏移和目标地址。设置入口要求调用方已写入恢复记录，并重新核对当前值、目标身份和写后读回。实际写入和恢复仍待会话事务接入与硬件验证。
+
+Windows Sandbox 只读探针使用同一适配层。在虚拟主屏 `\\.\DISPLAY1` 上读到 1 个活动目标，目标 ID 为 256。系统选择 `DedicatedHdr` 接口，两次读回均为支持 HDR、当前关闭。DUMPBIN 确认该探针只链接了显示读取接口。

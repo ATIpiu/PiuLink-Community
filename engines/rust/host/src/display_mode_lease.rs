@@ -1,3 +1,4 @@
+use super::ccd::{self, identity, sdk, validate_current_database};
 use crate::{
     display_release::DisplayRetry,
     engine_config::display_remap::{ModeChange, RefreshRate},
@@ -5,11 +6,8 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs, io, io::Write, mem::size_of, path::PathBuf, ptr::null_mut};
-use windows_sys::Win32::{
-    Devices::Display::*,
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID},
-};
+use std::{collections::BTreeSet, fs, io, io::Write, path::PathBuf};
+use windows_sys::Win32::Devices::Display::*;
 
 #[derive(Clone)]
 struct Topology {
@@ -345,25 +343,6 @@ fn matching_change(
             })
 }
 
-fn sdk(code: i32) -> Result<()> {
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(code).into())
-    }
-}
-
-fn identity(adapter: LUID, id: u32) -> [u32; 3] {
-    [adapter.LowPart, adapter.HighPart as u32, id]
-}
-
-fn validate_current_database() -> Result<()> {
-    sdk(unsafe {
-        SetDisplayConfig(0, null_mut(), 0, null_mut(), SDC_VALIDATE | SDC_USE_DATABASE_CURRENT)
-    })
-    .context("Windows display configuration is temporarily unavailable")
-}
-
 impl Topology {
     fn read() -> Result<Self> {
         Self::query(QDC_ONLY_ACTIVE_PATHS)
@@ -379,49 +358,14 @@ impl Topology {
     }
 
     fn query(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Self> {
-        for _ in 0..5 {
-            // Query the non-virtual-aware representation. Its source and target
-            // indices are plain indices in the returned mode array.
-            let (mut paths, mut modes) = (0, 0);
-            sdk(unsafe { GetDisplayConfigBufferSizes(flags, &mut paths, &mut modes) } as i32)?;
-            let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
-            let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
-            let status = unsafe {
-                QueryDisplayConfig(
-                    flags,
-                    &mut paths,
-                    path_info.as_mut_ptr(),
-                    &mut modes,
-                    mode_info.as_mut_ptr(),
-                    null_mut(),
-                )
-            };
-            if status == ERROR_INSUFFICIENT_BUFFER {
-                continue;
-            }
-            sdk(status as i32)?;
-            path_info.truncate(paths as usize);
-            mode_info.truncate(modes as usize);
-            return Ok(Self {
-                paths: path_info,
-                modes: mode_info,
-            });
-        }
-        anyhow::bail!("Windows display layout is still changing")
+        let (paths, modes) = ccd::query(flags)?;
+        Ok(Self { paths, modes })
     }
 
     fn find_source(&self, name: &str) -> Result<usize> {
         let mut selected = None;
         for (index, path) in self.paths.iter().enumerate() {
-            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: path.sourceInfo.adapterId,
-                id: path.sourceInfo.id,
-            };
-            sdk(unsafe { DisplayConfigGetDeviceInfo(&mut source.header) })?;
-            if super::text(&source.viewGdiDeviceName).eq_ignore_ascii_case(name) {
+            if ccd::source_name(path)?.eq_ignore_ascii_case(name) {
                 ensure!(
                     selected.is_none(),
                     "the capture source drives more than one active display"

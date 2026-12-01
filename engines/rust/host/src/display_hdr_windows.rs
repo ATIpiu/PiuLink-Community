@@ -1,0 +1,282 @@
+use super::ccd;
+use anyhow::{ensure, Context, Result};
+use std::mem::size_of;
+use windows_sys::Win32::{
+    Devices::Display::*, Foundation::LUID, Graphics::Gdi::DISPLAYCONFIG_COLOR_ENCODING,
+    System::SystemInformation::OSVERSIONINFOW,
+};
+
+// Windows SDK 26100 wingdi.h. These two newer packets are not in windows-sys 0.61.
+const GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE = 15;
+const SET_HDR_STATE: DISPLAYCONFIG_DEVICE_INFO_TYPE = 16;
+
+#[repr(C)]
+struct AdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    flags: u32,
+    color_encoding: DISPLAYCONFIG_COLOR_ENCODING,
+    bits_per_channel: u32,
+    active_color_mode: i32,
+}
+
+#[repr(C)]
+struct SetHdrState {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    flags: u32,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn RtlGetVersion(version: *mut OSVERSIONINFOW) -> i32;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HdrApi {
+    AdvancedColor,
+    DedicatedHdr,
+}
+
+impl HdrApi {
+    pub(crate) fn current() -> Result<Self> {
+        let mut version = OSVERSIONINFOW::default();
+        version.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
+        let status = unsafe { RtlGetVersion(&mut version) };
+        ensure!(
+            status == 0,
+            "Windows version query failed with NTSTATUS {status:#x}"
+        );
+        Ok(Self::for_version(
+            version.dwMajorVersion,
+            version.dwMinorVersion,
+            version.dwBuildNumber,
+        ))
+    }
+
+    fn for_version(major: u32, minor: u32, build: u32) -> Self {
+        if (major, minor, build) >= (10, 0, 26100) {
+            Self::DedicatedHdr
+        } else {
+            Self::AdvancedColor
+        }
+    }
+
+    fn state(self, flags: u32) -> Option<bool> {
+        let (supported, enabled) = match self {
+            Self::AdvancedColor => (0x01, 0x02),
+            Self::DedicatedHdr => (0x10, 0x20),
+        };
+        (flags & supported != 0).then_some(flags & enabled != 0)
+    }
+
+    fn read(self, target: &ActiveTarget) -> Result<Option<bool>> {
+        let flags = match self {
+            Self::AdvancedColor => {
+                let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+                info.header = target.header::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(
+                    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                );
+                ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })?;
+                unsafe { info.Anonymous.value }
+            }
+            Self::DedicatedHdr => {
+                let mut info = AdvancedColorInfo2 {
+                    header: target.header::<AdvancedColorInfo2>(GET_ADVANCED_COLOR_INFO_2),
+                    flags: 0,
+                    color_encoding: 0,
+                    bits_per_channel: 0,
+                    active_color_mode: 0,
+                };
+                ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })?;
+                info.flags
+            }
+        };
+        Ok(self.state(flags))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveTarget {
+    pub(crate) source_name: String,
+    pub(crate) source: [u32; 3],
+    pub(crate) target: [u32; 3],
+    pub(crate) monitor_path: String,
+}
+
+impl ActiveTarget {
+    fn header<T>(
+        &self,
+        operation: DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    ) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: operation,
+            size: size_of::<T>() as u32,
+            adapterId: LUID {
+                LowPart: self.target[0],
+                HighPart: self.target[1] as i32,
+            },
+            id: self.target[2],
+        }
+    }
+
+    fn same_route(&self, current: &Self) -> bool {
+        self.source == current.source
+            && self.target == current.target
+            && self.source_name.eq_ignore_ascii_case(&current.source_name)
+            && self
+                .monitor_path
+                .eq_ignore_ascii_case(&current.monitor_path)
+    }
+
+    fn require_active(&self) -> Result<()> {
+        ensure!(
+            active_targets(&self.source_name)?
+                .iter()
+                .any(|target| self.same_route(target)),
+            "the HDR display route changed"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn state(&self) -> Result<Option<bool>> {
+        self.require_active()?;
+        HdrApi::current()?.read(self)
+    }
+
+    /// The caller must persist a recovery record before changing the display.
+    pub(crate) fn set_state(&self, expected: bool, desired: bool) -> Result<()> {
+        ccd::validate_current_database()?;
+        self.require_active()?;
+        let api = HdrApi::current()?;
+        let current = api
+            .read(self)?
+            .context("the selected display does not support HDR")?;
+        ensure!(
+            current == expected,
+            "the display HDR setting changed before applying"
+        );
+        if current == desired {
+            return Ok(());
+        }
+        let operation = match api {
+            HdrApi::AdvancedColor => DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+            HdrApi::DedicatedHdr => SET_HDR_STATE,
+        };
+        let state = SetHdrState {
+            header: self.header::<SetHdrState>(operation),
+            flags: u32::from(desired),
+        };
+        ccd::sdk(unsafe { DisplayConfigSetDeviceInfo(&state.header) })?;
+        ensure!(
+            self.state()? == Some(desired),
+            "Windows did not apply the requested HDR state"
+        );
+        Ok(())
+    }
+}
+
+/// Returns the active targets driven by one CCD source, including clone targets.
+pub(crate) fn active_targets(source_name: &str) -> Result<Vec<ActiveTarget>> {
+    ensure!(!source_name.is_empty(), "the HDR capture source is empty");
+    let (paths, _) = ccd::query(QDC_ONLY_ACTIVE_PATHS)?;
+    let mut targets: Vec<ActiveTarget> = Vec::new();
+    for path in paths
+        .iter()
+        .filter(|path| path.targetInfo.targetAvailable != 0)
+    {
+        let source = ccd::source_name(path)?;
+        if !source.eq_ignore_ascii_case(source_name) {
+            continue;
+        }
+        let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+        info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        };
+        ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })?;
+        let monitor_path = ccd::text(&info.monitorDevicePath);
+        let source_id = ccd::identity(path.sourceInfo.adapterId, path.sourceInfo.id);
+        let target = ccd::identity(path.targetInfo.adapterId, path.targetInfo.id);
+        ensure!(
+            !monitor_path.is_empty(),
+            "the HDR target has no stable monitor path"
+        );
+        ensure!(
+            !targets.iter().any(|previous| {
+                previous.source != source_id
+                    || previous.target == target
+                    || previous.monitor_path.eq_ignore_ascii_case(&monitor_path)
+            }),
+            "the HDR capture source has an ambiguous monitor path"
+        );
+        targets.push(ActiveTarget {
+            source_name: source,
+            source: source_id,
+            target,
+            monitor_path,
+        });
+    }
+    Ok(targets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::offset_of;
+
+    #[test]
+    fn packet_sizes_and_offsets_match_windows_sdk_26100() {
+        assert_eq!(size_of::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(), 20);
+        assert_eq!(size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(), 32);
+        assert_eq!(size_of::<AdvancedColorInfo2>(), 36);
+        assert_eq!(offset_of!(AdvancedColorInfo2, flags), 20);
+        assert_eq!(offset_of!(AdvancedColorInfo2, active_color_mode), 32);
+        assert_eq!(size_of::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(), 24);
+        assert_eq!(size_of::<SetHdrState>(), 24);
+        assert_eq!(offset_of!(SetHdrState, flags), 20);
+    }
+
+    #[test]
+    fn modern_hdr_queries_do_not_confuse_wide_gamut_with_hdr() {
+        assert_eq!(HdrApi::for_version(10, 0, 26099), HdrApi::AdvancedColor);
+        assert_eq!(HdrApi::for_version(10, 0, 26100), HdrApi::DedicatedHdr);
+        assert_eq!(HdrApi::for_version(10, 0, 26200), HdrApi::DedicatedHdr);
+        assert_eq!(HdrApi::for_version(6, 3, 99999), HdrApi::AdvancedColor);
+        let legacy = HdrApi::AdvancedColor;
+        assert_eq!(legacy.state(0x02), None);
+        assert_eq!(legacy.state(0x01), Some(false));
+        assert_eq!(legacy.state(0x03), Some(true));
+        let modern = HdrApi::DedicatedHdr;
+        assert_eq!(modern.state(0xc3), None);
+        assert_eq!(modern.state(0xd2), Some(false));
+        assert_eq!(modern.state(0x30), Some(true));
+    }
+
+    #[test]
+    fn target_reuse_and_path_changes_do_not_match_the_original_route() {
+        let target = ActiveTarget {
+            source_name: r"\\.\DISPLAY1".into(),
+            source: [1, 0, 2],
+            target: [1, 0, 7],
+            monitor_path: r"\\?\DISPLAY#TEST".into(),
+        };
+        let header = target.header::<SetHdrState>(SET_HDR_STATE);
+        assert_eq!(header.r#type, 16);
+        assert_eq!(header.size, 24);
+        assert_eq!(ccd::identity(header.adapterId, header.id), target.target);
+        assert_ne!(ccd::identity(header.adapterId, header.id), target.source);
+        let mut current = target.clone();
+        current.monitor_path.make_ascii_lowercase();
+        current.source_name.make_ascii_lowercase();
+        assert!(target.same_route(&current));
+        current.target[2] += 1;
+        assert!(!target.same_route(&current));
+        current = target.clone();
+        current.source[0] += 1;
+        assert!(!target.same_route(&current));
+        current = target.clone();
+        current.monitor_path.push_str("#REUSED");
+        assert!(!target.same_route(&current));
+    }
+}
