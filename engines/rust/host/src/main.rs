@@ -124,6 +124,7 @@ use zeroize::Zeroizing;
 
 struct Host {
     catalog: app_catalog::Catalog,
+    advertised_encoder: Mutex<Option<encoder_policy::Selection>>,
     identity: Identity,
     enrollment: Enrollment,
     sessions: session::Sessions,
@@ -137,10 +138,14 @@ struct Host {
 
 impl Host {
     fn video_selection(&self) -> Result<Option<encoder_policy::Selection>> {
-        if let Some(encoder) = self.sessions.active_encoder() {
-            return Ok(Some(encoder));
+        let current = self.sessions.active_encoder();
+        let mut advertised = self.advertised_encoder.lock().unwrap();
+        if let Some(encoder) = current {
+            *advertised = Some(encoder);
+        } else if let Ok(selection) = codec::select(&self.catalog.video) {
+            *advertised = selection;
         }
-        Ok(codec::select(&self.catalog.video))
+        Ok(*advertised)
     }
 
     fn video_support(&self) -> Result<codec_support::CodecSupport> {
@@ -588,6 +593,7 @@ fn main() -> Result<()> {
         sessions,
         catalog,
         enrollment: Enrollment::default(),
+        advertised_encoder: Mutex::default(),
         name,
         port,
         connections: AtomicUsize::new(0),

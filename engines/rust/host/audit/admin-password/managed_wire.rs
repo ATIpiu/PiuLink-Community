@@ -39,6 +39,7 @@ fn host(directory: &Path, admin_port: u16) -> Host {
         gate: Some(Gate::default()),
         upnp: Vec::new(),
         discovery: Mutex::new(None),
+        advertised_encoder: Mutex::default(),
     }
 }
 

@@ -61,10 +61,9 @@ impl Choice {
     }
 }
 
-pub(super) fn select(
-    groups: &[Vec<&str>],
-    candidates: &[Candidate<'_>],
-) -> Result<Vec<Choice>, SelectionError> {
+fn collect_monitors<'a>(
+    candidates: &[Candidate<'a>],
+) -> Result<BTreeMap<&'a str, Monitor<'a>>, SelectionError> {
     let mut devices = BTreeMap::<&str, Monitor<'_>>::new();
     let mut interfaces = BTreeMap::<&str, &str>::new();
     for path in candidates {
@@ -91,6 +90,30 @@ pub(super) fn select(
         }
     }
 
+    Ok(devices)
+}
+
+// With QDC_VIRTUAL_MODE_AWARE the source-mode index occupies the upper word.
+pub(super) fn source_mode_available(word: u32, is_source: impl FnOnce(usize) -> bool) -> bool {
+    let index = (word >> 16) as u16;
+    index != u16::MAX && is_source(usize::from(index))
+}
+
+// A missing or inconsistent inventory gives no reliable reason to block DXGI.
+pub(super) fn allow_encoder_probing(
+    candidates: &[Candidate<'_>],
+    has_source_mode: impl Fn(usize) -> bool,
+) -> bool {
+    candidates.is_empty()
+        || candidates.iter().any(|path| path.active && has_source_mode(path.index))
+        || collect_monitors(candidates).is_err()
+}
+
+pub(super) fn select(
+    groups: &[Vec<&str>],
+    candidates: &[Candidate<'_>],
+) -> Result<Vec<Choice>, SelectionError> {
+    let devices = collect_monitors(candidates)?;
     let mut consumed = BTreeSet::new();
     let mut paths = Vec::new();
     for (group, devices_in_group) in groups.iter().enumerate() {

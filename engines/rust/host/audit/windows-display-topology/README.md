@@ -169,3 +169,17 @@ Run on Windows with MSVC, the Windows SDK, Python, MSVC-target Rust and RustAnyt
 python verify.py --libdisplaydevice $libdisplaydevice --rustc $rustc --rust-anything $rustAnything --output $scratch
 python verify.py --paths --libdisplaydevice $libdisplaydevice --rustc $rustc --rust-anything $rustAnything --output $scratch
 ~~~
+
+## Probing an encoder with no active Windows display
+
+At Sunshine revision `14ffa6f`, `video::probe_encoders` calls `allow_encoder_probing` before consulting even a previously chosen encoder. The Windows path uses libdisplaydevice `fe7e6a8` to query every CCD path. A known available device only has active information if its active route references a valid source mode. If the query fails or the library finds no identifiable devices, Sunshine proceeds. If it can identify devices but none has an active source mode, it stops before touching DXGI. Launch and resume repeat the check after preparing the first viewer's display; additional viewers can use the already-running encoder.
+
+The Rust Host applies that check at startup, discovery and first-viewer launch/resume. An inactive device does not populate the negative backend capability cache. Discovery can continue with the last advertised selection. A rejected launch returns GameStream status 503; the next request reads the topology again. A viewer joining active playback keeps the existing encoder selection.
+
+The following replay uses optimized MSVC and the original Sunshine gate, libdisplaydevice source-mode and path validation functions. All 48 gate cases and 58 existing path-selection cases matched. Inputs cover missing inventories, inactive and active devices, clones, stale or inconsistent paths, invalid or out-of-range mode indices and a valid index that refers to a target mode. The Rust backend test alternates inactive and active inventory twice and records zero backend calls for each blocked selection.
+
+~~~powershell
+python verify.py --paths --probe-sunshine $sunshine --libdisplaydevice $libdisplaydevice --rustc $rustc --rust-anything $rustAnything --output $scratch
+~~~
+
+A read-only Windows check found two active displays and nine eligible CCD paths. It permitted the probe without starting a GPU encoder or changing any display. No physical all-monitors-off, unplug/replug, or driver-reset streaming trial was performed.

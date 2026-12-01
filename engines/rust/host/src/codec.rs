@@ -214,13 +214,50 @@ impl Backend {
     }
 }
 
-pub fn select(settings: &VideoSettings) -> Option<Selection> {
-    encoder_policy::select(
+#[derive(Debug)]
+pub struct NoActiveDisplay;
+
+pub fn select(settings: &VideoSettings) -> Result<Option<Selection>, NoActiveDisplay> {
+    select_for_displays(crate::display::encoder_probing_allowed(), settings, |backend| {
+        caps(backend, settings.encoder_options)
+    })
+}
+
+fn select_for_displays(
+    allowed: bool,
+    settings: &VideoSettings,
+    probe: impl FnMut(Backend) -> Probe,
+) -> Result<Option<Selection>, NoActiveDisplay> {
+    // Check CCD before touching cached DXGI factories or launching probe processes.
+    if !allowed {
+        return Err(NoActiveDisplay);
+    }
+    Ok(encoder_policy::select(
         settings.encoder.as_deref(),
         settings.hevc,
         settings.av1,
-        |backend| caps(backend, settings.encoder_options),
-    )
+        probe,
+    ))
+}
+
+#[test]
+fn inactive_displays_skip_probes_and_the_next_selection_can_recover() {
+    let settings = VideoSettings::read("encoder=software");
+    let mut probes = 0;
+    for allowed in [false, true, false, true] {
+        let before = probes;
+        let selected = select_for_displays(allowed, &settings, |_| {
+            probes += 1;
+            Probe { avc: true, ..Probe::default() }
+        });
+        if allowed {
+            assert_eq!(selected.unwrap().unwrap().backend, Backend::Software);
+            assert_eq!(probes, before + 1);
+        } else {
+            assert!(matches!(selected, Err(NoActiveDisplay)));
+            assert_eq!(probes, before);
+        }
+    }
 }
 
 struct ProbedBackend {

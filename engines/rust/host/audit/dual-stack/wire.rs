@@ -112,6 +112,7 @@ fn paired_and_unpaired_https_over_both_families() {
         gate: Some(admin::Gate::default()),
         upnp: Vec::new(),
         discovery: Mutex::new(None),
+        advertised_encoder: Mutex::default(),
     };
     let paired = client_config(path, "paired");
     let unpaired = client_config(path, "unpaired");

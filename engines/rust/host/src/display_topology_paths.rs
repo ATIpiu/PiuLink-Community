@@ -17,32 +17,8 @@ pub(super) fn build(groups: &[Vec<&str>]) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>
         "the display topology must contain one or two distinct devices in each group"
     );
     let (paths, _) = ccd::query(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
-    let available: Vec<_> = paths
-        .into_iter()
-        .filter(|path| path.targetInfo.targetAvailable == 1)
-        .filter_map(|path| {
-            let interface = ccd::monitor_path(&path).ok().filter(|name| !name.is_empty())?;
-            ccd::source_name(&path).ok().filter(|name| !name.is_empty())?;
-            let metadata = super::instance_and_edid(&interface);
-            let id = super::display_id(&interface, metadata.as_ref());
-            Some((path, id, interface))
-        })
-        .collect();
-    let candidates: Vec<_> = available
-        .iter()
-        .enumerate()
-        .map(|(index, (path, id, interface))| path_selection::Candidate {
-            device: id,
-            interface,
-            adapter: [
-                path.sourceInfo.adapterId.LowPart,
-                path.sourceInfo.adapterId.HighPart as u32,
-            ],
-            source: path.sourceInfo.id,
-            active: path.flags & PATH_ACTIVE != 0,
-            index,
-        })
-        .collect();
+    let available = available_paths(paths);
+    let candidates = candidates(&available);
     path_selection::select(groups, &candidates)?
         .into_iter()
         .map(|choice| {
@@ -56,6 +32,53 @@ pub(super) fn build(groups: &[Vec<&str>]) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>
         .collect()
 }
 
+type AvailablePath = (DISPLAYCONFIG_PATH_INFO, String, String);
+
+fn available_paths(paths: Vec<DISPLAYCONFIG_PATH_INFO>) -> Vec<AvailablePath> {
+    paths
+        .into_iter()
+        .filter(|path| path.targetInfo.targetAvailable == 1)
+        .filter_map(|path| {
+            let interface = ccd::monitor_path(&path).ok().filter(|name| !name.is_empty())?;
+            ccd::source_name(&path).ok().filter(|name| !name.is_empty())?;
+            let metadata = super::instance_and_edid(&interface);
+            let id = super::display_id(&interface, metadata.as_ref());
+            Some((path, id, interface))
+        })
+        .collect()
+}
+
+fn candidates(available: &[AvailablePath]) -> Vec<path_selection::Candidate<'_>> {
+    available
+        .iter()
+        .enumerate()
+        .map(|(index, (path, id, interface))| path_selection::Candidate {
+            device: id,
+            interface,
+            adapter: [
+                path.sourceInfo.adapterId.LowPart,
+                path.sourceInfo.adapterId.HighPart as u32,
+            ],
+            source: path.sourceInfo.id,
+            active: path.flags & PATH_ACTIVE != 0,
+            index,
+        })
+        .collect()
+}
+
+pub(crate) fn encoder_probing_allowed() -> bool {
+    let Ok((paths, modes)) = ccd::query(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE) else {
+        return true;
+    };
+    let available = available_paths(paths);
+    path_selection::allow_encoder_probing(&candidates(&available), |index| {
+        let word = unsafe { available[index].0.sourceInfo.Anonymous.modeInfoIdx };
+        path_selection::source_mode_available(word, |source| {
+            modes.get(source).is_some_and(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        })
+    })
+}
+
 pub(super) const DATABASE: u32 =
     SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES | SDC_VIRTUAL_MODE_AWARE;
 pub(super) const SUPPLIED: u32 =
@@ -64,6 +87,20 @@ pub(super) const SUPPLIED: u32 =
 pub(super) fn set_status(paths: &[DISPLAYCONFIG_PATH_INFO], flags: u32) -> Result<i32> {
     let count = u32::try_from(paths.len())?;
     Ok(unsafe { SetDisplayConfig(count, paths.as_ptr(), 0, null(), flags) })
+}
+
+#[test]
+#[ignore = "reads the interactive Windows desktop; does not probe any GPU"]
+fn windows_allows_probing_for_an_active_desktop() {
+    let active = super::active_displays();
+    assert!(!active.is_empty(), "this read-only check requires a connected display");
+    let started = std::time::Instant::now();
+    let (paths, _) = ccd::query(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE).unwrap();
+    let available = available_paths(paths);
+    assert!(available.iter().any(|(path, _, _)| path.flags & PATH_ACTIVE != 0));
+    assert!(encoder_probing_allowed());
+    println!("Read {} active display(s), {} eligible CCD paths and the probe gate in {:?}",
+        active.len(), available.len(), started.elapsed());
 }
 
 #[test]

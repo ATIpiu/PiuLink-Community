@@ -18,7 +18,10 @@ parser.add_argument("--msvc", type=Path, default=Path(r"C:\BuildTools\VC\Tools\M
 parser.add_argument("--sdk", type=Path, default=Path(r"C:\Program Files (x86)\Windows Kits\10"))
 parser.add_argument("--sdk-version", default="10.0.26100.0")
 parser.add_argument("--paths", action="store_true", help="compare CCD path selection and virtual mode packets")
+parser.add_argument("--probe-sunshine", type=Path, help="with --paths, replay the pinned Sunshine encoder gate")
 args = parser.parse_args()
+if args.probe_sunshine and not args.paths:
+    parser.error("--probe-sunshine requires --paths")
 args.output.mkdir(exist_ok=True, parents=True)
 work = Path(tempfile.mkdtemp(prefix="topology-", dir=args.output))
 msvc = args.msvc.resolve()
@@ -131,8 +134,42 @@ def path_cases():
         yield scenario(name, groups, paths)
 
 
+def probe_cases():
+    win = original("src/windows/win_api_utils.cpp")
+    write_blocks("probe-modes.inc", win, (
+        "std::optional<UINT32> getSourceIndex(",
+        "const DISPLAYCONFIG_SOURCE_MODE *getSourceMode(",
+    ))
+    devices = original("src/windows/win_display_device_general.cpp")
+    start = devices.index("const auto source_id_index")
+    stop = devices.index("const auto display_name", start)
+    (work / "probe-source.inc").write_text(devices[start:stop], encoding="utf-8")
+    video = run("git", "-C", args.probe_sunshine.resolve(), "show",
+                "14ffa6fdaa53f7b51512be2b3d24f3939695403c:src/video.cpp", capture_output=True).stdout
+    write_blocks("probe-allow.inc", video, ("bool allow_encoder_probing()",))
+    # sourceModeInfoIdx 0 selects a SOURCE, 1 a TARGET, 2 is out of range, 65535 is invalid.
+    for name, paths in (
+        ("empty", ""),
+        ("active", "A,pa,0,1,5,1,1"),
+        ("inactive", "A,pa,0,1,5,0,1"),
+        ("all-inactive", "A,pa,0,1,5,0,1;B,pb,0,1,6,0,1"),
+        ("other-active", "A,pa,0,1,5,0,1;B,pb,0,1,6,1,1"),
+        ("cloned", "A,pa,0,1,5,1,1;B,pb,0,1,5,1,1"),
+        ("alternate", "A,pa,0,1,5,1,1;A,pa,0,1,6,0,1"),
+        ("stale", "A,pa,0,1,5,1,0;B,pb,0,1,5,0,1"),
+        ("no-interface", "A,,0,1,5,1,1"),
+        ("duplicate-source", "A,pa,0,1,5,0,1;A,pa,0,1,5,0,1"),
+        ("inconsistent-identity", "A,pa,0,1,5,0,1;A,pb,0,1,5,0,1"),
+        ("active-out-of-order", "A,pa,0,1,5,0,1;A,pa,0,1,6,1,1"),
+    ):
+        for index in (0, 1, 2, 65535):
+            yield {"name": f"probe-{name}-{index}", "args": [f"probe:{index}", paths]}
+
+
 if args.paths:
     cases = list(path_cases())
+    if args.probe_sunshine:
+        cases.extend(probe_cases())
     reference, candidate, module = "paths_reference.cpp", "paths_candidate.rs", "display_path_selection.rs"
     name = "display-topology-paths"
 else:
@@ -144,7 +181,7 @@ for filename in (reference, candidate):
 shutil.copy2(SOURCE.parent.parent / "src" / module, work / module)
 includes = (msvc / "include", *(sdk_include / item for item in ("ucrt", "shared", "um")))
 run(bin_dir / "cl.exe", "/nologo", "/EHsc", "/std:c++20", "/MT", "/O2",
-    *(f"/I{include}" for include in includes), reference, "/Fe:original.exe")
+    *(["/DPROBE_FIXTURE"] if args.probe_sunshine else []), *(f"/I{include}" for include in includes), reference, "/Fe:original.exe")
 run(args.rustc.resolve(), "--edition=2024", "-C", f"linker={bin_dir / 'link.exe'}",
     "-O", candidate, "-o", "candidate.exe")
 

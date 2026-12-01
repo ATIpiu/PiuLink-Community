@@ -21,6 +21,7 @@ mod ccd;
 mod path_selection;
 #[path = "display_topology_paths.rs"]
 mod topology_paths;
+pub(crate) use topology_paths::encoder_probing_allowed;
 #[path = "display_topology_snapshot.rs"]
 mod topology_snapshot;
 #[path = "display_topology_lease.rs"]

@@ -455,10 +455,10 @@ impl Sessions {
             let Some(group) = current.desktop.as_ref().and_then(Weak::upgrade) else {
                 return Ok(None);
             };
-            let Some(joined) = DesktopLease::share(group) else {
+            let Some((lease, route)) = DesktopLease::share(group) else {
                 return Ok(None);
             };
-            (current.app_id, Some(joined))
+            (current.app_id, Some((lease, route, current.encoder)))
         } else {
             match (launch, &retained) {
                 (Some(app), None) => (app.id, None),
@@ -468,10 +468,10 @@ impl Sessions {
         };
         let continuous = continuous_audio(q.get("continuousaudio").map(String::as_str))?;
         let requested_mode = q.get("mode").cloned();
-        let (joining, route) = if let Some((lease, route)) = shared_desktop {
+        let (joining, route) = if let Some((lease, route, encoder)) = shared_desktop {
             // An additional receiver negotiates its own encoder mode but does
             // not change the Windows display or audio already in use.
-            (Some(lease), route)
+            (Some((lease, encoder)), route)
         } else {
             let local_playback = playback_mode(
                 q.get("localaudioplaymode").map(String::as_str),
@@ -498,11 +498,11 @@ impl Sessions {
         let new_app = launch_app.map(|_| ApplicationSession::new(app_id, owner, &stop));
         let application = new_app.as_ref().or(retained.as_ref());
         let output = route.output.clone();
-        let desktop = if let Some(lease) = joining {
+        let (desktop, encoder) = if let Some((lease, encoder)) = joining {
             if let Some(mode) = &lease.0._mode {
                 mode.add_viewer(&stop);
             }
-            lease
+            (lease, encoder)
         } else {
             let mode_lease = route.display.and_then(|display| {
                 self.display_modes
@@ -521,10 +521,13 @@ impl Sessions {
                         None
                     })
             });
-            DesktopLease::new(route, mode_lease)
+            let desktop = DesktopLease::new(route, mode_lease);
+            // Display preparation may activate a monitor before the first session probes it.
+            let Ok(Some(encoder)) = crate::codec::select(video) else {
+                return Ok(None);
+            };
+            (desktop, encoder)
         };
-        // The first viewer's display must be configured before probing capture/encoding.
-        let encoder = crate::codec::select(video).context("no working Windows video encoder")?;
         let mut transport = Transport::new(
             &self.media_udp, &self.control_host, local, peer, Some(self.base), encoder,
             Arc::downgrade(&stop),
