@@ -810,6 +810,7 @@ export function Experience() {
               所有平台
             </a>
             <a href={base + "help/beginners.html"}>新手指南</a>
+            <a href={repository + "/issues/new/choose"}>BUG 反馈</a>
             <a className="repo-link" href={repository}>
               <Icon name="github" size={16} />
               GitHub <Icon name="external" size={12} />
@@ -827,6 +828,7 @@ export function Experience() {
       <footer className="wrap footer">
         <span>© {edition.date.slice(0, 4)} ATIPiu Labs</span>
         <nav className="footer-links" aria-label="ATIPIU 社交账号与网站信息">
+          <a href={repository + "/issues/new/choose"}>BUG 反馈</a>
           <a href="https://blog.atipiu.org/">博客</a>
           <a href="https://www.xiaohongshu.com/user/profile/63610722000000001f01b8ac">小红书</a>
           <a href="https://www.douyin.com/user/MS4wLjABAAAAd4xTU3Y2zf-oWyxOcxvolhVusGsPYqmAVfRIlDwt38hJ6WEefz0eEJCE34MAHEtr">抖音</a>
