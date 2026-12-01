@@ -259,3 +259,7 @@ The formally signed APK upgraded M367FC in place with the saved
 pairing. Two connections reached the first frame in 1.230 and 0.968
 seconds. Both sent touch, swipe and F8 to the Windows test window and
 returned the Host to idle on disconnect.
+
+An additional USB ADB trial on the same signed build reached first frame
+in 1.303 seconds. All eight gray levels remained distinct in both chart
+orders, and disconnect returned the Host to idle.
