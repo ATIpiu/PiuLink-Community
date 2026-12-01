@@ -312,10 +312,13 @@ impl Host {
                     Some(Err(_)) => (400, format!("<{field}>0</{field}>")),
                 }
             }
-            "/cancel" if self.sessions.cancel(owner.context("unpaired cancel")?) => {
-                (200, "<cancel>1</cancel>".into())
-            }
-            "/cancel" => (403, String::new()),
+            "/cancel" => match self.sessions.cancel(
+                owner.context("unpaired cancel")?, Duration::from_secs(4),
+            ) {
+                session::CancelOutcome::Finished => (200, "<cancel>1</cancel>".into()),
+                session::CancelOutcome::StillStopping => (503, "<cancel>0</cancel>".into()),
+                session::CancelOutcome::NotOwner => (403, String::new()),
+            },
             _ => (404, String::new()),
         };
         let xml = format!(

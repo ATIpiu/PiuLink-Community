@@ -134,6 +134,13 @@ pub struct Sessions {
     input: crate::input::Settings,
     windows: Arc<WindowsSessionSettings>,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CancelOutcome {
+    Finished,
+    StillStopping,
+    NotOwner,
+}
 pub struct Launch(std::sync::mpsc::Receiver<Result<u16>>);
 impl Launch {
     pub fn wait(self) -> Result<u16> {
@@ -601,25 +608,38 @@ impl Sessions {
             && registry.application.as_ref().is_none_or(|a| a.done.load(Ordering::Acquire))
     }
 
-    pub fn cancel(&self, owner: &[u8]) -> bool {
-        let active = self.registry.lock().unwrap();
-        if let Some(app) = active
-            .application
-            .as_ref()
-            .filter(|a| !a.done.load(Ordering::Acquire))
-        {
-            if app.owner != owner {
-                return false;
+    pub(crate) fn cancel(&self, owner: &[u8], timeout: Duration) -> CancelOutcome {
+        let (streams, application) = {
+            let registry = self.registry.lock().unwrap();
+            let application = registry.application.as_ref()
+                .filter(|app| !app.done.load(Ordering::Acquire));
+            if application.is_some_and(|app| app.owner != owner) ||
+                (registry.active().next().is_some() && !registry.active().any(|s| s.owner == owner))
+            {
+                return CancelOutcome::NotOwner;
             }
-            app.stop.store(true, Ordering::Release);
+            let streams = registry.active().filter(|s| s.owner == owner).map(|s| {
+                s.stop.store(true, Ordering::Release);
+                s.done.clone()
+            }).collect::<Vec<_>>();
+            if let Some(app) = application {
+                app.stop.store(true, Ordering::Release);
+            }
+            (streams, application.cloned())
+        };
+        // Moonlight reads currentgame immediately after a successful cancel.
+        // Wait for the original workers, leaving the registry free for cleanup.
+        let deadline = Instant::now() + timeout;
+        while streams.iter().any(|done| !done.load(Ordering::Acquire)) ||
+            application.as_ref().is_some_and(|app| !app.done.load(Ordering::Acquire))
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return CancelOutcome::StillStopping;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
         }
-        if active.active().next().is_some() && !active.active().any(|s| s.owner == owner) {
-            return false;
-        }
-        for s in active.active().filter(|s| s.owner == owner) {
-            s.stop.store(true, Ordering::Release);
-        }
-        true
+        CancelOutcome::Finished
     }
     pub fn stop_clients(&self, revoked: impl Fn(&[u8]) -> bool) {
         let registry = self.registry.lock().unwrap();
@@ -1191,8 +1211,8 @@ mod tests {
         let sessions = test_sessions(first);
         sessions.registry.lock().unwrap().active.push(second);
         assert_eq!(sessions.status(), (Some(1), 2));
-        assert!(!sessions.cancel(&[3]));
-        assert!(sessions.cancel(&[1]));
+        assert_eq!(sessions.cancel(&[3], Duration::ZERO), CancelOutcome::NotOwner);
+        assert_eq!(sessions.cancel(&[1], Duration::ZERO), CancelOutcome::StillStopping);
         assert!(first_stop.load(Ordering::Acquire));
         assert!(!second_stop.load(Ordering::Acquire));
 
@@ -1201,6 +1221,25 @@ mod tests {
         assert!(sessions.display_busy(&[0; 32]));
         sessions.stop_clients(|owner| owner == [2]);
         assert!(second_stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancel_acknowledges_after_media_and_owned_application_complete() {
+        let done = Arc::new(AtomicBool::new(false));
+        let active = active_session(vec![1], done.clone());
+        let stop = active.stop.clone();
+        let app = ApplicationSession::new(active.app_id, &[1], &stop);
+        let sessions = test_sessions(active);
+        sessions.registry.lock().unwrap().application = Some(app.clone());
+
+        assert_eq!(sessions.cancel(&[2], Duration::ZERO), CancelOutcome::NotOwner);
+        assert!(!app.stop.load(Ordering::Acquire));
+        assert_eq!(sessions.cancel(&[1], Duration::ZERO), CancelOutcome::StillStopping);
+        finish_active_session(&Arc::downgrade(&sessions.registry), &done);
+        assert_eq!(sessions.cancel(&[1], Duration::ZERO), CancelOutcome::StillStopping);
+        app.done.store(true, Ordering::Release);
+        assert_eq!(sessions.cancel(&[1], Duration::ZERO), CancelOutcome::Finished);
+        assert_eq!(sessions.status(), (None, 0));
     }
 
     #[test]
