@@ -2,15 +2,10 @@ package com.limelight.piulink;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.graphics.Typeface;
-import android.os.Build;
 import android.os.SystemClock;
-import android.text.TextUtils;
 import android.util.AttributeSet;
-import android.util.TypedValue;
-import android.view.Gravity;
+import android.view.LayoutInflater;
 import android.view.View;
-import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import com.limelight.R;
@@ -50,8 +45,6 @@ public final class Announcements extends LinearLayout {
     public Announcements(Context context, AttributeSet attrs) {
         super(context, attrs);
         preferences = context.getSharedPreferences("official_announcements", Context.MODE_PRIVATE);
-        setOrientation(VERTICAL);
-        setVisibility(GONE);
     }
 
     @Override protected void onAttachedToWindow() {
@@ -100,63 +93,27 @@ public final class Announcements extends LinearLayout {
             if (!dismissed.contains(item.key)) visible.add(item);
         }
 
-        removeAllViews();
+        LinearLayout rows = findViewById(R.id.announcementItems);
+        rows.removeAllViews();
         if (visible.isEmpty()) {
             setVisibility(View.GONE);
             return;
         }
-        int inset = Math.round(14 * getResources().getDisplayMetrics().density);
-        setPadding(inset, inset / 2, inset, inset / 2);
-        setBackgroundResource(R.drawable.bg_empty_state);
-        LinearLayout header = new LinearLayout(getContext());
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView label = new TextView(getContext());
-        label.setText(R.string.official_announcements);
-        label.setTextSize(14);
-        label.setTypeface(null, Typeface.BOLD);
-        label.setTextColor(getContext().getColor(R.color.piulink_text_secondary));
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) label.setAccessibilityHeading(true);
-        header.addView(label, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
-        ImageButton close = TouchDialog.closeButton(getContext());
-        close.setContentDescription(getContext().getText(R.string.dismiss_official_announcements));
-        close.setOnClickListener(view -> {
+        findViewById(R.id.announcementDismiss).setOnClickListener(view -> {
             Set<String> updated = new HashSet<>(preferences.getStringSet(DISMISSED, Collections.emptySet()));
             for (Item item : visible) updated.add(item.key);
             preferences.edit().putStringSet(DISMISSED, updated).apply();
             setVisibility(View.GONE);
-            removeAllViews();
         });
-        int touchTarget = Math.round(48 * getResources().getDisplayMetrics().density);
-        header.addView(close, touchTarget, touchTarget);
-        addView(header);
+
+        LayoutInflater inflater = LayoutInflater.from(getContext());
         for (Item item : visible) {
-            LinearLayout row = new LinearLayout(getContext());
-            row.setOrientation(VERTICAL);
-            row.setPadding(0, inset / 2, 0, inset / 2);
-            TypedValue highlight = new TypedValue();
-            if (getContext().getTheme().resolveAttribute(android.R.attr.selectableItemBackground, highlight, true)) {
-                row.setBackgroundResource(highlight.resourceId);
-            }
-            LayoutParams params = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-            TextView title = new TextView(getContext());
-            title.setText(item.title);
-            title.setTextSize(16);
-            title.setTextColor(getContext().getColor(R.color.piulink_text_primary));
-            title.setTypeface(null, Typeface.BOLD);
-            title.setMaxLines(1);
-            title.setEllipsize(TextUtils.TruncateAt.END);
-            TextView body = new TextView(getContext());
-            body.setText(item.body);
-            body.setTextSize(14);
-            body.setTextColor(getContext().getColor(R.color.piulink_text_secondary));
-            body.setMaxLines(2);
-            body.setEllipsize(TextUtils.TruncateAt.END);
-            row.addView(title);
-            row.addView(body);
+            View row = inflater.inflate(R.layout.view_announcement_item, rows, false);
+            row.<TextView>findViewById(R.id.announcementTitle).setText(item.title);
+            row.<TextView>findViewById(R.id.announcementPreview).setText(item.body);
             row.setOnClickListener(view -> new TouchDialog(getContext()).setTitle(item.title).setMessage(item.body)
                     .setPositiveButton(android.R.string.ok, null).show());
-            row.setFocusable(true);
-            addView(row, params);
+            rows.addView(row);
         }
         setVisibility(View.VISIBLE);
     }
