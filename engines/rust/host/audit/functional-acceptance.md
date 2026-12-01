@@ -38,3 +38,12 @@ H.264。新套件的实际升级和整机重启仍待验收。
 [显示恢复](display-remapping/README.md#延迟恢复与原应用重连) ·
 [输入](../../../../apps/windows-client/engine/audit/input-wire/README.md) ·
 [码率](bitrate/README.md)
+
+开发套件 0.2.185.65 包含 Host 0.2.240、Client 0.2.89 和
+`6.1.0-piulink.59`。已解包核对，两个引擎与各自实播产物一致。
+Host 包括显示恢复失败重试，Client 包括 FFmpeg 输入尾部清零。
+原配对 HEVC 硬解实播中，临时 1080p 60 Hz 模式下三个测试色块
+的最大通道误差为 1。升级基线来自当前安装的 0.2.185.51 和
+9 个原配对。本套件为未签名开发包，实际升级、整机重启重连、
+软解色彩和实体显示器变动后的捕获恢复仍待验收。
+[解码缓冲与色彩记录](../../../../apps/windows-client/engine/audit/decoder-state/README.md)
