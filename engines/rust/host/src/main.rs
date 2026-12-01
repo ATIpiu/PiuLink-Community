@@ -1,3 +1,4 @@
+mod adapter_mac;
 mod admin;
 mod admin_browse;
 mod admin_credentials;
@@ -146,15 +147,21 @@ impl Host {
         Ok(self.video_selection()?.map_or(codec_support::CodecSupport::AVC_ONLY, |selection| selection.support))
     }
 
-    fn server_info(&self, paired: bool, local: HostAddress) -> Result<String> {
+    fn server_info(
+        &self,
+        authenticated: bool,
+        has_unique_id: bool,
+        local: HostAddress,
+    ) -> Result<String> {
         let (current_app, _) = self.sessions.status();
         let codecs = self.video_support()?;
+        let mac = adapter_mac::server_info_mac(authenticated, local);
         Ok(format!(
             concat!(
                 "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
                 "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
                 "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
-                "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>00:00:00:00:00:00</mac>",
+                "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>{}</mac>",
                 "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
                 "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport>",
                 "<MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC><piulink_control>1</piulink_control>"
@@ -163,7 +170,10 @@ impl Host {
             escape(&self.identity.id),
             self.port - 5,
             self.port,
-            local.advertised_ipv4(),u8::from(self.gate.is_some()),u8::from(paired),
+            local.advertised_ipv4(),
+            u8::from(self.gate.is_some()),
+            mac,
+            u8::from(authenticated && has_unique_id),
             current_app.unwrap_or(0),
             if current_app.is_some() {
                 "SUNSHINE_SERVER_BUSY"
@@ -216,7 +226,7 @@ impl Host {
         let (code, body) = match path {
             "/serverinfo" => (
                 200,
-                self.server_info(authenticated && q.contains_key("uniqueid"), local)?,
+                self.server_info(authenticated, q.contains_key("uniqueid"), local)?,
             ),
             "/pair" if self.gate.is_some() => (403, "<paired>0</paired>".into()),
             "/pair" if !authenticated => match self.enrollment.handle(&self.identity, peer.ip(), &q) {
