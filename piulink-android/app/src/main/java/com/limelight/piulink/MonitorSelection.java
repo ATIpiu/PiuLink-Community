@@ -1,6 +1,7 @@
 package com.limelight.piulink;
 
 import com.limelight.utils.ReminderPreferences;
+import com.limelight.utils.ReminderNotifications;
 import com.limelight.utils.TouchDialog;
 
 import android.app.Activity;
@@ -91,7 +92,7 @@ public final class MonitorSelection {
         java.util.function.BiPredicate<Integer,Integer> canDecodeSize;
         String session;
         String address;
-        AlertDialog progress;
+        ReminderNotifications.Progress progress;
         String preparedId;
         GuardedSelection(Activity activity, Selected delegate, int generation) {
             this.activity = activity; this.delegate = delegate; this.generation = generation;
@@ -124,11 +125,10 @@ public final class MonitorSelection {
         connectDefaultRequest(activity, displayProfile(host, virtualApp), address, virtualApp, guard(activity, selected));
     }
     private static void connectDefaultRequest(Activity activity, String host, String address, boolean virtualApp, Selected selected) {
-        AlertDialog loading = connectionDialog(activity, true)
-                .setTitle(R.string.screen_connecting).setMessage(R.string.monitor_loading).create();
+        ReminderNotifications.Progress loading = ReminderNotifications.progress(activity, R.string.screen_connecting,
+                activity.getText(R.string.screen_connecting), activity.getText(R.string.monitor_loading),
+                () -> cancelReconnect(activity));
         ((GuardedSelection) selected).progress = loading;
-        boolean shown = ReminderPreferences.showProgress(activity, loading, activity.getText(R.string.screen_connecting),
-                R.string.screen_connecting);
         new Thread(() -> {
             long inventoryStarted = android.os.SystemClock.elapsedRealtime();
             DisplayInventoryClient.Inventory inventory;
@@ -139,7 +139,6 @@ public final class MonitorSelection {
             }
             catch (Exception error) {
                 activity.runOnUiThread(() -> {
-                    if (shown && !loading.isShowing()) return;
                     loading.dismiss();
                     if (!activity.isFinishing() && !activity.isDestroyed() && isCurrent(activity, selected)) {
                         ReminderPreferences.retryNotice(activity, R.string.monitor_unavailable, R.string.screen_connecting,
@@ -150,7 +149,6 @@ public final class MonitorSelection {
                 return;
             }
             activity.runOnUiThread(() -> {
-                if (shown && !loading.isShowing()) return;
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) { loading.dismiss(); return; }
                 String saved = preferences(activity).getString(key(host) + DEVICE_SUFFIX, "");
                 DisplayInventoryClient.Display target = DisplayInventoryClient.defaultDisplay(inventory, saved, virtualApp);
@@ -274,12 +272,12 @@ public final class MonitorSelection {
 
     private static void loadChoices(Activity activity, String hostId, String hostAddress, boolean beforeConnection,
             Selected selected, boolean quick, DesktopLayout.Direction direction) {
-        AlertDialog loading = connectionDialog(activity, beforeConnection)
-                .setTitle(quick ? R.string.quick_switch_screen : R.string.monitor_select_title)
-                .setMessage(R.string.monitor_loading)
-                .create();
-        boolean shown = !quick && ReminderPreferences.showProgress(activity, loading,
-                activity.getText(R.string.monitor_select_title), R.string.screen_connecting);
+        ReminderNotifications.Progress loading = quick ? null : ReminderNotifications.progress(activity,
+                R.string.screen_connecting, activity.getText(R.string.monitor_select_title),
+                activity.getText(R.string.monitor_loading), () -> {
+                    if (beforeConnection) cancelReconnect(activity);
+                    else cancel(activity);
+                });
         new Thread(() -> {
             DisplayInventoryClient.Inventory inventory = null;
             try {
@@ -293,8 +291,7 @@ public final class MonitorSelection {
             }
             DisplayInventoryClient.Inventory result = inventory;
             activity.runOnUiThread(() -> {
-                if (shown && !loading.isShowing()) return;
-                if (!quick) loading.dismiss();
+                if (loading != null) loading.dismiss();
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) return;
                 if (quick && (result == null || result.displays.isEmpty())) {
                     showSessionPanel(activity, hostId, hostAddress, (GuardedSelection)selected, null);
@@ -812,17 +809,14 @@ public final class MonitorSelection {
             lease = preparations.start(activity, hostAddress);
         }
         GuardedSelection guarded = (GuardedSelection) selected;
-        final AlertDialog preparing;
-        if (guarded.progress != null && guarded.progress.isShowing()) {
+        final ReminderNotifications.Progress preparing;
+        if (guarded.progress != null && guarded.progress.isActive()) {
             preparing = guarded.progress;
             preparing.setMessage(activity.getString(R.string.monitor_preparing));
         } else {
-            preparing = new TouchDialog(activity).setTitle(R.string.screen_connecting)
-                    .setMessage(R.string.monitor_preparing)
-                    .setNegativeButton(android.R.string.cancel, (d, w) -> cancelReconnect(activity)).create();
-            preparing.setOnCancelListener(d -> cancelReconnect(activity));
-            ReminderPreferences.showProgress(activity, preparing, activity.getText(R.string.screen_connecting),
-                    R.string.screen_connecting);
+            preparing = ReminderNotifications.progress(activity, R.string.screen_connecting,
+                    activity.getText(R.string.screen_connecting), activity.getText(R.string.monitor_preparing),
+                    () -> cancelReconnect(activity));
         }
         guarded.progress = null;
         new Thread(() -> {
@@ -861,7 +855,7 @@ public final class MonitorSelection {
                         if (reason != shownWaitReason) {
                             shownWaitReason = reason;
                             activity.runOnUiThread(() -> {
-                                if (preparing.isShowing() && isCurrent(activity, selected))
+                                if (isCurrent(activity, selected))
                                     preparing.setMessage(activity.getString(reason));
                             });
                         }
@@ -878,9 +872,7 @@ public final class MonitorSelection {
             }
             Exception result = failure;
             activity.runOnUiThread(() -> {
-                if (!activity.isDestroyed() && preparing.isShowing()) {
-                    preparing.dismiss();
-                }
+                preparing.dismiss();
                 synchronized (MonitorSelection.class) {
                     if (!preparations.handOff(activity, lease)) return;
                 }

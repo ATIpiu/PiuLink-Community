@@ -50,4 +50,9 @@
     <string name="invite_vpn_next_session">已保存，重新打开邀请后生效。</string>
     <string name="invite_vpn_no_network">P2P · 系统 VPN 路由（无可用直连网络）</string>
     <string name="invite_vpn_punch_failed">P2P · 系统 VPN 路由（直连建链失败）</string>
+    <string name="route_checking_saved">正在检查已保存的连接路径…</string>
+    <string name="route_still_checking">仍在检查可用路径，可取消并换一种连接方式。</string>
+    <string name="reminder_notification_channel">PiuLink 操作提醒</string>
+    <string name="reminder_stream_connected">远程桌面已连接</string>
+    <string name="reminder_system_settings">Android 系统通知设置</string>
 </resources>

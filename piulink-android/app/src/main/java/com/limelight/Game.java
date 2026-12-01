@@ -5340,8 +5340,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         int methodLabel = "trusted".equals(method) ? R.string.device_trusted_session : "once".equals(method) ?
                 R.string.device_once_session : "password".equals(method) ? R.string.device_password_session : 0;
         String connection = methodLabel == 0 ? label : label + " · " + getString(methodLabel);
-        runOnUiThread(() -> android.widget.Toast.makeText(this, connection + "\n" + getString(R.string.device_connection_warning),
-                android.widget.Toast.LENGTH_LONG).show());
         LimeLog.info("PiuLink stream connected in " +
                 (connectionStartedAt == 0 ? 0 : SystemClock.elapsedRealtime() - connectionStartedAt) + " ms");
         runOnUiThread(new Runnable() {
@@ -5360,6 +5358,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     return;
                 }
                 connected = true; syncKeyboardOwner();
+                com.limelight.utils.ReminderNotifications.show(Game.this, R.string.reminder_stream_connected,
+                        getText(R.string.reminder_stream_connected),
+                        connection + "\n" + getString(R.string.device_connection_warning), false);
 
                 if (television) TvLastSession.connected(Game.this, getIntent());
                 updateInputHints();

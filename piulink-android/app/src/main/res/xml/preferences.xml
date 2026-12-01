@@ -317,6 +317,7 @@
             android:key="manage_reminders"
             android:title="@string/manage_reminders"
             android:summary="@string/manage_reminders_summary" />
+        <Preference android:key="reminder_system_settings" android:title="@string/reminder_system_settings" />
         <com.limelight.preferences.LanguagePreference
             android:key="list_languages"
             android:title="@string/title_language_list"

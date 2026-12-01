@@ -478,6 +478,11 @@ public class StreamSettings extends ThemedActivity {
                     return true;
                 });
             }
+            Preference systemNotifications = findPreference("reminder_system_settings");
+            if (systemNotifications != null) systemNotifications.setOnPreferenceClickListener(preference -> {
+                com.limelight.utils.ReminderNotifications.openSystemSettings(getActivity());
+                return true;
+            });
 
             Preference updates = findPreference("check_updates");
             if (updates != null) updates.setSummary(getString(R.string.update_installed_version, com.limelight.BuildConfig.VERSION_NAME));

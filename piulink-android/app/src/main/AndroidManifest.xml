@@ -236,6 +236,9 @@
         <receiver
             android:name=".piulink.BackgroundStreamActionReceiver"
             android:exported="false" />
+        <receiver
+            android:name=".utils.ReminderNotifications$Actions"
+            android:exported="false" />
         <service
             android:name=".computers.ComputerManagerService"
             android:label="Computer Management Service" />

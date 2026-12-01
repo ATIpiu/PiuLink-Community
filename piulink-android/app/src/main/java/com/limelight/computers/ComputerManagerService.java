@@ -473,6 +473,9 @@ public class ComputerManagerService extends Service {
             ComputerDetails saved = new ComputerDetails(current);
             ConnectionHistory history = ConnectionHistory.snapshot(ComputerManagerService.this, uuid, saved.name);
             LinkedHashSet<ComputerDetails.AddressTuple> addresses = new LinkedHashSet<>();
+            // The current paired endpoint may have changed since the last connection history entry.
+            if (saved.activeAddress != null) addresses.add(saved.activeAddress);
+            if (saved.localAddress != null) addresses.add(saved.localAddress);
             String accepted = savedInvitation(uuid);
             HostInvite invite = HostInvite.parseUri(accepted) == null ? null : HostInvite.parse(accepted);
             if (invite != null) {
@@ -499,7 +502,8 @@ public class ComputerManagerService extends Service {
             addresses.removeAll(queue);
             queue.addAll(addresses);
             return DesktopRouteSelector.firstVerified(queue, preferredLan, address -> verifyDesktopEndpoint(saved, address),
-                    invite == null ? null : () -> verifyInvitation(saved, invite, false), DIRECT_LAN_PREFERENCE_WINDOW_MS, 40000);
+                    invite == null ? null : () -> verifyInvitation(saved, invite, false),
+                    DIRECT_LAN_PREFERENCE_WINDOW_MS, invite == null ? 10_000 : 40_000);
         }
 
         private ComputerDetails verifyInvitation(ComputerDetails saved, HostInvite invite, boolean explicit) throws IOException, InterruptedException {

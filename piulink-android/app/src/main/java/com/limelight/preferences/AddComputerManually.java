@@ -16,7 +16,7 @@ import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.ServerHelper;
-import android.app.ProgressDialog;
+import com.limelight.utils.ReminderNotifications;
 import com.limelight.utils.TailscaleLauncher;
 import com.limelight.utils.UiHelper;
 
@@ -47,7 +47,7 @@ public class AddComputerManually extends ThemedActivity {
     private ComputerManagerService.ComputerManagerBinder managerBinder;
     private Thread addThread;
     private android.os.CancellationSignal accessCancellation;
-    private ProgressDialog progress;
+    private ReminderNotifications.Progress progress;
     private boolean serviceBound;
     private boolean visible;
     private String autoAddHost;
@@ -168,14 +168,8 @@ public class AddComputerManually extends ThemedActivity {
         pendingOwnerApproval = askOwner;
         pendingHostId = expectedHostId;
         forcePunch = punch;
-        progress = new ProgressDialog(this);
-        progress.setTitle(R.string.title_add_pc);
-        progress.setMessage(getString("https".equals(parsed.getScheme()) ? R.string.invite_finding : R.string.msg_add_pc));
-        progress.setCanceledOnTouchOutside(false);
-        progress.setButton(ProgressDialog.BUTTON_NEGATIVE, getText(android.R.string.cancel), (d, w) -> cancelAdd());
-        progress.setOnCancelListener(d -> cancelAdd());
-        com.limelight.utils.ReminderPreferences.showProgress(this, progress,
-                getText(R.string.title_add_pc), R.string.title_add_pc);
+        progress = ReminderNotifications.progress(this, R.string.title_add_pc, getText(R.string.title_add_pc),
+                getText("https".equals(parsed.getScheme()) ? R.string.invite_finding : R.string.msg_add_pc), this::cancelAdd);
         startPendingAdd();
     }
 
