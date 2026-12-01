@@ -5,6 +5,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.os.SystemClock;
 import com.limelight.binding.PlatformBinding;
+import com.limelight.computers.DirectInviteTunnel;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.utils.NetHelper;
@@ -37,6 +38,7 @@ public final class TransferHostResolver implements AutoCloseable {
         if (computer.serverCert == null) throw new IOException("请先在 PiuLink 主页完成这台电脑的串流配对，再分享文件");
         LinkedHashMap<String, ComputerDetails.AddressTuple> candidates = new LinkedHashMap<>();
         // The library just authenticated this address. The saved database record lacks its live activeAddress.
+        add(candidates, DirectInviteTunnel.preferred(context, computer.uuid));
         Network networkAtStart = context.getSystemService(ConnectivityManager.class).getActiveNetwork();
         VerifiedRoute previous = computer.uuid != null ? recentRoutes.get(computer.uuid) : null;
         if (previous != null && computer.serverCert.equals(previous.certificate) && networkAtStart != null

@@ -12,17 +12,19 @@ function Invoke-Codec([string[]]$Arguments) {
     $lines = & $exe @Arguments 2>&1 | ForEach-Object { $_.ToString() }
     [pscustomobject]@{ Code = $LASTEXITCODE; Text = $lines -join "`n" }
 }
+$sourceArchives = @(Get-ChildItem -LiteralPath $Directory -File | Where-Object { $_.Name -in 'corresponding-source.tar.xz','corresponding-source.tar.gz' })
+if ($sourceArchives.Count -ne 1) { throw 'Expected exactly one vendor corresponding source archive.' }
 $required = @(
     'ffmpeg-vendor.exe','avcodec-62.dll','avdevice-62.dll','avfilter-11.dll','avformat-62.dll',
     'avutil-60.dll','swresample-6.dll','swscale-9.dll','libvpl.dll','FFmpeg-LGPL-2.1.txt',
-    'Intel-libvpl-MIT.txt','AMD-AMF-LICENSE.txt','Vendor-Codecs-NOTICE.md','corresponding-source.tar.gz'
+    'Intel-libvpl-MIT.txt','AMD-AMF-LICENSE.txt','Vendor-Codecs-NOTICE.md',$sourceArchives[0].Name
 )
 foreach ($file in $required) {
     if (!(Test-Path -LiteralPath (Join-Path $Directory $file) -PathType Leaf)) { throw "Missing vendor payload file $file." }
 }
 $unexpected = @(Get-ChildItem -LiteralPath $Directory -Force | Where-Object { $_.Name -notin $required })
 if ($unexpected) { throw "Unexpected vendor payload files: $($unexpected.Name -join ', ')." }
-$archive = & (Join-Path ([Environment]::SystemDirectory) 'tar.exe') -tzf (Join-Path $Directory 'corresponding-source.tar.gz')
+$archive = & (Join-Path ([Environment]::SystemDirectory) 'tar.exe') -tf $sourceArchives[0].FullName
 if ($LASTEXITCODE) { throw 'Unreadable corresponding source.' }
 $entries = @($archive | ForEach-Object { $_ -replace '^\./','' })
 foreach ($entry in 'ffmpeg/configure','ffmpeg/libavcodec/amfenc_av1.c','libvpl/CMakeLists.txt','amf/amf/public/include/core/Factory.h','build.sh','Build-recipe-GPL-3.0.txt','amf-full-range.patch','msvc-banner.patch') {

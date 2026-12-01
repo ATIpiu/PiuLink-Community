@@ -82,6 +82,8 @@ public class ComputerManagerService extends Service {
     private static final int OFFLINE_POLL_TRIES = 3;
     private static final int INITIAL_POLL_TRIES = 2;
     private static final int EMPTY_LIST_THRESHOLD = 3;
+    private static final int BACKGROUND_POLL_MS = 15_000;
+    private static final int BACKGROUND_GRACE_MS = 120_000;
     private static final int POLL_DATA_TTL_MS = 30000;
     private static final String PREF_PRECHECK_SAVED_HOSTS = "precheck_saved_hosts";
     // Give a real Wi-Fi/Ethernet route a bounded chance to answer before an
@@ -104,6 +106,28 @@ public class ComputerManagerService extends Service {
     private final AtomicInteger activePolls = new AtomicInteger(0);
     private volatile boolean pollingActive = false;
     private volatile boolean precheckSavedHosts;
+    private volatile boolean homeInBackground;
+    private final Object pollDelay = new Object();
+    private final android.os.Handler lifecycleHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final ServiceConnection backgroundBinding = new ServiceConnection() {
+        @Override public void onServiceConnected(ComponentName name, IBinder service) {}
+        @Override public void onServiceDisconnected(ComponentName name) {}
+    };
+    private boolean holdingBackgroundBinding;
+    private final Runnable expireBackgroundPolling = () -> {
+        if (homeInBackground) stopHomePolling();
+    };
+
+    private void releaseBackgroundBinding() {
+        lifecycleHandler.removeCallbacks(expireBackgroundPolling);
+        homeInBackground = false;
+        if (holdingBackgroundBinding) {
+            holdingBackgroundBinding = false;
+            getApplicationContext().unbindService(backgroundBinding);
+        }
+        synchronized (pollDelay) { pollDelay.notifyAll(); }
+    }
+
     private final AtomicInteger networkGeneration = new AtomicInteger();
     private final Semaphore precheckSlots = new Semaphore(2);
     private final Lock defaultNetworkLock = new ReentrantLock();
@@ -225,36 +249,57 @@ public class ComputerManagerService extends Service {
             public void run() {
 
                 int offlineCount = 0;
-                int precheckedGeneration = -1;
+
                 while (!isInterrupted() && pollingActive && tuple.thread == this) {
                     try {
-                        // Only allow one request to the machine at a time
-                        synchronized (tuple.networkLock) {
-                            ComputerDetails prechecked = null;
-                            int generation = networkGeneration.get();
-                            if (precheckSavedHosts && tuple.computer.serverCert != null &&
-                                    precheckedGeneration != generation && precheckSlots.tryAcquire()) {
-                                try {
-                                    precheckedGeneration = generation;
-                                    prechecked = binder.probeDesktopRoute(new ComputerDetails(tuple.computer), null, 10_000);
-                                    if (generation != networkGeneration.get()) continue;
-                                    if (prechecked != null) LimeLog.info("PiuLink startup route precheck verified a paired Host");
-                                } finally {
-                                    precheckSlots.release();
+                        boolean background = homeInBackground;
+                        if (background) {
+                            // Keep only an already verified route warm. Never start discovery or ICE here.
+                            synchronized (tuple.networkLock) {
+                                ComputerDetails saved = tuple.computer;
+                                int generation = networkGeneration.get();
+                                if (saved.state == ComputerDetails.State.ONLINE && saved.serverCert != null &&
+                                        saved.activeAddress != null && saved.pairState == PairingManager.PairState.PAIRED &&
+                                        binder.verifyDesktopEndpoint(new ComputerDetails(saved), saved.activeAddress) != null &&
+                                        generation == networkGeneration.get() && tuple.thread == this) {
+                                    tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
+                                    tuple.verified = new VerifiedHomeRoute(saved, generation);
                                 }
                             }
-                            // Check if this poll has modified the details
-                            if (!runPoll(tuple.computer, false, offlineCount, null, prechecked)) {
-                                LimeLog.warning(tuple.computer.name + " is offline (try " + offlineCount + ")");
-                                offlineCount++;
-                            } else {
-                                tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
-                                offlineCount = 0;
+                        } else {
+                            // Only allow one request to the machine at a time
+                            synchronized (tuple.networkLock) {
+                                ComputerDetails prechecked = null;
+                                int generation = networkGeneration.get();
+                                if (precheckSavedHosts && tuple.computer.serverCert != null &&
+                                        tuple.precheckedGeneration != generation && precheckSlots.tryAcquire()) {
+                                    try {
+                                        tuple.precheckedGeneration = generation;
+                                        prechecked = binder.probeDesktopRoute(new ComputerDetails(tuple.computer), null, 10_000);
+                                        if (generation != networkGeneration.get()) continue;
+                                        if (prechecked != null) {
+                                            tuple.verified = new VerifiedHomeRoute(prechecked, generation);
+                                            LimeLog.info("PiuLink startup route precheck verified a paired Host");
+                                        }
+                                    } finally {
+                                        precheckSlots.release();
+                                    }
+                                }
+                                // Check if this poll has modified the details
+                                if (!runPoll(tuple.computer, false, offlineCount, null, prechecked)) {
+                                    LimeLog.warning(tuple.computer.name + " is offline (try " + offlineCount + ")");
+                                    offlineCount++;
+                                } else {
+                                    if (tuple.computer.state == ComputerDetails.State.ONLINE)
+                                        tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
+                                    offlineCount = 0;
+                                }
                             }
                         }
-
-                        // Wait until the next polling interval
-                        Thread.sleep(SERVERINFO_POLLING_PERIOD_MS);
+                        synchronized (pollDelay) {
+                            if (background == homeInBackground && pollingActive && tuple.thread == this)
+                                pollDelay.wait(background ? BACKGROUND_POLL_MS : SERVERINFO_POLLING_PERIOD_MS);
+                        }
                     } catch (InterruptedException e) {
                         break;
                     }
@@ -267,6 +312,7 @@ public class ComputerManagerService extends Service {
 
     public class ComputerManagerBinder extends Binder {
         public void startPolling(ComputerManagerListener listener) {
+            releaseBackgroundBinding();
             // Polling is active
             precheckSavedHosts = PreferenceManager.getDefaultSharedPreferences(ComputerManagerService.this)
                     .getBoolean(PREF_PRECHECK_SAVED_HOSTS, true);
@@ -498,6 +544,18 @@ public class ComputerManagerService extends Service {
                 throws InterruptedException, IOException {
             ComputerDetails current = getComputer(uuid);
             if (current == null || current.serverCert == null) return null;
+            synchronized (pollingTuples) {
+                for (PollingTuple tuple : pollingTuples) {
+                    if (tuple.computer != current) continue;
+                    VerifiedHomeRoute verified = tuple.verified;
+                    if (verified != null && verified.matches(current, networkGeneration.get()) &&
+                            (!verified.peer.activeAddress.address.startsWith("127.") ||
+                             verified.peer.activeAddress.equals(DirectInviteTunnel.preferred(ComputerManagerService.this, uuid)))) {
+                        LimeLog.info("PiuLink reused recently verified desktop route");
+                        return new ComputerDetails(verified.peer);
+                    }
+                }
+            }
             return probeDesktopRoute(new ComputerDetails(current), progress, 40_000);
         }
 
@@ -539,7 +597,9 @@ public class ComputerManagerService extends Service {
             }
             List<ComputerDetails.AddressTuple> preferredLan = vpn ? new ArrayList<>(queue) : java.util.Collections.emptyList();
             // Cellular and unrelated Wi-Fi have no local address worth waiting for.
-            int lanHeadStart = queue.isEmpty() ? 0 : DIRECT_LAN_PREFERENCE_WINDOW_MS;
+            boolean lastUsedInvite = invite != null && !history.routes.isEmpty() &&
+                    history.routes.get(0).lastUsed > 0 && accepted.equals(history.routes.get(0).value);
+            int lanHeadStart = queue.isEmpty() || lastUsedInvite ? 0 : DIRECT_LAN_PREFERENCE_WINDOW_MS;
             addresses.removeAll(queue);
             queue.addAll(addresses);
             return DesktopRouteSelector.firstVerified(queue, preferredLan, address -> verifyDesktopEndpoint(saved, address),
@@ -682,6 +742,7 @@ public class ComputerManagerService extends Service {
          * PairStatus=0, which would otherwise close the newly opened AppView.
          */
         public void startAppListPolling(ComputerManagerListener listener) {
+            if (homeInBackground) stopHomePolling();
             ComputerManagerService.this.listener = listener;
         }
 
@@ -701,9 +762,20 @@ public class ComputerManagerService extends Service {
             ComputerManagerService.this.removeComputer(computer);
         }
 
+        public void pauseHomePolling() {
+            if (!pollingActive || homeInBackground) return;
+            listener = null;
+            homeInBackground = true;
+            if (discoveryBinder != null) discoveryBinder.stopDiscovery();
+            // Back may destroy the Activity entirely. Use an application binding only for this grace period.
+            holdingBackgroundBinding = getApplicationContext().bindService(
+                    new Intent(ComputerManagerService.this, ComputerManagerService.class),
+                    backgroundBinding, Context.BIND_AUTO_CREATE);
+            lifecycleHandler.postDelayed(expireBackgroundPolling, BACKGROUND_GRACE_MS);
+        }
+
         public void stopPolling() {
-            // Just call the unbind handler to cleanup
-            ComputerManagerService.this.onUnbind(null);
+            stopHomePolling();
         }
 
         public void warmDesktopEntry(ComputerDetails computer) {
@@ -767,13 +839,19 @@ public class ComputerManagerService extends Service {
 
     @Override
     public boolean onUnbind(Intent intent) {
+        stopHomePolling();
+        return false;
+    }
+
+    private void stopHomePolling() {
+        pollingActive = false;
+        releaseBackgroundBinding();
         if (discoveryBinder != null) {
             // Stop mDNS autodiscovery
             discoveryBinder.stopDiscovery();
         }
 
         // Stop polling
-        pollingActive = false;
         synchronized (pollingTuples) {
             for (PollingTuple tuple : pollingTuples) {
                 if (tuple.thread != null) {
@@ -786,8 +864,6 @@ public class ComputerManagerService extends Service {
 
         // Remove the listener
         listener = null;
-
-        return false;
     }
 
     private void populateExternalAddress(ComputerDetails details) {
@@ -1525,6 +1601,7 @@ public class ComputerManagerService extends Service {
 
     @Override
     public void onDestroy() {
+        stopHomePolling();
         appStatusWorker.shutdownNow();
         desktopCatalogWorker.shutdownNow();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -1767,11 +1844,30 @@ public class ComputerManagerService extends Service {
     }
 }
 
+final class VerifiedHomeRoute {
+    final ComputerDetails peer;
+    private final int generation;
+    private final long checkedMs = SystemClock.elapsedRealtime();
+
+    VerifiedHomeRoute(ComputerDetails peer, int generation) {
+        this.peer = new ComputerDetails(peer);
+        this.generation = generation;
+    }
+
+    boolean matches(ComputerDetails current, int networkGeneration) {
+        return generation == networkGeneration && SystemClock.elapsedRealtime() - checkedMs < 15_000 &&
+                current.state == ComputerDetails.State.ONLINE && peer.serverCert.equals(current.serverCert) &&
+                peer.activeAddress.equals(current.activeAddress) && current.pairState == PairingManager.PairState.PAIRED;
+    }
+}
+
 class PollingTuple {
     public Thread thread;
     public final ComputerDetails computer;
     public final Object networkLock;
     public volatile long lastSuccessfulPollMs;
+    public volatile VerifiedHomeRoute verified;
+    public int precheckedGeneration = -1; // guarded by networkLock
 
     public PollingTuple(ComputerDetails computer, Thread thread) {
         this.computer = computer;

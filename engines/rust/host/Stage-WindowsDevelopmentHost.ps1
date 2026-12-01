@@ -62,6 +62,11 @@ if ($VendorCodecsDirectory) {
     $vendorDir = New-Item -ItemType Directory -Path (Join-Path $codecDir.FullName 'vendor')
     Get-ChildItem -LiteralPath $vendor -File | Copy-Item -Destination $vendorDir.FullName
 }
+if (Test-Path -LiteralPath (Join-Path $codecSource 'Primary-Codecs-NOTICE.md')) {
+    foreach ($name in 'primary-source.tar.xz','Primary-Codecs-NOTICE.md') {
+        Copy-Item -LiteralPath (Join-Path $codecSource $name) -Destination $codecDir.FullName
+    }
+}
 Copy-Item -LiteralPath $RustHost -Destination (Join-Path $Destination 'piulink-stream-host.exe')
 if (!$RustDesktopCapture) { $RustDesktopCapture = Join-Path (Split-Path (Resolve-Path $RustHost)) 'piulink-dxgi-sdr.exe' }
 Copy-Item -LiteralPath $RustDesktopCapture -Destination $codecDir.FullName
@@ -96,4 +101,7 @@ try {
     & (Join-Path $codecDir.FullName 'ffmpeg.exe') -hide_banner -v error -f lavfi -i color=size=128x72 -frames:v 1 -c:v libx264 -f null -
     if ($LASTEXITCODE) { throw 'Staged FFmpeg failed to encode with a system-only PATH.' }
 } finally { $env:PATH = $originalPath }
+if (Test-Path -LiteralPath (Join-Path $codecDir.FullName 'Primary-Codecs-NOTICE.md')) {
+    & "$PSScriptRoot/primary-codecs/Test-PrimaryCodecs.ps1" -Directory $codecDir.FullName
+}
 Write-Output "Staged Rust Host and $($seen.Count) local codec files."

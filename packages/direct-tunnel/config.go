@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	RoleSource Role = "source"
-	RoleHost   Role = "host"
+	FileTransferPort uint16 = 48012
+	RoleSource       Role   = "source"
+	RoleHost         Role   = "host"
 )
 
 var (
@@ -50,17 +51,18 @@ func ServiceBase(value string) (string, error) {
 }
 
 type Config struct {
-	ICENetwork     transport.Net `json:"-"`
-	ICEInterface   string        `json:"-"`
-	Lease          Lease
-	ClientID       string
-	Role           Role
-	ListenHost     string
-	ForwardHost    string
-	TCPPorts       []uint16
-	UDPPorts       []uint16
-	StartupTimeout time.Duration
-	IdleTimeout    time.Duration
+	ICENetwork        transport.Net `json:"-"`
+	ICEInterface      string        `json:"-"`
+	Lease             Lease
+	ClientID          string
+	Role              Role
+	ListenHost        string
+	ForwardHost       string
+	EphemeralFilePort bool `json:"-"`
+	TCPPorts          []uint16
+	UDPPorts          []uint16
+	StartupTimeout    time.Duration
+	IdleTimeout       time.Duration
 }
 
 func (c *Config) normalize() error {
@@ -72,6 +74,9 @@ func (c *Config) normalize() error {
 	}
 	if len(c.TCPPorts) == 0 {
 		c.TCPPorts = append([]uint16(nil), DefaultTCPPorts...)
+		if c.Role == RoleHost || c.EphemeralFilePort {
+			c.TCPPorts = append(c.TCPPorts, FileTransferPort)
+		}
 	}
 	if len(c.UDPPorts) == 0 {
 		c.UDPPorts = append([]uint16(nil), DefaultUDPPorts...)

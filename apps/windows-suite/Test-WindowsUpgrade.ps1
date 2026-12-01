@@ -50,19 +50,31 @@ function Get-InstalledProducts {
 
 function Get-PairingFingerprints {
     $result = [ordered]@{}
-    foreach ($name in 'state.json', 'host.pem', 'host-key.pem', 'sunshine.conf', 'apps.json') {
+    foreach ($name in 'state.json', 'host.pem', 'host-key.pem', 'apps.json') {
         $result[$name] = (Get-FileHash -LiteralPath (Join-Path $rustProfile $name)).Hash
     }
-    $settings = Get-Item -LiteralPath $qtSettings
-    $client = [ordered]@{ certificate = $settings.GetValue('certificate'); key = $settings.GetValue('key') }
-    if (!$client.certificate -or !$client.key) { throw 'The Windows client identity is missing.' }
-    foreach ($entry in @(Get-ChildItem -LiteralPath "$qtSettings/hosts" | Sort-Object PSChildName)) {
-        $values = [ordered]@{}
-        foreach ($item in ($entry.GetValueNames() | Sort-Object)) { $values[$item] = $entry.GetValue($item) }
-        $client[$entry.PSChildName] = $values
+    # The Rust Host can use built-in defaults. A machine used only as a Host
+    # may also have no saved Windows Client identity or destinations yet.
+    $config = Join-Path $rustProfile 'sunshine.conf'
+    $result['sunshine.conf'] = if (Test-Path -LiteralPath $config) { (Get-FileHash -LiteralPath $config).Hash }
+    if (Test-Path -LiteralPath $qtSettings) {
+        $settings = Get-Item -LiteralPath $qtSettings
+        $client = [ordered]@{ certificate = $settings.GetValue('certificate'); key = $settings.GetValue('key') }
+        if ([bool]$client.certificate -ne [bool]$client.key) { throw 'Incomplete Windows client identity.' }
+        foreach ($entry in @(Get-ChildItem -LiteralPath "$qtSettings/hosts" -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
+            $values = [ordered]@{}
+            foreach ($item in ($entry.GetValueNames() | Sort-Object)) { $values[$item] = $entry.GetValue($item) }
+            $client[$entry.PSChildName] = $values
+        }
+        $result.QtPairings = Get-JsonDigest $client
+    } else { $result.QtPairings = $null }
+    $hostsFile = "$env:LOCALAPPDATA/ATIPiu Labs/PiuLink Client/hosts.json"
+    # First launch materializes an empty list on a Host-only installation.
+    $result.SavedHosts = $null
+    if (Test-Path -LiteralPath $hostsFile) {
+        $contents = Get-Content -LiteralPath $hostsFile -Raw
+        if ($contents -notmatch '^\s*\[\s*\]\s*$') { $result.SavedHosts = (Get-FileHash -LiteralPath $hostsFile).Hash }
     }
-    $result.QtPairings = Get-JsonDigest $client
-    $result.SavedHosts = (Get-FileHash -LiteralPath "$env:LOCALAPPDATA/ATIPiu Labs/PiuLink Client/hosts.json").Hash
     $result
 }
 

@@ -36,15 +36,21 @@ internal static class TransferSecurityTests
         {
             var store = new FileTransferPairingStore(path);
             var oldToken = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+            const string oldAddress = "192.0.2.27";
+            var legacy = new FileTransferPairingStore.Peer(device, "Legacy", oldAddress,
+                Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(oldToken), null, DataProtectionScope.CurrentUser)));
             using (var key = Registry.CurrentUser.CreateSubKey(path))
-                key.SetValue("FileTransferDevices", JsonSerializer.Serialize(new Dictionary<string, string> {
-                    [device] = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(oldToken))) }));
+                key.SetValue("FileTransferPeers", JsonSerializer.Serialize(new[] { legacy }));
+            bool Trusted(string fingerprint) => fingerprint == phoneId || fingerprint == hostId;
             var request = new FileTransferPairRequest(device, "Phone", null, "127.0.0.1", true, phoneId);
-            Check(store.Bind(request) is null, "Unproven legacy binding");
-            var first = store.Bind(request with { Token = oldToken });
-            Check(first is not null && first != oldToken && store.Validate(device, first, phoneId), "Legacy token migration");
-            Check(store.Bind(request with { RemoteAddress = "127.0.0.2" }) == first, "Refresh changed the bound token");
-            var second = store.Bind(request with { CertificateFingerprint = hostId, DeviceName = "Other fixture" });
+            Check(store.Bind(request, _ => false) is null, "Unpaired certificate obtained transfer access");
+            var first = store.Bind(request, Trusted);
+            Check(first is not null && first != oldToken && store.Validate(device, first, phoneId), "Trusted first upload");
+            var fresh = store.Peers().Single(p => p.CertificateFingerprint == phoneId);
+            Check(!fresh.Addresses!.Contains(oldAddress) && store.Peers().Contains(legacy), "Unproven legacy identity was inherited");
+            Check(store.Bind(request with { RemoteAddress = "192.0.2.28", RefreshOnly = false }, Trusted) == first, "LAN refresh after P2P changed token");
+            var second = store.Bind(request with { CertificateFingerprint = hostId, DeviceName = "Other fixture", Token = oldToken }, Trusted);
+            Check(store.Peers().Single(p => p.CertificateFingerprint == hostId).Addresses!.Contains(oldAddress), "Proven legacy address lost");
             Check(second is not null && first != second && !store.Validate(device, first!, hostId) &&
                 store.Validate(device, second, hostId) && store.Peers().Count == 2, "Device ID collision");
             var peer = store.Peers().Single(p => p.CertificateFingerprint == phoneId);
@@ -60,7 +66,7 @@ internal static class TransferSecurityTests
             Console.WriteLine("PASS idempotent removal with a shared device ID and delayed refresh");
             Console.WriteLine("PASS transfer TLS refuses mismatched and removed peer certificates");
             Console.WriteLine("PASS encrypted file payload and save acknowledgement in both TLS roles");
-            Console.WriteLine("PASS legacy token migration, address refresh and independent certificate bindings");
+            Console.WriteLine("PASS trusted first upload without approval, LAN/P2P refresh and proven legacy migration");
         }
         finally { Registry.CurrentUser.DeleteSubKeyTree(path, throwOnMissingSubKey: false); }
     }

@@ -31,10 +31,16 @@ if (args.Length > 0 && args[0] == "update")
     } catch (Exception e) { Console.Error.WriteLine(e.Message); return 1; }
 }
 
+var version = typeof(HostState).Assembly.GetName().Version!.ToString(3);
+if (args is ["--version"])
+{
+    Console.WriteLine(version);
+    return 0;
+}
 if (args.Length == 0 || args[0] is "-h" or "--help")
 {
-    Console.WriteLine("""
-        PiuLink Host Linux 0.1.10
+    Console.WriteLine($"""
+        PiuLink Host Linux {version}
         update check | update download [previous-installer]
         doctor | apps | clients | config | pin | peers | send <device-name-or-fingerprint> <file> [file ...]
         ssh-pending | ssh-approve <request-id> <ssh-key-fingerprint>

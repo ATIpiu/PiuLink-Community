@@ -51,4 +51,4 @@ cp "$src/ffmpeg/COPYING.LGPLv2.1" "$out/runtime/FFmpeg-LGPL-2.1.txt"
 cp "$src/libvpl/LICENSE" "$out/runtime/Intel-libvpl-MIT.txt"
 cp "$src/amf/LICENSE.txt" "$out/runtime/AMD-AMF-LICENSE.txt"
 tar --sort=name --format=gnu --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 \
-    --numeric-owner --exclude=.git -cf - -C "$src" . | gzip -n > "$out/runtime/corresponding-source.tar.gz"
+    --numeric-owner --exclude=.git -cf - -C "$src" . | xz -7 -T1 > "$out/runtime/corresponding-source.tar.xz"

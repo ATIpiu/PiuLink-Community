@@ -582,7 +582,9 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         inForeground = false;
         cancelRouteRequest();
         warmedDisplayRoutes.clear();
-        stopComputerUpdates(false);
+        freezeUpdates = true;
+        if (managerBinder != null && runningPolling) managerBinder.pauseHomePolling();
+        runningPolling = false;
     }
 
     @Override

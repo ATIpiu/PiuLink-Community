@@ -34,12 +34,29 @@ func (s *Session) startForwarders(ctx context.Context) error {
 func (s *Session) startSourceTCP(ctx context.Context) error {
 	listeners := make([]net.Listener, 0, len(s.cfg.TCPPorts))
 	for _, port := range s.cfg.TCPPorts {
-		listener, err := net.Listen("tcp", net.JoinHostPort(s.cfg.ListenHost, fmt.Sprint(port)))
+		localPort := port
+		if port == FileTransferPort && s.cfg.EphemeralFilePort {
+			// Android's incoming receiver already owns wildcard :48012. Allocate on
+			// this session's loopback address while keeping the QUIC target fixed.
+			localPort = 0
+		}
+		listenAddress := net.JoinHostPort(s.cfg.ListenHost, fmt.Sprint(localPort))
+		listener, err := net.Listen("tcp", listenAddress)
+		if err == nil && localPort == 0 && listener.Addr().(*net.TCPAddr).Port == int(FileTransferPort) {
+			// The incoming service may start later. Hold its port until the
+			// replacement listener has been allocated so it cannot be picked twice.
+			reserved := listener
+			listener, err = net.Listen("tcp", listenAddress)
+			_ = reserved.Close()
+		}
 		if err != nil {
 			for _, opened := range listeners {
 				_ = opened.Close()
 			}
 			return fmt.Errorf("listen on local TCP port %d: %w", port, err)
+		}
+		if port == FileTransferPort {
+			s.fileTransferPort = listener.Addr().(*net.TCPAddr).Port
 		}
 		listeners = append(listeners, listener)
 		s.addCloser(listener)

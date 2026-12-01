@@ -81,7 +81,7 @@ func start(configJSON, iface string, binder SocketBinder) (*Session, error) {
 	cfg := tunnel.Config{
 		Lease: input.Lease, ClientID: input.ClientID, Role: input.Role,
 		ListenHost: input.ListenHost, ForwardHost: input.ForwardHost,
-		TCPPorts: input.TCPPorts, UDPPorts: input.UDPPorts,
+		TCPPorts: input.TCPPorts, UDPPorts: input.UDPPorts, EphemeralFilePort: input.Role == tunnel.RoleSource,
 	}
 	if binder != nil {
 		n, err := stdnet.NewNet()
@@ -96,6 +96,15 @@ func start(configJSON, iface string, binder SocketBinder) (*Session, error) {
 		return nil, err
 	}
 	return &Session{session: active}, nil
+}
+
+func (s *Session) FileTransferLocalPort() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.session == nil || !s.session.Alive() {
+		return 0
+	}
+	return s.session.FileTransferLocalPort()
 }
 
 func (s *Session) PeerAddress() string {

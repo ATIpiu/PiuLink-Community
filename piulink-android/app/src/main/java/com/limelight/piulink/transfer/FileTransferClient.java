@@ -7,6 +7,8 @@ import android.provider.Settings;
 import org.json.JSONObject;
 import com.limelight.LimeLog;
 import com.limelight.computers.ComputerDatabaseManager;
+import com.limelight.computers.ConnectionHistory;
+import com.limelight.computers.DirectInviteTunnel;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.binding.PlatformBinding;
@@ -251,22 +253,7 @@ public final class FileTransferClient implements AutoCloseable {
         if (filename.length < 1 || filename.length > 512 || device.length < 8 || device.length > 128 || secret.length < 32 || secret.length > 128)
             throw new IOException("文件名或传输授权无效");
         String cleanHost = NetHelper.stripIpv6Zone(host);
-        Network lan = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
-        Socket transport = new Socket();
-        try {
-            LimeLog.debugEvent("transfer.android.connecting", "file-transfer", "connecting to file receiver", operationId, LimeLog.fields("port", port));
-            try {
-                connectTransport(transport, lan, cleanHost);
-            } catch (IOException | SecurityException denied) {
-                if (lan == null || cancelled || (!(denied instanceof SecurityException) &&
-                        !NetHelper.isNetworkBindingDenied(denied))) throw denied;
-                NetHelper.noteDirectNetworkBindingDenied(lan);
-                try { transport.close(); } catch (IOException ignored) { }
-                transport = new Socket();
-                connectTransport(transport, null, cleanHost);
-            }
-            try (Socket socket = FileTransferTls.handshake(context, transport,
-                    java.util.Collections.singletonList(pairedComputer), true)) {
+        try (Socket socket = openReceiver(cleanHost, operationId)) {
             LimeLog.infoEvent("transfer.android.connected", "file-transfer", "connected to file receiver", operationId, LimeLog.fields("port", port));
             socket.setSoTimeout(180000); socket.setTcpNoDelay(true); socket.setKeepAlive(true);
             AtomicLong progress = new AtomicLong(System.nanoTime());
@@ -304,19 +291,73 @@ public final class FileTransferClient implements AutoCloseable {
                 if (timedOut.get()) throw new IOException("传输连续 2 分钟没有进展，连接已中止", error);
                 throw error;
             } finally { guard.cancel(false); }
-            }
         } finally {
             activeSocket = null;
-            try { transport.close(); } catch (IOException ignored) { }
         }
     }
 
-    private void connectTransport(Socket transport, Network network, String cleanHost) throws IOException {
-        activeSocket = transport;
+    private Socket openReceiver(String cleanHost, String operationId) throws Exception {
+        if (!InetAddress.getByName(cleanHost).isLoopbackAddress())
+            return connectVerified(cleanHost, port, 10000);
+        // A loopback invitation represents a particular active QUIC session. :48012
+        // on that address belongs to the phone's wildcard incoming-file listener.
+        int localPort = port == 48012 ? DirectInviteTunnel.fileTransferPort(cleanHost, pairedComputer.uuid) : 0;
+        IOException last = null;
+        if (localPort > 0) {
+            try {
+                Socket socket = connectVerified(cleanHost, localPort, 10000);
+                LimeLog.infoEvent("transfer.android.tunnel_connected", "file-transfer",
+                        "file receiver authenticated through direct tunnel", operationId, null);
+                return socket;
+            } catch (IOException unavailable) { last = unavailable; }
+        }
+        // Older hosts reject this new QUIC target. Only try saved routes before
+        // opening the file stream, and verify the same pinned certificate on each.
+        java.util.Set<String> direct = new java.util.LinkedHashSet<>();
+        java.util.List<ComputerDetails.AddressTuple> saved = new java.util.ArrayList<>(
+                java.util.Arrays.asList(pairedComputer.localAddress, pairedComputer.activeAddress,
+                        pairedComputer.manualAddress, pairedComputer.ipv6Address, pairedComputer.remoteAddress));
+        saved.addAll(ConnectionHistory.savedEndpoints(context, pairedComputer.uuid));
+        for (ComputerDetails.AddressTuple address : saved)
+            if (address != null && address.address != null) direct.add(NetHelper.stripIpv6Zone(address.address));
+        long deadline = android.os.SystemClock.elapsedRealtime() + 12000;
+        for (String address : direct) {
+            ensureOpen();
+            int remaining = (int)(deadline - android.os.SystemClock.elapsedRealtime());
+            if (remaining <= 0) break;
+            try {
+                InetAddress target = InetAddress.getByName(address);
+                if (target.isLoopbackAddress() || target.isAnyLocalAddress()) continue;
+                Socket socket = connectVerified(address, port, Math.min(remaining, 2000));
+                LimeLog.infoEvent("transfer.android.direct_fallback", "file-transfer",
+                        "file receiver authenticated on saved host address", operationId, null);
+                return socket;
+            } catch (IOException unavailable) { last = unavailable; }
+        }
         ensureOpen();
-        if (network != null) network.bindSocket(transport);
-        transport.connect(new InetSocketAddress(cleanHost, port), 10000);
-        transport.setSoTimeout(10000);
+        throw new IOException("无法通过直连隧道或已保存地址连接文件接收服务，请更新电脑上的 PiuLink 后重试", last);
+    }
+
+    private Socket connectVerified(String address, int targetPort, int timeout) throws Exception {
+        Network network = NetHelper.getBindableLocalNetworkForAddress(context, address);
+        for (;;) {
+            Socket transport = new Socket();
+            activeSocket = transport;
+            try {
+                ensureOpen();
+                if (network != null) network.bindSocket(transport);
+                transport.connect(new InetSocketAddress(address, targetPort), timeout);
+                transport.setSoTimeout(timeout);
+                return FileTransferTls.handshake(context, transport,
+                        java.util.Collections.singletonList(pairedComputer), true);
+            } catch (Exception failure) {
+                try { transport.close(); } catch (IOException ignored) { }
+                if (network == null || cancelled || (!(failure instanceof SecurityException)
+                        && (!(failure instanceof IOException) || !NetHelper.isNetworkBindingDenied(failure)))) throw failure;
+                NetHelper.noteDirectNetworkBindingDenied(network);
+                network = null;
+            }
+        }
     }
 
     private void ensureOpen() throws InterruptedIOException {

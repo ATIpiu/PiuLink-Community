@@ -168,7 +168,7 @@ public final class DirectInviteTunnel {
         return null;
     }
 
-    static AddressTuple preferred(Context ctx, String uuid) {
+    public static AddressTuple preferred(Context ctx, String uuid) {
         Path path = uuid == null ? null : preferredPaths.get(uuid.toLowerCase(java.util.Locale.ROOT));
         return path != null && path.current(ctx) ? path.address : null;
     }
@@ -183,6 +183,15 @@ public final class DirectInviteTunnel {
         if (address == null || !address.startsWith("127.")) return false;
         for (Path path : sessions.values()) if (address.equals(path.address.address) && path.session.alive()) return true;
         return false;
+    }
+    /** Return the private listener for this paired host, never the phone's receiver port. */
+    public static int fileTransferPort(String address, String hostId) {
+        for (Path path : sessions.values()) {
+            if (address.equals(path.address.address) && path.hostId.equalsIgnoreCase(hostId)) {
+                return (int) path.session.fileTransferLocalPort();
+            }
+        }
+        return 0;
     }
     public static int routeLabel(String address) {
         for (Path path : sessions.values())

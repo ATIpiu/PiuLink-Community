@@ -10,7 +10,6 @@ namespace PiuLink.Host.Services;
 internal sealed class FileTransferPairingStore(string registryPath = @"Software\ATIPiu Labs\PiuLink Host")
 {
     internal sealed record Peer(string DeviceId, string Name, string Address, string ProtectedToken, string[]? Addresses = null, string? CertificateFingerprint = null);
-    private const string ValueName = "FileTransferDevices";
     private static readonly object Gate = new();
 
     public List<Peer> Peers()
@@ -30,27 +29,24 @@ internal sealed class FileTransferPairingStore(string registryPath = @"Software\
         }
     }
 
-    // FileTransferPeers is the authoritative, atomically replaced record. Old hashes are
-    // read only when migrating a previously unbound device.
-    public string? Bind(FileTransferPairRequest request, bool approveLegacy = false, Func<string, bool>? isStillPaired = null)
+    // FileTransferPeers is the authoritative, atomically replaced record.
+    // Never inherit an unbound peer’s addresses without proof of its old token.
+    public string? Bind(FileTransferPairRequest request, Func<string, bool> isStillPaired)
     {
         if (!ValidDeviceId(request.DeviceId) || request.CertificateFingerprint.Length != 64 ||
             !request.CertificateFingerprint.All(char.IsAsciiHexDigit) || !IPAddress.TryParse(request.RemoteAddress, out var ip))
             throw new ArgumentException("Invalid file-transfer identity.");
         lock (Gate)
         {
-            if (isStillPaired is not null && !isStillPaired(request.CertificateFingerprint)) return null;
+            if (!isStillPaired(request.CertificateFingerprint)) return null;
             var peers = Peers();
             var bound = peers.SingleOrDefault(p => p.CertificateFingerprint == request.CertificateFingerprint);
-            var legacy = peers.SingleOrDefault(p => p.CertificateFingerprint is null && p.DeviceId == request.DeviceId);
-            var previous = bound ?? legacy;
-            var alreadyBoundId = peers.Any(p => p.CertificateFingerprint is not null && p.DeviceId == request.DeviceId);
-            var legacyHash = bound is null && legacy is null && !alreadyBoundId && Read().TryGetValue(request.DeviceId, out var hash) ? hash : null;
-            if (bound is null && (legacy is not null || legacyHash is not null) && !approveLegacy &&
-                (string.IsNullOrEmpty(request.Token) || !(legacy is not null
-                    ? MatchesToken(legacy, request.Token)
-                    : CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(legacyHash!), Hash(request.Token)))))
-                return null;
+            var previous = bound;
+            if (previous is null && !string.IsNullOrEmpty(request.Token))
+            {
+                previous = peers.SingleOrDefault(p => p.CertificateFingerprint is null &&
+                    p.DeviceId == request.DeviceId && MatchesToken(p, request.Token));
+            }
 
             var address = ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4().ToString() : ip.ToString();
             var addresses = new[] { address }.Concat(previous?.Addresses ?? []).Append(previous?.Address ?? "")
@@ -94,15 +90,4 @@ internal sealed class FileTransferPairingStore(string registryPath = @"Software\
     private static bool ValidDeviceId(string? value) => value is not null && value.Length is >= 8 and <= 128 &&
         value.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
     private static byte[] Hash(string token) => SHA256.HashData(Encoding.UTF8.GetBytes(token));
-    private Dictionary<string, string> Read()
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(registryPath);
-            return key?.GetValue(ValueName) is string json
-                ? JsonSerializer.Deserialize<Dictionary<string, string>>(json) ?? []
-                : [];
-        }
-        catch (JsonException error) { throw new IOException("旧文件传输授权无法读取。", error); }
-    }
 }

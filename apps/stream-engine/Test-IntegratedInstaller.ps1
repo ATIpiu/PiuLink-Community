@@ -62,6 +62,12 @@ if ($rust) {
     if (@($files | Where-Object { $_ -in @('PiuLink.Engine.exe','PiuLink.Engine.Service.exe','sunshine.exe','sunshinesvc.exe','piulink_nvenc_rate.dll') }).Count) { throw 'Mixed Rust and Sunshine engine payloads.' }
     $requiredFiles = @('piulink-stream-host.exe','piulink-stream-service.exe','piulink-dxgi-sdr.exe','ffmpeg.exe','opus.dll','piulink-device-access.required','PiuLink.ShareTarget.exe','PiuLink.Share.msix','Register-ShareTarget.ps1')
 }
+if ($rust -and $PublicPreview -and $packageVersion -ge [version]'0.2.228') {
+    $primary = $locations['ffmpeg.exe'][-1]
+    foreach ($name in 'Primary-Codecs-NOTICE.md','primary-source.tar.xz','libx264-164.dll','libx265.dll','SvtAv1Enc.dll','opus.dll') {
+        if ($primary -notin @($locations[$name])) { throw "Missing compact primary codec payload beside ffmpeg.exe: $name" }
+    }
+}
 if ($RequireCli) { $requiredFiles += @('piulink-host.exe', 'piulink-host.dll', 'piulink-host.deps.json', 'piulink-host.runtimeconfig.json') }
 if ($driverFree -and ($LayoutOnly -or ($files -match '\.(sys|cat|inf)$'))) {
     throw 'A driver-free installer must not contain drivers or use the layout-only mode.'
@@ -90,7 +96,10 @@ if ($RequireVendorCodecs) {
         }
     }
     $view.Close()
-    foreach ($required in 'ffmpeg-vendor.exe','avcodec-62.dll','avdevice-62.dll','avfilter-11.dll','avformat-62.dll','avutil-60.dll','swresample-6.dll','swscale-9.dll','libvpl.dll','FFmpeg-LGPL-2.1.txt','Intel-libvpl-MIT.txt','AMD-AMF-LICENSE.txt','corresponding-source.tar.gz','Vendor-Codecs-NOTICE.md') {
+    if (@($vendorFiles | Where-Object { $_ -in 'corresponding-source.tar.gz','corresponding-source.tar.xz' }).Count -ne 1) {
+        throw 'Expected one vendor corresponding source archive in the MSI.'
+    }
+    foreach ($required in 'ffmpeg-vendor.exe','avcodec-62.dll','avdevice-62.dll','avfilter-11.dll','avformat-62.dll','avutil-60.dll','swresample-6.dll','swscale-9.dll','libvpl.dll','FFmpeg-LGPL-2.1.txt','Intel-libvpl-MIT.txt','AMD-AMF-LICENSE.txt','Vendor-Codecs-NOTICE.md') {
         if (@($vendorFiles | Where-Object { $_ -eq $required }).Count -ne 1) { throw "Expected one engine/codecs/vendor/$required in the MSI." }
     }
 }

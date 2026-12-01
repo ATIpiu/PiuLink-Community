@@ -32,20 +32,24 @@ type Stats struct {
 }
 
 type Session struct {
-	cfg        Config
-	peer       *net.UDPAddr
-	transport  *quic.Transport
-	connection *quic.Conn
-	raw        *rawTunnel
-	cancel     context.CancelFunc
-	done       chan struct{}
-	errMu      sync.Mutex
-	err        error
-	closeOnce  sync.Once
-	tcpStreams atomic.Uint64
-	closersMu  sync.Mutex
-	closers    []io.Closer
+	fileTransferPort int
+	cfg              Config
+	peer             *net.UDPAddr
+	transport        *quic.Transport
+	connection       *quic.Conn
+	raw              *rawTunnel
+	cancel           context.CancelFunc
+	done             chan struct{}
+	errMu            sync.Mutex
+	err              error
+	closeOnce        sync.Once
+	tcpStreams       atomic.Uint64
+	closersMu        sync.Mutex
+	closers          []io.Closer
 }
+
+// FileTransferLocalPort is the source-side listener for the remote file receiver.
+func (s *Session) FileTransferLocalPort() int { return s.fileTransferPort }
 
 type authMessage struct {
 	Version   int    `json:"version"`

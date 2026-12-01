@@ -70,6 +70,15 @@ public final class ConnectionHistory {
         return null;
     }
 
+    public static List<ComputerDetails.AddressTuple> savedEndpoints(Context context, String uuid) {
+        List<ComputerDetails.AddressTuple> endpoints = new ArrayList<>();
+        for (Route route : snapshot(context, uuid, null).routes) {
+            ComputerDetails.AddressTuple endpoint = endpoint(route.value);
+            if (endpoint != null) endpoints.add(endpoint);
+        }
+        return endpoints;
+    }
+
     ConnectionHistory(String uuid, String name, List<Route> routes) {
         this.uuid = uuid;
         this.name = name == null ? uuid : name;

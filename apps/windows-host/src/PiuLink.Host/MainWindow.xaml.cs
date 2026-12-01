@@ -314,24 +314,12 @@ public partial class MainWindow : Window
         return true;
     }
 
-    private async Task<FileTransferPairResponse?> PairFileTransferDeviceAsync(FileTransferPairRequest request, CancellationToken cancellationToken)
+    private Task<FileTransferPairResponse?> PairFileTransferDeviceAsync(FileTransferPairRequest request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        static bool StillPaired(string fingerprint) => PairedDisplaySecurity.ReadPairedFingerprints()?.Contains(fingerprint) == true;
-        var token = _fileTransferPairings.Bind(request, isStillPaired: StillPaired);
-        if (token is null && !request.RefreshOnly)
-        {
-            var approved = await Dispatcher.InvokeAsync(() =>
-            {
-                ShowFromTray();
-                return PiuLink.Desktop.DesktopDialog.Show(InteractionWindow,
-                    $"旧文件授权需要重新绑定。允许手机“{request.DeviceName}”使用这台电脑互传文件？\n\n设备证书：{request.CertificateFingerprint}",
-                    "PiuLink 文件传输", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
-            });
-            cancellationToken.ThrowIfCancellationRequested();
-            if (approved) token = _fileTransferPairings.Bind(request, approveLegacy: true, isStillPaired: StillPaired);
-        }
-        return token is null ? null : new("ready", token, FileTransferServer.Port);
+        var token = _fileTransferPairings.Bind(request,
+            fingerprint => PairedDisplaySecurity.ReadPairedFingerprints()?.Contains(fingerprint) == true);
+        return Task.FromResult<FileTransferPairResponse?>(token is null ? null : new("ready", token, FileTransferServer.Port));
     }
 
     private static bool IsTrustedPairingRequest(string remoteAddress) =>
@@ -787,12 +775,11 @@ public partial class MainWindow : Window
         }
         var allPeers = _fileTransferPairings.Peers();
         var paired = PairedDisplaySecurity.ReadPairedFingerprints();
-        var peers = paired is not null
-            ? allPeers.Where(peer => peer.CertificateFingerprint is null || paired.Contains(peer.CertificateFingerprint)).ToList()
-            : allPeers;
+        var peers = allPeers.Where(peer => peer.CertificateFingerprint is not null &&
+            paired?.Contains(peer.CertificateFingerprint) == true).ToList();
         if (peers.Count == 0)
         {
-            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "请先在手机分享一个文件到这台电脑，确认一次后即可双向传输。", "PiuLink 文件传输");
+            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "请在已配对的手机上打开 PiuLink 并连接这台电脑，然后再发送文件。", "PiuLink 文件传输");
             return;
         }
         var panel = new System.Windows.Controls.StackPanel { Margin = new Thickness(24, 20, 24, 20) };
