@@ -909,7 +909,8 @@ impl Transport {
                 "OPTIONS" => 200,
                 "DESCRIBE" => {
                     described = true;
-                    payload.push_str(&format!("a=x-ss-general.featureFlags:{}\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:7\r\n", self.input.feature_flags()));
+                    payload.push_str(&format!("a=x-ss-general.featureFlags:{}\n", self.input.feature_flags()));
+                    payload.push_str("a=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:7\n");
                     self.encoder.support.describe(&mut payload);
                     crate::stream_budget::AudioLayout::describe_all(self.surround, &mut payload);
                     200
@@ -1635,6 +1636,55 @@ mod tests {
         let _ = writer.join();
         assert!(rtsp_record::open(&key, true, &mut response));
         assert_eq!(&response[rtsp_record::HEADER..], expected);
+    }
+
+    #[test]
+    fn describe_returns_complete_sunshine_sdp_over_encrypted_rtsp() {
+        use crate::{codec_support::CodecSupport, encoder_policy::Backend, stream_budget::AudioLayout};
+        use std::fmt::Write as _;
+
+        let cases = [
+            // HEVC mode, AV1 mode, RFI, gamepads, custom launch map, visible custom SDP rows.
+            (1, 1, false, false, "", None),
+            (2, 1, true, true, "642543210", Some(["642543102", "642543210"])),
+            (1, 3, true, false, "85376543210", Some(["85376532104", "85376543210"])),
+            (3, 2, false, true, "642012344", None),
+            (2, 2, false, false, "642012345\r\na=unexpected", None),
+        ];
+        for (hevc, av1, invalidate, gamepads, custom, custom_rows) in cases {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let key = [0x3b; 16];
+            let stop = SessionStop::default();
+            let mut transport = test_transport(loopback(), Selection {
+                backend: Backend::Nvenc,
+                support: CodecSupport { hevc, av1, invalidate, ..CodecSupport::AVC_ONLY },
+            });
+            transport.surround = AudioLayout::custom(custom);
+            let controller = if gamepads { "enabled" } else { "disabled" };
+            transport.input = crate::input::Settings::read(&format!(
+                "native_pen_touch = disabled\ncontroller = {controller}\ngamepad = ds4\n"
+            ));
+            let response = thread::scope(|scope| {
+                let worker = scope.spawn(|| transport.run(listener, loopback(), &key, 0, &stop,
+                    &AtomicBool::new(false), &Diagnostics::default()));
+                let result = std::panic::catch_unwind(|| exchange(port, &key, 19, "DESCRIBE"));
+                stop.request();
+                worker.join().unwrap().unwrap();
+                result.unwrap().unwrap()
+            });
+
+            let mut body = format!("a=x-ss-general.featureFlags:{}\n", if gamepads { 2 } else { 0 });
+            body.push_str("a=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:7\n");
+            if invalidate { body.push_str("a=x-nv-video[0].refPicInvalidation:1\n"); }
+            if hevc != 1 { body.push_str("sprop-parameter-sets=AAAAAU\n"); }
+            if av1 != 1 { body.push_str("a=rtpmap:98 AV1/90000\n"); }
+            let standard = ["21101", "21101", "642012453", "660012345", "85301245673", "88001234567"];
+            for row in custom_rows.into_iter().flatten().chain(standard) {
+                writeln!(body, "a=fmtp:97 surround-params={row}").unwrap();
+            }
+            assert_eq!(response, format!("RTSP/1.0 200 OK\r\nCSeq: 19\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+        }
     }
 
     #[test]

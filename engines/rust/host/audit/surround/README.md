@@ -25,3 +25,17 @@ cargo test --locked --manifest-path engines/rust/host/Cargo.toml negotiated_spea
 ```
 
 On suite 0.2.185.16 the installed Windows receiver and the installed Rust binary streamed four sessions on an isolated loopback port using their pre-existing pairing. At 5 ms the encoder reported 256 and 1,536 kbps for 5.1, and 450 and 2,048 kbps for 7.1. Each receiver window displayed four desktop transitions, returned a keyboard event and rendered the two front-channel tones into the SDL PCM sink. The source was a two-channel Windows endpoint. The separate per-channel codec test verifies discrete surround signals; a physical multichannel endpoint and speakers remain untested.
+
+## DESCRIBE wire response
+
+Pinned Sunshine commit `14ffa6fdaa53f7b51512be2b3d24f3939695403c`, `src/rtsp.cpp:753–834`, writes every line of its SDP body with LF. Compiling that body with the pinned audio tables and reading its binary output yielded 316 bytes and nine LF characters for the base response with codecs and reference-frame invalidation disabled. The three encryption policies advertised supported/requested masks of 5/1 (never), 7/1 (optional), and 7/7 (mandatory). The Windows Rust Host requires all three encryption bits in ANNOUNCE and advertises 7/7. The other two policies remain outside its supported negotiation modes.
+
+The Windows regression `describe_returns_complete_sunshine_sdp_over_encrypted_rtsp` opens five ephemeral TCP listeners and exchanges real encrypted DESCRIBE requests and responses. It compares the complete decrypted response, including CSeq, Content-Length, the CRLF header terminator, and every SDP byte. The cases use controlled encoder and input capabilities, covering the AVC-only case, HEVC and AV1 separately and together, reference-frame invalidation, gamepad capabilities, reversed custom 5.1 and 7.1 layouts, and fallback from repeated indices or embedded SDP line breaks. The base case reproduced a 325-byte mixed-ending body before the fix and passed at 316 bytes after it. The three intentional channel-map corrections above remain in effect.
+
+Run from the repository root on Windows:
+
+```powershell
+cargo test --locked --manifest-path engines/rust/host/Cargo.toml describe_returns_complete_sunshine_sdp_over_encrypted_rtsp
+```
+
+The accompanying RustAnything replay in `audit/codec-support/verify.py` matched 25 pairs of HEVC and AV1 modes with 16 capability combinations per pair. The surround replay above matched seven original mappings and verified the three corrected values. The separate bundled Opus speaker test also passed with the LF-formatted SDP.

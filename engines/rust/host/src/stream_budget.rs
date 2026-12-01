@@ -90,7 +90,7 @@ impl AudioLayout {
                 .iter()
                 .map(|n| char::from(b'0' + n)),
         );
-        sdp.push_str("\r\n");
+        sdp.push('\n');
     }
 
     pub fn describe_all(custom: Option<Self>, sdp: &mut String) {
@@ -139,7 +139,7 @@ mod tests {
             let mut sdp = String::new();
             AudioLayout::describe_all(selected, &mut sdp);
             assert!(!sdp.contains(params));
-            assert!(sdp.contains("a=fmtp:97 surround-params=642012453\r\n"));
+            assert!(sdp.contains("a=fmtp:97 surround-params=642012453\n"));
         }
     }
 }
