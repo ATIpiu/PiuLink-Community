@@ -20,6 +20,21 @@ typedef struct {
     bool first;
 } PiuLinkFrameArrival;
 
+enum {
+    PL_DECODER_DONE,
+    PL_DECODER_HWACCEL,
+    PL_DECODER_HARDWARE_ZERO_COPY,
+    PL_DECODER_HARDWARE_COPYBACK,
+    PL_DECODER_SOFTWARE,
+};
+
+typedef struct {
+    int32_t kind;
+    int32_t pass;
+} PiuLinkDecoderAttempt;
+
+PiuLinkDecoderAttempt pl_client_decoder_attempt(bool allow_hardware, bool allow_software,
+                                                uint8_t last_hwaccel_pass, uint32_t index);
 DecoderState* pl_client_decoder_new(void);
 void pl_client_decoder_free(DecoderState* state);
 void pl_client_decoder_clear_pending(DecoderState* state);

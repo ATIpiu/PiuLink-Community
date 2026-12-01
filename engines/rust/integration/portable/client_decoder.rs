@@ -2,6 +2,53 @@ use std::collections::VecDeque;
 
 const FAILED_DECODES_RESET_THRESHOLD: u32 = 20;
 
+// Values are shared with the C decoder adapter in piulink_client_decoder.h.
+#[repr(i32)]
+pub enum DecoderAttemptKind {
+    Done = 0,
+    HwAccel = 1,
+    HardwareZeroCopy = 2,
+    HardwareCopyback = 3,
+    Software = 4,
+}
+
+#[repr(C)]
+pub struct DecoderAttempt {
+    pub kind: DecoderAttemptKind,
+    pub pass: i32,
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_decoder_attempt(
+    allow_hardware: bool,
+    allow_software: bool,
+    last_hwaccel_pass: u8,
+    index: u32,
+) -> DecoderAttempt {
+    use DecoderAttemptKind::*;
+
+    // A successful attempt returns the decoder to the caller. On failure the Qt
+    // adapter requests the next index, preserving the same failed-codec set.
+    let hardware_count = if allow_hardware {
+        3 + u32::from(last_hwaccel_pass)
+    } else {
+        0
+    };
+    let (kind, pass) = if index < hardware_count {
+        match index {
+            0 => (HwAccel, 0),
+            1 => (HardwareZeroCopy, 0),
+            2 => (HardwareCopyback, 0),
+            _ => (HwAccel, (index - 2) as i32),
+        }
+    } else if index == hardware_count && allow_software {
+        (Software, 0)
+    } else {
+        (Done, 0)
+    };
+    DecoderAttempt { kind, pass }
+}
+
 #[derive(Default)]
 pub struct DecoderState {
     pending: VecDeque<FrameInfo>,
@@ -151,6 +198,23 @@ pub unsafe extern "C" fn pl_client_decoder_failed(state: *mut DecoderState) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_attempt_respects_adapter_pass_limits_and_exhaustion() {
+        use DecoderAttemptKind::*;
+        for (hardware, software, max_pass, index, kind, pass) in [
+            (true, true, 0, 3, Software, 0),
+            (true, true, 255, 257, HwAccel, 255),
+            (true, true, 255, 258, Software, 0),
+            (true, false, 255, 258, Done, 0),
+            (false, true, 255, 0, Software, 0),
+            (false, false, 255, 0, Done, 0),
+            (true, true, 255, u32::MAX, Done, 0),
+        ] {
+            let attempt = pl_client_decoder_attempt(hardware, software, max_pass, index);
+            assert_eq!((attempt.kind as i32, attempt.pass), (kind as i32, pass));
+        }
+    }
 
     #[test]
     fn duplicate_and_late_arrivals_do_not_inflate_loss() {
