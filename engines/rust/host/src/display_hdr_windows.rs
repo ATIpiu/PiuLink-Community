@@ -142,36 +142,106 @@ impl ActiveTarget {
         HdrApi::current()?.read(self)
     }
 
-    /// The caller must persist a recovery record before changing the display.
-    pub(crate) fn set_state(&self, expected: bool, desired: bool) -> Result<()> {
-        ccd::validate_current_database()?;
-        self.require_active()?;
-        let api = HdrApi::current()?;
-        let current = api
-            .read(self)?
-            .context("the selected display does not support HDR")?;
-        ensure!(
-            current == expected,
-            "the display HDR setting changed before applying"
-        );
-        if current == desired {
-            return Ok(());
+    /// Records recovery before calling Windows and reports whether the setter may have written.
+    pub(crate) fn set_state_with(
+        &self,
+        expected: bool,
+        desired: bool,
+        record_attempt: impl FnOnce() -> Result<()>,
+    ) -> (bool, Result<()>) {
+        let prepare = || -> Result<Option<SetHdrState>> {
+            ccd::validate_current_database()?;
+            self.require_active()?;
+            let api = HdrApi::current()?;
+            let current = api
+                .read(self)?
+                .context("the selected display does not support HDR")?;
+            ensure!(
+                current == expected,
+                "the display HDR setting changed before applying"
+            );
+            if current == desired {
+                return Ok(None);
+            }
+            record_attempt()?;
+            // Preparing the durable record can take time. Recheck the route
+            // and baseline immediately before handing the packet to Windows.
+            self.require_active()?;
+            ensure!(
+                api.read(self)? == Some(expected),
+                "the display HDR setting changed during preparation"
+            );
+            let operation = match api {
+                HdrApi::AdvancedColor => DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+                HdrApi::DedicatedHdr => SET_HDR_STATE,
+            };
+            Ok(Some(SetHdrState {
+                header: self.header::<SetHdrState>(operation),
+                flags: u32::from(desired),
+            }))
+        };
+        match prepare() {
+            Ok(Some(packet)) => {
+                let result = ccd::sdk(unsafe { DisplayConfigSetDeviceInfo(&packet.header) })
+                    .and_then(|()| {
+                        ensure!(
+                            self.state()? == Some(desired),
+                            "Windows did not apply the requested HDR state"
+                        );
+                        Ok(())
+                    });
+                (true, result)
+            }
+            Ok(None) => (false, Ok(())),
+            Err(error) => (false, Err(error)),
         }
-        let operation = match api {
-            HdrApi::AdvancedColor => DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
-            HdrApi::DedicatedHdr => SET_HDR_STATE,
-        };
-        let state = SetHdrState {
-            header: self.header::<SetHdrState>(operation),
-            flags: u32::from(desired),
-        };
-        ccd::sdk(unsafe { DisplayConfigSetDeviceInfo(&state.header) })?;
-        ensure!(
-            self.state()? == Some(desired),
-            "Windows did not apply the requested HDR state"
-        );
-        Ok(())
     }
+}
+
+fn monitor_path(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String> {
+    let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+        adapterId: path.targetInfo.adapterId,
+        id: path.targetInfo.id,
+    };
+    ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })?;
+    Ok(ccd::text(&info.monitorDevicePath))
+}
+
+fn active_target(
+    path: &DISPLAYCONFIG_PATH_INFO,
+    source_name: String,
+    monitor_path: String,
+) -> ActiveTarget {
+    ActiveTarget {
+        source_name,
+        source: ccd::identity(path.sourceInfo.adapterId, path.sourceInfo.id),
+        target: ccd::identity(path.targetInfo.adapterId, path.targetInfo.id),
+        monitor_path,
+    }
+}
+
+/// A persisted monitor interface path can outlive the source name and CCD IDs.
+pub(crate) fn active_target_by_monitor_path(identity: &str) -> Result<Option<ActiveTarget>> {
+    ensure!(
+        !identity.is_empty(),
+        "the saved HDR target has no monitor path"
+    );
+    let (paths, _) = ccd::query(QDC_ONLY_ACTIVE_PATHS)?;
+    let mut matched = None;
+    for path in paths
+        .iter()
+        .filter(|path| path.targetInfo.targetAvailable != 0)
+    {
+        let monitor = monitor_path(path)?;
+        if monitor.eq_ignore_ascii_case(identity) {
+            ensure!(matched.is_none(), "the saved HDR monitor path is ambiguous");
+            matched = Some(active_target(path, ccd::source_name(path)?, monitor));
+        }
+    }
+    Ok(matched)
 }
 
 /// Returns the active targets driven by one CCD source, including clone targets.
@@ -187,35 +257,22 @@ pub(crate) fn active_targets(source_name: &str) -> Result<Vec<ActiveTarget>> {
         if !source.eq_ignore_ascii_case(source_name) {
             continue;
         }
-        let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
-        info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-            adapterId: path.targetInfo.adapterId,
-            id: path.targetInfo.id,
-        };
-        ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })?;
-        let monitor_path = ccd::text(&info.monitorDevicePath);
-        let source_id = ccd::identity(path.sourceInfo.adapterId, path.sourceInfo.id);
-        let target = ccd::identity(path.targetInfo.adapterId, path.targetInfo.id);
+        let target = active_target(path, source, monitor_path(path)?);
         ensure!(
-            !monitor_path.is_empty(),
+            !target.monitor_path.is_empty(),
             "the HDR target has no stable monitor path"
         );
         ensure!(
             !targets.iter().any(|previous| {
-                previous.source != source_id
-                    || previous.target == target
-                    || previous.monitor_path.eq_ignore_ascii_case(&monitor_path)
+                previous.source != target.source
+                    || previous.target == target.target
+                    || previous
+                        .monitor_path
+                        .eq_ignore_ascii_case(&target.monitor_path)
             }),
             "the HDR capture source has an ambiguous monitor path"
         );
-        targets.push(ActiveTarget {
-            source_name: source,
-            source: source_id,
-            target,
-            monitor_path,
-        });
+        targets.push(target);
     }
     Ok(targets)
 }
