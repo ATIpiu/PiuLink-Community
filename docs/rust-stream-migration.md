@@ -224,3 +224,17 @@ on the installed Windows version and returned to idle after each run.
 Real pen and controller devices still need to exercise this exact
 candidate. The Android producer entry points, input storage and native
 transport worker lifecycle remain part of the client migration.
+
+Android 0.3.331 (351) also uses Rust to accumulate pending relative and
+absolute pointer motion, keep the virtual pointer position, coalesce
+controller motion, and finish legacy wheel batches. The same state
+feeds the production sender loop. The checks matched 55 original
+producer traces and repeated all 59 original sender traces. They
+cover queue-full and allocation failures, retrying pending
+reports, and modern and legacy host modes.
+
+The formally signed package upgraded M367FC with the original pairing.
+Two streams reached first frame in 1.240 and 0.933 seconds. In each,
+the Windows test window received the tablet's taps, swipes, and F8. Both
+streams returned the installed Host to idle. This exact revision's
+controller motion and legacy wheel cases were exercised by replay.
