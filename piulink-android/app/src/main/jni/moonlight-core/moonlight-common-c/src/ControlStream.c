@@ -625,6 +625,8 @@ static bool isPacketSentWaitingForAck(ENetPacket* packet) {
     return false;
 }
 
+#include "piulink_android_control_send.inc"
+
 static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
     ENetPacket* enetPacket;
     int err;
@@ -714,31 +716,8 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
 
     // If there is no more data coming soon, send the packet now
     if (!moreData && packetQueued) {
-        err = enet_host_service(client, NULL, 0);
-
-        // Wait until the packet is actually sent to provide backpressure on senders
-        if (flags & ENET_PACKET_FLAG_RELIABLE) {
-            // Don't wait longer than 10 milliseconds to avoid blocking callers for too long
-            for (int i = 0; err >= 0 && i < 10; i++) {
-                // Break on disconnected, acked/freed, or sent (pending ack).
-                if (peer->state != ENET_PEER_STATE_CONNECTED || packetFreed || isPacketSentWaitingForAck(enetPacket)) {
-                    break;
-                }
-
-                // Release the lock before sleeping to allow another thread to send/receive
-                PltUnlockMutex(&enetMutex);
-                PltSleepMs(1);
-                PltLockMutex(&enetMutex);
-
-                // Try to send the packet again
-                err = enet_host_service(client, NULL, 0);
-            }
-
-            if (err >= 0 && peer->state == ENET_PEER_STATE_CONNECTED && !packetFreed && !isPacketSentWaitingForAck(enetPacket)) {
-                Limelog("Control message took over 10 ms to send (net latency: %u ms | packet loss: %f%%)\n",
-                        peer->roundTripTime, peer->packetLoss / (float)ENET_PEER_PACKET_LOSS_SCALE);
-            }
-        }
+        ControlSendPacket send = {enetPacket, &packetFreed};
+        err = pl_android_control_service_send(&controlSendOps, &send, (flags & ENET_PACKET_FLAG_RELIABLE) != 0);
     }
 
     // Remove the free callback now that the packet was sent

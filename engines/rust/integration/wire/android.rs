@@ -33,6 +33,8 @@ mod android_control_poll;
 #[cfg(any(target_os = "android", test))]
 mod android_control_stop;
 #[cfg(any(target_os = "android", test))]
+mod android_control_send;
+#[cfg(any(target_os = "android", test))]
 mod android_control_receive;
 #[cfg(any(target_os = "android", test))]
 mod android_audio_lifecycle;
