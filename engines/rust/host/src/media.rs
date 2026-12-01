@@ -889,6 +889,21 @@ mod tests {
         assert_ne!(capture.child.id(), old_pid);
         assert!(capture.first.take().unwrap().key);
         assert!(capture.frames.recv_timeout(Duration::from_secs(2)).is_ok());
+
+        // After recovery, the client can still request an IDR from the
+        // replacement source without losing the continuing stream.
+        thread::sleep(Duration::from_millis(350));
+        let recovered_pid = capture.child.id();
+        refresh.request(mode, &capture);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while capture.child.id() == recovered_pid && Instant::now() < deadline {
+            let _ = capture.frames.try_recv();
+            refresh.poll(&mut capture);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_ne!(capture.child.id(), recovered_pid);
+        assert!(capture.first.take().unwrap().key);
+        assert!(!capture.frames.recv_timeout(Duration::from_secs(2)).unwrap().key);
         assert!(refresh.on_missing_frame(
             mode, &capture, None, Duration::from_secs(10), mpsc::TryRecvError::Disconnected,
         ).is_err());
