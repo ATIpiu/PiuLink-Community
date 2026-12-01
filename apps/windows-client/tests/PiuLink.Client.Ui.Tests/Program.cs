@@ -144,12 +144,14 @@ internal static class Program
               Control<ComboBox>("DisplayScaleCombo").Items.OfType<ComboBoxItem>()
                   .Select(item => item.Tag?.ToString()).SequenceEqual(["0", "100", "125", "150", "175"]),
             "screen settings expose Host-supported Windows scale percentages");
+        Control<CheckBox>("ShareClipboardCheckBox").IsChecked = false;
         Control<ComboBox>("BitrateCombo").SelectedIndex = 2;
         Console.WriteLine("Save feedback: " + Control<TextBlock>("SettingsSaveStatus").Text);
         Save();
         var saved = repository.LoadAsync().GetAwaiter().GetResult().Single(host => host.Id == first.Id);
         Check(saved.StreamSettings!.BitrateKbps == 40000, "idle parameter change persists without opening an application");
         Check(saved.DisplayId == "", "automatic display strategy remains automatic in saved profile");
+        Check(!saved.StreamSettings!.ShareClipboard, "clipboard preference is saved for the selected remote computer");
         Select(second, Inventory("virtual-b", 60, 1920), "virtual-b");
         var fpsTags = Control<ComboBox>("FpsCombo").Items.OfType<ComboBoxItem>().Select(item => item.Tag?.ToString()).ToArray();
         Check(fpsTags.SequenceEqual(new[] { "60" }), "host B virtual modes exclude host A options");
@@ -336,9 +338,28 @@ internal static class Program
         }
         Check(FindLabel(primary)?.Foreground == app.FindResource("OnAccentBrush"),
             "the rendered primary button label uses the current theme foreground");
-        var bitmap = new RenderTargetBitmap(964, 710, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
-        var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-        using (var file = File.Create(Path.Combine(directory, "client-980.png"))) encoder.Save(file);
+        void CaptureSettings(string section, string fileName, int width, int height)
+        {
+            window.OpenSection(section);
+            content.Measure(new Size(width, height));
+            content.Arrange(new Rect(0, 0, width, height));
+            content.UpdateLayout();
+            var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(content);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(bitmap));
+            using var file = File.Create(Path.Combine(directory, fileName));
+            encoder.Save(file);
+        }
+        CaptureSettings("Common", "client-980.png", 964, 710);
+        CaptureSettings("Advanced", "advanced-760.png", 744, 502);
+        foreach (var tab in Control<WrapPanel>("AdvancedSections").Children.OfType<RadioButton>())
+        {
+            var bounds = tab.TransformToAncestor(content).TransformBounds(new Rect(tab.RenderSize));
+            Check(bounds.Width > 0 && bounds.Left >= 0 && bounds.Right <= content.ActualWidth,
+                "advanced category fits at minimum width: " + tab.Content);
+        }
+        CaptureSettings("Appearance", "appearance-980.png", 964, 710);
         Set("_updatingMetadata", true);
         Set("_hostsLoaded", false);
         window.Hosts.Clear();
@@ -352,7 +373,7 @@ internal static class Program
             var option = Control<RadioButton>(route + "Tab");
             option.IsChecked = true;
             Check(Control<ScrollViewer>("SettingsScroll").IsVisible &&
-                  Equals(Control<TextBlock>("SectionHeading").Text, option.Content),
+                  Equals(Control<TextBlock>("SectionHeading").Text, option.GroupName == "AdvancedDestination" ? Control<RadioButton>("AdvancedTab").Content : option.Content),
                 "loaded Client navigation opens " + route);
         }
         Control<RadioButton>("HomeNav").IsChecked = true;
@@ -364,19 +385,28 @@ internal static class Program
         var manageAccess = (Button)shell.FindName("ManageAccessButton");
         var settingsOptions = (ContentControl)shell.FindName("SettingsAccessOptions");
         Check(manageAccess.IsEnabled && settingsOptions.Content == null, "home provides a dedicated access settings action");
-        var advanced = (Expander)shell.FindName("AdvancedCategory");
-        Check(!advanced.IsExpanded, "advanced settings start collapsed on the connection home");
+        var advanced = (WrapPanel)shell.FindName("AdvancedSections");
+        var commonTab = (RadioButton)shell.FindName("CommonTab");
+        var advancedTab = (RadioButton)shell.FindName("AdvancedTab");
+        var appearanceTab = (RadioButton)shell.FindName("AppearanceTab");
+        var navigation = (Panel)commonTab.Parent;
+        Check(advancedTab.Parent == navigation && appearanceTab.Parent == navigation &&
+              navigation.Children[navigation.Children.Count - 1] == appearanceTab &&
+              commonTab.Style == advancedTab.Style && advancedTab.Style == appearanceTab.Style,
+              "common, advanced and appearance share a navigation level and style, with appearance last");
         shell.OpenSection("Common");
-        Check(!advanced.IsExpanded, "opening common settings leaves advanced settings collapsed");
+        Check(advanced.Visibility == Visibility.Collapsed &&
+              ((FrameworkElement)shell.FindName("KeyboardMappingRow")).Visibility == Visibility.Visible,
+              "common settings expose client-wide key mappings without requiring a selected host");
         bool InGroup(string control, string group)
         {
             for (var node = (DependencyObject)shell.FindName(control); node != null; node = LogicalTreeHelper.GetParent(node))
                 if (ReferenceEquals(node, shell.FindName(group))) return true;
             return false;
         }
-        foreach (var control in new[] { "DesktopMouseCheckBox", "CaptureSystemKeysCombo", "DisplayModeCombo", "ResolutionCombo", "FpsCombo", "MuteOnFocusLossCheckBox" })
+        foreach (var control in new[] { "DesktopMouseCheckBox", "CaptureSystemKeysCombo", "DisplayModeCombo", "ResolutionCombo", "FpsCombo", "MuteOnFocusLossCheckBox", "HostDisplayCombo", "ShareClipboardCheckBox" })
             Check(InGroup(control, "CommonGroup"), control + " is on the common settings page");
-        foreach (var control in new[] { "CodecCombo", "GamepadDeadzoneCombo", "HostDisplayCombo" })
+        foreach (var control in new[] { "CodecCombo", "GamepadDeadzoneCombo", "DisplayScaleCombo" })
             Check(InGroup(control, "TuningGroup"), control + " is on the advanced device page");
         foreach (var route in new[] { "Access", "Startup", "Screen", "Network", "Service", "Access" }) {
             shell.OpenSection(route);
@@ -387,7 +417,16 @@ internal static class Program
                   ((RadioButton)shell.FindName(route + "Tab")).IsChecked == true &&
                   Application.Current.Windows.Count == windows, route + " presents the live settings inside the shell");
         }
-        Check(advanced.IsExpanded, "opening advanced settings through a shortcut reveals its navigation");
+        shell.OpenSection("Advanced");
+        Check(advanced.Visibility == Visibility.Visible && advancedTab.IsChecked == true &&
+              ((RadioButton)shell.FindName("ServiceTab")).IsChecked == true,
+              "advanced settings remember the last subsection after returning from access");
+        shell.OpenSection("Appearance");
+        Check(((FrameworkElement)shell.FindName("LanguageRow")).Visibility == Visibility.Visible &&
+              ReferenceEquals(((ContentControl)shell.FindName("LocalLanguageBody")).Content, local.GetSection("Language")),
+              "appearance presents the suite's existing local language control");
+        Check(advanced.Visibility == Visibility.Collapsed && appearanceTab.IsChecked == true,
+              "appearance opens directly without revealing advanced categories");
         foreach (var route in new[] { "Devices", "Input", "Picture", "Common", "Tuning", "Appearance", "Support" }) {
             string destination = route is "Picture" or "Input" ? "Common" : route;
             shell.OpenSection(route);

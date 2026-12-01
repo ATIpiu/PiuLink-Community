@@ -1317,21 +1317,27 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
     }
 
-    private void NavigationGroup_Changed(object sender, RoutedEventArgs e)
-    {
-        if (sender is Expander { Content: Panel items } group &&
-            items.Children.OfType<RadioButton>().FirstOrDefault(item => item.IsChecked == true) is { } selected)
-            SectionMarker.Track(group.IsExpanded ? selected : group);
-    }
+    private bool _selectingSettings;
+    private string _advancedSection = "Tuning";
 
     private void SettingsTab_Checked(object sender, RoutedEventArgs e)
     {
-        if (IsLoaded && sender is RadioButton button) SelectSettingsTab(button.Name[..^3]);
+        if (IsLoaded && !_selectingSettings && sender is RadioButton button) SelectSettingsTab(button.Name[..^3]);
     }
 
     private void SelectSettingsTab(string tab)
     {
+        _selectingSettings = true;
+        try { ShowSettingsTab(tab); }
+        finally { _selectingSettings = false; }
+    }
+
+    private void ShowSettingsTab(string tab)
+    {
         if (tab is "Picture" or "Input") tab = "Common";
+        if (tab == "Advanced") tab = _advancedSection;
+        bool advanced = tab is "Startup" or "Tuning" or "Screen" or "Network" or "Service";
+        if (advanced) _advancedSection = tab;
         ShowSection(SettingsPage);
         var localSection = tab is "Startup" or "Access" or "Screen" or "Network" or "Service";
         LocalSettingsBody.Visibility = localSection ? Visibility.Visible : Visibility.Collapsed;
@@ -1340,17 +1346,19 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         if (localSection && _localSettings != null) HomeReceiverBody.Content = null;
         if (localSection && _localSettings != null)
             LocalSettingsBody.Content = _localSettings.GetSection(tab);
-        if (tab is "Startup" or "Tuning" or "Screen" or "Network" or "Service" or "Appearance")
-            AdvancedCategory.IsExpanded = true;
+        AdvancedSections.Visibility = advanced ? Visibility.Visible : Visibility.Collapsed;
+        KeyboardMappingRow.Visibility = tab == "Common" ? Visibility.Visible : Visibility.Collapsed;
+        AdvancedTab.IsChecked = advanced;
         foreach (var item in new (RadioButton, FrameworkElement?)[] { (DevicesTab, DevicesPage), (AccessTab, null), (ScreenTab,null), (NetworkTab,null), (ServiceTab,null), (CommonTab, CommonGroup), (TuningTab, TuningGroup), (StartupTab, null), (SupportTab, SupportGroup), (AppearanceTab, AppearanceGroup) })
         {
             bool selected = item.Item1.Name == tab + "Tab";
             item.Item1.IsChecked = selected;
             if (item.Item2 != null) item.Item2.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
             if (selected) {
-                SectionHeading.Text = item.Item1.Content.ToString();
-                SectionMarker.Track(item.Item1);
-                SectionArt.Symbol = (PiuLink.Host.HostSymbol)item.Item1.Tag;
+                var destination = advanced ? AdvancedTab : item.Item1;
+                SectionHeading.Text = destination.Content.ToString();
+                SectionMarker.Track(destination);
+                SectionArt.Symbol = (PiuLink.Host.HostSymbol)destination.Tag;
                 SectionArt.Replay();
             }
         }

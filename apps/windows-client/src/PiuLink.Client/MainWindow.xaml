@@ -28,41 +28,6 @@
                                  Foreground="{DynamicResource MutedBrush}" Margin="0,4,0,0"/>
                     </StackPanel>
       </DataTemplate>
-      <Style x:Key="NavigationGroup" TargetType="Expander">
-        <EventSetter Event="Expanded" Handler="NavigationGroup_Changed"/>
-        <EventSetter Event="Collapsed" Handler="NavigationGroup_Changed"/>
-        <Setter Property="Template">
-          <Setter.Value>
-            <ControlTemplate TargetType="Expander">
-              <StackPanel>
-                <ToggleButton x:Name="GroupHeader" HorizontalContentAlignment="Stretch"
-                              IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}"
-                              Cursor="Hand" Content="{TemplateBinding Header}" AutomationProperties.Name="{Binding Header, RelativeSource={RelativeSource TemplatedParent}}">
-                  <ToggleButton.Template>
-                    <ControlTemplate TargetType="ToggleButton">
-                      <Border x:Name="GroupPlate" Padding="10,10" Background="Transparent" CornerRadius="6" BorderThickness="1" BorderBrush="Transparent">
-                        <DockPanel>
-                          <TextBlock x:Name="Arrow" DockPanel.Dock="Right" Text="&#xE76C;" FontFamily="Segoe MDL2 Assets" FontSize="10" VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}"/>
-                          <TextBlock Text="{TemplateBinding Content}" Foreground="{DynamicResource MutedBrush}" FontSize="12"/>
-                        </DockPanel>
-                      </Border>
-                      <ControlTemplate.Triggers>
-                        <Trigger Property="IsChecked" Value="True"><Setter TargetName="Arrow" Property="Text" Value="&#xE70D;"/></Trigger>
-                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="GroupPlate" Property="Background" Value="{DynamicResource RaisedPanelBrush}"/></Trigger>
-                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="GroupPlate" Property="BorderBrush" Value="{DynamicResource PrimaryBrush}"/></Trigger>
-                      </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                  </ToggleButton.Template>
-                </ToggleButton>
-                <ContentPresenter x:Name="Items" Visibility="Collapsed"/>
-              </StackPanel>
-              <ControlTemplate.Triggers>
-                <Trigger Property="IsExpanded" Value="True"><Setter TargetName="Items" Property="Visibility" Value="Visible"/></Trigger>
-              </ControlTemplate.Triggers>
-            </ControlTemplate>
-          </Setter.Value>
-        </Setter>
-      </Style>
       <Style x:Key="SegmentItem" TargetType="ListBoxItem">
         <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
         <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
@@ -143,17 +108,9 @@
           <RadioButton x:Name="AccessTab" Tag="{x:Static art:HostSymbol.Invitation}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="允许连接本机" Checked="SettingsTab_Checked"/>
           <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="10,14,10,10"/>
           <RadioButton x:Name="CommonTab" Tag="{x:Static art:HostSymbol.Device}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="常用设置" Checked="SettingsTab_Checked"/>
-          <Expander x:Name="AdvancedCategory" Header="高级设置" Style="{StaticResource NavigationGroup}">
-            <StackPanel>
-              <RadioButton x:Name="StartupTab" Tag="{x:Static art:HostSymbol.Configuration}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="启动与后台" Checked="SettingsTab_Checked"/>
-              <RadioButton x:Name="TuningTab" Tag="{x:Static art:HostSymbol.Displays}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="串流与手柄" Checked="SettingsTab_Checked"/>
-              <RadioButton x:Name="ScreenTab" Tag="{x:Static art:HostSymbol.VirtualDisplay}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="本机屏幕与虚拟屏" Checked="SettingsTab_Checked"/>
-              <RadioButton x:Name="NetworkTab" Tag="{x:Static art:HostSymbol.PrivateNetwork}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="网络与远程唤醒" Checked="SettingsTab_Checked"/>
-              <RadioButton x:Name="ServiceTab" Tag="{x:Static art:HostSymbol.Diagnostics}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="本机服务与诊断" Checked="SettingsTab_Checked"/>
-              <RadioButton x:Name="AppearanceTab" Tag="{x:Static art:HostSymbol.Configuration}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="外观与语言" Checked="SettingsTab_Checked"/>
-            </StackPanel>
-          </Expander>
+          <RadioButton x:Name="AdvancedTab" Tag="{x:Static art:HostSymbol.AdvancedSettings}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="高级设置" Checked="SettingsTab_Checked"/>
           <RadioButton x:Name="SupportTab" Tag="{x:Static art:HostSymbol.Download}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="帮助与更新" Checked="SettingsTab_Checked"/>
+          <RadioButton x:Name="AppearanceTab" Tag="{x:Static art:HostSymbol.Configuration}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="外观与语言" Checked="SettingsTab_Checked"/>
         </StackPanel><art:NavigationMarker x:Name="SectionMarker" Width="3" Height="16" CornerRadius="2" HorizontalAlignment="Left" VerticalAlignment="Top" Background="{DynamicResource WarmAccentBrush}" IsHitTestVisible="False"/></Grid></ScrollViewer>
 </DockPanel>
     </Border>
@@ -295,9 +252,19 @@
           <art:HostArtwork x:Name="SectionArt" DockPanel.Dock="Right" Illustrated="True" Symbol="Shield" Width="112" Height="53"/>
           <TextBlock x:Name="SectionHeading" FontSize="26" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
+<WrapPanel x:Name="AdvancedSections" Visibility="Collapsed" Margin="0,0,0,14">
+  <RadioButton x:Name="TuningTab" Tag="{x:Static art:HostSymbol.Displays}" GroupName="AdvancedDestination" Style="{StaticResource HostNavigation}" Content="串流与手柄" Checked="SettingsTab_Checked"/>
+  <RadioButton x:Name="StartupTab" Tag="{x:Static art:HostSymbol.Configuration}" GroupName="AdvancedDestination" Style="{StaticResource HostNavigation}" Content="启动与后台" Checked="SettingsTab_Checked"/>
+  <RadioButton x:Name="ScreenTab" Tag="{x:Static art:HostSymbol.VirtualDisplay}" GroupName="AdvancedDestination" Style="{StaticResource HostNavigation}" Content="本机屏幕与虚拟屏" Checked="SettingsTab_Checked"/>
+  <RadioButton x:Name="NetworkTab" Tag="{x:Static art:HostSymbol.PrivateNetwork}" GroupName="AdvancedDestination" Style="{StaticResource HostNavigation}" Content="网络与远程唤醒" Checked="SettingsTab_Checked"/>
+  <RadioButton x:Name="ServiceTab" Tag="{x:Static art:HostSymbol.Diagnostics}" GroupName="AdvancedDestination" Style="{StaticResource HostNavigation}" Content="本机服务与诊断" Checked="SettingsTab_Checked"/>
+</WrapPanel>
 <ContentControl x:Name="LocalSettingsBody" HorizontalContentAlignment="Stretch" Visibility="Collapsed"/>
 <ContentControl x:Name="SettingsAccessOptions" HorizontalContentAlignment="Stretch"/>
 <TextBlock x:Name="LocalSettingsHint" TextWrapping="Wrap" Visibility="Collapsed"/>
+<HeaderedContentControl x:Name="KeyboardMappingRow" Visibility="Collapsed" Style="{StaticResource PreferenceRow}" Header="键盘按键映射" Tag="为这台控制端设置按键对应关系，对所有远程电脑生效。保存后在下次连接时使用。">
+  <Button Content="编辑按键映射" MinHeight="32" Click="KeyboardMappings_Click"/>
+</HeaderedContentControl>
 <StackPanel x:Name="DeviceSettings">
   <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="当前设备" Tag="这里只改所选电脑的连接偏好。家里的电脑和办公室的电脑可以用不同设置。">
     <ComboBox x:Name="SettingsDevice" ItemsSource="{Binding Hosts}" DisplayMemberPath="Name" SelectedItem="{Binding SelectedItem, ElementName=HostsList, Mode=TwoWay}" MinHeight="32" Width="150" AutomationProperties.Name="当前设备"/>
@@ -319,10 +286,17 @@
           <ComboBoxItem Content="总是发送给对方" Tag="always"/>
         </ComboBox>
       </HeaderedContentControl>
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="共享文本剪贴板" Tag="允许在这台电脑与所选 Windows 电脑之间双向复制和粘贴文本。">
+        <CheckBox x:Name="ShareClipboardCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="共享文本剪贴板"/>
+      </HeaderedContentControl>
 <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Margin="0,9,0,0" Padding="0,8,0,0">
       <StackPanel>
         <TextBlock Text="画面" FontSize="16" FontWeight="SemiBold" Margin="0,8,12,3" VerticalAlignment="Top"/>
-        <StackPanel x:Name="VideoRows"><HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="清晰度" Tag="分辨率越高，小字越清楚，也更占网络。画面经常卡住时可以先调低一档。">
+        <StackPanel x:Name="VideoRows">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="远程屏幕" Tag="选择连接后要看的显示器，或使用独立的虚拟屏幕。">
+            <ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="远程屏幕" x:Name="HostDisplayCombo"/>
+          </HeaderedContentControl>
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="清晰度" Tag="分辨率越高，小字越清楚，也更占网络。画面经常卡住时可以先调低一档。">
             <Grid><ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="清晰度" x:Name="ResolutionCombo" SelectedIndex="0">
               <ComboBoxItem Content="省流量 · 720p" Tag="1280x720"/>
               <ComboBoxItem Content="清晰 · 1080p" Tag="1920x1080"/>
@@ -359,11 +333,8 @@
       </StackPanel></Border>
     </StackPanel>
     <StackPanel x:Name="TuningGroup">
-      <Expander x:Name="DisplayOptions" Background="Transparent" BorderBrush="Transparent" Header="显示器与桌面" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Displays}" Margin="0,12,0,0">
+      <Expander x:Name="DisplayOptions" Background="Transparent" BorderBrush="Transparent" Header="桌面缩放与窗口" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Displays}" Margin="0,12,0,0">
         <StackPanel Margin="15,3,15,9">
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="使用哪块屏幕" Tag="决定连上后看到哪个桌面。选虚拟屏可使用单独的远程工作区。">
-            <ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="使用哪块屏幕" x:Name="HostDisplayCombo"/>
-          </HeaderedContentControl>
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="文字与图标大小" Tag="调整对方 Windows 桌面的缩放。字太小时可以调大，可用档位取决于所选屏幕。">
             <ComboBox Width="150" MinHeight="32" VerticalAlignment="Center" AutomationProperties.Name="文字与图标大小" x:Name="DisplayScaleCombo" SelectedIndex="0">
               <ComboBoxItem Content="保持 Windows 当前设置" Tag="0"/>
@@ -438,13 +409,6 @@
           </HeaderedContentControl>
         </StackPanel>
       </Expander>
-      <TextBlock Text="自定义按键" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
-      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="键盘按键映射" Tag="设置本机按键对应的远端按键。保存后重新连接串流。">
-        <Button Content="管理映射" MinHeight="32" Click="KeyboardMappings_Click"/>
-      </HeaderedContentControl>
-      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="共享文本剪贴板" Tag="连接 Windows Host 后，在本机或远端复制的文本可以粘贴到另一端。">
-        <CheckBox x:Name="ShareClipboardCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="共享文本剪贴板"/>
-      </HeaderedContentControl>
       <TextBlock Text="手柄" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
       <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="允许多个手柄" Tag="多人同玩时，把多个手柄分别交给远端游戏识别。">
         <CheckBox x:Name="MultiControllerCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="允许多个手柄"/>
