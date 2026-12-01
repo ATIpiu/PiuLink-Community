@@ -202,3 +202,11 @@ SDL 窗口、渲染统计和关窗后空闲。两次断开后该配对都保留�
 锁定版 Sunshine 的显示应用重试另有 17 条 RustAnything 匹配场景，覆盖
 临时不可用后恢复、终止错误、申请替换和重试间隔。拟议中的串流绑定后
 取消条件另列差异。此审计还未接入 `.74` 生产会话。[重试复现](windows-display-apply-retry/README.md)
+
+## `.74` 之后的 HTTPS MAC
+
+Rust Host 使用 `GetAdaptersAddresses` 查找连接本地地址的网卡。已配对 HTTPS
+请求收到对应的物理地址，明文或回环请求收到零 MAC。有无 `uniqueid` 的原配对
+状态计算保持独立。底层查找在 Windows 与原版对照，共 8 项通过。沙盒的独立
+Host 候选通过明文和已配对 HTTPS 的回环请求检查，HTTPS 有无 `uniqueid` 均验证。
+该沙盒关闭了网卡，非回环 HTTPS 的非零返回仍待验收。[Windows SDK 对照](windows-adapter-mac/README.md)
