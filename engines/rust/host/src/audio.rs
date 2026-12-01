@@ -126,6 +126,18 @@ impl AudioPacer {
         self.next.saturating_duration_since(now)
     }
 
+    fn wait_until_due(&self, stop: &AtomicBool) -> bool {
+        while !stop.load(Ordering::Acquire) {
+            let delay = self.delay(Instant::now());
+            if delay.is_zero() {
+                return true;
+            }
+            // Unparking cancels packet pacing without changing the normal deadline.
+            thread::park_timeout(delay);
+        }
+        false
+    }
+
     fn advance(&mut self, now: Instant) {
         let next = self.next + self.period;
         self.next = if next < now {
@@ -177,11 +189,33 @@ mod timeout_tests {
         pacer.advance(start + Duration::from_millis(35));
         assert_eq!(pacer.delay(start + Duration::from_millis(35)), period);
     }
+
+    #[test]
+    fn stopping_worker_interrupts_a_pending_packet_deadline() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let (enter, entered) = std::sync::mpsc::channel();
+        let (complete, completed) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let pacer = AudioPacer::new(
+                Instant::now() + Duration::from_secs(5), Duration::from_millis(60),
+            );
+            enter.send(()).unwrap();
+            complete.send(pacer.wait_until_due(&stopped)).unwrap();
+        });
+        entered.recv().unwrap();
+        stop.store(true, Ordering::Release);
+        worker.thread().unpark();
+        let sent = completed.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+        assert!(!sent);
+    }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
+            h.thread().unpark();
             let _ = h.join();
         }
     }
@@ -325,11 +359,7 @@ fn transmit(
     let mut pacer = AudioPacer::new(Instant::now(), period);
 
     eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
-    while !stop.load(Ordering::Acquire) {
-        let delay = pacer.delay(Instant::now());
-        if !delay.is_zero() {
-            thread::sleep(delay);
-        }
+    while pacer.wait_until_due(stop) {
         pacer.advance(Instant::now());
         if !capture.read(&mut pcm, || output.restore_stream_output()) {
             continue;

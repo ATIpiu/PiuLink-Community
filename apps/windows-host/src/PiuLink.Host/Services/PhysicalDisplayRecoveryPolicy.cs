@@ -14,6 +14,10 @@ internal sealed class PhysicalDisplayRecoveryPolicy
     public static bool CanRestoreReleasedSession(string phase, bool? active, bool retained) =>
         phase == "Aborted" && active == false && !retained;
 
+    public static int GuardianPollMilliseconds(bool? active, string? phase, TimeSpan sinceRelease) =>
+        active == true && phase == "Aborted" && sinceRelease >= TimeSpan.Zero &&
+        sinceRelease < TimeSpan.FromSeconds(2) ? 150 : 2000;
+
     public static bool ShouldRestore(bool? active, bool engineAlive, bool hasJournal, bool preparing, bool expired,
         bool wasStreaming = false, TimeSpan? disconnectedFor = null) =>
         hasJournal && active != true && (!engineAlive ||

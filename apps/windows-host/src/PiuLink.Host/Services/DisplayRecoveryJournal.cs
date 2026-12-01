@@ -216,7 +216,24 @@ internal static class DisplayRecoveryJournal
     }
 
     private const string GuardianMutexName = @"Local\PiuLink.DisplayRecovery.Agent";
+    private const string GuardianWakeName = @"Local\PiuLink.DisplayRecovery.Wake";
     private static long _nextGuardianWake;
+
+    internal static void RequestGuardianCheck()
+    {
+        try {
+            if (!EventWaitHandle.TryOpenExisting(GuardianWakeName, out var wake)) return;
+            using (wake) wake.Set();
+        } catch (UnauthorizedAccessException) { /* The guardian still polls. */ }
+          catch (IOException) { /* The guardian still polls. */ }
+    }
+
+    private static EventWaitHandle? OpenGuardianWake()
+    {
+        try { return new EventWaitHandle(false, EventResetMode.AutoReset, GuardianWakeName); }
+        catch (UnauthorizedAccessException) { return null; }
+        catch (IOException) { return null; }
+    }
 
     internal static void WakeGuardianIfMissing()
     {
@@ -439,6 +456,7 @@ internal static class DisplayRecoveryJournal
             await Task.Delay(100);
         }
         using var ownedMutex = mutex!;
+        using var wake = OpenGuardianWake();
         using var api = SunshineApiClient.CreateForLoopback();
         DateTimeOffset? disconnectedSince = null;
         var wasStreaming = false;
@@ -446,6 +464,7 @@ internal static class DisplayRecoveryJournal
         int faultAttempts = 0;
         DateTimeOffset nextFaultRetry = DateTimeOffset.MinValue;
         while (Pending) {
+            var pollMilliseconds = 2000;
             try {
                 var entry = Read(); if (entry is null) break;
                 if (entry.RequestId != lastRequestId) {
@@ -477,6 +496,8 @@ internal static class DisplayRecoveryJournal
                     .Concat(Process.GetProcessesByName("piulink-stream-host")).ToArray();
                 var engineDead = active is null && processes.Length == 0;
                 foreach (var process in processes) process.Dispose();
+                pollMilliseconds = PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(
+                    active, entry.Phase, DateTimeOffset.UtcNow - entry.ExpiresAt);
                 if (active == true) {
                     wasStreaming = true;
                     disconnectedSince = null;
@@ -524,7 +545,8 @@ internal static class DisplayRecoveryJournal
                 Directory.CreateDirectory(DirectoryPath);
                 await File.AppendAllTextAsync(Path.Combine(DirectoryPath, "recovery.log"), $"{DateTimeOffset.UtcNow:O} {error.GetType().Name}: {error.Message}\n");
             }
-            await Task.Delay(2000);
+            if (wake is null) await Task.Delay(pollMilliseconds);
+            else await Task.Run(() => wake.WaitOne(pollMilliseconds));
         }
     }
 }

@@ -152,6 +152,7 @@ public partial class MainWindow : Window
                 // Journal is already marked Aborted; the recovery guardian finishes lease revocation once streams reach 0.
                 await _log.WriteAsync($"Display lease abort deferred until stream teardown finishes: {DescribeExceptionForLog(error)}");
             }
+            finally { DisplayRecoveryJournal.RequestGuardianCheck(); }
             return true;
         };
         _displayCompanion.OwnsActiveSession = async (owner, requestId, token) =>

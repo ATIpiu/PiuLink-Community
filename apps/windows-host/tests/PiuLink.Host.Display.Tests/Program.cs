@@ -343,6 +343,13 @@ Require(!PhysicalDisplayRecoveryPolicy.CanRestoreReleasedSession("Aborted", fals
 Require(new[] { "Streaming", "Ready", "Preparing", "AwaitingApplication", "Fault" }
         .All(phase => !PhysicalDisplayRecoveryPolicy.CanRestoreReleasedSession(phase, false, false)),
     "Quiet samples without an explicit release must keep the reconnect grace period");
+Require(PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(true, "Aborted", TimeSpan.Zero) == 150 &&
+        PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(true, "Aborted", TimeSpan.FromSeconds(2)) == 2000 &&
+        PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(true, "Aborted", TimeSpan.FromMilliseconds(-1)) == 2000 &&
+        PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(null, "Aborted", TimeSpan.Zero) == 2000 &&
+        PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(false, "Aborted", TimeSpan.Zero) == 2000 &&
+        PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(true, "Streaming", TimeSpan.Zero) == 2000,
+    "Only a newly released, still active stream needs fast teardown checks");
 internal static class DpiProbe
 {
     [DllImport("user32.dll")]
