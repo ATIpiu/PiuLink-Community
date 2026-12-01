@@ -362,6 +362,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Android 连接提醒移到系统通知栏",
+    tag: "android-0.3.335",
+    date: "2026-12-01",
+    changes: [
+      "连接进度和信任设备提示可以在系统通知栏查看。支持取消连接、关闭单项提醒和在设置里恢复。",
+      "优先检查电脑当前的地址，旧地址不可达时更快返回连接方式选择。",
+    ],
+  },
+  {
     title: "整合版支持更新较早的 Windows 预览版",
     tag: "windows-0.2.203",
     date: "2026-12-01",
