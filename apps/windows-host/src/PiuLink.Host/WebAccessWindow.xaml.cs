@@ -35,7 +35,7 @@ public partial class WebAccessWindow : Window
         using var process = new Process { StartInfo = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory,"piulink-web-host.exe")) {
             RedirectStandardInput=true, RedirectStandardOutput=true, UseShellExecute=false, CreateNoWindow=true,
             StandardInputEncoding=new System.Text.UTF8Encoding(false), StandardOutputEncoding=System.Text.Encoding.UTF8 } };
-        var message = "本次网页访问已结束。";
+        var message = "网页访问组件在生成链接前已退出，请重试。";
         try {
             var service = InvitePreferences.Service;
             process.Start();
@@ -43,12 +43,17 @@ public partial class WebAccessWindow : Window
             PresentationMode.IsEnabled = false;
             StartButton.Visibility=Visibility.Collapsed; StopButton.Visibility=Visibility.Visible;
             StateText.Text="正在登记网页访问…"; Detail.Text=new Uri(service).Authority;
-            await SendCommand(new {service, presentation = _presentation});
+            if (!await SendCommand(new {service, presentation = _presentation}))
+            {
+                lifetime.Token.ThrowIfCancellationRequested();
+                throw new IOException("无法向网页访问组件发送启动命令，请重试。");
+            }
             while (await process.StandardOutput.ReadLineAsync(lifetime.Token) is { } line) {
                 using var doc=JsonDocument.Parse(line);
                 var value=doc.RootElement.GetProperty("value").GetString() ?? "";
                 switch (doc.RootElement.GetProperty("type").GetString()) {
                     case "ready":
+                        message = "本次网页访问已结束。";
                         WebIcon.Symbol=HostSymbol.Invitation;
                         _link=value; CopyButton.Visibility=Visibility.Visible; StateText.Text="等待浏览器连接";
                         Detail.Text="将网页链接发给信任的人。对方请求连接后，这里会显示确认码。"; break;
@@ -88,7 +93,7 @@ public partial class WebAccessWindow : Window
                     case "error": message=value;break;
                 }
             }
-        } catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        } catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { message = "本次网页访问已结束。"; }
         catch (Exception ex) { if (!lifetime.IsCancellationRequested) message=ex.Message; }
         finally {
             Stop();
