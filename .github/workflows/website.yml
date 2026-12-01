@@ -29,6 +29,8 @@ jobs:
         working-directory: sites/downloads
       - run: npm run build -- --base="/${GITHUB_REPOSITORY#*/}/"
         working-directory: sites/downloads
+      - run: npm run check:seo
+        working-directory: sites/downloads
       - uses: actions/upload-pages-artifact@v5
         with:
           path: sites/downloads/dist

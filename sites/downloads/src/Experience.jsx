@@ -772,6 +772,15 @@ function Community() {
   );
 }
 
+function AboutProduct() {
+  return <section className="wrap product-about" aria-labelledby="about-title">
+    <h2 id="about-title">关于 PiuLink</h2>
+    <p>PiuLink 是基于 Sunshine、兼容 Moonlight 的跨平台远程桌面与游戏串流工具。用手机、平板、电视或另一台电脑连接自己的电脑，访问桌面和应用，并使用键鼠、触控或手柄。</p>
+    <p>Windows 整合版包含控制端和被控端，其他平台的功能、安装和测试范围见各平台下载说明。建议先在同一局域网完成配对；异地直连取决于网络，邀请功能属于实验功能，PiuLink 不提供音视频中转。</p>
+    <p><a href={base + "help/beginners.html"}>中文安装指南</a> · <a href={base + "help/beginners-en.html"}>English installation guide</a> · <a href={base + "help/about-en.html"}>About PiuLink in English</a></p>
+  </section>;
+}
+
 export function Experience() {
   const [selected, setSelected] = useState(initial);
   const page = useRef(null);
@@ -822,6 +831,7 @@ export function Experience() {
         <Hero selected={selected} setSystem={setSystem} playFilm={playFilm} />
         <Downloads selected={selected} setSystem={setSystem} />
         <ProductFilm player={player} />
+        <AboutProduct />
         <Changelog />
         <Community />
       </main>

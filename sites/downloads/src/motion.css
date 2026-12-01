@@ -543,6 +543,9 @@ h3 {
   font-weight: 550;
   line-height: 1.4;
 }
+.product-about { padding-block: 54px; border-top: 1px solid #302e30; }
+.product-about p { max-width: 70ch; color: #c8c1bc; line-height: 1.8; }
+.product-about a { color: var(--paper); text-decoration: underline; text-underline-offset: 3px; }
 .community {
   padding-block: 72px 60px;
   border-top: 1px solid #302e30;

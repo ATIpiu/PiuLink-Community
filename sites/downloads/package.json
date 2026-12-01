@@ -6,6 +6,7 @@
     "dev": "vite",
     "prebuild": "node tools/release-integrity.mjs",
     "build": "vite build",
+    "check:seo": "node tools/check-seo.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

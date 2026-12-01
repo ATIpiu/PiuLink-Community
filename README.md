@@ -2,9 +2,9 @@
 
 PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑，远程使用桌面和应用，也可以用手柄玩游戏。主机端基于 Sunshine，客户端兼容 Moonlight。分辨率、画面比例和帧率取决于显示器、编解码硬件和网络条件。
 
-[![播放 PiuLink 产品短片《让你的电脑，随时回到身边》，时长 1 分 03 秒](sites/downloads/static/media/film-banner.jpg)](https://atipiu.github.io/PiuLink-Community/#film)
+[![播放 PiuLink 产品短片《让你的电脑，随时回到身边》，时长 1 分 03 秒](sites/downloads/static/media/film-banner.jpg)](https://blog.atipiu.org/piulink/#film)
 
-[观看短片（1:03）](https://atipiu.github.io/PiuLink-Community/#film) · [前往官网下载](https://atipiu.github.io/PiuLink-Community/#downloads)
+[观看短片（1:03）](https://blog.atipiu.org/piulink/#film) · [前往官网下载](https://blog.atipiu.org/piulink/#downloads)
 
 ## Windows 开发分支
 
@@ -18,12 +18,12 @@ Windows 整合版在 `main` 上使用基于 Sunshine 的串流引擎，并保留
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版，小包或完整 EXE](https://atipiu.github.io/PiuLink-Community/?platform=windows#downloads) | [0.2.194](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.194) |
-| Android | [通用或 ARM64 APK](https://atipiu.github.io/PiuLink-Community/?platform=android#downloads) | [0.3.309](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.309) |
-| iPhone / iPad | [ARM64 未签名 IPA](https://atipiu.github.io/PiuLink-Community/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
-| 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://atipiu.github.io/PiuLink-Community/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
-| macOS | [Apple Silicon 或 Intel ZIP](https://atipiu.github.io/PiuLink-Community/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
-| Linux | [整合版、独立客户端和被控端](https://atipiu.github.io/PiuLink-Community/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
+| Windows x64 | [整合版，小包或完整 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.194](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.194) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.309](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.309) |
+| iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
+| 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
+| macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
+| Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。
