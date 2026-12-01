@@ -2829,7 +2829,7 @@ public partial class MainWindow : Window
                     state.Displays.ToArray(), cancellationToken);
             if (switching && pending != null && (before.Layout != pending.Desktop.Layout ||
                 !pending.Desktop.Scales.All(scale => before.Scales.TryGetValue(scale.Key, out var value) && value == scale.Value))) {
-                if (!DisplayTopologyService.RestorePhysicalDesktop(pending.Desktop))
+                if (!DisplayTopologyService.RestoreDesktop(pending.Desktop, forceRedrive: pending.Exclusive))
                     throw new InvalidOperationException("Windows could not restore the physical layout for switching displays.");
                 preparation = await _sunshineApi.GetDisplayPreparationAsync(credential.Username, credential.Secret, cancellationToken);
                 if (preparation.ActiveStreams != 0 || preparation.CurrentApplicationId != 0) throw new DisplayRecoveryInProgressException();

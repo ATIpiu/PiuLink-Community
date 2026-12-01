@@ -2,6 +2,8 @@ using System.Runtime.InteropServices;
 using PiuLink.Host.Services;
 using static PiuLink.Host.Services.DisplayTopologyService;
 
+IdempotentDisplayRestoreTests.Run();
+if (args.SequenceEqual(["--restore-idempotence"])) return;
 
 static void Require(bool condition, string message)
 {

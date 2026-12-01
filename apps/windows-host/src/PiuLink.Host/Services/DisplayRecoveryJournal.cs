@@ -353,7 +353,7 @@ internal static class DisplayRecoveryJournal
                 entry = RestoreMicrophone(entry);
                 if (!desktopRecovered) {
                     Save(entry with { Phase = "Restoring" });
-                    topologyRestored = DisplayTopologyService.RestorePhysicalDesktop(entry.Desktop);
+                    topologyRestored = DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.Exclusive);
                     if (!topologyRestored) throw new IOException("Windows did not verify the recovered desktop.");
                     desktopRecovered = true;
                 }
@@ -429,7 +429,7 @@ internal static class DisplayRecoveryJournal
         foreach (var path in archives) {
             var entry = JsonSerializer.Deserialize<Entry>(File.ReadAllText(path), Json) ?? throw new IOException("保存的桌面布局无法读取。");
             if (!DisplayTopologyService.AllSnapshotTargetsConnected(entry.Desktop)) continue;
-            if (!DisplayTopologyService.RestorePhysicalDesktop(entry.Desktop) || !DisplayTopologyService.AllSnapshotTargetsActive(entry.Desktop))
+            if (!DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.Exclusive) || !DisplayTopologyService.AllSnapshotTargetsActive(entry.Desktop))
                 throw new IOException("Windows 尚未恢复全部显示器的原始位置。已保留布局，可重试。");
             File.Move(path, Path.Combine(DirectoryPath, "recovered-" + Path.GetFileName(path)), true);
             return "已恢复保存的显示器位置和缩放。";

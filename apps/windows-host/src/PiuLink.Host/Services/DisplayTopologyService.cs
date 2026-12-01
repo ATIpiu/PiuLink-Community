@@ -91,8 +91,11 @@ internal static partial class DisplayTopologyService
         return CaptureSnapshot(paths, modes) with { PersistIdleLayout = true };
     }
 
-    public static bool RestorePhysicalDesktop(Snapshot snapshot)
+    public static bool RestorePhysicalDesktop(Snapshot snapshot) => RestoreDesktop(snapshot, forceRedrive: false);
+
+    internal static bool RestoreDesktop(Snapshot snapshot, bool forceRedrive)
     {
+        if (CanSkipRestore(snapshot, forceRedrive, CaptureDesktop)) return true;
         var (available, _) = ReadTopology(AllPaths); // QDC_ALL_PATHS includes connected but disabled monitors.
         var names = available.Where(path => path.Target.Available != 0)
             .Select(path => GetTargetName(path).DevicePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -214,6 +217,48 @@ internal static partial class DisplayTopologyService
         // A missing monitor must not prevent restoring the still-connected output.
         return actual.Paths.Length > 0 && actual.Paths.All(path => snapshot.TargetNames.Contains(
             GetTargetName(path).DevicePath, StringComparer.OrdinalIgnoreCase));
+    }
+
+    internal static bool CanSkipRestore(Snapshot saved, bool forceRedrive, Func<Snapshot> readCurrent)
+    {
+        if (forceRedrive || saved.PersistIdleLayout || string.IsNullOrEmpty(saved.Layout)) return false;
+        Snapshot current;
+        try { current = readCurrent(); }
+        catch (Win32Exception) { return false; } // A read can race a hotplug.
+        catch (InvalidOperationException) { return false; } // Incomplete active device identity.
+        if (saved.Layout != current.Layout ||
+            saved.Paths.Length == 0 || saved.Paths.Length != current.Paths.Length ||
+            saved.TargetNames.Length != saved.Paths.Length || current.TargetNames.Length != current.Paths.Length ||
+            saved.Scales.Count != current.Scales.Count ||
+            saved.Scales.Any(scale => !current.Scales.TryGetValue(scale.Key, out var value) || scale.Value != value))
+            return false;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < saved.Paths.Length; i++) {
+            var name = saved.TargetNames[i];
+            if (string.IsNullOrWhiteSpace(name) || !seen.Add(name)) return false;
+            var j = Array.FindIndex(current.TargetNames, target => string.Equals(target, name, StringComparison.OrdinalIgnoreCase));
+            if (j < 0) return false;
+            var left = saved.Paths[i];
+            var right = current.Paths[j];
+            // CCD indices point into the mode table returned by that query. Match the
+            // actual mode contents, preserving clone routes, color format and signal timings.
+            if (!SameMode(left.Source.ModeIndex, right.Source.ModeIndex, 1) ||
+                !SameMode(left.Target.ModeIndex, right.Target.ModeIndex, 2)) return false;
+            left.Source.ModeIndex = right.Source.ModeIndex;
+            left.Target.ModeIndex = right.Target.ModeIndex;
+            if (!left.Equals(right)) return false;
+        }
+        return true;
+
+        bool SameMode(uint before, uint now, uint type)
+        {
+            if (type == 2 && before == InvalidModeIndex && now == InvalidModeIndex) return true;
+            if (before >= saved.Modes.Length || now >= current.Modes.Length) return false;
+            var a = saved.Modes[before];
+            var b = current.Modes[now];
+            return a.Type == type && a.Equals(b);
+        }
     }
 
     private static bool LayoutMatches(DisplayPath[] actualPaths, Mode[] actualModes, Snapshot snapshot)
