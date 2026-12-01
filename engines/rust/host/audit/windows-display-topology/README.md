@@ -105,6 +105,29 @@ endpoint kept its recovery record, and checked that a stale generation could
 no longer act. The paired Sandbox has one display output. Actual HDMI audio
 disappearance and return after a monitor switch still require a physical test.
 
+## Paired stream termination timings
+
+On 2026-12-01 the current Rust Host and the installed Windows Qt viewer in
+Windows Sandbox streamed 720p H.264 with WGC capture and D3D11 hardware
+decoding. The test verified a visible player, positive presentation FPS, and
+the exact paired Host reporting a busy session before starting the timer.
+The asynchronous status probe polled at 25 ms intervals and required the same
+Host identity, `SUNSHINE_SERVER_FREE`, and `currentgame=0`.
+
+| Action | Valid trials | Viewer window gone | Host idle | Viewer process exited |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary player window close | 3 | 84–90 ms | 270–303 ms | 408–458 ms |
+| Authenticated Qt `quit` | 3 | 1684–1981 ms | 1715–1982 ms | 2060–2416 ms |
+
+The separate Qt command process returned success in 5053–5109 ms. Registry
+profile runs that never presented a frame could not produce timing samples.
+All four repeat runs used fresh portable paired profiles and completed. A
+separate HEVC Main10 run took 1113 ms from player window close to viewer exit,
+Host idle and restoration of the original Windows SDR setting. The guest
+stream capture remained SDR for that run. These trials time the streaming
+engine and viewer. The WPF shell's final confirmation and physical LAN
+latency remain unmeasured for this candidate.
+
 Run on Windows with MSVC, the Windows SDK, Python, MSVC-target Rust and RustAnything
 5.0.2. The output directory receives the C++ recording and `replay.json`.
 
