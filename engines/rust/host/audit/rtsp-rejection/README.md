@@ -57,3 +57,22 @@ lease and then opened a TCP connection without sending a complete encrypted RTSP
 Host returned to idle after 2,585 ms. The same pairing immediately opened a complete encrypted
 HEVC 720p60 session. It rendered at 60.0 FPS, decoded both stereo markers and returned to idle
 after disconnect.
+
+## RTSP SETUP target compatibility
+
+The standalone Windows Host and the modified Sunshine wire adapter share the channel
+selector. The pinned Sunshine handler reads the channel after the first equals sign up
+to the first slash following it. The old standalone Host required the literal
+`streamid=` prefix and returned 404 for a supported channel under another prefix.
+
+`verify-setup.py` extracts the original selector from `src/rtsp.cpp`. RustAnything
+recorded and matched all 42 combinations of prefix, channel and suffix. The Rust
+selector also rejects three targets without an equals sign. Those three run only
+against Rust because the pinned C++ code advances an end iterator for those inputs.
+Run the script with `--source`, `--cxx`, `--rustc`, `--rust-anything` and `--output`.
+
+The encrypted loopback test
+`negotiated_rtsp_session_reports_capabilities_and_recovers_from_a_rejected_offer`
+sent four invalid SETUP targets, then both ordinary and URI-form targets for audio,
+video and control. It checked each assigned port, session and ping or connect identifier
+before ANNOUNCE and PLAY succeeded in the same session.

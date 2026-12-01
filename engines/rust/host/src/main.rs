@@ -85,6 +85,8 @@ mod pairing;
 mod recovery;
 #[path = "../../integration/wire/rtsp_record.rs"]
 mod rtsp_record;
+#[path = "../../integration/wire/rtsp_setup_target.rs"]
+mod rtsp_setup_target;
 mod session;
 mod session_timeout;
 mod teardown_watchdog;

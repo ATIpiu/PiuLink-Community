@@ -3,6 +3,10 @@ use std::{
     ptr, slice,
 };
 
+#[path = "rtsp_setup_target.rs"]
+mod rtsp_setup_target;
+use rtsp_setup_target::SetupChannel;
+
 const OPTIONS: u8 = 0;
 const DESCRIBE: u8 = 1;
 const AUDIO: u8 = 2;
@@ -63,15 +67,11 @@ pub unsafe extern "C" fn pl_setup_kind(target: *const c_char) -> u8 {
     if target.is_null() {
         return 0;
     }
-    let s = CStr::from_ptr(target).to_bytes();
-    let Some(i) = s.iter().position(|b| *b == b'=') else {
-        return 0;
-    };
-    match s[i + 1..].split(|b| *b == b'/').next() {
-        Some(b"audio") => AUDIO,
-        Some(b"video") => VIDEO,
-        Some(b"control") => CONTROL,
-        _ => 0,
+    match SetupChannel::from_target(CStr::from_ptr(target).to_bytes()) {
+        Some(SetupChannel::Audio) => AUDIO,
+        Some(SetupChannel::Video) => VIDEO,
+        Some(SetupChannel::Control) => CONTROL,
+        None => 0,
     }
 }
 #[no_mangle]

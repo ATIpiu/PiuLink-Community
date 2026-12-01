@@ -919,21 +919,16 @@ impl Transport {
                     200
                 }
                 "SETUP" if described => {
-                    let kind = target
-                        .strip_prefix("streamid=")
-                        .unwrap_or("")
-                        .split('/')
-                        .next()
-                        .unwrap_or("");
-                    let stream = match kind {
-                        "audio" => Some((1, self.audio.socket().local_addr()?.port(), format!("X-SS-Ping-Payload: {}", self.ping))),
-                        "video" => Some((2, self.video.socket().local_addr()?.port(), format!("X-SS-Ping-Payload: {}", self.ping))),
-                        "control" => Some((
+                    use crate::rtsp_setup_target::SetupChannel;
+                    let stream = match SetupChannel::from_target(target.as_bytes()) {
+                        Some(SetupChannel::Audio) => Some((1, self.audio.socket().local_addr()?.port(), format!("X-SS-Ping-Payload: {}", self.ping))),
+                        Some(SetupChannel::Video) => Some((2, self.video.socket().local_addr()?.port(), format!("X-SS-Ping-Payload: {}", self.ping))),
+                        Some(SetupChannel::Control) => Some((
                             4,
                             self.control.local_addr().port(),
                             format!("X-SS-Connect-Data: {}", self.connect),
                         )),
-                        _ => None,
+                        None => None,
                     };
                     if let Some((bit, port, hdr)) = stream {
                         setup |= bit;
@@ -1757,8 +1752,9 @@ mod tests {
                     &error[rtsp_record::HEADER..],
                     b"RTSP/1.0 400 BAD REQUEST\r\n\r\n"
                 );
-                let request = |seq, method: &str, target: &str, body: &str, code: &str| {
-                    let seq = seq + 1;
+                let mut seq = 1u32;
+                let mut request = |method: &str, target: &str, body: &str, code: &str| {
+                    seq += 1;
                     let response = exchange_request(loopback(), port, &key, seq, method, target, body)
                         .expect("authenticated RTSP response");
                     let (headers, payload) = response.split_once("\r\n\r\n").unwrap();
@@ -1772,8 +1768,8 @@ mod tests {
                     assert!(headers.lines().any(|line| line == format!("CSeq: {seq}")));
                     response
                 };
-                request(1, "SETUP", "streamid=video", "", "455");
-                let description = request(2, "DESCRIBE", "/", "", "200");
+                request("SETUP", "streamid=video", "", "455");
+                let description = request("DESCRIBE", "/", "", "200");
                 for field in [
                     "a=x-ss-general.featureFlags:",
                     "a=x-ss-general.encryptionSupported:7",
@@ -1785,38 +1781,40 @@ mod tests {
                 ] {
                     assert!(description.contains(field), "missing DESCRIBE field {field}");
                 }
-                for (i, (channel, udp_port)) in ports.into_iter().enumerate() {
-                    let reply = request(
-                        3 + i as u32,
-                        "SETUP",
-                        &format!("streamid={channel}"),
-                        "",
-                        "200",
-                    );
-                    assert!(reply.contains(&format!("\r\nSession: {session};timeout = 90\r\n")));
-                    assert!(reply.contains(&format!("\r\nTransport: server_port={udp_port}\r\n")));
-                    if channel == "control" {
-                        assert!(reply.contains(&format!("\r\nX-SS-Connect-Data: {connect}\r\n")));
-                    } else {
-                        assert!(reply.contains(&format!("\r\nX-SS-Ping-Payload: {ping}\r\n")));
+                for target in ["streamid", "streamid=", "streamid=microphone", "streamid=VIDEO"] {
+                    request("SETUP", target, "", "404");
+                }
+                for (channel, udp_port) in ports {
+                    for target in [
+                        format!("streamid={channel}"),
+                        format!("rtsp://localhost/session/track={channel}/0/0"),
+                    ] {
+                        let reply = request("SETUP", &target, "", "200");
+                        assert!(reply.contains(&format!("\r\nSession: {session};timeout = 90\r\n")));
+                        assert!(reply.contains(&format!("\r\nTransport: server_port={udp_port}\r\n")));
+                        if channel == "control" {
+                            assert!(reply.contains(&format!("\r\nX-SS-Connect-Data: {connect}\r\n")));
+                        } else {
+                            assert!(reply.contains(&format!("\r\nX-SS-Ping-Payload: {ping}\r\n")));
+                        }
                     }
                 }
                 let sdp = crate::media::TEST_STEREO_SDP;
-                request(6, "ANNOUNCE", "/", sdp, "200");
+                request("ANNOUNCE", "/", sdp, "200");
                 let malformed = sdp.replace("a=x-nv-video[0].clientViewportWd:1280\r\n", "");
-                let bad_request = request(7, "ANNOUNCE", "/", &malformed, "400");
+                let bad_request = request("ANNOUNCE", "/", &malformed, "400");
                 assert!(bad_request.starts_with("RTSP/1.0 400 BAD REQUEST\r\n"));
                 let insufficient_encryption = sdp.replace("encryptionEnabled:7", "encryptionEnabled:2");
-                let forbidden = request(8, "ANNOUNCE", "/", &insufficient_encryption, "403");
+                let forbidden = request("ANNOUNCE", "/", &insufficient_encryption, "403");
                 assert!(forbidden.starts_with("RTSP/1.0 403 Forbidden\r\n"));
-                request(9, "PLAY", "/", "", "455");
+                request("PLAY", "/", "", "455");
                 let duration = |ms: u32| sdp.replace("packetDuration:5", &format!("packetDuration:{ms}"));
-                request(10, "ANNOUNCE", "/", &duration(20), "200");
-                request(11, "ANNOUNCE", "/", &duration(30), "461");
-                request(12, "PLAY", "/", "", "455");
-                request(13, "ANNOUNCE", "/", &duration(40), "200");
-                request(14, "ANNOUNCE", "/", &duration(60), "200");
-                let play = request(15, "PLAY", "/", "", "200");
+                request("ANNOUNCE", "/", &duration(20), "200");
+                request("ANNOUNCE", "/", &duration(30), "461");
+                request("PLAY", "/", "", "455");
+                request("ANNOUNCE", "/", &duration(40), "200");
+                request("ANNOUNCE", "/", &duration(60), "200");
+                let play = request("PLAY", "/", "", "200");
                 assert!(play.starts_with("RTSP/1.0 200 OK\r\n"));
             });
             stop.request();
