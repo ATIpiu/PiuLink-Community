@@ -83,6 +83,7 @@
   </Target>
   <ItemGroup Condition="'$(PiuLinkRustEngineDirectory)' != ''">
     <Content Include="$(PiuLinkRustEngineDirectory)/piulink-stream-host.exe;$(PiuLinkRustEngineDirectory)/piulink-stream-service.exe;$(PiuLinkRustEngineDirectory)/piulink-device-access.required" Link="engine/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(PiuLinkRustEngineDirectory)/*.dll" Link="engine/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(PiuLinkRustEngineDirectory)/codecs/*.dll;$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe;$(PiuLinkRustEngineDirectory)/codecs/piulink-dxgi-sdr.exe" Link="engine/codecs/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup Condition="'$(PiuLinkEngineDirectory)' == '' And '$(PiuLinkRustEngineDirectory)' == ''">
