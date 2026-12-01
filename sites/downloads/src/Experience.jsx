@@ -366,6 +366,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 设置入口重新整理",
+    tag: "windows-0.2.227",
+    date: "2026-12-01",
+    changes: ["常用设置可以选择远程屏幕、编辑按键映射和开关共享文本剪贴板。外观与语言移到侧栏底部，高级设置会记住上次打开的分类。"],
+  },
+  {
     title: "Windows 被控端切换到 Rust 串流引擎",
     tag: "windows-0.2.226",
     date: "2026-12-01",
