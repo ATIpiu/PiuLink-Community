@@ -10,6 +10,7 @@
 #include <string>
 #include <BootstrapperApplicationTypes.h>
 #include <BAFunctions.h>
+#include "UpgradePlan.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -25,6 +26,7 @@ struct Role {
 Role roles[] = {{L"Host", L"PiuLink.Host.exe", L"--silent"}, {L"Client", L"PiuLink.Client.exe", L""}};
 ComPtr<IBootstrapperEngine> engine;
 bool removingHost = false;
+UpgradePlan upgradePlan;
 
 void RemoveOwnedStartup() {
     HKEY key;
@@ -145,8 +147,27 @@ void Log(const Role& role, const wchar_t* action, unsigned long value) {
     engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, message);
 }
 
-HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID, LPVOID) {
-    if (message == BA_FUNCTIONS_MESSAGE_ONEXECUTEPACKAGEBEGIN) {
+HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID results, LPVOID) {
+    if (message == BA_FUNCTIONS_MESSAGE_ONPLANBEGIN) {
+        upgradePlan.Begin();
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONPLANRELATEDBUNDLETYPE) {
+        const auto& bundle = *static_cast<const BA_ONPLANRELATEDBUNDLETYPE_ARGS*>(args);
+        auto& result = *static_cast<BA_ONPLANRELATEDBUNDLETYPE_RESULTS*>(results);
+        try { upgradePlan.RelatedType(bundle.wzBundleCode, result.requestedType); }
+        catch (const std::bad_alloc&) { result.fCancel = TRUE; }
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONPLANRELATEDBUNDLE) {
+        const auto& bundle = *static_cast<const BA_ONPLANRELATEDBUNDLE_ARGS*>(args);
+        const auto& result = *static_cast<const BA_ONPLANRELATEDBUNDLE_RESULTS*>(results);
+        upgradePlan.RelatedRequest(bundle.wzBundleCode, result.requestedState);
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONPLANPACKAGEBEGIN) {
+        const auto& package = *static_cast<const BA_ONPLANPACKAGEBEGIN_ARGS*>(args);
+        if (upgradePlan.WouldRemoveNewerComponent(package)) {
+            static_cast<BA_ONPLANPACKAGEBEGIN_RESULTS*>(results)->fCancel = TRUE;
+            wchar_t reason[256];
+            swprintf_s(reason, L"PiuLink suite upgrade stopped before applying changes: installed %s is newer than the bundled MSI and the previous suite is scheduled for removal. Use a suite with an equal or newer %s.", package.wzPackageId, package.wzPackageId);
+            engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR, reason);
+        }
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONEXECUTEPACKAGEBEGIN) {
         const auto& pkg = *static_cast<const BA_ONEXECUTEPACKAGEBEGIN_ARGS*>(args);
         if (pkg.fExecute && !wcscmp(pkg.wzPackageId, L"Host"))
             removingHost = pkg.action == BOOTSTRAPPER_ACTION_STATE_UNINSTALL;

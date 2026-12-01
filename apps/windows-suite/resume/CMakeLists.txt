@@ -8,3 +8,8 @@ target_include_directories(PiuLinkSuiteResume PRIVATE
     "${WIX_PACKAGES}/wixtoolset.bootstrapperapplicationapi/6.0.0/build/native/include"
     "${WIX_PACKAGES}/wixtoolset.wixstandardbootstrapperapplicationfunctionapi/6.0.0/lib/native/include")
 target_link_libraries(PiuLinkSuiteResume PRIVATE shell32 ole32 oleaut32 uuid comsuppw)
+
+add_executable(TestUpgradePlan EXCLUDE_FROM_ALL TestUpgradePlan.cpp)
+target_compile_features(TestUpgradePlan PRIVATE cxx_std_17)
+target_include_directories(TestUpgradePlan PRIVATE
+    "${WIX_PACKAGES}/wixtoolset.bootstrapperapplicationapi/6.0.0/build/native/include")
