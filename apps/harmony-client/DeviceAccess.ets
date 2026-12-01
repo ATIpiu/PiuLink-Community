@@ -130,6 +130,7 @@ async function firstContact(host: string): Promise<string> {
 }
 
 const alias = 'PiuLinkDeviceAccessV1';
+const HUKS_ITEM_NOT_EXIST = 12000011;
 async function signProof(hostKey: string, nonce: string, streamPin: string): Promise<Proof> {
   const props: huks.HuksParam[] = [
     { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_ECC },
@@ -141,8 +142,9 @@ async function signProof(hostKey: string, nonce: string, streamPin: string): Pro
   try {
     keyExists = await huks.isKeyItemExist(alias, { properties: [] });
   } catch (error) {
-    if ((error as BusinessError).code !== huks.HuksErrorCode.HUKS_ERR_CODE_ITEM_NOT_EXIST) {
-      throw error as BusinessError;
+    const keyError = error as BusinessError;
+    if (keyError.code !== HUKS_ITEM_NOT_EXIST) {
+      throw new Error(`检查设备密钥失败 (${keyError.code}): ${keyError.message}`);
     }
   }
   if (!keyExists) await huks.generateKeyItem(alias, { properties: props });
