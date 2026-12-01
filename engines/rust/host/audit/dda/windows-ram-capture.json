@@ -80,5 +80,44 @@
         }
       ]
     }
-  ]
+  ],
+  "automaticCapture": {
+    "receipt": "capture-default-57549.json",
+    "settingsOmitted": [
+      "capture",
+      "encoder",
+      "output_name"
+    ],
+    "status": "Passed",
+    "workerSha256": "8E4CB2A21B4531DEA0D25586397D8A498F27BA71902EFE87326560DD15BDB090",
+    "firstAndReconnectMethods": [
+      [
+        "wgc"
+      ],
+      [
+        "wgc"
+      ]
+    ],
+    "viewerPixelMatches": [
+      321,
+      321,
+      305
+    ],
+    "msToFirstAndReconnectedMarker": [
+      3837,
+      3726
+    ],
+    "closeMs": [
+      {
+        "SdlWindowGoneMs": 76.1,
+        "ClientExitedMs": 582.5,
+        "HostIdleMs": 449.6
+      },
+      {
+        "SdlWindowGoneMs": 128.3,
+        "ClientExitedMs": 705.9,
+        "HostIdleMs": 547.9
+      }
+    ]
+  }
 }
