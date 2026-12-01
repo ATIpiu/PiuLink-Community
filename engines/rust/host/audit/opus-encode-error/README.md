@@ -20,8 +20,7 @@ The Rust worker reported the SDK's error description and was joined once.
 The C++ reference stops a queue shared by the broadcast thread. The Rust Host
 stops the failed session's audio worker. The media loop reports its error
 and continues with the other media workers. The replay checks the affected
-audio stream. Continuity for a second paired viewer during an injected fault
-remains open. The fault injection used a separate test binary.
+audio stream. The dual-session test below covers the other viewer.
 
 ```powershell
 python verify.py --reference SUNSHINE_GIT --ffmpeg PATH_TO_FFMPEG_BESIDE_OPUS_DLL --cxx G++.EXE --cargo CARGO.EXE --rustc RUSTC.EXE --rust-anything RUST-ANYTHING.EXE --output SCRATCH
@@ -46,3 +45,37 @@ process exited at 506 ms. The QA workspace contains
 its guest report and decoded PCM. The normal Windows Qt offer selects 5
 or 10 ms. Coverage for 20, 40 and 60 ms currently comes from codec and
 sender tests. Paired live playback at those durations remains open.
+
+## Two paired viewers during an encoder failure
+
+Windows Sandbox ran two installed Qt processes using distinct, previously
+paired certificates and a single diagnostic Host built from `8f366db`.
+Both clients used stereo H.264 desktop sessions over loopback. Their normal
+video bitrate settings negotiated 5 ms and 10 ms Opus respectively. Both
+received the initial 311 Hz left and 677 Hz right markers in eight 100 ms
+windows per channel. The diagnostic patch shortened exactly one frame offered
+to the real Opus encoder on the 5 ms sender after 1,857 successful packets.
+The library returned `OPUS_BAD_ARG` and the Host logged the worker's exit.
+
+The next stereo marker started after the SDK error. The affected receiver
+had zero windows containing its 419 Hz left or 529 Hz right tone. The other
+receiver decoded eight windows of each. Two subsequent source color changes
+produced 363 and 409 matching sample points inside that receiver's window.
+Its reported rate was 29.97 FPS, its telemetry sequence advanced from 3 to
+6, and the Host's RTSP PLAY count stayed at two.
+
+Closing the affected viewer left the survivor connected. The survivor's
+process exited in 483.4 ms after its window close request. The first Host
+idle check, made after process exit, observed idle at 501.7 ms. Reconnecting
+the affected client with the same certificate produced seven left and eight
+right windows of a fresh 733 Hz and 977 Hz marker. Both pairings persisted
+and the Host returned to idle. This run covers two receiver processes on one
+Windows Sandbox desktop with SDL disk output. The diagnostic build ran from
+a separate directory and used the installed codec DLLs.
+
+The recorded counts are in `dual-session-sandbox.json`. The exact diagnostic
+source change is in `dual-session-sandbox.patch`. The local QA workspace keeps
+the guest script under `work/windows-sandbox-qa/0.2.185.68/input/dual-opus-fault`
+and `dual-opus-01.json` with the three raw captures in its results folder.
+To independently check the channel markers, run
+`python verify_dual_capture.py PATH/TO/dual-opus-01.json`.
