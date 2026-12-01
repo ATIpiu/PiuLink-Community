@@ -1,6 +1,6 @@
 #include <windows.h>
-#include <filesystem>
 #include <fstream>
+#include <string>
 #include <string_view>
 
 static bool ignore_close;
