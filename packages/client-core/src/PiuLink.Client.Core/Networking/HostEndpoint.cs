@@ -3,6 +3,8 @@ using System.Net.Sockets;
 
 namespace PiuLink.Client.Core.Networking;
 
+public enum InviteConnectionStage { ExistingTunnel, PublishedAddresses, HostIdentity, RegisterPunch, NegotiateTunnel, VerifyTunnel }
+
 public sealed record HostEndpoint(string Host, int Port)
 {
     public const int DefaultSunshineHttpPort = 47989;
@@ -10,15 +12,18 @@ public sealed record HostEndpoint(string Host, int Port)
         link != null && PiuLink.Rendezvous.HostInvite.Parse(link) is { } invite
             ? DirectInviteClient.DisconnectAsync(invite) : Task.CompletedTask;
 
-    public static async Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default, bool useP2p = false)
+    public static async Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default, bool useP2p = false,
+        IProgress<InviteConnectionStage>? progress = null)
     {
         var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
         if (invite == null) return Parse(input);
+        progress?.Report(InviteConnectionStage.ExistingTunnel);
         var active = await DirectInviteClient.ActiveAddressAsync(invite, token).ConfigureAwait(false);
         if (active != null) return Parse(active);
         Func<CancellationToken,Task<string>>? punch = OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() ?
-            ct => DirectInviteClient.ConnectAsync(invite, ct) : null;
+            ct => DirectInviteClient.ConnectAsync(invite, ct, progress) : null;
         if (useP2p && punch != null) return Parse(await punch(token).ConfigureAwait(false));
+        progress?.Report(InviteConnectionStage.PublishedAddresses);
         return Parse(await invite.ResolveAsync(cached, token, punch).ConfigureAwait(false));
     }
 

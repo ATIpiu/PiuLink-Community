@@ -389,7 +389,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 throw new InvalidOperationException("主机列表尚未成功读取，暂时不能保存，以免覆盖原记录。请修复读取错误后重新打开客户端。");
             var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
             HostEndpoint endpoint;
-            try { endpoint = await RemoteComputer.ResolveAsync(input); }
+            try { endpoint = await RemoteComputer.ResolveAsync(input, progress: _homeConnecting ? HomeConnectionProgress() : null); }
             catch (Exception error) { PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("resolve", error); throw; }
             var address = endpoint.MoonlightTarget;
             var existing = Hosts.FirstOrDefault(h => string.Equals(h.InviteLink, invite?.Link, StringComparison.Ordinal) && invite != null)
@@ -802,12 +802,17 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 await ClientLog.WriteAsync("Diagnostic low-latency profile active: 1920x1080@60, H.264, 20000 Kbps.");
             }
 
-            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token);
+            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token,
+                new Progress<InviteConnectionStage>(stage => {
+                    if (!_closed && !token.IsCancellationRequested) ScreenStatusText.Text = DescribeInviteStage(stage);
+                }));
             sessionEndpoint = endpoint;
+            ScreenStatusText.Text = "正在核对主机授权…";
             var accessPermit = await RequestDesktopGrantAsync(host, endpoint, token);
             await ClientLog.WriteAsync($"Stream preparation started for {host.Name}, app {appName}");
             var selectedDisplayId = HostDisplayCombo.SelectedItem is ComboBoxItem choice ? choice.Tag as string : host.DisplayId;
             _drafts[host.Id] = (profile, selectedDisplayId);
+            ScreenStatusText.Text = "正在读取对方的屏幕…";
             var inventory = await _companion.GetInventoryAsync(endpoint, token);
             token.ThrowIfCancellationRequested();
             var display = privacy ? HostCompanionClient.ResolvePrivacyDisplay(inventory, profile)
@@ -1384,7 +1389,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (_closed || SelectedHost?.Id != target.Id) return;
             if (Applications.Count == 0 && _appsListHost == target.Id && _needsPairing != target.Id)
             {
-                var endpoint = await RemoteComputer.ResolveAsync(target.InviteLink ?? target.Address, target.Address);
+                var endpoint = await RemoteComputer.ResolveAsync(target.InviteLink ?? target.Address, target.Address,
+                    progress: HomeConnectionProgress());
                 var grant = await RequestDesktopGrantAsync(target, endpoint, CancellationToken.None);
                 if (grant != null)
                 {
@@ -1414,12 +1420,28 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", error);
             if (!_closed) HomeFeedback.Text = error is IOException or TimeoutException or System.Security.Authentication.AuthenticationException || error.Message == RemoteComputer.SelfMessage
                 ? error.Message : "连接未完成。请核对邀请链接或电脑地址，并确认对方已打开远控。";
-            if (!_closed && error is PublicConnectionException)
-                PiuLink.Desktop.DesktopDialog.Show(this, error.Message, "跨网连接失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            if (!_closed && error is PublicConnectionException &&
+                PiuLink.Desktop.DesktopDialog.Show(this, error.Message + "\n\n打开诊断日志并选择是否上传？", "跨网连接失败",
+                    MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes)
+                PiuLink.Diagnostics.DiagnosticUploadDialog.ShowFor(this);
             await ClientLog.WriteAsync("Connection from home failed: " + error.GetType().Name);
         }
         finally { _homeConnecting = false; RemoteButton.IsEnabled = true; }
     }
+
+    private IProgress<InviteConnectionStage> HomeConnectionProgress() => new Progress<InviteConnectionStage>(stage => {
+        if (!_closed && _homeConnecting) HomeFeedback.Text = DescribeInviteStage(stage);
+    });
+
+    private static string DescribeInviteStage(InviteConnectionStage stage) => stage switch {
+        InviteConnectionStage.ExistingTunnel => "邀请连接 · 正在检查已有直连",
+        InviteConnectionStage.PublishedAddresses => "邀请连接 · 正在查询并探测发布的地址",
+        InviteConnectionStage.HostIdentity => "打洞 · 正在核验主机身份",
+        InviteConnectionStage.RegisterPunch => "打洞 · 正在登记连接请求",
+        InviteConnectionStage.NegotiateTunnel => "打洞 · 正在协商直连",
+        InviteConnectionStage.VerifyTunnel => "打洞 · 正在通过隧道核验主机",
+        _ => "正在联系主机…"
+    };
 
     private static bool OpenPresentation(string input)
     {

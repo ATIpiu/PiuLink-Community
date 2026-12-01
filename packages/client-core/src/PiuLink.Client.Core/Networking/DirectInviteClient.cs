@@ -47,7 +47,7 @@ internal static class DirectInviteClient
         finally { Gate.Release(); }
     }
 
-    public static async Task<string> ConnectAsync(HostInvite invite, CancellationToken token)
+    public static async Task<string> ConnectAsync(HostInvite invite, CancellationToken token, IProgress<InviteConnectionStage>? progress = null)
     {
         await Gate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -62,6 +62,7 @@ internal static class DirectInviteClient
             var hostId = invite.HostId.ToString("D");
             var (identity, pin) = QtCompanionIdentity.ReadIdentity(hostId, false);
             using var certificate = identity;
+            progress?.Report(InviteConnectionStage.HostIdentity);
             var peerInfo = await RequestAsync(invite, "identity", null, token).ConfigureAwait(false);
             var der = Convert.FromBase64String(peerInfo.GetProperty("cert").GetString() ?? throw new IOException("P2P 服务响应不完整。"));
             if (pin != null && !CryptographicOperations.FixedTimeEquals(der,pin))
@@ -84,6 +85,7 @@ internal static class DirectInviteClient
                 var signed = Encoding.ASCII.GetBytes($"piulink-punch-v2\n{invite.Room}\n{id}\n{time}\n{wrapped}");
                 var offer = new {id,time,wrapped,cert=Convert.ToBase64String(identity.RawData),
                     signature=Convert.ToBase64String(signing.SignData(signed,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1))};
+                progress?.Report(InviteConnectionStage.RegisterPunch);
                 var opened = await RequestAsync(invite, "open", offer, token).ConfigureAwait(false);
                 var ticket = opened.GetProperty("ticket").GetString() ?? throw new IOException("P2P 服务响应不完整。");
                 var tag = SHA256.HashData(Encoding.ASCII.GetBytes(hostId));
@@ -93,7 +95,8 @@ internal static class DirectInviteClient
                 var lease = new {serviceBase=invite.ServiceBase,leaseId=id,ticket,transportKey=Convert.ToBase64String(secret).TrimEnd('=').Replace('+','-').Replace('/','_'),
                     sourceClientId="source",hostClientId="host"};
                 var config = JsonSerializer.Serialize(new {role="source",clientId="source",listenHost=address.ToString(),lease});
-                var session = await StartAsync(config,address,invite,publicDirect == "enabled",token).ConfigureAwait(false);
+                progress?.Report(InviteConnectionStage.NegotiateTunnel);
+                var session = await StartAsync(config,address,invite,publicDirect == "enabled",token,progress).ConfigureAwait(false);
                 Sessions[invite.HostId] = session;
                 _ = WatchAsync(invite.HostId,session);
                 return address.ToString();
@@ -118,7 +121,7 @@ internal static class DirectInviteClient
     }
 
     private static async Task<PathSession> StartAsync(string config, IPAddress address, HostInvite invite,
-        bool publicEntryReportedEnabled, CancellationToken token)
+        bool publicEntryReportedEnabled, CancellationToken token, IProgress<InviteConnectionStage>? progress)
     {
         var exe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "piulink-direct.exe" : "piulink-direct");
         var process = Process.Start(new ProcessStartInfo(exe) {RedirectStandardInput=true,RedirectStandardOutput=true,
@@ -136,6 +139,7 @@ internal static class DirectInviteClient
                 throw PunchFailure(publicEntryReportedEnabled);
             try
             {
+                progress?.Report(InviteConnectionStage.VerifyTunnel);
                 if (await HostInvite.ReadHostIdAsync(address, startup.Token).ConfigureAwait(false) != invite.HostId)
                     throw new InvalidDataException("The connected Host differs from this invitation.");
             }

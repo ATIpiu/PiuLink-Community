@@ -206,11 +206,15 @@
             </Border>
           </Border>
           <StackPanel>
-              <TextBlock x:Name="HomeFeedback" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap">
-                <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Margin" Value="0,10,0,0"/><Style.Triggers>
-                  <Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger>
-                </Style.Triggers></Style></TextBlock.Style>
-              </TextBlock>
+              <Border Background="{DynamicResource RaisedPanelBrush}" BorderBrush="{DynamicResource DividerBrush}"
+                      BorderThickness="1" CornerRadius="10" Padding="12,9" Margin="0,10,0,0">
+                <Border.Style><Style TargetType="Border"><Style.Triggers>
+                  <DataTrigger Binding="{Binding Text, ElementName=HomeFeedback}" Value="">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                  </DataTrigger>
+                </Style.Triggers></Style></Border.Style>
+                <TextBlock x:Name="HomeFeedback" AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap"/>
+              </Border>
               <TextBlock Text="{Binding Text, ElementName=PairingPinText}" FontSize="26" FontWeight="SemiBold">
                 <TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers><Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger></Style.Triggers></Style></TextBlock.Style>
               </TextBlock>

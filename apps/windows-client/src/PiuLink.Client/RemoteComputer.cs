@@ -47,13 +47,14 @@ internal static class RemoteComputer
         host.InviteLink is { } link && HostInvite.Parse(link) is { } invite ? OwnInvite(invite) :
         OwnHost(HostEndpoint.Parse(host.Address).Host);
 
-    internal static async Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default)
+    internal static async Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default,
+        IProgress<InviteConnectionStage>? progress = null)
     {
         var invite = HostInvite.Parse(input);
         if (invite != null) {
             if (OwnInvite(invite)) throw new InvalidOperationException(SelfMessage);
             // A remote invite may use a local forwarding socket. Its host ID identifies the peer.
-            return await HostEndpoint.ResolveAsync(input, cached, token);
+            return await HostEndpoint.ResolveAsync(input, cached, token, progress: progress);
         }
         var endpoint = HostEndpoint.Parse(input);
         if (OwnHost(endpoint.Host)) throw new InvalidOperationException(SelfMessage);
