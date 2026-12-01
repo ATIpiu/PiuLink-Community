@@ -49,7 +49,31 @@ if ($driverFree -and ($LayoutOnly -or ($files -match '\.(sys|cat|inf)$'))) {
 }
 if ($nativeMicrophone) { $requiredFiles += @('PiuLinkMic.sys','PiuLinkMic.inf','PiuLinkMic.cat') }
 if ($RequireVendorCodecs) {
-    $requiredFiles += @('ffmpeg-vendor.exe','libvpl.dll','FFmpeg-LGPL-2.1.txt','Intel-libvpl-MIT.txt','AMD-AMF-LICENSE.txt','corresponding-source.tar.gz','Vendor-Codecs-NOTICE.md')
+    $directories = @{}
+    $view = $database.OpenView('SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`')
+    $view.Execute()
+    while ($row = $view.Fetch()) {
+        $directories[$row.StringData(1)] = @{
+            Name = $row.StringData(3).Split(':')[0].Split('|')[-1]
+            Parent = $row.StringData(2)
+        }
+    }
+    $view.Close()
+    $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
+    $view.Execute()
+    $vendorFiles = while ($row = $view.Fetch()) {
+        $folder = $directories[$row.StringData(2)]
+        if ($folder.Name -ne 'vendor') { continue }
+        $codecs = $directories[$folder.Parent]
+        $engine = $directories[$codecs.Parent]
+        if ($codecs.Name -eq 'codecs' -and $engine.Name -eq 'engine' -and $engine.Parent -eq 'INSTALLFOLDER') {
+            $row.StringData(1).Split('|')[-1]
+        }
+    }
+    $view.Close()
+    foreach ($required in 'ffmpeg-vendor.exe','avcodec-62.dll','avdevice-62.dll','avfilter-11.dll','avformat-62.dll','avutil-60.dll','swresample-6.dll','swscale-9.dll','libvpl.dll','FFmpeg-LGPL-2.1.txt','Intel-libvpl-MIT.txt','AMD-AMF-LICENSE.txt','corresponding-source.tar.gz','Vendor-Codecs-NOTICE.md') {
+        if (@($vendorFiles | Where-Object { $_ -eq $required }).Count -ne 1) { throw "Expected one engine/codecs/vendor/$required in the MSI." }
+    }
 }
 foreach ($required in $requiredFiles) {
     if (@($files | Where-Object { $_ -eq $required }).Count -ne 1) { throw "Expected one embedded $required" }

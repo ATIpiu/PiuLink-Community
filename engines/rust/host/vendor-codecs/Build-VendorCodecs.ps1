@@ -68,7 +68,18 @@ try {
 } finally { $env:PATH = $originalPath }
 $runtime = Join-Path $build 'runtime'
 $systemLibraries = @('advapi32.dll','bcrypt.dll','kernel32.dll','ole32.dll','psapi.dll','shell32.dll','user32.dll')
+$windowsPath = $work.Replace('\','/').TrimEnd('/') + '/'
+$workspacePaths = @($windowsPath, ($windowsPath -replace '^([A-Za-z]):/', '/$1/'))
 foreach ($binary in (Get-ChildItem -LiteralPath $runtime -File | Where-Object Extension -in '.dll','.exe')) {
+    $bytes = [IO.File]::ReadAllBytes($binary.FullName)
+    foreach ($encoding in [Text.Encoding]::ASCII, [Text.Encoding]::Unicode) {
+        $strings = $encoding.GetString($bytes).Replace('\','/')
+        foreach ($localPath in $workspacePaths) {
+            if ($strings.IndexOf($localPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "$($binary.Name) contains the private build workspace path."
+            }
+        }
+    }
     $imports = & dumpbin.exe /nologo /dependents $binary.FullName
     if ($LASTEXITCODE) { throw "Cannot read imports of $($binary.Name)." }
     foreach ($line in $imports) {

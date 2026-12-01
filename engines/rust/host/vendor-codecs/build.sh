@@ -28,6 +28,8 @@ cd "$out/ffbuild"
 # source path would expose the builder account and change the PE hashes.
 mkdir -p src
 tar --exclude=.git -cf - -C "$src/ffmpeg" . | tar -xf - -C src
+# MSVC still expands __FILE__ in nested headers to absolute paths.
+export _CL_="-experimental:deterministic \"-pathmap:$(cygpath -aw "$out/ffbuild")=piulink-ffmpeg\""
 src/configure --toolchain=msvc --arch=x86_64 --target-os=win32 \
     --prefix=/piulink-vendor --extra-version=piulink-vendor \
     --disable-all --disable-autodetect --disable-doc --disable-debug --disable-x86asm \
