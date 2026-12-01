@@ -50,7 +50,7 @@
 | 554 `control_server_t::call` | `SessionInput::receive`、`VideoRequest::decode` | 部分核验 | 加密、坏标签、重放及截断包有单测。26 条差分覆盖 IDR 和引用帧控制；旧式控制与完整事件分派仍有差距。 |
 | 573 `control_server_t::iterate` | `control_transport/shared.rs::dispatch`、`media.rs::stream` | 部分核验 | 每个 ENet peer 独立分发、重试及清理。实测一路退出后另一路仍能解密报文。流循环按已配对控制事件及有效视频探测刷新期限。静默和单类探测仍需独立复测。 |
 | 793 `send_feedback_msg` | `gamepad.rs::Feedback::payload`、`media.rs::stream` | 部分核验 | 已接入普通震动、灯光和运动上报请求，补齐独立扳机震动和自适应扳机的共用报文。原 Windows ViGEm 回调没有这两类事件。物理客户端执行和发送失败恢复仍待测。 |
-| 898 `send_hdr_mode` | `RateControl::hdr`、`Capture::start_with_notice` | 部分核验 | 已确认头类型 `0x010e`、启用位和 13 个小端元数据字段的对应，且有原配对 HEVC/AV1 HDR 实播。字段极值、禁用和发送失败的直接差分仍需补齐。 |
+| 898 `send_hdr_mode` | `RateControl::hdr`、`Capture::start_with_notice` | 部分核验 | 77 条 RustAnything 对照覆盖 `0x010e`、启用位、13 个字段、SDR 清零和亮度范围。有原配对 HEVC/AV1 HDR 实播。发送失败与输出变化的完整场景仍需补齐。 [HDR 控制验证](hdr-metadata/README.md) |
 | 927 `send_piulink_ack` | `RateControl::reply` | 已核验 | 类型 `0x55a1`，8 字节小端操作和值，经受保护的通道发送。码率差分和实播验收见 [动态码率](bitrate/README.md)。 |
 | 938 `controlBroadcastThread` | `media.rs::stream`、`video_control.rs`、`media/rate_control.rs` | 确认差异 | 已验证 IDR、引用作废、码率调整、认证和主动终止的主要路径。原版旧式输入解密和多会话超时循环的全分支尚未覆盖。 |
 | 1234 `recvThread` | `media_udp.rs` 的共享 UDP 接收和分发 | 部分核验 | 按报文前 16 字节会话令牌分发，绑定已认证的地址及首个有效 UDP 来源端口。实体 Windows 客户端实播和同端口双客户端分发已测，旧式四字节回退仍缺。 |

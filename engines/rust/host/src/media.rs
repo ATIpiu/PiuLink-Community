@@ -21,6 +21,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod hdr;
 mod live_capture;
 mod rate_control;
 pub(crate) use live_capture::{Change, LiveCapture};
@@ -379,7 +380,7 @@ struct Capture {
     cursor_visible: bool,
     source: DesktopSource,
     output_id: Option<String>,
-    hdr: Option<[u16; 13]>,
+    hdr: Option<hdr::Metadata>,
     first: Option<EncodedFrame>,
     clock: Option<(Duration, Instant)>,
     frames: crate::capture_queue::Receiver,
@@ -494,7 +495,7 @@ impl Capture {
         deadline: Option<Instant>,
         wake_idle_desktop: bool,
         feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
-        notify_hdr: impl FnOnce(Option<[u16; 13]>) -> Result<()>,
+        notify_hdr: impl FnOnce(Option<hdr::Metadata>) -> Result<()>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Dxgi::{
@@ -584,31 +585,18 @@ impl Capture {
                 ordered.push(*source);
             }
         }
-        let metadata = if m.main10 {
-            let metadata = hdr.map(|desc| {
-                [
-                    35400,
-                    14600,
-                    8500,
-                    39850,
-                    6550,
-                    2300,
-                    15635,
-                    16450,
-                    desc.MaxLuminance as u16,
-                    (desc.MinLuminance * 10000.) as u16,
-                    0,
-                    0,
-                    desc.MaxFullFrameLuminance as u16,
-                ]
-            });
-            // Publish display metadata over the authenticated control channel
-            // before opening the encoder, giving the receiver time to configure.
+        let metadata = hdr.filter(|_| m.main10).map(|desc| {
+            hdr::Metadata::from_luminance(
+                desc.MaxLuminance,
+                desc.MinLuminance,
+                desc.MaxFullFrameLuminance,
+            )
+        });
+        if m.control_v13 {
+            // Publish enabled or disabled before opening the encoder so the
+            // receiver can set its display mode before the first picture.
             notify_hdr(metadata)?;
-            metadata
-        } else {
-            None
-        };
+        }
         let mut capture = Self::try_sources(
             m, &encoder_path()?, &ordered, deadline, wake_idle_desktop, feeds,
         )?;
@@ -1321,7 +1309,7 @@ pub fn stream(
                     ensure!(!stop.load(Ordering::Acquire), "session ended");
                     let keyframe = next.first.take().context("missing switch keyframe")?;
                     let captured = next.presentation_time(keyframe.pts);
-                    if next_mode.main10 && next.hdr != capture.hdr {
+                    if next_mode.control_v13 && next.hdr != capture.hdr {
                         rates.hdr(next.hdr, &control, key)?;
                         control.flush();
                     }

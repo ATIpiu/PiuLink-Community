@@ -1,4 +1,4 @@
-use super::LiveCapture;
+use super::{hdr, LiveCapture};
 use crate::control_transport::Endpoint;
 use crate::video_control::{extension, Extension, RateRequest};
 use anyhow::{ensure, Context, Result};
@@ -122,18 +122,11 @@ impl RateControl {
 
     pub(super) fn hdr(
         &mut self,
-        metadata: Option<[u16; 13]>,
+        metadata: Option<hdr::Metadata>,
         endpoint: &Endpoint,
         key: &[u8; 16],
     ) -> Result<()> {
-        let mut payload = [0; 27];
-        if let Some(metadata) = metadata {
-            payload[0] = 1;
-            for (field, value) in payload[1..].chunks_exact_mut(2).zip(metadata) {
-                field.copy_from_slice(&value.to_le_bytes());
-            }
-        }
-        self.send(0x010e, &payload, endpoint, key)?;
+        self.send(hdr::CONTROL_TYPE, &hdr::Metadata::payload(metadata), endpoint, key)?;
         eprintln!("HDR display mode: {}", metadata.is_some());
         Ok(())
     }
