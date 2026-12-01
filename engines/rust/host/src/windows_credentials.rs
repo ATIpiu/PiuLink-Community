@@ -1,10 +1,11 @@
 use crate::admin_credentials::{Account, Vault};
 use anyhow::{ensure, Context, Result};
+use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Security::Credentials::{
     CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_MAX_CREDENTIAL_BLOB_SIZE,
     CRED_MAX_USERNAME_LENGTH, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
 };
-use windows_core::{PCWSTR, PWSTR};
+use windows_core::{HRESULT, PCWSTR, PWSTR};
 use zeroize::Zeroizing;
 
 const TARGET: &str = "ATIPiu Labs/PiuLink Host/Sunshine control";
@@ -28,27 +29,22 @@ impl WindowsVault {
         );
         Ok(())
     }
-}
-
-struct NativeCredential(*mut CREDENTIALW);
-
-impl Drop for NativeCredential {
-    fn drop(&mut self) {
-        unsafe { CredFree(self.0.cast()) };
-    }
-}
-
-impl Vault for WindowsVault {
-    fn read(&self) -> Result<Account> {
+    pub fn read_if_present(&self) -> Result<Option<Account>> {
         let mut result = std::ptr::null_mut();
-        unsafe {
+        let read = unsafe {
             CredReadW(
                 PCWSTR(self.0.as_ptr()),
                 CRED_TYPE_GENERIC,
                 None,
                 &mut result,
             )
-        }?;
+        };
+        if let Err(error) = read {
+            if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) {
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
         let acquired = NativeCredential(result);
         let entry = unsafe { acquired.0.as_ref() }.context("Missing Windows credential")?;
         let length = entry.CredentialBlobSize as usize;
@@ -68,10 +64,25 @@ impl Vault for WindowsVault {
             !entry.UserName.is_null(),
             "Missing Windows credential username"
         );
-        Ok(Account {
+        Ok(Some(Account {
             username: unsafe { entry.UserName.to_string() }?,
             password: Zeroizing::new(String::from_utf16(&utf16)?),
-        })
+        }))
+    }
+}
+
+struct NativeCredential(*mut CREDENTIALW);
+
+impl Drop for NativeCredential {
+    fn drop(&mut self) {
+        unsafe { CredFree(self.0.cast()) };
+    }
+}
+
+impl Vault for WindowsVault {
+    fn read(&self) -> Result<Account> {
+        self.read_if_present()?
+            .context("Missing Windows credential")
     }
 
     fn write(&self, username: &str, password: &str) -> Result<()> {

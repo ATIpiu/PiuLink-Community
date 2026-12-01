@@ -6,6 +6,7 @@ mod admin_pin;
 mod app_catalog;
 mod app_lifecycle;
 mod app_process;
+mod bootstrap;
 mod process_state;
 #[path = "../../integration/sunshine/announce.rs"]
 mod announce;
@@ -469,13 +470,7 @@ fn main() -> Result<()> {
     let standalone_pin_admin = args.get(4).is_some_and(|arg| arg == "--local-pin-admin");
     let (profile, port, name, standalone_bind, gated) = if installed {
         let profile = managed_profile.clone().context("missing Windows user profile")?;
-        ensure!(
-            profile.join("state.json").is_file()
-                && env::current_exe()?
-                    .with_file_name("piulink-device-access.required")
-                    .is_file(),
-            "installed Host requires migrated identity and access control"
-        );
+        bootstrap::installed(&profile, &env::current_exe()?)?;
         (
             profile,
             47989,

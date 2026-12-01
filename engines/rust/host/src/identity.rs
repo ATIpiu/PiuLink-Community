@@ -235,7 +235,7 @@ fn read_profile(path: &Path) -> Result<Value> {
     Ok(state)
 }
 
-fn save(path: &Path, value: &Value) -> Result<()> {
+pub(crate) fn save(path: &Path, value: &Value) -> Result<()> {
     let mut file = NamedTempFile::new_in(path.parent().context("missing profile directory")?)?;
     serde_json::to_writer_pretty(&mut file, value)?;
     file.flush()?;

@@ -39,6 +39,13 @@ internal sealed class SunshineManagedIdentity
         if (File.Exists(rustHost))
         {
             var existing = TryRead();
+            // The service starts the interactive worker asynchronously. Give its
+            // first-run credential publication time to complete.
+            for (var attempt = 0; existing is null && attempt < 16; attempt++)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken);
+                existing = TryRead();
+            }
             return existing is null
                 ? new SunshineProvisionResult(false, false, "The Windows account's PiuLink management credential is missing.")
                 : new SunshineProvisionResult(true, false, "PiuLink will use this Windows account's current management credential.", existing);
