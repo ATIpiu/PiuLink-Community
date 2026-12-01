@@ -1,5 +1,6 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ip/v6_only.hpp>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -58,6 +59,15 @@ bool bind_enet(net::af_e family, const std::string& host) {
   return bound;
 }
 
+void report(endpoint local_endpoint) {
+  metadata tree;
+  #include "local_ip.inc"
+  const auto address = local_endpoint.address();
+  std::cout << (net::normalize_address(address).is_v4() ? "v4" : "v6") << ' '
+            << net::addr_to_normalized_string(address) << ' '
+            << tree.address << ' ' << net::addr_to_url_escaped_string(address) << ":48010\n";
+}
+
 int main(int argc, char** argv) {
   if (argc == 4 && argv[1] == "bind"sv) {
     std::unordered_map<std::string, std::string> vars;
@@ -82,10 +92,22 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc == 3 && argv[1] == "advertise"sv) {
-    endpoint local_endpoint{boost::asio::ip::make_address(argv[2])};
-    metadata tree;
-    #include "local_ip.inc"
-    std::cout << tree.address << ' ' << net::addr_to_url_escaped_string(local_endpoint.address()) << ":48010\n";
+    report({boost::asio::ip::make_address(argv[2])});
+    return 0;
+  }
+  if (argc == 3 && argv[1] == "accepted"sv) {
+    using boost::asio::ip::tcp;
+    boost::asio::io_context io;
+    tcp::acceptor acceptor(io);
+    acceptor.open(tcp::v6());
+    acceptor.set_option(boost::asio::ip::v6_only(false));
+    acceptor.bind(tcp::endpoint(tcp::v6(), 0));
+    acceptor.listen();
+    tcp::socket client(io);
+    client.connect({boost::asio::ip::make_address(argv[2]), acceptor.local_endpoint().port()});
+    auto server = acceptor.accept();
+    report({server.local_endpoint().address()});
+    report({server.remote_endpoint().address()});
     return 0;
   }
   return 1;
