@@ -327,9 +327,14 @@ public class ComputerManagerService extends Service {
 
         public boolean addInvite(String link, boolean directOnly, String expectedHostId, String password, boolean askOwner,
                                  java.util.function.IntConsumer progress) throws IOException, InterruptedException {
+            return addInvite(link, directOnly, expectedHostId, password, askOwner, progress, null);
+        }
+
+        public boolean addInvite(String link, boolean directOnly, String expectedHostId, String password, boolean askOwner,
+                                 java.util.function.IntConsumer progress, android.os.CancellationSignal cancellation) throws IOException, InterruptedException {
             HostInvite invite = HostInvite.parse(link);
             if (expectedHostId != null && !expectedHostId.equalsIgnoreCase(invite.uuid)) return false;
-            if (invite.hostKey != null) return registerFromInvite(invite, link, directOnly, password, askOwner, progress);
+            if (invite.hostKey != null) return registerFromInvite(invite, link, directOnly, password, askOwner, progress, cancellation);
             ConnectionHistory.explicit(ComputerManagerService.this, invite.uuid, link);
             ComputerDetails expected = new ComputerDetails();
             expected.uuid = invite.uuid;
@@ -362,7 +367,7 @@ public class ComputerManagerService extends Service {
             return true;
         }
 
-        private boolean registerFromInvite(HostInvite invite, String link, boolean directOnly, String password, boolean askOwner, java.util.function.IntConsumer progress)
+        private boolean registerFromInvite(HostInvite invite, String link, boolean directOnly, String password, boolean askOwner, java.util.function.IntConsumer progress, android.os.CancellationSignal cancellation)
                 throws IOException, InterruptedException {
             ComputerDetails expected = new ComputerDetails();
             expected.uuid = invite.uuid;
@@ -371,12 +376,12 @@ public class ComputerManagerService extends Service {
             ComputerDetails found = resolveInvite(expected, invite, directOnly);
             if (found == null || found.activeAddress == null) return false;
             byte[] secret = invite.invitationSecret();
-            try { return registerAuthorized(found, invite.hostKey, link, password, secret, askOwner, progress); }
+            try { return registerAuthorized(found, invite.hostKey, link, password, secret, askOwner, progress, cancellation); }
             finally { java.util.Arrays.fill(secret, (byte) 0); }
         }
 
         public String addDirect(ComputerDetails.AddressTuple address, String expectedId, String confirmedPin,
-                                 String password, boolean askOwner) throws IOException, InterruptedException {
+                                 String password, boolean askOwner, android.os.CancellationSignal cancellation) throws IOException, InterruptedException {
             ComputerDetails found = pollAddresses(new ComputerDetails(), java.util.Collections.singletonList(address));
             if (found == null || found.uuid == null || (expectedId != null && !expectedId.equalsIgnoreCase(found.uuid))) return null;
             String savedPin = com.limelight.piulink.access.DeviceAccessFlow.pinnedKey(ComputerManagerService.this, found.uuid);
@@ -401,18 +406,18 @@ public class ComputerManagerService extends Service {
                 } else if (!pin.equals(confirmedPin)) throw new com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost(pin);
             }
             found.activeAddress = address;
-            return registerAuthorized(found, pin, null, password, null, askOwner, null) ? found.uuid : null;
+            return registerAuthorized(found, pin, null, password, null, askOwner, null, cancellation) ? found.uuid : null;
         }
 
-        private boolean registerAuthorized(ComputerDetails found, String pin, String link, String password, byte[] secret, boolean askOwner, java.util.function.IntConsumer progress)
+        private boolean registerAuthorized(ComputerDetails found, String pin, String link, String password, byte[] secret, boolean askOwner, java.util.function.IntConsumer progress, android.os.CancellationSignal cancellation)
                 throws IOException, InterruptedException {
             try {
                 if (progress != null) progress.accept(com.limelight.R.string.invite_authorizing);
                 LimeLog.info(askOwner ? "PiuLink requesting Host approval" : "PiuLink checking device access");
                 com.limelight.piulink.access.DeviceAccessClient.Result access =
                         com.limelight.piulink.access.DeviceAccessFlow.authorize(ComputerManagerService.this,
-                                found.activeAddress.address, pin, password, secret, askOwner, link == null);
-                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                                found.activeAddress.address, pin, password, secret, askOwner, link == null, cancellation);
+                if (Thread.currentThread().isInterrupted() || cancellation != null && cancellation.isCanceled()) throw new InterruptedException();
                 LimeLog.info("PiuLink device authorized; preparing desktop");
                 if (progress != null) progress.accept(com.limelight.R.string.invite_preparing);
                 ComputerDetails exact = new ComputerDetails();

@@ -46,6 +46,7 @@ public class AddComputerManually extends ThemedActivity {
     private android.widget.EditText connectionPassword;
     private ComputerManagerService.ComputerManagerBinder managerBinder;
     private Thread addThread;
+    private android.os.CancellationSignal accessCancellation;
     private ProgressDialog progress;
     private boolean serviceBound;
     private boolean visible;
@@ -188,16 +189,19 @@ public class AddComputerManually extends ThemedActivity {
         boolean askOwner = pendingOwnerApproval;
         String pin = confirmedPin;
         ComputerManagerService.ComputerManagerBinder binder = managerBinder;
+        var cancellation = new android.os.CancellationSignal();
+        accessCancellation = cancellation;
         addThread = new Thread(() -> {
             Thread request = Thread.currentThread();
             java.util.concurrent.atomic.AtomicReference<String> connectedId = new java.util.concurrent.atomic.AtomicReference<>(expectedHostId);
             int result;
             try {
-                result = addPc(binder, address, punch, expectedHostId, askOwner ? null : supplied, askOwner, pin, connectedId);
+                result = addPc(binder, address, punch, expectedHostId, askOwner ? null : supplied, askOwner, pin, connectedId, cancellation);
             } catch (com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost first) {
                 runOnUiThread(() -> {
                     if (addThread != request || !visible || isFinishing()) return;
                     addThread = null;
+                    accessCancellation = null;
                     dismissProgress();
                     new com.limelight.utils.TouchDialog(this).setTitle(R.string.device_host_identity)
                         .setMessage(getString(R.string.device_verify_host, first.fingerprint.substring(0,16)))
@@ -226,6 +230,7 @@ public class AddComputerManually extends ThemedActivity {
             runOnUiThread(() -> {
                 if (addThread != request || !visible || isFinishing()) return;
                 addThread = null;
+                accessCancellation = null;
                 dismissProgress();
                 if (message == R.string.addpc_success) {
                     if (connectedId.get() != null) setResult(RESULT_OK, new Intent().putExtra(EXTRA_ROUTE_HOST, connectedId.get()));
@@ -258,7 +263,7 @@ public class AddComputerManually extends ThemedActivity {
         addThread.start();
     }
 
-    private int addPc(ComputerManagerService.ComputerManagerBinder binder, URI address, boolean punch, String expectedHostId, String password, boolean askOwner, String pin, java.util.concurrent.atomic.AtomicReference<String> connectedId) throws InterruptedException, com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost {
+    private int addPc(ComputerManagerService.ComputerManagerBinder binder, URI address, boolean punch, String expectedHostId, String password, boolean askOwner, String pin, java.util.concurrent.atomic.AtomicReference<String> connectedId, android.os.CancellationSignal cancellation) throws InterruptedException, com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost {
         if ("https".equals(address.getScheme())) {
             try {
                 Thread request = Thread.currentThread();
@@ -266,7 +271,7 @@ public class AddComputerManually extends ThemedActivity {
                         stage -> runOnUiThread(() -> {
                             if (addThread == request && visible && !isFinishing() && progress != null)
                                 progress.setMessage(getString(stage));
-                        }))) return R.string.invite_no_route;
+                        }), cancellation)) return R.string.invite_no_route;
                 connectedId.set(com.limelight.computers.HostInvite.deviceId(address.toString()));
                 return R.string.addpc_success;
             }
@@ -291,7 +296,7 @@ public class AddComputerManually extends ThemedActivity {
         details.manualAddress = new ComputerDetails.AddressTuple(host,
                 address.getPort() == -1 ? NvHTTP.DEFAULT_HTTP_PORT : address.getPort());
         try {
-            connectedId.set(binder.addDirect(details.manualAddress, expectedHostId, pin, password, askOwner));
+            connectedId.set(binder.addDirect(details.manualAddress, expectedHostId, pin, password, askOwner, cancellation));
             if (connectedId.get() != null) return R.string.addpc_success;
         } catch (com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost first) { throw first; }
         catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) { return accessMessage(auth.status); }
@@ -333,6 +338,10 @@ public class AddComputerManually extends ThemedActivity {
         if (addThread != null) {
             addThread.interrupt();
             addThread = null;
+        }
+        if (accessCancellation != null) {
+            accessCancellation.cancel();
+            accessCancellation = null;
         }
         dismissProgress();
     }
