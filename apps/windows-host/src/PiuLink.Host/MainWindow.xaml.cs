@@ -3615,8 +3615,16 @@ public partial class MainWindow : Window
         PairingPinBox.IsEnabled = supportsManualPin && !isBusy;
         PairingPinHint.Visibility = supportsManualPin ? Visibility.Visible : Visibility.Collapsed;
         var configurationAvailable = _sunshineAuthenticated && !_sunshineConfigurationBusy;
+        var rustHost = PairedDisplaySecurity.IsRustHost;
         LoadSunshineConfigurationButton.IsEnabled = configurationAvailable;
         SunshineConfigurationEditor.IsEnabled = configurationAvailable;
+        SunshineConfigurationEditor.IsReadOnly = rustHost;
+        if (rustHost)
+        {
+            BindMessage(SunshineConfigurationHint, TextBlock.TextProperty, "Engine.RustReadOnly");
+            BindMessage(LoadSunshineConfigurationButton, ContentControl.ContentProperty, "Engine.RustLoadSettings");
+            SaveSunshineConfigurationButton.Visibility = Visibility.Collapsed;
+        }
         UpdateConfigurationSaveAvailability();
         UpdateDisplayControls();
     }
@@ -3625,7 +3633,8 @@ public partial class MainWindow : Window
         LocalizationService.Instance.TranslateLiteral("Waiting for the engine to report the session state.");
 
     private void UpdateConfigurationSaveAvailability() =>
-        SaveSunshineConfigurationButton.IsEnabled = _sunshineAuthenticated && !_sunshineConfigurationBusy &&
+        SaveSunshineConfigurationButton.IsEnabled = !PairedDisplaySecurity.IsRustHost &&
+            _sunshineAuthenticated && !_sunshineConfigurationBusy &&
             _sunshineConfigurationLoaded && _sunshineOverview?.ActiveStreamCount == 0;
 
     private void UpdateSunshineConnectionAction(bool isBusy)
@@ -3837,7 +3846,11 @@ public partial class MainWindow : Window
 
         _sunshineConfigurationBusy = true;
         SetSunshineControlsBusy(isBusy: false);
-        SunshineConfigurationStatusText.Text = "Reading the complete Sunshine configuration…";
+        var rustHost = PairedDisplaySecurity.IsRustHost;
+        if (rustHost)
+            BindMessage(SunshineConfigurationStatusText, TextBlock.TextProperty, "Engine.RustReadingSettings");
+        else
+            SunshineConfigurationStatusText.Text = "Reading the complete Sunshine configuration…";
         SunshineConfigurationStatusText.Foreground = ResourceBrush("PrimaryBrush");
         try
         {
@@ -3845,7 +3858,10 @@ public partial class MainWindow : Window
                 credential.Username,
                 credential.Secret);
             _sunshineConfigurationLoaded = true;
-            SunshineConfigurationStatusText.Text = "Complete local configuration loaded. Unknown fields will be preserved.";
+            if (rustHost)
+                BindMessage(SunshineConfigurationStatusText, TextBlock.TextProperty, "Engine.RustReadOnly");
+            else
+                SunshineConfigurationStatusText.Text = "Complete local configuration loaded. Unknown fields will be preserved.";
             SunshineConfigurationStatusText.Foreground = ResourceBrush("SuccessBrush");
         }
         catch (Exception exception)
@@ -3891,6 +3907,12 @@ public partial class MainWindow : Window
 
     private async void SaveSunshineConfiguration_Click(object sender, RoutedEventArgs e)
     {
+        if (PairedDisplaySecurity.IsRustHost)
+        {
+            BindMessage(SunshineConfigurationStatusText, TextBlock.TextProperty, "Engine.RustReadOnly");
+            return;
+        }
+
         if (_sunshineConfigurationBusy ||
             !_sunshineConfigurationLoaded ||
             _sunshineOverview?.ActiveStreamCount != 0)

@@ -822,7 +822,8 @@
               <StackPanel>
                 <StackPanel>
 
-                  <TextBlock Text="This is an expert editor. PiuLink preserves fields from newer Sunshine versions and validates the JSON before saving. Saving restarts Sunshine and is unavailable during an active stream."
+                  <TextBlock x:Name="SunshineConfigurationHint"
+                             Text="This is an expert editor. PiuLink preserves fields from newer Sunshine versions and validates the JSON before saving. Saving restarts Sunshine and is unavailable during an active stream."
                              Style="{StaticResource BodyMutedStyle}"
                              TextWrapping="Wrap"
                              Margin="0,5,0,14" />
