@@ -129,6 +129,8 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_control_route(native)
     from control_poll import integrate as integrate_control_poll
     integrate_control_poll(native)
+    from control_stop import integrate as integrate_control_stop
+    integrate_control_stop(native)
     makefile = core / "Android.mk"
     source = native / "InputStream.c"
     import sys

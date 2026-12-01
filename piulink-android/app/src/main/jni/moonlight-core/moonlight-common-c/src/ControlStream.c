@@ -1267,54 +1267,7 @@ static void requestIdrFrameFunc(void* context) {
 }
 
 // Stops the control stream
-int stopControlStream(void) {
-    stopping = true;
-    LbqSignalQueueShutdown(&invalidReferenceFrameTuples);
-    LbqSignalQueueShutdown(&frameFecStatusQueue);
-    LbqSignalQueueDrain(&asyncCallbackQueue);
-    PltSetEvent(&idrFrameRequiredEvent);
-
-    // This must be set to stop in a timely manner
-    LC_ASSERT(ConnectionInterrupted);
-
-    if (ctlSock != INVALID_SOCKET) {
-        shutdownTcpSocket(ctlSock);
-    }
-
-    PltInterruptThread(&lossStatsThread);
-    PltInterruptThread(&requestIdrFrameThread);
-    PltInterruptThread(&controlReceiveThread);
-    PltInterruptThread(&asyncCallbackThread);
-
-    PltJoinThread(&lossStatsThread);
-    PltJoinThread(&requestIdrFrameThread);
-    PltJoinThread(&controlReceiveThread);
-    PltJoinThread(&asyncCallbackThread);
-
-    // We will only have an RFI thread if RFI is enabled
-    if (isReferenceFrameInvalidationEnabled()) {
-        PltInterruptThread(&invalidateRefFramesThread);
-        PltJoinThread(&invalidateRefFramesThread);
-    }
-
-    if (peer != NULL) {
-        // Gracefully disconnect to ensure the remote host receives all of our final
-        // outbound traffic, including any key up events that might be sent.
-        gracefullyDisconnectEnetPeer(client, peer, CONTROL_STREAM_LINGER_TIMEOUT_SEC * 1000);
-        peer = NULL;
-    }
-    if (client != NULL) {
-        enet_host_destroy(client);
-        client = NULL;
-    }
-
-    if (ctlSock != INVALID_SOCKET) {
-        closeSocket(ctlSock);
-        ctlSock = INVALID_SOCKET;
-    }
-
-    return 0;
-}
+#include "piulink_android_control_stop.inc"
 
 // Called by the input stream to send a packet for Gen 5+ servers
 int sendInputPacketOnControlStream(unsigned char* data, int length, uint8_t channelId, uint32_t flags, bool moreData) {
