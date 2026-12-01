@@ -15,3 +15,17 @@ python verify.py --source <moonlight-qt> --rustc <rustc.exe> --qt <Qt-6.7.3-msvc
 ~~~
 
 The ordinary Windows x64 build compiled the FFmpeg object with both external Rust calls and linked both into the PE export table. The candidate receiver SHA-256 was 410B509B74C63051D4DF4564935C27061014D787C8A2F6A755FD73602339AAE9. The differential checks capability negotiation and thread setup. It does not measure codec throughput or sustained packet-loss recovery on a physical GPU.
+
+## Paired desktop playback in Windows Sandbox
+
+The installed suite 0.2.185.79 Rust Host (0.2.254) served its original paired Qt identity. The .62 EXE ran from a temporary copy of the installed runtime. Each 1280×720, 30 FPS, 6 Mbps SDR session showed two changing desktop colors inside the receiver, completed a normal close on its visible SDL window, exited with code zero and returned its authenticated Host to zero streams. The original server certificate and client pairing still matched at the end of each run.
+
+| Actual codec and decoder | First positive FPS sample | Receiver pixels matching successive colors | Window gone ms | Authenticated Host idle ms | Qt exited ms |
+| --- | ---: | --- | ---: | ---: | ---: |
+| H.264, D3D11VA | 29.952 | 321 / 256 | 134 | 668 | 797 |
+| H.264, FFmpeg software | 21.505 | 406 / 256 | 396 | 751 | 877 |
+| HEVC, FFmpeg software | 10.989 | 406 / 256 | 360 | 625 | 783 |
+| HEVC, D3D11VA, five additional telemetry samples | 30.039 | 462 / 256 | 62 | 373 | 556 |
+| HEVC, FFmpeg software, five additional telemetry samples | 21.912 | 407 / 256 | 386 | 693 | 848 |
+
+Both software codecs logged four encoder slices. The five later HEVC samples measured 29.940–30.156 FPS with D3D11VA and 29.762–30.244 FPS in software. The close clock starts when the fixture requests a normal close of the verified stream window and polls the process, the visible window and authenticated Host state at 20 ms intervals. These guest loopback samples cover decoded desktop playback and connection release. Packet loss and physical LAN performance were outside these trials.
