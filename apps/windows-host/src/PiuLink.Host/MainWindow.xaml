@@ -655,7 +655,7 @@
                              Style="{StaticResource BodyMutedStyle}"
                              TextWrapping="Wrap"
                              Margin="0,13,0,0" />
-                  <TextBlock Text="{i18n:Loc Engine.PinHint}"
+                  <TextBlock x:Name="PairingPinHint" Text="{i18n:Loc Engine.PinHint}"
                              Style="{StaticResource BodyMutedStyle}"
                              TextWrapping="Wrap"
                              Margin="22,5,0,0" />

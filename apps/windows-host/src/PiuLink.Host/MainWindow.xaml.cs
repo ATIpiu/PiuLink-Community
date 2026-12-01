@@ -1623,7 +1623,8 @@ public partial class MainWindow : Window
             }
             BindMessage(SunshineControlStatusText, TextBlock.TextProperty, "Engine.Connected");
             SunshineControlStatusText.Foreground = ResourceBrush("SuccessBrush");
-            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Ready");
+            BindMessage(PairingStatusText, TextBlock.TextProperty,
+                PairedDisplaySecurity.IsRustHost ? "Pair.DeviceApproval" : "Pair.Ready");
             PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             await _log.WriteAsync("Connected to the local Sunshine API from the native host page.");
         }
@@ -3395,6 +3396,12 @@ public partial class MainWindow : Window
 
     private async void SubmitPairingPin_Click(object sender, RoutedEventArgs e)
     {
+        if (PairedDisplaySecurity.IsRustHost)
+        {
+            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.DeviceApproval");
+            return;
+        }
+
         var pin = PairingPinBox.Text.Trim();
         var clientName = PairingNameBox.Text.Trim();
         if (!SunshineApiClient.IsValidPairingPin(pin))
@@ -3599,12 +3606,14 @@ public partial class MainWindow : Window
         SunshineConnectButton.IsEnabled = !isBusy && sunshineInstalled && !_sunshineAuthenticated;
         UpdateSunshineConnectionAction(isBusy);
         SunshineRefreshButton.IsEnabled = !isBusy && _sunshineAuthenticated;
-        SubmitPairingPinButton.IsEnabled = !isBusy && _sunshineAuthenticated;
+        var supportsManualPin = !PairedDisplaySecurity.IsRustHost;
+        SubmitPairingPinButton.IsEnabled = supportsManualPin && !isBusy && _sunshineAuthenticated;
         EndSunshineSessionButton.IsEnabled = !isBusy &&
                                             _sunshineAuthenticated &&
                                             _sunshineOverview?.HasRetainedApplication == true;
-        PairingNameBox.IsEnabled = !isBusy;
-        PairingPinBox.IsEnabled = !isBusy;
+        PairingNameBox.IsEnabled = supportsManualPin && !isBusy;
+        PairingPinBox.IsEnabled = supportsManualPin && !isBusy;
+        PairingPinHint.Visibility = supportsManualPin ? Visibility.Visible : Visibility.Collapsed;
         var configurationAvailable = _sunshineAuthenticated && !_sunshineConfigurationBusy;
         LoadSunshineConfigurationButton.IsEnabled = configurationAvailable;
         SunshineConfigurationEditor.IsEnabled = configurationAvailable;
