@@ -1324,6 +1324,45 @@
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
           <StackPanel Margin="0,0,0,8">
+            <Border x:Name="LocalHostDiagnosticsPanel" Style="{StaticResource CardStyle}" Padding="18">
+              <StackPanel>
+                <TextBlock Text="本机连接诊断" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" />
+                <TextBlock x:Name="LocalHostDiagnosisTitle" Text="正在检查本机连接…" FontSize="21"
+                           FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,6,0,0" />
+                <TextBlock x:Name="LocalHostDiagnosisDetail" Style="{StaticResource BodyMutedStyle}"
+                           TextWrapping="Wrap" Margin="0,5,0,0" />
+                <WrapPanel Margin="0,12,0,4">
+                  <Button x:Name="LocalHostDiagnosticsRefresh" Content="重新检查" Style="{StaticResource PrimaryButtonStyle}"
+                          Click="Refresh_Click" Margin="0,0,8,5" />
+                  <Button Content="查看日志" Click="ViewLogs_Click" Margin="0,0,8,5" />
+                  <Button x:Name="ExportButton" Content="导出报告" Click="Export_Click" IsEnabled="False" Margin="0,0,8,5" />
+                </WrapPanel>
+                <Expander Header="逐项检查结果" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Diagnostics}"
+                          Margin="0,4,0,0">
+                  <ItemsControl x:Name="LocalHostDiagnosisRows">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,9,0,9">
+                        <Grid>
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="92" />
+                          </Grid.ColumnDefinitions>
+                          <StackPanel Margin="0,0,12,0">
+                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding Detail}" Style="{StaticResource BodyMutedStyle}"
+                                       TextWrapping="Wrap" Margin="0,3,0,0" />
+                          </StackPanel>
+                          <TextBlock Grid.Column="1" Text="{Binding Status}" Foreground="{Binding Color}"
+                                     FontWeight="SemiBold" TextAlignment="Right" TextWrapping="Wrap" />
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </Expander>
+              </StackPanel>
+            </Border>
             <Border Background="{DynamicResource RaisedPanelBrush}"
                     BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
@@ -1357,29 +1396,6 @@
                            VerticalAlignment="Center" />
               </Grid>
             </Border>
-
-            <Grid Margin="0,0,0,14">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-              </Grid.ColumnDefinitions>
-              <StackPanel Margin="0,0,24,0">
-
-                <TextBlock Text="Save a support-ready snapshot" Style="{StaticResource SectionTitleStyle}" Margin="0,6,0,0" />
-                <TextBlock Text="Exports local status only. No report is uploaded automatically."
-                           Style="{StaticResource BodyMutedStyle}"
-                           TextWrapping="Wrap"
-                           Margin="0,5,0,0" />
-              </StackPanel>
-              <WrapPanel Grid.Column="1" VerticalAlignment="Center">
-                <Button Content="View logs" Click="ViewLogs_Click" Margin="0,0,8,0" />
-                <Button x:Name="ExportButton"
-                        Content="Export report"
-                        Style="{StaticResource PrimaryButtonStyle}"
-                        Click="Export_Click"
-                        IsEnabled="False" />
-              </WrapPanel>
-            </Grid>
 
             <Border Style="{StaticResource CardStyle}" Padding="0">
               <StackPanel>

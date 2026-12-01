@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using PiuLink.Host.Core.Access;
@@ -12,24 +13,27 @@ namespace PiuLink.Host;
 
 public partial class MainWindow
 {
-    private FrameworkElement? _accessSecurity;
+    private FrameworkElement? _identityFields;
 
     private FrameworkElement BuildDeviceAccessSettings()
     {
         var password = new PasswordBox { MaxLength = 128 };
         var passwordStatus = new TextBlock();
-        var plain = new System.Windows.Controls.TextBox { MaxLength = 128, Visibility = Visibility.Collapsed };
-        var reveal = new Button { Content = "查看" };
-        var address = new TextBlock { FontSize = 22, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+        var plain = new System.Windows.Controls.TextBox { MaxLength = 128, IsUndoEnabled = false, Visibility = Visibility.Collapsed };
+        var reveal = new Button { Content = "显示", MinHeight = 28, MinWidth = 44, Padding = new Thickness(6, 2, 6, 2),
+            Margin = new Thickness(0, 4, 4, 4), HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+        AutomationProperties.SetName(reveal, "显示连接密码");
+        var address = new TextBlock { FontSize = 16, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
         var fingerprint = new TextBlock { FontFamily = new System.Windows.Media.FontFamily("Consolas"), TextWrapping = TextWrapping.Wrap };
         var remainingAddresses = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 4) };
-        var addressOptions = new Expander { Header = "其他网络地址", Content = remainingAddresses, Margin = new Thickness(0, 8, 0, 0) };
+        var addressOptions = Disclosure(HostSymbol.Address, Stack(remainingAddresses));
+        addressOptions.Header = "其他网络地址";
         const double labelColumnWidth = 88;
         static Grid Field(string caption, FrameworkElement content)
         {
             var row = new Grid { Margin = new Thickness(0, 8, 0, 8) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(labelColumnWidth) });
-            row.ColumnDefinitions.Add(new ColumnDefinition());
+            row.ColumnDefinitions.Add(new ColumnDefinition { MaxWidth = 420 });
             var label = new TextBlock { Text = caption, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0), TextWrapping = TextWrapping.Wrap };
             label.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             row.Children.Add(label);
@@ -47,7 +51,8 @@ public partial class MainWindow
             plain.Clear();
             plain.Visibility = Visibility.Collapsed;
             password.Visibility = Visibility.Visible;
-            reveal.Content = "查看";
+            reveal.Content = "显示";
+            AutomationProperties.SetName(reveal, "显示连接密码");
             masking = false;
         }
         reveal.Click += async (_, _) => {
@@ -58,18 +63,24 @@ public partial class MainWindow
             plain.Visibility = Visibility.Visible;
             password.Visibility = Visibility.Collapsed;
             reveal.Content = "隐藏";
+            AutomationProperties.SetName(reveal, "隐藏连接密码");
         };
-        var save = new Button { Content = "保存密码", IsEnabled = false };
+        var save = new Button { Content = "保存密码", IsEnabled = false, Visibility = Visibility.Collapsed };
         bool saving = false;
         void Edited()
         {
             if (!loaded || saving || masking) return;
             passwordStatus.Text = "密码已修改，保存后生效。";
+            save.Visibility = Visibility.Visible;
             save.IsEnabled = true;
         }
         password.PasswordChanged += (_, _) => Edited();
         plain.TextChanged += (_, _) => { if (plain.IsVisible) Edited(); };
-        var allowPublic = new CheckBox { Content = "允许公网直连" };
+        var allowPublic = new CheckBox { Content = "允许公网直连", MinHeight = 32, VerticalContentAlignment = VerticalAlignment.Center };
+        allowPublic.ToolTip = "允许其他网络上的设备直接连接。关闭后仍可在同一局域网连接。";
+        AutomationProperties.SetHelpText(allowPublic, (string)allowPublic.ToolTip);
+        var publicStatus = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        publicStatus.SetResourceReference(TextBlock.ForegroundProperty, "WarningBrush");
         var devices = new ComboBox { HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch, DisplayMemberPath = nameof(ConnectedDevice.DisplayLabel) };
         var deviceStatus = new TextBlock();
         var trust = new Button { Content = "设为信任", IsEnabled = false };
@@ -146,11 +157,13 @@ public partial class MainWindow
                 saving = false;
                 password.IsEnabled = reveal.IsEnabled = true;
                 save.IsEnabled = !applied;
+                save.Visibility = applied ? Visibility.Collapsed : Visibility.Visible;
             }
         };
         allowPublic.Click += async (_, _) =>
         {
             allowPublic.IsEnabled = false;
+            publicStatus.Visibility = Visibility.Collapsed;
             try
             {
                 bool enable = allowPublic.IsChecked == true;
@@ -159,7 +172,11 @@ public partial class MainWindow
                 await GetDeviceAccess().SetPublicAsync(enable, CancellationToken.None);
                 RefreshInviteRoute();
             }
-            catch (Exception error) { passwordStatus.Text = "公网直连设置未能保存。"; _ = _log.WriteAsync(error.GetType().Name); }
+            catch (Exception error) {
+                publicStatus.Text = "公网直连设置未能保存。";
+                publicStatus.Visibility = Visibility.Visible;
+                _ = _log.WriteAsync(error.GetType().Name);
+            }
             finally { allowPublic.IsChecked = _deviceAccess?.PublicEnabled == true; allowPublic.IsEnabled = true; }
         };
         trust.Click += async (_, _) =>
@@ -197,36 +214,42 @@ public partial class MainWindow
         };
 
         var passwordControls = new Grid();
-        passwordControls.ColumnDefinitions.Add(new ColumnDefinition());
-        passwordControls.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        passwordControls.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        passwordControls.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        passwordControls.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         foreach (System.Windows.Controls.Control field in new System.Windows.Controls.Control[] { password, plain }) {
             field.Height = 40;
-            field.Padding = new Thickness(10, 3, 10, 3);
+            field.Padding = new Thickness(10, 3, 60, 3);
             field.VerticalContentAlignment = VerticalAlignment.Center;
         }
-        Grid.SetColumn(reveal, 1);
-        Grid.SetColumn(save, 2);
-        reveal.Margin = save.Margin = new Thickness(8, 0, 0, 0);
+        save.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
+        save.Margin = new Thickness(0, 6, 0, 0);
+        Grid.SetRow(save, 1);
         passwordControls.Children.Add(password);
         passwordControls.Children.Add(plain);
         passwordControls.Children.Add(reveal);
         passwordControls.Children.Add(save);
         var actions = Buttons(refresh, trust, remove);
         actions.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
-        var security = Disclosure(HostSymbol.Shield, Stack(
+        var trustSettings = Disclosure(HostSymbol.Shield, Stack(
             Field("已连接设备", devices),
             Field("授权状态", deviceStatus),
-            Field("设备操作", actions),
-            allowPublic));
-        security.Header = "设备信任与公网设置";
-        security.IsExpanded = true;
-        _accessSecurity = security;
-        security.Expanded += (_, _) => Refresh();
-        var settings = Stack(Field("本机 IP", address), Field("主机标识", fingerprint), Field("连接密码", passwordControls), passwordStatus, addressOptions);
-        System.Windows.Automation.AutomationProperties.SetName(password, "连接密码");
-        System.Windows.Automation.AutomationProperties.SetName(plain, "连接密码（可见）");
-        passwordStatus.Margin = new Thickness(labelColumnWidth, 0, 0, 0);
+            Field("设备操作", actions)));
+        trustSettings.Header = "已连接设备与信任";
+        trustSettings.Expanded += (_, _) => Refresh();
+        AutomationProperties.SetName(devices, "已连接设备");
+        var passwordFields = Stack(passwordControls, passwordStatus);
+        _identityFields = Stack(Heading("本机地址与标识"), Field("本机 IP", address), Field("主机标识", fingerprint), addressOptions);
+        _identityFields.Focusable = true;
+        System.Windows.Input.KeyboardNavigation.SetIsTabStop(_identityFields, false);
+        AutomationProperties.SetName(_identityFields, "本机地址与标识");
+        var settings = Stack(
+            Heading("连接权限"), allowPublic, publicStatus,
+            Field("连接密码", passwordFields),
+            _identityFields, trustSettings);
+        AutomationProperties.SetName(password, "连接密码");
+        AutomationProperties.SetName(plain, "连接密码（可见）");
+        AutomationProperties.SetLiveSetting(passwordStatus, AutomationLiveSetting.Polite);
+        AutomationProperties.SetLiveSetting(publicStatus, AutomationLiveSetting.Polite);
         passwordStatus.TextWrapping = TextWrapping.Wrap;
         passwordStatus.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
         settings.IsVisibleChanged += (_, _) => { if (settings.IsVisible) Refresh(); else Mask(); };

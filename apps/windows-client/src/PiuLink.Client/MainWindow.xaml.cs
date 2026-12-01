@@ -138,6 +138,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         StreamSurface.StreamMouseHWheel += amount => _activeStream?.HScroll(amount);
         StreamSurface.Keyboard += (key,action,modifiers) => _activeStream?.Keyboard(key,action,modifiers);
         DataContext = this;
+        Hosts.CollectionChanged += (_, _) => RefreshHomeDevices();
         foreach (var combo in new[] { ResolutionCombo, FpsCombo, BitrateCombo, DisplayModeCombo, CodecCombo, AudioConfigCombo, CaptureSystemKeysCombo, ColorRangeCombo, GamepadDeadzoneCombo, HostDisplayCombo, DisplayScaleCombo })
             combo.SelectionChanged += StreamSetting_Changed;
         foreach (var check in new[] { GatherWindowsCheckBox, HdrCheckBox, DesktopMouseCheckBox, AutoBitrateCheckBox, ContentAdaptiveCheckBox, PerformanceOverlayCheckBox,
@@ -156,6 +157,15 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     private readonly List<HostProfile> _localHistory = [];
     private HostProfile? SelectedHost => HostsList.SelectedItem as HostProfile;
 
+    private void RefreshHomeDevices()
+    {
+        const int maxRecentDevices = 3;
+        HomeRecentHosts.ItemsSource = Hosts.OrderByDescending(host => host.LastConnectedAt)
+            .ThenByDescending(host => host.CreatedAt).Take(maxRecentDevices).ToArray();
+        AllDevicesButton.Visibility = Hosts.Count > maxRecentDevices ? Visibility.Visible : Visibility.Collapsed;
+        NoDevicesHint.Visibility = Hosts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
         bool local = _localSettings != null;
@@ -164,11 +174,14 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         HomePage.IsVisibleChanged += (_, _) => { if (HomePage.IsVisible) RefreshGuideLanguage(); };
         SupportGroup.IsVisibleChanged += (_, _) => { if (SupportGroup.IsVisible) RefreshGuideLanguage(); };
         InviteLocal.IsEnabled = local;
-        if (!local) InviteHint.Text = "本机保留现有远控服务。你可以在首页连接其他电脑。";
+        if (!local)
+        {
+            InviteLocal.Visibility = Visibility.Collapsed;
+            InviteHint.Text = "要从其他设备连接本机，请安装或修复 PiuLink Windows 套件。";
+        }
         LocalSettingsHint.Text = local ? "通过邀请或本机 IP 连接，核对对方身份后选择授权方式。" : InviteHint.Text;
         ApplyAppearance();
         SectionMarker.Track(HomeNav);
-        Hosts.CollectionChanged += (_, _) => NoDevicesHint.Visibility = Hosts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         await ClientLog.WriteAsync("Client started");
         _engineLocation = _engineLocator.Locate();
@@ -210,7 +223,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             }
 
             _hostsLoaded = true;
-            if (hosts.Count == 0 && !_guideUsed && !GuideWasDismissed())
+            if (Hosts.Count == 0 && !_guideUsed && !GuideWasDismissed())
                 FirstConnectionGuide.IsExpanded = true;
             if (Hosts.Count > 0)
             {
@@ -1287,6 +1300,13 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
     }
 
+    private void NavigationGroup_Changed(object sender, RoutedEventArgs e)
+    {
+        if (sender is Expander { Content: Panel items } group &&
+            items.Children.OfType<RadioButton>().FirstOrDefault(item => item.IsChecked == true) is { } selected)
+            SectionMarker.Track(group.IsExpanded ? selected : group);
+    }
+
     private void SettingsTab_Checked(object sender, RoutedEventArgs e)
     {
         if (IsLoaded && sender is RadioButton button) SelectSettingsTab(button.Name[..^3]);
@@ -1302,7 +1322,14 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         if (localSection && _localSettings != null) HomeReceiverBody.Content = null;
         if (localSection && _localSettings != null)
             LocalSettingsBody.Content = _localSettings.GetSection(tab);
-        (tab switch { "Devices" or "Input" or "Picture" => ControlCategory, "Appearance" or "Support" => GeneralCategory, _ => ReceiverCategory }).IsExpanded = true;
+        var category = tab switch
+        {
+            "Picture" or "Input" => ControlCategory,
+            "Screen" or "Network" or "Service" => ReceiverCategory,
+            "Appearance" or "Support" => GeneralCategory,
+            _ => null
+        };
+        if (category != null) category.IsExpanded = true;
         foreach (var item in new (RadioButton, FrameworkElement?)[] { (DevicesTab, DevicesPage), (AccessTab, null), (ScreenTab,null), (NetworkTab,null), (ServiceTab,null), (PictureTab, PictureGroup), (InputTab, InputGroup), (SupportTab, SupportGroup), (AppearanceTab, AppearanceGroup) })
         {
             bool selected = item.Item1.Name == tab + "Tab";
@@ -1344,6 +1371,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         else if (FindName(section + "Tab") is RadioButton tab && tab.IsChecked != true && IsLoaded) tab.IsChecked = true;
         else SelectSettingsTab(section);
     }
+    private void OpenDevices_Click(object sender, RoutedEventArgs e) => OpenSection("Devices");
     private void OpenLocalAccess_Click(object sender, RoutedEventArgs e) => OpenSection("Access");
 
     private async void Address_KeyDown(object sender, KeyEventArgs e)

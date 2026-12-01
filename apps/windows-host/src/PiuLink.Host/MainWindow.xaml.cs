@@ -174,7 +174,8 @@ public partial class MainWindow : Window
             _displayCompanion.PrepareAuthorizedDevice = (permit, owner, request, peer, local, apply, token) =>
                 GetDeviceAccess().PrepareAsync(permit, owner, request, peer, local, apply, token);
         }
-        _displayCompanion.Start();
+        if (!_displayCompanion.Start())
+            _ = _log.WriteAsync($"Display companion failed to listen on TCP {DisplayCompanionServer.Port}: {_displayCompanion.StartFailure}");
         _fileTransferServer = new FileTransferServer(_fileTransferPairings.Validate, _log,
             PairedDisplaySecurity.IsPaired, PairedDisplaySecurity.LoadServerCertificate,
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "PiuLink"));
@@ -422,13 +423,19 @@ public partial class MainWindow : Window
 
     private async Task RefreshAsync()
     {
+        if (!RefreshButton.IsEnabled) return;
         RefreshButton.IsEnabled = false;
+        LocalHostDiagnosticsRefresh.IsEnabled = false;
         SetCheckingState();
 
         try
         {
-            _snapshot = await _diagnostics.CheckAsync();
+            var snapshotTask = _diagnostics.CheckAsync();
+            var localTask = CheckLocalHostAsync(snapshotTask);
+            await Task.WhenAll(snapshotTask, localTask);
+            _snapshot = await snapshotTask;
             Render(_snapshot);
+            RenderLocalChecks(await localTask);
             await _log.WriteAsync(
                 $"Diagnostics complete. Ready={_snapshot.IsReady}; Tailscale={_snapshot.Tailscale.State}; Sunshine={_snapshot.Sunshine.State}");
         }
@@ -440,6 +447,7 @@ public partial class MainWindow : Window
         finally
         {
             RefreshButton.IsEnabled = true;
+            LocalHostDiagnosticsRefresh.IsEnabled = true;
         }
     }
 
@@ -454,6 +462,11 @@ public partial class MainWindow : Window
         HeroStatusDescription.Text = "PiuLink is checking networking and streaming services.";
         DiagnosticsOverallStatus.Text = "Running all checks…";
         DiagnosticsCheckedAt.Text = "Checking now";
+        LocalHostDiagnosisTitle.Text = "正在检查本机连接…";
+        LocalHostDiagnosisTitle.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        LocalHostDiagnosisDetail.Text = "正在检查 Windows 服务、串流入口、屏幕授权和恢复状态。";
+        LocalHostDiagnosisRows.ItemsSource = null;
+        ExportButton.IsEnabled = false;
         TailscaleGuideStatusText.Text = UiText("Checking");
         TailscaleGuideStatusDetail.Text = UiText("Checking whether Tailscale is installed…");
         _trayNetworkStatus.Text = "Private network · Checking";
@@ -683,6 +696,9 @@ public partial class MainWindow : Window
         DiagnosticsOverallStatus.Text = "Diagnostics failed";
         DiagnosticsOverallStatus.Foreground = errorBrush;
         DiagnosticsCheckedAt.Text = "Check failed";
+        LocalHostDiagnosisTitle.Text = "本机检查未完成";
+        LocalHostDiagnosisTitle.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush");
+        LocalHostDiagnosisDetail.Text = "请重新检查，或打开运行日志查看失败原因。";
         _trayNetworkStatus.Text = "Private network · Check failed";
         _traySunshineStatus.Text = "Streaming host · Check failed";
     }
@@ -1098,7 +1114,7 @@ public partial class MainWindow : Window
 
     private void OpenDiagnostics_Click(object sender, RoutedEventArgs e)
     {
-        if (_desktop != null) { OpenIntegrated("Service"); Reveal(DiagnosticsSunshineDetail); return; }
+        if (_desktop != null) { OpenIntegrated("Service"); Reveal(LocalHostDiagnosticsPanel); return; }
         DiagnosticsNavButton.IsChecked = true;
     }
 
@@ -1384,7 +1400,12 @@ public partial class MainWindow : Window
             return;
         }
 
-        File.WriteAllText(dialog.FileName, HostDiagnosticsService.FormatReport(_snapshot));
+        var report = HostDiagnosticsService.FormatReport(_snapshot);
+        if (_localChecks.Count != 0)
+            report += Environment.NewLine + "本机连接诊断" + Environment.NewLine +
+                string.Join(Environment.NewLine, _localChecks.Select(check => $"{check.Name} · {check.Status} — {check.Detail}")) +
+                Environment.NewLine;
+        File.WriteAllText(dialog.FileName, report);
         _exportFeedbackCancellation?.Cancel();
         _exportFeedbackCancellation = new CancellationTokenSource();
         ExportButton.Content = "Report saved";

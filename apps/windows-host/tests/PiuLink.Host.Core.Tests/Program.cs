@@ -21,6 +21,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Tailscale status with empty TailscaleIPs array does not crash", TestTailscaleEmptyIps),
     ("Missing Tailscale is reported", TestTailscaleMissing),
     ("Host readiness accepts a healthy LAN or Tailscale route", TestHostReadiness),
+    ("The local streaming probe validates the service response", TestLocalStreamingResponse),
     ("Firewall rule JSON supports one or many rules", TestFirewallRuleParsing),
     ("Artifact hash verification rejects mismatches", TestArtifactHashVerification),
     ("Sunshine overview uses local basic authentication", TestSunshineOverview),
@@ -132,6 +133,22 @@ static Task TestHostReadiness()
     AssertEqual(true, lan.IsReady);
     AssertEqual(true, lan.ConnectionSummary.Contains("192.0.2.5"));
     AssertEqual(false, (lan with { Sunshine = ready with { State = ComponentState.Missing } }).IsReady);
+    return Task.CompletedTask;
+}
+
+static Task TestLocalStreamingResponse()
+{
+    const string info = "<root status_code=\"200\"><uniqueid>test</uniqueid><currentgame>0</currentgame></root>";
+    static bool Accepts(string payload)
+    {
+        using var content = new MemoryStream(Encoding.UTF8.GetBytes(payload));
+        return LocalStreamingProbe.IsServerInfo(content);
+    }
+
+    AssertEqual(true, Accepts(info));
+    AssertEqual(false, Accepts("<html><title>Other local service</title></html>"));
+    AssertEqual(false, Accepts(info.Replace("200", "503", StringComparison.Ordinal)));
+    AssertEqual(false, Accepts("<!DOCTYPE root []>" + info));
     return Task.CompletedTask;
 }
 

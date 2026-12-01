@@ -37,6 +37,8 @@ public sealed class DisplayCompanionServer : IDisposable
     private readonly CancellationTokenSource _shutdown = new();
     private TcpListener? _listener;
     private Task? _acceptLoop;
+    internal bool IsListening => _listener is not null && _acceptLoop is { IsCompleted: false };
+    internal SocketError? StartFailure { get; private set; }
     private readonly SemaphoreSlim _connections = new(24, 24);
     private readonly SemaphoreSlim _microphone = new(1, 1);
     internal Func<string, string, CancellationToken, Task<bool>> OwnsActiveSession { get; set; } =
@@ -103,11 +105,14 @@ public sealed class DisplayCompanionServer : IDisposable
             _listener.Server.DualMode = true;
             _listener.Start();
             _acceptLoop = AcceptLoopAsync(_shutdown.Token);
+            StartFailure = null;
             return true;
         }
-        catch (SocketException)
+        catch (SocketException error)
         {
+            _listener?.Stop();
             _listener = null;
+            StartFailure = error.SocketErrorCode;
             return false;
         }
     }

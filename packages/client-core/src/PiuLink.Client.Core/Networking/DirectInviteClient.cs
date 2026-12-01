@@ -73,7 +73,7 @@ internal static class DirectInviteClient
             var publicDirect = invite.HostKey is not null && peerInfo.TryGetProperty("publicDirect", out var status) &&
                 status.ValueKind == JsonValueKind.String ? status.GetString() : null;
             if (publicDirect == "disabled")
-                throw new PublicConnectionException("主机的公网入口未开启。请在被控电脑的「允许连接与配对」中开启「允许公网直连」，也可以连接到同一局域网后重试。");
+                throw new PublicConnectionException("主机的公网入口未开启。请在对方电脑上开启「允许公网直连」，也可以连接到同一局域网后重试。");
             using var rsa = peer.GetRSAPublicKey() ?? throw new IOException("Host 邀请证书无效。");
             using var signing = identity.GetRSAPrivateKey() ?? throw new IOException("客户端身份缺少签名密钥。");
             var secret = RandomNumberGenerator.GetBytes(32);

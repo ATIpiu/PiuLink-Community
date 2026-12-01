@@ -195,40 +195,34 @@ public partial class MainWindow
 
     private FrameworkElement BuildSharingOverview()
     {
-        var credentials = BuildDeviceAccessSettings();
-        var heading = new TextBlock { Text = "连接邀请", FontSize = 16, FontWeight = FontWeights.SemiBold };
         var invite = Inline(InviteButton);
-        invite.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
-        invite.Margin = new Thickness(0, 16, 0, 0);
-        var status = Inline(InviteStatus);
-        status.Margin = new Thickness(0, 8, 0, 0);
-        var qr = new Button { Content = "显示邀请二维码", HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Margin = new Thickness(0, 10, 0, 0) };
-        qr.Click += ShowInviteQr;
-        _guideInviteTarget.Child = Stack(heading, status, invite, qr, Inline(InviteLinkFallback));
-        var invitation = new Border { Child = _guideInviteTarget };
-        invitation.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
-        var overview = new Grid();
-        overview.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
-        overview.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
-        overview.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        overview.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        overview.Children.Add(credentials);
-        overview.Children.Add(invitation);
-        void ArrangeOverview(bool wide)
+        // The connection form above owns the page's primary action.
+        invite.ClearValue(StyleProperty);
+        var qr = ActionButton("显示邀请二维码", ShowInviteQr);
+        AutomationProperties.SetHelpText(qr, "在手机或平板的 PiuLink 中扫码连接。");
+        var identity = ActionButton("本机 IP 与标识", (_, _) =>
         {
-            Grid.SetColumnSpan(credentials, wide ? 1 : 2);
-            Grid.SetColumn(invitation, wide ? 1 : 0);
-            Grid.SetColumnSpan(invitation, wide ? 1 : 2);
-            Grid.SetRow(invitation, wide ? 0 : 1);
-            invitation.BorderThickness = wide ? new Thickness(1, 0, 0, 0) : new Thickness(0, 1, 0, 0);
-            invitation.Padding = wide ? new Thickness(24, 0, 0, 0) : new Thickness(0, 16, 0, 0);
-            invitation.Margin = wide ? new Thickness(26, 0, 0, 0) : new Thickness(0, 18, 0, 0);
+            if (_desktop is not PiuLink.Desktop.ISuiteNavigation navigation || _identityFields is not { } fields) return;
+            navigation.OpenSection("Access");
+            fields.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+            {
+                if (!fields.IsVisible) return;
+                fields.Focus();
+                fields.BringIntoView();
+            }));
+        });
+        var actions = Buttons(invite, qr, identity);
+        foreach (var button in new[] { invite, qr, identity })
+        {
+            button.MinHeight = 36;
+            button.Padding = new Thickness(14, 5, 14, 5);
+            button.Margin = new Thickness(0, 2, 8, 2);
         }
-        ArrangeOverview(false);
-        overview.SizeChanged += (_, args) => {
-            if (args.WidthChanged) ArrangeOverview(args.NewSize.Width >= 610);
-        };
-        return overview;
+        var status = Inline(InviteStatus);
+        status.Margin = new Thickness(0, 6, 0, 0);
+        AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
+        _guideInviteTarget.Child = Stack(actions, status, Inline(InviteLinkFallback));
+        return _guideInviteTarget;
     }
 
     private void BuildSections()
@@ -264,11 +258,12 @@ public partial class MainWindow
                 Group("配对新设备", deviceName, _guidePinTarget, Inline(PairingStatusText)),
                 PairedDevicesSection(), connectionOptions);
 
-        if (deviceAccess && _accessSecurity is not null)
-            {
+        if (deviceAccess)
+        {
+            var deviceSettings = BuildDeviceAccessSettings();
             var pin = Disclosure(HostSymbol.Shield, Stack(_guidePinTarget, Inline(PairingStatusText)));
             pin.Header = "手机显示四位配对码？";
-            _sections["AccessOptions"] = Stack(pin, _accessSecurity, connectionOptions);
+            _sections["AccessOptions"] = Stack(deviceSettings, pin, connectionOptions);
         }
 
         var recovery = Disclosure(HostSymbol.Recovery, Stack(
@@ -304,26 +299,35 @@ public partial class MainWindow
         var editor = Inline(SunshineConfigurationEditor);
         editor.MaxHeight = 180;
         var guardian = ToggleRow(SessionGuardianCheckBox);
-        _sections["Service"] = Stack(
+        var reportDetails = Disclosure(HostSymbol.Diagnostics, Stack(
             Row("诊断结果", DiagnosticsOverallStatus, DiagnosticsCheckedAt),
             Row("专用网络", DiagnosticsTailscaleStatus, DiagnosticsTailscaleDetail),
             Row("远程服务", DiagnosticsSunshineStatus, DiagnosticsSunshineDetail),
             Row("本地连接", DiagnosticsEndpointStatus, DiagnosticsEndpointDetail),
             Row("防火墙", DiagnosticsFirewallStatus, DiagnosticsFirewallDetail),
-            Row("图形设备", DiagnosticsGpuStatus, DiagnosticsGpuDetail),
-            Row("运行日志", ActionButton("查看日志", ViewLogs_Click)), _serviceLogs,
-            Row("诊断报告", ExportButton), Heading("本机状态"),
-            Row("连接地址", CopyButton, ConnectionText), Row("电脑", DeviceText), Row("系统", SystemText), Row("显卡", GpuText),
+            Row("图形设备", DiagnosticsGpuStatus, DiagnosticsGpuDetail)));
+        reportDetails.Header = "网络与硬件详情";
+        var management = Disclosure(HostSymbol.Configuration, Stack(
+            Row("连接地址", CopyButton, ConnectionText), Row("电脑", DeviceText), Row("系统", SystemText),
             Row("管理连接", Buttons(SunshineConnectButton, SunshineRefreshButton), SunshineControlStatusText),
             Row("可用应用", SunshineAppsCountText), Row("已配对设备数", SunshineClientsCountText),
             Row("当前会话", SunshineSessionStateText, SunshineSessionStatusText), guardian,
-            Inline(SessionGuardianStatusText), Inline(EndSunshineSessionButton), Inline(SunshineInstallCard),
-            Heading("远程麦克风"), Row("麦克风驱动", InstallMicrophoneDeviceButton, MicrophoneDeviceStatus),
-            Row("系统声音", ActionButton("声音设置", OpenMicrophoneSettings_Click)),
-            Heading("远程终端"), Row("Windows 用户名", SshUsernameBox), Row("终端端口", SshPortBox),
+            Inline(SessionGuardianStatusText), Inline(EndSunshineSessionButton), Inline(SunshineInstallCard)));
+        management.Header = "本机管理";
+        var microphone = Disclosure(HostSymbol.Microphone, Stack(
+            Row("麦克风驱动", InstallMicrophoneDeviceButton, MicrophoneDeviceStatus),
+            Row("系统声音", ActionButton("声音设置", OpenMicrophoneSettings_Click))));
+        microphone.Header = "远程麦克风";
+        var terminal = Disclosure(HostSymbol.Terminal, Stack(
+            Row("Windows 用户名", SshUsernameBox), Row("终端端口", SshPortBox),
             Row("终端账号", ActionButton("保存", SaveSshDefaults_Click)),
-            Row("终端服务", Buttons(ActionButton("启用", EnableOpenSsh_Click), ActionButton("停止", DisableOpenSsh_Click)), SshTerminalStatusText),
-            Heading("高级配置"), Row("服务配置文件", LoadSunshineConfigurationButton), editor,
-            Row("应用配置", SaveSunshineConfigurationButton, SunshineConfigurationStatusText));
+            Row("终端服务", Buttons(ActionButton("启用", EnableOpenSsh_Click), ActionButton("停止", DisableOpenSsh_Click)), SshTerminalStatusText)));
+        terminal.Header = "远程终端";
+        var configuration = Disclosure(HostSymbol.Configuration, Stack(
+            Row("服务配置文件", LoadSunshineConfigurationButton), editor,
+            Row("应用配置", SaveSunshineConfigurationButton, SunshineConfigurationStatusText)));
+        configuration.Header = "高级配置";
+        _sections["Service"] = Stack(Inline(LocalHostDiagnosticsPanel), _serviceLogs, reportDetails,
+            management, microphone, terminal, configuration);
     }
 }

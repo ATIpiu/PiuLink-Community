@@ -289,6 +289,8 @@ internal static class Program
         var manageAccess = (Button)shell.FindName("ManageAccessButton");
         var settingsOptions = (ContentControl)shell.FindName("SettingsAccessOptions");
         Check(manageAccess.IsEnabled && settingsOptions.Content == null, "home provides a dedicated access settings action");
+        foreach (var group in new[] { "ControlCategory", "ReceiverCategory", "GeneralCategory" })
+            Check(!((Expander)shell.FindName(group)).IsExpanded, group + " starts collapsed on the connection home");
         foreach (var route in new[] { "Access", "Screen", "Network", "Service", "Access" }) {
             shell.OpenSection(route);
             Check(ReferenceEquals(settingsOptions.Content, route == "Access" ? local.GetAccessOptions() : null),
@@ -323,6 +325,24 @@ internal static class Program
                   Math.Abs(buttonStart.X - inputStart.X - address.ActualWidth - 8) < 1,
                   $"address and connect share a row without overlap at {width}");
         }
+        var recentlyConnected = (ItemsControl)shell.FindName("HomeRecentHosts");
+        var allDevices = (Button)shell.FindName("AllDevicesButton");
+        var now = DateTimeOffset.UtcNow;
+        for (int i = 0; i < 4; i++)
+            shell.Hosts.Add(new HostProfile(Guid.NewGuid(), "设备 " + i, "192.0.2." + (10 + i), now.AddDays(-10),
+                LastConnectedAt: now.AddMinutes(-i)));
+        Check(recentlyConnected.Items.Count == 3 && ReferenceEquals(recentlyConnected.Items[0], shell.Hosts[0]) &&
+              allDevices.Visibility == Visibility.Visible, "home surfaces the three most recently connected devices");
+        shell.Hosts[3] = shell.Hosts[3] with { LastConnectedAt = now.AddMinutes(1) };
+        Check(ReferenceEquals(recentlyConnected.Items[0], shell.Hosts[3]), "reconnecting promotes a device immediately");
+        allDevices.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Check(((RadioButton)shell.FindName("DevicesTab")).IsChecked == true &&
+              ((ListBox)shell.FindName("HostsList")).Items.Count == 4, "all saved devices remain reachable");
+        shell.Hosts.Clear();
+        shell.OpenSection("Home");
+        Check(recentlyConnected.Items.IsEmpty && allDevices.Visibility == Visibility.Collapsed &&
+              ((TextBlock)shell.FindName("NoDevicesHint")).Visibility == Visibility.Visible,
+              "clearing device history returns home to its empty state");
         var guideLink = (Button)shell.FindName("GuideFromHome");
         guideLink.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         var guide = (Expander)shell.FindName("BeginnerGuide");

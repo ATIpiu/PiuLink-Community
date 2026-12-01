@@ -19,7 +19,7 @@ public partial class MainWindow
         var target = await WindowsAccessTarget.FindAsync(endpoint, host.InviteLink, token);
         if (target == null) return null;
         if (target.RequiresComparison && PiuLink.Desktop.DesktopDialog.Show(this,
-            $"请与对方电脑首页核对主机标识 {target.Fingerprint[..16]}。两端一致后再连接。",
+            $"请在对方电脑的「允许连接本机」中核对主机标识 {target.Fingerprint[..16]}。两端一致后再连接。",
             "首次使用 IP 连接", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK)
             throw new OperationCanceledException();
         var result = await target.AuthorizeAsync(null, false, token);

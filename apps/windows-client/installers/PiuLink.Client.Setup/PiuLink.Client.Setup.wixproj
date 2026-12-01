@@ -14,5 +14,12 @@
   <Target Name="PublishClient" BeforeTargets="BeforeBuild">
     <Error Condition="'$(ClientVersion)' == ''" Text="The Windows client project is missing its Version." />
     <Exec Command="pwsh.exe -NoProfile -File &quot;$(MSBuildThisFileDirectory)..\Build-Client.ps1&quot; -OutputDirectory &quot;$(PublishDirectory)&quot; -SkipArchive" />
+    <!-- The staging path can change between builds of the same version. Rebind
+         the MSI to the files just published even when the old tree still exists. -->
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Touch Files="$(IntermediateOutputPath)client-published.stamp" AlwaysCreate="true" />
+    <ItemGroup>
+      <Content Include="$(IntermediateOutputPath)client-published.stamp" />
+    </ItemGroup>
   </Target>
 </Project>
