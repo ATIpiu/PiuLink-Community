@@ -366,6 +366,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 被控端切换到 Rust 串流引擎",
+    tag: "windows-0.2.226",
+    date: "2026-12-01",
+    changes: ["Windows 0.2.226 套件包含被控端和控制端。安卓 0.3.343 支持使用已有配对卡连接，断开后可从同一张卡再次进入桌面。"],
+  },
+  {
     title: "iOS 和鸿蒙可直接编辑视频尺寸",
     tag: "ios-0.1.12",
     date: "2026-12-01",
@@ -883,7 +889,7 @@ function Community() {
 function AboutProduct() {
   return <section className="wrap product-about" aria-labelledby="about-title">
     <h2 id="about-title">关于 PiuLink</h2>
-    <p>PiuLink 是基于 Sunshine、兼容 Moonlight 的跨平台远程桌面与游戏串流工具。用手机、平板、电视或另一台电脑连接自己的电脑，访问桌面和应用，并使用键鼠、触控或手柄。</p>
+    <p>PiuLink 是兼容 Moonlight 的跨平台远程桌面与游戏串流工具。Windows 被控端使用独立的 Rust 串流引擎。用手机、平板、电视或另一台电脑连接自己的电脑，访问桌面和应用，并使用键鼠、触控或手柄。</p>
     <p>Windows 整合版包含控制端和被控端，其他平台的功能、安装和测试范围见各平台下载说明。建议先在同一局域网完成配对；异地直连取决于网络，邀请功能属于实验功能，PiuLink 不提供音视频中转。</p>
     <p><a href={base + "help/beginners.html"}>中文安装指南</a> · <a href={base + "help/beginners-en.html"}>English installation guide</a> · <a href={base + "help/about-en.html"}>About PiuLink in English</a></p>
   </section>;

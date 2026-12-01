@@ -5,7 +5,7 @@ import { platforms } from '../src/catalog.js';
 const html = readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8');
 assert.match(html, /<link rel="canonical" href="https:\/\/blog\.atipiu\.org\/piulink\/"/);
 assert.match(html, /<h1>PiuLink：远程桌面与游戏串流<\/h1>/);
-assert.match(html, /基于 Sunshine、兼容 Moonlight/);
+assert.match(html, /兼容 Moonlight/);
 assert.match(html, /安装与连接/);
 assert.match(html, /"@type":"SoftwareApplication"/);
 assert.doesNotMatch(html, /<meta[^>]+(?:noindex|nofollow)/i);
