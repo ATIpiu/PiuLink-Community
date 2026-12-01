@@ -349,7 +349,7 @@ public class ComputerManagerService extends Service {
                     rememberAcceptedInvitation(found.uuid, link);
                     return true;
                 }
-                found = resolveInvite(expected, invite, directOnly);
+                found = resolveInvite(expected, invite, directOnly, progress);
             } catch (IOException failure) {
                 // An already-paired LAN computer remains reachable during a directory outage.
                 // Explicit offline/revoked responses and newly supplied rooms must still fail.
@@ -373,7 +373,7 @@ public class ComputerManagerService extends Service {
             expected.uuid = invite.uuid;
             ComputerDetails saved = getComputer(invite.uuid);
             if (saved != null) expected.serverCert = saved.serverCert;
-            ComputerDetails found = resolveInvite(expected, invite, directOnly);
+            ComputerDetails found = resolveInvite(expected, invite, directOnly, progress);
             if (found == null || found.activeAddress == null) return false;
             byte[] secret = invite.invitationSecret();
             try { return registerAuthorized(found, invite.hostKey, link, password, secret, askOwner, progress, cancellation); }
@@ -1186,8 +1186,14 @@ public class ComputerManagerService extends Service {
     }
 
     private ComputerDetails resolveInvite(ComputerDetails details, HostInvite invite, boolean directOnly) throws IOException, InterruptedException {
+        return resolveInvite(details, invite, directOnly, null);
+    }
+
+    private ComputerDetails resolveInvite(ComputerDetails details, HostInvite invite, boolean directOnly,
+                                          java.util.function.IntConsumer progress) throws IOException, InterruptedException {
         DirectInviteTunnel.Path active = DirectInviteTunnel.active(ComputerManagerService.this, invite);
         if (!directOnly && invite.hostKey != null) {
+            if (progress != null) progress.accept(com.limelight.R.string.connection_probe_lan);
             ComputerDetails local = pollAddresses(details, invitationLanAddresses(invite.localHints()),
                     SystemClock.elapsedRealtime() + 1500);
             if (local != null) return local;
@@ -1195,6 +1201,7 @@ public class ComputerManagerService extends Service {
         List<ComputerDetails.AddressTuple> published = java.util.Collections.emptyList();
         if (!directOnly) {
             try {
+                if (progress != null) progress.accept(com.limelight.R.string.connection_lookup_invite);
                 published = invite.resolve();
                 List<ComputerDetails.AddressTuple> preferred = invite.hostKey == null ? published : invitationLanAddresses(published);
                 ComputerDetails reachable = pollAddresses(details, preferred, SystemClock.elapsedRealtime() + DIRECT_LAN_PREFERENCE_WINDOW_MS);
@@ -1207,11 +1214,13 @@ public class ComputerManagerService extends Service {
             }
         }
         if (active != null) {
+            if (progress != null) progress.accept(com.limelight.R.string.connection_verify_tunnel);
             ComputerDetails reachable = pollAddresses(details, java.util.Collections.singletonList(active.address));
             if (reachable != null) return reachable;
         }
         try {
-            DirectInviteTunnel.Path tunnel = DirectInviteTunnel.connect(this, invite, details.serverCert, active);
+            DirectInviteTunnel.Path tunnel = DirectInviteTunnel.connect(this, invite, details.serverCert, active, progress);
+            if (progress != null) progress.accept(com.limelight.R.string.connection_verify_tunnel);
             ComputerDetails reachable = pollAddresses(details, java.util.Collections.singletonList(tunnel.address));
             if (reachable != null) {
                 LimeLog.info("PiuLink P2P Host UUID verified through tunnel");

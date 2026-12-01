@@ -238,6 +238,12 @@ public final class DirectInviteTunnel {
 
     static synchronized Path connect(Context ctx, HostInvite invite, X509Certificate pinned, Path failedProbe)
             throws IOException, InterruptedException {
+        return connect(ctx, invite, pinned, failedProbe, null);
+    }
+
+    static synchronized Path connect(Context ctx, HostInvite invite, X509Certificate pinned, Path failedProbe,
+                                     java.util.function.IntConsumer progress)
+            throws IOException, InterruptedException {
         byte[] key = new byte[32];
         long start = SystemClock.elapsedRealtime();
         try {
@@ -266,6 +272,7 @@ public final class DirectInviteTunnel {
             X509Certificate cert = pinned;
             String publicDirect = "";
             if (cert == null) {
+                if (progress != null) progress.accept(com.limelight.R.string.connection_verify_invite_identity);
                 JSONObject identity = post("identity", invite, null);
                 publicDirect = identity.optString("publicDirect");
                 byte[] peer = Base64.decode(identity.getString("cert"), Base64.DEFAULT);
@@ -286,7 +293,9 @@ public final class DirectInviteTunnel {
             boolean preferPhysical = NetHelper.preferPhysicalInviteNetwork(ctx);
             Network network = NetHelper.allowedInviteNetwork(ctx);
             LinkProperties link = network == null ? null : cm.getLinkProperties(network);
+            if (progress != null) progress.accept(com.limelight.R.string.connection_register_punch);
             String config = openConfiguration(ctx, invite, cert, key, listener);
+            if (progress != null) progress.accept(com.limelight.R.string.connection_probe_punch);
             Route route = preferPhysical && NetHelper.isActiveNetworkVpn(ctx) ? Route.NO_NETWORK : Route.SYSTEM;
             Session session;
             if (link != null && link.getInterfaceName() != null) {

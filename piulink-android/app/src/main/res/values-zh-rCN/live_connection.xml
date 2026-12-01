@@ -1,4 +1,10 @@
 <resources>
+    <string name="connection_probe_lan">局域网 · 正在探测本地地址…</string>
+    <string name="connection_lookup_invite">邀请连接 · 正在查询发布地址…</string>
+    <string name="connection_verify_invite_identity">打洞 · 正在核对主机身份…</string>
+    <string name="connection_register_punch">打洞 · 正在登记连接请求…</string>
+    <string name="connection_probe_punch">打洞 · 正在协商直连…</string>
+    <string name="connection_verify_tunnel">打洞 · 正在通过隧道核验主机…</string>
     <string name="connection_progress_detail">线路 · %1$s\n当前步骤 · %2$s</string>
     <string name="connection_history">连接历史</string>
     <string name="history_empty">添加电脑后，可以在这里选择它的连接方式。</string>

@@ -249,6 +249,16 @@ public class AddComputerManually extends ThemedActivity {
                         if (visible && !isFinishing())
                             getSystemService(InputMethodManager.class).showSoftInput(connectionPassword, InputMethodManager.SHOW_IMPLICIT);
                     });
+                } else if (message == R.string.invite_punch_failed_entry_open ||
+                        message == R.string.invite_punch_failed_entry_unknown ||
+                        message == R.string.invite_tunnel_host_unreachable) {
+                    new com.limelight.utils.TouchDialog(this)
+                            .setTitle(R.string.conn_error_title)
+                            .setMessage(message)
+                            .setNeutralButton(R.string.diag_upload, (dialog, which) ->
+                                    startActivity(new Intent(this, LogActivity.class)))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
                 } else if (expectedHostId != null && getIntent().hasExtra(EXTRA_ROUTE_HOST)) {
                     Dialog.displayDialog(this, R.string.conn_error_title, getString(message), () -> {
                         if (visible && managerBinder != null && !isFinishing()) {

@@ -1,4 +1,10 @@
 <resources>
+    <string name="connection_probe_lan">LAN · Checking the local network…</string>
+    <string name="connection_lookup_invite">Invitation · Looking up published addresses…</string>
+    <string name="connection_verify_invite_identity">P2P · Checking the Host identity…</string>
+    <string name="connection_register_punch">P2P · Registering the connection request…</string>
+    <string name="connection_probe_punch">P2P · Negotiating a direct connection…</string>
+    <string name="connection_verify_tunnel">P2P · Checking the Host through the tunnel…</string>
     <string name="connection_history">Connection history</string>
     <string name="history_empty">Saved computers and their connection methods appear here.</string>
     <string name="history_invite">P2P invitation %1$d · %2$s</string>
