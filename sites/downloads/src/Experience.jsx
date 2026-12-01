@@ -362,6 +362,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "安卓串流中可切换电脑桌面分辨率",
+    tag: "windows-0.2.206",
+    date: "2026-12-01",
+    changes: [
+      "将 Windows 更新至 0.2.206、安卓更新至 0.3.341，在串流中的「屏幕 → 画面」选择电脑桌面分辨率，可同步调整当前显示器和视频画面。",
+      "也可单独降低视频分辨率以节省带宽。电脑桌面选项由当前显示器在现有刷新率下支持的模式决定。",
+    ],
+  },
+  {
     title: "Windows 首页优先连接，新增本机诊断",
     tag: "windows-0.2.205",
     date: "2026-12-01",
