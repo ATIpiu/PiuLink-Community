@@ -66,3 +66,11 @@ and avoids a probe in a lossy window. It can still react to measured
 decoder load, presentation stalls with incoming frame activity, and
 independent sustained queue delay. The options ABI and managed profile
 round trip are covered by the portable and client-core test suites.
+
+The normal Qt .58 build streamed twice with the existing pairing on a
+local Rust Host that intentionally omitted the same video frame sequence.
+Both runs measured 80% peak frame loss. With hold quality off, the Host
+confirmed a reduction from 4668 to 2334 kbps. With hold quality on, the
+encoder stayed at 4668 kbps through the loss window. Playback in both
+runs recovered to about 60 FPS after the omissions stopped. This test
+used the loopback path and a 720p HEVC stream.

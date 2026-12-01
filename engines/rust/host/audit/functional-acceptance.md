@@ -26,3 +26,15 @@ H.264。新套件的实际升级和整机重启仍待验收。
 两个引擎都与本轮实播二进制一致。Windows 已安装版本仍为 0.2.185.51。
 [强制退出后的显示恢复](display-remapping/README.md#host-工作进程恢复) ·
 [接收器音频实播](../../../../apps/windows-client/engine/audit/audio-decode/README.md)
+
+开发套件 0.2.185.64 包含 Host 0.2.239、Client 0.2.88 及
+`6.1.0-piulink.58`。离线验证确认包内两个引擎与实播产物一致，
+并建立已安装的 0.2.185.51 及 9 个配对的升级基线。Host 实播通过
+断开延时恢复、应用保留重连及应用仍运行时强制恢复。Windows
+客户端实测新 Rust 输入线程的 F15 按下和释放，实际注入丢帧
+验证了自动码率的保画质设置。正式签名 Android 0.3.332 用原配对
+完成首帧、触控、键盘、灰阶和断开恢复。本套件是未签名的开发包，
+实际升级和重启后重连仍待验收。
+[显示恢复](display-remapping/README.md#延迟恢复与原应用重连) ·
+[输入](../../../../apps/windows-client/engine/audit/input-wire/README.md) ·
+[码率](bitrate/README.md)
