@@ -1,5 +1,5 @@
 use crate::{
-    codec::Codec,
+    codec::{vendor_frames::VendorFrames, Codec},
     control_transport::{Endpoint, Incoming},
     encoded_frame::EncodedFrame,
     encoder_policy::{Backend, Selection},
@@ -371,12 +371,21 @@ struct NativeFeed {
     publisher: Arc<crate::shared_capture::Publisher>,
 }
 
+#[derive(Clone, Copy, Default)]
+enum EncoderInput<'a> {
+    #[default]
+    Standard,
+    Shared(&'a Arc<crate::shared_capture::CaptureFeeds>),
+    Hardware(VendorFrames),
+}
+
 struct Capture {
     child: Child,
     last_sent: Option<crate::video_control::SentPictures>,
     rate_request: Option<(RateRequest, Instant, mpsc::Sender<Result<bool>>)>,
     desktop: Option<DesktopWorker>,
     shared: Option<NativeFeed>,
+    hardware: Option<VendorFrames>,
     cursor_visible: bool,
     source: DesktopSource,
     output_id: Option<String>,
@@ -620,23 +629,28 @@ impl Capture {
         wake_idle_desktop: bool,
         feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
     ) -> Result<Self> {
+        let vendor = crate::codec::hardware_frames(
+            m.encoder, m.codec, m.main10, m.chroma444, m.encoder_options,
+        );
         for &capture_source in sources {
             // A live display change must preserve the client's confirmed encoder mode.
             if m.adaptive && !matches!(capture_source, DesktopSource::Native { .. }) {
                 continue;
             }
-            let shared = if matches!(capture_source, DesktopSource::Native { .. }) {
-                feeds
-            } else {
-                None
+            let preferred = match capture_source {
+                DesktopSource::Native { .. } => feeds.map(EncoderInput::Shared),
+                DesktopSource::GraphicsCapture { .. } | DesktopSource::Duplication { .. } => {
+                    vendor.map(EncoderInput::Hardware)
+                }
+                DesktopSource::Gdi { .. } => None,
             };
-            for feed in shared.into_iter().map(Some).chain([None]) {
+            for input in preferred.into_iter().chain([EncoderInput::Standard]) {
                 ensure!(
                     deadline.is_none_or(|end| Instant::now() < end),
                     "capture request expired"
                 );
                 let mut capture = match Self::spawn(
-                    m, executable, capture_source, wake_idle_desktop, feed, deadline,
+                    m, executable, capture_source, wake_idle_desktop, input, deadline,
                 ) {
                     Ok(capture) => capture,
                     Err(error) => {
@@ -645,11 +659,21 @@ impl Capture {
                     }
                 };
                 let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
-                    CAPTURE_START_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
+                    let remaining = end.saturating_duration_since(Instant::now());
+                    // Leave time to open the same source with legacy input if
+                    // this resolution fails despite a successful hardware probe.
+                    CAPTURE_START_TIMEOUT.min(if matches!(input, EncoderInput::Hardware(_)) {
+                        remaining / 2
+                    } else {
+                        remaining
+                    })
                 });
                 if let Ok(frame) = capture.frames.recv_timeout(timeout) {
                     capture.first = Some(frame);
                     eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
+                    if let Some(hardware) = capture.hardware {
+                        eprintln!("FFmpeg hardware frame input: {hardware:?}");
+                    }
                     return Ok(capture);
                 }
             }
@@ -665,7 +689,7 @@ impl Capture {
         executable: &std::path::Path,
         source: &DesktopSource,
         wake_idle_desktop: bool,
-        feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
+        input: EncoderInput<'_>,
         deadline: Option<Instant>,
     ) -> Result<Self> {
         let cursor_visible = CURSOR_VISIBLE.load(Ordering::Relaxed);
@@ -679,15 +703,17 @@ impl Capture {
             let helper = executable.with_file_name("piulink-dxgi-sdr.exe");
             let mut command = Command::new(&helper);
             command.env_remove("PIULINK_CAPTURE_FEED");
-            let shared = feeds.map(|registry| -> Result<_> {
+            let shared = if let EncoderInput::Shared(registry) = input {
                 let output = crate::shared_capture::Output { method, index: *index, monitor: *monitor };
                 let start_limit = Instant::now() + CAPTURE_START_TIMEOUT;
                 let deadline = deadline.map_or(start_limit, |end| end.min(start_limit));
                 let publisher =
                     registry.acquire(&helper, output, cursor_visible, wake_idle_desktop, deadline)?;
                 command.env("PIULINK_CAPTURE_FEED", publisher.token());
-                Ok(NativeFeed { registry: registry.clone(), publisher })
-            }).transpose()?;
+                Some(NativeFeed { registry: registry.clone(), publisher })
+            } else {
+                None
+            };
             let format = match m.codec {
                 Codec::Avc => "0",
                 Codec::Hevc => "1",
@@ -737,6 +763,9 @@ impl Capture {
         };
         let mut command = Command::new(executable);
         command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if let EncoderInput::Hardware(vendor) = input {
+            vendor.device(&mut command);
+        }
         let desktop = source.input(&mut command, m, executable, &metadata, cursor_visible, wake_idle_desktop)?;
         command.args([
             "-an",
@@ -745,7 +774,9 @@ impl Capture {
             "-enc_time_base",
             "1:90000",
         ]);
-        if matches!(source, DesktopSource::Gdi { .. }) {
+        if let EncoderInput::Hardware(vendor) = input {
+            vendor.upload(&mut command);
+        } else if matches!(source, DesktopSource::Gdi { .. }) {
             let filter = format!(
                 "scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format=yuv420p,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
                 w=m.width, h=m.height
@@ -790,7 +821,11 @@ impl Capture {
             "data",
             "pipe:1",
         ]);
-        Self::launch(command, m, source, Some(desktop), cursor_visible)
+        let mut capture = Self::launch(command, m, source, Some(desktop), cursor_visible)?;
+        if let EncoderInput::Hardware(vendor) = input {
+            capture.hardware = Some(vendor);
+        }
+        Ok(capture)
     }
     fn launch(
         mut command: Command,
@@ -837,6 +872,7 @@ impl Capture {
             rate_request: None,
             desktop,
             shared: None,
+            hardware: None,
             cursor_visible,
             source: source.to_owned(),
             output_id: None,
@@ -920,8 +956,10 @@ impl Refresh {
         self.attempted = Some(Instant::now());
         match encoder_path()
             .and_then(|exe| {
-                let feeds = active.shared.as_ref().map(|feed| &feed.registry);
-                Capture::spawn(mode, &exe, &active.source, false, feeds, None)
+                let input = active.shared.as_ref().map(|feed| EncoderInput::Shared(&feed.registry))
+                    .or_else(|| active.hardware.map(EncoderInput::Hardware))
+                    .unwrap_or_default();
+                Capture::spawn(mode, &exe, &active.source, false, input, None)
             })
         {
             Ok(mut next) => {
@@ -1728,7 +1766,7 @@ mod tests {
                     pq: false,
                 },
                 false,
-                None,
+                EncoderInput::Standard,
                 None,
             )
             .unwrap();

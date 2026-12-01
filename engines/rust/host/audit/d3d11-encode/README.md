@@ -73,7 +73,24 @@ The Rust worker checks encoder registration, device type, hardware frame format 
 
 A missing encoder, missing device type, missing advertised hardware-frame format, absent adapter or wrong vendor exits as a typed unavailable result with code 2. Actual H.264 AMF and QSV driver encoding and decoded frame acceptance are still pending.
 
-## Host integration point
+## Production FFmpeg hardware input
+
+The Host capability probe now uploads NV12 or P010 on a matching DXGI vendor and requires FFmpeg to emit a compressed packet for the requested codec and bit depth. WGC and Desktop Duplication prefer that tested input. AMF receives D3D11 frames. QSV receives QSV frames on a device derived from Intel D3D11. If initialization or the first frame fails at the requested resolution, the Host retries the ordinary raw-frame encoder. The Host retains the selected input for IDR restarts. Planar 4:4:4 and GDI continue through their existing paths.
+
+The capture helper writes converted pixels through a CPU pipe. This change covers the upload into the encoder's hardware frame pool. Direct transfer of the capture texture to the AMF/QSV device, driver-specific frame pool flags, and zero-copy capture still need implementation and driver testing. The suite 0.2.185.78 codec bundle lacks AMF/QSV registrations. Actual AMF/QSV acceptance requires both an enabled FFmpeg build and a matching GPU.
+
+On the RTX 5090 D, two offscreen 320×240 NV12 frames and two P010 frames survived D3D11 upload and download byte-for-byte, including both chroma planes' interleaved samples. The control run used this release's NVIDIA HEVC encoder with the production AMF upload graph and an explicit substitution of the adapter vendor and encoder. Strict software decode returned two native-format pictures per stream. The luma markers were 36 and 192 in 8-bit YUV420 and 144 and 768 in 10-bit YUV420. The vendor-enabled FFmpeg rejected the four unchanged AMD and Intel requests at adapter discovery. No vendor bitstream was produced. These controls used synthetic frames and did not capture the desktop or start a Host service.
+
+`verify-vendor-input.py` reads the platform format initializers from Sunshine commit `14ffa6fdaa53f7b51512be2b3d24f3939695403c`. RustAnything 5.0.2 recorded and replayed four rows covering both vendors and both 4:2:0 bit depths. It compares the original base and derived device names and both frame formats with the actual production FFmpeg arguments. To repeat, supply the pinned repository, C++ and Rust compilers, RustAnything and a scratch output directory. The script prints the directory containing the candidate and replay.
+
+```powershell
+python verify-vendor-input.py --sunshine $sunshine --cxx $cxx --rustc $rustc --rust-anything $tool --output $work
+python verify-offscreen-upload.py --candidate "$replay/candidate.exe" --ffmpeg $suiteFfmpeg --vendor-ffmpeg $vendorFfmpeg --output $results
+```
+
+For an AMD or Intel machine, pass `--require-vendor amf` or `--require-vendor qsv`. An optional D3D11 control encoder can be selected with `--control-vendor` and `--control-encoder`. Use `--skip-control` on a machine without this control. The script fails on any required vendor error and checks both decoded depths. An optional vendor is skipped only when FFmpeg reports its specific adapter is absent. Control and vendor outcomes are recorded separately in `receipt.json`.
+
+## Remaining native capture handover
 
 The current `native_stream.rs` already opens WGC or Desktop Duplication on the selected DXGI adapter, optionally reads shared D3D11 textures under a keyed mutex, and renders into a private NVENC texture. The new worker can reuse the capture input and GPU conversion boundary. Give the handover the converter's private NV12 texture after the render call has returned. A shared capture slot only remains locked until GPU conversion, leaving hardware-frame allocation, copy and codec submission outside that lock. Queue the producer, copy and next reuse on the same immediate context. The first slice accepts identical NV12 dimensions. If a driver pads its encoder texture, report the mismatch and use the existing fallback until a padded conversion path is verified.
 

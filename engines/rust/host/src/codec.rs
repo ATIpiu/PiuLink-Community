@@ -19,6 +19,8 @@ use windows::{
 };
 
 pub use encoder_policy::Codec;
+pub(crate) mod vendor_frames;
+use vendor_frames::VendorFrames;
 
 impl Codec {
     pub fn format(self) -> &'static str {
@@ -219,7 +221,7 @@ pub struct NoActiveDisplay;
 
 pub fn select(settings: &VideoSettings) -> Result<Option<Selection>, NoActiveDisplay> {
     select_for_displays(crate::display::encoder_probing_allowed(), settings, |backend| {
-        caps(backend, settings.encoder_options)
+        caps(backend, settings.encoder_options).profile
     })
 }
 
@@ -263,11 +265,48 @@ fn inactive_displays_skip_probes_and_the_next_selection_can_recover() {
 struct ProbedBackend {
     factory: Option<IDXGIFactory1>,
     checked: Instant,
-    profile: Probe,
+    modes: EncoderModes,
     options: EncoderOptions,
 }
 
-fn caps(backend: Backend, options: EncoderOptions) -> Probe {
+#[derive(Clone, Copy, Default)]
+struct EncoderModes {
+    profile: Probe,
+    hardware_420: [[bool; 2]; 3],
+}
+
+impl EncoderModes {
+    fn tested_input(self, vendor: VendorFrames, codec: Codec, main10: bool) -> Option<VendorFrames> {
+        self.hardware_420[codec.index()][usize::from(main10)].then_some(vendor)
+    }
+}
+
+pub(crate) fn hardware_frames(
+    backend: Backend,
+    codec: Codec,
+    main10: bool,
+    chroma444: bool,
+    options: EncoderOptions,
+) -> Option<VendorFrames> {
+    if chroma444 {
+        return None;
+    }
+    let vendor = VendorFrames::for_backend(backend)?;
+    caps(backend, options).tested_input(vendor, codec, main10)
+}
+
+#[test]
+fn hardware_input_requires_a_real_probe_for_the_requested_codec_and_depth() {
+    let mut modes = EncoderModes::default();
+    modes.profile.avc = true;
+    assert_eq!(modes.tested_input(VendorFrames::Amf, Codec::Avc, false), None);
+    modes.hardware_420[Codec::Hevc.index()][1] = true;
+    assert_eq!(modes.tested_input(VendorFrames::Qsv, Codec::Hevc, true), Some(VendorFrames::Qsv));
+    assert_eq!(modes.tested_input(VendorFrames::Qsv, Codec::Hevc, false), None);
+    assert_eq!(modes.tested_input(VendorFrames::Qsv, Codec::Av1, true), None);
+}
+
+fn caps(backend: Backend, options: EncoderOptions) -> EncoderModes {
     static CACHE: [Mutex<Option<ProbedBackend>>; 5] = [const { Mutex::new(None) }; 5];
     let index = Backend::ORDER
         .iter()
@@ -280,20 +319,21 @@ fn caps(backend: Backend, options: EncoderOptions) -> Probe {
             |factory| unsafe { factory.IsCurrent().as_bool() },
         );
         if probed.options == options && topology_current
-            && (probed.profile.avc || probed.checked.elapsed() < Duration::from_secs(8))
+            && (probed.modes.profile.avc || probed.checked.elapsed() < Duration::from_secs(8))
         {
-            return probed.profile;
+            return probed.modes;
         }
     }
     let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
-    let profile = probe_backend(backend, options);
+    let mut modes = EncoderModes::default();
+    modes.profile = probe_backend(backend, options, &mut modes.hardware_420);
     *cache = Some(ProbedBackend {
         factory,
         checked: Instant::now(),
-        profile,
+        modes,
         options,
     });
-    profile
+    modes
 }
 
 pub(crate) fn configure_nvenc_worker(command: &mut Command, options: crate::engine_config::NvencOptions) {
@@ -315,7 +355,12 @@ pub(crate) fn configure_nvenc_worker(command: &mut Command, options: crate::engi
     }
 }
 
-fn probe_backend(backend: Backend, options: EncoderOptions) -> Probe {
+fn probe_backend(
+    backend: Backend,
+    options: EncoderOptions,
+    hardware_420: &mut [[bool; 2]; 3],
+) -> Probe {
+    let vendor = VendorFrames::for_backend(backend).filter(|input| adapter_present(input.vendor()));
     let amf_version = if backend == Backend::AmdVce { amf_runtime_version() } else { None };
     let native = |args: &[&str]| {
         backend == Backend::Nvenc
@@ -325,9 +370,9 @@ fn probe_backend(backend: Backend, options: EncoderOptions) -> Probe {
                 run_probe(command.args(args).stdout(Stdio::null()))
             })
     };
-    let check = |codec: Codec, main10, chroma444| {
-        // FFmpeg can encode CPU-backed frames on a different GPU than the capture
-        // adapter. Apply the encoder's restrictions without binding it to that adapter.
+    let mut check = |codec: Codec, main10, chroma444| {
+        // Both the CPU-frame fallback and the hardware upload can use a GPU
+        // distinct from the one that owns the monitor.
         if !encoder_policy::windows_hardware_profile_allowed(backend, codec, main10, chroma444, amf_version) {
             return false;
         }
@@ -339,9 +384,14 @@ fn probe_backend(backend: Backend, options: EncoderOptions) -> Probe {
         } else {
             native(&["--probe-encoder", id])
         };
-        supported
-            || (!(backend == Backend::Nvenc && (chroma444 || main10))
-                && probe_ffmpeg(backend, codec, main10, chroma444, options))
+        if let Some(input) = vendor.filter(|_| !chroma444) {
+            if probe_ffmpeg(backend, codec, main10, false, options, Some(input)) {
+                hardware_420[codec.index()][usize::from(main10)] = true;
+                return true;
+            }
+        }
+        supported || (!(backend == Backend::Nvenc && (chroma444 || main10))
+            && probe_ffmpeg(backend, codec, main10, chroma444, options, None))
     };
     if !check(Codec::Avc, false, false) {
         return Probe::default();
@@ -351,7 +401,7 @@ fn probe_backend(backend: Backend, options: EncoderOptions) -> Probe {
         invalidate: native(&["--probe-rfi"]),
         ..Probe::default()
     };
-    let support = |codec| {
+    let mut support = |codec| {
         if !check(codec, false, false) {
             1
         } else if check(codec, true, false) {
@@ -370,6 +420,23 @@ fn probe_backend(backend: Backend, options: EncoderOptions) -> Probe {
         }
     }
     probe
+}
+
+fn adapter_present(vendor: u32) -> bool {
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return false;
+        };
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            if adapter.GetDesc1().is_ok_and(|desc| desc.VendorId == vendor) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn amf_runtime_version() -> Option<u64> {
@@ -392,7 +459,14 @@ fn amf_runtime_version() -> Option<u64> {
     }
 }
 
-fn probe_ffmpeg(backend: Backend, codec: Codec, main10: bool, chroma444: bool, options: EncoderOptions) -> bool {
+fn probe_ffmpeg(
+    backend: Backend,
+    codec: Codec,
+    main10: bool,
+    chroma444: bool,
+    options: EncoderOptions,
+    vendor: Option<VendorFrames>,
+) -> bool {
     let Ok(path) = crate::media::encoder_path() else {
         return false;
     };
@@ -415,6 +489,9 @@ fn probe_ffmpeg(backend: Backend, codec: Codec, main10: bool, chroma444: bool, o
         _ => pixel_format(main10, chroma444),
     };
     let mut command = Command::new(path);
+    if let Some(vendor) = vendor {
+        vendor.device(&mut command);
+    }
     command.args([
         "-nostdin",
         "-v",
@@ -423,9 +500,14 @@ fn probe_ffmpeg(backend: Backend, codec: Codec, main10: bool, chroma444: bool, o
         "lavfi",
         "-i",
         &format!("color=size=320x240:rate=30,format={format}"),
+    ]);
+    if let Some(vendor) = vendor {
+        vendor.upload(&mut command);
+    } else {
         // An implicit conversion could make a codec pass with lower bit depth or chroma.
-        "-pix_fmt",
-        &format!("+{format}"),
+        command.args(["-pix_fmt", &format!("+{format}")]);
+    }
+    command.args([
         "-frames:v",
         "1",
         "-g",
