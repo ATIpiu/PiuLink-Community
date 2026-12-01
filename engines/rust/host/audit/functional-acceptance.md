@@ -306,6 +306,40 @@ SDL 窗口呈现。每次关窗后活动会话归零，原配对保留。遥测�
 沙盒回执为 upgrade-75.json、restart-75.json，以及 paired-upgrade-75
 的 before、after 和 restart 三份记录。
 
+## Windows Sandbox 套件 .77 升级及断流计时
+
+第一次打包 `.76` 时按分支项目文件递增了 Client 版本，漏掉沙盒里已安装的
+Client 0.2.94。Burn 把包内 0.2.75 标为 Obsolete，跳过该 MSI，随后卸载旧套件，
+连带删除播放器。安装器当时返回 0。沙盒卸载 `.76` 并重新安装 `.75` 后，原证书
+和配对状态自行保留，Client 回到 0.2.94。再次以带 `7ce376c` 检查的安装器
+提交同一降级组合，Burn 在 Plan 阶段返回 1602，未进入 Apply。套件、文件、配对证书、
+服务和工作进程 PID 全部保持原值，随后原配对客户端实播通过。
+
+修正组件版本后的 `.77` 含 Host 0.2.252、Client 0.2.95 和 Qt 播放器 .60。
+从 `.75` 正常升级返回 0。Host 证书、配对状态文件和管理凭据保留；新工作进程
+来自安装目录，Client 及 Core DLL 与此次构建产物一致。重启 Rust 服务后工作进程
+再次更换，5059 ms 后读到正确 Host 身份和空闲状态。沙盒沿用单活动 WTS 登录回退；
+其中不存在 Sunshine 服务、进程和旧引擎 EXE。安装的 ShareTarget 与构建机上签名
+状态为 Valid 的 MSIX 字节一致，沙盒验签返回 UnknownError。
+
+| 同一原配对，安装版 H.264 720p30 | 观测到渲染的 FPS | 关闭至播放窗口消失 | 关闭至 Host 经认证确认空闲 | 关闭至播放器退出 |
+| --- | ---: | ---: | ---: | ---: |
+| 升级前 `.75` | 29.981 | 56 ms | 423 ms | 552 ms |
+| 升级后 `.77` | 30.039 | 63 ms | 493 ms | 628 ms |
+| `.77` 服务重启后 | 30.000 | 67 ms | 408 ms | 561 ms |
+
+三次均通过沙盒回环连接，复用已有的同一对证书和配对 UUID，确认播放器收到首包，
+且可见窗口依次呈现两种桌面颜色。计时从向实际播放器窗口发送 WM_CLOSE 前开始，
+到各状态首次被观测为止。Host 同时满足正确身份、FREE、游戏 ID 为零，且经认证
+的管理接口回报零活动串流。WPF 主界面最终状态、实体 LAN 平板及整机重启仍需另测。
+
+套件 SHA-256 为 `2A900D9EA2BFBD47B5472340636C8661D0E8E3E91B52E193CE02A513B50118A7`。
+安装的 Rust 工作进程为 `B993039BFCB062D563C3CF01C9DB4378BA75C3640EE82B92AFA1C9AC824E786D`，
+包含音频角色恢复与应用 ID 兼容两组修改。后续 Opus 错误诊断提交另有独立测试。
+本地回执位于 `work/windows-sandbox-qa/0.2.185.68/results`，包括 `guard-negative-76.json`、
+`rollback-76-to-75.json`、`upgrade-77.json`、`restart-77.json`、`installed-77-layout.json`
+和 `paired-upgrade-77-{before,after,restart}.json`。
+
 ## 实体平板局域网断流基线
 
 ATIPIU-5090 正式 Windows 套件 0.2.202 的 Host 0.2.192 运行改版 Sunshine。
