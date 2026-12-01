@@ -291,6 +291,17 @@ isolated loopback tests. [Frame feedback verification](engine/audit/frame-feedba
 
 ## Physical-host smoke test
 
+On Windows the saved-host filter and connection dialog identify the local Host by the UUID
+in the installed engine's state. Rust uses the current user's `PiuLink/RustHost/state.json`
+under LocalAppData. The older bundled engine uses `engine/config/sunshine_state.json`.
+In a paired Windows Sandbox with suite 0.2.185.77 and Client 0.2.95, the installed DLL missed
+the local invite in both entry points. The corrected DLL recognized it in both and accepted
+a different host UUID as remote even with a loopback forwarding address. The check called
+the WPF application's history and resolve methods with cancellation before network access.
+The Host process and pairing state remained intact. Run the isolated state-selection tests
+with `--local-host-identity` and the paired guest check with `--installed-local-invite` on
+`PiuLink.Client.Ui.Tests`.
+
 The E2E utility uses the same protocol classes as the installed client. The pairing command starts
 the protocol request before asking the Host companion to approve the same PIN.
 

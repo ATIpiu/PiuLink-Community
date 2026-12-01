@@ -16,6 +16,16 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args is ["--local-host-identity"] or ["--installed-local-invite"])
+        {
+            try
+            {
+                if (args[0] == "--installed-local-invite") LocalInviteTests.CheckInstalledAsync().GetAwaiter().GetResult();
+                else LocalInviteTests.CheckStateSelection();
+            }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.Exit(1); }
+            return;
+        }
         if (args is ["--stream-host-cleanup"])
         {
             try { VerifyStreamHostCleanupAsync().GetAwaiter().GetResult(); }
