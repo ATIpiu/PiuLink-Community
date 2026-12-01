@@ -310,6 +310,29 @@ public sealed class MoonlightQtStreamSession : IStreamSession
     public PiuLinkEngineChannel Channel => _channel;
     public int ExitCode { get; private set; } = -1;
 
+    public async Task RequestStopAsync()
+    {
+        try
+        {
+            if (_completion.IsCompleted) return;
+            _process.Refresh();
+            if (OperatingSystem.IsWindows() && _process.CloseMainWindow())
+            {
+                await _completion.WaitAsync(TimeSpan.FromMilliseconds(750)).ConfigureAwait(false);
+                return;
+            }
+        }
+        catch (TimeoutException)
+        {
+            // A hung renderer still needs to release the local session.
+        }
+        catch (InvalidOperationException) when (_completion.IsCompleted)
+        {
+            return;
+        }
+        Stop();
+    }
+
     public void Stop()
     {
         try

@@ -227,7 +227,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 CancelAutomaticReconnect();
                 _userRequestedDisconnect = true;
                 if (!_launchingQt) _launchCancellation?.Cancel();
-                _activeStream?.Stop();
+                await RequestViewerStopAsync();
                 if (_streamFinished != null) await _streamFinished;
                 _closingAfterSave = true;
                 Close();
@@ -815,13 +815,13 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (launched.ExitCode != 0 && !_userRequestedDisconnect) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:launched.ExitCode);
             scheduleReconnect = StreamReconnectPolicy.ShouldReconnect(
                 launched.ExitCode, _closed || _restarting || _userRequestedDisconnect || token.IsCancellationRequested, reconnectAttempt);
-            if (!_closed && SelectedHost?.Id == host.Id)
-                ScreenStatusText.Text = launched.ExitCode == 0 || _userRequestedDisconnect ? "远控已结束，可以重新连接。" : scheduleReconnect
+            if (!_userRequestedDisconnect && !_closed && SelectedHost?.Id == host.Id)
+                ScreenStatusText.Text = launched.ExitCode == 0 ? "远控已结束，可以重新连接。" : scheduleReconnect
                     ? "检测到串流异常中断，正在等待网络恢复…"
                     : $"串流异常退出（{launched.ExitCode}）。请检查 Host 和网络后重试。";
-            if (!_closed && SelectedHost?.Id == host.Id && _lastEngineTelemetry is { } finalSample && !scheduleReconnect)
+            if (!_userRequestedDisconnect && !_closed && SelectedHost?.Id == host.Id && _lastEngineTelemetry is { } finalSample && !scheduleReconnect)
             {
-                ScreenStatusText.Text = launched.ExitCode == 0 || _userRequestedDisconnect
+                ScreenStatusText.Text = launched.ExitCode == 0
                     ? $"串流已结束 · 最后 {finalSample.FramesPerSecond:F1} FPS，网络丢帧 {finalSample.NetworkDroppedPercent:F2}%，RTT {finalSample.RoundTripTimeMs} ms。"
                     : $"串流异常退出（{launched.ExitCode}）· 最后 {finalSample.FramesPerSecond:F1} FPS，网络丢帧 {finalSample.NetworkDroppedPercent:F2}%，RTT {finalSample.RoundTripTimeMs} ms。";
             }
@@ -839,26 +839,36 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         finally {
             clipboardCancellation.Cancel();
             if (clipboard != null) await clipboard;
-            if (_userRequestedDisconnect && launched != null)
-            {
-                try
-                {
-                    // Pair/list/stream/quit must all use the packaged Qt engine's identity.
-                    var cleanup = await _qtMoonlight.QuitAsync(sessionEndpoint!, TimeSpan.FromSeconds(35), CancellationToken.None);
-                    if (cleanup.ExitCode != 0) throw new IOException("Qt quit exited with code " + cleanup.ExitCode);
-                }
-                catch (Exception exception) { await ClientLog.WriteAsync("Host session cleanup failed: " + exception.Message); }
-            }
+            var endRequested = _userRequestedDisconnect;
             await ResetVirtualGamepadAsync();
             StreamSurface.SetInputCapture(false);
             if (ReferenceEquals(_activeStream, launched)) { _activePrivacy = false; _activeStream = null; _activeHost = null; _activeApp = null; _activeEngineChannel = null; }
             _liveDesktop = null;
             if (ReferenceEquals(_launchCancellation, launchCancellation)) _launchCancellation = null;
             if (launched is not null) await launched.DisposeAsync();
-            try { if (sessionEndpoint != null) await _companion.AbortAsync(sessionEndpoint); }
-            catch (Exception cleanupError) { await ClientLog.WriteAsync("Display lease cleanup: " + cleanupError.Message); }
-            _streamingHosts.Remove(host.Id);
             if (!_closed) StreamOverlay.Visibility = Visibility.Collapsed;
+            var hostCleanupStarted = Stopwatch.GetTimestamp();
+            if (endRequested && !_closed && SelectedHost?.Id == host.Id)
+                ScreenStatusText.Text = "远控画面已关闭，正在结束 Host 会话…";
+            var hostConfirmed = await StreamHostCleanup.RunAsync(
+                endRequested && launched != null && sessionEndpoint != null ? async () =>
+                {
+                    // Pair/list/stream/quit must all use the packaged Qt engine's identity.
+                    var cleanup = await _qtMoonlight.QuitAsync(sessionEndpoint, TimeSpan.FromSeconds(35), CancellationToken.None);
+                    if (!cleanup.IsSuccess) throw new IOException("Qt quit exited with code " + cleanup.ExitCode);
+                } : null,
+                sessionEndpoint != null ? () => _companion.AbortAsync(sessionEndpoint) : null,
+                endRequested ? () => HostEndpoint.DisconnectInviteAsync(host.InviteLink) : null,
+                message => ClientLog.WriteAsync(message));
+            if (endRequested)
+            {
+                await ClientLog.WriteAsync($"Stream shutdown cleanup took {Stopwatch.GetElapsedTime(hostCleanupStarted).TotalMilliseconds:F0} ms, hostConfirmed={hostConfirmed}");
+                if (!_closed && SelectedHost?.Id == host.Id)
+                    ScreenStatusText.Text = hostConfirmed
+                        ? "远控已结束，可以重新连接。"
+                        : "远控画面已关闭，Host 未确认结束会话。";
+            }
+            _streamingHosts.Remove(host.Id);
             if (!_closed) VirtualGamepadOverlay.IsOpen = false;
             ToggleVirtualGamepadButton.IsEnabled = false;
             _userRequestedDisconnect = false;
@@ -1543,13 +1553,20 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
     private async void DisconnectStream_Click(object sender, RoutedEventArgs e)
     {
-        var link = _activeHost?.InviteLink;
+        if (_userRequestedDisconnect) return;
         _userRequestedDisconnect = true;
         CancelAutomaticReconnect();
+        StreamFrameText.Text = "正在结束串流…";
         _launchCancellation?.Cancel();
+        try { await RequestViewerStopAsync(); }
+        catch (Exception error) { await ClientLog.WriteAsync("Stream viewer stop failed: " + error.Message); }
+    }
+
+    private Task RequestViewerStopAsync()
+    {
+        if (_activeStream is MoonlightQtStreamSession qt) return qt.RequestStopAsync();
         _activeStream?.Stop();
-        try { await HostEndpoint.DisconnectInviteAsync(link); }
-        catch (Exception ex) { StreamFrameText.Text = ex.Message; }
+        return Task.CompletedTask;
     }
 
     private async Task UpdateEmbeddedStreamStatusAsync(PiuLinkStreamSession session, StreamProfile profile, CancellationToken token)

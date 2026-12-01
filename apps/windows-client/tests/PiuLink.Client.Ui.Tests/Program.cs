@@ -15,9 +15,46 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args is ["--stream-host-cleanup"])
+        {
+            try { VerifyStreamHostCleanupAsync().GetAwaiter().GetResult(); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.Exit(1); }
+            return;
+        }
         try { Run(args); }
         catch (Exception error) { Console.Error.WriteLine(error); Environment.Exit(1); }
     }
+
+    private static async Task VerifyStreamHostCleanupAsync()
+    {
+        foreach (var failQuit in new[] { false, true })
+        {
+            var quit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var display = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var displayStarted = false;
+            var routeClosed = false;
+            var failures = new List<string>();
+            var cleanup = StreamHostCleanup.RunAsync(() => quit.Task,
+                () => { displayStarted = true; return display.Task; },
+                () => { routeClosed = true; return Task.CompletedTask; },
+                message => { failures.Add(message); return Task.CompletedTask; });
+            if (!displayStarted || routeClosed)
+                throw new InvalidOperationException("Display abort must start while Host quit is still pending.");
+            if (failQuit)
+                quit.SetException(new IOException("Synthetic Host quit failure."));
+            else
+                quit.SetResult();
+            if (cleanup.IsCompleted || routeClosed)
+                throw new InvalidOperationException("P2P route closed before display abort completed.");
+            display.SetResult();
+            var success = await cleanup.WaitAsync(TimeSpan.FromSeconds(5));
+            if (!routeClosed || success == failQuit || failures.Count != (failQuit ? 1 : 0))
+                throw new InvalidOperationException("P2P route must close once quit and display abort have settled.");
+        }
+        Console.WriteLine("PASS Host quit and display abort run concurrently while the P2P route stays open.");
+        Console.WriteLine("PASS A failed Host quit still closes the P2P route and reports the failure.");
+    }
+
     private static void Run(string[] args)
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };

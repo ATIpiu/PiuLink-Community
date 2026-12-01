@@ -27,6 +27,7 @@
   <ItemGroup>
     <ProjectReference Include="../../../../packages/windows-ui/Artwork/PiuLink.Desktop.Artwork.csproj" />
     <ProjectReference Include="..\..\..\..\packages\client-core\src\PiuLink.Client.Core\PiuLink.Client.Core.csproj" />
+    <InternalsVisibleTo Include="PiuLink.Client.Ui.Tests" />
   </ItemGroup>
   <ItemGroup>
     <Resource Include="Assets/ConnectionHorizon.jpg" />
