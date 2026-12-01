@@ -188,16 +188,29 @@ pub fn output_index(id: &str) -> anyhow::Result<u32> {
 
 fn display_name(id: &str) -> anyhow::Result<Option<String>> {
     let wanted = uuid::Uuid::parse_str(id)?;
-    Ok(active_displays()
-        .iter()
-        .find(|d| {
+    let mut names = active_displays().into_iter()
+        .filter(|d| {
             d["device_id"]
                 .as_str()
                 .and_then(|s| uuid::Uuid::parse_str(s).ok())
                 == Some(wanted)
         })
-        .and_then(|d| d["display_name"].as_str())
-        .map(str::to_owned))
+        .filter_map(|d| d["display_name"].as_str().map(str::to_owned));
+    let name = names.next();
+    anyhow::ensure!(names.next().is_none(), "display identity is ambiguous");
+    Ok(name)
+}
+
+pub(crate) fn unique_id_for_name(name: &str) -> Option<String> {
+    let mut ids = active_displays().into_iter()
+        .filter(|display| {
+            display["display_name"]
+                .as_str()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
+        })
+        .filter_map(|display| display["device_id"].as_str().map(str::to_owned));
+    let id = ids.next();
+    ids.next().is_none().then_some(id).flatten()
 }
 
 pub(crate) fn capture_target(
@@ -211,7 +224,7 @@ pub(crate) fn capture_target(
         },
         None => None,
     };
-    Ok(crate::capture_topology::enumerate()?.into_iter().enumerate().find_map(
+    let selected = crate::capture_topology::enumerate()?.into_iter().enumerate().find_map(
         |(index, output)| {
             crate::capture_topology::matches(
                 &output.adapter_name,
@@ -221,7 +234,17 @@ pub(crate) fn capture_target(
             )
             .then_some((index as u32, output))
         },
-    ))
+    );
+    if let (Some((_, output)), Some(id)) = (&selected, output_id) {
+        // Windows may reassign a GDI name between the display and DXGI snapshots.
+        let observed = display_name(id)?;
+        anyhow::ensure!(
+            observed.is_some_and(|name| name.eq_ignore_ascii_case(&text(&output.desc.DeviceName))),
+            "capture output no longer matches the requested display"
+        );
+        crate::capture_topology::ensure_current(&output.factory)?;
+    }
+    Ok(selected)
 }
 #[cfg(test)]
 mod tests {

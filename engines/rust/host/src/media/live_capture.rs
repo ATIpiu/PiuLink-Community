@@ -156,7 +156,21 @@ impl LiveCapture {
     }
 
     fn replace(&self, opened: Opened, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        self.replace_before(opened, Instant::now() + timeout)
+    }
+
+    pub(super) fn recover(&self, deadline: Instant) -> Result<()> {
+        let _change = self
+            .changing
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("capture change in progress"))?;
+        let opened = self.current()?;
+        ensure!(opened.output.is_some(), "capture has no stable display identity");
+        self.replace_before(opened, deadline)
+    }
+
+    fn replace_before(&self, opened: Opened, deadline: Instant) -> Result<()> {
+        ensure!(Instant::now() < deadline, "capture change expired");
         let (next, target) = Capture::start(
             opened.mode,
             opened.output.as_deref(),
@@ -202,6 +216,18 @@ impl Replacement {
     ) -> Result<()> {
         let cancelled = self.cancelled.lock().unwrap();
         if !*cancelled && Instant::now() < self.deadline {
+            if let Some(id) = self.next.output_id.as_deref() {
+                let same_monitor = crate::display::capture_target(Some(id), None)
+                    .is_ok_and(|output| {
+                        output.is_some_and(|(_, target)| {
+                            target.desc.Monitor.0 as usize == self.target.monitor
+                        })
+                    });
+                if !same_monitor {
+                    eprintln!("Display changed before the capture replacement was committed");
+                    return Ok(());
+                }
+            }
             commit(self.next, self.target, self.mode)?;
             let _ = self.reply.send(());
         }

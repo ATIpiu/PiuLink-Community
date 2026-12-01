@@ -378,6 +378,7 @@ struct Capture {
     shared: Option<NativeFeed>,
     cursor_visible: bool,
     source: DesktopSource,
+    output_id: Option<String>,
     hdr: Option<[u16; 13]>,
     first: Option<EncodedFrame>,
     clock: Option<(Duration, Instant)>,
@@ -511,6 +512,13 @@ impl Capture {
         }
         let (index, selected) = target.context("no active output matches the capture selection")?;
         let desc = selected.desc;
+        let output_id = output.map(str::to_owned).or_else(|| {
+            let id = crate::display::unique_id_for_name(
+                &crate::capture_topology::utf16_text(&desc.DeviceName),
+            )?;
+            crate::capture_topology::ensure_current(&selected.factory).ok()?;
+            Some(id)
+        });
         let space = selected.output
             .cast::<IDXGIOutput6>()
             .and_then(|o| unsafe { o.GetDesc1() })
@@ -605,6 +613,7 @@ impl Capture {
             m, &encoder_path()?, &ordered, deadline, wake_idle_desktop, feeds,
         )?;
         eprintln!("Video capture output: {index}");
+        capture.output_id = output_id;
         capture.hdr = metadata;
         Ok((
             capture,
@@ -842,6 +851,7 @@ impl Capture {
             shared: None,
             cursor_visible,
             source: source.to_owned(),
+            output_id: None,
             hdr: None,
             frames,
             first: None,
@@ -927,6 +937,7 @@ impl Refresh {
             })
         {
             Ok(mut next) => {
+                next.output_id = active.output_id.clone();
                 next.hdr = active.hdr;
                 self.pending = Some(next);
             }
@@ -1147,6 +1158,8 @@ pub fn stream(
     let mut connected = false;
     let mut input = crate::input::SessionInput::new(input_settings);
     let mut display_switch: Option<thread::JoinHandle<()>> = None;
+    let mut capture_recovery: Option<thread::JoinHandle<()>> = None;
+    let mut last_recovery_attempt: Option<Instant> = None;
     let mut refresh = Refresh::default();
     let mut rates = rate_control::RateControl::default();
     let mut dest = None;
@@ -1349,7 +1362,9 @@ pub fn stream(
                         rates.reply(1, kbps, &control, key)?;
                     }
                     if !first_sent {
-                        live.initialized(output, mode, capture_method, capture_adapter, feeds);
+                        live.initialized(
+                            capture.output_id.as_deref(), mode, capture_method, capture_adapter, feeds,
+                        );
                         first_sent = true;
                         diagnostics.record(crate::diagnostics::Event::FirstVideoFrameSent);
                     }
@@ -1360,11 +1375,32 @@ pub fn stream(
                     continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    let now = Instant::now();
+                    let deadline = received_frame + Duration::from_secs(8);
                     ensure!(
-                        received_frame.elapsed() < Duration::from_secs(8),
+                        now < deadline,
                         "desktop capture did not recover"
                     );
-                    refresh.request(mode, capture);
+                    if !first_sent || capture.output_id.is_none() {
+                        refresh.request(mode, capture);
+                    } else if capture_recovery.as_ref().is_none_or(|job| job.is_finished())
+                        && last_recovery_attempt
+                            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(300))
+                    {
+                        last_recovery_attempt = Some(now);
+                        let live = live.clone();
+                        let attempt_deadline = deadline.min(now + Duration::from_secs(2));
+                        let worker = thread::Builder::new()
+                            .name("capture-recovery".into())
+                            .spawn(move || match live.recover(attempt_deadline) {
+                                Ok(()) => eprintln!("Desktop capture recovered on the same display"),
+                                Err(error) => eprintln!("Reopening desktop capture: {error:#}"),
+                            });
+                        match worker {
+                            Ok(job) => capture_recovery = Some(job),
+                            Err(error) => eprintln!("Capture recovery worker could not start: {error}"),
+                        }
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     // WGC may emit nothing on a completely stationary desktop.

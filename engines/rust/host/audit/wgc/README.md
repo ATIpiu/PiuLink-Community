@@ -30,3 +30,11 @@ The Rust worker applies the Host's current cursor setting before starting WGC an
 RustAnything replay passed all 16 Windows SDK cases. Four new cases on two outputs at SDR and HDR read back hidden, hidden and visible from both the original Sunshine setter and the Rust setter.
 
 On the Windows desktop, each raw worker started with the cursor hidden. With the mouse held still over a uniform chart, WGC changed 173 cursor pixels, Desktop Duplication changed 70 and GDI changed 243. Hiding the cursor again returned every sampled pixel to its initial value. The numbers refer to each worker's sampled output and frame size. The Windows receiver session independently confirmed delivery of both toggle commands and a primary-to-secondary-to-primary monitor switch. [Host shortcuts](../input-policy/README.md#windows-切屏和光标快捷键)
+
+## Recovery after capture output changes
+
+After the first frame, a display with a unique persistent identity stays bound to that identity. A failed worker opens a fresh DXGI factory and resolves the original display again. The media thread verifies the mapping before sending the replacement keyframe. It ends the session if the output stays unavailable for eight seconds.
+
+RustAnything matched 52 prepared-display selection cases against the PiuLink-patched Sunshine reference. Another 11 checks covered stale factories, ambiguous identities, and output changes between enumerations.
+
+The original paired Windows client streamed HEVC from an isolated Host. Terminating the WGC worker restored the same stream in 297 ms. With a stale cached ordinal and two injected missing-display lookups, it recovered in 907 ms. Both attempts used one RTSP PLAY, rendered a new test color at about 60 FPS, and returned to idle after disconnect. A separate trial kept the bound display unavailable throughout the recovery window. The Host rejected 26 lookups and ended the session. Physical monitor hotplug remains to be tested.
