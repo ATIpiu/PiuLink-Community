@@ -362,6 +362,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "iOS 和鸿蒙可直接编辑视频尺寸",
+    tag: "ios-0.1.12",
+    date: "2026-12-01",
+    changes: [
+      "iOS / iPadOS 0.1.12 可点按当前视频尺寸编辑宽高，取消会保留原选择。",
+      "鸿蒙 0.1.16 可分别设置全局和外网视频尺寸，自定义尺寸确认后立即选中，下次连接时使用。",
+    ],
+  },
+  {
     title: "安卓串流中可切换电脑桌面分辨率",
     tag: "windows-0.2.206",
     date: "2026-12-01",
