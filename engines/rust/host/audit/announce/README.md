@@ -45,6 +45,24 @@ accepts valid ANNOUNCE and PLAY. The normal .46 receiver used its original
 pairing to negotiate and render HEVC 720p60 at 60.0 FPS with both stereo
 markers.
 
+## Negotiated Opus frame duration
+
+At Sunshine revision `14ffa6f`, `cmd_announce` reads
+`x-nv-aqos.packetDuration` (default 5 ms). Both the capture and encode
+loops use the negotiated duration times the 48 kHz sample rate. Earlier
+Rust Host builds rejected 20, 40 and 60 ms in the RTSP mode check even
+though the audio worker could capture, encode and send those frames.
+The mode check now calls the audio worker's duration validator.
+
+The encrypted TCP regression in
+`negotiated_rtsp_session_reports_capabilities_and_recovers_from_a_rejected_offer`
+sends 20 ms (200), 30 ms (461), then PLAY (455). The same authenticated
+transport accepts 40 ms (200), 60 ms (200) and PLAY (200) on retry. The
+normal Windows Qt offer chooses 5 or 10 ms. Its 10 ms playback, the
+separate real-codec tests of five durations, and the two-viewer
+failure-isolation trial are recorded in the
+[audio worker audit](../opus-encode-error/README.md).
+
 ## Completed sessions and reconnect
 
 The Rust Host removes completed media sessions from the registry after
