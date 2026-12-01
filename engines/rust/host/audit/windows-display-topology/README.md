@@ -183,3 +183,5 @@ python verify.py --paths --probe-sunshine $sunshine --libdisplaydevice $libdispl
 ~~~
 
 A read-only Windows check found two active displays and nine eligible CCD paths. It permitted the probe without starting a GPU encoder or changing any display. No physical all-monitors-off, unplug/replug, or driver-reset streaming trial was performed.
+
+An isolated Windows loopback Host built from `5265467812b7` exercised the paired HTTPS launch, resume, discovery and cancel handlers. Only its CCD path input and encoder backend capability calls were replaced in the scratch executable. On cold startup and again after a successful capability discovery, launch returned 503 with zero backend calls while the synthetic target was inactive. Discovery retained the last advertised HEVC capabilities. Restoring the active target yielded a 200 launch with an RTSP URL. After the unused RTSP lease expired, the retained application received a 503 resume with zero backend calls when inactive, then a 200 resume when active. Authenticated cancel returned 200. This wire test stopped at the RTSP URL and did not request video frames.
