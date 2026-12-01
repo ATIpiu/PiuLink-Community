@@ -183,36 +183,42 @@ internal static class CompanionTests
     {
         const string hostId = "a47234ea-2ec0-4ad3-bccf-5ebfe664cf79";
         const int httpsPort = 49184;
+        const string pending = "<cancel>0</cancel><cancelpending>1</cancelpending>";
         var endpoint = HostEndpoint.Parse("127.24.19.7:49189");
         static HttpResponseMessage Reply(string xml, HttpStatusCode status = HttpStatusCode.OK) =>
             new(status) { Content = new StringContent($"<root status_code=\"{(int)status}\">{xml}</root>") };
         static string Status(string id, int app, string state, int pair = 1) =>
             $"<uniqueid>{id}</uniqueid><PairStatus>{pair}</PairStatus><currentgame>{app}</currentgame><state>{state}</state>";
 
-        var requests = new List<string>();
-        using (var control = new GameStreamSessionControl(endpoint, hostId, httpsPort, new HttpClient(new Handler(request =>
+        foreach (var slow in new[] { false, true })
         {
-            var uri = request.RequestUri!;
-            Check(request.Method == HttpMethod.Get && uri.Scheme == "https" && uri.Host == endpoint.Host &&
-                  uri.Port == httpsPort && uri.Query.Contains("uniqueid=", StringComparison.Ordinal),
-                "cancel and readback must use the captured HTTPS forwarding address and advertised port");
-            requests.Add(uri.AbsolutePath);
-            return Task.FromResult(requests.Count switch
+            var requests = new List<string>();
+            using var control = new GameStreamSessionControl(endpoint, hostId, httpsPort, new HttpClient(new Handler(request =>
             {
-                1 => Reply("<cancel>1</cancel>"),
-                2 => Reply(Status(hostId, 42, "SUNSHINE_SERVER_BUSY")),
-                _ => Reply(Status(hostId.ToUpperInvariant(), 0, "SUNSHINE_SERVER_FREE"))
-            });
-        }))))
-        {
+                var uri = request.RequestUri!;
+                Check(request.Method == HttpMethod.Get && uri.Scheme == "https" && uri.Host == endpoint.Host &&
+                      uri.Port == httpsPort && uri.Query.Contains("uniqueid=", StringComparison.Ordinal),
+                    "cancel and readback must use the captured HTTPS forwarding address and advertised port");
+                requests.Add(uri.AbsolutePath);
+                return Task.FromResult(requests.Count switch
+                {
+                    1 when slow => Reply(pending, HttpStatusCode.ServiceUnavailable),
+                    1 => Reply("<cancel>1</cancel>"),
+                    2 => Reply(Status(hostId, 42, "SUNSHINE_SERVER_BUSY")),
+                    _ => Reply(Status(hostId.ToUpperInvariant(), 0, "SUNSHINE_SERVER_FREE"))
+                });
+            })));
             await control.QuitAsync(default);
             Check(requests.SequenceEqual(["/cancel", "/serverinfo", "/serverinfo"]),
-                "the public cancel should be dispatched only once while authenticated readback waits for idle");
+                "each accepted or pending cancel should be dispatched once while authenticated readback waits for idle");
         }
 
         foreach (var (response, expectedCalls) in new[]
         {
             (Reply("<cancel>0</cancel>", HttpStatusCode.ServiceUnavailable), 1),
+            (Reply("<cancel>0</cancel><cancelpending>0</cancelpending>", HttpStatusCode.ServiceUnavailable), 1),
+            (Reply(pending, HttpStatusCode.Unauthorized), 1),
+            (Reply(pending, HttpStatusCode.Forbidden), 1),
             (Reply(Status(Guid.NewGuid().ToString(), 0, "SUNSHINE_SERVER_FREE")), 2),
             (Reply(Status(hostId, 0, "SUNSHINE_SERVER_FREE", pair: 0)), 2),
             (Reply($"<uniqueid>{hostId}</uniqueid><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state>"), 2)

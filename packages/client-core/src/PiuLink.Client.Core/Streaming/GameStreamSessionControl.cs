@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Net;
+using System.Xml;
 using System.Xml.Linq;
 using PiuLink.Client.Core.Networking;
 
@@ -35,18 +37,32 @@ public sealed class GameStreamSessionControl : IDisposable
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(10));
         // Only send cancel once. A lost response can still mean the Host received it.
-        var response = await GetXmlAsync(port, "cancel", deadline.Token).ConfigureAwait(false);
-        if (!GameStreamHttpClient.IsQuitAccepted(response))
-            throw new IOException("Host 未接受结束串流的请求。");
+        await SendCancelAsync(port, deadline.Token).ConfigureAwait(false);
         while (true)
         {
-            var status = await GetXmlAsync(port, "serverinfo", deadline.Token).ConfigureAwait(false);
-            if (IsIdle(status, _hostId)) return;
+            using (var response = await SendRequestAsync(port, "serverinfo", deadline.Token).ConfigureAwait(false))
+            {
+                var status = await ReadSuccessXmlAsync(response, deadline.Token).ConfigureAwait(false);
+                if (IsIdle(status, _hostId)) return;
+            }
             await Task.Delay(150, deadline.Token).ConfigureAwait(false);
         }
     }
 
-    private async Task<string> GetXmlAsync(int port, string command, CancellationToken token)
+    private async Task SendCancelAsync(int port, CancellationToken token)
+    {
+        using var response = await SendRequestAsync(port, "cancel", token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+        {
+            var pending = await QtCompanionIdentity.ReadXmlBodyAsync(response, token).ConfigureAwait(false);
+            if (IsPendingCancel(pending)) return;
+        }
+        var xml = await ReadSuccessXmlAsync(response, token).ConfigureAwait(false);
+        if (!GameStreamHttpClient.IsQuitAccepted(xml))
+            throw new IOException("Host 未接受结束串流的请求。");
+    }
+
+    private async Task<HttpResponseMessage> SendRequestAsync(int port, string command, CancellationToken token)
     {
         var uri = new UriBuilder("https", _endpoint.Host, port, command)
         {
@@ -54,11 +70,26 @@ public sealed class GameStreamSessionControl : IDisposable
         }.Uri;
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.ConnectionClose = true;
-        using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        return await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+    }
+
+    private static async Task<string> ReadSuccessXmlAsync(HttpResponseMessage response, CancellationToken token)
+    {
         response.EnsureSuccessStatusCode();
         var xml = await QtCompanionIdentity.ReadXmlBodyAsync(response, token).ConfigureAwait(false);
         GameStreamHttpClient.EnsureXmlStatusOk(xml);
         return xml;
+    }
+
+    private static bool IsPendingCancel(string xml)
+    {
+        try
+        {
+            var root = XDocument.Parse(xml).Root;
+            return root?.Name == "root" && (string?)root.Attribute("status_code") == "503" &&
+                   root.Element("cancel")?.Value == "0" && root.Element("cancelpending")?.Value == "1";
+        }
+        catch (XmlException) { return false; }
     }
 
     private static bool IsIdle(string xml, string hostId)
