@@ -67,6 +67,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_render_color_plan
         QMAKE_LFLAGS += /EXPORT:pl_client_opus_sdp
         QMAKE_LFLAGS += /EXPORT:pl_client_bridge_command
+        QMAKE_LFLAGS += /EXPORT:pl_client_bridge_virtual_gamepad
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_tcp
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_seal /EXPORT:pl_client_rtsp_open
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_handshake /EXPORT:pl_client_rtsp_video_format

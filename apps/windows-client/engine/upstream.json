@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 59,
+  "piulinkRevision": 60,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [
@@ -32,7 +32,8 @@
     "patches/0021-startup-phase-timing.patch",
     "patches/0022-start-stream-segue-immediately.patch",
     "patches/0023-rust-throughput-history.patch",
-    "patches/0024-zero-video-decoder-padding.patch"
+    "patches/0024-zero-video-decoder-padding.patch",
+    "patches/0025-rust-virtual-gamepad-bridge.patch"
   ],
   "dependencyPatches": [
     {

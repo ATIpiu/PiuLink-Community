@@ -71,6 +71,96 @@ fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
     }
 }
 
+const GAMEPAD_MARKER: &[u8] = b"\"command\":\"setVirtualGamepad\"";
+const GAMEPAD_FIELDS: [&[u8]; 7] = [
+    b"\"buttons\":",
+    b"\"leftX\":",
+    b"\"leftY\":",
+    b"\"rightX\":",
+    b"\"rightY\":",
+    b"\"leftTrigger\":",
+    b"\"rightTrigger\":",
+];
+
+/// Mirrors the original Qt bridge's substring + `strtol(..., 10)` command
+/// parser. In particular, it accepts a numeric prefix and uses the first
+/// matching field, because older bridge clients may rely on that behavior.
+fn parse_virtual_gamepad(line: &[u8]) -> Option<[i32; 7]> {
+    if find_subslice(line, GAMEPAD_MARKER).is_none() {
+        return None;
+    }
+    let mut values = [0; 7];
+    for (slot, marker) in values.iter_mut().zip(GAMEPAD_FIELDS) {
+        let position = find_subslice(line, marker)? + marker.len();
+        *slot = parse_c_long32(&line[position..])?;
+    }
+
+    let [buttons, left_x, left_y, right_x, right_y, left_trigger, right_trigger] = values;
+    if !(0..=0x00FF_FFFF).contains(&buttons)
+        || !(i16::MIN as i32..=i16::MAX as i32).contains(&left_x)
+        || !(i16::MIN as i32..=i16::MAX as i32).contains(&left_y)
+        || !(i16::MIN as i32..=i16::MAX as i32).contains(&right_x)
+        || !(i16::MIN as i32..=i16::MAX as i32).contains(&right_y)
+        || !(0..=u8::MAX as i32).contains(&left_trigger)
+        || !(0..=u8::MAX as i32).contains(&right_trigger)
+    {
+        return None;
+    }
+    Some(values)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// Emulates Windows' 32-bit `long` used by the original MSVC build of
+/// `strtol(..., 10)`, including leading C whitespace and saturation on range
+/// overflow. Input ends at the first NUL as `std::string::c_str()` does.
+fn parse_c_long32(input: &[u8]) -> Option<i32> {
+    let end = input.iter().position(|&byte| byte == 0).unwrap_or(input.len());
+    let input = &input[..end];
+    let mut index = 0;
+    while input
+        .get(index)
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C))
+    {
+        index += 1;
+    }
+    let negative = match input.get(index) {
+        Some(b'-') => {
+            index += 1;
+            true
+        }
+        Some(b'+') => {
+            index += 1;
+            false
+        }
+        _ => false,
+    };
+    let digits_start = index;
+    let limit = if negative { 2_147_483_648u64 } else { i32::MAX as u64 };
+    let mut magnitude = 0u64;
+    while let Some(&byte @ b'0'..=b'9') = input.get(index) {
+        magnitude = magnitude
+            .saturating_mul(10)
+            .saturating_add(u64::from(byte - b'0'))
+            .min(limit);
+        index += 1;
+    }
+    if index == digits_start {
+        return None;
+    }
+    Some(if negative {
+        if magnitude == 2_147_483_648 {
+            i32::MIN
+        } else {
+            -(magnitude as i32)
+        }
+    } else {
+        magnitude as i32
+    })
+}
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
@@ -141,9 +231,27 @@ pub unsafe extern "C" fn pl_client_bridge_command(
     kind
 }
 
+/// Returns one when the line contains a valid virtual-gamepad command and
+/// writes buttons, four axes, and two triggers to `out_values` in that order.
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_bridge_virtual_gamepad(
+    data: *const u8,
+    len: usize,
+    out_values: *mut i32,
+) -> i32 {
+    if data.is_null() || out_values.is_null() || len == 0 {
+        return 0;
+    }
+    let Some(values) = parse_virtual_gamepad(slice::from_raw_parts(data, len)) else {
+        return 0;
+    };
+    std::ptr::copy_nonoverlapping(values.as_ptr(), out_values, values.len());
+    1
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_command;
+    use super::{parse_command, parse_virtual_gamepad, pl_client_bridge_virtual_gamepad};
 
     #[test]
     fn accepts_valid_bitrate_and_applies_negotiated_ceiling() {
@@ -197,5 +305,64 @@ mod tests {
             parse_command(br#"{"command":"setBitrateKbps","value":1000}"#, 400),
             (0, 0)
         );
+    }
+
+    fn gamepad_line(values: &str) -> Vec<u8> {
+        format!(r#"{{"command":"setVirtualGamepad",{values}}}"#).into_bytes()
+    }
+
+    #[test]
+    fn accepts_gamepad_fields_and_preserves_strtol_prefix_semantics() {
+        let line = gamepad_line(
+            r#""buttons":16777215,"leftX":-32768,"leftY":32767,"rightX":1.8,"rightY":  -2tail,"leftTrigger":+255,"rightTrigger":0"#,
+        );
+        assert_eq!(
+            parse_virtual_gamepad(&line),
+            Some([0x00FF_FFFF, -32768, 32767, 1, -2, 255, 0])
+        );
+    }
+
+    #[test]
+    fn gamepad_uses_first_substring_occurrence_for_each_field() {
+        let line = gamepad_line(
+            r#""buttons":1,"buttons":16777216,"leftX":2,"leftY":3,"rightX":4,"rightY":5,"leftTrigger":6,"rightTrigger":7"#,
+        );
+        assert_eq!(parse_virtual_gamepad(&line), Some([1, 2, 3, 4, 5, 6, 7]));
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_fields_and_range_overflow() {
+        for fields in [
+            r#""buttons":0,"leftX":0,"leftY":0,"rightX":0,"rightY":0,"leftTrigger":0"#,
+            r#""buttons":x,"leftX":0,"leftY":0,"rightX":0,"rightY":0,"leftTrigger":0,"rightTrigger":0"#,
+            r#""buttons":-1,"leftX":0,"leftY":0,"rightX":0,"rightY":0,"leftTrigger":0,"rightTrigger":0"#,
+            r#""buttons":16777216,"leftX":0,"leftY":0,"rightX":0,"rightY":0,"leftTrigger":0,"rightTrigger":0"#,
+            r#""buttons":0,"leftX":-32769,"leftY":0,"rightX":0,"rightY":0,"leftTrigger":0,"rightTrigger":0"#,
+            r#""buttons":0,"leftX":0,"leftY":0,"rightX":0,"rightY":0,"leftTrigger":256,"rightTrigger":0"#,
+            r#""buttons":0,"leftX":2147483648,"leftY":0,"rightX":0,"rightY":0,"leftTrigger":0,"rightTrigger":0"#,
+        ] {
+            assert_eq!(parse_virtual_gamepad(&gamepad_line(fields)), None, "{fields}");
+        }
+        assert_eq!(parse_virtual_gamepad(br#"{"command":"other"}"#), None);
+    }
+
+    #[test]
+    fn ffi_writes_only_after_a_valid_gamepad_parse() {
+        let valid = gamepad_line(
+            r#""buttons":3,"leftX":-4,"leftY":5,"rightX":-6,"rightY":7,"leftTrigger":8,"rightTrigger":9"#,
+        );
+        let mut out = [99; 7];
+        assert_eq!(unsafe {
+            pl_client_bridge_virtual_gamepad(valid.as_ptr(), valid.len(), out.as_mut_ptr())
+        }, 1);
+        assert_eq!(out, [3, -4, 5, -6, 7, 8, 9]);
+
+        let invalid = gamepad_line(r#""buttons":0"#);
+        out = [99; 7];
+        assert_eq!(unsafe {
+            pl_client_bridge_virtual_gamepad(invalid.as_ptr(), invalid.len(), out.as_mut_ptr())
+        }, 0);
+        assert_eq!(out, [99; 7]);
+        assert_eq!(unsafe { pl_client_bridge_virtual_gamepad(std::ptr::null(), 1, out.as_mut_ptr()) }, 0);
     }
 }
