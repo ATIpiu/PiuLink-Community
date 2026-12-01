@@ -26,3 +26,13 @@ python audit/queue-pressure/verify.py --source $sunshine --candidate . --cxx $cx
 cargo test --locked --release --bin piulink-stream-host capture_queue
 cargo test --locked --release --bin piulink-stream-host saturated_desktop_capture_resumes_with_an_independent_picture -- --ignored --nocapture
 ```
+
+## ENet 控制队列中止
+
+每条控制路由继续使用 256 项的有界队列。队列满载时，发送端在接收端取包的同一把锁内记下中止，再关闭该路由。接收端优先报告中止，待消费的旧记录随会话回收。已经取出的记录可以完成，输入处理期间不占用队列锁。媒体线程退出时仍执行已按下的键和鼠标按钮的释放。远端正常断开时，控制记录保持原来的 FIFO 行为。
+
+固定版 Sunshine 在 ENet 服务线程逐条分派控制记录。三项 Rust 内存测试覆盖满载时跳过积压、同端口各路由状态独立、强制关闭，以及正常断开的 FIFO。已按住实际键鼠时的释放仍待设备验收。
+
+```powershell
+cargo test --locked --offline --manifest-path engines/rust/host/Cargo.toml --bin piulink-stream-host control_queue_
+```

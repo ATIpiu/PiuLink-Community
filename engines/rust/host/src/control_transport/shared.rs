@@ -6,7 +6,7 @@ use std::{
     io::{self, ErrorKind},
     net::{SocketAddr, UdpSocket},
     sync::{
-        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError},
         Arc, Mutex, Weak,
     },
     thread::{self, JoinHandle},
@@ -24,10 +24,74 @@ pub(crate) enum Incoming {
     Connected,
     Packet(Vec<u8>),
     Disconnected,
+    Aborted,
+}
+
+struct IncomingQueue<T> {
+    channel: T,
+    aborted: Arc<Mutex<bool>>,
+}
+
+fn incoming_queue(
+    capacity: usize,
+) -> (
+    IncomingQueue<SyncSender<Incoming>>,
+    IncomingQueue<Receiver<Incoming>>,
+) {
+    let (sender, receiver) = mpsc::sync_channel(capacity);
+    let aborted = Arc::new(Mutex::new(false));
+    (
+        IncomingQueue {
+            channel: sender,
+            aborted: aborted.clone(),
+        },
+        IncomingQueue {
+            channel: receiver,
+            aborted,
+        },
+    )
+}
+
+impl IncomingQueue<SyncSender<Incoming>> {
+    fn try_send(&self, event: Incoming) -> bool {
+        // Mark overflow under the same lock as dequeue admission. A packet
+        // already returned to the media worker can finish without holding up ENet.
+        let mut aborted = self.aborted.lock().unwrap();
+        if *aborted {
+            return false;
+        }
+        let sent = self.channel.try_send(event);
+        if matches!(sent, Err(TrySendError::Full(_))) {
+            *aborted = true;
+        }
+        sent.is_ok()
+    }
+
+    fn abort(&self) {
+        *self.aborted.lock().unwrap() = true;
+    }
+}
+
+impl IncomingQueue<Receiver<Incoming>> {
+    fn poll(&self) -> Option<Incoming> {
+        let aborted = self.aborted.lock().unwrap();
+        if *aborted {
+            return Some(Incoming::Aborted);
+        }
+        match self.channel.try_recv() {
+            Ok(event) => Some(event),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Incoming::Disconnected),
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        *self.aborted.lock().unwrap()
+    }
 }
 
 enum Command {
-    Register(u32, HostAddress, SyncSender<Incoming>, Reply),
+    Register(u32, HostAddress, IncomingQueue<SyncSender<Incoming>>, Reply),
     Activate(u32, Reply),
     Send(u32, Vec<u8>, Reply),
     Flush(Reply),
@@ -107,7 +171,7 @@ impl ControlHost {
             Some(port) => port,
             None => Arc::new(Port::bind(address)?),
         };
-        let (notify, events) = mpsc::sync_channel(256);
+        let (notify, events) = incoming_queue(256);
         port.request(|reply| Command::Register(token, client, notify, reply))?;
         ports.insert(port.address, Arc::downgrade(&port));
         Ok(Endpoint {
@@ -123,7 +187,7 @@ pub(crate) struct Endpoint {
     port: Option<Arc<Port>>,
     ports: Arc<Ports>,
     token: u32,
-    events: Receiver<Incoming>,
+    events: IncomingQueue<Receiver<Incoming>>,
 }
 
 impl Endpoint {
@@ -132,11 +196,11 @@ impl Endpoint {
     }
 
     pub(crate) fn poll(&self) -> Option<Incoming> {
-        match self.events.try_recv() {
-            Ok(event) => Some(event),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Incoming::Disconnected),
-        }
+        self.events.poll()
+    }
+
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.events.is_aborted()
     }
 
     pub(crate) fn activate(&self) -> io::Result<()> {
@@ -174,7 +238,7 @@ impl Drop for Endpoint {
 struct Route {
     client: HostAddress,
     accepting: bool,
-    events: Option<SyncSender<Incoming>>,
+    events: Option<IncomingQueue<SyncSender<Incoming>>>,
     connection: Option<(PeerID, SocketAddr)>,
 }
 
@@ -192,10 +256,14 @@ impl Routes {
     fn detach(&mut self, host: &mut Host<ControlSocket<'_>>, peer: PeerID, terminate: bool) {
         if let Some(token) = self.by_peer.remove(&peer) {
             let route = self.by_token.get_mut(&token).unwrap();
+            if let Some(events) = route.events.take() {
+                if terminate {
+                    events.abort();
+                }
+            }
             if let Some((_, address)) = route.connection.take() {
                 host.socket_mut().discard(address);
             }
-            route.events.take();
             if terminate {
                 host.peer_mut(peer).disconnect_now(0);
             }
@@ -224,7 +292,7 @@ impl Routes {
                             if route
                                 .events
                                 .as_ref()
-                                .is_some_and(|events| events.try_send(Incoming::Connected).is_ok())
+                                .is_some_and(|events| events.try_send(Incoming::Connected))
                             {
                                 route.connection = Some((peer, address));
                                 self.by_peer.insert(peer, data);
@@ -243,9 +311,7 @@ impl Routes {
                 if let Some(token) = self.by_peer.get(&peer) {
                     let route = self.by_token.get(token).unwrap();
                     if !route.events.as_ref().is_some_and(|events| {
-                        events
-                            .try_send(Incoming::Packet(packet.data().to_vec()))
-                            .is_ok()
+                        events.try_send(Incoming::Packet(packet.data().to_vec()))
                     }) {
                         // A stalled session must not block other peers or lose
                         // reliable input records while reporting success.
@@ -379,6 +445,52 @@ fn dispatch(host: &mut Host<ControlSocket<'_>>, work: Receiver<Command>) {
 mod tests {
     use super::*;
     use rusty_enet::Event;
+
+    #[test]
+    fn control_queue_overflow_preempts_backlog_and_keeps_other_routes_running() {
+        let (sender, receiver) = incoming_queue(1);
+        let (other_sender, other_receiver) = incoming_queue(1);
+        assert!(sender.try_send(Incoming::Packet(vec![1])));
+        assert!(other_sender.try_send(Incoming::Packet(vec![2])));
+
+        assert!(!sender.try_send(Incoming::Packet(vec![3])));
+        assert!(receiver.is_aborted());
+        assert!(matches!(receiver.poll(), Some(Incoming::Aborted)));
+        drop(sender);
+        assert!(matches!(receiver.poll(), Some(Incoming::Aborted)));
+
+        assert!(!other_receiver.is_aborted());
+        assert!(matches!(
+            other_receiver.poll(), Some(Incoming::Packet(bytes)) if bytes == [2]
+        ));
+        assert!(other_receiver.poll().is_none());
+    }
+
+    #[test]
+    fn control_queue_normal_eof_drains_in_order() {
+        let (sender, receiver) = incoming_queue(2);
+        assert!(sender.try_send(Incoming::Connected));
+        assert!(sender.try_send(Incoming::Packet(vec![1])));
+        drop(sender);
+
+        assert!(matches!(receiver.poll(), Some(Incoming::Connected)));
+        assert!(matches!(
+            receiver.poll(), Some(Incoming::Packet(bytes)) if bytes == [1]
+        ));
+        assert!(!receiver.is_aborted());
+        assert!(matches!(receiver.poll(), Some(Incoming::Disconnected)));
+    }
+
+    #[test]
+    fn control_queue_forced_detach_bypasses_buffered_input() {
+        let (sender, receiver) = incoming_queue(2);
+        assert!(sender.try_send(Incoming::Connected));
+        assert!(matches!(receiver.poll(), Some(Incoming::Connected)));
+        assert!(sender.try_send(Incoming::Packet(vec![1])));
+        sender.abort();
+        drop(sender);
+        assert!(matches!(receiver.poll(), Some(Incoming::Aborted)));
+    }
 
     fn client(address: SocketAddr, token: u32) -> Host<UdpSocket> {
         let socket = UdpSocket::bind(HostAddress::from(address).with_port(0)).unwrap();

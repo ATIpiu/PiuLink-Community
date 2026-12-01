@@ -1180,13 +1180,15 @@ pub fn stream(
     };
     let feeds = desktop.map(crate::session::DesktopLease::feeds);
     while !stop.load(Ordering::Acquire) && !last.expired() {
-        while let Some(event) = control.poll() {
+        while !stop.load(Ordering::Acquire) {
+            let Some(event) = control.poll() else { break };
             match event {
                 Incoming::Connected => {
                     connected = true;
                     eprintln!("Control connected");
                 }
                 Incoming::Disconnected => return Ok(()),
+                Incoming::Aborted => anyhow::bail!("control route aborted"),
                 Incoming::Packet(packet) => {
                     use crate::video_control::VideoRequest;
                     match input.receive(key, &packet)? {
@@ -1209,6 +1211,12 @@ pub fn stream(
             }
             last = crate::session_timeout::Deadline::new(ping_timeout);
         }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        // Skip separately batched input if the route was aborted as we finished
+        // draining. SessionInput's destructor still releases held input.
+        ensure!(!control.is_aborted(), "control route aborted");
         input.flush_input()?;
         if input.take_cursor_toggle() {
             let visible = !CURSOR_VISIBLE.fetch_xor(true, Ordering::Relaxed);
