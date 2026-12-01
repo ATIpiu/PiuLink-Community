@@ -752,6 +752,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     if (!reported && presentationTimeUs != Long.MAX_VALUE) {
                         reported = true;
                         LimeLog.info("PiuLink desktop first frame monotonicMs=" + renderTimeNanos / 1000000L);
+                        perfListener.onFirstVideoFrameRendered();
                         if (!USE_FRAME_RENDER_TIME && liveVideoCaps == null) mediaCodec.setOnFrameRenderedListener(null, null);
                     }
                     android.util.Size size = decodedSize;

@@ -42,7 +42,12 @@ public final class ReminderNotifications {
     }
 
     public static Progress progress(Activity activity, int topic, CharSequence title, CharSequence text, Runnable cancel) {
-        return new Progress(activity, topic, title, text, cancel);
+        return new Progress(activity, topic, title, text, cancel, false);
+    }
+
+    public static Progress connectionProgress(Activity activity, int topic, CharSequence title,
+                                              CharSequence text, Runnable cancel) {
+        return new Progress(activity, topic, title, text, cancel, true);
     }
 
     @SuppressLint("MissingPermission")
@@ -131,18 +136,22 @@ public final class ReminderNotifications {
         private final Handler handler = new Handler(Looper.getMainLooper());
         private final Runnable present = this::render;
         private final Runnable expire = this::dismiss;
+        private final Runnable tick = this::updateElapsed;
+        private final boolean inPage;
+        private final long started = android.os.SystemClock.elapsedRealtime();
         private CharSequence text;
         private LinearLayout inline;
         private TextView label;
         private boolean active = true;
         private boolean presented;
 
-        private Progress(Activity activity, int topic, CharSequence title, CharSequence text, Runnable cancel) {
+        private Progress(Activity activity, int topic, CharSequence title, CharSequence text, Runnable cancel, boolean inPage) {
             owner = activity;
             this.topic = topic;
             this.title = title;
             this.text = text;
             onCancel = cancel;
+            this.inPage = inPage;
             handler.postDelayed(present, 400);
             handler.postDelayed(expire, PROGRESS_LIFETIME_MS);
         }
@@ -155,8 +164,13 @@ public final class ReminderNotifications {
         public boolean isActive() { return active; }
 
         private void render() {
-            if (!active || owner.isFinishing() || owner.isDestroyed() ||
-                    !ReminderPreferences.shouldShow(owner, topic)) return;
+            if (!active || owner.isFinishing() || owner.isDestroyed()) return;
+            if (inPage && owner.findViewById(R.id.connectionStatusHost) != null) {
+                presented = true;
+                showInline();
+                return;
+            }
+            if (!ReminderPreferences.shouldShow(owner, topic)) return;
             presented = true;
             if (post(owner, id, topic, title, text, true, onCancel != null, false)) {
                 if (onCancel != null) ongoing.put(id, this);
@@ -167,8 +181,10 @@ public final class ReminderNotifications {
         }
 
         private void showInline() {
-            FrameLayout content = owner.findViewById(android.R.id.content);
+            FrameLayout content = inPage ? owner.findViewById(R.id.connectionStatusHost) : null;
+            if (content == null) content = owner.findViewById(android.R.id.content);
             if (content == null) return;
+            if (inline != null && inline.getParent() != content) removeInline();
             if (inline == null) {
                 inline = new LinearLayout(owner);
                 inline.setGravity(Gravity.CENTER_VERTICAL);
@@ -187,7 +203,19 @@ public final class ReminderNotifications {
                 FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
                 content.addView(inline, position);
             }
-            label.setText(text);
+            updateElapsed();
+        }
+
+        private void updateElapsed() {
+            handler.removeCallbacks(tick);
+            if (label == null) return;
+            if (inPage) {
+                long seconds = (android.os.SystemClock.elapsedRealtime() - started) / 1000;
+                label.setText(seconds == 0 ? text : owner.getString(R.string.connection_progress_elapsed, text, seconds));
+                handler.postDelayed(tick, 1_000);
+            } else {
+                label.setText(text);
+            }
         }
 
         private void removeInline() {
@@ -195,6 +223,7 @@ public final class ReminderNotifications {
             if (inline.getParent() instanceof FrameLayout) ((FrameLayout) inline.getParent()).removeView(inline);
             inline = null;
             label = null;
+            handler.removeCallbacks(tick);
         }
 
         private void cancel() {

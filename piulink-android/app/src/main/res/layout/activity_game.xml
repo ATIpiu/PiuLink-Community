@@ -233,4 +233,9 @@
         android:textColor="#FFFFFFFF"
         android:textSize="24sp" />
 
+    <FrameLayout
+        android:id="@+id/connectionStatusHost"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top" />
 </merge>

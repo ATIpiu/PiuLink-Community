@@ -15,6 +15,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
 import com.limelight.LimeLog;
+import com.limelight.R;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.discovery.DiscoveryService;
 import com.limelight.nvstream.NvConnection;
@@ -344,7 +345,7 @@ public class ComputerManagerService extends Service {
             try {
                 if (directOnly && saved != null && saved.serverCert != null) {
                     // A paired historical invitation needs only the authenticated endpoint probe.
-                    found = verifyInvitation(saved, invite, true);
+                    found = verifyInvitation(saved, invite, true, progress);
                     if (found == null || !keepVerifiedRoute(found)) return false;
                     rememberAcceptedInvitation(found.uuid, link);
                     return true;
@@ -442,13 +443,14 @@ public class ComputerManagerService extends Service {
             }
         }
 
-        public ComputerDetails resolveSavedInvitation(String uuid) throws IOException, InterruptedException {
+        public ComputerDetails resolveSavedInvitation(String uuid, java.util.function.IntConsumer progress)
+                throws IOException, InterruptedException {
             ComputerDetails saved = getComputer(uuid);
             String link = savedInvitation(uuid);
             if (saved == null || saved.serverCert == null || HostInvite.parseUri(link) == null) return null;
             HostInvite invite = HostInvite.parse(link);
             if (!uuid.equalsIgnoreCase(invite.uuid)) return null;
-            return verifyInvitation(new ComputerDetails(saved), invite, true);
+            return verifyInvitation(new ComputerDetails(saved), invite, true, progress);
         }
 
         private boolean finishAddAtAddress(ComputerDetails found) throws InterruptedException {
@@ -464,7 +466,8 @@ public class ComputerManagerService extends Service {
         }
 
         // Only the caller that is still opening this computer commits the chosen route.
-        public ComputerDetails resolveDesktopRoute(String uuid) throws InterruptedException, IOException {
+        public ComputerDetails resolveDesktopRoute(String uuid, java.util.function.IntConsumer progress)
+                throws InterruptedException, IOException {
             ComputerDetails current = getComputer(uuid);
             if (current == null || current.serverCert == null) return null;
             ConnectivityManager connectivity = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
@@ -499,21 +502,26 @@ public class ComputerManagerService extends Service {
                 if (lan != null) queue.add(address);
             }
             List<ComputerDetails.AddressTuple> preferredLan = vpn ? new ArrayList<>(queue) : java.util.Collections.emptyList();
+            // Cellular and unrelated Wi-Fi have no local address worth waiting for.
+            int lanHeadStart = queue.isEmpty() ? 0 : DIRECT_LAN_PREFERENCE_WINDOW_MS;
             addresses.removeAll(queue);
             queue.addAll(addresses);
             return DesktopRouteSelector.firstVerified(queue, preferredLan, address -> verifyDesktopEndpoint(saved, address),
-                    invite == null ? null : () -> verifyInvitation(saved, invite, false),
-                    DIRECT_LAN_PREFERENCE_WINDOW_MS, invite == null ? 10_000 : 40_000);
+                    invite == null ? null : () -> verifyInvitation(saved, invite, false, progress),
+                    lanHeadStart, invite == null ? 10_000 : 40_000);
         }
 
-        private ComputerDetails verifyInvitation(ComputerDetails saved, HostInvite invite, boolean explicit) throws IOException, InterruptedException {
+        private ComputerDetails verifyInvitation(ComputerDetails saved, HostInvite invite, boolean explicit,
+                                                 java.util.function.IntConsumer progress) throws IOException, InterruptedException {
             DirectInviteTunnel.Path active = DirectInviteTunnel.active(ComputerManagerService.this, invite);
             if (active != null && !(explicit && active.retryForExplicitInvite(ComputerManagerService.this))) {
+                if (progress != null) progress.accept(R.string.connection_verifying_saved_host);
                 ComputerDetails peer = verifyDesktopEndpoint(saved, active.address);
                 if (peer != null) return peer;
             }
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            DirectInviteTunnel.Path path = DirectInviteTunnel.connect(ComputerManagerService.this, invite, saved.serverCert, active);
+            DirectInviteTunnel.Path path = DirectInviteTunnel.connect(ComputerManagerService.this, invite, saved.serverCert, active, progress);
+            if (progress != null) progress.accept(R.string.connection_verifying_saved_host);
             return verifyDesktopEndpoint(saved, path.address);
         }
 

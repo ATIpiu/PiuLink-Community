@@ -151,6 +151,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private boolean connecting = false;
     private boolean connected = false;
     private long connectionStartedAt;
+    private boolean firstVideoFrameRendered;
     private long stageStartedAt;
     private boolean autoEnterPip = false;
     private boolean streamPageStopped;
@@ -447,7 +448,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         setContentView(R.layout.activity_game);
 
         // Start the spinner
-        spinner = SpinnerDialog.displayDialog(this, R.string.conn_establishing_title,
+        spinner = SpinnerDialog.displayConnection(this, R.string.conn_establishing_title,
                 getResources().getString(R.string.conn_establishing_msg), true);
 
         // Read the stream preferences
@@ -2771,6 +2772,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         viewport.captureChanged();
         applyViewport();
         if (inputHints != null) inputHints.resetViewportPoll();
+    }
+
+    @Override
+    public void onFirstVideoFrameRendered() {
+        runOnUiThread(() -> {
+            firstVideoFrameRendered = true;
+            if (spinner != null) {
+                spinner.dismiss();
+                spinner = null;
+            }
+        });
     }
 
     @Override
@@ -5345,11 +5357,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (spinner != null) {
-                    spinner.dismiss();
-                    spinner = null;
-                }
-
                 // A late handshake must not resurrect a stream after Home/lock/exit.
                 if (streamPageStopped || isFinishing() || isDestroyed()) {
                     if (connecting && conn != null) {
@@ -5358,6 +5365,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     return;
                 }
                 connected = true; syncKeyboardOwner();
+                if (spinner != null && !firstVideoFrameRendered)
+                    spinner.setMessage(getString(R.string.connection_waiting_first_frame));
                 com.limelight.utils.ReminderNotifications.show(Game.this, R.string.reminder_stream_connected,
                         getText(R.string.reminder_stream_connected),
                         connection + "\n" + getString(R.string.device_connection_warning), false);

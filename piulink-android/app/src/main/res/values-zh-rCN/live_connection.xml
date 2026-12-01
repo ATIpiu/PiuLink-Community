@@ -2,8 +2,8 @@
     <string name="connection_probe_lan">局域网 · 正在探测本地地址…</string>
     <string name="connection_lookup_invite">邀请连接 · 正在查询发布地址…</string>
     <string name="connection_verify_invite_identity">打洞 · 正在核对主机身份…</string>
-    <string name="connection_register_punch">打洞 · 正在登记连接请求…</string>
-    <string name="connection_probe_punch">打洞 · 正在协商直连…</string>
+    <string name="connection_register_punch">正在联系邀请服务…</string>
+    <string name="connection_probe_punch">正在交换地址并协商公网直连…</string>
     <string name="connection_verify_tunnel">打洞 · 正在通过隧道核验主机…</string>
     <string name="connection_progress_detail">线路 · %1$s\n当前步骤 · %2$s</string>
     <string name="connection_history">连接历史</string>
@@ -55,4 +55,8 @@
     <string name="reminder_notification_channel">PiuLink 操作提醒</string>
     <string name="reminder_stream_connected">远程桌面已连接</string>
     <string name="reminder_system_settings">Android 系统通知设置</string>
+    <string name="connection_progress_elapsed">%1$s · %2$d 秒</string>
+    <string name="connection_verifying_saved_host">正在验证已配对的电脑…</string>
+    <string name="connection_waiting_first_frame">连接已建立，正在等待桌面首帧…</string>
+    <string name="pc_win_key_hint">轻点打开开始菜单，长按后可与其他键组合。</string>
 </resources>

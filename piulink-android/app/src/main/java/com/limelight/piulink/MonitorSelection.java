@@ -125,7 +125,7 @@ public final class MonitorSelection {
         connectDefaultRequest(activity, displayProfile(host, virtualApp), address, virtualApp, guard(activity, selected));
     }
     private static void connectDefaultRequest(Activity activity, String host, String address, boolean virtualApp, Selected selected) {
-        ReminderNotifications.Progress loading = ReminderNotifications.progress(activity, R.string.screen_connecting,
+        ReminderNotifications.Progress loading = ReminderNotifications.connectionProgress(activity, R.string.screen_connecting,
                 activity.getText(R.string.screen_connecting), activity.getText(R.string.monitor_loading),
                 () -> cancelReconnect(activity));
         ((GuardedSelection) selected).progress = loading;
@@ -814,7 +814,7 @@ public final class MonitorSelection {
             preparing = guarded.progress;
             preparing.setMessage(activity.getString(R.string.monitor_preparing));
         } else {
-            preparing = ReminderNotifications.progress(activity, R.string.screen_connecting,
+            preparing = ReminderNotifications.connectionProgress(activity, R.string.screen_connecting,
                     activity.getText(R.string.screen_connecting), activity.getText(R.string.monitor_preparing),
                     () -> cancelReconnect(activity));
         }

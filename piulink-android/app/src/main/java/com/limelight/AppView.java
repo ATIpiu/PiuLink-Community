@@ -863,7 +863,7 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
     }
 
     private void loadAppsBlocking() {
-        blockingLoadSpinner = SpinnerDialog.displayDialog(this, R.string.applist_refresh_title,
+        blockingLoadSpinner = SpinnerDialog.displayConnection(this, R.string.applist_refresh_title,
                 getResources().getString(R.string.applist_refresh_msg), true);
     }
 

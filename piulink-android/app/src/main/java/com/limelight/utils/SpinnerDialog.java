@@ -12,14 +12,24 @@ public final class SpinnerDialog {
     private SpinnerDialog(Activity owner) { this.owner = owner; }
 
     public static SpinnerDialog displayDialog(Activity owner, int title, String message, boolean finish) {
+        return display(owner, title, message, finish, false);
+    }
+
+    public static SpinnerDialog displayConnection(Activity owner, int title, String message, boolean finish) {
+        return display(owner, title, message, finish, true);
+    }
+
+    private static SpinnerDialog display(Activity owner, int title, String message, boolean finish, boolean connection) {
         SpinnerDialog spinner = new SpinnerDialog(owner);
         owner.runOnUiThread(() -> {
             if (owner.isFinishing() || owner.isDestroyed()) return;
-            spinner.progress = ReminderNotifications.progress(owner, title, owner.getText(title), message,
-                    () -> {
-                        spinner.dismiss();
-                        if (finish) owner.finish();
-                    });
+            Runnable cancel = () -> {
+                spinner.dismiss();
+                if (finish) owner.finish();
+            };
+            spinner.progress = connection
+                    ? ReminderNotifications.connectionProgress(owner, title, owner.getText(title), message, cancel)
+                    : ReminderNotifications.progress(owner, title, owner.getText(title), message, cancel);
             active.add(spinner);
         });
         return spinner;

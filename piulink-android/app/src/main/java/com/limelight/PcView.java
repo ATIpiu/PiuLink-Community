@@ -325,7 +325,12 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             long started = android.os.SystemClock.elapsedRealtime();
             ComputerDetails peer = null;
             try {
-                peer = invitationOnly ? manager.resolveSavedInvitation(pc.uuid) : manager.resolveDesktopRoute(pc.uuid);
+                java.util.function.IntConsumer progress = stage -> runOnUiThread(() -> {
+                    if (desktopRouteRequest == request && routeProgress != null)
+                        routeProgress.setMessage(getText(stage));
+                });
+                peer = invitationOnly ? manager.resolveSavedInvitation(pc.uuid, progress)
+                        : manager.resolveDesktopRoute(pc.uuid, progress);
             } catch (InterruptedException cancelled) {
                 return;
             } catch (IOException | RuntimeException error) {
@@ -345,16 +350,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 }
             });
         }, "PiuLink desktop route");
-        Thread request = desktopRouteRequest;
-        routeProgress = ReminderNotifications.progress(this, R.string.conn_establishing_title,
+        routeProgress = ReminderNotifications.connectionProgress(this, R.string.conn_establishing_title,
                 getText(R.string.connection_methods),
                 getString(invitationOnly ? R.string.invite_finding : R.string.route_checking_saved),
                 this::cancelRouteRequest);
-        request.start();
-        getWindow().getDecorView().postDelayed(() -> {
-            if (desktopRouteRequest == request && routeProgress != null)
-                routeProgress.setMessage(getText(R.string.route_still_checking));
-        }, 4_000);
+        desktopRouteRequest.start();
     }
 
     private void cancelRouteRequest() {

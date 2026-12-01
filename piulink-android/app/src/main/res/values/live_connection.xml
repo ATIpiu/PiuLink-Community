@@ -55,4 +55,8 @@
     <string name="reminder_notification_channel">PiuLink reminders</string>
     <string name="reminder_stream_connected">Remote desktop connected</string>
     <string name="reminder_system_settings">Android notification settings</string>
+    <string name="connection_progress_elapsed">%1$s · %2$d s</string>
+    <string name="connection_verifying_saved_host">Checking the paired computer…</string>
+    <string name="connection_waiting_first_frame">Connected. Waiting for the first video frame…</string>
+    <string name="pc_win_key_hint">Tap to open Start. Long press to use Win with another key.</string>
 </resources>
