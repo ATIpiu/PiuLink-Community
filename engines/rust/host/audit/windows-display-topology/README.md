@@ -128,6 +128,25 @@ stream capture remained SDR for that run. These trials time the streaming
 engine and viewer. The WPF shell's final confirmation and physical LAN
 latency remain unmeasured for this candidate.
 
+Three further Sandbox sessions measured the Windows client's shutdown order.
+Each used a fresh registry-backed Qt pairing, a playing H.264 720p30 stream,
+and the production `GameStreamSessionControl.QuitAsync` implementation. The
+fixture closed the real player window, waited for process exit, then used the
+session's pinned TLS control client to send one cancel and confirm the Host's
+identity, pairing, FREE state and zero current game. Each cancel returned HTTP
+200. The saved guest host lists were restored after each run.
+
+| Trial | Rendered FPS | Window gone | Viewer exited | Authenticated quit alone | Close through authenticated idle |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 30.63 | 75 ms | 413 ms | 80 ms | 498 ms |
+| 2 | 32.48 | 76 ms | 341 ms | 74 ms | 423 ms |
+| 3 | 30.51 | 59 ms | 366 ms | 69 ms | 443 ms |
+
+These measurements start at the viewer close request. The display companion's
+lease release, invitation route cleanup, and WPF rendering of the reconnect
+message still need a two-computer UI trial. The single network-disabled
+Sandbox rejected its own address in the normal home flow.
+
 Run on Windows with MSVC, the Windows SDK, Python, MSVC-target Rust and RustAnything
 5.0.2. The output directory receives the C++ recording and `replay.json`.
 
