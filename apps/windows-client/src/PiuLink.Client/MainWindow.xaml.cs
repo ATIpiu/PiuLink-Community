@@ -49,7 +49,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     {
         UpdateButton.IsEnabled = false;
         try {
-            var channel = PiuLink.Updates.ReleaseDownload.Channel(false);
+            var channel = PiuLink.Updates.ReleaseDownload.Channel(host: _localSettings != null);
             if (_installer != null) {
                 Process.Start(new ProcessStartInfo(_installer) { UseShellExecute = true });
             } else if (_availableUpdate != null) {
@@ -128,7 +128,6 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         _repository = repository;
         InitializeComponent();
         LoadBeginnerGuide();
-        InstalledUpdateVersion.Text = $"当前安装版本 {PiuLink.Updates.ReleaseDownload.Channel(false).Installed}";
         InitializeAppearance();
         BrandTile.MouseEnter += (_, _) => BrandIcon.Replay();
         StreamSurface.MousePosition += (x,y,w,h) => _activeStream?.MousePosition(x,y,w,h);
@@ -169,6 +168,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
         bool local = _localSettings != null;
+        InstalledUpdateVersion.Text = $"当前安装版本 {PiuLink.Updates.ReleaseDownload.Channel(host: local).Installed}";
         GuideOpenAccess.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
         RefreshGuideLanguage();
         HomePage.IsVisibleChanged += (_, _) => { if (HomePage.IsVisible) RefreshGuideLanguage(); };
