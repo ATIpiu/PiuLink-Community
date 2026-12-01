@@ -3,6 +3,7 @@ use crate::{
     display::{self, HdrLease, ModeLease, ModeRetry},
     display_release::{DisplayRelease, RETRY_INTERVAL},
     engine_config::display_remap::ModeChange,
+    teardown_watchdog::SessionStop,
 };
 use anyhow::{ensure, Result};
 use std::{
@@ -29,6 +30,7 @@ struct State {
     worker_running: bool,
     pending: Option<Pending>,
     retry: Option<(Instant, ModeRetry)>,
+    apply: Option<PendingApply>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -43,6 +45,30 @@ struct Applied {
     target: Target,
     mode: Option<ModeLease>,
     hdr: Option<HdrLease>,
+}
+
+type AppliedLease = Mutex<Option<Applied>>;
+
+struct PendingApply {
+    target: Target,
+    deadline: Instant,
+    lease: Weak<AppliedLease>,
+    stop: Weak<SessionStop>,
+}
+
+impl State {
+    fn cancel_apply(&mut self, lease: &Arc<AppliedLease>) -> bool {
+        if self
+            .apply
+            .as_ref()
+            .is_some_and(|pending| pending.lease.ptr_eq(&Arc::downgrade(lease)))
+        {
+            self.apply = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Applied {
@@ -87,13 +113,21 @@ impl Pending {
 
 pub struct StreamDisplayMode {
     reversion: Arc<Reversion>,
-    applied: Option<Applied>,
+    applied: Arc<AppliedLease>,
     application: Option<Weak<ApplicationSession>>,
     release: DisplayRelease,
     first_frame: AtomicBool,
 }
 
 impl StreamDisplayMode {
+    pub(crate) fn bind_capture(&self) {
+        let mut state = self.reversion.state.lock().unwrap();
+        if state.cancel_apply(&self.applied) {
+            eprintln!("Display apply retry cancelled at capture binding");
+            self.reversion.changed.notify_one();
+        }
+    }
+
     pub(crate) fn first_frame_sent(&self) {
         self.first_frame.store(true, Ordering::Release);
     }
@@ -113,9 +147,11 @@ impl DisplayModes {
         hdr: Option<bool>,
         release: DisplayRelease,
         application: Option<&Arc<ApplicationSession>>,
+        stop: &Arc<SessionStop>,
     ) -> Result<Option<StreamDisplayMode>> {
         let mut state = self.0.state.lock().unwrap();
         ensure!(!state.closed, "display mode coordinator is closed");
+        state.apply = None;
         let application = application.map(Arc::downgrade);
         let mut pending = state.pending.take();
         self.0.changed.notify_one();
@@ -144,45 +180,37 @@ impl DisplayModes {
         };
         let reused = pending.as_mut().is_some_and(matching);
         let applied = if reused {
-            pending.unwrap().applied
+            Arc::new(Mutex::new(Some(pending.unwrap().applied)))
         } else {
             // Complete the previous restoration before taking a new baseline.
             if let Some(pending) = pending {
                 self.0.restore(&mut state, Some(pending.applied));
             }
             ensure!(state.retry.is_none(), "a previous display restoration is pending");
-            let mode = match target.change {
-                Some(change) => ModeLease::apply(target.output.as_deref(), target.adapter.as_deref(), change),
-                None => Ok(None),
-            };
-            let mode = match mode {
-                Ok(mode) => mode,
-                Err(error) => {
-                    self.0.restore(&mut state, None);
-                    return Err(error);
-                }
-            };
-            let mut applied = Applied { target, mode, hdr: None };
-            let hdr = match applied.target.hdr {
-                Some(desired) => display::hdr_targets(applied.target.output.as_deref())
-                    .and_then(|targets| HdrLease::apply(targets, desired)),
-                None => Ok(None),
-            };
-            match hdr {
-                Ok(hdr) => applied.hdr = hdr,
-                Err(error) => {
-                    self.0.restore(&mut state, Some(applied));
-                    return Err(error);
-                }
+            if let Err(error) = display::validate_current_database() {
+                eprintln!(
+                    "Display apply retry scheduled in {} ms: {error:#}",
+                    RETRY_INTERVAL.as_millis()
+                );
+                let lease = Arc::new(Mutex::new(None));
+                state.apply = Some(PendingApply {
+                    target,
+                    deadline: Instant::now() + RETRY_INTERVAL,
+                    lease: Arc::downgrade(&lease),
+                    stop: Arc::downgrade(stop),
+                });
+                self.0.start_worker(&mut state);
+                lease
+            } else {
+                let Some(applied) = self.0.apply(&mut state, target)? else {
+                    return Ok(None);
+                };
+                Arc::new(Mutex::new(Some(applied)))
             }
-            if applied.mode.is_none() && applied.hdr.is_none() {
-                return Ok(None);
-            }
-            applied
         };
         Ok(Some(StreamDisplayMode {
             reversion: self.0.clone(),
-            applied: Some(applied),
+            applied,
             application,
             release,
             first_frame: AtomicBool::new(reused),
@@ -196,6 +224,7 @@ impl DisplayModes {
             restore_once(pending.applied);
         }
         state.retry = None;
+        state.apply = None;
         self.0.changed.notify_one();
     }
 }
@@ -208,8 +237,13 @@ impl Drop for DisplayModes {
 
 impl Drop for StreamDisplayMode {
     fn drop(&mut self) {
-        let applied = self.applied.take().unwrap();
         let mut state = self.reversion.state.lock().unwrap();
+        if state.cancel_apply(&self.applied) {
+            self.reversion.changed.notify_one();
+        }
+        let Some(applied) = self.applied.lock().unwrap().take() else {
+            return;
+        };
         let hold = self
             .release
             .wait_for_application(application_running(self.application.as_ref()));
@@ -263,6 +297,59 @@ fn restore_once(applied: Applied) {
 }
 
 impl Reversion {
+    fn apply(self: &Arc<Self>, state: &mut State, target: Target) -> Result<Option<Applied>> {
+        let mode = match target.change {
+            Some(change) => ModeLease::apply(target.output.as_deref(), target.adapter.as_deref(), change),
+            None => Ok(None),
+        };
+        let mode = match mode {
+            Ok(mode) => mode,
+            Err(error) => {
+                self.restore(state, None);
+                return Err(error);
+            }
+        };
+        let mut applied = Applied { target, mode, hdr: None };
+        let hdr = match applied.target.hdr {
+            Some(desired) => display::hdr_targets(applied.target.output.as_deref())
+                .and_then(|targets| HdrLease::apply(targets, desired)),
+            None => Ok(None),
+        };
+        match hdr {
+            Ok(hdr) => applied.hdr = hdr,
+            Err(error) => {
+                self.restore(state, Some(applied));
+                return Err(error);
+            }
+        }
+        Ok((applied.mode.is_some() || applied.hdr.is_some()).then_some(applied))
+    }
+
+    fn retry_apply(self: &Arc<Self>, state: &mut State, mut pending: PendingApply) {
+        let (Some(lease), Some(stop)) = (pending.lease.upgrade(), pending.stop.upgrade()) else {
+            return;
+        };
+        if stop.flag().load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(error) = display::validate_current_database() {
+            eprintln!("Display apply still unavailable: {error:#}");
+            pending.deadline = Instant::now() + RETRY_INTERVAL;
+            state.apply = Some(pending);
+            return;
+        }
+        if stop.flag().load(Ordering::Acquire) {
+            return;
+        }
+        match self.apply(state, pending.target) {
+            Ok(applied) => {
+                *lease.lock().unwrap() = applied;
+                eprintln!("Display apply retry completed before capture binding");
+            }
+            Err(error) => eprintln!("Display apply retry failed: {error:#}"),
+        }
+    }
+
     fn start_worker(self: &Arc<Self>, state: &mut State) {
         if !state.worker_running {
             let reversion = self.clone();
@@ -272,11 +359,12 @@ impl Reversion {
             {
                 Ok(_) => state.worker_running = true,
                 Err(error) => {
-                    eprintln!("Display restoration timer was unavailable: {error}");
+                    eprintln!("Display timer was unavailable: {error}");
                     if let Some(pending) = state.pending.take() {
                         restore_once(pending.applied);
                     }
                     state.retry = None;
+                    state.apply = None;
                 }
             }
         }
@@ -307,6 +395,8 @@ impl Reversion {
                 pending.remaining(now)
             } else if let Some((deadline, _)) = state.retry.as_ref() {
                 deadline.saturating_duration_since(now)
+            } else if let Some(pending) = state.apply.as_ref() {
+                pending.deadline.saturating_duration_since(now)
             } else {
                 break;
             };
@@ -315,11 +405,38 @@ impl Reversion {
                     self.restore(&mut state, Some(pending.applied));
                 } else if let Some((_, retry)) = state.retry.take() {
                     state.retry = Self::attempt(retry, None);
+                } else if let Some(pending) = state.apply.take() {
+                    self.retry_apply(&mut state, pending);
                 }
             } else {
                 state = self.changed.wait_timeout(state, remaining).unwrap().0;
             }
         }
         state.worker_running = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_viewer_cannot_cancel_the_replacement_display_retry() {
+        let old = Arc::new(Mutex::new(None));
+        let current = Arc::new(Mutex::new(None));
+        let stop = Arc::new(SessionStop::new(None));
+        let mut state = State {
+            apply: Some(PendingApply {
+                target: Target { output: None, adapter: None, change: None, hdr: Some(true) },
+                deadline: Instant::now(),
+                lease: Arc::downgrade(&current),
+                stop: Arc::downgrade(&stop),
+            }),
+            ..State::default()
+        };
+        assert!(!state.cancel_apply(&old));
+        assert!(state.apply.is_some());
+        assert!(state.cancel_apply(&current));
+        assert!(state.apply.is_none());
     }
 }

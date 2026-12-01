@@ -104,6 +104,12 @@ impl DesktopLease {
             mode.first_frame_sent();
         }
     }
+
+    fn bind_capture(&self) {
+        if let Some(mode) = &self.0._mode {
+            mode.bind_capture();
+        }
+    }
 }
 
 impl Drop for DesktopLease {
@@ -485,6 +491,7 @@ impl Sessions {
                         hdr,
                         video.display_release,
                         application,
+                        &stop,
                     )
                     .unwrap_or_else(|error| {
                         eprintln!("Display preparation skipped: {error:#}");
@@ -965,6 +972,9 @@ impl Transport {
             drop(socket);
             if play {
                 drop(listener);
+                if let Some(desktop) = &self.desktop {
+                    desktop.bind_capture();
+                }
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }

@@ -17,7 +17,7 @@ pub(super) fn identity(adapter: LUID, id: u32) -> [u32; 3] {
     [adapter.LowPart, adapter.HighPart as u32, id]
 }
 
-pub(super) fn validate_current_database() -> Result<()> {
+pub(crate) fn validate_current_database() -> Result<()> {
     sdk(unsafe {
         SetDisplayConfig(
             0,

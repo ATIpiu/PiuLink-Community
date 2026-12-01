@@ -17,6 +17,7 @@ use windows_sys::Win32::{
 mod mode_lease;
 #[path = "display_ccd.rs"]
 mod ccd;
+pub(crate) use ccd::validate_current_database;
 #[path = "display_hdr_windows.rs"]
 pub(crate) mod hdr_windows;
 #[path = "display_hdr_lease.rs"]

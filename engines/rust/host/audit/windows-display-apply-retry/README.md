@@ -33,6 +33,14 @@ Give the pending request the shared desktop generation and its own weak liveness
 
 The existing order in `src/session.rs:472–497` prepares the display and immediately selects an encoder. RTSP advertises that selection and negotiates media later, then `src/media.rs:1267–1278` starts capture. `first_frame_sent` is already too late to serve as the guard. For topology-changing retries the binding cutoff must be before the encoder/topology/route decision unless production is extended to refresh or rebind those choices before advertising them. For an HDR-only retry, a later pre-capture cutoff requires verification that the active route, negotiated format and encoder stay valid. Without that extension, retaining the cutoff means typical fast starts can leave the first five-second retry ineligible. A parity implementation that also applies changes during a live stream requires coordinated capture restart and shared-viewer handling.
 
+## Windows Host integration
+
+`DisplayModes::begin` now schedules the five-second retry when the pre-mutation Windows display database validation fails. Journal failures and later Windows write errors take the existing recovery path. The restore worker gives pending restoration priority and owns the timed callback. Each retry belongs to the shared desktop lease and checks whether its `SessionStop` has been requested. A dropped or replaced lease cannot apply its retired request or cancel the replacement.
+
+Codec probing uses synthetic encoder input. The current native leases can adjust resolution and refresh rate on an active route or switch the HDR setting. They preserve display topology. The session binds when RTSP PLAY proceeds, before the actual capture device is opened. Binding and the worker's attempt serialize on the display coordinator. An already-running capture is left with its bound settings. Applying a delayed topology change to active viewers still needs coordinated capture and encoder updates.
+
+The Sandbox test build injects one failure in the first application preflight. The next attempt calls the real Windows SDK. Three paired runs covered recovery at 5027 ms while the launch was pending, cancellation at capture binding, and client cancellation ahead of the timer. An unmodified build passed ordinary paired launch and close. The live write evidence covers the desktop HDR setting. The Sandbox compositor remained SDR. [Run evidence](../functional-acceptance.md#显示配置进入采集前的重试)
+
 ## Reproduce offline
 
 Run on Windows with x64 MSVC, Windows SDK 10.0.26100, Python, MSVC-target Rust and RustAnything 5.0.2. Pass local repos containing the pins and a scratch folder outside the feature checkout.
