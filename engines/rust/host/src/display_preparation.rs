@@ -20,6 +20,11 @@ impl Preparation {
     }
 }
 
+pub(crate) fn loses_output<T: Ord>(before: &[Vec<T>], after: &[Vec<T>]) -> bool {
+    let retained: BTreeSet<_> = after.iter().flatten().collect();
+    before.iter().flatten().any(|output| !retained.contains(output))
+}
+
 pub(crate) fn prepare<T: Clone + Ord>(
     mode: Preparation,
     requested: Option<&T>,

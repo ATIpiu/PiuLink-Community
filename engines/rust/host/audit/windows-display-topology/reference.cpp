@@ -27,6 +27,7 @@ const T& toJson(const T& value, const Args&...) { return value; }
 constexpr int JSON_COMPACT = 0;
 #define DD_LOG(...) QuietLog{}
 #include "topology-functions.inc"
+#include "capture-audio.inc"
 
 std::vector<std::string> split(const std::string& value, char separator) {
     std::istringstream input{value};
@@ -68,5 +69,5 @@ int main(int argc, char** argv) {
         std::cout << '|';
         print_joined(group, ',');
     }
-    std::cout << '\n';
+    std::cout << "|capture_audio=" << capture_audio(initial.m_topology, topology) << '\n';
 }

@@ -16,8 +16,9 @@ comes from the pinned `src/common/include/display_device/types.h`.
 RustAnything replayed **92 of 92** cases, covering all four preparation modes
 across a single display, an extended desktop, mirrors of primary or secondary
 outputs, and two mirrored groups. The comparison includes the selected target,
-the additional devices that share its resulting group, and every topology group
-in order. With an explicit inactive target, the verify calculation preserves
+the additional devices that share its resulting group, every topology group
+in order, and whether the original settings manager captures audio context for
+a removed output. With an explicit inactive target, the verify calculation preserves
 the original groups. The device-membership gate in the settings manager rejects
 that target afterward.
 
@@ -36,8 +37,8 @@ issued a primary write. The HDR user setting and its restoration were verified
 using the Windows SDK. Closing returned to idle SDR in 1151 and 1206 ms. A
 modeled three-path layout covered a shared mirror source, path reordering,
 recovery journal decoding and a conflicting readback. Physical multi-output
-primary switches, activating inactive devices, exclusive topology application,
-and display-related audio migration remain open.
+primary switches, activating inactive devices, and exclusive topology application
+still require field tests.
 
 ## CCD path selection
 
@@ -82,9 +83,27 @@ raw supplied-mode validation with Win32 87. The database snapshot differed
 from the active layout, exercising the recovery preflight rejection. A separate
 process used the common recovery path to verify the still-intact baseline and
 clear the journal. The paired ensure-only-display session rendered HEVC Main10
-at a measured 31.778 FPS and closed to idle SDR in 1211 ms. Real changes between
-physical display layouts, the related audio migration, and physically restoring
-those layouts after disconnect or process failure still require field tests.
+at a measured 31.778 FPS and closed to idle SDR in 1211 ms. Actual changes between
+physical display layouts and restoring those layouts after disconnect or process
+failure still require field tests.
+
+## Display audio context
+
+When the requested topology removes an active output, the Host saves the
+current Windows render device for the console, multimedia and communications
+roles before changing the topology. It records the fallback roles after the
+change and restores the original output after the prior topology is back and
+ordinary stream audio routing has been retired. Restoration applies only to
+roles that still use the recorded fallback. A different user-selected device
+stays in place.
+
+The Host retries a late endpoint every two seconds for up to 15 attempts. The
+journal retains unfinished recovery for the next startup. A new display audio
+context supersedes the old generation, including any scheduled retries. The
+Sandbox test queried one real Core Audio endpoint, verified that a missing
+endpoint kept its recovery record, and checked that a stale generation could
+no longer act. The paired Sandbox has one display output. Actual HDMI audio
+disappearance and return after a monitor switch still require a physical test.
 
 Run on Windows with MSVC, the Windows SDK, Python, MSVC-target Rust and RustAnything
 5.0.2. The output directory receives the C++ recording and `replay.json`.

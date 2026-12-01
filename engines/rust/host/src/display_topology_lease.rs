@@ -3,7 +3,10 @@ use super::{
     topology_paths::{self, DATABASE, SUPPLIED},
     topology_snapshot::Snapshot,
 };
-use crate::engine_config::display_preparation::{prepare, Preparation};
+use crate::{
+    audio_route::DisplayAudioContext,
+    engine_config::display_preparation::{loses_output, prepare, Preparation},
+};
 use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -23,6 +26,8 @@ struct Pending {
     before: Snapshot,
     desired: Vec<Vec<String>>,
     applied: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio: Option<DisplayAudioContext>,
 }
 
 struct Journal {
@@ -58,10 +63,20 @@ impl TopologyLease {
             ccd::sdk(via_supplied).context("validating the requested display topology")?;
         }
 
+        let audio = loses_output(&original, &desired)
+            .then(DisplayAudioContext::capture)
+            .and_then(|result| match result {
+                Ok(context) => Some(context),
+                Err(error) => {
+                    eprintln!("Audio: could not capture the display output defaults: {error:#}");
+                    None
+                }
+            });
         let mut pending = Pending {
             before,
             desired,
             applied: None,
+            audio,
         };
         journal.record(&pending)?;
         if !pending.before.same_layout(&Snapshot::read()?) {
@@ -85,10 +100,11 @@ impl TopologyLease {
 
         let observed = Snapshot::read()?;
         if status != 0 || !same_groups(&observed.groups(), &pending.desired) {
-            journal.rollback(&pending, &observed)?;
+            journal.rollback(&mut pending, &observed)?;
             ccd::sdk(status).context("applying the requested display topology")?;
             anyhow::bail!("Windows did not apply the requested display topology");
         }
+        pending.observe_audio();
         pending.applied = Some(observed);
         journal.record(&pending)?;
         eprintln!("Display topology applied");
@@ -99,8 +115,8 @@ impl TopologyLease {
         Snapshot::read().is_ok_and(|current| same_groups(&current.groups(), &self.pending.desired))
     }
 
-    pub(crate) fn restore(self) -> Result<()> {
-        self.journal.restore(&self.pending)
+    pub(crate) fn restore(mut self) -> Result<()> {
+        self.journal.restore(&mut self.pending)
     }
 
     pub(crate) fn recover_pending() -> Result<()> {
@@ -109,6 +125,16 @@ impl TopologyLease {
             Journal::lock(path)?.recover()?;
         }
         Ok(())
+    }
+}
+
+impl Pending {
+    fn observe_audio(&mut self) {
+        if let Some(context) = self.audio.as_mut() {
+            if let Err(error) = context.observe() {
+                eprintln!("Audio: could not read the display output fallback: {error:#}");
+            }
+        }
     }
 }
 
@@ -166,13 +192,13 @@ impl Journal {
 
     fn recover(&self) -> Result<()> {
         match fs::read(&self.path) {
-            Ok(bytes) => self.restore(&serde_json::from_slice(&bytes)?),
+            Ok(bytes) => self.restore(&mut serde_json::from_slice(&bytes)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
 
-    fn restore(&self, pending: &Pending) -> Result<()> {
+    fn restore(&self, pending: &mut Pending) -> Result<()> {
         let current = Snapshot::read()?;
         if !pending.before.same_layout(&current) {
             let owned = if let Some(applied) = &pending.applied {
@@ -191,10 +217,15 @@ impl Journal {
         self.rollback(pending, &current)
     }
 
-    fn rollback(&self, pending: &Pending, observed: &Snapshot) -> Result<()> {
+    fn rollback(&self, pending: &mut Pending, observed: &Snapshot) -> Result<()> {
         if !pending.before.same_layout(observed) {
+            pending.observe_audio();
+            self.record(pending)?;
             pending.before.restore(observed)?;
             eprintln!("Display topology recovered the previous layout");
+        }
+        if let Some(audio) = pending.audio.take() {
+            audio.release()?;
         }
         fs::remove_file(&self.path)?;
         Ok(())
@@ -310,6 +341,7 @@ mod tests {
                     before,
                     desired,
                     applied: None,
+                    audio: None,
                 };
                 journal.record(&pending).unwrap();
                 fs::write(

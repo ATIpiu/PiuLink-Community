@@ -1,5 +1,5 @@
 mod display_preparation;
-use display_preparation::{prepare, Preparation};
+use display_preparation::{loses_output, prepare, Preparation};
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -16,11 +16,12 @@ fn main() {
     let mode = Preparation::read(Some(key)).unwrap();
     let defaults = primary.split(',').collect();
     let requested = (!requested.is_empty()).then_some(requested.as_str());
-    let topology = topology.split('/').map(|group| group.split(',').collect()).collect();
-    let (topology, target, additional) = prepare(mode, requested.as_ref(), &defaults, topology).unwrap();
+    let before: Vec<Vec<_>> = topology.split('/').map(|group| group.split(',').collect()).collect();
+    let (topology, target, additional) = prepare(mode, requested.as_ref(), &defaults, before.clone()).unwrap();
+    let capture = loses_output(&before, &topology);
     print!("{target}|{}", additional.into_iter().collect::<Vec<_>>().join(","));
     for group in topology {
         print!("|{}", group.join(","));
     }
-    println!();
+    println!("|capture_audio={}", u8::from(capture));
 }

@@ -64,6 +64,17 @@ def topology_cases():
     ))
     types = original("src/common/include/display_device/types.h")
     (work / "device-preparation.inc").write_text(block(types, "enum class DevicePreparation") + ";\n", encoding="utf-8")
+    settings = original("src/windows/settings_manager_apply.cpp")
+    predicate = next(
+        line.strip() for line in settings.splitlines()
+        if "const bool new_topology_contains_all_current_topology_devices" in line
+    )
+    (work / "capture-audio.inc").write_text(
+        "bool capture_audio(const ActiveTopology& topology_before_changes, const ActiveTopology& new_topology) {\n"
+        + predicate.replace("win_utils::", "") + "\n"
+        + "return !new_topology_contains_all_current_topology_devices;\n}\n",
+        encoding="utf-8",
+    )
     for label, primary, topology, explicit in (
         ("single", "A", "A", ("A", "B")),
         ("extended", "B", "A/B/C", ("A", "B", "D")),

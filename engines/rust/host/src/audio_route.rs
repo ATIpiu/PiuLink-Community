@@ -1,4 +1,7 @@
 use crate::engine_config::AudioSinks;
+#[path = "audio_display_context.rs"]
+mod display_context;
+pub(crate) use display_context::{recover_display_context, DisplayAudioContext};
 use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};

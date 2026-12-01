@@ -386,7 +386,9 @@ impl Host {
         for upnp in &self.upnp {
             upnp.stop();
         }
-        let mut status = if let Err(error) = audio_route::recover_on_start() {
+        let display = display_modes::recover_pending();
+        let mut status = if let Err(error) = audio_route::recover_on_start()
+            .and(audio_route::recover_display_context()) {
             eprintln!("Audio restoration at service stop: {error}");
             1
         } else {
@@ -396,7 +398,7 @@ impl Host {
             eprintln!("Mouse Keys restoration at service stop: {error:#}");
             status = 1;
         }
-        if let Err(error) = display_modes::recover_pending() {
+        if let Err(error) = display {
             eprintln!("Display restoration at service stop: {error:#}");
             status = 1;
         }
@@ -451,10 +453,11 @@ fn main() -> Result<()> {
         return nvprefs::restore_legacy_undo();
     }
     if args.len() == 2 && args[1] == "--recover-worker-state" {
-        let audio = audio_route::recover_on_start();
         let graphics = nvprefs::restore_legacy_undo();
         let mouse_keys = stream_mouse_keys::recover();
         let display_mode = display_modes::recover_pending();
+        let audio = audio_route::recover_on_start()
+            .and(audio_route::recover_display_context());
         if let Err(ref error) = audio {
             eprintln!("Audio worker recovery: {error:#}");
         }
@@ -521,10 +524,6 @@ fn main() -> Result<()> {
         "local PIN management requires an ungated standalone loopback profile"
     );
     let identity = Identity::open(&profile)?;
-    let audio_recovery = audio_route::recover_on_start();
-    if let Err(error) = &audio_recovery {
-        eprintln!("Audio: pending output restoration: {error}");
-    }
     if let Err(error) = stream_mouse_keys::recover() {
         eprintln!("Mouse Keys: pending session restoration: {error:#}");
     }
@@ -558,6 +557,11 @@ fn main() -> Result<()> {
         sessions.enable_teardown_watchdog()?;
     }
     sessions.recover_display_on_start();
+    let audio_recovery = audio_route::recover_on_start()
+        .and(audio_route::recover_display_context());
+    if let Err(error) = &audio_recovery {
+        eprintln!("Audio: pending output restoration: {error}");
+    }
     if installed {
         sessions.configure_nvidia(catalog.nvidia_high_power, catalog.nvidia_global_dxgi);
     }
