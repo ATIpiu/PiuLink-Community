@@ -37,15 +37,23 @@ internal static class DeviceAccessTlsTests
             var approved = OwnerDecision.AllowOnce;
             var engineReady = true;
             Action? beforeDecision = null;
+            TaskCompletionSource? waitingForOwner = null;
+            TaskCompletionSource? canceledOnHost = null;
             string? notifiedInvite = null;
             var endpoint = new DeviceAccessEndpoint(authority, onAuthorized: (_, channel, _, result, _) =>
             {
                 Require(!authority.ConsumeLaunchPermit(result.LaunchPermit, channel.StreamCertificate, channel.RouteId),
                     "The launch permit became usable before engine enrollment.");
                 return Task.FromResult(engineReady);
-            }, confirmOwner: (name, key, token) => {
+            }, confirmOwner: async (name, key, token) => {
                 beforeDecision?.Invoke();
-                return Task.FromResult(allow && name == "Tablet" && key == fingerprint && !token.IsCancellationRequested ? approved : OwnerDecision.Decline);
+                if (waitingForOwner is { } waiting)
+                {
+                    waiting.SetResult();
+                    try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+                    finally { canceledOnHost?.TrySetResult(); }
+                }
+                return allow && name == "Tablet" && key == fingerprint && !token.IsCancellationRequested ? approved : OwnerDecision.Decline;
             }, invitationPresented: tag => notifiedInvite = tag);
             listener.Start();
             allow = true;
@@ -73,6 +81,20 @@ internal static class DeviceAccessTlsTests
             var declined = await Connect(deviceKey, hostKey, null, null, true, true);
             Require(declined.Status == "Declined" && !declined.CanEnterPassword, "IP request ignored owner refusal.");
             Require(authority.GetDevices().Length == 0, "Denied IP request registered a device.");
+            waitingForOwner = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            canceledOnHost = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (var disconnect = new CancellationTokenSource())
+            {
+                var request = Connect(deviceKey, hostKey, null, null, true, true, disconnect.Token);
+                await waitingForOwner.Task.WaitAsync(TimeSpan.FromSeconds(4));
+                disconnect.Cancel();
+                await canceledOnHost.Task.WaitAsync(TimeSpan.FromSeconds(4));
+                try { await request; }
+                catch (OperationCanceledException) { }
+            }
+            waitingForOwner = null;
+            canceledOnHost = null;
+            Require(authority.GetDevices().Length == 0, "Canceled approval registered a device.");
             beforeDecision = () => throw new IOException("Approval connection closed without an owner reply.");
             var noReply = await Connect(deviceKey, hostKey, null, invite, true);
             Require(noReply.Status == "ApprovalInterrupted" && noReply.CanEnterPassword && noReply.LaunchPermit is null,
@@ -129,16 +151,18 @@ internal static class DeviceAccessTlsTests
             Require((await Connect(deviceKey, hostKey, null, null)).Status == "PasswordRequired", "Canceled trust still bypassed password.");
             return;
 
-            async Task<DeviceAccessClientResult> Connect(WindowsDeviceKey key, string expectedHost, string? suppliedPassword, byte[]? suppliedInvite, bool ask = false, bool direct = false)
+            async Task<DeviceAccessClientResult> Connect(WindowsDeviceKey key, string expectedHost, string? suppliedPassword, byte[]? suppliedInvite, bool ask = false, bool direct = false,
+                CancellationToken cancellation = default)
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                using var clientTimeout = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancellation);
                 var accepted = ServeAsync(timeout.Token);
                 using var client = new TcpClient();
                 try
                 {
                     await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, timeout.Token);
                     return await DeviceAccessClient.AuthorizeAsync(client.GetStream(), expectedHost,
-                        clientCertificate, key, "Tablet", suppliedPassword, suppliedInvite, timeout.Token, ask, direct);
+                        clientCertificate, key, "Tablet", suppliedPassword, suppliedInvite, clientTimeout.Token, ask, direct);
                 }
                 finally
                 {
@@ -151,7 +175,7 @@ internal static class DeviceAccessTlsTests
             {
                 using var connection = await listener.AcceptTcpClientAsync(token);
                 try { await endpoint.HandleAsync(connection.GetStream(), serverCertificate, route, false, token); }
-                catch (Exception error) when (error is IOException or AuthenticationException) { }
+                catch (Exception error) when (error is IOException or AuthenticationException or OperationCanceledException) { }
             }
         }
         finally

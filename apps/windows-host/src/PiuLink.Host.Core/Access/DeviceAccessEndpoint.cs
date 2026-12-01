@@ -64,10 +64,21 @@ public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
                 {
                     deadline.CancelAfter(TimeSpan.FromSeconds(28));
                     result = await authority.RequestApprovalAsync(channel, proof.Key ?? [], proof.Signature ?? [],
-                        proof.Name, proof.Invitation, proof.DirectAddress, (name, key, ct) => {
+                        proof.Name, proof.Invitation, proof.DirectAddress, async (name, key, ct) => {
                             PresentInvitation();
-                            return confirmOwner(name, key, ct);
+                            using var monitorStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            var peerMonitor = WatchApprovalPeerAsync(tls, deadline, monitorStop.Token);
+                            try
+                            {
+                                return await confirmOwner(name, key, ct).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                monitorStop.Cancel();
+                                await peerMonitor.ConfigureAwait(false);
+                            }
                         }, token, deferEnrollment).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
                 }
                 else
                     result = authority.Authorize(channel, proof.Key ?? [], proof.Signature ?? [], proof.Name, proof.Password, proof.Invitation,
@@ -110,5 +121,18 @@ public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
                 .ConfigureAwait(false);
         }
         finally { authority.EndChallenge(channel.ConnectionId); }
+    }
+
+    private static async Task WatchApprovalPeerAsync(Stream tls, CancellationTokenSource deadline, CancellationToken stop)
+    {
+        try
+        {
+            // The client sends no further data while awaiting the approval reply.
+            await tls.ReadAsync(new byte[1], stop).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+        catch (IOException) { }
+        if (!stop.IsCancellationRequested)
+            deadline.Cancel();
     }
 }
