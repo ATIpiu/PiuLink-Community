@@ -33,7 +33,7 @@ jobs:
           xcodebuild -quiet -project Moonlight.xcodeproj -scheme Moonlight \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/derived" \
-            MARKETING_VERSION=0.1.10 CURRENT_PROJECT_VERSION=110 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS=arm64 build
+            MARKETING_VERSION=0.1.11 CURRENT_PROJECT_VERSION=111 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS=arm64 build
       - name: Verify and package unsigned IPA
         shell: bash
         run: |

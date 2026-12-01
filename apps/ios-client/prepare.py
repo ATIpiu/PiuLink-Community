@@ -71,7 +71,7 @@ def main():
             r"\g<1>110\2", project_text, flags=re.DOTALL)
         if count != 2:
             raise ValueError("Unexpected iOS build version settings")
-        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.10;")
+        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.11;")
         lines = project_text.splitlines(keepends=True)
         refs = [line for line in lines if "Mobile.xcframework" in line]
         if len(refs) != 4:
