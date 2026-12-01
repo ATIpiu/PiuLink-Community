@@ -186,18 +186,21 @@ impl Capture {
         Some(origin.checked_add(pts.checked_sub(first)?)?.min(now))
     }
 
-    fn start(m: Mode, output: Option<&str>) -> Result<Self> {
+    fn output(output: Option<&str>) -> Result<(u32, windows::Win32::Graphics::Dxgi::IDXGIOutput)> {
         let index = output
             .map(crate::display::output_index)
             .transpose()?
             .unwrap_or(0);
-        use windows::core::Interface;
-        use windows::Win32::Graphics::Dxgi::{
-            Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, CreateDXGIFactory1, IDXGIFactory1,
-            IDXGIOutput6,
-        };
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
         let output = unsafe { factory.EnumAdapters1(0)?.EnumOutputs(index)? };
+        Ok((index, output))
+    }
+
+    fn start(m: Mode, output: Option<&str>) -> Result<Self> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::{Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, IDXGIOutput6};
+        let (index, output) = Self::output(output)?;
         let desc = unsafe { output.GetDesc()? };
         let primary = DesktopSource::GraphicsCapture(format!(
             "gfxcapture=hmonitor={}:max_framerate={}:width={}:height={}:resize_mode=scale_aspect:output_fmt=bgra",
@@ -237,7 +240,13 @@ impl Capture {
             if m.codec == Codec::Av1 && !hardware {
                 continue;
             }
-            let mut capture = Self::spawn(m, executable, capture_source, hardware)?;
+            let mut capture = match Self::spawn(m, executable, capture_source, hardware) {
+                Ok(capture) => capture,
+                Err(error) => {
+                    eprintln!("Starting desktop encoder: {error}");
+                    continue;
+                }
+            };
             match capture.frames.recv_timeout(Duration::from_secs(3)) {
                 Ok(frame) => {
                     capture.first = Some(frame);
@@ -434,6 +443,27 @@ struct Refresh {
 }
 impl Refresh {
     fn request(&mut self, mode: Mode, active: &Capture) {
+        self.request_source(mode, || Ok((active.source.clone(), active.hardware)));
+    }
+
+    fn recover(&mut self, mode: Mode, active: &Capture, output: Option<&str>) {
+        self.request_source(mode, || {
+            let source = if matches!(active.source, DesktopSource::Gdi(_)) {
+                active.source.clone()
+            } else {
+                let (_, target) = Capture::output(output)?;
+                let description = unsafe { target.GetDesc()? };
+                DesktopSource::Gdi(description.DeviceName)
+            };
+            Ok((source, mode.codec == Codec::Av1))
+        });
+    }
+
+    fn request_source(
+        &mut self,
+        mode: Mode,
+        source: impl FnOnce() -> Result<(DesktopSource, bool)>,
+    ) {
         if self.pending.is_some()
             || self
                 .attempted
@@ -442,8 +472,9 @@ impl Refresh {
             return;
         }
         self.attempted = Some(Instant::now());
-        match encoder_path()
-            .and_then(|exe| Capture::spawn(mode, &exe, &active.source, active.hardware))
+        match source().and_then(|(source, hardware)| {
+            Capture::spawn(mode, &encoder_path()?, &source, hardware)
+        })
         {
             Ok(next) => self.pending = Some(next),
             Err(err) => eprintln!("Starting keyframe encoder: {err}"),
@@ -760,9 +791,10 @@ pub fn stream(
                 Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("capture/encoder stopped"),
                 Err(mpsc::TryRecvError::Empty) => {
                     // WGC may emit nothing on a completely stationary desktop.
-                    // Obtain a fresh keyframe before the client's video timeout.
+                    // Recover on the same display with a capture source that
+                    // produces frames even when there is no damage notification.
                     if received_frame.elapsed() >= Duration::from_secs(3) {
-                        refresh.request(mode, capture);
+                        refresh.recover(mode, capture, output);
                     }
                     ensure!(
                         received_frame.elapsed() < Duration::from_secs(10),
@@ -808,6 +840,28 @@ mod tests {
         assert!(capture.first.take().unwrap().key);
         let next = capture.frames.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!next.key);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and the bundled FFmpeg"]
+    fn stalled_capture_recovers_with_continuous_frames_on_the_selected_output() {
+        let mode = Mode::from_sdp(&SDP, None, None).unwrap();
+        let mut capture = Capture::start(mode, None).unwrap();
+        let old_pid = capture.child.id();
+        let mut refresh = Refresh::default();
+        refresh.recover(mode, &capture, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while capture.child.id() == old_pid && Instant::now() < deadline {
+            let _ = capture.frames.try_recv();
+            refresh.poll(&mut capture);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_ne!(capture.child.id(), old_pid);
+        assert!(matches!(capture.source, DesktopSource::Gdi(_)));
+        assert!(capture.first.take().unwrap().key);
+        for _ in 0..3 {
+            assert!(!capture.frames.recv_timeout(Duration::from_secs(2)).unwrap().key);
+        }
     }
 
     #[test]
