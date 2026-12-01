@@ -22,9 +22,13 @@ def run(*cmd, **kwargs):
 def between(text, start, end):
     a = text.index(start)
     return text[a:text.index(end, a)]
-src = (args.source / "src/process.cpp").read_text(encoding="utf8")
-web = (args.source / "src/confighttp.cpp").read_text(encoding="utf8")
-config = (args.source / "src/config.cpp").read_text(encoding="utf8")
+revision = "14ffa6fdaa53f7b51512be2b3d24f3939695403c"
+def pinned(filename):
+    return subprocess.check_output(["git", "-C", str(args.source), "show", f"{revision}:src/{filename}"], encoding="utf8")
+
+src = pinned("process.cpp")
+web = pinned("confighttp.cpp")
+config = pinned("config.cpp")
 (work / "config.inc").write_text(between(config, "  bool endline(char ch)", "  template<typename T, typename F>") +
                                  between(config, "  bool to_bool(", "  void double_f(") +
                                  between(config, "  void list_prep_cmd_f(", "  void list_int_f("))
@@ -34,6 +38,9 @@ config = (args.source / "src/config.cpp").read_text(encoding="utf8")
 (work / "management.inc").write_text(between(web, "const std::vector<std::string> boolean_keys", "send_response(response, file_tree);"))
 run(args.cxx.resolve(), "-std=c++20", "-O1", "-I", args.json_include.resolve(), "-iquote", work,
     audit / "original.cpp", "-lcrypto", "-o", "original.exe")
+compiler_bounds = {title: json.loads(run(work / "original.exe", "--id-text", title, capture_output=True).stdout)
+                   for title in ("App-94-^@.g", "App-10-1[dV", "Desktop")}
+(work / "original-id-text.json").write_text(json.dumps(compiler_bounds, indent=2), encoding="utf8")
 manifest = (host / "Cargo.toml").read_text().split("[[example]]", 1)[0]
 manifest = manifest.replace('default-run = "piulink-stream-host"', 'default-run = "catalog-audit"')
 manifest = manifest.replace('path = ".."', 'path = ' + json.dumps(host.parent.as_posix()))
@@ -43,10 +50,11 @@ shutil.copy(host / "Cargo.lock", work)
 shutil.copy(audit / "candidate.rs", work / "src/main.rs")
 shutil.copy(host / "src/app_catalog.rs", work / "src")
 shutil.copytree(host / "src/app_catalog", work / "src/app_catalog")
-shutil.copy(host / "src/engine_config.rs", work / "src")
+for module in ("engine_config", "display_remap", "display_hdr_policy", "display_preparation", "display_release"):
+    shutil.copy(host / f"src/{module}.rs", work / "src")
 shutil.copy(host.parent / "integration/wire/app_id.rs", work / "src")
 shutil.copytree(host / "assets", work / "assets")
-build = run(args.cargo.resolve(), "build", "--locked", "--bin", "catalog-audit", "--message-format=json",
+build = run(args.cargo.resolve(), "build", "--locked", "--offline", "--bin", "catalog-audit", "--message-format=json",
             stdout=subprocess.PIPE, text=True)
 exe = next(a["executable"] for a in map(json.loads, build.stdout.splitlines())
            if a.get("target", {}).get("name") == "catalog-audit" and a.get("executable"))
@@ -60,6 +68,12 @@ cases = {"defaults": json.loads((host / "assets/apps.json").read_bytes()), "none
                     "custom": [1,2], "detached": ["example"], "prep-cmd": [{"elevated": "true"}, {"elevated": "false"}]}]}}
 for img in ("box.png", "missing.png", "bad.png", "desktop-alt.png", "./assets/steam.png", "custom.PNG", "custom.jpg"):
     cases["image-" + Path(img).name] = {"env": {}, "apps": [{"name":"Custom", "image-path":img}]}
+for name, path in (("direct-default", "assets/box.png"), ("dotted", "./assets/box.png"),
+                   ("backslash", r"assets\box.png"), ("nested-override", "assets/box.png")):
+    cases["image-" + name] = {"env": {}, "apps": [{"name":"Custom", "image-path":path}, {"name":"Custom"}]}
+cases["empty-environment-array"] = {"env": [], "apps": [{"name":"Desktop"}]}
+for i, title in enumerate(("$(())", "$(Q(A(B)C))", "$(Q(A(B)C))x", "$(Q(A(B)C)", "$(((", "$$(", "x)$(Q(A(B)C))")):
+    cases[f"matching-brackets-{i}"] = {"env": {"Q(A(B)C)": "matched", "()": "empty"}, "apps": [{"name":title}]}
 for i, value in enumerate(("  +0012tail", "-2147483648", "2147483648", "bad", False, 5)):
     cases["options-" + str(i)] = {"env": {}, "apps": [{"name":"A", "elevated":"TRUE", "auto-detach":"true",
         "wait-all":"1", "exclude-global-prep-cmd":"false", "exit-timeout":value}]}
@@ -94,11 +108,23 @@ for name, document in cases.items():
     if name in configs:
         (directory / "sunshine.conf").write_bytes(configs[name].encode())
     shutil.copytree(host / "assets", directory / "assets")
+    if name == "image-nested-override":
+        (directory / "assets/assets").mkdir()
+        shutil.copy(host / "assets/steam.png", directory / "assets/assets/box.png")
     (directory / "custom.PNG").write_bytes((host / "assets/desktop.png").read_bytes())
     (directory / "bad.png").write_bytes(b"not a PNG")
     path = directory / "apps.json"
     path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf8")
     rows.append({"name": name, "args": [str(path)]})
+for label, payload in (("empty", ""), ("check", b"123456789".hex()), ("unicode", "桌面🎮".encode().hex()),
+                       ("binary", bytes(range(256)).hex()), ("zero", "9d0ad96d"), ("one", "dc0ca8b6"),
+                       ("signed-max", "2c70caa4"), ("signed-min", "4e85ec36"),
+                       ("signed-min-next", "0f839ded"), ("all-ones", "ffffffff")):
+    for index in (0, 10, 2147483647):
+        # C++ abs(INT_MIN) has no portable representation. Record the checksum
+        # here and check the deployed compiler spellings with compiler_ids.py.
+        command = "--crc-only" if label == "signed-min" else "--crc"
+        rows.append({"name": f"crc-{label}-{index}", "args": [command, payload, str(index)]})
 for exe in ("original.exe", "candidate.exe"):
     primary = json.loads(run(work / exe, *rows[0]["args"], capture_output=True).stdout)
     assert [r["name"] for r in primary["apps"]] == ["Desktop", "Steam Big Picture"]

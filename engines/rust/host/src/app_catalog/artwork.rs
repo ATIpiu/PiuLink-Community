@@ -5,13 +5,6 @@ use std::{fs, path::Path, sync::Arc};
 pub const BOX_IMAGE: &[u8] = include_bytes!("../../assets/box.png");
 pub(super) const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-pub fn stream_image(path: &str, profile: &Path, engine: &Path) -> (Arc<[u8]>, bool) {
-    match image(path, profile, engine) {
-        Some(data) => (data, true),
-        None => (BOX_IMAGE.into(), false),
-    }
-}
-
 pub fn cover(
     catalog: &[u8],
     index: &str,
@@ -53,10 +46,10 @@ pub fn cover(
             return Ok(Some(data));
         }
     }
-    Ok(image(path, profile, engine))
+    Ok(image(path, profile, engine).and_then(|(data, explicit)| explicit.then_some(data)))
 }
 
-fn image(path: &str, profile: &Path, engine: &Path) -> Option<Arc<[u8]>> {
+pub(super) fn image(path: &str, profile: &Path, engine: &Path) -> Option<(Arc<[u8]>, bool)> {
     let path_on_disk = Path::new(path);
     if !path_on_disk
         .extension()
@@ -67,7 +60,7 @@ fn image(path: &str, profile: &Path, engine: &Path) -> Option<Arc<[u8]>> {
     for root in [profile.join("assets"), engine.join("assets")] {
         let candidate = root.join(path_on_disk);
         if candidate.exists() {
-            return read_image(&candidate);
+            return read_image(&candidate).map(|bytes| (bytes, true));
         }
     }
     let bundled: Option<&[u8]> = match path {
@@ -77,9 +70,12 @@ fn image(path: &str, profile: &Path, engine: &Path) -> Option<Arc<[u8]>> {
         "steam.png" | "./assets/steam.png" => Some(include_bytes!("../../assets/steam.png")),
         _ => None,
     };
-    bundled
-        .map(Arc::from)
-        .or_else(|| read_image(&engine.join(path_on_disk)))
+    // The Windows build compares the returned path string to "assets/box.png".
+    // Only the exact direct spelling is the default. A nested asset or an
+    // alternate spelling of the same file still contributes its digest.
+    bundled.map(|bytes| (Arc::from(bytes), true)).or_else(|| {
+        read_image(&engine.join(path_on_disk)).map(|bytes| (bytes, path != "assets/box.png"))
+    })
 }
 
 fn read_image(path: &Path) -> Option<Arc<[u8]>> {

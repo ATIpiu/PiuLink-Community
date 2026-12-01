@@ -256,7 +256,7 @@ impl Host {
             "/appasset" if authenticated => {
                 let bytes = self
                     .catalog
-                    .artwork(q.get("appid").and_then(|s| s.parse().ok()));
+                    .artwork(q.get("appid").and_then(|s| app_catalog::parse_app_id(s).ok()));
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
                 stream.write_all(&bytes)?;
                 stream.flush()?;
@@ -287,14 +287,9 @@ impl Host {
                             client, None, &q, peer, local, output, settings, prepared_display,
                         );
                     }
-                    let id = q
-                        .get("appid")
-                        .context("missing application ID")?
-                        .parse::<i32>()?;
+                    let id = app_catalog::parse_app_id(q.get("appid").context("missing application ID")?)?;
                     let apps = self.catalog.applications();
-                    let app = apps
-                        .iter()
-                        .find(|app| app.id == id)
+                    let app = app_catalog::find_app(&apps, id)
                         .or_else(|| {
                             // Earlier Rust builds published Desktop without its box art.
                             (id == app_id::application_ids(b"Desktop", 0)[0])

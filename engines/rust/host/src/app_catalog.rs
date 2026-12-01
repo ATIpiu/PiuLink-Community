@@ -1,6 +1,6 @@
 use crate::app_id::application_ids;
 use anyhow::{bail, Context, Result};
-use serde::de::{MapAccess, Visitor};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,15 +19,32 @@ mod artwork;
 #[path = "app_catalog/cover_upload.rs"]
 pub(crate) mod cover_upload;
 
-use artwork::{stream_image, BOX_IMAGE};
+use artwork::BOX_IMAGE;
 const DEFAULT_APPS: &[u8] = include_bytes!("../assets/apps.json");
 
 pub struct Application {
     pub name: String,
     pub id: i32,
+    legacy_id: i32,
+    previous_rust_id: i32,
     image_path: String,
     pub desktop_only: bool,
     pub plan: LaunchPlan,
+}
+
+pub(crate) fn parse_app_id(value: &str) -> Result<i32> {
+    // Optimized Sunshine builds can print abs(INT_MIN) using either spelling.
+    if value == "2147483648" {
+        return Ok(i32::MIN);
+    }
+    Ok(value.parse()?)
+}
+
+pub(crate) fn find_app(apps: &[Application], id: i32) -> Option<&Application> {
+    apps.iter()
+        .find(|app| app.id == id)
+        .or_else(|| apps.iter().find(|app| app.legacy_id == id))
+        .or_else(|| apps.iter().find(|app| app.previous_rust_id == id))
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -263,10 +280,10 @@ impl Catalog {
 
     pub fn artwork(&self, id: Option<i32>) -> Arc<[u8]> {
         let profile = self.path.parent().unwrap();
-        self.applications()
-            .iter()
-            .find(|app| Some(app.id) == id)
-            .map(|app| stream_image(&app.image_path, profile, &self.engine).0)
+        let apps = self.applications();
+        id.and_then(|id| find_app(&apps, id))
+            .and_then(|app| artwork::image(&app.image_path, profile, &self.engine))
+            .map(|(bytes, _)| bytes)
             .unwrap_or_else(|| BOX_IMAGE.into())
     }
 
@@ -365,6 +382,12 @@ fn ordered_env<'de, D: Deserializer<'de>>(
                 Err(E::custom("invalid application environment"))
             }
         }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error> {
+            if sequence.next_element::<IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom("application environment requires named variables"));
+            }
+            Ok(Vec::new())
+        }
     }
     d.deserialize_any(Env)
 }
@@ -403,6 +426,11 @@ fn expand(value: &str, env: &HashMap<String, String>) -> Result<String> {
     Ok(out)
 }
 
+fn select_catalog_id(used: &mut HashSet<i32>, [primary, alternate]: [i32; 2]) -> (i32, bool) {
+    let id = if used.contains(&primary) { alternate } else { primary };
+    (id, used.insert(id))
+}
+
 fn parse(
     data: &[u8],
     profile: &Path,
@@ -417,6 +445,8 @@ fn parse(
         env.insert(key.to_uppercase(), expand(&value, &env)?);
     }
     let mut ids = HashSet::new();
+    let mut previous_rust_ids = HashSet::new();
+    let mut conflicts = Vec::new();
     let env = Arc::new(env);
     let mut apps = Vec::new();
     for (index, entry) in document.apps.iter().enumerate() {
@@ -425,28 +455,51 @@ fn parse(
             &env,
         )?;
         let path = expand(entry["image-path"].as_str().unwrap_or(""), &env)?;
-        let (image, include_in_id) = stream_image(&path, profile, engine);
+        let image = artwork::image(&path, profile, engine);
         let mut input = name.as_bytes().to_vec();
-        if include_in_id {
-            input.extend(hex::encode(Sha256::digest(&image)).bytes());
+        if let Some((bytes, true)) = &image {
+            input.extend(hex::encode(Sha256::digest(bytes)).bytes());
         }
-        let [primary, alternate] = application_ids(&input, i32::try_from(index)?);
-        let id = if ids.contains(&primary) {
-            alternate
+        let suffix = i32::try_from(index)?;
+        let candidates = application_ids(&input, suffix);
+        let older = if let Some((bytes, false)) = &image {
+            // Earlier Rust versions included the validated default box in their ID.
+            let mut with_default = input.clone();
+            with_default.extend(hex::encode(Sha256::digest(bytes)).bytes());
+            application_ids(&with_default, suffix)
         } else {
-            primary
+            candidates
         };
-        ids.insert(id);
+        let (previous_rust_id, _) = select_catalog_id(&mut previous_rust_ids, older);
+        let (id, first) = select_catalog_id(&mut ids, candidates);
+        if !first || id <= 0 {
+            conflicts.push((index, input));
+        }
         let plan = LaunchPlan::from_entry(entry, &env, global)?;
         let desktop_only =
             plan.command.is_empty() && plan.prep.is_empty() && plan.detached.is_empty();
         apps.push(Application {
             name,
             id,
+            legacy_id: id,
+            previous_rust_id,
             image_path: path,
             desktop_only,
             plan,
         });
+    }
+    // Preserve every representable original ID, including IDs of later entries,
+    // before assigning positive IDs to unlaunchable or ambiguous applications.
+    for (index, input) in conflicts {
+        let mut suffix = i32::try_from(index)?;
+        loop {
+            let candidate = application_ids(&input, suffix)[1];
+            if candidate > 0 && !previous_rust_ids.contains(&candidate) && ids.insert(candidate) {
+                apps[index].id = candidate;
+                break;
+            }
+            suffix = suffix.checked_add(1).context("application ID space exhausted")?;
+        }
     }
     Ok(apps)
 }
@@ -454,6 +507,59 @@ fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishes_positive_unique_ids_and_preserves_legacy_lookups() {
+        let root = tempfile::tempdir().unwrap();
+        let names = ["App-94-^@.g", "App-10-1[dV", "App-94-^@.g0", "Game", "Game4", "Game6", "Game"];
+        let document = json!({"env": {}, "apps": names.map(|name| json!({"name":name}))});
+        let data = document.to_string();
+        let load = || parse(data.as_bytes(), root.path(), root.path(), &[]).unwrap();
+        let apps = load();
+        assert_eq!(apps[0].legacy_id, 0);
+        assert_eq!(apps[1].legacy_id, i32::MIN);
+        assert_eq!(find_app(&apps, 0).unwrap().name, names[0]);
+        for old in ["-2147483648", "2147483648"] {
+            assert_eq!(find_app(&apps, parse_app_id(old).unwrap()).unwrap().name, names[1]);
+        }
+        for invalid in ["2147483649", "-2147483649", "not-an-id"] {
+            assert!(parse_app_id(invalid).is_err());
+        }
+        assert_eq!(apps[2].id, application_ids(names[2].as_bytes(), 2)[0]);
+        assert_eq!(apps[5].id, apps[6].legacy_id);
+        assert_ne!(apps[5].id, apps[6].id);
+        assert!(apps.iter().all(|app| app.id > 0));
+        assert_eq!(apps.iter().map(|app| app.id).collect::<HashSet<_>>().len(), apps.len());
+        let reloaded = load();
+        for (i, app) in apps.iter().enumerate() {
+            assert_eq!(find_app(&apps, app.id).unwrap().name, names[i]);
+            assert_eq!(reloaded[i].id, app.id);
+        }
+    }
+
+    #[test]
+    fn legacy_default_art_spelling_preserves_unindexed_ids_and_nested_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("assets")).unwrap();
+        fs::write(root.join("assets/box.png"), BOX_IMAGE).unwrap();
+        let catalog = |path: &str| {
+            let document = json!({"env": [], "apps": [{"name":"Game", "image-path":path}]});
+            parse(document.to_string().as_bytes(), root, root, &[]).unwrap().remove(0).id
+        };
+        let default = catalog("");
+        let explicit = catalog("box.png");
+        assert_ne!(default, explicit);
+        assert_eq!(catalog("assets/box.png"), default);
+        let prior_document = json!({"env": {}, "apps": [{"name":"Game","image-path":"assets/box.png"}]});
+        let corrected = parse(prior_document.to_string().as_bytes(), root, root, &[]).unwrap();
+        assert_eq!(find_app(&corrected, explicit).unwrap().id, default);
+        assert_eq!(catalog("./assets/box.png"), explicit);
+        assert_eq!(catalog(r"assets\box.png"), explicit);
+        fs::create_dir(root.join("assets/assets")).unwrap();
+        fs::write(root.join("assets/assets/box.png"), BOX_IMAGE).unwrap();
+        assert_eq!(catalog("assets/box.png"), explicit);
+    }
 
     #[test]
     fn global_preparation_preserves_json_literals_and_uses_first_assignment() {

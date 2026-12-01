@@ -13,6 +13,32 @@ Seventeen cases cover the original config.cpp option parser, global_prep_cmd con
 
 The profile test queries the actual management endpoint and paired GameStream endpoints. It checks both bundled covers byte for byte, duplicate titles, escaped XML, the default cover for an unknown ID, and recovery after a malformed edit. It requests a desktop launch with the previous Rust ID and verifies the running application now reports the original Sunshine ID. Select a loopback base port with TCP offsets −5, 0, 1 and 21 and UDP offsets 9, 10 and 11 available. Desktop-only entries can start a stream under their own application IDs. Launching an entry with a command or preparation steps and resuming a retained application are covered in the [Windows lifecycle checks](../app-lifecycle/README.md).
 
+## Saved application IDs on Windows
+
+The December 1 offline run matched all 101 RustAnything cases from the Git objects at `14ffa6fd`. The 42 additional cases cover four box-art path forms, an empty environment array, seven environment expansions with nested, missing or escaped parentheses, and 30 raw CRC/index vectors. The CRC vectors include binary input, UTF-8, empty input and the signed 32-bit boundaries. Three cases compare only the raw CRC because C++ leaves `abs(INT_MIN)` undefined. The pinned formatter was measured separately.
+
+The published Windows build uses the relative asset directory `assets`. If image validation returns the literal `assets/box.png`, Sunshine hashes just the title. A bare `box.png`, a dotted or backslash path to the same file, or an existing nested override contributes the image digest. Rust now preserves these distinctions. Lookup also accepts the previous Rust ID for a corrected entry. A catalog with `"env": []` loads as an empty environment override.
+
+| Application title | Raw CRC-32 | Original Windows ID text |
+| --- | ---: | --- |
+| `Desktop` without artwork | 3336322104 | 958645192 |
+| `App-94-^@.g` | 0 | 0 |
+| `App-10-1[dV` | 2147483648 | −2147483648 with MSVC x64 /O2 and the isolated GCC -O2 formatter, 2147483648 in the full GCC -O1 reference |
+
+`compiler_ids.py` compiles the original CRC and ID functions for the chosen compiler. Run it from the Visual Studio x64 developer environment for MSVC, with Boost headers accessible under the include directory. It writes the compiler options, revision and raw strings to `receipt.json`. The catalog replay also saves the full reference driver's text in `original-id-text.json`.
+
+GameStream uses zero to report an idle Host. The Rust list publishes positive, unique IDs. The catalog reserves existing positive IDs before allocating indexed IDs to zero, the signed boundary, or a duplicate candidate. Launch and artwork accept the original direct ID, including both sign-boundary spellings. If an old ID already identified multiple entries, lookup preserves the first original match. Rust tests exercise these titles, a collision with an indexed title, preserved old cover IDs, and deterministic reload.
+
+Two Windows Sandbox sessions exercised the real upgrade in an isolated application profile. Each paired Qt once on the earlier Rust Host and saved its advertised ID and artwork. Replacing the Host executable preserved that profile. The same client certificate fetched the old ID's artwork and opened the app by its old ID. Qt resumed that running process and displayed two captured desktop colors at H.264 1280×720/30 using D3D11VA. In the box-art case the custom PNG differed from the built-in fallback and matched on both Hosts.
+
+| Case | ID saved on previous Host | Current published ID | Measured renderer FPS | Matching pixels on two successive colors |
+| --- | ---: | ---: | ---: | ---: |
+| Exact default box-art path | 1921102828 | 958645192 | 30.512 | 321 / 317 |
+| Signed boundary title | −2147483648 | 195305695 | 30.452 | 256 / 305 |
+
+The previous Host SHA-256 was `f5ec0cfd8f327b6090be56bce9878ccf8a3ce4beef853a8a4a7341d8b622ab84`. The corrected Host SHA-256 was `b993039bfcb062d563c3cf01c9db4378ba75c3640ee82b92afa1c9ac824e786d`. Each independent Qt `quit` command reached Host idle in 1.914 and 1.655 seconds respectively. The viewer disappeared in 1.882 and 1.654 seconds. These timings start at the separate CLI process launch. Local receipts are `catalog-old-id-55789.json` and `catalog-old-id-55829.json`.
+
+The reference Windows build sets `SUNSHINE_ENABLE_TRAY=OFF` and compiles with `SUNSHINE_TRAY=0`. The remaining consumer of `get_last_run_app_name` in `src/process.cpp:346` checks for a nonempty last application name and a positive running ID before restoring the display on termination. Rust retains application ownership through `ApplicationSession` and `DisplayModes`. The difference between an empty and a nonempty last name on display restoration has not been measured by this catalog replay.
 
 The replay also compares the effective `stream_audio` flag from the original Windows `parse_config` and `bool_f` implementations against the setting used by the Rust media worker. The 22 additional profiles cover explicit true and false values, legacy strings containing `1`, mixed case, unrecognized values, an empty setting, a comment and conflicting duplicates. A missing setting enables streaming audio. The original comparison is case-sensitive (for example, `on` enables audio and `ON` disables it).
 
