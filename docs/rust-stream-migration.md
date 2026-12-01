@@ -347,3 +347,34 @@ zero running applications after each disconnect.
 Card tap to first frame, including time awaiting the test operator's approval,
 was at most 13.236 s and 13.433 s. These timings cover the emulator-to-Sandbox
 route. The physical M367FC kept its installed 0.3.341 app during this test.
+
+## Android 0.3.342 on the physical M367FC
+
+The owner profile upgraded in place from the signed 0.3.341 (361) to 0.3.342
+(362). The signer matched the previous app, and the installed APK matched the
+tested release byte for byte. The tablet connected to the repaired .79 Sandbox
+twice over Wi-Fi. A temporary bridge carried the GameStream TCP and UDP traffic
+over one TCP connection to reach the isolated guest. Both launches used the
+same QA card and the normal Host approval flow.
+
+| Measured on the tablet | First desktop | Paired reconnect |
+| --- | ---: | ---: |
+| Android desktop connection start to displayed first frame | 2.029 s | 1.735 s |
+| RTSP negotiation | 60 ms | 60 ms |
+| Disconnect tap to app library | 167 ms | 151 ms |
+| Disconnect tap to Host public idle state | 507 ms | 415 ms |
+
+The hardware HEVC decoder rendered 1520 × 822 video. After the first decoder
+reporting window, the two runs produced 6,904 frames in 115.075 s and 3,901
+frames in 65.040 s, respectively. The decoder reported zero drops in these
+full windows. Each session's initial five-second window reported one drop.
+These samples cover the changing desktop markers on this test path.
+
+The tablet tracked green to purple, then purple to green after the reconnect.
+After conversion from Display P3 to sRGB, all 441 screenshot samples per marker
+fell within the test tolerance of 35 levels per channel. The green and purple
+medians differed from their source by at most one level per channel. During a
+normal touchpad swipe on the tablet, Windows
+recorded eight cursor updates moving right 66 pixels and up 75 pixels. The
+authenticated Host state returned to zero streams and zero running apps after
+each disconnect.
