@@ -7,10 +7,10 @@
     <HostProject>$(MSBuildThisFileDirectory)..\..\src\PiuLink.Host\PiuLink.Host.csproj</HostProject>
     <HostCliProject>$(MSBuildThisFileDirectory)..\..\src\PiuLink.Host.Cli\PiuLink.Host.Cli.csproj</HostCliProject>
     <PublishDirectory>$(MSBuildThisFileDirectory)..\staging\PiuLink.Host</PublishDirectory>
-    <PiuLinkMicrophonePackage Condition="'$(PiuLinkMicrophonePackage)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\artifacts\PiuLinkMic-signed-x64</PiuLinkMicrophonePackage>
     <PiuLinkPublicPreview Condition="'$(PiuLinkPublicPreview)' == ''">0</PiuLinkPublicPreview>
-    <BundleMicrophone Condition="'$(BundleMicrophone)' == '' And '$(PiuLinkPublicPreview)' != '1' And '$(LocalMicComputer)' == ''">1</BundleMicrophone>
+    <BundleMicrophone Condition="'$(BundleMicrophone)' == '' And '$(LocalMicComputer)' == '' And ('$(PiuLinkPublicPreview)' != '1' Or '$(PiuLinkMicrophonePackage)' != '')">1</BundleMicrophone>
     <BundleMicrophone Condition="'$(BundleMicrophone)' == ''">0</BundleMicrophone>
+    <PiuLinkMicrophonePackage Condition="'$(PiuLinkMicrophonePackage)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\artifacts\PiuLinkMic-signed-x64</PiuLinkMicrophonePackage>
     <MicrophoneLayoutTest Condition="'$(MicrophoneLayoutTest)' == ''">0</MicrophoneLayoutTest>
     <DotNetExecutable>$(ProgramW6432)\dotnet\dotnet.exe</DotNetExecutable>
     <PiuLinkSelfContained Condition="'$(PiuLinkSelfContained)' == ''">true</PiuLinkSelfContained>
