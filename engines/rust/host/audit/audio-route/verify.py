@@ -26,15 +26,16 @@ windows = (a.source / "src/platform/windows/audio.cpp").read_text(encoding="utf8
 (work/"formats.inc").write_text("constexpr int SAMPLE_RATE=48000;\n" + windows[windows.index("constexpr auto waveformat_mask_stereo"):windows.index("std::string waveformat_to_pretty_string")])
 run(a.cxx.resolve(), "-std=c++20", "-O1", "-static", "-iquote", work, audit/"original.cpp",
     "-lksuser", "-o", "original.exe")
-manifest = (host/"Cargo.toml").read_text().replace('default-run = "piulink-stream-host"', 'default-run = "route-audit"')
-manifest = manifest.replace('path = ".."', 'path = ' + json.dumps(host.parent.as_posix()))
-(work/"Cargo.toml").write_text(manifest+'\n[workspace]\n[[bin]]\nname="route-audit"\npath="src/main.rs"\n')
-shutil.copy(host/"Cargo.lock",work)
+(work/"Cargo.toml").write_text('[package]\nname="route-audit"\nversion="0.1.0"\nedition="2021"\n'
+                             '[dependencies]\nanyhow="1"\nhex="0.4"\n[workspace]\n')
 (work/"src").mkdir()
 shutil.copy(audit/"candidate.rs",work/"src/main.rs")
-for name in ("audio_route","engine_config","audio_format","display_remap"):
-    shutil.copy(host/f"src/{name}.rs",work/"src")
-build = run(a.cargo.resolve(),"build","--locked","--bin","route-audit","--message-format=json",capture_output=True,text=True)
+shutil.copy(host/"src/audio_format.rs",work/"src")
+route = (host/"src/audio_route.rs").read_text()
+start = route.index("fn matched<'a>(")
+end = route.index("    pub fn acquire(", start)
+(work/"src/audio_route.rs").write_text(route[start:end]+"}\n")
+build = run(a.cargo.resolve(),"build","--offline","--bin","route-audit","--message-format=json",capture_output=True,text=True)
 exe = next(row["executable"] for row in map(json.loads,build.stdout.splitlines())
            if row.get("executable") and row.get("target",{}).get("name")=="route-audit")
 shutil.copy(exe,work/"candidate.exe")

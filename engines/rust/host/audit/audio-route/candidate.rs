@@ -1,7 +1,8 @@
-mod engine_config;
 mod audio_format;
-mod display_remap;
 mod audio_route {
+    use anyhow::{Context, Result};
+    struct AudioSinks { physical: Option<String>, virtual_sink: Option<String> }
+    struct Route { local_playback: bool, sinks: AudioSinks }
     include!("audio_route.rs");
 
     pub fn compare(args: &[String]) {
@@ -12,7 +13,6 @@ mod audio_route {
         }
         let route = Route {
             local_playback: args[4] == "1",
-            continuous: false,
             sinks: AudioSinks { physical: (args[2] != "-").then(|| args[2].clone()), virtual_sink: None },
         };
         println!("sink={}", route.select(&devices, current).unwrap().0);

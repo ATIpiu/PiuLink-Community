@@ -471,10 +471,17 @@ mod display_config_tests {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AudioSinks {
     pub physical: Option<String>,
     pub virtual_sink: Option<String>,
+    pub install_steam_drivers: bool,
+}
+
+impl Default for AudioSinks {
+    fn default() -> Self {
+        Self::read("")
+    }
 }
 
 impl AudioSinks {
@@ -482,6 +489,7 @@ impl AudioSinks {
         Self {
             physical: option(config, "audio_sink"),
             virtual_sink: option(config, "virtual_sink"),
+            install_steam_drivers: enabled(config, "install_steam_audio_drivers"),
         }
     }
 }

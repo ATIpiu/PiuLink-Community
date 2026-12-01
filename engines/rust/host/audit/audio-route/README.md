@@ -149,12 +149,63 @@ journal. The successful paired Windows route and restart receipts above cover
 the normal COM paths. Injection of both constructor failures and independent
 physical HDMI hotplug remain open.
 
-One distinct factory behavior remains missing. On x64 Sunshine defaults
-`install_steam_audio_drivers` to true. With no active Steam adapter it tries
-the vendor's local `SteamStreamingSpeakers.inf` via `DiInstallDriverW`;
-failure still permits normal playback. The native Rust Host uses a previously
-installed Steam adapter but has no equivalent driver installation path.
-The PiuLink virtual microphone installer handles a separate device.
-
 To replay the field selection, run
 `python verify_sink_availability.py --source SUNSHINE_GIT --cxx G++.EXE --rustc RUSTC.EXE --rust-anything RUST-ANYTHING.EXE --output SCRATCH`.
+
+## Optional Steam Streaming Speakers installation
+
+On x64, the audio route reads Sunshine's `install_steam_audio_drivers`
+setting. Its default is enabled. When there is no active Steam adapter, the
+Host looks in Windows' Common Program Files (x86) known folder under
+`Steam/drivers/Windows10/x64`. It checks both the INF and SYS as members of
+the local CAT using Windows' driver-signature policy, checks the signed INF
+for Valve's Media-class speaker hardware ID, and holds the three files open
+against modification during validation and installation. It resolves
+`DiInstallDriverW` from System32 and passes flags zero. A missing or
+untrusted package leaves the current capture route available.
+[Windows catalog verification](https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-wintrust_catalog_info)
+[DiInstallDriverW](https://learn.microsoft.com/en-us/windows/win32/api/newdev/nf-newdev-diinstalldriverw)
+
+A private route journal records the three original roles before invoking
+Windows. Following a successful install the Host allows five seconds for
+PnP and render-role changes. If a newly introduced Steam adapter becomes
+a default, the existing independent-role recovery restores that role. A
+role with no original endpoint has no target to restore. A separate user
+selection is preserved. A restart reads the same journal. For a remote
+session that hides the Steam render endpoint, the Host checks the real
+present PnP instance, its bound OEM INF and the corresponding driver-store
+catalog. If this matches the vendor catalog it skips the install and wait.
+
+Windows Sandbox received only the user's existing vendor INF, SYS and CAT.
+Independent Windows SDK `signtool verify /kp /c` checks passed for both
+catalog members. The Host's native verifier accepted the genuine package and
+separately rejected an altered INF, SYS and CAT. The normal route also stayed
+usable when the SYS under the vendor path failed verification.
+
+| Production route acquisition | Measured elapsed ms | Windows result |
+| --- | ---: | --- |
+| Package absent | 0 | No package or device created |
+| Configuration disabled | 0 | Vendor files present, driver store unchanged |
+| Altered SYS | 32 | Windows trust rejection; driver store unchanged |
+| Genuine local package | 5,296 | `oem0.inf` installed, present root speaker device bound, no reboot requested |
+| Next process, same bound package | 145 | Same OEM INF and catalog, installation skipped |
+
+All five acquisitions returned with the three actual default roles intact and
+without a pending journal. The test removed its new OEM package and PnP
+instance; the initial and final inventories were empty. The guest's audio
+redirection exposed no *active Core Audio Steam output* even after Windows
+registered the present root device. Audio on the newly installed endpoint
+and a real installer-induced role change remain unverified. A separate Rust
+test covers interruption, the delayed adapter, an external role choice and a
+role previously without a default. Eighteen audio route tests passed. The
+192-case route/format and 64-case role-write RustAnything replays also passed.
+
+`steam-speaker-sandbox.json` contains the bound service, package, hashes and
+per-case receipts. The two guest acceptance scripts expect their matching
+Host test executable named `audio-tests.exe` next to them in the mapped
+`C:/PiuLinkQA/Input/steam-speaker-proof` folder. Put the three local vendor
+files in its `valve-package` subdirectory. Run `Test-Readonly.ps1`, then
+`Test-Lifecycle.ps1` as the interactive Sandbox administrator. The lifecycle
+fixture checks the initial inventory before copying files and only removes the
+package created by its own run. The repository contains the scripts and
+receipts. The driver files are supplied by the user's installed Steam client.

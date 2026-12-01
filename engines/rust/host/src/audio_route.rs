@@ -2,6 +2,9 @@ use crate::engine_config::AudioSinks;
 #[path = "audio_display_context.rs"]
 mod display_context;
 pub(crate) use display_context::{recover_display_context, DisplayAudioContext};
+#[cfg(target_arch = "x86_64")]
+#[path = "steam_speaker_package.rs"]
+mod steam_package;
 use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -279,6 +282,15 @@ impl Route {
         let mut lease = OutputLease::lock()?;
         lease.restore()?;
         let devices = Devices::open()?;
+        #[cfg(target_arch = "x86_64")]
+        if self.sinks.install_steam_drivers {
+            if let Err(error) = lease.try_install_speakers(&devices) {
+                eprintln!("Audio: optional Steam speaker installation: {error:#}");
+                // A partial driver operation may have changed a role. Resolve
+                // its journal before starting an independent route mutation.
+                lease.restore()?;
+            }
+        }
         if self.local_playback && self.sinks.physical.is_none() && devices.role(eConsole).is_ok() {
             return Ok(lease);
         }
@@ -292,6 +304,7 @@ impl Route {
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
         let mut pending = Pending {
             generation: Some(uuid::Uuid::new_v4().to_string()),
+            driver_wait_until_ms: None,
             target,
             previous,
             linked: Default::default(),
@@ -361,6 +374,7 @@ mod virtual_sink_tests {
             sinks: AudioSinks {
                 physical: None,
                 virtual_sink: Some("virtual-Surround 5.1{virtual}".into()),
+                ..AudioSinks::default()
             },
             local_playback: false,
             continuous: false,
@@ -506,6 +520,8 @@ fn set_default(policy: &IPolicyConfig, id: &str, role: ERole) -> Result<()> {
 struct Pending {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    driver_wait_until_ms: Option<u64>,
     previous: [String; 3],
     target: String,
     // Windows may change a second role when SetDefaultEndpoint succeeds.
@@ -538,6 +554,24 @@ impl FormatChange {
 }
 
 impl Pending {
+    fn find_installed_driver_target(
+        &mut self,
+        endpoints: &[[String; 4]],
+        now: u64,
+    ) -> Result<bool> {
+        if let Some(steam) = matched(endpoints, "Steam Streaming Speakers", true) {
+            self.target = steam.to_owned();
+            self.driver_wait_until_ms = None;
+            Ok(true)
+        } else {
+            ensure!(
+                self.driver_wait_until_ms.is_some_and(|deadline| now >= deadline),
+                "waiting for the installed Steam render endpoint"
+            );
+            Ok(false)
+        }
+    }
+
     fn remember_external_roles(&mut self, current: &[String; 3]) -> bool {
         let mut changed = false;
         for (previous, actual) in self.previous.iter_mut().zip(current) {
@@ -547,6 +581,60 @@ impl Pending {
             }
         }
         changed
+    }
+}
+
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(target_arch = "x86_64")]
+impl OutputLease {
+    fn try_install_speakers(&mut self, devices: &Devices) -> Result<()> {
+        let directory = steam_package::vendor_directory()?;
+        if !directory.join("SteamStreamingSpeakers.inf").try_exists()? {
+            return Ok(());
+        }
+        if matched(&devices.endpoints()?, "Steam Streaming Speakers", true).is_some() {
+            return Ok(());
+        }
+        let Some(package) = steam_package::Package::open(&directory)? else {
+            return Ok(());
+        };
+        // A remote Windows session can hide the audio endpoint even when the
+        // present PnP device is already bound to precisely this driver package.
+        if package.already_bound(&directory)? {
+            eprintln!("Audio: matching Steam speaker driver already bound");
+            return Ok(());
+        }
+        let previous = display_context::read_defaults(devices)?.map(Option::unwrap_or_default);
+        let mut intent = Pending {
+            generation: Some(uuid::Uuid::new_v4().to_string()),
+            driver_wait_until_ms: Some(wall_clock_ms() + 5000),
+            previous,
+            target: String::new(),
+            linked: Default::default(),
+            format: None,
+        };
+        self.record(&intent)?;
+        let result = package.install();
+        if let Ok(reboot) = &result {
+            eprintln!("Audio: Windows accepted the Steam speaker driver (reboot requested: {reboot})");
+            // Endpoint publication and automatic role changes can arrive
+            // separately after SetupAPI returns. Give both the reference window.
+            intent.driver_wait_until_ms = Some(wall_clock_ms() + 5000);
+            self.write_pending(&intent, true)?;
+            thread::sleep(Duration::from_secs(5));
+        }
+        // Once the synchronous call and its notification window finish,
+        // retire a no-op install immediately, including access denied.
+        intent.driver_wait_until_ms = Some(0);
+        self.write_pending(&intent, true)?;
+        self.restore()?;
+        result.map(|_| ())
     }
 }
 
@@ -723,6 +811,16 @@ impl OutputLease {
             return Ok(());
         }
         let devices = Devices::open()?;
+        if pending.driver_wait_until_ms.is_some() {
+            let inventory = devices.endpoints()?;
+            if pending.find_installed_driver_target(&inventory, wall_clock_ms())? {
+                self.write_pending(&pending, true)?;
+            } else {
+                fs::remove_file(&self.path)?;
+                self.owned = false;
+                return Ok(());
+            }
+        }
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
         let roles = restore_roles(&mut pending, |i| devices.role(ROLES[i]), |i, id| {
             set_default(&policy, id, ROLES[i])
@@ -755,6 +853,10 @@ fn restore_roles(
 ) -> Result<()> {
     let mut error = None;
     for i in 0..3 {
+        // A driver may have been installed when Windows had no default for this role.
+        if pending.previous[i].is_empty() {
+            continue;
+        }
         let result = read(i).and_then(|current| {
             if current == pending.previous[i]
                 || (current != pending.target && pending.linked[i].as_ref() != Some(&current))
@@ -788,6 +890,9 @@ fn restore_roles(
         }
     }
     for i in 0..3 {
+        if pending.previous[i].is_empty() {
+            continue;
+        }
         let result = read(i).and_then(|current| {
             ensure!(
                 current == pending.previous[i]
@@ -910,9 +1015,60 @@ fn retry_delayed(
 mod recovery_tests {
     use super::*;
 
+    #[test]
+    fn driver_crash_recovery_uses_only_the_new_steam_adapter_and_owned_roles() -> Result<()> {
+        let mut intent = pending_restore();
+        intent.driver_wait_until_ms = Some(5000);
+        intent.target.clear();
+        intent.previous = ["before-console", "before-media", ""].map(str::to_owned);
+        let mut restored: Pending = serde_json::from_slice(&serde_json::to_vec(&intent)?)?;
+        let mut inventory = vec![["other", "Steam Streaming Speakers", "", "another vendor"].map(str::to_owned)];
+        assert!(restored.find_installed_driver_target(&inventory, 4999).is_err());
+        assert!(!restored.find_installed_driver_target(&inventory, 5000)?);
+        inventory.push(["steam", "Speakers", "", "Steam Streaming Speakers"].map(str::to_owned));
+        assert!(restored.find_installed_driver_target(&inventory, 5000)?);
+        let current = std::cell::RefCell::new(["steam", "user-choice", "steam"].map(str::to_owned));
+        restore_roles(&mut restored, |i| Ok(current.borrow()[i].clone()), |i, id| {
+            current.borrow_mut()[i] = id.to_owned();
+            Ok(())
+        }, |_| Ok(()))?;
+        assert_eq!(current.into_inner(), ["before-console", "user-choice", "steam"]);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    #[ignore = "requires an explicitly provisioned disposable Windows Sandbox"]
+    fn sandbox_steam_speaker_factory_and_role_readback() -> Result<()> {
+        ensure!(std::env::var("USERNAME")? == "WDAGUtilityAccount", "sandbox required");
+        let mode = std::env::var("PIULINK_QA_STEAM_FACTORY")?;
+        ensure!(matches!(mode.as_str(), "absent" | "disabled" | "tampered" | "enabled" | "repeat"), "unexpected QA input");
+        display_context::com(|| {
+            let devices = Devices::open()?;
+            let before = display_context::read_defaults(&devices)?;
+            let available_before = matched(&devices.endpoints()?, "Steam Streaming Speakers", true).is_some();
+            let package = steam_package::vendor_directory()?.join("SteamStreamingSpeakers.inf");
+            ensure!(package.try_exists()? == (mode != "absent"), "unexpected package presence");
+            let config = if mode == "disabled" { "install_steam_audio_drivers = disabled" } else { "" };
+            let route = Route {
+                sinks: AudioSinks::read(config), local_playback: true, continuous: false,
+                ownership: Arc::new(AudioRouteCoordinator::default()),
+            };
+            let started = std::time::Instant::now();
+            drop(route.acquire(2)?);
+            let elapsed = started.elapsed().as_millis();
+            let available_after = matched(&devices.endpoints()?, "Steam Streaming Speakers", true).is_some();
+            ensure!(display_context::read_defaults(&devices)? == before, "actual default roles changed");
+            ensure!(!recovery_path()?.try_exists()?, "driver restore journal remains");
+            println!("factory={mode}, elapsed_ms={elapsed}, active Steam before={available_before}, after={available_after}, verified all default roles, journal retired");
+            Ok(())
+        })
+    }
+
     fn pending_restore() -> Pending {
         Pending {
             generation: None,
+            driver_wait_until_ms: None,
             previous: ["speaker", "monitor", "headset"].map(str::to_owned),
             target: "virtual".into(),
             linked: Default::default(),
@@ -1030,6 +1186,7 @@ mod recovery_tests {
     fn reselecting_virtual_output_preserves_later_external_choices() {
         let mut pending = Pending {
             generation: None,
+            driver_wait_until_ms: None,
             previous: ["speakers", "speakers", "headset"].map(str::to_owned),
             linked: Default::default(),
             target: "virtual".into(),
@@ -1086,6 +1243,7 @@ mod recovery_tests {
         let mut new = OutputLease::lock_path(path.clone())?;
         let pending = Pending {
             generation: Some("new".into()),
+            driver_wait_until_ms: None,
             previous: ["speaker".into(), "multimedia".into(), "communications".into()],
             linked: Default::default(),
             target: "virtual".into(),

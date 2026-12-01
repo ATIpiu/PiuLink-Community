@@ -255,7 +255,7 @@ fn host_defaults(devices: &Devices) -> Result<Defaults> {
     Ok(current)
 }
 
-fn read_defaults(devices: &Devices) -> Result<Defaults> {
+pub(super) fn read_defaults(devices: &Devices) -> Result<Defaults> {
     Ok([
         read_role(devices, ROLES[0])?,
         read_role(devices, ROLES[1])?,

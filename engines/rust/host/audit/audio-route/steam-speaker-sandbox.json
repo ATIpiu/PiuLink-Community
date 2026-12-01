@@ -1,0 +1,84 @@
+{
+  "sunshineRevision": "14ffa6fdaa53f7b51512be2b3d24f3939695403c",
+  "factory": {
+    "BaselinePackages": [],
+    "BaselineDevices": [],
+    "SourcePath": "C:\\Program Files (x86)\\Common Files\\Steam\\drivers\\Windows10\\x64",
+    "TestSha256": "12B699C3FD1E61E95F53325E4DC55ACCC1C4D72856420B8D4A6579E63A2DC976",
+    "Stages": [
+      "absent",
+      "disabled",
+      "tampered",
+      "enabled",
+      "repeat"
+    ],
+    "NewPackages": [
+      "oem0.inf"
+    ],
+    "FinalPackages": [],
+    "FinalDevices": [],
+    "Passed": true,
+    "InstalledDevices": [
+      "ROOT\\STEAMSTREAMINGSPEAKERS\\0000"
+    ],
+    "BoundDevice": [
+      {
+        "KeyName": "DEVPKEY_Device_DriverInfPath",
+        "Data": "oem0.inf"
+      },
+      {
+        "KeyName": "DEVPKEY_Device_Service",
+        "Data": "SteamStreamingSpeakers"
+      },
+      {
+        "KeyName": "DEVPKEY_Device_IsPresent",
+        "Data": true
+      }
+    ]
+  },
+  "trust": {
+    "catalogSigner": "Microsoft Windows Hardware Compatibility Publisher",
+    "catalog": "97A03A1567E6913EB7972F96F98FB0284E41D10BE1DE13A846A1A529C2D4BFC1",
+    "inf": "40899FAD06A5F0B23F202E96DEC9FED3B7FA38979EEEB5F62613B172E927203B",
+    "sys": "EE1EE0D1346328DA18D70988F01BD961437E95BE5AB82059A28CBCC7D4B23239",
+    "nativeMemberCheck": "passed for INF and SYS",
+    "tamperedRejected": [
+      "INF",
+      "SYS",
+      "CAT"
+    ]
+  },
+  "route": [
+    {
+      "mode": "absent",
+      "receipt": "factory=absent, elapsed_ms=0, active Steam before=false, after=false, verified all default roles, journal retired",
+      "hostLog": []
+    },
+    {
+      "mode": "disabled",
+      "receipt": "factory=disabled, elapsed_ms=0, active Steam before=false, after=false, verified all default roles, journal retired",
+      "hostLog": []
+    },
+    {
+      "mode": "tampered",
+      "receipt": "factory=tampered, elapsed_ms=32, active Steam before=false, after=false, verified all default roles, journal retired",
+      "hostLog": [
+        "Audio: optional Steam speaker installation: Windows driver catalog verification failed (0x800b0100)"
+      ]
+    },
+    {
+      "mode": "enabled",
+      "receipt": "factory=enabled, elapsed_ms=5296, active Steam before=false, after=false, verified all default roles, journal retired",
+      "hostLog": [
+        "Audio: Windows accepted the Steam speaker driver (reboot requested: false)"
+      ]
+    },
+    {
+      "mode": "repeat",
+      "receipt": "factory=repeat, elapsed_ms=145, active Steam before=false, after=false, verified all default roles, journal retired",
+      "hostLog": [
+        "Audio: matching Steam speaker driver already bound"
+      ]
+    }
+  ]
+}
