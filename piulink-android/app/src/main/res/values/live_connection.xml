@@ -44,7 +44,7 @@
     <string name="hold_loss_summary">Hold the last intact frame during recovery and keep the encoder bitrate.</string>
     <string name="session_picture">Picture</string>
     <string name="session_displays">Displays</string>
-    <string name="session_resolution">Resolution</string>
+    <string name="session_resolution">Video resolution</string>
     <string name="session_fps">Frame rate</string>
     <string name="route_bound_media">P2P · physical network</string>
     <string name="route_system_vpn">P2P · VPN route (direct preference off)</string>
@@ -71,4 +71,5 @@
     <string name="stream_takeover_wait">Keep waiting</string>
     <string name="stream_takeover_stopping">Ending the previous stream…</string>
     <string name="stream_takeover_failed">The computer could not end the previous stream.</string>
+    <string name="screen_desktop_resize_unavailable">Desktop resizing is unavailable for this display or Host version.</string>
 </resources>

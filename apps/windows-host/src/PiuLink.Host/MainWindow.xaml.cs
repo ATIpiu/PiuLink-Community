@@ -2668,17 +2668,30 @@ public partial class MainWindow : Window
                         throw new InvalidOperationException("display_mode_unavailable", ex);
                     }
                 }
-                else if (command.Action == "resize-stream") {
+                else if (command.Action is "resize-stream" or "resize-display-stream") {
                     if (!status.LiveVideoResize || command.Key != key) throw new InvalidOperationException("outputs_changed");
-                    var before = DisplayTopologyService.GetVirtualDesktopMode(key)?.Current ?? throw new InvalidOperationException("output_protected");
+                    var virtualOnly = command.Action == "resize-stream";
+                    var before = DisplayTopologyService.GetCaptureDesktopMode(key, virtualOnly)?.Current ?? throw new InvalidOperationException("output_protected");
                     var previousVideo = await VideoMode(null);
                     var next = new SunshineApiClient.VideoSize(command.Width!.Value, command.Height!.Value);
-                    DisplayTopologyService.ResizeVirtualDesktop(key, command.Key, next.Width, next.Height);
-                    try { encoded = await VideoMode(next); }
-                    catch {
-                        try { DisplayTopologyService.ResizeVirtualDesktop(key, command.Key, before.Width, before.Height); }
-                        finally { await VideoMode(previousVideo); }
-                        throw new InvalidOperationException("display_mode_unavailable");
+                    DisplayTopologyService.ResizeCaptureDesktop(key, command.Key, next.Width, next.Height, virtualOnly);
+                    try {
+                        encoded = await VideoMode(next);
+                        if (encoded.Width != next.Width || encoded.Height != next.Height)
+                            throw new InvalidOperationException("display_mode_unavailable");
+                    }
+                    catch (Exception resizeError) {
+                        Exception? rollbackError = null;
+                        try { DisplayTopologyService.ResizeCaptureDesktop(key, command.Key, before.Width, before.Height, virtualOnly); }
+                        catch (Exception error) { rollbackError = error; }
+                        try {
+                            var restored = await VideoMode(previousVideo);
+                            if (restored.Width != previousVideo.Width || restored.Height != previousVideo.Height)
+                                throw new InvalidOperationException("output_restore_pending");
+                        }
+                        catch (Exception error) { rollbackError = error; }
+                        if (rollbackError != null) throw new InvalidOperationException("output_restore_pending", rollbackError);
+                        throw new InvalidOperationException("display_mode_unavailable", resizeError);
                     }
                 }
                 else if (command.Action == "create") await _virtualDisplayControl.CreateOutputAsync(key, command.ExpectedCount!.Value, token);
@@ -2686,13 +2699,15 @@ public partial class MainWindow : Window
             }
             var outputs = DisplayTopologyService.SessionOutputs(key);
             var capability = _virtualDisplayControl.GetCreationCapability(outputs);
-            var virtualDesktop = outputs.Any(o => o.Capture && o.Active && o.Virtual)
-                ? DisplayTopologyService.GetVirtualDesktopMode(key) : null;
-            if ((status.LiveVideoFrameRate || virtualDesktop != null && status.LiveVideoResize) && encoded == null) {
+            var capture = outputs.SingleOrDefault(o => o.Capture && o.Active);
+            var desktop = capture != null && (status.LiveVideoResize || capture.Virtual)
+                ? DisplayTopologyService.GetCaptureDesktopMode(key) : null;
+            var virtualDesktop = capture?.Virtual == true ? desktop : null;
+            if ((status.LiveVideoFrameRate || desktop != null && status.LiveVideoResize) && encoded == null) {
                 try { encoded = await VideoMode(null); }
                 catch (HttpRequestException) { /* The first encoded keyframe may still be pending. */ }
             }
-            return new(outputs, capability.Count, capability.Status, virtualDesktop, encoded);
+            return new(outputs, capability.Count, capability.Status, virtualDesktop, encoded, status.LiveVideoResize ? desktop : null);
         }
         finally { _remoteDisplayApplyGate.Release(); }
     }

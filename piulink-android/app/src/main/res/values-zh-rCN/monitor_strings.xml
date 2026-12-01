@@ -62,8 +62,8 @@
     <string name="screen_live_failed">没有切到目标屏幕，请在屏幕设置中刷新可用屏幕。</string>
     <string name="screen_switch">切换</string>
     <string name="screen_more_options">当前屏幕的设置</string>
-    <string name="screen_virtual_resolution">虚拟屏与视频分辨率　%1$d × %2$d</string>
-    <string name="screen_virtual_resolution_title">同步切换虚拟屏与视频分辨率</string>
+    <string name="screen_virtual_resolution">电脑桌面分辨率　%1$d × %2$d</string>
+    <string name="screen_virtual_resolution_title">同步切换电脑桌面与视频分辨率</string>
     <string name="screen_video_resize_update">等待 Host 确认视频编码尺寸。旧版 Host 需要升级才能同步切换。</string>
     <string name="screen_video_resize_decoder">当前解码器未提供可在线切换的分辨率。</string>
     <string name="screen_resizing">正在调整虚拟桌面…</string>

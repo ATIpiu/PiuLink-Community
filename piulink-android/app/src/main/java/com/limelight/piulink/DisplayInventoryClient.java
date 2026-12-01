@@ -445,8 +445,8 @@ final class DisplayInventoryClient {
         SessionError(String reason) { super(reason); this.reason = reason; }
     }
 
-    static Mode confirmedVirtualMode(JSONObject response, String key, Mode requested) throws SessionError {
-        JSONObject desktop = response.optJSONObject("virtualDesktop");
+    static Mode confirmedDesktopMode(JSONObject response, String key, Mode requested, String desktopField) throws SessionError {
+        JSONObject desktop = response.optJSONObject(desktopField);
         JSONObject actual = desktop == null ? null : desktop.optJSONObject("current");
         JSONObject video = response.optJSONObject("encodedVideo");
         if (actual == null || !key.equals(desktop.optString("key")) || actual.optInt("width") != requested.width ||

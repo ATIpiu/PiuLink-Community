@@ -38,7 +38,7 @@
     <string name="hold_loss_summary">保留最後的完整畫面，恢復期間維持編碼位元率。</string>
     <string name="session_picture">畫面</string>
     <string name="session_displays">顯示器</string>
-    <string name="session_resolution">解析度</string>
+    <string name="session_resolution">視訊解析度</string>
     <string name="session_fps">幀率</string>
     <string name="route_bound_media">P2P · 實體網路直連</string>
     <string name="route_system_vpn">P2P · 系統 VPN 路由（優先直連已關）</string>
@@ -50,4 +50,7 @@
     <string name="invite_vpn_next_session">已儲存，重新開啟邀請後生效。</string>
     <string name="invite_vpn_no_network">P2P · 系統 VPN 路由（沒有可用的直連網路）</string>
     <string name="invite_vpn_punch_failed">P2P · 系統 VPN 路由（直連失敗）</string>
+    <string name="screen_virtual_resolution">電腦桌面解析度　%1$d × %2$d</string>
+    <string name="screen_virtual_resolution_title">同步切換電腦桌面與視訊解析度</string>
+    <string name="screen_desktop_resize_unavailable">目前的顯示器或電腦端版本不支援切換桌面解析度。</string>
 </resources>

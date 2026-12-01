@@ -188,6 +188,23 @@ internal static class CompanionContractTests
             synchronizedResult.Code != 200 || synchronizedResult.Body["encodedVideo"]?["width"]?.GetValue<int>() != 2560 ||
             synchronizedResult.Body["virtualDesktop"]?["current"]?["height"]?.GetValue<int>() != 1440)
             throw new Exception("Synchronized resize must authenticate and report the encoder and desktop readbacks.");
+        var physicalResize = synchronizedResize.Replace("resize-stream", "resize-display-stream");
+        physicalOnly.SessionDisplays = (owner, cmd, _) => {
+            if (owner != Convert.ToHexString(SHA256.HashData(ClientCertificate.RawData)) || cmd.SessionId != session)
+                throw new UnauthorizedAccessException();
+            if (cmd.Key != captureKey) throw new InvalidOperationException("outputs_changed");
+            var mode = available.Single(m => m.Width == cmd.Width && m.Height == cmd.Height);
+            return Task.FromResult(new DisplayCompanionServer.SessionDisplayState(
+                [new(captureKey, "Monitor", true, false, true)], null, "", null,
+                new(mode.Width, mode.Height), new(captureKey, mode, available)));
+        };
+        var physicalResult = await Request(physicalOnly, "POST", sessionPath, physicalResize);
+        if (physicalResult.Code != 200 || physicalResult.Body["captureDesktop"]?["current"]?["width"]?.GetValue<int>() != 2560 ||
+            physicalResult.Body["encodedVideo"]?["height"]?.GetValue<int>() != 1440 || physicalResult.Body["virtualDesktop"] != null ||
+            (await Request(physicalOnly, "POST", sessionPath, physicalResize, false)).Code != 403 ||
+            (await Request(physicalOnly, "POST", sessionPath, physicalResize.Replace(captureKey, new string('f', 64)))).Code != 409)
+            throw new Exception("Physical resize requires the paired session and matching captured output.");
+        Console.WriteLine("PASS synchronized physical desktop and video resize contract");
         string StreamMode(int w, int fps, string? id = null, string? key = null) =>
             System.Text.Json.JsonSerializer.Serialize(new { sessionId = id ?? session, action = "stream-mode",
                 key = key ?? captureKey, width = w, height = 1080, fps });
