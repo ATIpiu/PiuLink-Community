@@ -25,8 +25,9 @@ fn negotiated_speakers_survive_multistream_encoding_and_decoding() {
                 let mut sdp = String::new();
                 AudioLayout::describe_all(layout, &mut sdp);
                 let decoded = receiver::configuration(sdp.as_bytes(), channels, high);
-                for ms in [5, 10] {
-                    check_speakers(layout.unwrap_or(standard), bitrate, decoded, ms);
+                for ms in [5, 10, 20, 40, 60] {
+                    let tested = layout.unwrap_or(standard);
+                    check_speakers(tested, bitrate, decoded, ms);
                 }
             }
         }
@@ -36,7 +37,8 @@ fn negotiated_speakers_survive_multistream_encoding_and_decoding() {
 fn check_speakers(layout: AudioLayout, bitrate: i32, receiver: (i32, i32, [u8; 8]), ms: usize) {
     let channels = usize::from(layout.channels);
     let samples = 48 * ms;
-    let encoder = unsafe { Opus::open(bitrate, layout, ms as u32) }.unwrap();
+    let encoder = unsafe { Opus::open(bitrate, layout, ms as u32) }
+        .unwrap_or_else(|error| panic!("{layout:?} at {bitrate} bps, {ms} ms: {error:#}"));
     let symbol = |name: &'static [u8]| unsafe {
         GetProcAddress(*encoder._library, PCSTR::from_raw(name.as_ptr())).unwrap()
     };
@@ -82,6 +84,9 @@ fn check_speakers(layout: AudioLayout, bitrate: i32, receiver: (i32, i32, [u8; 8
                 )
             };
             assert!(bytes > 0);
+            assert!(bytes as usize <= MAX_OPUS_BYTES);
+            let encrypted_bytes = (bytes as usize / 16 + 1) * 16;
+            assert!(24 + encrypted_bytes <= 1400, "oversized audio repair shard");
             assert_eq!(
                 *packet_bytes.get_or_insert(bytes),
                 bytes,

@@ -1,4 +1,5 @@
 #include "Limelight-internal.h"
+#include "piulink_android_connection_start.h"
 
 static ConnListenerConnectionTerminated originalTerminationCallback;
 static PLT_THREAD terminationCallbackThread;
@@ -55,12 +56,9 @@ const char* LiGetStageName(int stage) {
     return stageNames[stage];
 }
 
-extern void pl_connection_reset(void);
 extern void pl_connection_interrupt(void);
 extern bool pl_connection_claim_termination(void);
-extern int pl_connection_start(void*, int (*)(void*, uint8_t), void (*)(uint8_t, uint8_t, int));
 extern void pl_connection_stop(void (*)(uint8_t));
-extern uint16_t pl_rtsp_url_port(const char*);
 extern int pl_resolve_host(const char*, uint16_t, int (*)(const char*, uint16_t), void (*)(int));
 
 typedef struct {
@@ -69,6 +67,10 @@ typedef struct {
     void* audio;
     int videoFlags;
     int audioFlags;
+    PSTREAM_CONFIGURATION config;
+    PCONNECTION_LISTENER_CALLBACKS listeners;
+    PDECODER_RENDERER_CALLBACKS videoCallbacks;
+    PAUDIO_RENDERER_CALLBACKS audioCallbacks;
 } PlConnectionContext;
 
 static void releaseRustStage(uint8_t stage) {
@@ -91,20 +93,23 @@ static int resolveRustAddress(const char* host, uint16_t port) {
 
 static void delayRustProbe(int milliseconds) { PltSleepMs(milliseconds); }
 
+static bool privateRustRoute(void) {
+    return isPrivateNetworkAddress(&RemoteAddr);
+}
+
 static int runRustStage(void* context, uint8_t stage) {
     PlConnectionContext* ctx = context;
     switch (stage) {
         case STAGE_PLATFORM_INIT: return initializePlatform();
         case STAGE_NAME_RESOLUTION: return pl_resolve_host(ctx->server->address, RtspPortNumber, resolveRustAddress, delayRustProbe);
-        case STAGE_AUDIO_STREAM_INIT:
-            if (StreamConfig.streamingRemotely == STREAM_CFG_AUTO) {
-                StreamConfig.streamingRemotely = isPrivateNetworkAddress(&RemoteAddr) ? STREAM_CFG_LOCAL : STREAM_CFG_REMOTE;
-                if (StreamConfig.streamingRemotely == STREAM_CFG_REMOTE && StreamConfig.packetSize > 1024) {
-                    Limelog("Packet size capped at 1KB for remote streaming\n");
-                    StreamConfig.packetSize = 1024;
-                }
+        case STAGE_AUDIO_STREAM_INIT: {
+            int cap = pl_android_connection_packet_cap(&StreamConfig.streamingRemotely, privateRustRoute);
+            if (cap != 0 && StreamConfig.packetSize > cap) {
+                Limelog("Packet size capped at 1KB for remote streaming\n");
+                StreamConfig.packetSize = cap;
             }
             return initializeAudioStream();
+        }
         case STAGE_RTSP_HANDSHAKE: return performRtspHandshake(ctx->server);
         case STAGE_CONTROL_STREAM_INIT: return initializeControlStream();
         case STAGE_VIDEO_STREAM_INIT: initializeVideoStream(); return 0;
@@ -175,137 +180,122 @@ static void ClInternalConnectionTerminated(int errorCode)
     PltDetachThread(&terminationCallbackThread);
 }
 
-// Starts the connection to the streaming machine
-int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION streamConfig, PCONNECTION_LISTENER_CALLBACKS clCallbacks,
-    PDECODER_RENDERER_CALLBACKS drCallbacks, PAUDIO_RENDERER_CALLBACKS arCallbacks, void* renderContext, int drFlags,
-    void* audioContext, int arFlags) {
-    int err;
+static bool prepareAndroidConnection(void* context, const int32_t* version, uint16_t port) {
+    PlConnectionContext* ctx = context;
+    PDECODER_RENDERER_CALLBACKS video = ctx->videoCallbacks;
+    PAUDIO_RENDERER_CALLBACKS audio = ctx->audioCallbacks;
+    PCONNECTION_LISTENER_CALLBACKS listeners = ctx->listeners;
 
-    if (drCallbacks != NULL && (drCallbacks->capabilities & CAPABILITY_PULL_RENDERER) && drCallbacks->submitDecodeUnit) {
-        Limelog("CAPABILITY_PULL_RENDERER cannot be set with a submitDecodeUnit callback\n");
-        LC_ASSERT(false);
-        err = -1;
-        goto Cleanup;
-    }
-
-    if (drCallbacks != NULL && (drCallbacks->capabilities & CAPABILITY_PULL_RENDERER) && (drCallbacks->capabilities & CAPABILITY_DIRECT_SUBMIT)) {
-        Limelog("CAPABILITY_PULL_RENDERER and CAPABILITY_DIRECT_SUBMIT cannot be set together\n");
-        LC_ASSERT(false);
-        err = -1;
-        goto Cleanup;
-    }
-
-    if (serverInfo->serverCodecModeSupport == 0) {
-        Limelog("serverCodecModeSupport field in SERVER_INFORMATION must be set!\n");
-        LC_ASSERT(false);
-        err = -1;
-        goto Cleanup;
-    }
-
-    // Extract the appversion from the supplied string
-    if (extractVersionQuadFromString(serverInfo->serverInfoAppVersion,
-                                     AppVersionQuad) < 0) {
-        Limelog("Invalid appversion string: %s\n", serverInfo->serverInfoAppVersion);
-        err = -1;
-        goto Cleanup;
-    }
-
-    // Replace missing callbacks with placeholders
-    fixupMissingCallbacks(&drCallbacks, &arCallbacks, &clCallbacks);
-    memcpy(&VideoCallbacks, drCallbacks, sizeof(VideoCallbacks));
-    memcpy(&AudioCallbacks, arCallbacks, sizeof(AudioCallbacks));
+    memcpy(AppVersionQuad, version, sizeof(AppVersionQuad));
+    fixupMissingCallbacks(&video, &audio, &listeners);
+    memcpy(&VideoCallbacks, video, sizeof(VideoCallbacks));
+    memcpy(&AudioCallbacks, audio, sizeof(AudioCallbacks));
 
 #ifdef LC_DEBUG_RECORD_MODE
-    // Install the pass-through recorder callbacks
     setRecorderCallbacks(&VideoCallbacks, &AudioCallbacks);
 #endif
 
-    // Hook the termination callback so we can avoid issuing a termination callback
-    // after LiStopConnection() is called.
-    //
-    // Initialize ListenerCallbacks before anything that could call Limelog().
-    originalTerminationCallback = clCallbacks->connectionTerminated;
-    memcpy(&ListenerCallbacks, clCallbacks, sizeof(ListenerCallbacks));
+    originalTerminationCallback = listeners->connectionTerminated;
+    memcpy(&ListenerCallbacks, listeners, sizeof(ListenerCallbacks));
     ListenerCallbacks.connectionTerminated = ClInternalConnectionTerminated;
 
     memset(&LocalAddr, 0, sizeof(LocalAddr));
     NegotiatedVideoFormat = 0;
-    memcpy(&StreamConfig, streamConfig, sizeof(StreamConfig));
-    RemoteAddrString = strdup(serverInfo->address);
+    memcpy(&StreamConfig, ctx->config, sizeof(StreamConfig));
+    RemoteAddrString = ctx->server->address != NULL ? strdup(ctx->server->address) : NULL;
 
-    // The values in RTSP SETUP will be used to populate these.
+    // The remaining ports are populated by RTSP SETUP.
     VideoPortNumber = 0;
     ControlPortNumber = 0;
     AudioPortNumber = 0;
+    RtspPortNumber = port;
+    return RemoteAddrString != NULL;
+}
 
-    RtspPortNumber = pl_rtsp_url_port(serverInfo->rtspSessionUrl);
-    pl_connection_reset();
-
-    // Validate the audio configuration
-    if (MAGIC_BYTE_FROM_AUDIO_CONFIG(StreamConfig.audioConfiguration) != 0xCA ||
-            CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(StreamConfig.audioConfiguration) > AUDIO_CONFIGURATION_MAX_CHANNEL_COUNT) {
-        Limelog("Invalid audio configuration specified\n");
-        err = -1;
-        goto Cleanup;
+static void logAndroidConnection(void* context, uint8_t diagnostic, int32_t current, int32_t adjusted) {
+    switch (diagnostic) {
+        case PL_ANDROID_PULL_WITH_SUBMIT:
+            Limelog("CAPABILITY_PULL_RENDERER cannot be set with a submitDecodeUnit callback\n");
+            LC_ASSERT(false);
+            break;
+        case PL_ANDROID_PULL_WITH_DIRECT:
+            Limelog("CAPABILITY_PULL_RENDERER and CAPABILITY_DIRECT_SUBMIT cannot be set together\n");
+            LC_ASSERT(false);
+            break;
+        case PL_ANDROID_MISSING_SERVER_CODEC:
+            Limelog("serverCodecModeSupport field in SERVER_INFORMATION must be set!\n");
+            LC_ASSERT(false);
+            break;
+        case PL_ANDROID_MISSING_VERSION:
+            Limelog("Missing appversion string\n");
+            break;
+        case PL_ANDROID_ADDRESS_ALLOCATION_FAILED:
+            Limelog("Could not copy the server address\n");
+            break;
+        case PL_ANDROID_INVALID_AUDIO:
+            Limelog("Invalid audio configuration specified\n");
+            break;
+        case PL_ANDROID_INVALID_PACKET_SIZE:
+            Limelog("Invalid packet size specified\n");
+            break;
+        case PL_ANDROID_ODD_HEIGHT:
+            Limelog("Encoder height must not be odd. Rounding %d to %d\n", current, adjusted);
+            break;
+        case PL_ANDROID_LARGE_AVC:
+            Limelog("WARNING: Streaming at resolutions above 4K using H.264 will likely fail! Trying anyway!\n");
+            break;
+        case PL_ANDROID_ABOVE_8K:
+            Limelog("WARNING: Streaming at resolutions above 8K will likely fail! Trying anyway!\n");
+            break;
+        case PL_ANDROID_GFE_AVC_4K:
+            Limelog("Disabling reference frame invalidation for 4K streaming with GFE\n");
+            break;
     }
+}
 
-    // FEC only works in 16 byte chunks, so we must round down
-    // the given packet size to the nearest multiple of 16.
-    StreamConfig.packetSize -= StreamConfig.packetSize % 16;
-
-    if (StreamConfig.packetSize == 0) {
-        Limelog("Invalid packet size specified\n");
-        err = -1;
-        goto Cleanup;
-    }
-
-    // Height must not be odd or NVENC will fail to initialize
-    if (StreamConfig.height & 0x1) {
-        Limelog("Encoder height must not be odd. Rounding %d to %d\n",
-                StreamConfig.height,
-                StreamConfig.height & ~0x1);
-        StreamConfig.height = StreamConfig.height & ~0x1;
-    }
-
-    // Dimensions over 4096 are only supported with HEVC on NVENC
-    if (!(StreamConfig.supportedVideoFormats & ~VIDEO_FORMAT_MASK_H264) &&
-            (StreamConfig.width > 4096 || StreamConfig.height > 4096)) {
-        Limelog("WARNING: Streaming at resolutions above 4K using H.264 will likely fail! Trying anyway!\n");
-    }
-    // Dimensions over 8192 aren't supported at all (even on Turing)
-    else if (StreamConfig.width > 8192 || StreamConfig.height > 8192) {
-        Limelog("WARNING: Streaming at resolutions above 8K will likely fail! Trying anyway!\n");
-    }
-
-    // Reference frame invalidation doesn't seem to work with resolutions much
-    // higher than 1440p. I haven't figured out a pattern to indicate which
-    // resolutions will work and which won't, but we can at least exclude
-    // 4K from RFI to avoid significant persistent artifacts after frame loss.
-    if (StreamConfig.width == 3840 && StreamConfig.height == 2160 &&
-            (VideoCallbacks.capabilities & CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC) &&
-            !IS_SUNSHINE()) {
-        Limelog("Disabling reference frame invalidation for 4K streaming with GFE\n");
-        VideoCallbacks.capabilities &= ~CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC;
-    }
-    
-    PlConnectionContext ctx = {serverInfo, renderContext, audioContext, drFlags, arFlags};
-    err = pl_connection_start(&ctx, runRustStage, notifyRustStage);
-    if (err) goto Cleanup;
-
-    // Wiggle the mouse a bit to wake the display up
-    LiSendMouseMoveEvent(1, 1);
-    PltSleepMs(10);
-    LiSendMouseMoveEvent(-1, -1);
-    PltSleepMs(10);
-
+static void androidConnectionStarted(void) {
     ListenerCallbacks.connectionStarted();
+}
 
-Cleanup:
-    if (err != 0) {
-        // Undo any work we've done here before failing
-        LiStopConnection();
-    }
-    return err;
+// Starts the connection to the streaming machine.
+int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION streamConfig, PCONNECTION_LISTENER_CALLBACKS clCallbacks,
+    PDECODER_RENDERER_CALLBACKS drCallbacks, PAUDIO_RENDERER_CALLBACKS arCallbacks, void* renderContext, int drFlags,
+    void* audioContext, int arFlags) {
+    static const PlAndroidConnectionOps ops = {
+        .prepare = prepareAndroidConnection,
+        .log = logAndroidConnection,
+        .stage = runRustStage,
+        .notify = notifyRustStage,
+        .stop = LiStopConnection,
+        .mouseMove = LiSendMouseMoveEvent,
+        .sleep = PltSleepMs,
+        .connected = androidConnectionStarted,
+    };
+    PlConnectionContext ctx = {
+        .server = serverInfo,
+        .render = renderContext,
+        .audio = audioContext,
+        .videoFlags = drFlags,
+        .audioFlags = arFlags,
+        .config = streamConfig,
+        .listeners = clCallbacks,
+        .videoCallbacks = drCallbacks,
+        .audioCallbacks = arCallbacks,
+    };
+    const PlAndroidConnectionRequest request = {
+        .version = serverInfo->serverInfoAppVersion,
+        .url = serverInfo->rtspSessionUrl,
+        .packetSize = &StreamConfig.packetSize,
+        .height = &StreamConfig.height,
+        .videoCapabilities = &VideoCallbacks.capabilities,
+        .width = streamConfig->width,
+        .audioConfiguration = streamConfig->audioConfiguration,
+        .supportedVideoFormats = streamConfig->supportedVideoFormats,
+        .decoderCapabilities = drCallbacks != NULL ? drCallbacks->capabilities : 0,
+        .serverCodecModes = serverInfo->serverCodecModeSupport,
+        .hasSubmit = drCallbacks != NULL && drCallbacks->submitDecodeUnit != NULL,
+    };
+    return pl_android_connection_start(&ctx, &request, &ops);
 }
 
 const char* LiGetLaunchUrlQueryParameters() {

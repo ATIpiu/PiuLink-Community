@@ -1,4 +1,5 @@
 use crate::{
+    admin_pin,
     identity::{certificate, Identity},
     pairing::Pair,
 };
@@ -28,6 +29,7 @@ struct Attempt {
     address: IpAddr,
     expires: Instant,
     pem: String,
+    name: Option<String>,
     crypto: Pair,
     pin: Option<mpsc::SyncSender<Zeroizing<String>>>,
 }
@@ -37,16 +39,29 @@ pub struct Enrollment(Mutex<Option<Attempt>>);
 
 impl Enrollment {
     pub fn approve(&self, nonce: &str, pin: &str) -> Result<()> {
-        ensure!(
-            pin.len() == 4 && pin.bytes().all(|b| b.is_ascii_digit()),
-            "expected four digits"
-        );
         let mut slot = self.0.lock().unwrap();
         let attempt = slot.as_mut().context("no pending request")?;
         ensure!(
-            attempt.nonce == Uuid::parse_str(nonce)? && Instant::now() < attempt.expires,
-            "request expired"
+            attempt.nonce == Uuid::parse_str(nonce)?,
+            "unexpected request"
         );
+        Self::send_pin(attempt, pin)
+    }
+
+    pub fn approve_local(&self, request: &admin_pin::Request) -> Result<()> {
+        let mut slot = self.0.lock().unwrap();
+        let attempt = slot.as_mut().context("no pending request")?;
+        Self::send_pin(attempt, request.pin())?;
+        attempt.name = Some(request.name.clone());
+        attempt.expires = attempt
+            .expires
+            .min(Instant::now() + Duration::from_secs(15));
+        Ok(())
+    }
+
+    fn send_pin(attempt: &mut Attempt, pin: &str) -> Result<()> {
+        ensure!(admin_pin::valid_pin(pin), "expected four digits");
+        ensure!(Instant::now() < attempt.expires, "request expired");
         attempt
             .pin
             .take()
@@ -74,11 +89,11 @@ impl Enrollment {
             active.client_id == *client_id && active.address == addr,
             "unexpected peer"
         );
-        let mut a = slot.take().unwrap();
         ensure!(
-            Instant::now() < a.expires && a.pin.is_none(),
+            Instant::now() < active.expires && active.pin.is_none(),
             "request unavailable"
         );
+        let mut a = slot.take().unwrap();
         let result = if let Some(value) = q.get("clientchallenge") {
             let mut random = Zeroizing::new([0u8; 32]);
             OsRng.fill_bytes(random.as_mut());
@@ -114,7 +129,10 @@ impl Enrollment {
                     .finish(&cert.signature_value.data, secret.try_into()?, valid),
                 "pairing rejected"
             );
-            host.authorize(&a.pem)?;
+            match &a.name {
+                Some(name) => host.authorize_named(&a.pem, name)?,
+                None => host.authorize(&a.pem)?,
+            }
             return Ok(("", String::new()));
         } else {
             bail!("unknown pairing phase");
@@ -151,6 +169,7 @@ impl Enrollment {
                 address: addr,
                 expires: Instant::now() + DEADLINE,
                 pem,
+                name: None,
                 crypto: Pair::default(),
                 pin: Some(send),
             });
@@ -171,4 +190,43 @@ fn fixed<const N: usize>(hex_value: &str) -> Result<[u8; N]> {
     let mut out = [0; N];
     hex::decode_to_slice(hex_value, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_pin_consumes_only_a_live_held_request() {
+        let request = admin_pin::Request::parse(br#"{"pin":"0042","name":"QA"}"#).unwrap();
+        let enrollment = Enrollment::default();
+        assert!(enrollment.approve_local(&request).is_err());
+        let (send, recv) = mpsc::sync_channel(1);
+        let nonce = Uuid::new_v4();
+        let now = Instant::now();
+        *enrollment.0.lock().unwrap() = Some(Attempt {
+            nonce,
+            client_id: "qa".into(),
+            address: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            expires: now,
+            pem: String::new(),
+            name: None,
+            crypto: Pair::default(),
+            pin: Some(send),
+        });
+        assert!(enrollment.approve_local(&request).is_err());
+        assert!(matches!(recv.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        enrollment.0.lock().unwrap().as_mut().unwrap().expires = now + DEADLINE;
+        assert!(enrollment
+            .approve(&Uuid::new_v4().to_string(), "0042")
+            .is_err());
+        enrollment.approve_local(&request).unwrap();
+        assert!(enrollment.approve(&nonce.to_string(), "0042").is_err());
+        assert!(enrollment.approve_local(&request).is_err());
+        assert_eq!(recv.try_recv().unwrap().as_str(), "0042");
+        let slot = enrollment.0.lock().unwrap();
+        let attempt = slot.as_ref().unwrap();
+        assert_eq!(attempt.name.as_deref(), Some("QA"));
+        assert!(attempt.expires < now + DEADLINE);
+    }
 }

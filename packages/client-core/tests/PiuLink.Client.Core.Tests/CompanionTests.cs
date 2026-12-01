@@ -203,6 +203,128 @@ internal static class CompanionTests
         finally { if (Directory.Exists(idDir)) Directory.Delete(idDir, true); }
     }
 
+    public static async Task VerifyGameStreamShutdown()
+    {
+        await VerifyCompanionSessionControl();
+        const string hostId = "a47234ea-2ec0-4ad3-bccf-5ebfe664cf79";
+        const int httpsPort = 49184;
+        const string pending = "<cancel>0</cancel><cancelpending>1</cancelpending>";
+        var endpoint = HostEndpoint.Parse("127.24.19.7:49189");
+        static HttpResponseMessage Reply(string xml, HttpStatusCode status = HttpStatusCode.OK, int? xmlStatus = null) =>
+            new(status) { Content = new StringContent($"<root status_code=\"{xmlStatus ?? (int)status}\">{xml}</root>") };
+        static string Status(string id, int app, string state, int pair = 1) =>
+            $"<uniqueid>{id}</uniqueid><PairStatus>{pair}</PairStatus><currentgame>{app}</currentgame><state>{state}</state>";
+
+        foreach (var cancelReply in new[]
+        {
+            Reply("<cancel>1</cancel>"),
+            Reply(pending, xmlStatus: 503),
+            Reply(pending, HttpStatusCode.ServiceUnavailable)
+        })
+        {
+            var requests = new List<string>();
+            using var control = new GameStreamSessionControl(endpoint, hostId, httpsPort, new HttpClient(new Handler(request =>
+            {
+                var uri = request.RequestUri!;
+                Check(request.Method == HttpMethod.Get && uri.Scheme == "https" && uri.Host == endpoint.Host &&
+                      uri.Port == httpsPort && uri.Query.Contains("uniqueid=", StringComparison.Ordinal),
+                    "cancel and readback must use the captured HTTPS forwarding address and advertised port");
+                requests.Add(uri.AbsolutePath);
+                return Task.FromResult(requests.Count switch
+                {
+                    1 => cancelReply,
+                    2 => Reply(Status(hostId, 42, "SUNSHINE_SERVER_BUSY")),
+                    _ => Reply(Status(hostId.ToUpperInvariant(), 0, "SUNSHINE_SERVER_FREE"))
+                });
+            })));
+            await control.QuitAsync(default);
+            Check(requests.SequenceEqual(["/cancel", "/serverinfo", "/serverinfo"]),
+                "each accepted or pending cancel should be dispatched once while authenticated readback waits for idle");
+        }
+
+        foreach (var (response, expectedCalls) in new[]
+        {
+            (Reply("<cancel>0</cancel>", HttpStatusCode.ServiceUnavailable), 1),
+            (Reply("<cancel>0</cancel>", xmlStatus: 503), 1),
+            (Reply(pending), 1),
+            (Reply(pending, xmlStatus: 403), 1),
+            (Reply("<cancel>0</cancel><cancelpending>0</cancelpending>", HttpStatusCode.ServiceUnavailable), 1),
+            (Reply(pending, HttpStatusCode.Unauthorized, xmlStatus: 503), 1),
+            (Reply(pending, HttpStatusCode.Forbidden, xmlStatus: 503), 1),
+            (Reply(Status(Guid.NewGuid().ToString(), 0, "SUNSHINE_SERVER_FREE")), 2),
+            (Reply(Status(hostId, 0, "SUNSHINE_SERVER_FREE", pair: 0)), 2),
+            (Reply($"<uniqueid>{hostId}</uniqueid><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state>"), 2)
+        })
+        {
+            int count = 0;
+            using var control = new GameStreamSessionControl(endpoint, hostId, httpsPort, new HttpClient(new Handler(request =>
+            {
+                count++;
+                return Task.FromResult(expectedCalls == 2 && request.RequestUri!.AbsolutePath == "/cancel"
+                    ? Reply("<cancel>1</cancel>") : response);
+            })));
+            try
+            {
+                await control.QuitAsync(default);
+                throw new InvalidOperationException("Shutdown unexpectedly accepted an unconfirmed state.");
+            }
+            catch (Exception error) when (error is IOException or HttpRequestException) { }
+            Check(count == expectedCalls, "shutdown must stop on a rejected cancel or invalid authenticated state");
+        }
+    }
+
+    private static async Task VerifyCompanionSessionControl()
+    {
+        var endpoint = HostEndpoint.Parse("paired.example:49189");
+        using var unrelated = new HttpClient(new Handler(_ => throw new InvalidOperationException("Unexpected credential fallback")));
+        using var companion = new HostCompanionClient(unrelated);
+        foreach (var scenario in new[] { "success", "forbidden", "tls-failure" })
+        {
+            var paths = new List<string>();
+            string? prepared = null;
+            using var control = new GameStreamSessionControl(endpoint, "paired-host-id", 49184, new HttpClient(new Handler(async request =>
+            {
+                var uri = request.RequestUri!;
+                Check(uri.Scheme == "https" && uri.Host == endpoint.Host && uri.Port == 48011 &&
+                    request.Method == HttpMethod.Post, "display requests must use the captured control address");
+                paths.Add(uri.AbsolutePath);
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                var id = body.RootElement.GetProperty("requestId").GetString();
+                if (uri.AbsolutePath == "/v1/displays/select")
+                {
+                    Check(Guid.TryParse(id, out _) && body.RootElement.GetProperty("accessPermit").GetString() == "test-permit",
+                        "selection retains its grant and request identity");
+                    prepared = id;
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"status\":\"ready\"}") };
+                }
+                Check(uri.AbsolutePath == "/v1/displays/lease" && id == prepared &&
+                    body.RootElement.GetProperty("action").GetString() == "abort",
+                    "release must address the selected display lease");
+                if (scenario == "tls-failure") throw new HttpRequestException("TLS authentication failed");
+                return new HttpResponseMessage(scenario == "forbidden" ? HttpStatusCode.Forbidden : HttpStatusCode.OK);
+            })));
+            await companion.AbortAsync(control);
+            var id = await companion.PrepareAsync(control, null, StreamProfile.Default, default, "test-permit");
+            Check(id == prepared, "prepared request must match the selection the paired Host received");
+            // Another launch may publish a newer ID while this control is closing.
+            var newer = Guid.NewGuid().ToString();
+            GameStreamHttpClient.PreparedRequests[endpoint.Host] = newer;
+            try
+            {
+                await companion.AbortAsync(control);
+                Check(scenario == "success", "an unavailable or denying paired channel must fail");
+            }
+            catch (HttpRequestException error) when (
+                (scenario == "forbidden" && error.StatusCode == HttpStatusCode.Forbidden) ||
+                (scenario == "tls-failure" && error.StatusCode == null)) { }
+            await companion.AbortAsync(control);
+            Check(paths.SequenceEqual(["/v1/displays/select", "/v1/displays/lease"]),
+                "reuse the paired control, including after denial, and only release once");
+            Check(GameStreamHttpClient.PreparedRequests.TryRemove(endpoint.Host, out var remaining) && remaining == newer,
+                "an older session must leave the newer preparation available to its viewer");
+        }
+    }
+
     private static void Check(bool value, string message) { if (!value) throw new Exception(message); }
     private static void RejectInventory(JsonNode inventory, string message)
     {

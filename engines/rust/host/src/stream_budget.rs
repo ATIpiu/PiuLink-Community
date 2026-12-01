@@ -1,7 +1,7 @@
 use crate::announce::{pl_announced_bitrate, Offer};
 use std::fmt::Write;
 
-pub const FEC_PERCENT: i32 = 20;
+pub const DEFAULT_FEC_PERCENT: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioLayout {
@@ -34,6 +34,17 @@ impl AudioLayout {
     }
 
     pub fn custom(value: &str) -> Option<Self> {
+        let layout = Self::parse_custom(value)?;
+        // The wire format permits repeated channels. The bundled Opus
+        // multistream encoder requires all coded channels to have an input.
+        let mapped = layout.mapping[..usize::from(layout.channels)]
+            .iter()
+            .fold(0u16, |bits, channel| bits | (1 << channel));
+        (layout.coupled <= layout.streams && mapped.count_ones() == u32::from(layout.channels))
+            .then_some(layout)
+    }
+
+    fn parse_custom(value: &str) -> Option<Self> {
         let bytes = value.as_bytes();
         if !(9..=11).contains(&bytes.len()) || !bytes.iter().all(u8::is_ascii_digit) {
             return None;
@@ -44,18 +55,15 @@ impl AudioLayout {
         if !matches!(channels, 6 | 8)
             || bytes.len() != 3 + usize::from(channels)
             || streams + coupled != channels
-            || coupled > streams
         {
             return None;
         }
         let mut mapping = [0; 8];
-        let mut seen = 0u16;
         for (channel, digit) in mapping.iter_mut().zip(&bytes[3..]) {
             *channel = digit - b'0';
-            if *channel >= channels || seen & (1 << *channel) != 0 {
+            if *channel >= channels {
                 return None;
             }
-            seen |= 1 << *channel;
         }
         Some(Self {
             channels,
@@ -82,7 +90,7 @@ impl AudioLayout {
                 .iter()
                 .map(|n| char::from(b'0' + n)),
         );
-        sdp.push_str("\r\n");
+        sdp.push('\n');
     }
 
     pub fn describe_all(custom: Option<Self>, sdp: &mut String) {
@@ -110,17 +118,29 @@ mod tests {
         for params in [
             "",
             "642",
-            "642000000",
             "642012346",
             "624012345",
             "64201234x",
             "642012345\r\n",
             "8530123456",
         ] {
-            assert!(AudioLayout::custom(params).is_none());
+            assert!(AudioLayout::custom(params).is_none(), "unexpectedly accepted {params:?}");
         }
         assert!(AudioLayout::custom("642543210").is_some());
         assert!(AudioLayout::custom("85376543210").is_some());
+    }
+
+    #[test]
+    fn sunshine_wire_layouts_fall_back_when_the_opus_encoder_cannot_use_them() {
+        for params in ["642012344", "85301234555", "624012345"] {
+            assert!(AudioLayout::parse_custom(params).is_some(), "{params}");
+            let selected = AudioLayout::custom(params);
+            assert!(selected.is_none(), "{params}");
+            let mut sdp = String::new();
+            AudioLayout::describe_all(selected, &mut sdp);
+            assert!(!sdp.contains(params));
+            assert!(sdp.contains("a=fmtp:97 surround-params=642012453\n"));
+        }
     }
 }
 
@@ -135,7 +155,11 @@ impl StreamBudget {
         offer: &Offer,
         host: Option<&str>,
         custom: Option<AudioLayout>,
+        fec_percentage: u32,
     ) -> Option<Self> {
+        if !(1..=255).contains(&fec_percentage) {
+            return None;
+        }
         let channels = u8::try_from(offer.channels).ok()?;
         let high = if channels == 2 {
             host.map_or(offer.quality != 0, |h| !h.contains("0.0.0.0"))
@@ -151,7 +175,7 @@ impl StreamBudget {
         } else {
             i64::from(pl_announced_bitrate(
                 offer.configured,
-                FEC_PERCENT,
+                fec_percentage as i32,
                 high,
                 i32::from(channels),
             ))

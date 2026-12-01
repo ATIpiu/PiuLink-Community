@@ -2,6 +2,7 @@ use crate::{
     app_catalog::{Application, LaunchPlan},
     app_process::Process,
     enrollment::Query,
+    teardown_watchdog::SessionStop,
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -9,7 +10,7 @@ use std::{
     fs::{File, OpenOptions},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -20,31 +21,41 @@ pub struct ApplicationSession {
     pub owner: Vec<u8>,
     pub stop: AtomicBool,
     pub done: AtomicBool,
-    stream: Mutex<Arc<AtomicBool>>,
+    streams: Mutex<Vec<Weak<SessionStop>>>,
 }
 impl ApplicationSession {
-    pub fn new(app_id: i32, owner: &[u8], stream: Arc<AtomicBool>) -> Arc<Self> {
+    pub(crate) fn new(app_id: i32, owner: &[u8], stream: &Arc<SessionStop>) -> Arc<Self> {
         Arc::new(Self {
             id: app_id,
             owner: owner.into(),
             stop: false.into(),
             done: false.into(),
-            stream: Mutex::new(stream),
+            streams: Mutex::new(vec![Arc::downgrade(stream)]),
         })
     }
-    pub fn attach(&self, stream: Arc<AtomicBool>) -> Result<()> {
-        let mut current = self.stream.lock().unwrap();
+    pub(crate) fn attach(&self, stream: &Arc<SessionStop>) -> Result<()> {
+        let mut streams = self.streams.lock().unwrap();
         ensure!(
             !self.stop.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire),
             "application is closing"
         );
-        *current = stream;
+        streams.retain(|previous| previous.strong_count() != 0);
+        streams.push(Arc::downgrade(stream));
         Ok(())
+    }
+
+    fn stop_streams(&self) {
+        self.stop.store(true, Ordering::Release);
+        let mut streams = self.streams.lock().unwrap();
+        for stream in streams.drain(..).filter_map(|stop| stop.upgrade()) {
+            stream.request();
+        }
     }
     pub fn start(
         self: &Arc<Self>,
         app: &Application,
         query: &Query,
+        on_finished: impl FnOnce() + Send + 'static,
     ) -> Result<mpsc::Receiver<Result<()>>> {
         let env = environment(app, query);
         let plan = app.plan.clone();
@@ -54,7 +65,7 @@ impl ApplicationSession {
             .name("piulink-application".into())
             .spawn(move || {
                 let launched = Running::launch(plan, env, &session.stop);
-                match launched {
+                let error = match launched {
                     Ok(mut app) => {
                         if send.send(Ok(())).is_ok() {
                             while !session.stop.load(Ordering::Acquire)
@@ -63,22 +74,71 @@ impl ApplicationSession {
                                 thread::sleep(Duration::from_millis(30));
                             }
                         }
-                        session.stop.store(true, Ordering::Release);
-                        session
-                            .stream
-                            .lock()
-                            .unwrap()
-                            .store(true, Ordering::Release);
+                        session.stop_streams();
                         app.cleanup();
+                        None
                     }
-                    Err(e) => {
-                        session.done.store(true, Ordering::Release);
-                        let _ = send.send(Err(e));
-                    }
-                }
+                    Err(error) => Some(error),
+                };
                 session.done.store(true, Ordering::Release);
+                on_finished();
+                if let Some(error) = error {
+                    let _ = send.send(Err(error));
+                }
             })?;
         Ok(receive)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_completion_runs_after_the_application_ends_or_fails_to_start() {
+        let scratch = tempfile::tempdir().unwrap();
+        let missing = scratch.path().join("does-not-exist.exe");
+        let entries = serde_json::json!({"env": {}, "apps": [
+            {"name":"Retained app","prep-cmd":[{}]},
+            {"name":"Unavailable app","cmd":missing}
+        ]});
+        std::fs::write(scratch.path().join("apps.json"), entries.to_string()).unwrap();
+        let catalog = crate::app_catalog::Catalog::open(scratch.path(), scratch.path().into(), false).unwrap();
+        for app in catalog.applications().iter() {
+            let stop = Arc::new(SessionStop::default());
+            let session = ApplicationSession::new(app.id, b"owner", &stop);
+            let worker = session.clone();
+            let (notify, finished) = mpsc::channel();
+            let ready = session.start(app, &Query::new(), move || {
+                notify.send(worker.done.load(Ordering::Acquire)).unwrap();
+            }).unwrap();
+            let result = ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            if app.plan.command.is_empty() {
+                assert!(result.is_ok());
+                assert!(finished.try_recv().is_err());
+                session.stop.store(true, Ordering::Release);
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(finished.recv_timeout(Duration::from_secs(3)).unwrap());
+        }
+    }
+
+    #[test]
+    fn application_exit_stops_each_attached_stream_and_refuses_late_joins() {
+        let first = Arc::new(SessionStop::default());
+        let second = Arc::new(SessionStop::default());
+        let disconnected = Arc::new(SessionStop::default());
+        let app = ApplicationSession::new(1, b"paired owner", &first);
+        app.attach(&disconnected).unwrap();
+        drop(disconnected);
+        app.attach(&second).unwrap();
+
+        assert_eq!(app.streams.lock().unwrap().len(), 2);
+        app.stop_streams();
+        assert!(first.flag().load(Ordering::Acquire));
+        assert!(second.flag().load(Ordering::Acquire));
+        assert!(app.attach(&Arc::new(SessionStop::default())).is_err());
     }
 }
 

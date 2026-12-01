@@ -8,6 +8,7 @@
     <Compile Include="../../src/PiuLink.Host/Services/SessionMicrophoneRoute.cs" Link="SessionMicrophoneRoute.cs" />
     <ProjectReference Include="../../src/PiuLink.Host.Core/PiuLink.Host.Core.csproj" />
     <Compile Include="../../src/PiuLink.Host/Services/DisplayCompanionServer.cs" Link="DisplayCompanionServer.cs" />
+    <Compile Include="../../../../packages/windows-ui/DesktopClipboard.cs" Link="DesktopClipboard.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/FileTransferPairing.cs" Link="FileTransferPairing.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/SessionInputStatus.cs" Link="SessionInputStatus.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/DisplayRecoveryJournal.cs" Link="DisplayRecoveryJournal.cs" />

@@ -1,6 +1,6 @@
 use crate::app_id::application_ids;
 use anyhow::{bail, Context, Result};
-use serde::de::{MapAccess, Visitor};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -12,15 +12,39 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const BOX_IMAGE: &[u8] = include_bytes!("../assets/box.png");
+#[path = "app_catalog/changes.rs"]
+pub mod changes;
+#[path = "app_catalog/artwork.rs"]
+mod artwork;
+#[path = "app_catalog/cover_upload.rs"]
+pub(crate) mod cover_upload;
+
+use artwork::BOX_IMAGE;
 const DEFAULT_APPS: &[u8] = include_bytes!("../assets/apps.json");
 
 pub struct Application {
     pub name: String,
     pub id: i32,
-    image: Arc<[u8]>,
+    legacy_id: i32,
+    previous_rust_id: i32,
+    image_path: String,
     pub desktop_only: bool,
     pub plan: LaunchPlan,
+}
+
+pub(crate) fn parse_app_id(value: &str) -> Result<i32> {
+    // Optimized Sunshine builds can print abs(INT_MIN) using either spelling.
+    if value == "2147483648" {
+        return Ok(i32::MIN);
+    }
+    Ok(value.parse()?)
+}
+
+pub(crate) fn find_app(apps: &[Application], id: i32) -> Option<&Application> {
+    apps.iter()
+        .find(|app| app.id == id)
+        .or_else(|| apps.iter().find(|app| app.legacy_id == id))
+        .or_else(|| apps.iter().find(|app| app.previous_rust_id == id))
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -127,7 +151,15 @@ pub struct Catalog {
     engine: PathBuf,
     global: Vec<Preparation>,
     pub stream_audio: bool,
+    pub fec_percentage: u32,
+    pub ping_timeout: std::time::Duration,
+    pub upnp: bool,
+    pub nvidia_high_power: bool,
+    pub nvidia_global_dxgi: bool,
+    pub locale: String,
     pub sinks: crate::engine_config::AudioSinks,
+    pub input: crate::input::Settings,
+    pub video: crate::engine_config::VideoSettings,
     cached: Mutex<(Vec<u8>, Arc<Vec<Application>>)>,
 }
 
@@ -149,11 +181,7 @@ impl Catalog {
             file.as_file().sync_all()?;
             file.persist_noclobber(&config)?;
         }
-        let settings = if config.try_exists()? {
-            fs::read_to_string(&config)?
-        } else {
-            String::new()
-        };
+        let settings = read_settings(&config)?;
         if !path.try_exists()? {
             let legacy = engine.join("config/apps.json");
             let data = if installed && legacy.try_exists()? {
@@ -171,13 +199,63 @@ impl Catalog {
             engine,
             global: global_preparation(&settings)?,
             sinks: crate::engine_config::AudioSinks::read(&settings),
+            input: crate::input::Settings::read(&settings),
             stream_audio: crate::engine_config::stream_audio(&settings),
+            fec_percentage: crate::engine_config::fec_percentage(&settings),
+            ping_timeout: crate::engine_config::ping_timeout(&settings),
+            upnp: crate::engine_config::upnp_enabled(&settings),
+            nvidia_high_power: crate::engine_config::enabled(&settings, "nvenc_latency_over_power"),
+            nvidia_global_dxgi: crate::engine_config::enabled(&settings, "nvenc_opengl_vulkan_on_dxgi"),
+            locale: crate::engine_config::locale(&settings),
+            video: crate::engine_config::VideoSettings::read(&settings),
             cached: Mutex::default(),
         })
     }
 
+    pub fn configuration(&self) -> Result<Value> {
+        let data = read_settings(&self.path.with_file_name("sunshine.conf"))?;
+        let mut response = serde_json::to_value(crate::engine_config::options(&data))?;
+        response["status"] = json!(true);
+        response["platform"] = json!("windows");
+        response["version"] = json!(env!("CARGO_PKG_VERSION"));
+        Ok(response)
+    }
+
+    pub fn configured_bind(&self) -> Result<crate::listener::Bind> {
+        crate::listener::Bind::configured(&read_settings(&self.path.with_file_name("sunshine.conf"))?)
+    }
+
+    pub fn save_configuration(&self, data: &Value) -> Result<()> {
+        let settings = crate::engine_config::serialize(data)?;
+        global_preparation(&settings)?;
+        crate::listener::Bind::configured(&settings)?;
+        let video = crate::engine_config::VideoSettings::read(&settings);
+        if !matches!(video.capture.as_deref(), None | Some("wgc" | "ddx")) {
+            bail!("unsupported Windows capture method");
+        }
+        let profile = self.path.parent().context("missing configuration profile")?;
+        let mut file = tempfile::NamedTempFile::new_in(profile)?;
+        file.write_all(settings.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(profile.join("sunshine.conf"))?;
+        Ok(())
+    }
+
     pub fn management(&self) -> Result<Value> {
         normalise_settings(serde_json::from_slice(&fs::read(&self.path)?)?)
+    }
+
+    pub fn change(&self, change: changes::Change) -> Result<()> {
+        let mut cached = self.cached.lock().unwrap();
+        let updated = change.apply(&fs::read(&self.path)?)?;
+        let profile = self.path.parent().context("missing application profile")?;
+        let apps = parse(&updated, profile, &self.engine, &self.global)?;
+        let mut file = tempfile::NamedTempFile::new_in(profile)?;
+        file.write_all(&updated)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path)?;
+        *cached = (updated, Arc::new(apps));
+        Ok(())
     }
 
     pub fn applications(&self) -> Arc<Vec<Application>> {
@@ -201,11 +279,30 @@ impl Catalog {
     }
 
     pub fn artwork(&self, id: Option<i32>) -> Arc<[u8]> {
-        self.applications()
-            .iter()
-            .find(|app| Some(app.id) == id)
-            .map(|app| app.image.clone())
+        let profile = self.path.parent().unwrap();
+        let apps = self.applications();
+        id.and_then(|id| find_app(&apps, id))
+            .and_then(|app| artwork::image(&app.image_path, profile, &self.engine))
+            .map(|(bytes, _)| bytes)
             .unwrap_or_else(|| BOX_IMAGE.into())
+    }
+
+    pub fn cover(&self, index: &str) -> Result<Option<Arc<[u8]>>> {
+        let profile = self.path.parent().context("missing application profile")?;
+        artwork::cover(&fs::read(&self.path)?, index, profile, &self.engine)
+    }
+
+    pub fn upload_cover(&self, data: &Value) -> Result<PathBuf> {
+        let profile = self.path.parent().context("missing application profile")?;
+        cover_upload::upload(profile, data)
+    }
+}
+
+fn read_settings(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(settings) => Ok(settings),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -285,6 +382,12 @@ fn ordered_env<'de, D: Deserializer<'de>>(
                 Err(E::custom("invalid application environment"))
             }
         }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error> {
+            if sequence.next_element::<IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom("application environment requires named variables"));
+            }
+            Ok(Vec::new())
+        }
     }
     d.deserialize_any(Env)
 }
@@ -323,39 +426,9 @@ fn expand(value: &str, env: &HashMap<String, String>) -> Result<String> {
     Ok(out)
 }
 
-fn image(path: &str, profile: &Path, engine: &Path) -> (Arc<[u8]>, bool) {
-    let p = Path::new(path);
-    if !p
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-    {
-        return (BOX_IMAGE.into(), false);
-    }
-    for root in [profile.join("assets"), engine.join("assets")] {
-        let candidate = root.join(p);
-        if candidate.exists() {
-            return read_image(&candidate);
-        }
-    }
-    let bundled: Option<&[u8]> = match path {
-        "box.png" => Some(BOX_IMAGE),
-        "desktop.png" => Some(include_bytes!("../assets/desktop.png")),
-        "desktop-alt.png" => Some(include_bytes!("../assets/desktop-alt.png")),
-        "steam.png" | "./assets/steam.png" => Some(include_bytes!("../assets/steam.png")),
-        _ => None,
-    };
-    if let Some(bytes) = bundled {
-        // The Windows engine includes an explicitly selected box.png in the ID.
-        return (bytes.into(), true);
-    }
-    read_image(&engine.join(p))
-}
-
-fn read_image(path: &Path) -> (Arc<[u8]>, bool) {
-    match fs::read(path) {
-        Ok(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => (bytes.into(), true),
-        _ => (BOX_IMAGE.into(), false),
-    }
+fn select_catalog_id(used: &mut HashSet<i32>, [primary, alternate]: [i32; 2]) -> (i32, bool) {
+    let id = if used.contains(&primary) { alternate } else { primary };
+    (id, used.insert(id))
 }
 
 fn parse(
@@ -372,6 +445,8 @@ fn parse(
         env.insert(key.to_uppercase(), expand(&value, &env)?);
     }
     let mut ids = HashSet::new();
+    let mut previous_rust_ids = HashSet::new();
+    let mut conflicts = Vec::new();
     let env = Arc::new(env);
     let mut apps = Vec::new();
     for (index, entry) in document.apps.iter().enumerate() {
@@ -380,28 +455,51 @@ fn parse(
             &env,
         )?;
         let path = expand(entry["image-path"].as_str().unwrap_or(""), &env)?;
-        let (image, include_in_id) = image(&path, profile, engine);
+        let image = artwork::image(&path, profile, engine);
         let mut input = name.as_bytes().to_vec();
-        if include_in_id {
-            input.extend(hex::encode(Sha256::digest(&image)).bytes());
+        if let Some((bytes, true)) = &image {
+            input.extend(hex::encode(Sha256::digest(bytes)).bytes());
         }
-        let [primary, alternate] = application_ids(&input, i32::try_from(index)?);
-        let id = if ids.contains(&primary) {
-            alternate
+        let suffix = i32::try_from(index)?;
+        let candidates = application_ids(&input, suffix);
+        let older = if let Some((bytes, false)) = &image {
+            // Earlier Rust versions included the validated default box in their ID.
+            let mut with_default = input.clone();
+            with_default.extend(hex::encode(Sha256::digest(bytes)).bytes());
+            application_ids(&with_default, suffix)
         } else {
-            primary
+            candidates
         };
-        ids.insert(id);
+        let (previous_rust_id, _) = select_catalog_id(&mut previous_rust_ids, older);
+        let (id, first) = select_catalog_id(&mut ids, candidates);
+        if !first || id <= 0 {
+            conflicts.push((index, input));
+        }
         let plan = LaunchPlan::from_entry(entry, &env, global)?;
         let desktop_only =
             plan.command.is_empty() && plan.prep.is_empty() && plan.detached.is_empty();
         apps.push(Application {
             name,
             id,
-            image,
+            legacy_id: id,
+            previous_rust_id,
+            image_path: path,
             desktop_only,
             plan,
         });
+    }
+    // Preserve every representable original ID, including IDs of later entries,
+    // before assigning positive IDs to unlaunchable or ambiguous applications.
+    for (index, input) in conflicts {
+        let mut suffix = i32::try_from(index)?;
+        loop {
+            let candidate = application_ids(&input, suffix)[1];
+            if candidate > 0 && !previous_rust_ids.contains(&candidate) && ids.insert(candidate) {
+                apps[index].id = candidate;
+                break;
+            }
+            suffix = suffix.checked_add(1).context("application ID space exhausted")?;
+        }
     }
     Ok(apps)
 }
@@ -409,6 +507,59 @@ fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishes_positive_unique_ids_and_preserves_legacy_lookups() {
+        let root = tempfile::tempdir().unwrap();
+        let names = ["App-94-^@.g", "App-10-1[dV", "App-94-^@.g0", "Game", "Game4", "Game6", "Game"];
+        let document = json!({"env": {}, "apps": names.map(|name| json!({"name":name}))});
+        let data = document.to_string();
+        let load = || parse(data.as_bytes(), root.path(), root.path(), &[]).unwrap();
+        let apps = load();
+        assert_eq!(apps[0].legacy_id, 0);
+        assert_eq!(apps[1].legacy_id, i32::MIN);
+        assert_eq!(find_app(&apps, 0).unwrap().name, names[0]);
+        for old in ["-2147483648", "2147483648"] {
+            assert_eq!(find_app(&apps, parse_app_id(old).unwrap()).unwrap().name, names[1]);
+        }
+        for invalid in ["2147483649", "-2147483649", "not-an-id"] {
+            assert!(parse_app_id(invalid).is_err());
+        }
+        assert_eq!(apps[2].id, application_ids(names[2].as_bytes(), 2)[0]);
+        assert_eq!(apps[5].id, apps[6].legacy_id);
+        assert_ne!(apps[5].id, apps[6].id);
+        assert!(apps.iter().all(|app| app.id > 0));
+        assert_eq!(apps.iter().map(|app| app.id).collect::<HashSet<_>>().len(), apps.len());
+        let reloaded = load();
+        for (i, app) in apps.iter().enumerate() {
+            assert_eq!(find_app(&apps, app.id).unwrap().name, names[i]);
+            assert_eq!(reloaded[i].id, app.id);
+        }
+    }
+
+    #[test]
+    fn legacy_default_art_spelling_preserves_unindexed_ids_and_nested_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("assets")).unwrap();
+        fs::write(root.join("assets/box.png"), BOX_IMAGE).unwrap();
+        let catalog = |path: &str| {
+            let document = json!({"env": [], "apps": [{"name":"Game", "image-path":path}]});
+            parse(document.to_string().as_bytes(), root, root, &[]).unwrap().remove(0).id
+        };
+        let default = catalog("");
+        let explicit = catalog("box.png");
+        assert_ne!(default, explicit);
+        assert_eq!(catalog("assets/box.png"), default);
+        let prior_document = json!({"env": {}, "apps": [{"name":"Game","image-path":"assets/box.png"}]});
+        let corrected = parse(prior_document.to_string().as_bytes(), root, root, &[]).unwrap();
+        assert_eq!(find_app(&corrected, explicit).unwrap().id, default);
+        assert_eq!(catalog("./assets/box.png"), explicit);
+        assert_eq!(catalog(r"assets\box.png"), explicit);
+        fs::create_dir(root.join("assets/assets")).unwrap();
+        fs::write(root.join("assets/assets/box.png"), BOX_IMAGE).unwrap();
+        assert_eq!(catalog("assets/box.png"), explicit);
+    }
 
     #[test]
     fn global_preparation_preserves_json_literals_and_uses_first_assignment() {

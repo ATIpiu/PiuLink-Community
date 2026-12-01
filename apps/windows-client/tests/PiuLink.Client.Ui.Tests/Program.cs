@@ -9,15 +9,63 @@ using PiuLink.Client;
 using PiuLink.Client.Core.Models;
 using PiuLink.Client.Core.Networking;
 using PiuLink.Client.Core.Storage;
+using PiuLink.Client.Core.Streaming;
 
 internal static class Program
 {
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args is ["--local-host-identity"] or ["--installed-local-invite"])
+        {
+            try
+            {
+                if (args[0] == "--installed-local-invite") LocalInviteTests.CheckInstalledAsync().GetAwaiter().GetResult();
+                else LocalInviteTests.CheckStateSelection();
+            }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.Exit(1); }
+            return;
+        }
+        if (args is ["--stream-host-cleanup"])
+        {
+            try { VerifyStreamHostCleanupAsync().GetAwaiter().GetResult(); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.Exit(1); }
+            return;
+        }
         try { Run(args); }
         catch (Exception error) { Console.Error.WriteLine(error); Environment.Exit(1); }
     }
+
+    private static async Task VerifyStreamHostCleanupAsync()
+    {
+        foreach (var failQuit in new[] { false, true })
+        {
+            var quit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var display = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var displayStarted = false;
+            var routeClosed = false;
+            var failures = new List<string>();
+            var cleanup = StreamHostCleanup.RunAsync(() => quit.Task,
+                () => { displayStarted = true; return display.Task; },
+                () => { routeClosed = true; return Task.CompletedTask; },
+                message => { failures.Add(message); return Task.CompletedTask; });
+            if (!displayStarted || routeClosed)
+                throw new InvalidOperationException("Display abort must start while Host quit is still pending.");
+            if (failQuit)
+                quit.SetException(new IOException("Synthetic Host quit failure."));
+            else
+                quit.SetResult();
+            if (cleanup.IsCompleted || routeClosed)
+                throw new InvalidOperationException("P2P route closed before display abort completed.");
+            display.SetResult();
+            var success = await cleanup.WaitAsync(TimeSpan.FromSeconds(5));
+            if (!routeClosed || success == failQuit || failures.Count != (failQuit ? 1 : 0))
+                throw new InvalidOperationException("P2P route must close once quit and display abort have settled.");
+        }
+        Console.WriteLine("PASS Host quit and display abort run concurrently while the P2P route stays open.");
+        Console.WriteLine("PASS A failed Host quit still closes the P2P route and reports the failure.");
+    }
+
     private static void Run(string[] args)
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -26,7 +74,9 @@ internal static class Program
             Source = new Uri("pack://application:,,,/PiuLink.Client;component/Themes/PiuLinkTheme.xaml")
         });
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
-        string directory = Path.GetFullPath(args.FirstOrDefault() ?? Path.Combine(Path.GetTempPath(), "piulink-ui-" + Guid.NewGuid()));
+        bool disconnectOnly = args is ["--home-disconnect"];
+        var requestedDirectory = disconnectOnly ? null : args.FirstOrDefault();
+        string directory = Path.GetFullPath(requestedDirectory ?? Path.Combine(Path.GetTempPath(), "piulink-ui-" + Guid.NewGuid()));
         Directory.CreateDirectory(directory);
         var repository = new JsonHostRepository(Path.Combine(directory, "hosts.json"));
         var window = new MainWindow(repository);
@@ -47,6 +97,29 @@ internal static class Program
             task.GetAwaiter().GetResult();
         }
         void Save() => Pump((Task)Invoke("SaveDraftsAsync")!);
+        var disconnect = Control<Button>("HomeDisconnectButton");
+        var homeConnect = Control<Button>("RemoteButton");
+        Invoke("UpdateStreamAction");
+        Check(disconnect.Visibility == Visibility.Collapsed && homeConnect.Visibility == Visibility.Visible,
+            "idle home shows Connect and hides End stream");
+        var session = new StopRecordingSession();
+        Set("_activeStream", session);
+        Invoke("UpdateStreamAction");
+        Check(disconnect.Visibility == Visibility.Visible && disconnect.IsEnabled && homeConnect.Visibility == Visibility.Collapsed,
+            "active stream exposes the home End stream action");
+        disconnect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        disconnect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Check(session.StopCount == 1 && !disconnect.IsEnabled, "repeated home clicks stop the session once");
+        // Viewer exit precedes Host quit and display cleanup. The home action must stay disabled in this interval.
+        Set("_activeStream", null);
+        Invoke("UpdateStreamAction");
+        Check(disconnect.Visibility == Visibility.Visible && !disconnect.IsEnabled && homeConnect.Visibility == Visibility.Collapsed,
+            "pending host cleanup keeps Connect hidden after viewer exit");
+        Set("_disconnectRequestedAt", null);
+        Invoke("UpdateStreamAction");
+        Check(disconnect.Visibility == Visibility.Collapsed && homeConnect.Visibility == Visibility.Visible && homeConnect.IsEnabled,
+            "finished cleanup restores the home Connect action");
+        if (disconnectOnly) { window.Close(); return; }
         var first = new HostProfile(Guid.NewGuid(), "测试电脑：长名称仍应完整保留", "127.0.0.1", DateTimeOffset.UtcNow);
         var second = new HostProfile(Guid.NewGuid(), "另一台电脑", "127.0.0.2", DateTimeOffset.UtcNow);
         window.Hosts.Add(first); window.Hosts.Add(second);
@@ -472,6 +545,21 @@ internal static class Program
         shell.Close();
         Console.WriteLine("UI evidence: " + directory);
     }
+    private sealed class StopRecordingSession : IStreamSession
+    {
+        public int StopCount { get; private set; }
+        public void Stop() => StopCount++;
+        public int ExitCode => 0;
+        public Task WaitForExitAsync(CancellationToken token = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public int MousePosition(short x, short y, short width, short height) => 0;
+        public int MouseMove(short x, short y) => 0;
+        public int MouseButton(int action, int button) => 0;
+        public int Scroll(short amount) => 0;
+        public int HScroll(short amount) => 0;
+        public int Keyboard(short key, int action, byte modifiers) => 0;
+    }
+
     private sealed class LocalSections : PiuLink.Desktop.ILocalSettings
     {
         private readonly Dictionary<string, FrameworkElement> _sections = new();

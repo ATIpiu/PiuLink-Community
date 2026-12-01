@@ -15,7 +15,7 @@ internal static class QtCompanionIdentity
     internal static async Task<string> ReadHostIdAsync(Networking.HostEndpoint endpoint, CancellationToken token)
         => (await ReadIdentityAdvertisementAsync(endpoint, token)).Id;
 
-    internal static async Task<(string Id, bool DeviceAccess)> ReadIdentityAdvertisementAsync(Networking.HostEndpoint endpoint, CancellationToken token)
+    internal static async Task<(string Id, bool DeviceAccess, int? HttpsPort)> ReadIdentityAdvertisementAsync(Networking.HostEndpoint endpoint, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
@@ -24,17 +24,13 @@ internal static class QtCompanionIdentity
             using var discovery = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
             using var response = await discovery.GetAsync(new UriBuilder("http", endpoint.Host, endpoint.Port, "serverinfo").Uri, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             response.EnsureSuccessStatusCode();
-            await using var input = await response.Content.ReadAsStreamAsync(deadline.Token);
-            using var data = new MemoryStream(); var buffer = new byte[4096]; int count;
-            while ((count = await input.ReadAsync(buffer, deadline.Token)) > 0) {
-                if (data.Length + count > 32768) throw new IOException("Host discovery response is too large.");
-                data.Write(buffer, 0, count);
-            }
-            var document = System.Xml.Linq.XDocument.Parse(System.Text.Encoding.UTF8.GetString(data.ToArray()));
+            var document = System.Xml.Linq.XDocument.Parse(await ReadXmlBodyAsync(response, deadline.Token));
             var hostId = document.Descendants("uniqueid").FirstOrDefault()?.Value;
             if (string.IsNullOrEmpty(hostId)) throw new IOException("Host did not advertise a device identity.");
-            // Discovery is only a lookup hint. The resulting TLS connection must prove the stored certificate.
-            return (hostId, document.Descendants("PiuLinkDeviceAccess").FirstOrDefault()?.Value == "1");
+            var httpsPort = document.Descendants("HttpsPort").FirstOrDefault()?.Value;
+            // Discovery supplies routing hints. The HTTPS requests must prove the stored certificate.
+            return (hostId, document.Descendants("PiuLinkDeviceAccess").FirstOrDefault()?.Value == "1",
+                int.TryParse(httpsPort, out int port) && port is > 0 and <= ushort.MaxValue ? port : null);
         }
         catch (OperationCanceledException error) when (!token.IsCancellationRequested)
         {
@@ -42,7 +38,18 @@ internal static class QtCompanionIdentity
         }
     }
 
-    private static HttpClient CreateClient(string hostId)
+    internal static async Task<string> ReadXmlBodyAsync(HttpResponseMessage response, CancellationToken token)
+    {
+        await using var input = await response.Content.ReadAsStreamAsync(token);
+        using var data = new MemoryStream(); var buffer = new byte[4096]; int count;
+        while ((count = await input.ReadAsync(buffer, token)) > 0) {
+            if (data.Length + count > 32768) throw new IOException("Host XML response is too large.");
+            data.Write(buffer, 0, count);
+        }
+        return System.Text.Encoding.UTF8.GetString(data.GetBuffer(), 0, (int)data.Length);
+    }
+
+    internal static HttpClient CreateClient(string hostId)
     {
         var (certificate, pin) = ReadIdentity(hostId, true);
         var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
@@ -55,6 +62,20 @@ internal static class QtCompanionIdentity
     internal static (X509Certificate2 Certificate, byte[]? Pin) ReadIdentity(string hostId, bool requirePair)
     {
         if (!OperatingSystem.IsWindows()) return UnixQtIdentity.Read(hostId, requirePair);
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return ReadWindowsIdentity(hostId, requirePair); }
+            // Qt can replace the hosts registry tree while it writes its settings.
+            catch (IOException error) when ((error.HResult & 0xffff) == 1018 && attempt < 2)
+            {
+                Thread.Sleep(20);
+            }
+        }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static (X509Certificate2 Certificate, byte[]? Pin) ReadWindowsIdentity(string hostId, bool requirePair)
+    {
         var location = new MoonlightQtEngineLocator().Locate();
         if (location.ExecutablePath != null && File.Exists(Path.Combine(Path.GetDirectoryName(location.ExecutablePath)!, "portable.dat")))
             throw new IOException("便携 Qt 配置不受当前客户端支持，请使用完整安装包。");
@@ -63,7 +84,7 @@ internal static class QtCompanionIdentity
         var pinnedHosts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in hosts?.GetSubKeyNames() ?? []) {
             using var entry = hosts!.OpenSubKey(name);
-            if (entry is null) continue;
+            if (entry == null) throw new IOException("Qt 配对记录正在更新，请重试。", unchecked((int)0x800703FA));
             var uuid = entry.GetValue("uuid") as string;
             if (!string.Equals(uuid, hostId, StringComparison.OrdinalIgnoreCase)) continue;
             var pem = Pem(entry.GetValue("srvcert"));

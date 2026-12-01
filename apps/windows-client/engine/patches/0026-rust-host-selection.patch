@@ -1,0 +1,176 @@
+--- a/app/backend/nvcomputer.cpp
++++ b/app/backend/nvcomputer.cpp
+@@ -1,4 +1,5 @@
+ #include "nvcomputer.h"
++#include "piulink_client_host.h"
+ #include "nvapp.h"
+ #include "settings/compatfetcher.h"
+ 
+@@ -482,27 +483,17 @@
+     QReadLocker readLocker(&lock);
+     QVector<NvAddress> uniqueAddressList;
+ 
+-    // Start with addresses correctly ordered
+-    uniqueAddressList.append(activeAddress);
+-    uniqueAddressList.append(localAddress);
+-    uniqueAddressList.append(remoteAddress);
+-    uniqueAddressList.append(ipv6Address);
+-    uniqueAddressList.append(manualAddress);
+-
+-    // Prune duplicates (always giving precedence to the first)
+-    for (int i = 0; i < uniqueAddressList.count(); i++) {
+-        if (uniqueAddressList[i].isNull()) {
+-            uniqueAddressList.remove(i);
+-            i--;
+-            continue;
+-        }
+-        for (int j = i + 1; j < uniqueAddressList.count(); j++) {
+-            if (uniqueAddressList[i] == uniqueAddressList[j]) {
+-                // Always remove the later occurrence
+-                uniqueAddressList.remove(j);
+-                j--;
+-            }
+-        }
++    const NvAddress* routes[] = {&activeAddress, &localAddress, &remoteAddress, &ipv6Address, &manualAddress};
++    // Retain the QString storage while Rust borrows the endpoint spellings.
++    QString names[5];
++    PiuLinkHostAddress inputs[5];
++    for (int i = 0; i < 5; ++i) {
++        names[i] = routes[i]->address();
++        inputs[i] = {{names[i].utf16(), size_t(names[i].size())}, routes[i]->port()};
++    }
++    const uint32_t keep = pl_client_host_route_mask(inputs, 5);
++    for (int i = 0; i < 5; ++i) {
++        if (keep & (1u << i)) uniqueAddressList.append(*routes[i]);
+     }
+ 
+     // We must have at least 1 address
+--- a/app/backend/computerseeker.h
++++ b/app/backend/computerseeker.h
+@@ -23,11 +23,12 @@
+     void onTimeout();
+ 
+ private:
+-    bool matchComputer(NvComputer *computer) const;
+-    bool isOnline(NvComputer *computer) const;
++    quint8 matchComputer(NvComputer *computer) const;
+ 
+ private:
+     ComputerManager *m_ComputerManager;
+     QString m_ComputerName;
++    QString m_PinnedTargetUuid;
++    bool m_DeferManualProbe = false;
+     QTimer *m_TimeoutTimer;
+ };
+--- a/app/backend/computerseeker.cpp
++++ b/app/backend/computerseeker.cpp
+@@ -1,18 +1,37 @@
+ #include "computerseeker.h"
+ #include "computermanager.h"
+ #include "../piulinkstartuptiming.h"
++#include "piulink_client_host.h"
+ #include <QTimer>
++
++static PiuLinkHostText hostText(const QString& text)
++{
++    return {text.utf16(), size_t(text.size())};
++}
+ 
+ ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, QObject *parent)
+     : QObject(parent), m_ComputerManager(manager), m_ComputerName(computerName),
+       m_TimeoutTimer(new QTimer(this))
+ {
+     // If we know this computer, send a WOL packet to wake it up in case it is asleep.
++    size_t pinnedMatches = 0;
++    quint8 savedMatch = 0;
+     for (NvComputer * computer: m_ComputerManager->getComputers()) {
+-        if (this->matchComputer(computer)) {
++        const quint8 match = matchComputer(computer);
++        if (match != 0) {
++            {
++                QReadLocker lock(&computer->lock);
++                if (!computer->serverCert.isNull() && !computer->uuid.isEmpty()) {
++                    ++pinnedMatches;
++                    savedMatch = match;
++                    m_PinnedTargetUuid = computer->uuid;
++                }
++            }
+             computer->wake();
+         }
+     }
++    if (pinnedMatches != 1) m_PinnedTargetUuid.clear();
++    m_DeferManualProbe = pl_client_host_defer_manual(pinnedMatches, savedMatch);
+ 
+     m_TimeoutTimer->setSingleShot(true);
+     connect(m_TimeoutTimer, &QTimer::timeout,
+@@ -29,7 +48,17 @@
+     // if m_ComputerName is UUID, or the name that doesn't resolve to an IP
+     // address) and by polling it using mDNS, hopefully one of these methods
+     // would find the host
+-    m_ComputerManager->addNewHostManually(m_ComputerName);
++    if (m_DeferManualProbe) {
++        PiuLinkStartupTimingMark("pinned_host_poll_first");
++        QTimer::singleShot(qMin(250, qMax(0, timeout / 4)), this, [this]() {
++            if (m_TimeoutTimer->isActive()) {
++                PiuLinkStartupTimingMark("manual_host_probe_fallback");
++                m_ComputerManager->addNewHostManually(m_ComputerName);
++            }
++        });
++    } else {
++        m_ComputerManager->addNewHostManually(m_ComputerName);
++    }
+     m_ComputerManager->startPolling();
+ }
+ 
+@@ -38,7 +67,14 @@
+     if (!m_TimeoutTimer->isActive()) {
+         return;
+     }
+-    if (matchComputer(computer) && isOnline(computer)) {
++    const quint8 match = m_PinnedTargetUuid.isEmpty() ? matchComputer(computer) : 0;
++    bool accept;
++    {
++        QReadLocker lock(&computer->lock);
++        accept = pl_client_host_accept(hostText(m_PinnedTargetUuid), hostText(computer->uuid), match,
++                                       computer->state == NvComputer::CS_ONLINE);
++    }
++    if (accept) {
+         PiuLinkStartupTimingMark("saved_host_online");
+         m_ComputerManager->stopPollingAsync();
+         m_TimeoutTimer->stop();
+@@ -46,26 +82,19 @@
+     }
+ }
+ 
+-bool ComputerSeeker::matchComputer(NvComputer *computer) const
++quint8 ComputerSeeker::matchComputer(NvComputer *computer) const
+ {
+-    QString value = m_ComputerName.toLower();
+-
+-    if (computer->name.toLower() == value || computer->uuid.toLower() == value) {
+-        return true;
++    QVector<QString> names;
++    {
++        QReadLocker lock(&computer->lock);
++        names << computer->uuid.toLower() << computer->name.toLower();
+     }
+-
+     for (const NvAddress& addr : computer->uniqueAddresses()) {
+-        if (addr.address().toLower() == value || addr.toString().toLower() == value) {
+-            return true;
+-        }
++        names << addr.address().toLower() << addr.toString().toLower();
+     }
+-
+-    return false;
+-}
+-
+-bool ComputerSeeker::isOnline(NvComputer *computer) const
+-{
+-    return computer->state == NvComputer::CS_ONLINE;
++    QVector<PiuLinkHostText> aliases;
++    for (const QString& name : names) aliases.append(hostText(name));
++    return pl_client_host_match(hostText(m_ComputerName.toLower()), aliases.constData(), size_t(aliases.size()));
+ }
+ 
+ void ComputerSeeker::onTimeout()

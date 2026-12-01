@@ -1,0 +1,74 @@
+{
+  "sourceRevision": "8f366db",
+  "diagnosticHostSha256": "B2C5BA7FD6973560DC00BC100DFF2F16CC15D22B2DB1CC57B031F89EF2B0435A",
+  "guestReport": "dual-opus-01.json",
+  "existingDistinctPairs": true,
+  "freshPairing": false,
+  "preFault": {
+    "AffectedSeq": 8,
+    "SurvivorSeq": 3,
+    "AffectedFps": 29.952,
+    "SurvivorFps": 29.75
+  },
+  "fault": "QA: invalidating one Opus frame on 5 ms sender after 1857 successful packets",
+  "sdkError": "Audio: worker stopped: Opus encode failed (-1): invalid argument",
+  "decoderMarkerWindows100ms": {
+    "affectedPreFault311And677Hz": [
+      8,
+      8
+    ],
+    "survivorPreFault311And677Hz": [
+      8,
+      8
+    ],
+    "affectedPostFault419And529Hz": [
+      0,
+      0
+    ],
+    "survivorPostFault419And529Hz": [
+      8,
+      8
+    ],
+    "reconnected733And977Hz": [
+      7,
+      8
+    ]
+  },
+  "survivorAfterFault": {
+    "telemetrySequence": 6,
+    "fps": 29.97,
+    "positiveColorSampleCounts": [
+      363,
+      409
+    ],
+    "rtspPlayCount": 2
+  },
+  "survivedFirstDisconnect": true,
+  "lastCloseToFirstIdleObservationMs": 501.7,
+  "pairingsRetained": true,
+  "finalRtspPlayCount": 3,
+  "finalFaultCount": 1,
+  "individualViewers": {
+    "survivor": {
+      "Seq": 6,
+      "Fps": 29.97,
+      "WindowCloseToExitMs": 483.4,
+      "ExitCode": 0,
+      "PCMBytes": 2972160
+    },
+    "affected": {
+      "Seq": 9,
+      "Fps": 29.88,
+      "WindowCloseToExitMs": 478.2,
+      "ExitCode": 0,
+      "PCMBytes": 4688640
+    },
+    "reconnected": {
+      "Seq": 4,
+      "Fps": 29.644,
+      "WindowCloseToExitMs": 475.7,
+      "ExitCode": 0,
+      "PCMBytes": 2033280
+    }
+  }
+}

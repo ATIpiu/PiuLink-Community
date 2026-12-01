@@ -18,6 +18,45 @@ use windows_sys::Win32::{
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static ALLOW_SINGLE_ACTIVE_WTS: AtomicBool = AtomicBool::new(false);
+
+fn select_session(
+    console: u32,
+    allow_single_active_wts: bool,
+    fallback: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    match console {
+        0 => None,
+        u32::MAX if allow_single_active_wts => fallback(),
+        u32::MAX => None,
+        attached => Some(attached),
+    }
+}
+
+fn unique_active_session(sessions: &[WTS_SESSION_INFOW]) -> Option<u32> {
+    let mut active = sessions.iter().filter(|session| {
+        session.State == WTSActive && session.SessionId != 0 && session.SessionId != u32::MAX
+    });
+    let candidate = active.next()?;
+    active.next().is_none().then_some(candidate.SessionId)
+}
+
+fn enumerate_active_session() -> Option<u32> {
+    let mut sessions = null_mut();
+    let mut count = 0;
+    let enumerated = unsafe {
+        WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut sessions, &mut count)
+    };
+    if enumerated == 0 || sessions.is_null() {
+        return None;
+    }
+    // WTS owns the array until WTSFreeMemory. Selection only copies a session ID.
+    let selected =
+        unique_active_session(unsafe { std::slice::from_raw_parts(sessions, count as usize) });
+    unsafe { WTSFreeMemory(sessions.cast()) };
+    selected
+}
+
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
@@ -125,8 +164,8 @@ impl Worker {
         let token = unsafe { OwnedHandle::from_raw_handle(raw) };
         let id = uuid::Uuid::new_v4();
         let name = wide(OsStr::new(&format!("Global\\PiuLinkRustStop-{id}")));
-        // Session 0 signals the event. The interactive worker can only wait on it.
-        let dacl = wide(OsStr::new("D:P(A;;GA;;;SY)(A;;0x00100000;;;IU)"));
+        // Session 0 owns and signals the event. The worker can wait and verify its owner.
+        let dacl = wide(OsStr::new("O:SYD:P(A;;GA;;;SY)(A;;0x00120000;;;IU)"));
         let mut descriptor = null_mut();
         checked(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -183,7 +222,7 @@ impl Drop for Worker {
         drop(child); // Reap the job, including any remaining capture or application processes.
         if !clean {
             // Use the original account even if another console user is now active.
-            if let Ok(repair) = Child::start(&self.token, "--recover-audio") {
+            if let Ok(repair) = Child::start(&self.token, "--recover-worker-state") {
                 unsafe { WaitForSingleObject(repair.process.as_raw_handle(), 4000) };
             }
         }
@@ -225,18 +264,18 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     );
     let mut worker: Option<Worker> = None;
     let mut retry = std::time::Instant::now();
+    let allow_single_active_wts = ALLOW_SINGLE_ACTIVE_WTS.load(Ordering::Acquire);
     while !STOP.load(Ordering::Acquire) {
-        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        let console = unsafe { WTSGetActiveConsoleSessionId() };
+        let session = select_session(console, allow_single_active_wts, enumerate_active_session);
         if worker
             .as_ref()
-            .is_some_and(|w| w.session != session || w.exited())
+            .is_some_and(|w| Some(w.session) != session || w.exited())
         {
             worker.take();
         }
-        if worker.is_none()
-            && session != u32::MAX
-            && session != 0
-            && std::time::Instant::now() >= retry
+        if let Some(session) =
+            session.filter(|_| worker.is_none() && std::time::Instant::now() >= retry)
         {
             worker = Worker::start(session).ok();
             retry = std::time::Instant::now() + Duration::from_secs(5);
@@ -248,6 +287,12 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     report(SERVICE_STOPPED, 0, 0);
 }
 fn main() -> io::Result<()> {
+    ALLOW_SINGLE_ACTIVE_WTS.store(
+        std::env::args_os()
+            .skip(1)
+            .any(|arg| arg == "--allow-single-active-wts"),
+        Ordering::Release,
+    );
     let mut name = wide(OsStr::new("PiuLinkRustStream"));
     let table = [
         SERVICE_TABLE_ENTRYW {
@@ -257,4 +302,68 @@ fn main() -> io::Result<()> {
         SERVICE_TABLE_ENTRYW::default(),
     ];
     checked(unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: u32, state: WTS_CONNECTSTATE_CLASS) -> WTS_SESSION_INFOW {
+        WTS_SESSION_INFOW {
+            SessionId: id,
+            pWinStationName: null_mut(),
+            State: state,
+        }
+    }
+
+    #[test]
+    fn attached_console_never_uses_the_fallback() {
+        assert_eq!(
+            select_session(3, true, || panic!("WTS fallback used")),
+            Some(3)
+        );
+        assert_eq!(
+            select_session(3, false, || panic!("WTS fallback used")),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn no_console_requires_opt_in_and_zero_is_never_interactive() {
+        assert_eq!(
+            select_session(u32::MAX, false, || panic!("WTS fallback used")),
+            None
+        );
+        assert_eq!(
+            select_session(0, true, || panic!("WTS fallback used")),
+            None
+        );
+    }
+
+    #[test]
+    fn fallback_uses_only_the_unique_active_nonzero_session() {
+        let sessions = [
+            session(0, WTSActive),
+            session(u32::MAX, WTSActive),
+            session(2, WTSDisconnected),
+            session(3, WTSConnected),
+            session(4, WTSListen),
+            session(1, WTSActive),
+        ];
+        assert_eq!(
+            select_session(u32::MAX, true, || unique_active_session(&sessions)),
+            Some(1)
+        );
+        assert_eq!(unique_active_session(&sessions[..5]), None);
+    }
+
+    #[test]
+    fn fallback_refuses_ambiguous_or_unavailable_sessions() {
+        let sessions = [session(2, WTSActive), session(1, WTSActive)];
+        assert_eq!(
+            select_session(u32::MAX, true, || unique_active_session(&sessions)),
+            None
+        );
+        assert_eq!(select_session(u32::MAX, true, || None), None);
+    }
 }

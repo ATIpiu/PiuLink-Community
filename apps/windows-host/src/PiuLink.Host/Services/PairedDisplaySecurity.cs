@@ -40,6 +40,8 @@ internal static class PairedDisplaySecurity
     public static List<string> PairingIds(string fingerprint)
     {
         using var state = JsonDocument.Parse(File.ReadAllText(StateFile));
+        if (IsRustHost)
+            return PairedDeviceTrust.ReadIdsForRemoval(state.RootElement.GetProperty("root"), fingerprint);
         var ids = new List<string>();
         foreach (var device in state.RootElement.GetProperty("root").GetProperty("named_devices").EnumerateArray())
         {

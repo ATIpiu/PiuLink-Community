@@ -4,6 +4,8 @@ import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 
+import java.nio.charset.StandardCharsets;
+
 public class MoonBridge {
     /* See documentation in Limelight.h for information about these functions and constants */
 
@@ -353,6 +355,11 @@ public class MoonBridge {
                                               int colorSpace, int colorRange);
 
     public static native void stopConnection();
+    public static native int rustDecoderRecovery(int current, int exceptionKind);
+    public static native boolean rustAutoBitrateFeedbackInit(byte[] state, boolean vpn, int startup, int bandwidth, boolean hold);
+    public static native int rustAutoBitrateFeedbackStep(byte[] state, int applied, int received, int lost, int frames, int rtt, long now);
+    public static native long rustAutoBitrateStartup(int route, int width, int height, int fps,
+            int downstreamEstimateKbps, boolean saveDataOnMetered, int tuning, boolean vpnInvite);
     public interface PairBackend {
         byte[] step(int stage, byte[] data) throws java.io.IOException, org.xmlpull.v1.XmlPullParserException;
     }
@@ -410,7 +417,13 @@ public class MoonBridge {
 
     public static native void sendMouseHighResHScroll(short scrollAmount);
 
-    public static native void sendUtf8Text(String text);
+    public static void sendUtf8Text(String text) {
+        if (text != null && !text.isEmpty()) {
+            sendUtf8TextBytes(text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static native void sendUtf8TextBytes(byte[] text);
 
     public static native String getStageName(int stage);
 

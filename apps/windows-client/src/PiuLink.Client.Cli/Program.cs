@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Globalization;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -8,6 +9,7 @@ using PiuLink.Client.Core.Models;
 using PiuLink.Client.Core.Networking;
 using PiuLink.Client.Core.Storage;
 using PiuLink.Client.Core.Streaming;
+using PiuLink.Rendezvous;
 
 const string help = """
     PiuLink Client CLI for Windows
@@ -25,6 +27,8 @@ const string help = """
     <host> accepts a saved name, profile ID, network address, or quoted Host invitation.
     Stream options override the saved profile for this run:
       --resolution WIDTHxHEIGHT   --fps NUMBER   --bitrate KBPS   --display-id ID
+      --display-mode windowed|fullscreen|borderless
+      --auto-bitrate balanced|stable|quality
     """;
 
 Console.OutputEncoding = new UTF8Encoding(false);
@@ -100,7 +104,8 @@ try
         {
             var (endpoint, saved) = await ResolveHostAsync(target);
             var (profile, displayId) = ApplyStreamOptions(saved, options);
-            return await StreamAsync(endpoint, app, profile, displayId);
+            var invitation = saved?.InviteLink ?? (HostInvite.Parse(target) is null ? null : target);
+            return await StreamAsync(endpoint, app, profile, displayId, invitation);
         }
         case ["quit", var target] when !json:
         {
@@ -140,7 +145,7 @@ catch (Exception error) when (error is ArgumentException or FormatException)
 }
 catch (Exception error) when (error is IOException or InvalidDataException or HttpRequestException or SocketException or Win32Exception
     or UnauthorizedAccessException or InvalidOperationException or JsonException or TimeoutException
-    or CryptographicException or System.Xml.XmlException)
+    or AuthenticationException or CryptographicException or System.Xml.XmlException)
 {
     Console.Error.WriteLine(error.Message);
     return 1;
@@ -215,8 +220,14 @@ static (StreamProfile Profile, string? DisplayId) ApplyStreamOptions(HostProfile
             case "--bitrate":
                 profile = profile with { BitrateKbps = ParseNumber(value, "--bitrate"), AutoBitrate = false };
                 break;
+            case "--auto-bitrate":
+                profile = profile with { AutoBitrate = true, AutoBitratePreference = value };
+                break;
             case "--display-id" when !string.IsNullOrWhiteSpace(value) && !value.StartsWith('-'):
                 displayId = value;
+                break;
+            case "--display-mode":
+                profile = profile with { DisplayMode = value };
                 break;
             default:
                 throw new ArgumentException($"Invalid stream option or value: {options[i]}. Run piulink --help.");
@@ -231,26 +242,21 @@ static int ParseNumber(string value, string option) =>
     int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number)
         ? number : throw new ArgumentException($"{option} requires a whole number.");
 
-async Task<int> StreamAsync(HostEndpoint endpoint, string app, StreamProfile profile, string? displayId)
+async Task<int> StreamAsync(HostEndpoint endpoint, string app, StreamProfile profile, string? displayId, string? invitation)
 {
     if (string.IsNullOrWhiteSpace(app) || app.TrimStart().StartsWith('-'))
         throw new ArgumentException("Supply an application name from piulink apps <host>.");
 
     var engine = GetEngine();
     using var companion = new HostCompanionClient();
+    var permit = await AuthorizeStreamAsync(endpoint, invitation, token);
     var inventory = await companion.GetInventoryAsync(endpoint, token);
     var display = HostCompanionClient.ResolveStreamDisplay(inventory, displayId, profile);
-    var launchProfile = profile with
-    {
-        BitrateKbps = profile.AutoBitrate
-            ? AutoBitrateController.RecommendedStartupKbps(endpoint, profile.Resolution, profile.FramesPerSecond)
-            : profile.BitrateKbps,
-        ContentAdaptive = false
-    };
+    var launchProfile = profile with { ContentAdaptive = false };
 
     try
     {
-        await companion.PrepareAsync(endpoint, display, profile, token);
+        await companion.PrepareAsync(endpoint, display, profile, token, permit);
         await using var session = await engine.LaunchStreamAsync(endpoint, app, launchProfile, token);
         using var telemetryCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         var telemetry = DrainTelemetryAsync(session.Channel, telemetryCancellation.Token);
@@ -278,6 +284,26 @@ async Task<int> StreamAsync(HostEndpoint endpoint, string app, StreamProfile pro
             Console.Error.WriteLine($"Could not release the Host display request: {error.Message}");
         }
     }
+}
+
+static async Task<string?> AuthorizeStreamAsync(HostEndpoint endpoint, string? invitation, CancellationToken token)
+{
+    var access = await WindowsAccessTarget.FindAsync(endpoint, invitation, token);
+    if (access is null) return null;
+    if (access.RequiresComparison)
+        throw new AuthenticationException("Verify this Host's identity in the PiuLink app before streaming from the command line.");
+
+    Console.Error.WriteLine("Authorizing the saved device. If the Host asks, approve only this connection.");
+    var authorization = await access.AuthorizeAsync(null, false, token);
+    if (authorization.Status == "PasswordRequired")
+    {
+        Console.Error.WriteLine("Requesting one-time approval on the Host.");
+        authorization = await access.AuthorizeAsync(null, true, token);
+    }
+
+    return authorization.Status == "Authorized" && !string.IsNullOrEmpty(authorization.LaunchPermit)
+        ? authorization.LaunchPermit
+        : throw new IOException("The Host did not authorize this connection. Approve it on the Host or connect using the PiuLink app.");
 }
 
 static async Task DrainTelemetryAsync(PiuLinkEngineChannel channel, CancellationToken token)

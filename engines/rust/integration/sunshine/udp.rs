@@ -1,5 +1,7 @@
 use std::{
     mem::{align_of, size_of},
+    net::{IpAddr, SocketAddr, SocketAddrV6, UdpSocket},
+    os::windows::io::AsRawSocket,
     ptr, slice,
 };
 use windows_sys::Win32::Networking::WinSock::*;
@@ -161,54 +163,145 @@ pub unsafe extern "C" fn pl_udp_send(b: &Batch) -> bool {
     let mut bytes = 0;
     WSASendMsg(b.socket, &msg, 0, &mut bytes, ptr::null_mut(), None) != SOCKET_ERROR
 }
-/// Send sealed datagrams from the selected IPv4 address. The vector storage
-/// and socket address live until the synchronous WSASendMsg returns.
-pub fn send_ipv4(
-    socket: &std::net::UdpSocket,
-    target: std::net::SocketAddrV4,
-    source: std::net::Ipv4Addr,
+fn sockaddr_v6(target: SocketAddrV6) -> SOCKADDR_IN6 {
+    SOCKADDR_IN6 {
+        sin6_family: AF_INET6,
+        sin6_port: target.port().to_be(),
+        sin6_flowinfo: target.flowinfo(),
+        sin6_addr: IN6_ADDR {
+            u: IN6_ADDR_0 {
+                Byte: target.ip().octets(),
+            },
+        },
+        Anonymous: SOCKADDR_IN6_0 {
+            sin6_scope_id: target.scope_id(),
+        },
+    }
+}
+
+/// Send sealed datagrams via Winsock from the selected local address.
+pub fn send_datagrams(
+    socket: &UdpSocket,
+    source: IpAddr,
+    target: SocketAddr,
     packets: &[Vec<u8>],
 ) -> bool {
-    use std::os::windows::io::AsRawSocket;
     let Some(first) = packets.first() else {
         return false;
     };
-    if packets.len() > 64 || packets.iter().any(|p| p.len() != first.len()) {
+    if packets.len() > 64 || first.is_empty() || packets.iter().any(|p| p.len() != first.len()) {
         return false;
     }
-    let mut addr = SOCKADDR_IN::default();
-    addr.sin_family = AF_INET;
-    addr.sin_port = target.port().to_be();
-    addr.sin_addr.S_un.S_addr = u32::from_ne_bytes(target.ip().octets());
-    let src = source.octets();
-    let spans: Vec<_> = packets
-        .iter()
-        .map(|p| Span {
-            data: p.as_ptr(),
-            len: p.len(),
-        })
-        .collect();
-    let batch = Batch {
-        socket: socket.as_raw_socket() as usize,
-        target: (&addr as *const SOCKADDR_IN).cast(),
-        target_len: size_of::<SOCKADDR_IN>() as i32,
-        source: src.as_ptr(),
-        source_v6: false,
-        headers: ptr::null(),
-        header_size: 0,
-        payloads: spans.as_ptr(),
-        spans: spans.len(),
-        unit: first.len(),
-        offset: 0,
-        count: packets.len(),
+    let send = |target, target_len, source: &[u8], source_v6| {
+        let spans: Vec<_> = packets
+            .iter()
+            .map(|packet| Span {
+                data: packet.as_ptr(),
+                len: packet.len(),
+            })
+            .collect();
+        let batch = Batch {
+            socket: socket.as_raw_socket() as usize,
+            target,
+            target_len,
+            source: source.as_ptr(),
+            source_v6,
+            headers: ptr::null(),
+            header_size: 0,
+            payloads: spans.as_ptr(),
+            spans: spans.len(),
+            unit: first.len(),
+            offset: 0,
+            count: packets.len(),
+        };
+        // The addresses and underlying packet bytes outlive this synchronous call.
+        unsafe { pl_udp_send(&batch) }
     };
-    unsafe { pl_udp_send(&batch) }
+    match (source, target) {
+        (IpAddr::V4(source), SocketAddr::V4(target)) => {
+            let mut addr = SOCKADDR_IN::default();
+            addr.sin_family = AF_INET;
+            addr.sin_port = target.port().to_be();
+            addr.sin_addr.S_un.S_addr = u32::from_ne_bytes(target.ip().octets());
+            send(
+                (&addr as *const SOCKADDR_IN).cast(),
+                size_of::<SOCKADDR_IN>() as i32,
+                &source.octets(),
+                false,
+            )
+        }
+        (IpAddr::V6(source), SocketAddr::V6(target)) => {
+            let addr = sockaddr_v6(target);
+            send(
+                (&addr as *const SOCKADDR_IN6).cast(),
+                size_of::<SOCKADDR_IN6>() as i32,
+                &source.octets(),
+                true,
+            )
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{net::UdpSocket, os::windows::io::AsRawSocket, time::Duration};
+    use std::time::Duration;
+
+    #[test]
+    fn ipv6_sockaddr_preserves_flow_and_scope() {
+        let target = SocketAddrV6::new("fe80::2468".parse().unwrap(), 47998, 0x1234, 7);
+        let addr = sockaddr_v6(target);
+        assert_eq!(addr.sin6_family, AF_INET6);
+        assert_eq!(u16::from_be(addr.sin6_port), target.port());
+        assert_eq!(addr.sin6_flowinfo, target.flowinfo());
+        assert_eq!(unsafe { addr.sin6_addr.u.Byte }, target.ip().octets());
+        assert_eq!(unsafe { addr.Anonymous.sin6_scope_id }, target.scope_id());
+    }
+
+    #[test]
+    fn udp_segment_spans_preserve_packet_order_and_reject_out_of_bounds() {
+        let data = [10, 11, 12, 13, 14, 15];
+        let headers = [1, 2, 3];
+        let spans = [
+            Span {
+                data: data.as_ptr(),
+                len: 3,
+            },
+            Span {
+                data: data[3..].as_ptr(),
+                len: 3,
+            },
+        ];
+        let mut batch = Batch {
+            socket: 0,
+            target: ptr::null(),
+            target_len: 0,
+            source: ptr::null(),
+            source_v6: true,
+            headers: headers.as_ptr(),
+            header_size: 1,
+            payloads: spans.as_ptr(),
+            spans: spans.len(),
+            unit: 2,
+            offset: 1,
+            count: 2,
+        };
+        let layout = unsafe { Segments::build(&batch) }.unwrap();
+        let bytes: Vec<_> = layout.buffers[..layout.used]
+            .iter()
+            .flat_map(|part| {
+                // The buffers only point into the fixture arrays above.
+                unsafe { slice::from_raw_parts(part.buf, part.len as usize) }
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(bytes, [2, 12, 13, 3, 14, 15]);
+        batch.count = 3;
+        assert!(unsafe { Segments::build(&batch) }.is_none());
+    }
+
     #[test]
     fn native_ipv4_source_and_split_payloads() {
         let tx = UdpSocket::bind("0.0.0.0:0").unwrap();

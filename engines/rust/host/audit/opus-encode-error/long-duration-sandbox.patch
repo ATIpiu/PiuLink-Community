@@ -1,0 +1,89 @@
+--- a/Test-KnownAudioClient.ps1
++++ b/Test-LongOpus.ps1
+@@ -1,7 +1,7 @@
+ param(
+     [ValidateRange(40000,62000)][int]$Port = 49189,
+     [ValidateRange(500,100000)][int]$StreamBitrateKbps = 6000,
+-    [switch]$InstalledHostBinary,
++    [ValidateSet(20,40,60)][int]$DiagnosticDuration,
+     [ValidatePattern('^[a-z0-9-]+$')][string]$ResultTag = 'audio-route-known-client',
+     [switch]$StagedPackage,
+     [ValidateSet('software','hardware')][string]$VideoDecoder = 'software',
+@@ -53,6 +53,12 @@
+ $install = if ($StagedPackage) { 'C:\PiuLinkQA\Input\RuntimeProof' } else { Join-Path $env:ProgramFiles 'ATIPiu Labs' }
+ $engine = Join-Path $install 'PiuLink Host\engine'
+ $qt = Join-Path $install 'PiuLink Client\moonlight-qt\PiuLink-Stream.exe'
++$installedQt=$qt
++$diagnosticDir=Join-Path $work 'qt-runtime'
++Copy-Item -LiteralPath (Split-Path $qt -Parent) -Destination $diagnosticDir -Recurse
++$qt=Join-Path $diagnosticDir 'PiuLink-Stream.exe'
++Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PiuLink-Stream.exe') -Destination $qt -Force
++$env:PIULINK_QA_OPUS_MS=[string]$DiagnosticDuration
+ $qtProfile = $null
+ if ($PortableQt) {
+     $qtProfile = Join-Path $work 'qt'
+@@ -60,9 +66,9 @@
+     [IO.File]::WriteAllText((Join-Path $qtProfile 'portable.dat'), '')
+ }
+ $native = Join-Path $privateEngine 'piulink-stream-host.exe'
+-$nativeSource = if ($InstalledHostBinary) { Join-Path $engine 'piulink-stream-host.exe' }
++$nativeSource = if ($false) { Join-Path $engine 'piulink-stream-host.exe' }
+     elseif ($HdrNoticeHost) { 'C:\PiuLinkQA\Input\hdr-control\piulink-stream-host.exe' }
+-    else { 'C:\PiuLinkQA\Input\route-restart-proof\piulink-stream-host.exe' }
++    else { 'C:\PiuLinkQA\Input\long-opus-proof\piulink-stream-host.exe' }
+ Copy-Item -LiteralPath $nativeSource -Destination $native
+ $installedCodecs = Join-Path $engine 'codecs'
+ if ($VendorCodecSdk) {
+@@ -571,12 +577,15 @@
+         } 12 'The telemetry pipe did not report positive renderer FPS.'
+     }
+     if ($SoftwareSdlOnly -and !($stream.Lines.ToArray() -match 'Using SDL renderer')) { throw 'The forced fallback did not select the SDL renderer.' }
++$report.DiagnosticOfferMs=$DiagnosticDuration
++$report.OriginalQtHash=(Get-FileHash $installedQt).Hash
++$report.DiagnosticQtHash=(Get-FileHash $qt).Hash
+ $report.AudioNativeHash=(Get-FileHash $native).Hash
+ $report.PackagedOpus=$opusInGuest
+ $report.Stage='StereoTone'
+ $tone = New-Object System.Media.SoundPlayer (Join-Path $PSScriptRoot 'markers.wav')
+ $tone.Load()
+-Start-Sleep -Milliseconds 500
++Start-Sleep -Milliseconds 1500
+ $tone.PlaySync()
+ Start-Sleep -Milliseconds 700
+ $tone.Dispose()
+@@ -587,7 +596,7 @@
+     }
+     $report.Stage = 'Disconnect'
+     Measure-StreamClose $stream $script:window $report.Disconnect
+-    $report.AudioClient=@($stream.Lines.ToArray() | Where-Object { $_ -match 'first audio|audio renderer|disk audio|SDL audio|audio device' } | Select-Object -Last 16)
++    $report.AudioClient=@($stream.Lines.ToArray() | Where-Object { $_ -match 'diagnostic audio duration|first audio|audio renderer|disk audio|SDL audio|audio device' } | Select-Object -Last 16)
+     $stream.Dispose()
+     $stream = $null
+     if ($Reconnect) {
+@@ -626,7 +635,7 @@
+             SdlWindowGoneMs=$null; ClientExitedMs=$null; ClientExitCode=$null; HostIdleMs=$null
+         }
+         Measure-StreamClose $stream $script:window $report.Reconnect.Disconnect
+-        $report.AudioClient=@($stream.Lines.ToArray() | Where-Object { $_ -match 'first audio|audio renderer|disk audio|SDL audio|audio device' } | Select-Object -Last 16)
++        $report.AudioClient=@($stream.Lines.ToArray() | Where-Object { $_ -match 'diagnostic audio duration|first audio|audio renderer|disk audio|SDL audio|audio device' } | Select-Object -Last 16)
+     $stream.Dispose()
+         $stream = $null
+     }
+@@ -651,7 +660,7 @@
+         try { $report.FailedLaunchEvidence = Read-LaunchEvidence $stream } catch { }
+         if ($DiagnoseLaunch -and $report.Stage -in 'StreamPresentation','Reconnect') {
+             try {
+-                $report.AudioClient=@($stream.Lines.ToArray() | Where-Object { $_ -match 'first audio|audio renderer|disk audio|SDL audio|audio device' } | Select-Object -Last 16)
++                $report.AudioClient=@($stream.Lines.ToArray() | Where-Object { $_ -match 'diagnostic audio duration|first audio|audio renderer|disk audio|SDL audio|audio device' } | Select-Object -Last 16)
+     $stream.Dispose()
+                 $stream = $null
+                 if (!$PortableQt) { $report.QtRegistryAfterStream = Read-QtEffectiveRegistry }
+@@ -672,7 +681,7 @@
+     if ($chart) { $chart.Dispose() }
+     $output = if ($DisconnectOnly) { "$ResultTag-$Port.json" } else { 'standalone-first-frame.json' }
+ $report.AudioHost=@($server.Lines.ToArray() | Where-Object { $_ -match '^Audio:|audio worker|audio sender|Opus encode|load opus' } | Select-Object -Last 16)
+-if($stream) { $report.AudioClient=@($stream.Lines.ToArray() | Where-Object { $_ -match 'first audio|audio renderer|disk audio|SDL audio|audio device' } | Select-Object -Last 16) }
++if($stream) { $report.AudioClient=@($stream.Lines.ToArray() | Where-Object { $_ -match 'diagnostic audio duration|first audio|audio renderer|disk audio|SDL audio|audio device' } | Select-Object -Last 16) }
+ if(Test-Path $env:SDL_DISKAUDIOFILE) { Copy-Item $env:SDL_DISKAUDIOFILE (Join-Path $results "$ResultTag-$Port.raw"); $report.DecodedBytes=(Get-Item $env:SDL_DISKAUDIOFILE).Length }
+     if ($pinTimeline.Count) { $report.QtPinTimeline = $pinTimeline.ToArray() }
+     $report | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath (Join-Path $results $output) -Encoding utf8

@@ -15,15 +15,32 @@ internal static class RemoteComputer
 
     private static bool OwnInvite(HostInvite invite)
     {
-        var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            "ATIPiu Labs", "PiuLink Host", "engine", "config", "sunshine_state.json");
+        var engine = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "ATIPiu Labs", "PiuLink Host", "engine");
+        var rustProfile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "PiuLink", "RustHost");
+        return ReadInstalledHostId(engine, rustProfile) == invite.HostId;
+    }
+
+    internal static Guid? ReadInstalledHostId(string engine, string rustProfile)
+    {
+        // Use the same engine preference as the Host. An uninstall can retain either profile.
+        string file;
+        if (File.Exists(Path.Combine(engine, "piulink-stream-host.exe")))
+            file = Path.Combine(rustProfile, "state.json");
+        else if (File.Exists(Path.Combine(engine, "PiuLink.Engine.exe")) || File.Exists(Path.Combine(engine, "sunshine.exe")))
+            file = Path.Combine(engine, "config", "sunshine_state.json");
+        else
+            return null;
         try {
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var state = JsonDocument.Parse(stream);
-            return state.RootElement.TryGetProperty("root", out var root) &&
-                root.TryGetProperty("uniqueid", out var id) && id.TryGetGuid(out var local) && local == invite.HostId;
+            return state.RootElement.ValueKind == JsonValueKind.Object &&
+                state.RootElement.TryGetProperty("root", out var root) && root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("uniqueid", out var id) && id.ValueKind == JsonValueKind.String &&
+                id.TryGetGuid(out var local) ? local : null;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
 
     private static bool OwnAddress(IPAddress ip)

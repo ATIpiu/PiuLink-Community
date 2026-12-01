@@ -87,25 +87,56 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     integrate_presentation(project, core)
     from decoder import integrate as integrate_decoder
     integrate_decoder(project, core)
+    from decoder_recovery import integrate as integrate_decoder_recovery
+    integrate_decoder_recovery(project, core)
     from enet import integrate as integrate_enet
     integrate_enet(native)
     from client_pair import integrate as integrate_pair
     integrate_pair(project, core)
     from media import integrate as integrate_media
     integrate_media(native)
+    from video_lifecycle import integrate as integrate_video_lifecycle
+    integrate_video_lifecycle(native)
+    from audio_lifecycle import integrate as integrate_audio_lifecycle
+    integrate_audio_lifecycle(native)
+    from audio_decode import integrate as integrate_audio_decode
+    integrate_audio_decode(native)
+    from video_reconstruct import integrate as integrate_video_reconstruct
+    integrate_video_reconstruct(native)
+    from video_transition import integrate as integrate_video_transition
+    integrate_video_transition(native)
+    from video_rfi import integrate as integrate_video_rfi
+    integrate_video_rfi(native)
+    from video_recovery import integrate as integrate_video_recovery
+    integrate_video_recovery(native)
+    from video_header_state import integrate as integrate_video_header_state
+    integrate_video_header_state(native)
+    from video_packet_sequence import integrate as integrate_video_packet_sequence
+    integrate_video_packet_sequence(native)
+    from video_packet_stats import integrate as integrate_video_packet_stats
+    integrate_video_packet_stats(native)
+    from video_final_gate import integrate as integrate_video_final_gate
+    integrate_video_final_gate(native)
+    from video_reassembly import integrate as integrate_video_reassembly
+    integrate_video_reassembly(native)
+    from auto_bitrate import integrate as integrate_auto_bitrate
+    integrate_auto_bitrate(project, core)
     from feedback import integrate as integrate_feedback
     integrate_feedback(native)
+    from async_feedback import integrate as integrate_async_feedback
+    integrate_async_feedback(native)
+    from control_route import integrate as integrate_control_route
+    integrate_control_route(native)
+    from control_poll import integrate as integrate_control_poll
+    integrate_control_poll(native)
+    from control_stop import integrate as integrate_control_stop
+    integrate_control_stop(native)
     makefile = core / "Android.mk"
     source = native / "InputStream.c"
-    text = source.read_text()
-    start = text.index("    // For proper behavior", text.index("int LiSendKeyboardEvent2"))
-    end = text.index("    err = LbqOfferQueueItem", start)
-    source.write_text('#include "piulink_fec.h"\n' + text[:start] + """    _Static_assert(sizeof(NV_KEYBOARD_PACKET) == 14, "Unexpected keyboard wire layout");
-    pl_write_key((uint8_t*)&holder->packet.keyboard, keyCode, keyAction, modifiers, flags, IS_SUNSHINE());
-
-""" + text[end:])
     import sys
     sys.path.insert(0, str(wire))
+    from input_adapter import client_inputs, client_keyboard
+    source.write_text(client_keyboard(source.read_text()))
     from record_adapter import client as integrate_rtsp_record
     integrate_rtsp_record(native, wire)
     from media_crypto_adapter import client as integrate_media_crypto
@@ -113,7 +144,6 @@ int parseRtspMessage(PRTSP_MESSAGE msg, char *data, int len) {
     from hardening import android as harden_android
     harden_android(project, native)
     from pointer_adapter import client
-    from input_adapter import client_inputs
     source.write_text(client_inputs(client(source.read_text())))
     code = makefile.read_text()
     lines = code.splitlines(keepends=True)

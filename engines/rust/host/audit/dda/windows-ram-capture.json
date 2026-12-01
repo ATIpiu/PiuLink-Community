@@ -1,0 +1,123 @@
+{
+  "environment": "Windows Sandbox, one virtual display, temporary Host and portable Qt profiles",
+  "markerMethod": "Color readback inside the receiver window, outside the source chart bounds",
+  "cases": [
+    {
+      "receipt": "capture-ram-ddx-57349.json",
+      "build": "before bounded reopen",
+      "requestedCapture": "ddx",
+      "status": "Failed",
+      "guestDisplays": 1,
+      "sourceMarkerMatches": 1122,
+      "receiverMarkerMatches": 0,
+      "failure": "DXGI_ERROR_ACCESS_LOST (0x887A0026)",
+      "captureOpenLogCount": 1
+    },
+    {
+      "receipt": "capture-ram-wgc-57399.json",
+      "build": "before bounded reopen",
+      "requestedCapture": "wgc",
+      "status": "Passed",
+      "guestDisplays": 1,
+      "sourceMarkerMatches": 1122,
+      "receiverMarkerMatches": 317,
+      "workerSha256": "A7616A33CE6E802F16DA35B3DDCAA8A0CA5F95EC1326CAB66E41154F9F168B4F",
+      "reopenedMode": "wgc",
+      "msToInitialMarker": 4525,
+      "msFromWorkerStopToReplacementMarker": 560,
+      "replacementMarkerMatches": 317,
+      "reconnectedMarkerMatches": 256,
+      "msToReconnectedMarker": 3718,
+      "closeMs": [
+        {
+          "SdlWindowGoneMs": 66.6,
+          "ClientExitedMs": 576.9,
+          "HostIdleMs": 409.4
+        },
+        {
+          "SdlWindowGoneMs": 96.7,
+          "ClientExitedMs": 549.3,
+          "HostIdleMs": 377.5
+        }
+      ]
+    },
+    {
+      "receipt": "capture-ram-ddx-57449.json",
+      "build": "with bounded reopen",
+      "requestedCapture": "ddx",
+      "status": "Failed",
+      "guestDisplays": 1,
+      "sourceMarkerMatches": 1122,
+      "receiverMarkerMatches": 0,
+      "failure": "DXGI_ERROR_ACCESS_LOST (0x887A0026)",
+      "captureOpenLogCount": 2
+    },
+    {
+      "receipt": "capture-ram-wgc-57499.json",
+      "build": "with bounded reopen",
+      "requestedCapture": "wgc",
+      "status": "Passed",
+      "guestDisplays": 1,
+      "sourceMarkerMatches": 1122,
+      "receiverMarkerMatches": 317,
+      "workerSha256": "8E4CB2A21B4531DEA0D25586397D8A498F27BA71902EFE87326560DD15BDB090",
+      "reopenedMode": "wgc",
+      "msToInitialMarker": 3933,
+      "msFromWorkerStopToReplacementMarker": 519,
+      "replacementMarkerMatches": 305,
+      "reconnectedMarkerMatches": 256,
+      "msToReconnectedMarker": 3720,
+      "closeMs": [
+        {
+          "SdlWindowGoneMs": 103.2,
+          "ClientExitedMs": 522.8,
+          "HostIdleMs": 350.3
+        },
+        {
+          "SdlWindowGoneMs": 95.9,
+          "ClientExitedMs": 507.2,
+          "HostIdleMs": 346.1
+        }
+      ]
+    }
+  ],
+  "automaticCapture": {
+    "receipt": "capture-default-57549.json",
+    "settingsOmitted": [
+      "capture",
+      "encoder",
+      "output_name"
+    ],
+    "status": "Passed",
+    "workerSha256": "8E4CB2A21B4531DEA0D25586397D8A498F27BA71902EFE87326560DD15BDB090",
+    "firstAndReconnectMethods": [
+      [
+        "wgc"
+      ],
+      [
+        "wgc"
+      ]
+    ],
+    "viewerPixelMatches": [
+      321,
+      321,
+      305
+    ],
+    "msToFirstAndReconnectedMarker": [
+      3837,
+      3726
+    ],
+    "closeMs": [
+      {
+        "SdlWindowGoneMs": 76.1,
+        "ClientExitedMs": 582.5,
+        "HostIdleMs": 449.6
+      },
+      {
+        "SdlWindowGoneMs": 128.3,
+        "ClientExitedMs": 705.9,
+        "HostIdleMs": 547.9
+      }
+    ]
+  }
+}

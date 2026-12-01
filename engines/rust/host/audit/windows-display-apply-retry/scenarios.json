@@ -1,0 +1,21 @@
+[
+  {"name":"immediate-success","first":"ok","replacement":"","action":"none","trace":["A:ok"]},
+  {"name":"device-preparation-failed","first":"device","replacement":"","action":"none","trace":["A:device"]},
+  {"name":"primary-preparation-failed","first":"primary","replacement":"","action":"none","trace":["A:primary"]},
+  {"name":"mode-preparation-failed","first":"mode","replacement":"","action":"none","trace":["A:mode"]},
+  {"name":"hdr-preparation-failed","first":"hdr","replacement":"","action":"none","trace":["A:hdr"]},
+  {"name":"persistence-save-failed","first":"persist","replacement":"","action":"none","trace":["A:persist"]},
+  {"name":"initial-exception","first":"exception","replacement":"","action":"none","trace":["A:exception"]},
+  {"name":"access-recovery","first":"wait,wait,ok","replacement":"","action":"none","trace":["A:wait","A:wait","A:ok"],"delays":[5000,5000]},
+  {"name":"retry-terminal-error","first":"wait,hdr","replacement":"","action":"none","trace":["A:wait","A:hdr"],"delays":[5000]},
+  {"name":"retry-exception","first":"wait,exception","replacement":"","action":"none","trace":["A:wait","A:exception"],"delays":[5000]},
+  {"name":"disconnect-cancels-pending","first":"wait,ok","replacement":"","action":"disconnect","trace":["A:wait","disconnect","restore"],"delays":[250,0]},
+  {"name":"delayed-revert-replaces-apply","first":"wait,ok","replacement":"","action":"disconnect-delayed","trace":["A:wait","disconnect","restore"],"delays":[250,400]},
+  {"name":"successful-replacement-cancels-pending","first":"wait,ok","replacement":"ok","action":"replace","trace":["A:wait","replace","B:ok"],"delays":[250,0]},
+  {"name":"unavailable-replacement-gets-new-deadline","first":"wait,ok","replacement":"wait,ok","action":"replace","trace":["A:wait","replace","B:wait","B:ok"],"delays":[250,0,5000]},
+  {"name":"terminal-replacement-cancels-older-apply","first":"wait,ok","replacement":"mode","action":"replace","trace":["A:wait","replace","B:mode"],"delays":[250,0]},
+  {"name":"shutdown-replaces-apply-with-revert","first":"wait,ok","replacement":"","action":"shutdown","trace":["A:wait","shutdown","restore"],"delays":[250,0]},
+  {"name":"additional-viewer-before-capture-bind","first":"wait,ok","replacement":"","action":"share","trace":["A:wait","share","A:ok"],"delays":[250,4750]},
+  {"name":"last-viewer-with-retained-app","first":"wait,ok","replacement":"","action":"retained","trace":["A:wait","retained","A:ok"],"delays":[250,4750]},
+  {"name":"capture-binds-before-retry","first":"wait,ok","replacement":"","action":"bind","trace":["A:wait","bind","A:ok"],"delays":[250,4750]}
+]

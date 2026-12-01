@@ -9,5 +9,9 @@ publish = false
 path = "lib.rs"
 crate-type = ["staticlib"]
 
+[target.'cfg(windows)'.dependencies]
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
+cbc = "0.1.2"
+
 [profile.release]
 panic = "abort"

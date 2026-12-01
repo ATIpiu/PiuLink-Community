@@ -1,0 +1,9 @@
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -924,3 +924,4 @@ bool Session::validateLaunch(SDL_Window* testWindow)
+     if (m_Preferences->absoluteMouseMode && !m_App.isAppCollectorGame) {
+-        emitLaunchWarning(tr("Your selection to enable remote desktop mouse mode may cause problems in games."));
++        // This advisory doesn't change the selected input mode.
++        emit displayLaunchWarning(tr("Your selection to enable remote desktop mouse mode may cause problems in games."));
+     }

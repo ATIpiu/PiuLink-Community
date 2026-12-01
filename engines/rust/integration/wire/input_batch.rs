@@ -51,7 +51,7 @@ fn contact(dest: &[u8], src: &[u8], controller: bool) -> Batch {
     }
 }
 
-fn batch(dest: &mut [u8], src: &[u8]) -> Batch {
+pub fn batch(dest: &mut [u8], src: &[u8]) -> Batch {
     if src.len() != dest.len() || src.len() < 8 || dest[..8] != src[..8] {
         return Stop;
     }

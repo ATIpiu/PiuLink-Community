@@ -4,14 +4,36 @@ using PiuLink.Client.Core.Storage;
 using PiuLink.Client.Core.Streaming;
 using System.IO.Pipes;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
-if (args.FirstOrDefault() == "stream" && Environment.GetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD") is { } resultPath &&
+if (args.FirstOrDefault() == "stream" && Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER") is { } helperMode &&
     Environment.GetEnvironmentVariable("PIULINK_ENGINE_PIPE") is { } pipeName)
 {
-    await File.WriteAllTextAsync(resultPath, Environment.GetEnvironmentVariable("PIULINK_CODEC_POLICY") ?? "");
+    if (Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_PID_PATH") is { } pidPath)
+        await File.WriteAllTextAsync(pidPath, Environment.ProcessId.ToString());
+    if (helperMode == "early-exit") return 17;
+    if (helperMode == "late-exit")
+    {
+        await Task.Delay(650);
+        return 17;
+    }
+    if (helperMode == "missing-pipe") await Task.Delay(Timeout.InfiniteTimeSpan);
+    if (Environment.GetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD") is { } resultPath)
+        await File.WriteAllTextAsync(resultPath, Environment.GetEnvironmentVariable("PIULINK_CODEC_POLICY") ?? "");
+    if (Environment.GetEnvironmentVariable("PIULINK_TEST_AUTO_RATE_RECORD") is { } autoRatePath)
+        await File.WriteAllTextAsync(autoRatePath,
+            Environment.GetEnvironmentVariable("PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS") ?? "<missing>");
     using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
     await pipe.ConnectAsync(5000);
     await pipe.ReadAsync(new byte[1]);
+    return 0;
+}
+
+if (args is ["--game-stream-shutdown"])
+{
+    await CompanionTests.VerifyGameStreamShutdown();
+    Console.WriteLine("PASS Direct GameStream cancel keeps the paired HTTPS route and confirms idle.");
     return 0;
 }
 
@@ -20,9 +42,13 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Windows device identity produces verifiable signatures without exporting its key", DeviceKeyTests.Run),
     ("Matches Host companion contract and preserves desktop preferences", CompanionTests.Run),
     ("Times out on incomplete serverinfo without treating caller cancellation as timeout", CompanionTests.IncompleteServerInfo),
+    ("Clipboard keeps newer copies and does not echo remotely applied text", StreamClipboardTests.Run),
     ("LAN discovery retains a valid Host alongside a malformed response", CompanionTests.DiscoverMixedResponses),
     ("Verifies HTTP XML status, quit, fast 409 failure, bounded discovery, and identity disposal", CompanionTests.VerifyBugfixContracts),
+    ("Direct GameStream cancel keeps the paired HTTPS route and confirms idle", CompanionTests.VerifyGameStreamShutdown),
     ("Qt child receives the selected codec policy", TestQtCodecEnvironment),
+    ("Loss hold setting remains opt-in across saved profiles and reaches Qt", TestHoldQualityOnLossSetting),
+    ("Qt startup races pipe readiness, child exit, and cancellation", TestQtStartupRace),
     ("Parses DNS host with default port", ParseDnsHost),
     ("Parses host with explicit port", ParseHostPort),
     ("Parses bracketed IPv6", ParseIpv6),
@@ -44,7 +70,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ,("Serializes validated PiuLink engine commands", PiuLinkEngineCommands)
     ,("Parses complete PiuLink engine telemetry", PiuLinkEngineTelemetry)
     ,("Exchanges commands and telemetry over the engine pipe", PiuLinkEnginePipe)
-    ,("Startup bitrate stays fixed while telemetry is collected", AutoBitrateControl)
+    ,("Video throughput history uses a 60-second diagnostic window", ThroughputHistory)
     ,("Auto codec policy separates efficiency and latency routes", AutoCodecSelection)
     ,("Parses Host Wake-on-LAN and PiuLink capabilities", ParseHostCapabilities)
     ,("Builds a valid Wake-on-LAN magic packet", WakeOnLanPacket)
@@ -91,24 +117,19 @@ static Task ReconnectPolicy()
     return Task.CompletedTask;
 }
 
-static Task AutoBitrateControl()
+static Task ThroughputHistory()
 {
-    Equal(30000, AutoBitrateController.RecommendedStartupKbps(
-        HostEndpoint.Parse("192.168.1.20"), "1920x1080", 60));
-    Equal(25000, AutoBitrateController.RecommendedStartupKbps(
-        HostEndpoint.Parse("100.100.20.30"), "3840x2160", 60));
-    Equal(15000, AutoBitrateController.RecommendedStartupKbps(
-        HostEndpoint.Parse("203.0.113.10"), "3840x2160", 60));
-    var automatic = new AutoBitrateController(30000);
+    var throughput = new VideoThroughputHistory();
     var healthy = Telemetry(loss: 0, jitter: 0, rtt: 15, variance: 2) with { ReceivedMbps = 19 };
-    automatic.Observe(healthy, 0);
-    automatic.Observe(healthy, 1000);
-    automatic.Observe(healthy, 2000);
-    Equal(30000, automatic.TargetKbps);
-    Equal(19000, automatic.HistoricalThroughputKbps);
-    var congested = Telemetry(loss: 3, jitter: 1, rtt: 30, variance: 2);
-    for (var i = 3; i < 20; i++) automatic.Observe(congested, i * 1000L);
-    Equal(30000, automatic.TargetKbps);
+    throughput.Observe(healthy, 0);
+    throughput.Observe(healthy with { ReceivedMbps = 600 }, 1000);
+    throughput.Observe(healthy, 2000);
+    Equal(19000, throughput.HistoricalThroughputKbps);
+    throughput.Observe(healthy with { ReceivedMbps = 0 }, 62000);
+    Equal(0, throughput.HistoricalThroughputKbps);
+    Equal("balanced", StreamProfile.Default.AutoBitratePreference);
+    (StreamProfile.Default with { AutoBitratePreference = "stable" }).Validate();
+    Throws<ArgumentException>(() => (StreamProfile.Default with { AutoBitratePreference = "invalid" }).Validate());
     return Task.CompletedTask;
 }
 
@@ -116,7 +137,9 @@ static async Task TestQtCodecEnvironment()
 {
     var result = Path.Combine(Path.GetTempPath(), "piulink-codec-" + Guid.NewGuid().ToString("N"));
     var previous = Environment.GetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD");
+    var previousMode = Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER");
     Environment.SetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD", result);
+    Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", "pipe-ready");
     try
     {
         var engine = new MoonlightQtCommandService(Path.Combine(AppContext.BaseDirectory,
@@ -132,7 +155,99 @@ static async Task TestQtCodecEnvironment()
     finally
     {
         Environment.SetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD", previous);
+        Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", previousMode);
         File.Delete(result);
+    }
+}
+
+static async Task TestHoldQualityOnLossSetting()
+{
+    var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+    var oldProfile = JsonSerializer.SerializeToNode(StreamProfile.Default, options)!.AsObject();
+    oldProfile.Remove("holdQualityOnLoss");
+    var restoredOld = oldProfile.Deserialize<StreamProfile>(options)!;
+    Equal(false, restoredOld.HoldQualityOnLoss);
+    var saved = StreamProfile.Default with { HoldQualityOnLoss = true };
+    var roundTrip = JsonSerializer.Deserialize<StreamProfile>(JsonSerializer.Serialize(saved, options), options)!;
+    Equal(true, roundTrip.HoldQualityOnLoss);
+
+    var result = Path.Combine(Path.GetTempPath(), "piulink-hold-quality-" + Guid.NewGuid().ToString("N"));
+    var previous = Environment.GetEnvironmentVariable("PIULINK_TEST_AUTO_RATE_RECORD");
+    var previousMode = Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER");
+    Environment.SetEnvironmentVariable("PIULINK_TEST_AUTO_RATE_RECORD", result);
+    Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", "pipe-ready");
+    try
+    {
+        var engine = new MoonlightQtCommandService(Path.Combine(AppContext.BaseDirectory,
+            "PiuLink.Client.Core.Tests" + (OperatingSystem.IsWindows() ? ".exe" : "")));
+        foreach (var (profile, expected) in new[] { (saved, "1"), (saved with { HoldQualityOnLoss = false }, "0") })
+        {
+            await using var child = await engine.LaunchStreamAsync(HostEndpoint.Parse("192.168.1.10"), "Desktop", profile);
+            Equal(expected, await File.ReadAllTextAsync(result));
+        }
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("PIULINK_TEST_AUTO_RATE_RECORD", previous);
+        Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", previousMode);
+        if (File.Exists(result)) File.Delete(result);
+    }
+}
+
+static async Task TestQtStartupRace()
+{
+    var engine = new MoonlightQtCommandService(Path.Combine(AppContext.BaseDirectory,
+        "PiuLink.Client.Core.Tests" + (OperatingSystem.IsWindows() ? ".exe" : "")));
+    var endpoint = HostEndpoint.Parse("192.168.1.10");
+    var profile = StreamProfile.Default with { Resolution = "1920x1080" };
+    var previousMode = Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER");
+    var previousPidPath = Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_PID_PATH");
+    var pidPath = Path.Combine(Path.GetTempPath(), "piulink-stream-child-" + Guid.NewGuid().ToString("N"));
+    Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_PID_PATH", pidPath);
+    try
+    {
+        Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", "pipe-ready");
+        var readyTimer = System.Diagnostics.Stopwatch.StartNew();
+        await using (var ready = await engine.LaunchStreamAsync(endpoint, "Desktop", profile))
+        {
+            True(ready.Channel.IsConnected);
+        }
+        Console.WriteLine($"  Qt pipe-ready startup: {readyTimer.Elapsed.TotalMilliseconds:0} ms");
+
+        Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", "early-exit");
+        var exitTimer = System.Diagnostics.Stopwatch.StartNew();
+        var exit = await ThrowsAsync<IOException>(() => engine.LaunchStreamAsync(endpoint, "Desktop", profile));
+        True(exit.Message.Contains("(17)", StringComparison.Ordinal));
+        Console.WriteLine($"  Qt immediate-exit detection: {exitTimer.Elapsed.TotalMilliseconds:0} ms");
+
+        Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", "late-exit");
+        var delayedExitTimer = System.Diagnostics.Stopwatch.StartNew();
+        var delayedExit = await ThrowsAsync<IOException>(() => engine.LaunchStreamAsync(endpoint, "Desktop", profile));
+        True(delayedExit.Message.Contains("(17)", StringComparison.Ordinal));
+        True(delayedExitTimer.Elapsed < TimeSpan.FromSeconds(3));
+        Console.WriteLine($"  Qt 650 ms post-start exit detection: {delayedExitTimer.Elapsed.TotalMilliseconds:0} ms");
+
+        Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", "missing-pipe");
+        using var cancellation = new CancellationTokenSource();
+        var cancelTimer = System.Diagnostics.Stopwatch.StartNew();
+        var missingPipe = engine.LaunchStreamAsync(endpoint, "Desktop", profile, cancellation.Token);
+        await WaitUntilAsync(() => File.Exists(pidPath), TimeSpan.FromSeconds(3));
+        cancellation.Cancel();
+        await ThrowsAsync<OperationCanceledException>(() => missingPipe);
+        True(cancelTimer.Elapsed < TimeSpan.FromSeconds(2));
+        True(File.Exists(pidPath));
+        var childId = int.Parse(await File.ReadAllTextAsync(pidPath));
+        await WaitUntilAsync(() =>
+        {
+            try { using var child = System.Diagnostics.Process.GetProcessById(childId); return child.HasExited; }
+            catch (ArgumentException) { return true; }
+        }, TimeSpan.FromSeconds(2));
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", previousMode);
+        Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_PID_PATH", previousPidPath);
+        File.Delete(pidPath);
     }
 }
 
@@ -425,6 +540,12 @@ static Task PiuLinkEngineTelemetry()
     True(telemetry.ContentAdaptiveConfirmed);
     Equal("static-reduced", telemetry.ContentAdaptiveState);
     True(Math.Abs(telemetry.ReceivedMbps - 23.8) < 0.001);
+    Equal<int?>(null, telemetry.HistoricalReceivedKbps);
+    var withHistory = json.Replace("\"receivedMbps\":23.8", "\"receivedMbps\":23.8,\"historicalReceivedKbps\":18000",
+        StringComparison.Ordinal);
+    Equal<int?>(18000, PiuLinkEngineProtocol.ParseTelemetry(withHistory).HistoricalReceivedKbps);
+    Throws<InvalidDataException>(() => PiuLinkEngineProtocol.ParseTelemetry(
+        withHistory.Replace("\"historicalReceivedKbps\":18000", "\"historicalReceivedKbps\":-1", StringComparison.Ordinal)));
     Throws<InvalidDataException>(() => PiuLinkEngineProtocol.ParseTelemetry(
         json.Replace("\"protocolVersion\":1", "\"protocolVersion\":2", StringComparison.Ordinal)));
     return Task.CompletedTask;
@@ -492,4 +613,28 @@ static void Throws<TException>(Action action) where TException : Exception
     }
 
     throw new InvalidOperationException($"Expected {typeof(TException).Name}.");
+}
+
+static async Task<TException> ThrowsAsync<TException>(Func<Task> action) where TException : Exception
+{
+    try
+    {
+        await action();
+    }
+    catch (TException exception)
+    {
+        return exception;
+    }
+
+    throw new InvalidOperationException($"Expected {typeof(TException).Name}.");
+}
+
+static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+{
+    var timer = System.Diagnostics.Stopwatch.StartNew();
+    while (!condition())
+    {
+        if (timer.Elapsed >= timeout) throw new TimeoutException("Condition did not become true before the test deadline.");
+        await Task.Delay(10);
+    }
 }

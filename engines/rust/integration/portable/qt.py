@@ -20,6 +20,19 @@ def prepare(platform, source, build):
         if revision != pin:
             raise ValueError(f"{directory}: expected {pin}, found {revision}")
     stage = build / "piulink-core"
+    stage.mkdir(parents=True, exist_ok=True)
+    if platform == "windows":
+        shutil.copyfile(HERE / "piulink_client_audio.h", stage / "piulink_client_audio.h")
+        shutil.copyfile(HERE / "piulink_client_host.h", stage / "piulink_client_host.h")
+        shutil.copyfile(HERE / "piulink_client_auto_bitrate.h", stage / "piulink_client_auto_bitrate.h")
+        shutil.copyfile(HERE / "piulink_client_video_loss.h", stage / "piulink_client_video_loss.h")
+        shutil.copyfile(HERE / "piulink_client_pacer.h", stage / "piulink_client_pacer.h")
+        shutil.copyfile(HERE / "piulink_client_decoder.h", stage / "piulink_client_decoder.h")
+        shutil.copyfile(HERE / "piulink_client_video_reconstruct.h", stage / "piulink_client_video_reconstruct.h")
+        shutil.copyfile(HERE / "piulink_client_video_transition.h", stage / "piulink_client_video_transition.h")
+        shutil.copyfile(HERE / "piulink_client_render_color.h", stage / "piulink_client_render_color.h")
+        shutil.copyfile(HERE / "piulink_client_soundio.h", stage / "piulink_client_soundio.h")
+        shutil.copyfile(HERE / "piulink_client_termination.h", stage / "piulink_client_termination.h")
     src = stage / "src"
     shutil.copytree(common / "src", src, dirs_exist_ok=True)
     integrate(src, platform)

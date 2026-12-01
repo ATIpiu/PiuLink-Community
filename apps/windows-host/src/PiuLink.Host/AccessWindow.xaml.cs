@@ -104,7 +104,7 @@ public partial class MainWindow
     }
     internal async Task AllowNewDeviceAsync(string pin, string name)
     {
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead() ?? throw new InvalidOperationException();
+        var credential = ReadSunshineCredential() ?? throw new InvalidOperationException();
         await _sunshineApi.SubmitPinAsync(pin, name, credential.Username, credential.Secret);
     }
 }

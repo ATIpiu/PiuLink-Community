@@ -1,45 +1,25 @@
 #include "piulink_fec.h"
 #include "Limelight-internal.h"
+#include "piulink_android_input_state.h"
 
 static SOCKET inputSock = INVALID_SOCKET;
 static unsigned char currentAesIv[16];
 static bool initialized;
 static bool encryptedControlStream;
 static bool needsBatchedScroll;
-static int batchedScrollDelta;
 static PPLT_CRYPTO_CONTEXT cryptoContext;
 
 static LINKED_BLOCKING_QUEUE packetQueue;
 static LINKED_BLOCKING_QUEUE packetHolderFreeList;
 static PLT_THREAD inputSendThread;
 
-static float absCurrentPosX;
-static float absCurrentPosY;
-
 // Limited by number of bits in activeGamepadMask
 #define MAX_GAMEPADS 16
-
-// Accelerometer and gyro
-#define MAX_MOTION_EVENTS 2
 
 static uint8_t currentPenButtonState;
 
 static PLT_MUTEX batchedInputMutex;
-static struct {
-    float x, y, z;
-    bool dirty; // Update ready to send (queued packet holder in packetQueue)
-} currentGamepadSensorState[MAX_GAMEPADS][MAX_MOTION_EVENTS];
-static struct {
-    int deltaX, deltaY;
-    bool dirty; // Update ready to send (queued packet holder in packetQueue)
-} currentRelativeMouseState;
-static struct {
-    int x, y;
-    int width, height;
-    bool dirty; // Update ready to send (queued packet holder in packetQueue)
-} currentAbsoluteMouseState;
-
-#define CLAMP(val, min, max) (((val) < (min)) ? (min) : (((val) > (max)) ? (max) : (val)))
+static PlAndroidInputState inputState;
 
 #define MAX_INPUT_PACKET_SIZE 128
 #define INPUT_STREAM_TIMEOUT_SEC 10
@@ -51,14 +31,6 @@ static struct {
 
 // Matches Win32 WHEEL_DELTA definition
 #define LI_WHEEL_DELTA 120
-
-// If we try to send more than one gamepad or mouse motion event
-// per millisecond, we'll wait a little bit to try to batch with
-// the next one. This batching wait paradoxically _decreases_
-// effective input latency by avoiding packet queuing in ENet.
-#define CONTROLLER_BATCHING_INTERVAL_MS 1
-#define MOUSE_BATCHING_INTERVAL_MS 1
-#define PEN_BATCHING_INTERVAL_MS 1
 
 // Don't batch up/down/cancel events
 #define TOUCH_EVENT_IS_BATCHABLE(x) ((x) == LI_TOUCH_EVENT_HOVER || (x) == LI_TOUCH_EVENT_MOVE)
@@ -93,6 +65,8 @@ typedef struct _PACKET_HOLDER {
     } packet;
 } PACKET_HOLDER, *PPACKET_HOLDER;
 
+#include "piulink_android_input_worker.h"
+
 // Initializes the input stream
 int initializeInputStream(void) {
     memcpy(currentAesIv, StreamConfig.remoteInputAesIv, sizeof(currentAesIv));
@@ -112,16 +86,10 @@ int initializeInputStream(void) {
     //
     // Sunshine also uses SendInput() so it's not affected either.
     needsBatchedScroll = APP_VERSION_AT_LEAST(7, 1, 409) && !IS_SUNSHINE();
-    batchedScrollDelta = 0;
 
     currentPenButtonState = 0;
 
-    // Start with the virtual mouse centered
-    absCurrentPosX = absCurrentPosY = 0.5f;
-
-    memset(currentGamepadSensorState, 0, sizeof(currentGamepadSensorState));
-    memset(&currentRelativeMouseState, 0, sizeof(currentRelativeMouseState));
-    memset(&currentAbsoluteMouseState, 0, sizeof(currentAbsoluteMouseState));
+    pl_android_input_state_reset(&inputState);
     PltCreateMutex(&batchedInputMutex);
 
     return 0;
@@ -320,303 +288,95 @@ static void floatToNetfloat(float in, netfloat out) {
     }
 }
 
-// Input thread proc
-static void inputSendThreadProc(void* context) {
-    SOCK_RET err;
+static bool inputWorkerInterrupted(void) {
+    return PltIsThreadInterrupted(&inputSendThread);
+}
+
+static void inputWorkerSleep(uint32_t millis) {
+    PltSleepMs((int)millis);
+}
+
+static bool inputWorkerQueued(void) {
+    return LbqGetItemCount(&packetQueue) > 0;
+}
+
+static PPACKET_HOLDER inputWorkerWait(void) {
     PPACKET_HOLDER holder;
-    uint32_t multiControllerMagicLE;
-    uint32_t relMouseMagicLE;
+    return LbqWaitForQueueElement(&packetQueue, (void**)&holder) == LBQ_SUCCESS ? holder : NULL;
+}
 
-    if (AppVersionQuad[0] >= 5) {
-        multiControllerMagicLE = LE32(MULTI_CONTROLLER_MAGIC_GEN5);
-        relMouseMagicLE = LE32(MOUSE_MOVE_REL_MAGIC_GEN5);
-    }
-    else {
-        multiControllerMagicLE = LE32(MULTI_CONTROLLER_MAGIC);
-        relMouseMagicLE = LE32(MOUSE_MOVE_REL_MAGIC);
-    }
+static PPACKET_HOLDER inputWorkerPeek(void) {
+    PPACKET_HOLDER holder;
+    return LbqPeekQueueElement(&packetQueue, (void**)&holder) == LBQ_SUCCESS ? holder : NULL;
+}
 
-    uint64_t lastControllerPacketTime[MAX_GAMEPADS] = { 0 };
-    uint64_t lastMousePacketTime = 0;
-    uint64_t lastPenPacketTime = 0;
+static PPACKET_HOLDER inputWorkerPoll(void) {
+    PPACKET_HOLDER holder;
+    return LbqPollQueueElement(&packetQueue, (void**)&holder) == LBQ_SUCCESS ? holder : NULL;
+}
 
-    while (!PltIsThreadInterrupted(&inputSendThread)) {
-        err = LbqWaitForQueueElement(&packetQueue, (void**)&holder);
-        if (err != LBQ_SUCCESS) {
-            return;
-        }
+static uint8_t* inputWorkerPacket(PPACKET_HOLDER holder, size_t* length) {
+    *length = PACKET_SIZE(holder);
+    return (uint8_t*)&holder->packet;
+}
 
-        // If it's a multi-controller packet we can do batching
-        if (holder->packet.header.magic == multiControllerMagicLE) {
-            PPACKET_HOLDER controllerBatchHolder;
-            PNV_MULTI_CONTROLLER_PACKET origPkt;
-            short controllerNumber = LE16(holder->packet.multiController.controllerNumber);
-            uint64_t now = PltGetMillis();
+static bool inputWorkerRelative(PPACKET_HOLDER holder, bool* more) {
+    PltLockMutex(&batchedInputMutex);
+    bool hasMotion = pl_android_input_take_relative(&inputState, (uint8_t*)&holder->packet.mouseMoveRel,
+            AppVersionQuad[0] >= 5, more);
+    PltUnlockMutex(&batchedInputMutex);
+    return hasMotion;
+}
 
-            LC_ASSERT(controllerNumber < MAX_GAMEPADS);
+static void inputWorkerAbsolute(PPACKET_HOLDER holder) {
+    PltLockMutex(&batchedInputMutex);
+    pl_android_input_take_position(&inputState, (uint8_t*)&holder->packet.mouseMoveAbs);
+    PltUnlockMutex(&batchedInputMutex);
+}
 
-            // Delay for batching if required
-            if (now < lastControllerPacketTime[controllerNumber] + CONTROLLER_BATCHING_INTERVAL_MS) {
-                flushInputOnControlStream();
-                PltSleepMs((int)(lastControllerPacketTime[controllerNumber] + CONTROLLER_BATCHING_INTERVAL_MS - now));
-                now = PltGetMillis();
-            }
+static void inputWorkerMotion(uint8_t controller, uint8_t motion, float* axes) {
+    PltLockMutex(&batchedInputMutex);
+    pl_android_input_take_sensor(&inputState, controller, motion, axes);
+    PltUnlockMutex(&batchedInputMutex);
+}
 
-            origPkt = &holder->packet.multiController;
-            for (;;) {
-                PNV_MULTI_CONTROLLER_PACKET newPkt;
+static void inputWorkerReliable(PPACKET_HOLDER holder, bool reliable) {
+    holder->enetPacketFlags = reliable ? ENET_PACKET_FLAG_RELIABLE : 0;
+}
 
-                // Peek at the next packet
-                if (LbqPeekQueueElement(&packetQueue, (void**)&controllerBatchHolder) != LBQ_SUCCESS) {
-                    break;
-                }
+static bool inputWorkerText(PPACKET_HOLDER holder, const uint8_t* bytes, size_t length, bool more) {
+    PACKET_HOLDER splitPacket = *holder;
+    splitPacket.packet.unicode.header.size = BE32((uint32_t)(sizeof(uint32_t) + length));
+    memcpy(splitPacket.packet.unicode.text, bytes, length);
+    return sendInputPacket(&splitPacket, more);
+}
 
-                // If it's not a controller packet, we're done
-                if (controllerBatchHolder->packet.header.magic != multiControllerMagicLE) {
-                    break;
-                }
+static void inputWorkerInvalidText(uint8_t first) {
+    Limelog("Invalid unicode code point starting byte: %02x\n", first);
+}
 
-                // Check if it's able to be batched
-                // NB: GFE does some discarding of gamepad packets received very soon after another.
-                // Thus, this batching is needed for correctness in some cases, as GFE will inexplicably
-                // drop *newer* packets in that scenario. The brokenness can be tested with consecutive
-                // calls to LiSendMultiControllerEvent() with different values for analog sticks (max -> zero).
-                newPkt = &controllerBatchHolder->packet.multiController;
-                NV_MULTI_CONTROLLER_PACKET merged = *origPkt;
-                if (pl_batch_input((uint8_t*)&merged, sizeof(merged), (const uint8_t*)newPkt, sizeof(*newPkt)) != PL_BATCH_MERGED) {
-                    // Batching not allowed
-                    break;
-                }
-
-                // Remove the batchable controller packet
-                if (LbqPollQueueElement(&packetQueue, (void**)&controllerBatchHolder) != LBQ_SUCCESS) {
-                    break;
-                }
-
-                // Update the original packet
-                *origPkt = merged;
-
-                // Free the batched packet holder
-                freePacketHolder(controllerBatchHolder);
-            }
-
-            lastControllerPacketTime[controllerNumber] = now;
-        }
-        // If it's a relative mouse move packet, we can also do batching
-        else if (holder->packet.header.magic == relMouseMagicLE) {
-            uint64_t now = PltGetMillis();
-
-            // Delay for batching if required
-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
-                flushInputOnControlStream();
-                PltSleepMs((int)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
-                now = PltGetMillis();
-            }
-
-            PltLockMutex(&batchedInputMutex);
-
-            // Send as many packets as it takes to get the entire delta through
-            while (currentRelativeMouseState.deltaX != 0 || currentRelativeMouseState.deltaY != 0) {
-                bool more = pl_pointer_relative((uint8_t*)&holder->packet.mouseMoveRel,
-                    &currentRelativeMouseState.deltaX, &currentRelativeMouseState.deltaY, AppVersionQuad[0] >= 5);
-
-                // Don't hold the batching lock while we're doing network I/O
-                PltUnlockMutex(&batchedInputMutex);
-
-                // Encrypt and send the split packet
-                if (!sendInputPacket(holder, more)) {
-                    freePacketHolder(holder);
-                    return;
-                }
-
-                PltLockMutex(&batchedInputMutex);
-            }
-
-            // The state change is no longer pending
-            currentRelativeMouseState.dirty = false;
-
-            PltUnlockMutex(&batchedInputMutex);
-
-            lastMousePacketTime = now;
-
-            // We sent everything we needed in the loop above, so we can just free the
-            // holder of the original packet and wait for another input event.
-            freePacketHolder(holder);
-            continue;
-        }
-        // If it's an absolute mouse move packet, we should only send the latest
-        else if (holder->packet.header.magic == LE32(MOUSE_MOVE_ABS_MAGIC)) {
-            uint64_t now = PltGetMillis();
-
-            // Delay for batching if required
-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
-                flushInputOnControlStream();
-                PltSleepMs((int)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
-                now = PltGetMillis();
-            }
-
-            PltLockMutex(&batchedInputMutex);
-
-            // Populate the packet with the latest state
-            pl_pointer_absolute((uint8_t*)&holder->packet.mouseMoveAbs,
-                currentAbsoluteMouseState.x, currentAbsoluteMouseState.y,
-                currentAbsoluteMouseState.width, currentAbsoluteMouseState.height);
-
-            // The state change is no longer pending
-            currentAbsoluteMouseState.dirty = false;
-
-            PltUnlockMutex(&batchedInputMutex);
-
-            lastMousePacketTime = now;
-        }
-        // If it's a pen packet, we should only send the latest move or hover events
-        else if (holder->packet.header.magic == LE32(SS_PEN_MAGIC) && TOUCH_EVENT_IS_BATCHABLE(holder->packet.pen.eventType)) {
-            uint64_t now = PltGetMillis();
-
-            // Delay for batching if required
-            if (now < lastPenPacketTime + PEN_BATCHING_INTERVAL_MS) {
-                flushInputOnControlStream();
-                PltSleepMs((int)(lastPenPacketTime + PEN_BATCHING_INTERVAL_MS - now));
-                now = PltGetMillis();
-            }
-
-            for (;;) {
-                PPACKET_HOLDER penBatchHolder;
-
-                // Peek at the next packet
-                if (LbqPeekQueueElement(&packetQueue, (void**)&penBatchHolder) != LBQ_SUCCESS) {
-                    break;
-                }
-
-                // If it's not a pen packet, we're done
-                if (penBatchHolder->packet.header.magic != LE32(SS_PEN_MAGIC)) {
-                    break;
-                }
-
-                // If the buttons or event type is different, we cannot batch
-                if (holder->packet.pen.penButtons != penBatchHolder->packet.pen.penButtons ||
-                    holder->packet.pen.eventType != penBatchHolder->packet.pen.eventType) {
-                    break;
-                }
-
-                // Remove the next packet
-                if (LbqPollQueueElement(&packetQueue, (void**)&penBatchHolder) != LBQ_SUCCESS) {
-                    break;
-                }
-
-                // Replace the current packet with the new one
-                freePacketHolder(holder);
-                holder = penBatchHolder;
-            }
-
-            lastPenPacketTime = now;
-        }
-        // If it's a motion packet, only send the latest for each sensor type
-        else if (holder->packet.header.magic == LE32(SS_CONTROLLER_MOTION_MAGIC)) {
-            uint8_t controllerNumber = holder->packet.controllerMotion.controllerNumber;
-            uint8_t motionType = holder->packet.controllerMotion.motionType;
-
-            LC_ASSERT(controllerNumber < MAX_GAMEPADS);
-            LC_ASSERT(motionType - 1 < MAX_MOTION_EVENTS);
-
-            PltLockMutex(&batchedInputMutex);
-
-            // LI_MOTION_TYPE_* values are 1-based, so we have to subtract 1 to index into our state array
-            float x = currentGamepadSensorState[controllerNumber][motionType - 1].x;
-            float y = currentGamepadSensorState[controllerNumber][motionType - 1].y;
-            float z = currentGamepadSensorState[controllerNumber][motionType - 1].z;
-
-            // Motion events are so rapid that we can just drop any events that are lost in transit,
-            // but we will treat (0, 0, 0) as a special value for gyro events to allow clients to
-            // reliably set the gyro to a null state when sensor events are halted due to focus loss
-            // or similar client-side constraints.
-            if (motionType == LI_MOTION_TYPE_GYRO && x == 0.0f && y == 0.0f && z == 0.0f) {
-                holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
-            }
-            else {
-                holder->enetPacketFlags = 0;
-            }
-
-            // Populate the packet with the latest state
-            floatToNetfloat(x, holder->packet.controllerMotion.x);
-            floatToNetfloat(y, holder->packet.controllerMotion.y);
-            floatToNetfloat(z, holder->packet.controllerMotion.z);
-
-            // The state change is no longer pending
-            currentGamepadSensorState[controllerNumber][motionType - 1].dirty = false;
-
-            PltUnlockMutex(&batchedInputMutex);
-        }
-        // If it's a UTF-8 text packet, we may need to split it into a several packets to send
-        else if (holder->packet.header.magic == LE32(UTF8_TEXT_EVENT_MAGIC)) {
-            PACKET_HOLDER splitPacket;
-            uint32_t totalLength = PAYLOAD_SIZE(holder) - sizeof(uint32_t);
-            uint32_t i = 0;
-
-            // HACK: This is a workaround for the fact that GFE doesn't appear to synchronize keyboard
-            // and UTF-8 text events with each other. We need to make sure any previous keyboard events
-            // have been processed prior to sending these UTF-8 events to avoid interference between
-            // the two (especially with modifier keys).
-            flushInputOnControlStream();
-            while (!PltIsThreadInterrupted(&inputSendThread) && isControlDataInTransit()) {
-                PltSleepMs(10);
-            }
-
-            // Finally, sleep an additional 50 ms to allow the events to be processed by Windows
-            PltSleepMs(50);
-
-            // We send each Unicode code point individually. This way we can always ensure they will
-            // never straddle a packet boundary (which will cause a parsing error on the host).
-            while (i < totalLength && !PltIsThreadInterrupted(&inputSendThread)) {
-                uint32_t codePointLength;
-                uint8_t firstByte = (uint8_t)holder->packet.unicode.text[i];
-                if ((firstByte & 0x80) == 0x00) {
-                    // 1 byte code point
-                    codePointLength = 1;
-                }
-                else if ((firstByte & 0xE0) == 0xC0) {
-                    // 2 byte code point
-                    codePointLength = 2;
-                }
-                else if ((firstByte & 0xF0) == 0xE0) {
-                    // 3 byte code point
-                    codePointLength = 3;
-                }
-                else if ((firstByte & 0xF8) == 0xF0) {
-                    // 4 byte code point
-                    codePointLength = 4;
-                }
-                else {
-                    Limelog("Invalid unicode code point starting byte: %02x\n", firstByte);
-                    break;
-                }
-
-                // Use the original packet as a template and fixup to send one code point at a time
-                splitPacket = *holder;
-                splitPacket.packet.unicode.header.size = BE32(sizeof(uint32_t) + codePointLength);
-                memcpy(splitPacket.packet.unicode.text, &holder->packet.unicode.text[i], codePointLength);
-
-                // Encrypt and send the split packet
-                if (!sendInputPacket(&splitPacket, i + 1 < totalLength)) {
-                    freePacketHolder(holder);
-                    return;
-                }
-
-                i += codePointLength;
-            }
-
-            freePacketHolder(holder);
-            continue;
-        }
-
-        // Encrypt and send the input packet
-        if (!sendInputPacket(holder, LbqGetItemCount(&packetQueue) > 0)) {
-            freePacketHolder(holder);
-            return;
-        }
-
-        freePacketHolder(holder);
-    }
+static void inputSendThreadProc(void* context) {
+    static const PlAndroidInputOps ops = {
+        .interrupted = inputWorkerInterrupted,
+        .now = PltGetMillis,
+        .sleep = inputWorkerSleep,
+        .flush = flushInputOnControlStream,
+        .pendingControl = isControlDataInTransit,
+        .queued = inputWorkerQueued,
+        .wait = inputWorkerWait,
+        .peek = inputWorkerPeek,
+        .poll = inputWorkerPoll,
+        .packet = inputWorkerPacket,
+        .release = freePacketHolder,
+        .send = sendInputPacket,
+        .relative = inputWorkerRelative,
+        .absolute = inputWorkerAbsolute,
+        .motion = inputWorkerMotion,
+        .reliable = inputWorkerReliable,
+        .text = inputWorkerText,
+        .invalidText = inputWorkerInvalidText,
+    };
+    pl_android_input_worker(AppVersionQuad[0] >= 5, &ops);
 }
 
 // This function tells GFE that we support haptics and it should send rumble events to us
@@ -707,11 +467,28 @@ int stopInputStream(void) {
     return 0;
 }
 
+static int32_t queueInputReport(const uint8_t* bytes, size_t length, uint8_t channel) {
+    PPACKET_HOLDER holder = allocatePacketHolder(0);
+    if (holder == NULL) {
+        return -1;
+    }
+
+    LC_ASSERT(length <= sizeof(holder->packet));
+    holder->channelId = channel;
+    holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
+    memcpy(&holder->packet, bytes, length);
+
+    int err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    if (err != LBQ_SUCCESS) {
+        LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
+        Limelog("Input queue reached maximum size limit\n");
+        freePacketHolder(holder);
+    }
+    return err;
+}
+
 // Send a mouse move event to the streaming machine
 int LiSendMouseMoveEvent(short deltaX, short deltaY) {
-    PPACKET_HOLDER holder;
-    int err;
-
     if (!initialized) {
         return -2;
     }
@@ -721,127 +498,31 @@ int LiSendMouseMoveEvent(short deltaX, short deltaY) {
     }
 
     PltLockMutex(&batchedInputMutex);
-
-    // Combine the previous deltas with the new one
-    currentRelativeMouseState.deltaX += deltaX;
-    currentRelativeMouseState.deltaY += deltaY;
-
-    // Queue a packet holder if this is the only pending relative mouse event
-    if (!currentRelativeMouseState.dirty) {
-        holder = allocatePacketHolder(0);
-        if (holder == NULL) {
-            PltUnlockMutex(&batchedInputMutex);
-            return -1;
-        }
-
-        holder->channelId = CTRL_CHANNEL_MOUSE;
-
-        // TODO: Send this as unreliable sequenced when we have a delayed reliable retransmission thread
-        // and protocol updates to allow us to determine which unreliable messages were dropped.
-        holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
-
-        holder->packet.mouseMoveRel.header.size = BE32(sizeof(NV_REL_MOUSE_MOVE_PACKET) - sizeof(uint32_t));
-        if (AppVersionQuad[0] >= 5) {
-            holder->packet.mouseMoveRel.header.magic = LE32(MOUSE_MOVE_REL_MAGIC_GEN5);
-        }
-        else {
-            holder->packet.mouseMoveRel.header.magic = LE32(MOUSE_MOVE_REL_MAGIC);
-        }
-
-        // Remaining fields are set in the input thread based on the latest currentRelativeMouseState values
-
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
-        if (err == LBQ_SUCCESS) {
-            currentRelativeMouseState.dirty = true;
-        }
-        else {
-            LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
-            Limelog("Input queue reached maximum size limit\n");
-            freePacketHolder(holder);
-        }
-    }
-    else {
-        // There's already a packet holder queued to send this event
-        err = 0;
-    }
-
+    int err = pl_android_input_enqueue_relative(&inputState, deltaX, deltaY, AppVersionQuad[0] >= 5,
+            queueInputReport);
     PltUnlockMutex(&batchedInputMutex);
-
     return err;
 }
 
 // Send a mouse position update to the streaming machine
-int LiSendMousePositionEvent(short x, short y, short referenceWidth, short referenceHeight) {
-    PPACKET_HOLDER holder;
-    int err;
-
+static int sendMousePosition(short x, short y, short width, short height, bool relative) {
     if (!initialized) {
         return -2;
     }
 
     PltLockMutex(&batchedInputMutex);
-
-    // Overwrite the previous mouse location with the new one
-    currentAbsoluteMouseState.x = x;
-    currentAbsoluteMouseState.y = y;
-    currentAbsoluteMouseState.width = referenceWidth;
-    currentAbsoluteMouseState.height = referenceHeight;
-
-    // Queue a packet holder if this is the only pending absolute mouse event
-    if (!currentAbsoluteMouseState.dirty) {
-        holder = allocatePacketHolder(0);
-        if (holder == NULL) {
-            PltUnlockMutex(&batchedInputMutex);
-            return -1;
-        }
-
-        holder->channelId = CTRL_CHANNEL_MOUSE;
-
-        // TODO: Send this as unreliable sequenced when we have a delayed reliable retransmission thread
-        holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
-
-        holder->packet.mouseMoveAbs.header.size = BE32(sizeof(NV_ABS_MOUSE_MOVE_PACKET) - sizeof(uint32_t));
-        holder->packet.mouseMoveAbs.header.magic = LE32(MOUSE_MOVE_ABS_MAGIC);
-        holder->packet.mouseMoveAbs.unused = 0;
-
-        // Remaining fields are set in the input thread based on the latest currentAbsoluteMouseState values
-
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
-        if (err == LBQ_SUCCESS) {
-            currentAbsoluteMouseState.dirty = true;
-        }
-        else {
-            LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
-            Limelog("Input queue reached maximum size limit\n");
-            freePacketHolder(holder);
-        }
-    }
-    else {
-        // There's already a packet holder queued to send this event
-        err = 0;
-    }
-
+    int err = pl_android_input_enqueue_position(&inputState, x, y, width, height, relative, queueInputReport);
     PltUnlockMutex(&batchedInputMutex);
-
-    // This is not thread safe, but it's not a big deal because callers that want to
-    // use LiSendRelativeMotionAsMousePositionEvent() must not mix these function
-    // without synchronization (otherwise the state of the cursor on the host is
-    // undefined anyway).
-    absCurrentPosX = CLAMP(x, 0, referenceWidth - 1) / (float)(referenceWidth - 1);
-    absCurrentPosY = CLAMP(y, 0, referenceHeight - 1) / (float)(referenceHeight - 1);
-
     return err;
+}
+
+int LiSendMousePositionEvent(short x, short y, short referenceWidth, short referenceHeight) {
+    return sendMousePosition(x, y, referenceWidth, referenceHeight, false);
 }
 
 // Send a relative motion event using absolute position to the streaming machine
 int LiSendMouseMoveAsMousePositionEvent(short deltaX, short deltaY, short referenceWidth, short referenceHeight) {
-    // Convert the current position to be relative to the provided reference dimensions
-    short oldPositionX = (short)(absCurrentPosX * referenceWidth);
-    short oldPositionY = (short)(absCurrentPosY * referenceHeight);
-
-    return LiSendMousePositionEvent(CLAMP(oldPositionX + deltaX, 0, referenceWidth),
-                                    CLAMP(oldPositionY + deltaY, 0, referenceHeight),
-                                    referenceWidth, referenceHeight);
+    return sendMousePosition(deltaX, deltaY, referenceWidth, referenceHeight, true);
 }
 
 // Send a mouse button event to the streaming machine
@@ -993,78 +674,17 @@ int LiSendMultiControllerEvent(short controllerNumber, short activeGamepadMask,
 
 // Send a high resolution scroll event to the streaming machine
 int LiSendHighResScrollEvent(short scrollAmount) {
-    PPACKET_HOLDER holder;
-    int err;
-
     if (!initialized) {
         return -2;
     }
-
     if (scrollAmount == 0) {
         return 0;
     }
 
-    // Newer version of GFE that use virtual HID devices have a bug that requires
-    // the scroll events to be batched to WHEEL_DELTA. Due to the their HID report
-    // descriptor, they don't actually support smooth scrolling. _Any_ scroll gets
-    // converted into a full WHEEL_DELTA scroll, even if the actual delta is tiny.
-    // Similarly, large scrolls are capped at +/- WHEEL_DELTA too so we'll need to
-    // split those up too.
-    if (needsBatchedScroll) {
-        if ((batchedScrollDelta < 0 && scrollAmount > 0) ||
-            (batchedScrollDelta > 0 && scrollAmount < 0)) {
-            // Reset the accumulated scroll delta when the direction changes
-            // FIXME: Maybe reset accumulated delta based on time too?
-            batchedScrollDelta = 0;
-        }
-
-        batchedScrollDelta += scrollAmount;
-
-        while (abs(batchedScrollDelta) >= LI_WHEEL_DELTA) {
-            scrollAmount = batchedScrollDelta > 0 ? LI_WHEEL_DELTA : -LI_WHEEL_DELTA;
-
-            holder = allocatePacketHolder(0);
-            if (holder == NULL) {
-                return -1;
-            }
-
-            holder->channelId = CTRL_CHANNEL_MOUSE;
-            holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
-
-            pl_pointer_scroll((uint8_t*)&holder->packet.scroll, scrollAmount, AppVersionQuad[0] >= 5);
-
-            err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
-            if (err != LBQ_SUCCESS) {
-                LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
-                Limelog("Input queue reached maximum size limit\n");
-                freePacketHolder(holder);
-                return err;
-            }
-
-            batchedScrollDelta -= scrollAmount;
-        }
-
-        err = 0;
-    }
-    else {
-        holder = allocatePacketHolder(0);
-        if (holder == NULL) {
-            return -1;
-        }
-
-        holder->channelId = CTRL_CHANNEL_MOUSE;
-        holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
-
-        pl_pointer_scroll((uint8_t*)&holder->packet.scroll, scrollAmount, AppVersionQuad[0] >= 5);
-
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
-        if (err != LBQ_SUCCESS) {
-            LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
-            Limelog("Input queue reached maximum size limit\n");
-            freePacketHolder(holder);
-        }
-    }
-
+    PltLockMutex(&batchedInputMutex);
+    int err = pl_android_input_enqueue_wheel(&inputState, scrollAmount, AppVersionQuad[0] >= 5,
+            needsBatchedScroll, queueInputReport);
+    PltUnlockMutex(&batchedInputMutex);
     return err;
 }
 
@@ -1307,69 +927,14 @@ int LiSendControllerTouchEvent(uint8_t controllerNumber, uint8_t eventType, uint
 }
 
 int LiSendControllerMotionEvent(uint8_t controllerNumber, uint8_t motionType, float x, float y, float z) {
-    PPACKET_HOLDER holder;
-    int err;
-
     if (!initialized) {
         return -2;
     }
 
-    // Check for valid motion type values
-    if (motionType - 1 >= MAX_MOTION_EVENTS) {
-        LC_ASSERT(motionType - 1 < MAX_MOTION_EVENTS);
-        return -3;
-    }
-
-    // This is a protocol extension only supported with Sunshine
-    if (!(SunshineFeatureFlags & LI_FF_CONTROLLER_TOUCH_EVENTS)) {
-        return LI_ERR_UNSUPPORTED;
-    }
-
-    // Sunshine supports up to 16 controllers
-    controllerNumber %= MAX_GAMEPADS;
-
     PltLockMutex(&batchedInputMutex);
-
-    currentGamepadSensorState[controllerNumber][motionType - 1].x = x;
-    currentGamepadSensorState[controllerNumber][motionType - 1].y = y;
-    currentGamepadSensorState[controllerNumber][motionType - 1].z = z;
-
-    // Queue a packet holder if this is the only pending sensor event
-    if (!currentGamepadSensorState[controllerNumber][motionType - 1].dirty) {
-        holder = allocatePacketHolder(0);
-        if (holder == NULL) {
-            PltUnlockMutex(&batchedInputMutex);
-            return -1;
-        }
-
-        // Send each controller on a separate channel specific to motion sensors
-        holder->channelId = CTRL_CHANNEL_SENSOR_BASE + controllerNumber;
-
-        holder->packet.controllerMotion.header.size = BE32(sizeof(SS_CONTROLLER_MOTION_PACKET) - sizeof(uint32_t));
-        holder->packet.controllerMotion.header.magic = LE32(SS_CONTROLLER_MOTION_MAGIC);
-        holder->packet.controllerMotion.controllerNumber = controllerNumber;
-        holder->packet.controllerMotion.motionType = motionType;
-        memset(holder->packet.controllerMotion.zero, 0, sizeof(holder->packet.controllerMotion.zero));
-
-        // Remaining fields are set in the input thread based on the latest currentGamepadSensorState values
-
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
-        if (err == LBQ_SUCCESS) {
-            currentGamepadSensorState[controllerNumber][motionType - 1].dirty = true;
-        }
-        else {
-            LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
-            Limelog("Input queue reached maximum size limit\n");
-            freePacketHolder(holder);
-        }
-    }
-    else {
-        // There's already a packet holder queued to send this event
-        err = 0;
-    }
-
+    int err = pl_android_input_enqueue_sensor(&inputState, controllerNumber, motionType, x, y, z,
+            (SunshineFeatureFlags & LI_FF_CONTROLLER_TOUCH_EVENTS) != 0, queueInputReport);
     PltUnlockMutex(&batchedInputMutex);
-
     return err;
 }
 

@@ -1,0 +1,9 @@
+<Project>
+  <ItemGroup Condition="'$(PiuLinkRustEngineDirectory)' != ''">
+    <Content Include="$(PiuLinkRustEngineDirectory)/codecs/vendor/*"
+             Link="engine/codecs/vendor/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="ValidateVendorCodecs" BeforeTargets="ValidateRustEngine" Condition="'$(PiuLinkRustEngineDirectory)' != ''">
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\..\..\engines\rust\host\vendor-codecs\Test-VendorCodecs.ps1&quot; -Directory &quot;$(PiuLinkRustEngineDirectory)\codecs\vendor&quot;" />
+  </Target>
+</Project>

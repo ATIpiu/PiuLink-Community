@@ -195,6 +195,7 @@
                       </Style.Triggers></Style></TextBlock.Style>
                     </TextBlock>
                     <Button x:Name="RemoteButton" Grid.Column="1" Content="连接" MinWidth="88" MinHeight="40" Height="40" Padding="14,4" Margin="8,0,0,0" Style="{StaticResource PrimaryButtonStyle}" Click="ConnectHome_Click"/>
+                    <Button x:Name="HomeDisconnectButton" Grid.Column="1" Content="结束串流" MinWidth="88" Height="40" Margin="8,0,0,0" Visibility="Collapsed" Style="{StaticResource PrimaryButtonStyle}" Click="DisconnectStream_Click"/>
                   </Grid>
                 </Border>
                 <CheckBox x:Name="HomePrivacy" Content="本次使用隐私屏" HorizontalAlignment="Left" Margin="0,12,0,0" Foreground="{DynamicResource MutedBrush}"
@@ -338,7 +339,7 @@
             </ComboBox>
           <ListBox x:Name="FpsSegments" Style="{StaticResource SegmentBar}" IsEnabled="{Binding IsEnabled, ElementName=FpsCombo}" SelectionChanged="ModeSegment_Changed" AutomationProperties.Name="流畅度档位"/></Grid>
           </HeaderedContentControl>
-          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="窗口模式" Tag="选择远程画面占满整个屏幕，还是显示在一个可以移动的窗口里。">
+          <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="窗口模式" Tag="选择全屏或窗口显示。全屏时可点击画面顶部的按钮退出全屏。">
             <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="窗口模式" x:Name="DisplayModeCombo" SelectedIndex="0">
               <ComboBoxItem Content="全屏" Tag="fullscreen"/>
               <ComboBoxItem Content="无边框窗口" Tag="borderless"/>
@@ -397,7 +398,16 @@
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="自动选择网络用量" Tag="按当前画面设置自动决定用多少带宽。关闭后可以手动限制网速用量。">
             <CheckBox x:Name="AutoBitrateCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="自动选择网络用量"/>
           </HeaderedContentControl>
-          <TextBlock x:Name="AutoBitrateHintText" Text="按当前画质和网络选择，连接后保持不变。" Foreground="{DynamicResource MutedBrush}" FontSize="11" TextWrapping="Wrap" Margin="18,3,0,0"/>
+          <HeaderedContentControl x:Name="AutoBitratePreferenceRow" Style="{StaticResource PreferenceRow}" Header="自动码率偏好" Tag="稳定优先用较低码率起步。均衡适合日常远控，画质优先适合接收性能较好的设备。">
+            <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="自动码率偏好" x:Name="AutoBitratePreferenceCombo" SelectedIndex="0">
+              <ComboBoxItem Content="均衡" Tag="balanced"/>
+              <ComboBoxItem Content="稳定优先" Tag="stable"/>
+              <ComboBoxItem Content="画质优先" Tag="quality"/>
+            </ComboBox>
+          </HeaderedContentControl>
+          <HeaderedContentControl x:Name="HoldQualityOnLossRow" Style="{StaticResource PreferenceRow}" Header="丢包时保持画质" Tag="仅暂停丢包造成的码率回退；明显的解码或渲染过载仍会降低码率。默认关闭。">
+            <CheckBox x:Name="HoldQualityOnLossCheckBox" IsChecked="False" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="丢包时保持画质"/>
+          </HeaderedContentControl>
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="网络用量" Tag="调高能减少快速运动时的模糊，也更占带宽。卡顿或使用手机流量时可以调低。">
             <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="网络用量" x:Name="BitrateCombo" SelectedIndex="1">
               <ComboBoxItem Content="10 Mbps" Tag="10000"/>
@@ -431,6 +441,9 @@
       <TextBlock Text="自定义按键" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
       <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="键盘按键映射" Tag="设置本机按键对应的远端按键。保存后重新连接串流。">
         <Button Content="管理映射" MinHeight="32" Click="KeyboardMappings_Click"/>
+      </HeaderedContentControl>
+      <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="共享文本剪贴板" Tag="连接 Windows Host 后，在本机或远端复制的文本可以粘贴到另一端。">
+        <CheckBox x:Name="ShareClipboardCheckBox" IsChecked="True" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="共享文本剪贴板"/>
       </HeaderedContentControl>
       <TextBlock Text="手柄" FontSize="17" FontWeight="SemiBold" Margin="0,16,0,2"/>
       <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="允许多个手柄" Tag="多人同玩时，把多个手柄分别交给远端游戏识别。">

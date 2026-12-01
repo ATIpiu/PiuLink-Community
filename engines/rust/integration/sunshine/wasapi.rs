@@ -5,10 +5,14 @@ use windows_sys::Win32::{
     System::Threading::WaitForSingleObjectEx,
 };
 
-const OK: i32 = 0;
+pub(crate) const OK: i32 = 0;
 const REINIT: i32 = 1;
-const TIMEOUT: i32 = 2;
+pub(crate) const TIMEOUT: i32 = 2;
 const ERROR: i32 = 4;
+
+pub(crate) fn buffer_capacity(device_frames: usize, packet_frames: usize, channels: usize) -> usize {
+    device_frames.max(packet_frames) * 2 * channels
+}
 
 #[repr(C)]
 pub struct Capture<'a> {
@@ -38,7 +42,7 @@ pub(crate) unsafe fn drain(
     channels: u32,
     buffer: &mut [f32],
     used: &mut usize,
-    report: extern "C" fn(u32),
+    mut report: impl FnMut(u32),
 ) -> i32 {
     loop {
         match client.GetNextPacketSize() {
@@ -89,23 +93,36 @@ pub(crate) unsafe fn drain(
     }
 }
 
-// Read one continuous interleaved frame from a nonblocking Windows loopback client.
-pub(crate) fn read_continuous_frame(
+// The RTP sender owns the clock. Consume a ready device event without making
+// a silent or stalled endpoint block the sender. In sparse mode, retain partial
+// PCM until the next signal supplies enough samples for one full packet.
+pub(crate) fn read_frame(
     input: &IAudioCaptureClient,
+    event: *mut c_void,
     channels: u32,
     buffer: &mut [f32],
     used: &mut usize,
     frame: &mut [f32],
+    continuous: bool,
+    report: impl FnMut(u32),
 ) -> i32 {
-    extern "C" fn report(_event: u32) {}
     if !(1..=8).contains(&channels) || *used > buffer.len() || frame.len() > buffer.len() {
         return ERROR;
     }
     if *used < frame.len() {
-        let status = unsafe { drain(input, channels, buffer, used, report) };
-        if status != OK {
-            return status;
+        match unsafe { WaitForSingleObjectEx(event, 0, 0) } {
+            WAIT_OBJECT_0 => {
+                let status = unsafe { drain(input, channels, buffer, used, report) };
+                if status != OK {
+                    return status;
+                }
+            }
+            WAIT_TIMEOUT => {}
+            _ => return ERROR,
         }
+    }
+    if !continuous && *used < frame.len() {
+        return TIMEOUT;
     }
     let n = frame.len().min(*used);
     frame[..n].copy_from_slice(&buffer[..n]);
@@ -143,7 +160,7 @@ pub unsafe extern "C" fn pl_wasapi_sample(
                     cap.channels,
                     slice::from_raw_parts_mut(cap.buffer, cap.capacity),
                     cap.used,
-                    cap.report,
+                    |event| (cap.report)(event),
                 );
                 if code != OK {
                     return code;

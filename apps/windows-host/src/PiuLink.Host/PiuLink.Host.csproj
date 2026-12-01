@@ -15,7 +15,7 @@
          Establish DPI awareness in the manifest before WPF creates any HWND. -->
     <NoWarn>$(NoWarn);WFAC010</NoWarn>
     <ApplicationIcon>Assets\PiuLink.ico</ApplicationIcon>
-    <Version>0.2.207</Version>
+    <Version>0.2.226</Version>
     <Authors>Ryan</Authors>
     <Company>ATIPiu Labs</Company>
     <Product>PiuLink Host</Product>
@@ -81,12 +81,14 @@
       <Content Include="$(_WebStage)\%(_EngineWebText.WebPath)" Link="engine\assets\web\%(_EngineWebText.WebPath)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     </ItemGroup>
   </Target>
+  <Import Project="VendorCodecs.targets" />
   <Target Name="ValidateRustEngine" BeforeTargets="PrepareForBuild" Condition="'$(PiuLinkRustEngineDirectory)' != ''">
-    <Error Condition="'$(PiuLinkEngineDirectory)' != '' Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-stream-host.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-stream-service.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-device-access.required') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/opus.dll')" Text="Provide one complete Rust streaming runtime." />
+    <Error Condition="'$(PiuLinkEngineDirectory)' != '' Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-stream-host.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-stream-service.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-device-access.required') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/piulink-dxgi-sdr.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/opus.dll')" Text="Provide one complete Rust streaming runtime." />
   </Target>
   <ItemGroup Condition="'$(PiuLinkRustEngineDirectory)' != ''">
     <Content Include="$(PiuLinkRustEngineDirectory)/piulink-stream-host.exe;$(PiuLinkRustEngineDirectory)/piulink-stream-service.exe;$(PiuLinkRustEngineDirectory)/piulink-device-access.required" Link="engine/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="$(PiuLinkRustEngineDirectory)/codecs/*.dll;$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe" Link="engine/codecs/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(PiuLinkRustEngineDirectory)/*.dll" Link="engine/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(PiuLinkRustEngineDirectory)/codecs/*.dll;$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe;$(PiuLinkRustEngineDirectory)/codecs/piulink-dxgi-sdr.exe" Link="engine/codecs/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup Condition="'$(PiuLinkEngineDirectory)' == '' And '$(PiuLinkRustEngineDirectory)' == ''">
     <Content Include="..\..\installers\manifests\sunshine-windows-x64.json"

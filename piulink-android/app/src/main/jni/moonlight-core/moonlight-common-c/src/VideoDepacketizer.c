@@ -1,5 +1,16 @@
 #include "piulink_fec.h"
 #include "Limelight-internal.h"
+#include "piulink_android_video_recovery.h"
+#include "piulink_android_video_header_state.h"
+#include "piulink_android_video_packet_sequence.h"
+#include "piulink_android_video_final_gate.h"
+#include "piulink_android_video_reassembly.h"
+#if LBQ_SUCCESS != PL_ANDROID_REASSEMBLY_LBQ_SUCCESS || \
+    LBQ_INTERRUPTED != PL_ANDROID_REASSEMBLY_LBQ_INTERRUPTED || \
+    LBQ_BOUND_EXCEEDED != PL_ANDROID_REASSEMBLY_LBQ_BOUND_EXCEEDED
+#error "Rust decode-unit disposition codes must match LinkedBlockingQueue.h"
+#endif
+
 
 // Uncomment to test 3 byte Annex B start sequences with GFE
 //#define FORCE_3_BYTE_START_SEQUENCES
@@ -102,27 +113,17 @@ static void dropFrameState(void) {
     // We're dropping frame state now
     dropStatePending = false;
 
-    if (strictIdrFrameWait || !idrFrameProcessed || waitingForIdrFrame) {
-        // We'll need an IDR frame now if we're in non-RFI mode, if we've never
-        // received an IDR frame, or if we explicitly need an IDR frame.
+    uint32_t action = pl_android_video_drop_frame_policy(
+            strictIdrFrameWait, idrFrameProcessed, waitingForIdrFrame,
+            &consecutiveFrameDrops, CONSECUTIVE_DROP_LIMIT);
+    if (action & PL_ANDROID_VIDEO_WAIT_FOR_IDR) {
         waitingForIdrFrame = true;
     }
-    else {
+    if (action & PL_ANDROID_VIDEO_WAIT_FOR_RFI) {
         waitingForRefInvalFrame = true;
     }
-
-    // Count the number of consecutive frames dropped
-    consecutiveFrameDrops++;
-
-    // If we reach our limit, immediately request an IDR frame and reset
-    if (consecutiveFrameDrops == CONSECUTIVE_DROP_LIMIT) {
+    if (action & PL_ANDROID_VIDEO_REQUEST_IDR) {
         Limelog("Reached consecutive drop limit\n");
-
-        // Restart the count
-        consecutiveFrameDrops = 0;
-
-        // Request an IDR frame
-        waitingForIdrFrame = true;
         LiRequestIdrFrame();
     }
 
@@ -320,7 +321,12 @@ static void reassembleFrame(int frameNumber) {
             nalChainDataLength = 0;
 
             if ((VideoCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) == 0) {
-                if (LbqOfferQueueItem(&decodeUnitQueue, qdu, &qdu->entry) == LBQ_BOUND_EXCEEDED) {
+                int queueResult = LbqOfferQueueItem(&decodeUnitQueue, qdu, &qdu->entry);
+                uint32_t disposition = pl_android_video_reassembly_disposition(queueResult);
+                switch (disposition) {
+                case PL_ANDROID_REASSEMBLY_QUEUE_ACCEPTED:
+                    break;
+                case PL_ANDROID_REASSEMBLY_QUEUE_OVERFLOW:
                     Limelog("Video decode unit queue overflow\n");
 
                     // RFI recovery is not supported here
@@ -339,6 +345,12 @@ static void reassembleFrame(int frameNumber) {
 
                     // Request an IDR frame to recover
                     LiRequestIdrFrame();
+                    return;
+                case PL_ANDROID_REASSEMBLY_QUEUE_INTERRUPTED:
+                case PL_ANDROID_REASSEMBLY_QUEUE_REJECTED:
+                default:
+                    // The queue did not take ownership of this decode unit.
+                    LiCompleteVideoFrame(qdu, DR_CLEANUP);
                     return;
                 }
             }
@@ -502,16 +514,18 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
 
     streamPacketIndex = videoPacket->streamPacketIndex;
     
+    uint32_t packetAction = pl_android_video_packet_sequence(frameIndex, nextFrameNumber,
+            streamPacketIndex, lastPacketInStream, (flags & FLAG_SOF) != 0, firstPacket);
+
     // Drop packets from a previously corrupt frame
-    if (isBefore32(frameIndex, nextFrameNumber)) {
+    if (packetAction & PL_ANDROID_VIDEO_DROP_OLD_FRAME) {
         return;
     }
 
     // The FEC queue can sometimes recover corrupt frames (see comments in RtpFecQueue).
     // It almost always detects them before they get to us, but in case it doesn't
     // the streamPacketIndex not matching correctly should find nearly all of the rest.
-    if (isBefore24(streamPacketIndex, U24(lastPacketInStream + 1)) ||
-            (!(flags & FLAG_SOF) && streamPacketIndex != U24(lastPacketInStream + 1))) {
+    if (packetAction & PL_ANDROID_VIDEO_CORRUPT_STREAM_SEQUENCE) {
         Limelog("Depacketizer detected corrupt frame: %d", frameIndex);
         decodingFrame = false;
         nextFrameNumber = frameIndex + 1;
@@ -532,7 +546,7 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
     // miss one in between
     if (firstPacket) {
         // Make sure this is the next consecutive frame
-        if (isBefore32(nextFrameNumber, frameIndex)) {
+        if (packetAction & PL_ANDROID_VIDEO_FRAME_GAP) {
             if (nextFrameNumber + 1 == frameIndex) {
                 Limelog("Network dropped 1 frame (frame %d)\n", frameIndex - 1);
             }
@@ -590,34 +604,20 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
         }
         LC_ASSERT_VT(currentPos.length >= 4);
         if (APP_VERSION_AT_LEAST(7, 1, 350) && currentPos.length >= 4) {
-            switch (header.kind) {
-            case 1: // Normal P-frame
-                break;
-            case 2: // IDR frame
-                // For other codecs, we trust the frame header rather than parsing the bitstream
-                // to determine if a given frame is an IDR frame.
-                if (!(NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265))) {
-                    waitingForIdrFrame = false;
-                    waitingForNextSuccessfulFrame = false;
-                    frameType = FRAME_TYPE_IDR;
-                }
-                // Fall-through
-            case 4: // Intra-refresh
-            case 5: // P-frame with reference frames invalidated
-                if (waitingForRefInvalFrame) {
-                    Limelog("Next post-invalidation frame is: %d (%s-frame)\n",
-                            frameIndex,
-                            header.kind == 5 ? "P" : "I");
-                    waitingForRefInvalFrame = false;
-                    waitingForNextSuccessfulFrame = false;
-                }
-                break;
-            case 104: // Sunshine hardcoded header
-                break;
-            default:
+            uint32_t headerAction = pl_android_video_header_state(header.kind,
+                    (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265)) != 0,
+                    waitingForRefInvalFrame);
+            if (!(headerAction & PL_ANDROID_VIDEO_RECOGNIZED_KIND)) {
                 Limelog("Unrecognized frame type: %d", header.kind);
                 LC_ASSERT_VT(false);
-                break;
+            }
+            if (headerAction & PL_ANDROID_VIDEO_CLEAR_IDR_WAIT) waitingForIdrFrame = false;
+            if (headerAction & PL_ANDROID_VIDEO_CLEAR_RFI_WAIT) waitingForRefInvalFrame = false;
+            if (headerAction & PL_ANDROID_VIDEO_CLEAR_NEXT_SUCCESS_WAIT) waitingForNextSuccessfulFrame = false;
+            if (headerAction & PL_ANDROID_VIDEO_SET_FRAME_IDR) frameType = FRAME_TYPE_IDR;
+            if (headerAction & PL_ANDROID_VIDEO_RFI_SATISFIED) {
+                Limelog("Next post-invalidation frame is: %d (%s-frame)\n",
+                        frameIndex, header.kind == 5 ? "P" : "I");
             }
         }
         else {
@@ -717,31 +717,26 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
     }
 
     if (lastPacket) {
+        uint32_t finalAction = pl_android_video_final_gate(waitingForIdrFrame,
+                waitingForRefInvalFrame, waitingForNextSuccessfulFrame,
+                dropStatePending, nalChainHead != NULL, frameType == FRAME_TYPE_IDR);
+
         // Move on to the next frame
         decodingFrame = false;
         nextFrameNumber = frameIndex + 1;
 
-        // If we can't submit this frame due to a discontinuity in the bitstream,
-        // inform the host (if needed) and drop the data.
-        if (waitingForIdrFrame || waitingForRefInvalFrame) {
-            // IDR wait takes priority over RFI wait (and an IDR frame will satisfy both)
-            if (waitingForIdrFrame) {
-                Limelog("Waiting for IDR frame\n");
-
-                // We wait for the first fully received frame after a loss to approximate
-                // detection of the recovery of the network. Requesting an IDR frame while
-                // the network is unstable will just contribute to congestion collapse.
-                if (waitingForNextSuccessfulFrame) {
-                    LiRequestIdrFrame();
-                }
+        if (finalAction & PL_ANDROID_VIDEO_FINAL_WAIT_FOR_IDR) {
+            Limelog("Waiting for IDR frame\n");
+            if (finalAction & PL_ANDROID_VIDEO_FINAL_REQUEST_IDR) {
+                LiRequestIdrFrame();
             }
-            else {
-                // If we need an RFI frame first, then drop this frame
-                // and update the reference frame invalidation window.
-                Limelog("Waiting for RFI frame\n");
-                connectionDetectedFrameLoss(startFrameNumber, frameIndex);
-            }
+        }
+        else if (finalAction & PL_ANDROID_VIDEO_FINAL_WAIT_FOR_RFI) {
+            Limelog("Waiting for RFI frame\n");
+            connectionDetectedFrameLoss(startFrameNumber, frameIndex);
+        }
 
+        if (finalAction & PL_ANDROID_VIDEO_FINAL_DISCARD_FRAME) {
             waitingForNextSuccessfulFrame = false;
             dropFrameState();
             return;
@@ -749,24 +744,12 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
 
         LC_ASSERT(!waitingForNextSuccessfulFrame);
 
-        // Carry out any pending state drops. We can't just do this
-        // arbitrarily in the middle of processing a frame because
-        // may cause the depacketizer state to become corrupted. For
-        // example, if we drop state after the first packet, the
-        // depacketizer will next try to process a non-SOF packet,
-        // and cause it to assert.
-        if (dropStatePending) {
-            if (nalChainHead && frameType == FRAME_TYPE_IDR) {
-                // Don't drop the frame state if this frame is an IDR frame itself,
-                // otherwise we'll lose this IDR frame without another in flight
-                // and have to wait until we hit our consecutive drop limit to
-                // request a new one (potentially several seconds).
-                dropStatePending = false;
-            }
-            else {
-                dropFrameState();
-                return;
-            }
+        if (finalAction & PL_ANDROID_VIDEO_FINAL_PRESERVE_IDR_STATE) {
+            dropStatePending = false;
+        }
+        else if (finalAction & PL_ANDROID_VIDEO_FINAL_DROP_FRAME_STATE) {
+            dropFrameState();
+            return;
         }
 
         reassembleFrame(frameIndex);

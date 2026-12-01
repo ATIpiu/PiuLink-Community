@@ -3,14 +3,14 @@ from pathlib import Path
 import shutil
 
 
-def integrate_block(native: Path, wire: Path, code: str) -> str:
-    shutil.copy2(wire / "block.h", native / "piulink_block.h")
-    header = native / "RtpVideoQueue.h"
-    definition = header.read_text()
+def block_header(definition: str) -> str:
     if definition.count("bool useFastQueuePath;") != 1:
         raise RuntimeError("Unexpected queue state layout")
-    header.write_text('#include "piulink_block.h"\n' +
-                      definition.replace("bool useFastQueuePath;", "PlVideoBlock rustBlock;"))
+    return ('#include "piulink_block.h"\n' +
+            definition.replace("bool useFastQueuePath;", "PlVideoBlock rustBlock;"))
+
+
+def block_queue(code: str) -> str:
     start = code.index("    PRTPV_QUEUE_ENTRY entry;", code.index("static bool queuePacket("))
     end = code.index("    newEntry->packet = packet;", start)
     code = code[:start] + """    uint8_t admission = pl_block_accept(&queue->rustBlock, packet->sequenceNumber,
@@ -35,3 +35,10 @@ def integrate_block(native: Path, wire: Path, code: str) -> str:
     if code.count(anchor) != 1:
         raise RuntimeError("Unexpected block lifecycle")
     return code.replace(anchor, "pl_block_reset(&queue->rustBlock, queue->bufferLowestSequenceNumber);")
+
+
+def integrate_block(native: Path, wire: Path, code: str) -> str:
+    shutil.copy2(wire / "block.h", native / "piulink_block.h")
+    header = native / "RtpVideoQueue.h"
+    header.write_text(block_header(header.read_text()))
+    return block_queue(code)

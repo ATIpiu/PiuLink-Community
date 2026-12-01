@@ -13,11 +13,51 @@ use windows_sys::Win32::{
     System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY},
 };
 
+#[path = "display_mode_lease.rs"]
+mod mode_lease;
+#[path = "display_ccd.rs"]
+mod ccd;
+#[path = "display_path_selection.rs"]
+mod path_selection;
+#[path = "display_topology_paths.rs"]
+mod topology_paths;
+pub(crate) use topology_paths::encoder_probing_allowed;
+#[path = "display_topology_snapshot.rs"]
+mod topology_snapshot;
+#[path = "display_topology_lease.rs"]
+mod topology_lease;
+pub(crate) use topology_lease::TopologyLease;
+pub(crate) use ccd::validate_current_database;
+#[path = "display_hdr_windows.rs"]
+pub(crate) mod hdr_windows;
+#[path = "display_hdr_lease.rs"]
+mod hdr_lease;
+pub(crate) use hdr_lease::HdrLease;
+pub use mode_lease::ModeLease;
+pub(crate) use mode_lease::ModeRetry;
+
+pub fn shortcut_output(index: usize) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let displays = active_displays();
+    let eligible: Vec<_> = crate::capture_topology::enumerate()?
+        .iter()
+        .filter_map(|output| {
+            let name = text(&output.desc.DeviceName);
+            displays.iter().find_map(|display| {
+                display["display_name"].as_str()
+                    .filter(|device| device.eq_ignore_ascii_case(&name))?;
+                display["device_id"].as_str()
+            })
+        })
+        .collect();
+    eligible.get(index).or_else(|| eligible.last()).map(|id| (*id).to_owned())
+        .context("no active output eligible for the display shortcut")
+}
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 fn text(buf: &[u16]) -> String {
-    String::from_utf16_lossy(&buf[..buf.iter().position(|&v| v == 0).unwrap_or(buf.len())])
+    crate::capture_topology::utf16_text(buf)
 }
 
 fn instance_and_edid(path: &str) -> Option<(String, Vec<u8>)> {
@@ -144,41 +184,110 @@ pub fn active_displays() -> Vec<Value> {
     result
 }
 
-/// Resolve the saved identity to a Desktop Duplication output on FFmpeg's default adapter.
-pub fn output_index(id: &str) -> anyhow::Result<u32> {
+pub fn configured_output(name: &str) -> Option<String> {
+    let id = uuid::Uuid::parse_str(name).ok();
+    active_displays().iter().find_map(|display| {
+        let device_id = display["device_id"].as_str()?;
+        let matches = if let Some(id) = id {
+            uuid::Uuid::parse_str(device_id).ok() == Some(id)
+        } else {
+            display["display_name"].as_str()?.eq_ignore_ascii_case(name)
+        };
+        matches.then(|| device_id.to_owned())
+    })
+}
+
+pub(crate) fn hdr_targets(output_id: Option<&str>) -> anyhow::Result<Vec<hdr_windows::ActiveTarget>> {
     use anyhow::{ensure, Context};
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ERROR_NOT_FOUND};
+
+    if let Some(id) = output_id {
+        let wanted = uuid::Uuid::parse_str(id)?;
+        let source = display_name(id)?.context("the configured HDR display is not active")?;
+        let mut targets = hdr_windows::active_targets(&source)?;
+        targets.retain(|target| {
+            let path = &target.monitor_path;
+            let identity = display_id(path, instance_and_edid(path).as_ref());
+            uuid::Uuid::parse_str(&identity).ok() == Some(wanted)
+        });
+        ensure!(targets.len() == 1, "the configured HDR display is not unique");
+        return Ok(targets);
+    }
+
+    let mut primary = (0..).map_while(|index| device(null(), index, 0)).filter(|adapter| {
+        let flags = DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE;
+        adapter.StateFlags & flags == flags
+    });
+    let source = primary.next().context("the primary HDR display is not active")?;
+    ensure!(primary.next().is_none(), "the primary HDR source is not unique");
+    hdr_windows::active_targets(&text(&source.DeviceName))
+}
+
+pub fn output_index(id: &str) -> anyhow::Result<u32> {
+    use anyhow::Context;
+    capture_target(Some(id), None)?
+        .map(|(index, _)| index)
+        .context("selected display is not available for capture")
+}
+
+fn display_name(id: &str) -> anyhow::Result<Option<String>> {
     let wanted = uuid::Uuid::parse_str(id)?;
-    let rows = active_displays();
-    let name = rows
-        .iter()
-        .find(|d| {
+    let mut names = active_displays().into_iter()
+        .filter(|d| {
             d["device_id"]
                 .as_str()
                 .and_then(|s| uuid::Uuid::parse_str(s).ok())
                 == Some(wanted)
         })
-        .and_then(|d| d["display_name"].as_str())
-        .context("selected display is not active")?;
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
-    let adapter = unsafe { factory.EnumAdapters1(0) }?;
-    for index in 0.. {
-        let output = match unsafe { adapter.EnumOutputs(index) } {
-            Ok(output) => output,
-            Err(err) => {
-                ensure!(
-                    err.code() == DXGI_ERROR_NOT_FOUND,
-                    "failed to enumerate capture outputs"
-                );
-                break;
-            }
-        };
-        let desc = unsafe { output.GetDesc() }?;
-        if desc.AttachedToDesktop.as_bool() && name.eq_ignore_ascii_case(&text(&desc.DeviceName)) {
-            return Ok(index);
-        }
+        .filter_map(|d| d["display_name"].as_str().map(str::to_owned));
+    let name = names.next();
+    anyhow::ensure!(names.next().is_none(), "display identity is ambiguous");
+    Ok(name)
+}
+
+pub(crate) fn unique_id_for_name(name: &str) -> Option<String> {
+    let mut ids = active_displays().into_iter()
+        .filter(|display| {
+            display["display_name"]
+                .as_str()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
+        })
+        .filter_map(|display| display["device_id"].as_str().map(str::to_owned));
+    let id = ids.next();
+    ids.next().is_none().then_some(id).flatten()
+}
+
+pub(crate) fn capture_target(
+    output_id: Option<&str>,
+    adapter_name: Option<&str>,
+) -> anyhow::Result<Option<(u32, crate::capture_topology::CaptureOutput)>> {
+    let name = match output_id {
+        Some(id) => match display_name(id)? {
+            Some(name) => Some(name),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let selected = crate::capture_topology::enumerate()?.into_iter().enumerate().find_map(
+        |(index, output)| {
+            crate::capture_topology::matches(
+                &output.adapter_name,
+                &text(&output.desc.DeviceName),
+                adapter_name,
+                name.as_deref(),
+            )
+            .then_some((index as u32, output))
+        },
+    );
+    if let (Some((_, output)), Some(id)) = (&selected, output_id) {
+        // Windows may reassign a GDI name between the display and DXGI snapshots.
+        let observed = display_name(id)?;
+        anyhow::ensure!(
+            observed.is_some_and(|name| name.eq_ignore_ascii_case(&text(&output.desc.DeviceName))),
+            "capture output no longer matches the requested display"
+        );
+        crate::capture_topology::ensure_current(&output.factory)?;
     }
-    anyhow::bail!("selected display is not on the capture adapter")
+    Ok(selected)
 }
 #[cfg(test)]
 mod tests {

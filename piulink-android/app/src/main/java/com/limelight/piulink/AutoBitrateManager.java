@@ -6,6 +6,7 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Build;
 import com.limelight.utils.NetHelper;
+import com.limelight.nvstream.jni.MoonBridge;
 
 public final class AutoBitrateManager {
     private final Context context;
@@ -17,11 +18,25 @@ public final class AutoBitrateManager {
     public Session beginSession(String hostAddress, boolean saveDataOnMeteredNetwork,
                                 int width, int height, int fps, String tuningMode) {
         StreamPath path = streamPath(context, hostAddress);
-        int budgetKbps = AutoBitratePolicy.startupBitrate(path.route, width, height, fps,
-                path.downstreamKbps, saveDataOnMeteredNetwork, tuningMode);
+        long selectedBudget = MoonBridge.rustAutoBitrateStartup(routeCode(path.route), width, height, fps,
+                path.downstreamKbps, saveDataOnMeteredNetwork, tuningCode(tuningMode), path.vpnInvite);
+        int budgetKbps = (int) (selectedBudget >>> 32);
+        int selectedKbps = (int) selectedBudget;
         boolean holdQuality = android.preference.PreferenceManager.getDefaultSharedPreferences(context)
                 .getBoolean("checkbox_hold_loss_quality", true);
-        return new Session(path, budgetKbps, holdQuality);
+        return new Session(path, budgetKbps, selectedKbps, holdQuality);
+    }
+
+    private static int routeCode(String route) {
+        if ("local".equals(route)) return 0;
+        if ("metered".equals(route)) return 1;
+        return 2;
+    }
+
+    private static int tuningCode(String tuningMode) {
+        if ("quality".equals(tuningMode)) return 1;
+        if ("stable".equals(tuningMode)) return 2;
+        return 0;
     }
 
     static String routeFor(Context context, String address) {
@@ -79,15 +94,19 @@ public final class AutoBitrateManager {
         private final boolean vpnInvite;
         private final int downstreamEstimateKbps;
         private final ThroughputHistory throughputHistory = new ThroughputHistory();
-        private final AutoBitratePolicy.Feedback feedback;
+        private final byte[] feedbackState;
 
-        private Session(StreamPath path, int budgetKbps, boolean holdQuality) {
+        private Session(StreamPath path, int budgetKbps, int selectedKbps, boolean holdQuality) {
             this.route = path.route;
             this.vpnInvite = path.vpnInvite;
             this.ceilingKbps = budgetKbps;
-            this.selectedKbps = AutoBitratePolicy.handshakeBudget(budgetKbps, vpnInvite);
+            this.selectedKbps = selectedKbps;
             this.downstreamEstimateKbps = path.downstreamKbps;
-            this.feedback = new AutoBitratePolicy.Feedback(path.vpnTransport, selectedKbps, ceilingKbps, holdQuality);
+            this.feedbackState = new byte[88];
+            if (!MoonBridge.rustAutoBitrateFeedbackInit(feedbackState, path.vpnTransport,
+                    selectedKbps, ceilingKbps, holdQuality)) {
+                throw new IllegalStateException("Could not initialize Rust bitrate feedback state");
+            }
         }
 
         public int getSelectedKbps() { return selectedKbps; }
@@ -110,8 +129,8 @@ public final class AutoBitrateManager {
             throughputHistory.add(nowMs, receivedKbps);
         }
 
-        public int nextEncoderTarget(int applied, int received, int lost, int frames, int rttMs, long nowMs) {
-            return feedback.nextEncoderTarget(applied, received, lost, frames, rttMs, nowMs);
+        public synchronized int nextEncoderTarget(int applied, int received, int lost, int frames, int rttMs, long nowMs) {
+            return MoonBridge.rustAutoBitrateFeedbackStep(feedbackState, applied, received, lost, frames, rttMs, nowMs);
         }
     }
 }

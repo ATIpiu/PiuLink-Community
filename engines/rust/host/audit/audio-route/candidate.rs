@@ -1,6 +1,8 @@
-mod engine_config;
 mod audio_format;
 mod audio_route {
+    use anyhow::{Context, Result};
+    struct AudioSinks { physical: Option<String>, virtual_sink: Option<String> }
+    struct Route { local_playback: bool, sinks: AudioSinks }
     include!("audio_route.rs");
 
     pub fn compare(args: &[String]) {

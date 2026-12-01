@@ -10,6 +10,32 @@ public static class PairedDeviceTrust
     {
         var pairs = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         var disabled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (fingerprint, id, enabled) in Entries(root))
+        {
+            if (!enabled)
+            {
+                disabled.Add(fingerprint);
+                continue;
+            }
+            if (string.IsNullOrEmpty(id)) continue;
+            if (!pairs.TryGetValue(fingerprint, out var ids)) pairs.Add(fingerprint, ids = new());
+            ids.Add(id);
+        }
+        foreach (var fingerprint in disabled) pairs.Remove(fingerprint);
+        return pairs;
+    }
+
+    public static List<string> ReadIdsForRemoval(JsonElement root, string fingerprint) =>
+        Entries(root)
+            .Where(entry => string.Equals(entry.Fingerprint, fingerprint, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrEmpty(entry.Id))
+            // Keep a disabling duplicate in place until every enabled copy has been removed.
+            .OrderByDescending(entry => entry.Enabled)
+            .Select(entry => entry.Id!)
+            .ToList();
+
+    private static IEnumerable<(string Fingerprint, string? Id, bool Enabled)> Entries(JsonElement root)
+    {
         foreach (var device in root.GetProperty("named_devices").EnumerateArray())
         {
             if (!device.TryGetProperty("cert", out var cert) || cert.ValueKind != JsonValueKind.String) continue;
@@ -24,18 +50,10 @@ public static class PairedDeviceTrust
                 continue;
             }
 
-            if (device.TryGetProperty("enabled", out var enabled) && !IsEnabled(enabled))
-            {
-                disabled.Add(fingerprint);
-                continue;
-            }
-            if (!device.TryGetProperty("uuid", out var id) || id.ValueKind != JsonValueKind.String ||
-                string.IsNullOrEmpty(id.GetString())) continue;
-            if (!pairs.TryGetValue(fingerprint, out var ids)) pairs.Add(fingerprint, ids = new());
-            ids.Add(id.GetString()!);
+            var id = device.TryGetProperty("uuid", out var identifier) && identifier.ValueKind == JsonValueKind.String
+                ? identifier.GetString() : null;
+            yield return (fingerprint, id, !device.TryGetProperty("enabled", out var enabled) || IsEnabled(enabled));
         }
-        foreach (var fingerprint in disabled) pairs.Remove(fingerprint);
-        return pairs;
     }
 
     private static bool IsEnabled(JsonElement enabled) => enabled.ValueKind switch

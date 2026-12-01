@@ -51,6 +51,8 @@ LOCAL_C_INCLUDES := $(LOCAL_PATH)/moonlight-common-c/enet/include \
                     $(LOCAL_PATH)/moonlight-common-c/reedsolomon \
                     $(LOCAL_PATH)/moonlight-common-c/src \
 
+LOCAL_C_INCLUDES += $(LOCAL_PATH)/../../../../../../engines/rust/integration/portable
+
 LOCAL_CFLAGS := -DHAS_SOCKLEN_T=1 -DLC_ANDROID -DHAVE_CLOCK_GETTIME=1
 
 ifeq ($(NDK_DEBUG),1)

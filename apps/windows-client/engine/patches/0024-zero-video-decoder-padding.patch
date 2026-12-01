@@ -1,0 +1,24 @@
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -1744,7 +1744,10 @@
+     }
+ 
+     // Ensure the decoder buffer is large enough
+-    m_DecodeBuffer.reserve(requiredBufferSize + AV_INPUT_BUFFER_PADDING_SIZE);
++    const int paddedSize = requiredBufferSize + AV_INPUT_BUFFER_PADDING_SIZE;
++    if (m_DecodeBuffer.size() < paddedSize) {
++        m_DecodeBuffer.resize(paddedSize);
++    }
+ 
+     int offset = 0;
+     while (entry != nullptr) {
+@@ -1754,6 +1757,9 @@
+ 
+     m_Pkt->data = reinterpret_cast<uint8_t*>(m_DecodeBuffer.data());
+     m_Pkt->size = offset;
++    // FFmpeg may read past the payload into this padding. Reused buffers can
++    // contain bytes from a previous, larger frame here.
++    SDL_memset(m_Pkt->data + offset, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+ 
+     if (isIdr) {
+         m_Pkt->flags = AV_PKT_FLAG_KEY;

@@ -21,8 +21,19 @@ parser.add_argument("--openssl", required=True, type=Path)
 parser.add_argument("--port", required=True, type=int)
 parser.add_argument("--check-catalog", action="store_true")
 parser.add_argument("--check-lifecycle", action="store_true")
+parser.add_argument("--check-pairing-changes", action="store_true")
+parser.add_argument("--check-configuration", action="store_true")
+parser.add_argument("--check-csrf", action="store_true")
+parser.add_argument("--check-password", action="store_true")
+parser.add_argument("--check-readonly-management", action="store_true")
+parser.add_argument("--check-browse", action="store_true")
+parser.add_argument("--check-logs", action="store_true")
+parser.add_argument("--check-cover-upload", action="store_true")
+parser.add_argument("--check-reset-display-persistence", action="store_true")
+parser.add_argument("--check-vigembus-install", action="store_true")
+parser.add_argument("--expected-vigembus-version", default="")
 args = parser.parse_args()
-if args.check_catalog or args.check_lifecycle:
+if args.check_catalog or args.check_lifecycle or args.check_reset_display_persistence:
     # A launch binds the media sockets even when the test only requests negotiation.
     for offset in (9, 10, 11):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -32,6 +43,10 @@ assert host.with_name("piulink-device-access.required").is_file()
 env = dict(os.environ, PIULINK_BIND_ADDRESS="127.0.0.1")
 with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
     profile = Path(tmp)
+    if any((args.check_readonly_management, args.check_browse, args.check_logs,
+            args.check_cover_upload, args.check_password, args.check_reset_display_persistence,
+            args.check_vigembus_install)):
+        env["LOCALAPPDATA"] = str(profile)
     (profile / "openssl.cnf").write_text("[req]\ndistinguished_name=dn\n[dn]\n")
     for name in ("host", "client", "held"):
         subprocess.run([args.openssl.resolve(), "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
@@ -48,19 +63,25 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
                       "named_devices": [{"name": "held", "uuid": "existing", "cert": held, "enabled": "false"}]}}
     path = profile / "state.json"
     path.write_text(json.dumps(state))
-    def launch():
-        return subprocess.Popen([host, profile, str(args.port), "PairingAudit"], env=env,
+    def launch(directory=profile, *, executable=host):
+        return subprocess.Popen([executable, directory, str(args.port), "PairingAudit"], env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def request(client, port, route, headers, body=None):
+    def connection(client, port):
         tls = ssl.create_default_context(cafile=str(profile / "host.pem"))
         if client:
             tls.load_cert_chain(profile / (client + ".pem"), profile / (client + "-key.pem"))
-        conn = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=3)
+        return http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=3)
+
+    def request(client, port, route, headers, body=None, method=None, *, include_headers=False):
+        conn = connection(client, port)
         try:
-            conn.request("POST" if body is not None else "GET", route, body=body, headers=headers)
+            conn.request(method or ("POST" if body is not None else "GET"), route, body=body, headers=headers)
             resp = conn.getresponse()
-            return resp.status, resp.read()
+            data = resp.read()
+            if include_headers:
+                return resp.status, data, dict(resp.getheaders())
+            return resp.status, data
         finally:
             conn.close()
 
@@ -110,7 +131,7 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
                 runpy.run_path(str(script))["check"](profile, args.port, request, header)
             try:
                 status, _ = request("held", args.port-5, "/serverinfo?uniqueid=qa", {})
-            except (ssl.SSLError, ConnectionResetError, http.client.RemoteDisconnected):
+            except (ssl.SSLError, ConnectionResetError, ConnectionAbortedError, http.client.RemoteDisconnected):
                 pass
             else:
                 assert status in (401, 403)
@@ -150,4 +171,34 @@ with tempfile.TemporaryDirectory(prefix="PiuLink-profile-test-") as tmp:
             proc.wait(timeout=10)
     path.write_bytes(saved)
     verify(imported_id)
+    if args.check_configuration:
+        script = Path(__file__).resolve().parents[1] / "engine-config/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
+    if args.check_csrf:
+        script = Path(__file__).resolve().parents[1] / "admin-csrf/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, connection, launch, header)
+    if args.check_readonly_management:
+        script = Path(__file__).resolve().parents[1] / "admin-readonly/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header, args.expected_vigembus_version)
+    if args.check_vigembus_install:
+        script = Path(__file__).resolve().parents[1] / "vigembus-install/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header, host)
+    if args.check_browse:
+        script = Path(__file__).resolve().parents[1] / "admin-browse/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
+    if args.check_reset_display_persistence:
+        script = Path(__file__).resolve().parents[1] / "reset-display-persistence/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
+    if args.check_logs:
+        script = Path(__file__).resolve().parents[1] / "admin-logs/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
+    if args.check_cover_upload:
+        script = Path(__file__).resolve().parents[1] / "cover-upload/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
+    if args.check_password:
+        script = Path(__file__).resolve().parents[1] / "admin-password/wire_test.py"
+        runpy.run_path(str(script))["check"](profile, args.port, request, launch, header)
+    if args.check_pairing_changes:
+        script = Path(__file__).with_name("wire_test.py")
+        runpy.run_path(str(script))["check"](profile, args.port, request, connection, launch, header, imported_id)
     print("Legacy import, authenticated list, paired TLS, restart, failed import and recovery passed.")

@@ -76,17 +76,17 @@ src/confighttp.cpp,163,204,authenticate,unreviewed
 src/confighttp.cpp,212,225,not_found,unreviewed
 src/confighttp.cpp,233,247,bad_request,unreviewed
 src/confighttp.cpp,255,279,check_content_type,unreviewed
-src/confighttp.cpp,286,299,get_client_id,unreviewed
-src/confighttp.cpp,306,325,generate_csrf_token,unreviewed
-src/confighttp.cpp,335,362,validate_stored_csrf_token,unreviewed
-src/confighttp.cpp,364,421,validate_csrf_token,unreviewed
-src/confighttp.cpp,429,443,check_app_index,unreviewed
+src/confighttp.cpp,286,299,get_client_id,native credential generation binding (audit/admin-csrf)
+src/confighttp.cpp,306,325,generate_csrf_token,single account CSRF issuance replayed and HTTPS tested (audit/admin-csrf)
+src/confighttp.cpp,335,362,validate_stored_csrf_token,credential-scoped CSRF verification replayed and HTTPS tested (audit/admin-csrf)
+src/confighttp.cpp,364,421,validate_csrf_token,native header validation and origin restrictions (audit/admin-csrf)
+src/confighttp.cpp,429,443,check_app_index,cover index boundaries replayed (audit/app-cover)
 src/confighttp.cpp,453,475,getPage,unreviewed
 src/confighttp.cpp,484,493,getFaviconImage,unreviewed
 src/confighttp.cpp,502,511,getSunshineLogoImage,unreviewed
 src/confighttp.cpp,519,522,isChildPath,unreviewed
 src/confighttp.cpp,529,565,getAsset,unreviewed
-src/confighttp.cpp,574,587,getCSRFToken,unreviewed
+src/confighttp.cpp,574,587,getCSRFToken,authenticated CSRF response verified on loopback HTTPS (audit/admin-csrf)
 src/confighttp.cpp,596,647,getApps,unreviewed
 src/confighttp.cpp,681,747,saveApp,unreviewed
 src/confighttp.cpp,756,773,closeApp,unreviewed
@@ -96,24 +96,24 @@ src/confighttp.cpp,862,898,updateClient,unreviewed
 src/confighttp.cpp,913,948,unpair,unreviewed
 src/confighttp.cpp,957,975,unpairAll,unreviewed
 src/confighttp.cpp,984,1003,getConfig,unreviewed
-src/confighttp.cpp,1012,1021,getLocale,unreviewed
+src/confighttp.cpp,1012,1021,getLocale,locale response replayed and Windows HTTPS tested (audit/admin-readonly)
 src/confighttp.cpp,1038,1076,saveConfig,unreviewed
-src/confighttp.cpp,1087,1141,getCover,unreviewed
-src/confighttp.cpp,1157,1204,uploadCover,unreviewed
+src/confighttp.cpp,1087,1141,getCover,cover status and payload replayed with Windows HTTPS integration (audit/app-cover)
+src/confighttp.cpp,1157,1204,uploadCover,replay and Windows TLS replacement rollback and paired retrieval verified; live CDN open (audit/cover-upload)
 src/confighttp.cpp,1214,1229,managePiuLinkDeviceAccess,unreviewed
 src/confighttp.cpp,1231,1262,preparePiuLinkDisplay,unreviewed
 src/confighttp.cpp,1264,1280,getPiuLinkState,unreviewed
-src/confighttp.cpp,1282,1295,getLogs,unreviewed
-src/confighttp.cpp,1314,1376,savePassword,unreviewed
-src/confighttp.cpp,1392,1427,savePin,unreviewed
-src/confighttp.cpp,1436,1451,resetDisplayDevicePersistence,unreviewed
+src/confighttp.cpp,1282,1295,getLogs,headers and text replayed with paired history restart verified; legacy log path intentionally excluded (audit/admin-logs)
+src/confighttp.cpp,1314,1376,savePassword,Windows Rust replay and HTTPS tests with disposable vault and recovery; installed UI acceptance open (audit/admin-password)
+src/confighttp.cpp,1392,1427,savePin,replayed and Windows standalone HTTPS tested; gated refusal retained (audit/admin-pin)
+src/confighttp.cpp,1436,1451,resetDisplayDevicePersistence,replayed and isolated Windows HTTPS reset checked with retained lease (audit/reset-display-persistence)
 src/confighttp.cpp,1460,1474,restart,unreviewed
-src/confighttp.cpp,1483,1532,getViGEmBusStatus,unreviewed
+src/confighttp.cpp,1483,1532,getViGEmBusStatus,driver metadata response replayed and Windows HTTPS tested (audit/admin-readonly)
 src/confighttp.cpp,1541,1602,installViGEmBus,unreviewed
-src/confighttp.cpp,1610,1621,is_browsable_executable,unreviewed
+src/confighttp.cpp,1610,1621,is_browsable_executable,browse filters replayed with Windows filesystem fixture (audit/admin-browse)
 src/confighttp.cpp,1628,1643,get_windows_drives,unreviewed
-src/confighttp.cpp,1652,1704,build_browse_entries,unreviewed
-src/confighttp.cpp,1715,1789,browseDirectory,unreviewed
+src/confighttp.cpp,1652,1704,build_browse_entries,Windows directory entries replayed; UNC and restricted paths open (audit/admin-browse)
+src/confighttp.cpp,1715,1789,browseDirectory,Windows roots and fallback replayed; UNC and restricted paths open (audit/admin-browse)
 src/confighttp.cpp,1791,1899,start,unreviewed
 src/crypto.cpp,15,18,cert_chain_t::cert_chain_t,unreviewed
 src/crypto.cpp,20,25,cert_chain_t::add,unreviewed
@@ -180,7 +180,7 @@ src/display_device.cpp,748,758,map_output_name,unreviewed
 src/display_device.cpp,760,774,configure_display,unreviewed
 src/display_device.cpp,776,791,configure_display,unreviewed
 src/display_device.cpp,793,796,revert_configuration,unreviewed
-src/display_device.cpp,798,811,reset_persistence,unreviewed
+src/display_device.cpp,798,811,reset_persistence,pinned reset and file clear replayed; independent Rust recovery ownership preserved (audit/reset-display-persistence)
 src/display_device.cpp,813,823,enumerate_devices,unreviewed
 src/display_device.cpp,825,852,parse_configuration,unreviewed
 src/entry_handler.cpp,29,35,launch_ui,unreviewed
@@ -205,9 +205,9 @@ src/file_handler.cpp,26,33,make_directory,unreviewed
 src/file_handler.cpp,35,43,read_file,unreviewed
 src/file_handler.cpp,45,55,write_file,unreviewed
 src/httpcommon.cpp,46,67,init,unreviewed
-src/httpcommon.cpp,69,94,save_user_creds,unreviewed
+src/httpcommon.cpp,69,94,save_user_creds,authenticated verifier and managed vault writes tested (legacy first-run provisioning excluded)
 src/httpcommon.cpp,96,112,user_creds_exist,unreviewed
-src/httpcommon.cpp,114,126,reload_user_creds,unreviewed
+src/httpcommon.cpp,114,126,reload_user_creds,profile verifier readback and interrupted managed vault write recovery tested
 src/httpcommon.cpp,128,177,create_creds,unreviewed
 src/httpcommon.cpp,179,213,download_file,unreviewed
 src/httpcommon.cpp,215,220,url_escape,unreviewed
@@ -239,25 +239,25 @@ src/input.cpp,353,363,print,unreviewed
 src/input.cpp,369,378,print,unreviewed
 src/input.cpp,384,391,print,unreviewed
 src/input.cpp,393,442,print,unreviewed
-src/input.cpp,444,451,passthrough,unreviewed
+src/input.cpp,444,451,passthrough,relative mouse configuration gate replayed (audit/input-policy)
 src/input.cpp,460,506,client_to_touchport,unreviewed
 src/input.cpp,515,526,multiply_polar_by_cartesian_scalar,unreviewed
 src/input.cpp,528,539,scale_client_contact_area,unreviewed
-src/input.cpp,541,589,passthrough,unreviewed
-src/input.cpp,591,650,passthrough,unreviewed
+src/input.cpp,541,589,passthrough,absolute mouse gate replayed; geometry recorded at audit/absolute-pointer (audit/input-policy)
+src/input.cpp,591,650,passthrough,absolute-pointer release timing replayed and encrypted Windows Sandbox delivery checked (audit/input-policy)
 src/input.cpp,652,659,map_keycode,unreviewed
 src/input.cpp,664,694,update_shortcutFlags,unreviewed
 src/input.cpp,696,711,is_modifier,unreviewed
 src/input.cpp,713,741,send_key_and_modifiers,unreviewed
 src/input.cpp,743,753,repeat_key,unreviewed
-src/input.cpp,755,808,passthrough,unreviewed
-src/input.cpp,815,831,passthrough,unreviewed
-src/input.cpp,838,854,passthrough,unreviewed
-src/input.cpp,856,863,passthrough,unreviewed
+src/input.cpp,755,808,passthrough,keyboard gate replayed and Windows delivery checked; mapping and repeat branches open (audit/input-policy)
+src/input.cpp,815,831,passthrough,vertical wheel enable and remainder replayed; encrypted Windows delivery verified (audit/input-policy)
+src/input.cpp,838,854,passthrough,horizontal wheel enable and remainder replayed; encrypted Windows delivery verified (audit/input-policy)
+src/input.cpp,856,863,passthrough,Unicode enable gate replayed and Windows text delivery checked (audit/input-policy)
 src/input.cpp,870,903,passthrough,unreviewed
 src/input.cpp,911,928,monitor_touch_port,unreviewed
-src/input.cpp,935,979,passthrough,unreviewed
-src/input.cpp,986,1032,passthrough,unreviewed
+src/input.cpp,935,979,passthrough,touch configuration gate replayed; native events recorded at audit/pen-touch (audit/input-policy)
+src/input.cpp,986,1032,passthrough,pen configuration gate replayed; native events recorded at audit/pen-touch (audit/input-policy)
 src/input.cpp,1039,1065,passthrough,unreviewed
 src/input.cpp,1072,1097,passthrough,unreviewed
 src/input.cpp,1104,1127,passthrough,unreviewed
@@ -336,7 +336,7 @@ src/network.cpp,157,164,encryption_mode_for_address,unreviewed
 src/network.cpp,166,183,host_create,unreviewed
 src/network.cpp,185,195,free_host,unreviewed
 src/network.cpp,197,207,map_port,unreviewed
-src/network.cpp,214,235,mdns_instance_name,unreviewed
+src/network.cpp,214,235,mdns_instance_name,mDNS name replayed (audit/mdns)
 src/nvenc/nvenc_base.cpp,29,57,quality_preset_guid_from_number,unreviewed
 src/nvenc/nvenc_base.cpp,59,61,equal_guids,unreviewed
 src/nvenc/nvenc_base.cpp,63,86,quality_preset_string_from_guid,unreviewed
@@ -411,7 +411,7 @@ src/nvhttp.cpp,575,623,clientpairingsecret,unreviewed
 src/nvhttp.cpp,639,656,print_req,unreviewed
 src/nvhttp.cpp,659,675,not_found,unreviewed
 src/nvhttp.cpp,678,779,pair,unreviewed
-src/nvhttp.cpp,781,832,pin,unreviewed
+src/nvhttp.cpp,781,832,pin,held standalone request selection and gated refusal verified (audit/admin-pin)
 src/nvhttp.cpp,835,932,serverinfo,unreviewed
 src/nvhttp.cpp,934,947,get_all_clients,unreviewed
 src/nvhttp.cpp,949,975,applist,unreviewed
@@ -689,13 +689,13 @@ src/platform/windows/misc.cpp,1255,1257,unset_env,unreviewed
 src/platform/windows/misc.cpp,1264,1288,prgrp_enum_windows,unreviewed
 src/platform/windows/misc.cpp,1290,1329,request_process_group_exit,unreviewed
 src/platform/windows/misc.cpp,1331,1341,process_group_running,unreviewed
-src/platform/windows/misc.cpp,1343,1353,to_sockaddr,unreviewed
-src/platform/windows/misc.cpp,1355,1366,to_sockaddr,unreviewed
+src/platform/windows/misc.cpp,1343,1353,to_sockaddr,IPv4 media QoS replayed (audit/traffic-qos)
+src/platform/windows/misc.cpp,1355,1366,to_sockaddr,IPv6 and link-local media QoS replayed (audit/traffic-qos)
 src/platform/windows/misc.cpp,1370,1471,send_batch,unreviewed
 src/platform/windows/misc.cpp,1473,1551,send,unreviewed
-src/platform/windows/misc.cpp,1555,1557,qos_t,unreviewed
-src/platform/windows/misc.cpp,1559,1564,~qos_t,unreviewed
-src/platform/windows/misc.cpp,1578,1685,enable_socket_qos,unreviewed
+src/platform/windows/misc.cpp,1555,1557,qos_t,media registration replayed (audit/traffic-qos)
+src/platform/windows/misc.cpp,1559,1564,~qos_t,media removal replayed and LAN tested (audit/traffic-qos)
+src/platform/windows/misc.cpp,1578,1685,enable_socket_qos,same-family and mapped media flows replayed and UDP recovery tested (audit/traffic-qos)
 src/platform/windows/misc.cpp,1687,1693,qpc_counter,unreviewed
 src/platform/windows/misc.cpp,1695,1707,qpc_time_difference,unreviewed
 src/platform/windows/misc.cpp,1709,1716,get_host_name,unreviewed
@@ -704,7 +704,7 @@ src/platform/windows/misc.cpp,1731,1735,~win32_high_precision_timer,unreviewed
 src/platform/windows/misc.cpp,1737,1755,sleep_for,unreviewed
 src/platform/windows/misc.cpp,1757,1759,() override,unreviewed
 src/platform/windows/misc.cpp,1765,1767,create_high_precision_timer,unreviewed
-src/platform/windows/misc.cpp,1769,1794,getFileVersionInfo,unreviewed
+src/platform/windows/misc.cpp,1769,1794,getFileVersionInfo,ViGEm driver version boundaries replayed and installed version read (audit/admin-readonly)
 src/platform/windows/misc.cpp,1796,1798,resolve_render_device,unreviewed
 src/platform/windows/nvprefs/driver_settings.cpp,16,20,nvapi_error_message,unreviewed
 src/platform/windows/nvprefs/driver_settings.cpp,22,25,fill_nvapi_string,unreviewed
@@ -766,12 +766,12 @@ src/platform/windows/nvprefs/undo_file.cpp,80,92,undo_file_t::delete_file,unrevi
 src/platform/windows/nvprefs/undo_file.cpp,94,123,undo_file_t::write_undo_data,unreviewed
 src/platform/windows/nvprefs/undo_file.cpp,125,156,undo_file_t::read_undo_data,unreviewed
 src/platform/windows/nvprefs/undo_file.h,29,29,undo_file_t,unreviewed
-src/platform/windows/publish.cpp,96,104,register_cb,unreviewed
-src/platform/windows/publish.cpp,106,170,service,unreviewed
-src/platform/windows/publish.cpp,174,182,mdns_registration_t,unreviewed
-src/platform/windows/publish.cpp,184,193,~mdns_registration_t,unreviewed
-src/platform/windows/publish.cpp,199,215,load_funcs,unreviewed
-src/platform/windows/publish.cpp,217,226,start,unreviewed
+src/platform/windows/publish.cpp,96,104,register_cb,mDNS completion replayed and Windows tested (audit/mdns)
+src/platform/windows/publish.cpp,106,170,service,mDNS descriptor and operations replayed and Windows tested (audit/mdns)
+src/platform/windows/publish.cpp,174,182,mdns_registration_t,mDNS registration Windows tested (audit/mdns)
+src/platform/windows/publish.cpp,184,193,~mdns_registration_t,mDNS deregistration Windows tested (audit/mdns)
+src/platform/windows/publish.cpp,199,215,load_funcs,mDNS dynamic loading Windows tested (audit/mdns)
+src/platform/windows/publish.cpp,217,226,start,mDNS worker Windows tested (audit/mdns)
 src/platform/windows/utf_utils.cpp,15,39,from_utf8,unreviewed
 src/platform/windows/utf_utils.cpp,41,65,to_utf8,unreviewed
 src/process.cpp,50,52,~deinit_t,unreviewed
@@ -788,8 +788,8 @@ src/process.cpp,378,380,proc_t::get_last_run_app_name,unreviewed
 src/process.cpp,382,389,proc_t::~proc_t,unreviewed
 src/process.cpp,391,410,find_match,unreviewed
 src/process.cpp,412,465,parse_env_val,unreviewed
-src/process.cpp,472,499,check_valid_png,unreviewed
-src/process.cpp,501,546,validate_app_image_path,unreviewed
+src/process.cpp,472,499,check_valid_png,PNG signature and invalid cover paths replayed (audit/app-cover)
+src/process.cpp,501,546,validate_app_image_path,default and custom cover paths replayed (audit/app-cover)
 src/process.cpp,548,581,calculate_sha256,unreviewed
 src/process.cpp,583,587,calculate_crc32,unreviewed
 src/process.cpp,589,618,calculate_app_id,unreviewed
@@ -868,44 +868,44 @@ src/stat_trackers.cpp,10,12,one_digit_after_decimal,unreviewed
 src/stat_trackers.cpp,14,16,two_digits_after_decimal,unreviewed
 src/stat_trackers.h,26,37,collect_and_callback_on_interval,unreviewed
 src/stat_trackers.h,39,41,reset,unreviewed
-src/stream.cpp,91,93,payload,unreviewed
-src/stream.cpp,122,124,payload,unreviewed
-src/stream.cpp,146,148,payload,unreviewed
-src/stream.cpp,223,225,payload,unreviewed
-src/stream.cpp,237,239,round_to_pkcs7_padded,unreviewed
-src/stream.cpp,251,259,encode_audio,unreviewed
-src/stream.cpp,261,265,while_starting_do_nothing,unreviewed
-src/stream.cpp,269,273,bind,unreviewed
-src/stream.cpp,296,298,map,unreviewed
-src/stream.cpp,300,309,send,unreviewed
-src/stream.cpp,311,313,flush,unreviewed
-src/stream.cpp,427,475,encode_control,unreviewed
-src/stream.cpp,482,545,control_server_t::get_session,unreviewed
-src/stream.cpp,554,571,control_server_t::call,unreviewed
-src/stream.cpp,573,613,control_server_t::iterate,unreviewed
-src/stream.cpp,633,635,data,unreviewed
-src/stream.cpp,637,639,prefix,unreviewed
-src/stream.cpp,641,643,size,unreviewed
-src/stream.cpp,646,722,encode,unreviewed
-src/stream.cpp,732,768,concat_and_insert,unreviewed
-src/stream.cpp,770,785,replace,unreviewed
-src/stream.cpp,793,896,send_feedback_msg,unreviewed
-src/stream.cpp,898,925,send_hdr_mode,unreviewed
-src/stream.cpp,927,936,send_piulink_ack,unreviewed
-src/stream.cpp,938,1232,controlBroadcastThread,unreviewed
-src/stream.cpp,1234,1327,recvThread,unreviewed
-src/stream.cpp,1329,1679,videoBroadcastThread,unreviewed
-src/stream.cpp,1681,1784,audioBroadcastThread,unreviewed
-src/stream.cpp,1786,1851,start_broadcast,unreviewed
-src/stream.cpp,1853,1885,end_broadcast,unreviewed
-src/stream.cpp,1887,1938,recv_ping,unreviewed
-src/stream.cpp,1940,1960,videoThread,unreviewed
-src/stream.cpp,1962,1982,audioThread,unreviewed
-src/stream.cpp,1987,1989,state,unreviewed
-src/stream.cpp,1991,2000,stop,unreviewed
-src/stream.cpp,2002,2054,join,unreviewed
-src/stream.cpp,2056,2096,start,unreviewed
-src/stream.cpp,2098,2168,alloc,unreviewed
+src/stream.cpp,91,93,payload,verified (audit/stream-functions.md)
+src/stream.cpp,122,124,payload,verified (audit/stream-functions.md)
+src/stream.cpp,146,148,payload,verified (audit/stream-functions.md)
+src/stream.cpp,223,225,payload,verified (audit/stream-functions.md)
+src/stream.cpp,237,239,round_to_pkcs7_padded,partial (audit/stream-functions.md)
+src/stream.cpp,251,259,encode_audio,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,261,265,while_starting_do_nothing,partial (audit/stream-functions.md)
+src/stream.cpp,269,273,bind,partial (audit/stream-functions.md)
+src/stream.cpp,296,298,map,partial (audit/stream-functions.md)
+src/stream.cpp,300,309,send,partial (audit/stream-functions.md)
+src/stream.cpp,311,313,flush,partial (audit/stream-functions.md)
+src/stream.cpp,427,475,encode_control,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,482,545,control_server_t::get_session,partial (audit/stream-functions.md)
+src/stream.cpp,554,571,control_server_t::call,partial (audit/stream-functions.md)
+src/stream.cpp,573,613,control_server_t::iterate,partial (audit/stream-functions.md)
+src/stream.cpp,633,635,data,verified (audit/stream-functions.md)
+src/stream.cpp,637,639,prefix,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,641,643,size,verified (audit/stream-functions.md)
+src/stream.cpp,646,722,encode,partial (audit/stream-functions.md)
+src/stream.cpp,732,768,concat_and_insert,partial (audit/stream-functions.md)
+src/stream.cpp,770,785,replace,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,793,896,send_feedback_msg,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,898,925,send_hdr_mode,partial (audit/stream-functions.md)
+src/stream.cpp,927,936,send_piulink_ack,verified (audit/stream-functions.md)
+src/stream.cpp,938,1232,controlBroadcastThread,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,1234,1327,recvThread,partial (audit/stream-functions.md)
+src/stream.cpp,1329,1679,videoBroadcastThread,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,1681,1784,audioBroadcastThread,partial (audit/stream-functions.md)
+src/stream.cpp,1786,1851,start_broadcast,partial (audit/stream-functions.md)
+src/stream.cpp,1853,1885,end_broadcast,partial (audit/stream-functions.md)
+src/stream.cpp,1887,1938,recv_ping,partial (audit/stream-functions.md)
+src/stream.cpp,1940,1960,videoThread,partial (audit/stream-functions.md)
+src/stream.cpp,1962,1982,audioThread,partial (audit/stream-functions.md)
+src/stream.cpp,1987,1989,state,partial (audit/stream-functions.md)
+src/stream.cpp,1991,2000,stop,partial (audit/stream-functions.md)
+src/stream.cpp,2002,2054,join,confirmed difference (audit/stream-functions.md)
+src/stream.cpp,2056,2096,start,partial (audit/stream-functions.md)
+src/stream.cpp,2098,2168,alloc,partial (audit/stream-functions.md)
 src/sync.h,20,22,lock,unreviewed
 src/sync.h,25,27,sync_t,unreviewed
 src/sync.h,29,38,&operator=(sync_t &&other) noexcept,unreviewed
@@ -1014,8 +1014,8 @@ src/upnp.cpp,38,51,status_string,unreviewed
 src/upnp.cpp,57,63,UPNP_GetValidIGDStatus,unreviewed
 src/upnp.cpp,67,92,deinit_t,unreviewed
 src/upnp.cpp,94,96,~deinit_t,unreviewed
-src/upnp.cpp,103,163,create_ipv6_pinholes,unreviewed
-src/upnp.cpp,173,274,map_upnp_port,unreviewed
+src/upnp.cpp,103,163,create_ipv6_pinholes,policy replayed and Windows loopback tested; physical router open (audit/upnp)
+src/upnp.cpp,173,274,map_upnp_port,policy replayed and Windows loopback tested; physical router open (audit/upnp)
 src/upnp.cpp,281,297,unmap_all_upnp_ports,unreviewed
 src/upnp.cpp,302,364,upnp_thread_proc,unreviewed
 src/upnp.cpp,370,376,start,unreviewed

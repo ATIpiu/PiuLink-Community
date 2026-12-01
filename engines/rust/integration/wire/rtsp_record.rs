@@ -2,9 +2,22 @@ use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes128Gcm, Nonce, Tag,
 };
-use std::slice;
-const HEADER: usize = 24;
+use std::{cmp::Ordering, slice};
+pub(crate) const HEADER: usize = 24;
 const ENCRYPTED: u32 = 1 << 31;
+
+pub(crate) fn encrypted_payload_length(type_and_length: [u8; 4]) -> Option<u32> {
+    let word = u32::from_be_bytes(type_and_length);
+    (word & ENCRYPTED != 0).then_some(word & !ENCRYPTED)
+}
+
+pub(crate) enum OpenError {
+    ShortHeader,
+    Unencrypted,
+    Partial,
+    Excess,
+    Authentication,
+}
 
 fn nonce(seq: u32, host: bool) -> [u8; 12] {
     let mut bytes = [0; 12];
@@ -31,17 +44,23 @@ pub(crate) fn seal(key: &[u8], host: bool, seq: u32, msg: &mut [u8]) -> bool {
     true
 }
 pub(crate) fn open(key: &[u8], host: bool, msg: &mut [u8]) -> bool {
-    if msg.len() <= HEADER || msg.len() - HEADER >= ENCRYPTED as usize {
-        return false;
+    open_checked(key, host, msg).is_ok()
+}
+
+pub(crate) fn open_checked(key: &[u8], host: bool, msg: &mut [u8]) -> Result<(), OpenError> {
+    if msg.len() <= HEADER {
+        return Err(OpenError::ShortHeader);
     }
     let (hdr, body) = msg.split_at_mut(HEADER);
-    if hdr[..4] != (ENCRYPTED | body.len() as u32).to_be_bytes() {
-        return false;
+    let length = encrypted_payload_length(hdr[..4].try_into().unwrap())
+        .ok_or(OpenError::Unencrypted)?;
+    match (length as usize).cmp(&body.len()) {
+        Ordering::Greater => return Err(OpenError::Partial),
+        Ordering::Less => return Err(OpenError::Excess),
+        Ordering::Equal => {}
     }
     let seq = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
-    let Ok(cipher) = Aes128Gcm::new_from_slice(key) else {
-        return false;
-    };
+    let cipher = Aes128Gcm::new_from_slice(key).map_err(|_| OpenError::Authentication)?;
     cipher
         .decrypt_in_place_detached(
             Nonce::from_slice(&nonce(seq, host)),
@@ -49,7 +68,7 @@ pub(crate) fn open(key: &[u8], host: bool, msg: &mut [u8]) -> bool {
             body,
             Tag::from_slice(&hdr[8..]),
         )
-        .is_ok()
+        .map_err(|_| OpenError::Authentication)
 }
 #[no_mangle]
 pub unsafe extern "C" fn pl_rtsp_record(

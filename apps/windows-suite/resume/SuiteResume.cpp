@@ -11,6 +11,7 @@
 #include <BootstrapperApplicationTypes.h>
 #include <BAFunctions.h>
 #include "InstallFolder.h"
+#include "UpgradePlan.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -115,6 +116,7 @@ void PlanInstallFolder(const Role& role, BOOL& cancel) {
     }
     if (FAILED(engine->SetVariableString(L"InstallFolder", root.c_str(), FALSE))) CancelInvalidLocation(cancel);
 }
+UpgradePlan upgradePlan;
 
 void RemoveOwnedStartup() {
     HKEY key;
@@ -243,10 +245,27 @@ HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID
             engine->SetVariableString(L"InstallFolder", savedInstallFolder.c_str(), FALSE);
             engine->SetVariableNumeric(L"WixStdBASuppressOptionsUI", 1);
         }
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONPLANBEGIN) {
+        upgradePlan.Begin();
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONPLANRELATEDBUNDLETYPE) {
+        const auto& bundle = *static_cast<const BA_ONPLANRELATEDBUNDLETYPE_ARGS*>(args);
+        auto& result = *static_cast<BA_ONPLANRELATEDBUNDLETYPE_RESULTS*>(results);
+        try { upgradePlan.RelatedType(bundle.wzBundleCode, result.requestedType); }
+        catch (const std::bad_alloc&) { result.fCancel = TRUE; }
+    } else if (message == BA_FUNCTIONS_MESSAGE_ONPLANRELATEDBUNDLE) {
+        const auto& bundle = *static_cast<const BA_ONPLANRELATEDBUNDLE_ARGS*>(args);
+        const auto& result = *static_cast<const BA_ONPLANRELATEDBUNDLE_RESULTS*>(results);
+        upgradePlan.RelatedRequest(bundle.wzBundleCode, result.requestedState);
     } else if (message == BA_FUNCTIONS_MESSAGE_ONPLANPACKAGEBEGIN) {
         const auto& pkg = *static_cast<const BA_ONPLANPACKAGEBEGIN_ARGS*>(args);
         auto& plan = *static_cast<BA_ONPLANPACKAGEBEGIN_RESULTS*>(results);
-        if (plan.requestedState == BOOTSTRAPPER_REQUEST_STATE_PRESENT) {
+        if (upgradePlan.WouldRemoveNewerComponent(pkg)) {
+            static_cast<BA_ONPLANPACKAGEBEGIN_RESULTS*>(results)->fCancel = TRUE;
+            wchar_t reason[256];
+            swprintf_s(reason, L"PiuLink suite upgrade stopped before applying changes: installed %s is newer than the bundled MSI and the previous suite is scheduled for removal. Use a suite with an equal or newer %s.", pkg.wzPackageId, pkg.wzPackageId);
+            engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR, reason);
+        }
+        if (!plan.fCancel && plan.requestedState == BOOTSTRAPPER_REQUEST_STATE_PRESENT) {
             try {
                 for (const auto& role : roles) {
                     if (!wcscmp(pkg.wzPackageId, role.package)) PlanInstallFolder(role, plan.fCancel);

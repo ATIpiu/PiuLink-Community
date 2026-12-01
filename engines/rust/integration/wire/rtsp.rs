@@ -40,6 +40,49 @@ pub struct Message {
 type Allocate = unsafe extern "C" fn(usize) -> *mut c_void;
 type Free = unsafe extern "C" fn(*mut c_void);
 
+// The Windows client borrows every field during its synchronous exchange.
+// No ownership flags are set, so the native request never frees these fields.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn with_borrowed_request<const N: usize, R>(
+    command: &CStr,
+    target: &CStr,
+    fields: [Option<(&CStr, &CStr)>; N],
+    payload: *mut c_char,
+    payload_len: i32,
+    exchange: impl FnOnce(&mut Message) -> R,
+) -> R {
+    let mut items = fields.map(|field| {
+        field.map(|(name, value)| OptionItem {
+            flags: 0,
+            name: name.as_ptr().cast_mut(),
+            value: value.as_ptr().cast_mut(),
+            next: ptr::null_mut(),
+        })
+    });
+    let mut options = ptr::null_mut();
+    for item in items.iter_mut().rev().flatten() {
+        item.next = options;
+        options = item;
+    }
+    exchange(&mut Message {
+        kind: 0,
+        flags: 0,
+        seq: 0,
+        protocol: c"RTSP/1.0".as_ptr().cast_mut(),
+        options,
+        payload: payload.cast(),
+        payload_len,
+        buffer: ptr::null_mut(),
+        line: StartLine {
+            request: Request {
+                command: command.as_ptr().cast_mut(),
+                target: target.as_ptr().cast_mut(),
+            },
+        },
+    })
+}
+
 fn number(bytes: &[u8]) -> i32 {
     let mut at = 0;
     while at < bytes.len() && bytes[at].is_ascii_whitespace() {

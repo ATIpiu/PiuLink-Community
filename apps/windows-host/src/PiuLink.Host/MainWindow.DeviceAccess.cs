@@ -114,7 +114,7 @@ public partial class MainWindow
     {
         lock (_deviceAccessInitialization)
             return _deviceAccess ??= new(_sunshineApi,
-                () => _sunshineCredential ?? _sunshineManagedIdentity.TryRead(),
+                ReadSunshineCredential,
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "PiuLink", "Access", "devices-v1.json"), ApproveDeviceAsync, NotifyAuthorized, OnInvitationPresented);
     }

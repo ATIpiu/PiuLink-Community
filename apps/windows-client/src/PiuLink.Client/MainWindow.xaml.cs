@@ -93,16 +93,14 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     private Task? _streamFinished;
     private bool _launchingQt;
     private bool _saveFailed;
-    private bool _userRequestedDisconnect;
+    private long? _disconnectRequestedAt;
+    private bool UserRequestedDisconnect => _disconnectRequestedAt.HasValue;
     private bool _restarting;
     private readonly HostProbeService _probeService = new();
     private readonly LanHostDiscoveryService _discoveryService = new();
-    private readonly MoonlightEngineLocator _engineLocator = new();
     private readonly MoonlightQtEngineLocator _qtEngineLocator = new();
     private CancellationTokenSource? _refreshCancellation;
-    private MoonlightEngineLocation _engineLocation = new(false, null, "Not checked.");
     private MoonlightQtEngineLocation _qtEngineLocation = new(false, null, "Not checked.");
-    private MoonlightProcessService? _moonlight;
     private MoonlightQtCommandService? _qtMoonlight;
     private bool _closed;
     private bool _updatingMetadata;
@@ -138,11 +136,11 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         StreamSurface.Keyboard += (key,action,modifiers) => _activeStream?.Keyboard(key,action,modifiers);
         DataContext = this;
         Hosts.CollectionChanged += (_, _) => RefreshHomeDevices();
-        foreach (var combo in new[] { ResolutionCombo, FpsCombo, BitrateCombo, DisplayModeCombo, CodecCombo, AudioConfigCombo, CaptureSystemKeysCombo, ColorRangeCombo, GamepadDeadzoneCombo, HostDisplayCombo, DisplayScaleCombo })
+        foreach (var combo in new[] { ResolutionCombo, FpsCombo, BitrateCombo, AutoBitratePreferenceCombo, DisplayModeCombo, CodecCombo, AudioConfigCombo, CaptureSystemKeysCombo, ColorRangeCombo, GamepadDeadzoneCombo, HostDisplayCombo, DisplayScaleCombo })
             combo.SelectionChanged += StreamSetting_Changed;
-        foreach (var check in new[] { GatherWindowsCheckBox, HdrCheckBox, DesktopMouseCheckBox, AutoBitrateCheckBox, ContentAdaptiveCheckBox, PerformanceOverlayCheckBox,
+        foreach (var check in new[] { GatherWindowsCheckBox, HdrCheckBox, DesktopMouseCheckBox, AutoBitrateCheckBox, HoldQualityOnLossCheckBox, ContentAdaptiveCheckBox, PerformanceOverlayCheckBox,
                      VsyncCheckBox, FramePacingCheckBox, MultiControllerCheckBox, PlayAudioOnHostCheckBox, MuteOnFocusLossCheckBox,
-                     BackgroundGamepadCheckBox, SwapGamepadFaceButtonsCheckBox, VirtualGamepadEnabledCheckBox, Yuv444CheckBox }) {
+                     BackgroundGamepadCheckBox, SwapGamepadFaceButtonsCheckBox, VirtualGamepadEnabledCheckBox, Yuv444CheckBox, ShareClipboardCheckBox }) {
             check.Checked += StreamSetting_Changed;
             check.Unchecked += StreamSetting_Changed;
         }
@@ -184,26 +182,16 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         SectionMarker.Track(HomeNav);
 
         await ClientLog.WriteAsync("Client started");
-        _engineLocation = _engineLocator.Locate();
         _qtEngineLocation = _qtEngineLocator.Locate();
-        if (_engineLocation.IsAvailable && _engineLocation.ExecutablePath is not null)
-        {
-            _moonlight = new MoonlightProcessService(_engineLocation.ExecutablePath);
-        }
         if (_qtEngineLocation.IsAvailable && _qtEngineLocation.ExecutablePath is not null)
         {
             _qtMoonlight = new MoonlightQtCommandService(_qtEngineLocation.ExecutablePath);
         }
 
-        if (_moonlight is not null && _qtMoonlight is not null)
+        if (_qtMoonlight is not null)
         {
             EngineStatusBorder.Visibility = Visibility.Collapsed;
             EngineStatusBorder.Background = (Brush)FindResource("SuccessFillBrush");
-        }
-        else if (_moonlight is not null)
-        {
-            EngineStatusText.Text = "缺少配对组件，请修复安装后再配对。";
-            EngineStatusBorder.Background = (Brush)FindResource("ErrorFillBrush");
         }
         else
         {
@@ -274,9 +262,9 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 await SaveDraftsAsync();
                 _closed = true;
                 CancelAutomaticReconnect();
-                _userRequestedDisconnect = true;
+                _disconnectRequestedAt ??= Stopwatch.GetTimestamp();
                 if (!_launchingQt) _launchCancellation?.Cancel();
-                _activeStream?.Stop();
+                await RequestViewerStopAsync();
                 if (_streamFinished != null) await _streamFinished;
                 _closingAfterSave = true;
                 Close();
@@ -799,8 +787,10 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         using var launchCancellation = new CancellationTokenSource();
         _launchCancellation?.Cancel(); _launchCancellation = launchCancellation;
         var token = launchCancellation.Token;
+        using var clipboardCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        Task? clipboard = null;
         IStreamSession? launched = null;
-        HostEndpoint? sessionEndpoint = null;
+        GameStreamSessionControl? gameStreamControl = null;
         bool scheduleReconnect = false;
         try
         {
@@ -821,20 +811,20 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 new Progress<InviteConnectionStage>(stage => {
                     if (!_closed && !token.IsCancellationRequested) ScreenStatusText.Text = DescribeInviteStage(stage);
                 }));
-            sessionEndpoint = endpoint;
             ScreenStatusText.Text = "正在核对主机授权…";
             var accessPermit = await RequestDesktopGrantAsync(host, endpoint, token);
             await ClientLog.WriteAsync($"Stream preparation started for {host.Name}, app {appName}");
             var selectedDisplayId = HostDisplayCombo.SelectedItem is ComboBoxItem choice ? choice.Tag as string : host.DisplayId;
             _drafts[host.Id] = (profile, selectedDisplayId);
             ScreenStatusText.Text = "正在读取对方的屏幕…";
-            var inventory = await _companion.GetInventoryAsync(endpoint, token);
+            var (inventory, control) = await _companion.GetStreamingInventoryAsync(endpoint, token);
+            gameStreamControl = control;
             token.ThrowIfCancellationRequested();
             var display = privacy ? HostCompanionClient.ResolvePrivacyDisplay(inventory, profile)
                 : HostCompanionClient.ResolveStreamDisplay(inventory, selectedDisplayId, profile);
             ScreenStatusText.Text = "正在打开对方的桌面…";
             string sessionId;
-            try { sessionId = await _companion.PrepareAsync(endpoint, display, profile, token, accessPermit); }
+            try { sessionId = await _companion.PrepareAsync(control, display, profile, token, accessPermit); }
             catch (RetainedDisplayRouteException) when (manualSettingsChange && !token.IsCancellationRequested)
             {
                 if (_closed || SelectedHost?.Id != host.Id) return;
@@ -847,18 +837,13 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                     return;
                 }
                 token.ThrowIfCancellationRequested();
-                var quit = await _qtMoonlight.QuitAsync(endpoint, TimeSpan.FromSeconds(35), token);
-                if (!quit.IsSuccess) throw new IOException("Host 未确认结束原应用，已停止切换屏幕。");
-                sessionId = await _companion.PrepareAsync(endpoint, display, profile, token,
+                await control.QuitAsync(token);
+                sessionId = await _companion.PrepareAsync(control, display, profile, token,
                     await RequestDesktopGrantAsync(host, endpoint, token));
             }
             token.ThrowIfCancellationRequested();
             if (_closed || SelectedHost?.Id != host.Id) return;
-            // Select the bitrate once before the handshake. Runtime telemetry is
-            // diagnostic only and cannot change the target.
-            var launchProfile = profile.AutoBitrate
-                ? profile with { BitrateKbps = AutoBitrateController.RecommendedStartupKbps(endpoint, profile.Resolution, profile.FramesPerSecond), ContentAdaptive = false }
-                : profile with { ContentAdaptive = false };
+            var launchProfile = profile with { ContentAdaptive = false };
             _launchingQt = true;
             try { launched = await _qtMoonlight.LaunchStreamAsync(endpoint, appName, launchProfile, token); }
             finally { _launchingQt = false; }
@@ -869,7 +854,9 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             {
                 _activeEngineChannel = qtSession.Channel;
                 _lastEngineTelemetry = null;
-                _ = ReadEngineTelemetryAsync(qtSession.Channel, launchProfile.BitrateKbps, token);
+                _ = ReadEngineTelemetryAsync(qtSession.Channel, launchProfile, token);
+                if (profile.ShareClipboard)
+                    clipboard = SyncStreamClipboardAsync(endpoint, sessionId, clipboardCancellation.Token);
             }
             _activePrivacy = privacy;
             _activeStream = launched; _activeHost = host; _activeApp = appName;
@@ -911,16 +898,16 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             finally { _hostMutation.Release(); }
             await launched.WaitForExitAsync();
             await ClientLog.WriteAsync($"PiuLink stream exited for {host.Name} with code {launched.ExitCode}");
-            if (launched.ExitCode != 0 && !_userRequestedDisconnect) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:launched.ExitCode);
+            if (launched.ExitCode != 0 && !UserRequestedDisconnect) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:launched.ExitCode);
             scheduleReconnect = StreamReconnectPolicy.ShouldReconnect(
-                launched.ExitCode, _closed || _restarting || _userRequestedDisconnect || token.IsCancellationRequested, reconnectAttempt);
-            if (!_closed && SelectedHost?.Id == host.Id)
-                ScreenStatusText.Text = launched.ExitCode == 0 || _userRequestedDisconnect ? "远控已结束，可以重新连接。" : scheduleReconnect
+                launched.ExitCode, _closed || _restarting || UserRequestedDisconnect || token.IsCancellationRequested, reconnectAttempt);
+            if (!UserRequestedDisconnect && !_closed && SelectedHost?.Id == host.Id)
+                ScreenStatusText.Text = launched.ExitCode == 0 ? "远控已结束，可以重新连接。" : scheduleReconnect
                     ? "检测到串流异常中断，正在等待网络恢复…"
                     : $"串流异常退出（{launched.ExitCode}）。请检查 Host 和网络后重试。";
-            if (!_closed && SelectedHost?.Id == host.Id && _lastEngineTelemetry is { } finalSample && !scheduleReconnect)
+            if (!UserRequestedDisconnect && !_closed && SelectedHost?.Id == host.Id && _lastEngineTelemetry is { } finalSample && !scheduleReconnect)
             {
-                ScreenStatusText.Text = launched.ExitCode == 0 || _userRequestedDisconnect
+                ScreenStatusText.Text = launched.ExitCode == 0
                     ? $"串流已结束 · 最后 {finalSample.FramesPerSecond:F1} FPS，网络丢帧 {finalSample.NetworkDroppedPercent:F2}%，RTT {finalSample.RoundTripTimeMs} ms。"
                     : $"串流异常退出（{launched.ExitCode}）· 最后 {finalSample.FramesPerSecond:F1} FPS，网络丢帧 {finalSample.NetworkDroppedPercent:F2}%，RTT {finalSample.RoundTripTimeMs} ms。";
             }
@@ -935,53 +922,72 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (!_closed && SelectedHost?.Id == host.Id) ScreenStatusText.Text = "连接失败：" + exception.Message;
         }
         finally {
-            if (_userRequestedDisconnect && launched != null)
-            {
-                try
-                {
-                    // Pair/list/stream/quit must all use the packaged Qt engine's identity.
-                    var cleanup = await _qtMoonlight.QuitAsync(sessionEndpoint!, TimeSpan.FromSeconds(35), CancellationToken.None);
-                    if (cleanup.ExitCode != 0) throw new IOException("Qt quit exited with code " + cleanup.ExitCode);
-                }
-                catch (Exception exception) { await ClientLog.WriteAsync("Host session cleanup failed: " + exception.Message); }
-            }
+            using var disposeControl = gameStreamControl;
+            clipboardCancellation.Cancel();
+            if (clipboard != null) await clipboard;
+            var endRequested = UserRequestedDisconnect;
             await ResetVirtualGamepadAsync();
             StreamSurface.SetInputCapture(false);
             if (ReferenceEquals(_activeStream, launched)) { _activePrivacy = false; _activeStream = null; _activeHost = null; _activeApp = null; _activeEngineChannel = null; }
             _liveDesktop = null;
             if (ReferenceEquals(_launchCancellation, launchCancellation)) _launchCancellation = null;
             if (launched is not null) await launched.DisposeAsync();
-            try { if (sessionEndpoint != null) await _companion.AbortAsync(sessionEndpoint); }
-            catch (Exception cleanupError) { await ClientLog.WriteAsync("Display lease cleanup: " + cleanupError.Message); }
-            _streamingHosts.Remove(host.Id);
             if (!_closed) StreamOverlay.Visibility = Visibility.Collapsed;
+            var hostCleanupStarted = Stopwatch.GetTimestamp();
+            if (endRequested && !_closed && SelectedHost?.Id == host.Id)
+                ScreenStatusText.Text = "远控画面已关闭，正在结束 Host 会话…";
+            var hostConfirmed = await StreamHostCleanup.RunAsync(
+                endRequested && launched != null && gameStreamControl != null
+                    ? () => gameStreamControl.QuitAsync(CancellationToken.None) : null,
+                gameStreamControl != null ? () => _companion.AbortAsync(gameStreamControl) : null,
+                endRequested ? () => HostEndpoint.DisconnectInviteAsync(host.InviteLink) : null,
+                message => ClientLog.WriteAsync(message));
+            var cleanupElapsed = Stopwatch.GetElapsedTime(hostCleanupStarted);
+            if (endRequested)
+            {
+                if (!_closed && SelectedHost?.Id == host.Id)
+                    ScreenStatusText.Text = hostConfirmed
+                        ? "远控已结束，可以重新连接。"
+                        : "远控画面已关闭，Host 未确认结束会话。";
+            }
+            _streamingHosts.Remove(host.Id);
             if (!_closed) VirtualGamepadOverlay.IsOpen = false;
             ToggleVirtualGamepadButton.IsEnabled = false;
-            _userRequestedDisconnect = false;
+            var disconnectStarted = _disconnectRequestedAt;
+            _disconnectRequestedAt = null;
             CancelPreparationButton.Visibility = Visibility.Collapsed;
             if (!_closed) UpdateStreamAction();
+            if (disconnectStarted is long started)
+                await ClientLog.WriteAsync($"Stream shutdown cleanup took {cleanupElapsed.TotalMilliseconds:F0} ms, hostConfirmed={hostConfirmed}, totalFromRequestMs={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}");
             if (scheduleReconnect && !_closed) _ = ReconnectAfterNetworkRecoveryAsync(host, appName, reconnectAttempt, privacy);
         }
     }
 
-    private async Task ReadEngineTelemetryAsync(PiuLinkEngineChannel channel, int initialKbps, CancellationToken token)
+    private async Task ReadEngineTelemetryAsync(PiuLinkEngineChannel channel, StreamProfile profile, CancellationToken token)
     {
-        var controller = new AutoBitrateController(initialKbps);
+        VideoThroughputHistory? legacyThroughput = null;
         var nextDiagnosticLog = DateTimeOffset.MinValue;
         try
         {
-            await channel.SendAsync(PiuLinkEngineCommand.SetBitrate(initialKbps), token);
+            if (!profile.AutoBitrate)
+                await channel.SendAsync(PiuLinkEngineCommand.SetBitrate(profile.BitrateKbps), token);
             await channel.SendAsync(PiuLinkEngineCommand.SetContentAdaptive(false), token);
             await foreach (var sample in channel.ReadTelemetryAsync(token))
             {
                 _lastEngineTelemetry = sample;
-                controller.Observe(sample, Environment.TickCount64);
+                if (sample.HistoricalReceivedKbps is not int historicalKbps)
+                {
+                    legacyThroughput ??= new VideoThroughputHistory();
+                    legacyThroughput.Observe(sample, Environment.TickCount64);
+                    historicalKbps = legacyThroughput.HistoricalThroughputKbps;
+                }
+                var target = sample.AutoTargetKbps > 0 ? sample.AutoTargetKbps : profile.BitrateKbps;
                 if (DateTimeOffset.UtcNow >= nextDiagnosticLog)
                 {
                     await ClientLog.WriteAsync(
                         $"Qt telemetry: fps={sample.FramesPerSecond:F1}; recvMbps={sample.ReceivedMbps:F1}; " +
-                        $"rxP25_60sKbps={controller.HistoricalThroughputKbps}; " +
-                         $"targetKbps={initialKbps}; engineKbps={sample.EngineTargetKbps}; " +
+                        $"rxP25_60sKbps={historicalKbps}; " +
+                        $"targetKbps={target}; engineKbps={sample.EngineTargetKbps}; " +
                         $"networkDrop={sample.NetworkDroppedPercent:F2}%; jitterDrop={sample.JitterDroppedPercent:F2}%; " +
                         $"rtt={sample.RoundTripTimeMs}±{sample.RoundTripVarianceMs}ms; " +
                         $"decode={sample.DecodeTimeMs:F2}ms; render={sample.RenderTimeMs:F2}ms; codec={sample.Codec}; " +
@@ -991,7 +997,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 await Dispatcher.InvokeAsync(() =>
                 {
                     PerformanceText.Text =
-                        $"视频实收 {sample.ReceivedMbps:F1} Mbps  ·  60秒实收低位 {controller.HistoricalThroughputKbps / 1000.0:F1} Mbps（画面用量）  ·  固定目标 {initialKbps / 1000.0:F1} Mbps\n" +
+                        $"视频实收 {sample.ReceivedMbps:F1} Mbps  ·  60秒实收低位 {historicalKbps / 1000.0:F1} Mbps  ·  {(profile.AutoBitrate ? "自动目标" : "手动目标")} {target / 1000.0:F1} Mbps\n" +
                         $"Host 目标 {sample.EngineTargetKbps / 1000.0:F1} Mbps  ·  技术上限 {sample.NegotiatedCeilingKbps / 1000.0:F1} Mbps  ·  {sample.FramesPerSecond:F1} FPS  ·  {sample.Codec}\n" +
                         $"丢帧 {sample.NetworkDroppedPercent:F2}%  ·  抖动 {sample.JitterDroppedPercent:F2}%  ·  RTT {sample.RoundTripTimeMs}±{sample.RoundTripVarianceMs} ms\n" +
                         $"解码 {sample.DecodeTimeMs:F2} ms  ·  渲染 {sample.RenderTimeMs:F2} ms  ·  内容自适应 {AdaptiveLabel(sample)}";
@@ -1074,6 +1080,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         SelectTag(BitrateCombo, profile.BitrateKbps.ToString()); SelectTag(DisplayModeCombo, profile.DisplayMode);
         SelectTag(CodecCombo, profile.VideoCodec); HdrCheckBox.IsChecked = profile.EnableHdr; DesktopMouseCheckBox.IsChecked = profile.DesktopMouseMode;
         AutoBitrateCheckBox.IsChecked = profile.AutoBitrate; ContentAdaptiveCheckBox.IsChecked = false;
+        HoldQualityOnLossCheckBox.IsChecked = profile.HoldQualityOnLoss;
+        SelectTag(AutoBitratePreferenceCombo, profile.AutoBitratePreference);
         PerformanceOverlayCheckBox.IsChecked = profile.ShowPerformanceOverlay;
         VsyncCheckBox.IsChecked = profile.EnableVsync; FramePacingCheckBox.IsChecked = profile.FramePacing;
         SelectTag(AudioConfigCombo, profile.AudioConfiguration); MultiControllerCheckBox.IsChecked = profile.MultiController;
@@ -1085,6 +1093,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         SelectTag(ColorRangeCombo, profile.ColorRange);
         SelectTag(GamepadDeadzoneCombo, profile.GamepadDeadzonePercent.ToString());
         SelectTag(DisplayScaleCombo, profile.DisplayScalePercent.ToString());
+        ShareClipboardCheckBox.IsChecked = profile.ShareClipboard;
         } finally { _restoringProfile = false; }
         UpdateBitrateModeUi();
         UpdateCodecPolicyText();
@@ -1192,7 +1201,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         SwapGamepadFaceButtonsCheckBox.IsChecked == true, Yuv444CheckBox.IsChecked == true,
         GetSelectedTag(CaptureSystemKeysCombo), VirtualGamepadEnabledCheckBox.IsChecked == true,
         GetSelectedTag(ColorRangeCombo), int.Parse(GetSelectedTag(GamepadDeadzoneCombo)),
-        int.Parse(GetSelectedTag(DisplayScaleCombo)));
+        int.Parse(GetSelectedTag(DisplayScaleCombo)), ShareClipboardCheckBox.IsChecked == true,
+        GetSelectedTag(AutoBitratePreferenceCombo), HoldQualityOnLossCheckBox.IsChecked == true);
 
     private async void StreamSetting_Changed(object sender, RoutedEventArgs e) {
         if (ReferenceEquals(sender, AutoBitrateCheckBox)) UpdateBitrateModeUi();
@@ -1226,7 +1236,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     private void UpdateBitrateModeUi() {
         var automatic = AutoBitrateCheckBox.IsChecked == true;
         BitrateCombo.IsEnabled = !automatic;
-        AutoBitrateHintText.Visibility = automatic ? Visibility.Visible : Visibility.Collapsed;
+        AutoBitratePreferenceRow.Visibility = automatic ? Visibility.Visible : Visibility.Collapsed;
+        HoldQualityOnLossRow.Visibility = automatic ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async Task SaveDraftsAsync() {
@@ -1257,6 +1268,10 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     }
 
     private void UpdateStreamAction() {
+        bool showDisconnect = _activeStream != null || UserRequestedDisconnect;
+        HomeDisconnectButton.Visibility = showDisconnect ? Visibility.Visible : Visibility.Collapsed;
+        HomeDisconnectButton.IsEnabled = _activeStream != null && !UserRequestedDisconnect;
+        RemoteButton.Visibility = showDisconnect ? Visibility.Collapsed : Visibility.Visible;
         var canApplyToCurrentStream = _activeHost?.Id == SelectedHost?.Id && _activeStream is not null;
         ApplySettingsButton.Content = "应用并重连";
         ApplySettingsButton.Visibility = canApplyToCurrentStream ? Visibility.Visible : Visibility.Collapsed;
@@ -1384,7 +1399,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
     private async Task ConnectHomeAsync(HostProfile? target)
     {
-        if (_homeConnecting) return;
+        if (_homeConnecting || _activeStream != null || UserRequestedDisconnect) return;
         var input = ConnectAddress.Text.Trim();
         if (target == null && input.Length == 0)
         {
@@ -1667,13 +1682,21 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
 
     private async void DisconnectStream_Click(object sender, RoutedEventArgs e)
     {
-        var link = _activeHost?.InviteLink;
-        _userRequestedDisconnect = true;
+        if (UserRequestedDisconnect || _activeStream is null) return;
+        _disconnectRequestedAt = Stopwatch.GetTimestamp();
+        HomeDisconnectButton.IsEnabled = false;
         CancelAutomaticReconnect();
+        StreamFrameText.Text = "正在结束串流…";
         _launchCancellation?.Cancel();
+        try { await RequestViewerStopAsync(); }
+        catch (Exception error) { await ClientLog.WriteAsync("Stream viewer stop failed: " + error.Message); }
+    }
+
+    private Task RequestViewerStopAsync()
+    {
+        if (_activeStream is MoonlightQtStreamSession qt) return qt.RequestStopAsync();
         _activeStream?.Stop();
-        try { await HostEndpoint.DisconnectInviteAsync(link); }
-        catch (Exception ex) { StreamFrameText.Text = ex.Message; }
+        return Task.CompletedTask;
     }
 
     private async Task UpdateEmbeddedStreamStatusAsync(PiuLinkStreamSession session, StreamProfile profile, CancellationToken token)

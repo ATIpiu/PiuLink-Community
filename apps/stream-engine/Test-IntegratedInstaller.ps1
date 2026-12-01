@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$InstallerPath, [switch]$LayoutOnly, [switch]$UseThisComputersMicrophone, [switch]$PublicPreview, [switch]$WithPreviewMicrophone, [switch]$RequireCli, [switch]$RequireEngineRuntime)
+param([Parameter(Mandatory)][string]$InstallerPath, [switch]$LayoutOnly, [switch]$UseThisComputersMicrophone, [switch]$PublicPreview, [switch]$WithPreviewMicrophone, [switch]$RequireCli, [switch]$RequireEngineRuntime, [switch]$RequireVendorCodecs)
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path -LiteralPath $InstallerPath).Path
 $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -37,6 +37,8 @@ $files = @()
 while ($record = $view.Fetch()) { $files += ($record.StringData(1) -split '\|')[-1] }
 $view.Close()
 $requiredFiles = @('PiuLink.Engine.exe', 'PiuLink.Engine.Service.exe', 'dxgi-info.exe', 'piulink-engine.json', 'PiuLink.ShareTarget.exe', 'PiuLink.Share.msix', 'Register-ShareTarget.ps1')
+$rust = 'piulink-stream-service.exe' -in $files
+if ($RequireVendorCodecs -and !$rust) { throw 'Expected a native Rust Host for vendor codec verification.' }
 if ($PublicPreview) { $requiredFiles += 'piulink-device-access.required' }
 if ($RequireEngineRuntime -or $PublicPreview) {
     $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
@@ -47,19 +49,51 @@ if ($RequireEngineRuntime -or $PublicPreview) {
         $locations[$name] = @($locations[$name]) + $record.StringData(2)
     }
     $view.Close()
-    $engineDirectory = $locations['PiuLink.Engine.exe'][-1]
+    $engineName = if ($rust) { 'piulink-stream-host.exe' } else { 'PiuLink.Engine.exe' }
+    $engineDirectory = $locations[$engineName][-1]
     if ($PublicPreview -and $engineDirectory -notin @($locations['piulink-device-access.required'])) { throw 'Missing device access marker in the engine directory' }
-    if ($RequireEngineRuntime) {
+    if ($RequireEngineRuntime -and !$rust) {
         foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
             if ($engineDirectory -notin @($locations[$dll])) { throw "Missing engine-local runtime: $dll" }
         }
     }
+}
+if ($rust) {
+    if (@($files | Where-Object { $_ -in @('PiuLink.Engine.exe','PiuLink.Engine.Service.exe','piulink_nvenc_rate.dll') }).Count) { throw 'Mixed Rust and Sunshine engine payloads.' }
+    $requiredFiles = @('piulink-stream-host.exe','piulink-stream-service.exe','piulink-dxgi-sdr.exe','ffmpeg.exe','opus.dll','piulink-device-access.required','PiuLink.ShareTarget.exe','PiuLink.Share.msix','Register-ShareTarget.ps1')
 }
 if ($RequireCli) { $requiredFiles += @('piulink-host.exe', 'piulink-host.dll', 'piulink-host.deps.json', 'piulink-host.runtimeconfig.json') }
 if ($driverFree -and ($LayoutOnly -or ($files -match '\.(sys|cat|inf)$'))) {
     throw 'A driver-free installer must not contain drivers or use the layout-only mode.'
 }
 if ($nativeMicrophone) { $requiredFiles += @('PiuLinkMic.sys','PiuLinkMic.inf','PiuLinkMic.cat') }
+if ($RequireVendorCodecs) {
+    $directories = @{}
+    $view = $database.OpenView('SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`')
+    $view.Execute()
+    while ($row = $view.Fetch()) {
+        $directories[$row.StringData(1)] = @{
+            Name = $row.StringData(3).Split(':')[0].Split('|')[-1]
+            Parent = $row.StringData(2)
+        }
+    }
+    $view.Close()
+    $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
+    $view.Execute()
+    $vendorFiles = while ($row = $view.Fetch()) {
+        $folder = $directories[$row.StringData(2)]
+        if ($folder.Name -ne 'vendor') { continue }
+        $codecs = $directories[$folder.Parent]
+        $engine = $directories[$codecs.Parent]
+        if ($codecs.Name -eq 'codecs' -and $engine.Name -eq 'engine' -and $engine.Parent -eq 'INSTALLFOLDER') {
+            $row.StringData(1).Split('|')[-1]
+        }
+    }
+    $view.Close()
+    foreach ($required in 'ffmpeg-vendor.exe','avcodec-62.dll','avdevice-62.dll','avfilter-11.dll','avformat-62.dll','avutil-60.dll','swresample-6.dll','swscale-9.dll','libvpl.dll','FFmpeg-LGPL-2.1.txt','Intel-libvpl-MIT.txt','AMD-AMF-LICENSE.txt','corresponding-source.tar.gz','Vendor-Codecs-NOTICE.md') {
+        if (@($vendorFiles | Where-Object { $_ -eq $required }).Count -ne 1) { throw "Expected one engine/codecs/vendor/$required in the MSI." }
+    }
+}
 foreach ($required in $requiredFiles) {
     if (@($files | Where-Object { $_ -eq $required }).Count -ne 1) { throw "Expected one embedded $required" }
 }
@@ -70,7 +104,9 @@ $view = $database.OpenView('SELECT `Name`, `DisplayName` FROM `ServiceInstall`')
 $view.Execute()
 $found = $false
 while ($record = $view.Fetch()) {
-    if ($record.StringData(1) -eq 'SunshineService' -and $record.StringData(2) -eq 'PiuLink Streaming Engine') { $found = $true }
+    if ($rust -and $record.StringData(1) -eq 'SunshineService') { throw 'Unexpected Sunshine service in Rust package.' }
+    if ($rust -and $record.StringData(1) -eq 'PiuLinkRustStream' -and $record.StringData(2) -eq 'PiuLink Rust Streaming Service') { $found = $true }
+    if (!$rust -and $record.StringData(1) -eq 'SunshineService'  -and $record.StringData(2) -eq 'PiuLink Streaming Engine') { $found = $true }
 }
 $view.Close()
 if (!$found) { throw 'Integrated engine service registration is missing.' }

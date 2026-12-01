@@ -1,23 +1,26 @@
-use crate::{identity::certificate, Host};
+use crate::{admin_password, admin_pin, app_catalog::changes::Change, identity::certificate, listener::HostAddress, paired_clients, Host};
 use anyhow::{ensure, Context, Result};
 use base64ct::{Base64, Encoding};
 use rustls::{ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::{IpAddr, TcpListener},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::TcpListener,
     sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
+use crate::windows_credentials::WindowsVault;
+
+#[path = "admin_csrf.rs"]
+mod csrf;
 
 struct Permit {
     id: String,
     owner: [u8; 32],
-    address: IpAddr,
+    address: HostAddress,
     expires: Instant,
 }
 struct DisplayLease {
@@ -38,9 +41,9 @@ struct Grants {
 pub struct Gate(Mutex<Grants>);
 
 impl Gate {
-    fn arm(&self, id: &str, owner: [u8; 32], address: IpAddr) -> Result<()> {
+    fn arm(&self, id: &str, owner: [u8; 32], address: HostAddress) -> Result<()> {
         ensure!(
-            id.len() == 36 && uuid::Uuid::parse_str(id).is_ok() && !address.is_unspecified(),
+            id.len() == 36 && uuid::Uuid::parse_str(id).is_ok() && !address.ip().is_unspecified(),
             "invalid launch binding"
         );
         self.0.lock().unwrap().permit = Some(Permit {
@@ -126,7 +129,7 @@ impl Gate {
         &self,
         id: Option<&String>,
         cert: &[u8],
-        address: IpAddr,
+        address: HostAddress,
         mode: Option<&String>,
         start: impl FnOnce(Option<String>) -> T,
     ) -> Option<T> {
@@ -171,26 +174,7 @@ fn authenticated(header: &str, state: &Value) -> bool {
     else {
         return false;
     };
-    let (Some(name), Some(salt), Some(hash)) = (
-        state["username"].as_str(),
-        state["salt"].as_str(),
-        state["password"].as_str(),
-    ) else {
-        return false;
-    };
-    if name.is_empty() || pass.is_empty() || salt.is_empty() || !name.eq_ignore_ascii_case(user) {
-        return false;
-    }
-    let Ok(expected) = digest(hash) else {
-        return false;
-    };
-    // Sunshine's stored Hex<SHA256> uses reverse byte order.
-    let mut computed = Sha256::new()
-        .chain_update(pass.as_bytes())
-        .chain_update(salt.as_bytes())
-        .finalize();
-    computed.reverse();
-    bool::from(computed.as_slice().ct_eq(&expected))
+    admin_password::matches(state, user, pass)
 }
 
 const LIMIT: usize = 12288;
@@ -204,37 +188,115 @@ fn read_body<R: BufRead>(
     input: &mut R,
     length: Option<&str>,
     encoding: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut body = Zeroizing::new(Vec::with_capacity(LIMIT));
+    transfer_body(input, length, encoding, LIMIT, &mut *body)?;
+    Ok(body)
+}
+
+fn read_body_limited<R: BufRead>(
+    input: &mut R,
+    length: Option<&str>,
+    encoding: Option<&str>,
+    limit: usize,
 ) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    transfer_body(input, length, encoding, limit, &mut body)?;
+    Ok(body)
+}
+
+fn transfer_body<R: BufRead>(
+    input: &mut R,
+    length: Option<&str>,
+    encoding: Option<&str>,
+    limit: usize,
+    destination: &mut impl Write,
+) -> Result<()> {
     if let Some(length) = length {
         ensure!(encoding.is_none(), "conflicting framing");
         let n = length.parse::<usize>()?;
-        ensure!(n <= LIMIT, "oversized request");
-        let mut body = vec![0; n];
-        input.read_exact(&mut body)?;
-        return Ok(body);
+        ensure!(n <= limit, "oversized request");
+        ensure!(io::copy(&mut input.take(n as u64), destination)? == n as u64, "incomplete body");
+        return Ok(());
     }
     ensure!(
         encoding.is_some_and(|v| v.eq_ignore_ascii_case("chunked")),
         "missing body length"
     );
-    let mut body = Vec::new();
-    let mut remaining = LIMIT * 2;
+    let mut written = 0;
+    let mut remaining = limit * 2;
     loop {
         let header = line(input, remaining.min(96))?;
         remaining -= header.len();
         let n = usize::from_str_radix(std::str::from_utf8(&header[..header.len() - 2])?, 16)?;
-        ensure!(n <= LIMIT - body.len(), "oversized request");
+        ensure!(n <= limit - written, "oversized request");
         if n == 0 {
             ensure!(line(input, 2)? == b"\r\n", "unexpected trailers");
-            return Ok(body);
+            return Ok(());
         }
-        let start = body.len();
-        body.resize(start + n, 0);
-        input.read_exact(&mut body[start..])?;
+        ensure!(io::copy(&mut input.take(n as u64), destination)? == n as u64, "incomplete chunk");
+        written += n;
         ensure!(line(input, 2)? == b"\r\n", "invalid chunk");
     }
 }
-fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
+
+fn change_clients(host: &Host, change: paired_clients::Change<'_>) -> Result<Value> {
+    let gate = host.gate.as_ref().context("device access is unavailable")?;
+    // Serialize revocation with launch's owner check and session registration.
+    let mut grants = gate.0.lock().unwrap();
+    let clear = matches!(change, paired_clients::Change::Clear);
+    let result = host.identity.change_clients(change)?;
+    if clear || !result.revoked.is_empty() {
+        let digests: Vec<[u8; 32]> = result.revoked.iter()
+            .map(|cert| Sha256::digest(cert.as_ref()).into())
+            .collect();
+        let revoked = |owner: &[u8; 32]| clear || digests.contains(owner);
+        if grants.permit.as_ref().is_some_and(|p| revoked(&p.owner)) {
+            grants.permit = None;
+        }
+        if grants.display.as_ref().is_some_and(|lease| revoked(&lease.owner)) {
+            grants.display = None;
+        }
+        host.sessions.stop_clients(|owner| clear || result.revoked.iter().any(|cert| cert.as_ref() == owner));
+    }
+    Ok(json!({"status":result.found}))
+}
+
+enum Body {
+    Json { value: Value, deny_frames: bool },
+    Png(Arc<[u8]>),
+    Text(String),
+}
+
+struct Response(u16, Body);
+
+pub enum CredentialMode {
+    Standalone,
+    Managed { vault: WindowsVault, installed: bool },
+}
+
+impl CredentialMode {
+    fn vault(&self) -> Option<&WindowsVault> {
+        match self {
+            Self::Standalone => None,
+            Self::Managed { vault, .. } => Some(vault),
+        }
+    }
+}
+
+impl From<(u16, Value)> for Response {
+    fn from((status, body): (u16, Value)) -> Self {
+        Self(status, Body::Json { value: body, deny_frames: false })
+    }
+}
+
+fn handle<R: BufRead>(
+    host: &Host,
+    tokens: &csrf::Tokens,
+    r: &mut R,
+    restart: &mut bool,
+    credentials: &CredentialMode,
+) -> Result<Response> {
     let mut data = Zeroizing::new(Vec::new());
     loop {
         let next = line(r, 16384 - data.len())?;
@@ -258,55 +320,293 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             .transpose()?
             .map(str::trim))
     };
-    let state = host.identity.state()?;
+    let upload_cover = req.method == Some("POST") && req.path == Some("/api/covers/upload");
+    let cover_limit = crate::app_catalog::cover_upload::MAX_REQUEST;
+    let discard_cover_body = |input: &mut R| -> Result<()> {
+        // Drain valid framing before closing a rejected Windows TLS connection.
+        // The bounded discard does not retain unauthorized payloads in memory.
+        transfer_body(input, field("Content-Length")?, field("Transfer-Encoding")?, cover_limit, &mut io::sink())
+    };
+    let change_password = req.method == Some("POST") && req.path == Some("/api/password");
+    let submit_pin = req.method == Some("POST") && req.path == Some("/api/pin");
+    let csrf_token = req.method == Some("GET") && req.path == Some("/api/csrf-token");
+    if host.gate.is_none() && !submit_pin && !csrf_token {
+        return Ok((404, json!({"status":false})).into());
+    }
+    let pin_body = submit_pin
+        .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
+    let password_body = change_password
+        .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
+    let save_app = req.method == Some("POST") && req.path == Some("/api/apps");
+    let save_config = req.method == Some("POST") && req.path == Some("/api/config");
+    let restart_route = req.method == Some("POST") && req.path == Some("/api/restart");
+    let client_change = req.path.filter(|path| req.method == Some("POST") &&
+        matches!(*path, "/api/clients/update" | "/api/clients/unpair" | "/api/clients/unpair-all"));
+    let clear_clients = client_change == Some("/api/clients/unpair-all");
+    let reset_display = req.method == Some("POST") && req.path == Some("/api/reset-display-device-persistence");
+    let install_gamepad_driver = req.method == Some("POST") && req.path == Some("/api/vigembus/install");
+    // Consume known, bounded management bodies before closing rejected connections.
+    let body = (save_app || save_config || restart_route || client_change.is_some()).then(|| {
+        let length = field("Content-Length")?;
+        let encoding = field("Transfer-Encoding")?;
+        if (clear_clients || restart_route) && length.is_none() && encoding.is_none() {
+            Ok(Zeroizing::new(Vec::new()))
+        } else {
+            read_body(r, length, encoding)
+        }
+    });
+    if install_gamepad_driver {
+        let length = field("Content-Length")?;
+        let encoding = field("Transfer-Encoding")?;
+        if length.is_some() || encoding.is_some() {
+            transfer_body(r, length, encoding, 4096, &mut io::sink())?;
+        }
+    }
+    let state = host.identity.admin_state(credentials.vault())?;
     if !authenticated(field("Authorization")?.unwrap_or(""), &state) {
-        return Ok((401, json!({"status":false})));
+        if upload_cover {
+            let _ = discard_cover_body(r);
+        }
+        return Ok((401, json!({"status":false})).into());
+    }
+    let origins_allowed = || -> Result<bool> {
+        Ok(csrf::allowed_origins(host.port + 1, field("Origin")?, field("Referer")?))
+    };
+    let mutation_rejection = || -> Result<Option<Response>> {
+        if !origins_allowed()? {
+            return Ok(Some((403, json!({"status":false})).into()));
+        }
+        if let Some(token) = field("X-CSRF-Token")? {
+            if let Err(error) = tokens.verify(csrf::scope(&state), token) {
+                let value = json!({"status":false,"status_code":400,"error":error.message()});
+                return Ok(Some(Response(400, Body::Json { value, deny_frames: true })));
+            }
+        }
+        Ok(None)
+    };
+    if install_gamepad_driver {
+        if let Some(rejection) = mutation_rejection()? {
+            return Ok(rejection);
+        }
+        if field("X-CSRF-Token")?.is_none() {
+            let value = json!({"status":false,"status_code":400,"error":"Missing CSRF token"});
+            return Ok(Response(400, Body::Json { value, deny_frames: true }));
+        }
+        let value = crate::vigembus_install::install();
+        return Ok(Response(200, Body::Json { value, deny_frames: true }));
+    }
+    if let Some(body) = pin_body {
+        if let Some(rejection) = mutation_rejection()? {
+            return Ok(rejection);
+        }
+        let result = (|| -> Result<bool> {
+            admin_password::require_json(field("Content-Type")?)?;
+            let request = admin_pin::Request::parse(&body?)?;
+            Ok(host.gate.is_none() && host.enrollment.approve_local(&request).is_ok())
+        })();
+        let (status, value) = match result {
+            Ok(accepted) => (200, json!({"status":accepted})),
+            Err(_) => (400, json!({"status":false,"status_code":400,"error":"Invalid PIN request"})),
+        };
+        return Ok(Response(status, Body::Json { value, deny_frames: true }));
+    }
+    if let Some(body) = password_body {
+        if let Some(rejection) = mutation_rejection()? {
+            return Ok(rejection);
+        }
+        if matches!(credentials, CredentialMode::Managed { installed: false, .. }) {
+            let value = json!({"status":false,"status_code":409,"error":"Managed credentials require the installed Host"});
+            return Ok(Response(409, Body::Json { value, deny_frames: true }));
+        }
+        let result = (|| -> Result<()> {
+            admin_password::require_json(field("Content-Type")?)?;
+            let change = admin_password::Change::parse(&body?)?;
+            let salt = csrf::random_alphabet::<16>()?;
+            host.identity.change_password(&state, &change, std::str::from_utf8(&*salt)?, credentials.vault())
+        })();
+        let (status, value) = match result {
+            Ok(()) => (200, json!({"status":true})),
+            Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
+        };
+        return Ok(Response(status, Body::Json { value, deny_frames: true }));
     }
     if req.method == Some("GET") {
+        let target = req.path.unwrap_or_default();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if path == "/api/logs" {
+            return Ok(Response(200, Body::Text(host.sessions.diagnostics().snapshot())));
+        }
+        if path == "/api/browse" {
+            let (status, value) = crate::admin_browse::response(query);
+            return Ok(Response(status, Body::Json { value, deny_frames: true }));
+        }
+        if let Some(index) = req.path.and_then(|path| path.strip_prefix("/api/covers/"))
+            .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return Ok(match host.catalog.cover(index) {
+                Ok(Some(bytes)) => Response(200, Body::Png(bytes)),
+                Ok(None) => (404, json!({"status":false,"status_code":404,"error":"Cover image not found"})).into(),
+                Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})).into(),
+            });
+        }
         return Ok(match req.path {
+            Some("/api/csrf-token") => {
+                if !origins_allowed()? {
+                    return Ok((403, json!({"status":false})).into());
+                }
+                let token = tokens.issue(csrf::scope(&state))?;
+                let value = json!({"csrf_token":token});
+                return Ok(Response(200, Body::Json { value, deny_frames: true }));
+            }
             Some("/api/piulink/state") => {
                 let (current_app, playing) = host.sessions.status();
                 (
                     200,
-                    json!({"activeStreams":u8::from(playing),"currentApplicationId":current_app.unwrap_or(0),
-                    "perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
+                    json!({"activeStreams":playing,"currentApplicationId":current_app.unwrap_or(0),
+                    "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
                 )
             }
-            Some("/api/config") => (
-                200,
-                json!({"encoder":"software","capture":"ddx","port":host.port,"sunshine_name":host.name}),
-            ),
+            Some("/api/config") => (200, host.catalog.configuration()?),
+            Some("/api/configLocale") => (200, json!({"status":true,"locale":host.catalog.locale})),
+            Some("/api/vigembus/status") => (200, crate::vigembus_status::status()),
             Some("/api/apps") => match host.catalog.management() {
                 Ok(value) => (200, value),
                 Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
             },
             Some("/api/clients/list") => (200, crate::paired_clients::list(&state)?),
             _ => (404, json!({"status":false})),
-        });
+        }.into());
     }
-    if req.method == Some("POST") && matches!(req.path, Some("/api/apps/close" | "/api/clients/unpair")) {
+    if upload_cover {
+        if let Some(rejection) = mutation_rejection()? {
+            let _ = discard_cover_body(r);
+            return Ok(rejection);
+        }
+        let result = (|| -> Result<Value> {
+            let body = read_body_limited(
+                r,
+                field("Content-Length")?,
+                field("Transfer-Encoding")?,
+                cover_limit,
+            )?;
+            ensure!(
+                field("Content-Type")?
+                    .and_then(|value| value.split(';').next())
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")),
+                "expected application/json"
+            );
+            let data = serde_json::from_slice(&body).context("Invalid cover request")?;
+            let path = host.catalog.upload_cover(&data)?;
+            Ok(json!({"status":true,"path":path}))
+        })();
+        let (status, value) = match result {
+            Ok(value) => (200, value),
+            Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
+        };
+        return Ok(Response(status, Body::Json { value, deny_frames: true }));
+    }
+    if reset_display {
         let length = field("Content-Length")?;
         let encoding = field("Transfer-Encoding")?;
-        let port = host.port + 1;
-        let local = [format!("https://localhost:{port}"), format!("https://127.0.0.1:{port}")];
-        for (name, allow_path) in [("Origin", false), ("Referer", true)] {
-            if let Some(value) = field(name)? {
-                if !local.iter().any(|url| value == url || (allow_path && value.strip_prefix(url).is_some_and(|tail| tail.starts_with('/')))) {
-                    return Ok((403, json!({"status":false})));
-                }
+        if length.is_some() || encoding.is_some() {
+            transfer_body(r, length, encoding, 4096, &mut io::sink())?;
+        }
+        if let Some(rejection) = mutation_rejection()? {
+            return Ok(rejection);
+        }
+        let gate = host.gate.as_ref().context("device access is unavailable")?;
+        // Serialize with launch and restart. A reservation or prepared display
+        // may belong to the caller and is left intact.
+        let _grants = gate.0.lock().unwrap();
+        let status = host.sessions.can_save_configuration()
+            && crate::display_persistence::reset(host.identity.profile()).is_ok();
+        return Ok((200, json!({"status":status})).into());
+    }
+    let close_app = req.method == Some("POST") && req.path == Some("/api/apps/close");
+    let delete_app = req
+        .path
+        .filter(|_| req.method == Some("DELETE"))
+        .and_then(|path| path.strip_prefix("/api/apps/"))
+        .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()));
+    if close_app || save_app || save_config || restart_route || delete_app.is_some() || client_change.is_some() {
+        if close_app {
+            let length = field("Content-Length")?;
+            let encoding = field("Transfer-Encoding")?;
+            if length.is_some() || encoding.is_some() {
+                read_body(r, length, encoding)?;
             }
         }
-        if req.path == Some("/api/clients/unpair") {
-            let body: Value = serde_json::from_slice(&read_body(r, length, encoding)?)?;
-            let id = body["uuid"].as_str().filter(|id| !id.is_empty()).context("missing paired device ID")?;
-            return Ok((200, json!({"status":host.identity.unpair(id)?})));
+        if let Some(rejection) = mutation_rejection()? {
+            return Ok(rejection);
         }
-        if length.is_some() || encoding.is_some() {
-            read_body(r, length, encoding)?;
+        if restart_route {
+            body.context("missing restart request")??;
+            let gate = host.gate.as_ref().context("device access is unavailable")?;
+            let _grants = gate.0.lock().unwrap();
+            *restart = host.sessions.begin_restart();
+            return Ok(if *restart {
+                (200, json!({"status":true}))
+            } else {
+                (409, json!({"status":false}))
+            }.into());
         }
-        return Ok(if host.sessions.close_retained() {
-            (200, json!({"status":true}))
-        } else { (409, json!({"status":false})) });
+        if close_app {
+            return Ok(if host.sessions.close_retained() {
+                (200, json!({"status":true}))
+            } else { (409, json!({"status":false})) }.into());
+        }
+        let result = (|| -> Result<Value> {
+            if clear_clients {
+                body.context("missing pairing request")??;
+                return change_clients(host, paired_clients::Change::Clear);
+            }
+            if let Some(index) = delete_app {
+                let index = index.parse::<i32>().context("invalid application index")? as usize;
+                host.catalog.change(Change::Delete(index))?;
+                Ok(json!({"status":true,"result":format!("application {index} deleted")}))
+            } else {
+                ensure!(
+                    field("Content-Type")?
+                        .and_then(|value| value.split(';').next())
+                        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")),
+                    "expected application/json"
+                );
+                let data: Value = serde_json::from_slice(&body.context("missing JSON request")??)?;
+                if let Some(path) = client_change {
+                    ensure!(data.is_object(), "expected a pairing request");
+                    let uuid = match data.get("uuid") {
+                        Some(value) => value.as_str().context("invalid pairing UUID")?,
+                        None => "",
+                    };
+                    let change = if path == "/api/clients/update" {
+                        let enable = match data.get("enabled") {
+                            Some(value) => value.as_bool().context("invalid enabled setting")?,
+                            None => true,
+                        };
+                        paired_clients::Change::Enable(uuid, enable)
+                    } else {
+                        paired_clients::Change::Remove(uuid)
+                    };
+                    change_clients(host, change)
+                } else if save_config {
+                    let gate = host.gate.as_ref().context("device access is unavailable")?;
+                    let _grants = gate.0.lock().unwrap();
+                    if !host.sessions.can_save_configuration() {
+                        return Ok(json!({"status":false}));
+                    }
+                    host.catalog.save_configuration(&data)?;
+                    Ok(json!({"status":true}))
+                } else {
+                    host.catalog.change(Change::Save(data))?;
+                    Ok(json!({"status":true}))
+                }
+            }
+        })();
+        return Ok(match result {
+            Ok(response) if save_config && response["status"] == false => (409, response),
+            Ok(response) => (200, response),
+            Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})),
+        }.into());
     }
     if req.method != Some("POST")
         || !matches!(
@@ -314,22 +614,61 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             Some("/api/piulink/device-access" | "/api/piulink/prepared")
         )
     {
-        return Ok((404, json!({"status":false})));
+        return Ok((404, json!({"status":false})).into());
     }
-    let obj: Value = serde_json::from_slice(&read_body(
+    let data = read_body(
         r,
         field("Content-Length")?,
         field("Transfer-Encoding")?,
-    )?)?;
+    )?;
+    if let Some(rejection) = mutation_rejection()? {
+        return Ok(rejection);
+    }
+    let obj: Value = serde_json::from_slice(&data)?;
     let get = |k: &str| obj[k].as_str().context("missing device-access field");
     let gate = host.gate.as_ref().context("device access is unavailable")?;
     if req.path == Some("/api/piulink/prepared") {
         let owner = digest(obj["owner"].as_str().context("missing owner")?)?;
-        gate.prepare(&obj, || host.sessions.display_busy(&owner))?;
+        if obj["action"] == "check-live-session" {
+            let id = get("requestId")?;
+            let active = host.sessions.with_live_capture(id, &owner, |_| Ok(())).is_ok();
+            return Ok((if active { 200 } else { 409 }, json!({"status":active})).into());
+        }
+        if matches!(obj["action"].as_str(), Some("video-size" | "resize-video")) {
+            let id = get("requestId")?;
+            let number = |key: &str| -> Result<u32> {
+                Ok(match obj.get(key) {
+                    None => 0,
+                    Some(value) => value.as_u64().context("invalid video mode field")?.try_into()?,
+                })
+            };
+            let (width, height, fps) = host.sessions.with_live_capture(id, &owner, |live| {
+                if obj["action"] == "resize-video" {
+                    live.resize(number("width")?, number("height")?, number("fps")?)
+                } else {
+                    live.video_size()
+                }
+            })?;
+            return Ok((200, json!({"status":true,"width":width,"height":height,"fps":fps})).into());
+        }
+        if obj["action"] == "capture" {
+            let id = get("requestId")?;
+            let output = get("output")?;
+            ensure!(
+                obj["ready"] == true && id.len() == 36 && !output.is_empty() && output.len() <= 64,
+                "invalid capture request"
+            );
+            host.sessions.with_live_capture(id, &owner, |live| {
+                crate::display::output_index(output)?;
+                live.select(output)
+            })?;
+        } else {
+            gate.prepare(&obj, || host.sessions.display_busy(&owner))?;
+        }
         return Ok((
             200,
             json!({"status":true,"output":obj["output"].as_str().unwrap_or("")}),
-        ));
+        ).into());
     }
     match get("action")? {
         "arm" => gate.arm(
@@ -358,19 +697,60 @@ fn handle<R: BufRead>(host: &Host, r: &mut R) -> Result<(u16, Value)> {
             );
             host.identity.authorize_named(pem, name)?;
         }
-        _ => return Ok((400, json!({"status":false}))),
+        _ => return Ok((400, json!({"status":false})).into()),
     }
-    Ok((200, json!({"status":true})))
+    Ok((200, json!({"status":true})).into())
 }
 
-pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
+fn serve_connection(
+    host: &Host,
+    socket: std::net::TcpStream,
+    tls: Arc<rustls::ServerConfig>,
+    tokens: &csrf::Tokens,
+    credentials: &CredentialMode,
+    restart: &mut bool,
+) -> Result<()> {
+    socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let connection = ServerConnection::new(tls)?;
+    let mut stream = StreamOwned::new(connection, socket);
+    let Response(code, response) = handle(host, tokens, &mut BufReader::new(&mut stream), restart, credentials)
+        .unwrap_or_else(|_| (400, json!({"status": false})).into());
+    let reason = match code {
+        200 => "OK",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        409 => "Conflict",
+        404 => "Not Found",
+        _ => "Bad Request",
+    };
+    let json;
+    let no_frames = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none';\r\n";
+    let (content_type, framing, body): (&str, &str, &[u8]) = match &response {
+        Body::Json { value, deny_frames } => {
+            json = value.to_string();
+            ("application/json", if *deny_frames { no_frames } else { "" }, json.as_bytes())
+        }
+        Body::Png(bytes) => ("image/png", no_frames, bytes),
+        Body::Text(text) => ("text/plain", no_frames, text.as_bytes()),
+    };
+    write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n{framing}Cache-Control: no-store\r\nConnection: close\r\n\r\n", body.len())?;
+    stream.write_all(body)?;
+    stream.conn.send_close_notify();
+    stream.flush()?;
+    Ok(())
+}
+
+pub fn start(host: Arc<Host>, listener: TcpListener, credentials: CredentialMode) -> Result<()> {
     ensure!(
-        listener.local_addr()?.ip().is_loopback(),
-        "management requires loopback"
+        listener.local_addr()?.ip() == std::net::Ipv4Addr::LOCALHOST,
+        "management requires IPv4 loopback"
     );
     let tls = host.identity.admin_tls()?;
     thread::Builder::new().name("piulink-local-admin".into()).spawn(move || {
         let workers = Arc::new(AtomicUsize::new(0));
+        let tokens = Arc::new(csrf::Tokens::default());
+        let credentials = Arc::new(credentials);
         for socket in listener.incoming().flatten() {
             if workers.fetch_add(1, Ordering::Relaxed) >= 16 {
                 workers.fetch_sub(1, Ordering::Relaxed);
@@ -379,36 +759,23 @@ pub fn start(host: Arc<Host>, listener: TcpListener) -> Result<()> {
             let host = host.clone();
             let tls = tls.clone();
             let workers = workers.clone();
+            let tokens = tokens.clone();
+            let credentials = credentials.clone();
             thread::spawn(move || {
-            let result = (|| -> Result<()> {
-                socket.set_read_timeout(Some(Duration::from_secs(4)))?;
-                socket.set_write_timeout(Some(Duration::from_secs(4)))?;
-                let connection = ServerConnection::new(tls)?;
-                let mut stream = StreamOwned::new(connection, socket);
-                let (code, response) = handle(&host, &mut BufReader::new(&mut stream))
-                    .unwrap_or_else(|_| (400, json!({"status": false})));
-                let body = response.to_string();
-                let reason = match code {
-                    200 => "OK",
-                    401 => "Unauthorized",
-                    403 => "Forbidden",
-                    409 => "Conflict",
-                    404 => "Not Found",
-                    _ => "Bad Request",
-                };
-                let message = format!("HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
-                stream.write_all(message.as_bytes())?;
-                stream.conn.send_close_notify();
-                stream.flush()?;
-                Ok(())
-            })();
+            let mut restart = false;
+            let result = serve_connection(&host, socket, tls, &tokens, &credentials, &mut restart);
             if result.is_err() {eprintln!("Local management connection closed");}
             workers.fetch_sub(1, Ordering::Relaxed);
+            if restart { host.shutdown(); }
             });
         }
     })?;
     Ok(())
 }
+#[cfg(test)]
+#[path = "../audit/admin-password/managed_wire.rs"]
+mod managed_wire;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,11 +806,21 @@ mod tests {
         ));
         assert!(attempt(b"paired", peer, Some(&mode)));
         assert!(!attempt(b"paired", peer, Some(&mode)));
+        let scope = "fe80::4%11".parse().unwrap();
+        gate.arm(&id, Sha256::digest(b"paired").into(), scope)
+            .unwrap();
+        gate.prepare(&display, || false).unwrap();
+        assert!(!attempt(
+            b"paired",
+            "fe80::4%12".parse().unwrap(),
+            Some(&mode)
+        ));
+        assert!(attempt(b"paired", scope, Some(&mode)));
     }
     #[test]
     fn accepts_chunked_dotnet_json_and_checks_body_limits() {
         assert_eq!(
-            read_body(&mut &b"2\r\n{}\r\n0\r\n\r\n"[..], None, Some("chunked")).unwrap(),
+            &*read_body(&mut &b"2\r\n{}\r\n0\r\n\r\n"[..], None, Some("chunked")).unwrap(),
             b"{}"
         );
         assert!(read_body(&mut &b""[..], Some("15000"), None).is_err());

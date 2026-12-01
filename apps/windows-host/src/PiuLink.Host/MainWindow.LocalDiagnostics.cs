@@ -72,7 +72,7 @@ public partial class MainWindow
     private async Task<LocalCheck> CheckLocalControlAsync()
     {
         const string name = "本机管理与屏幕";
-        var credential = _sunshineCredential ?? _sunshineManagedIdentity.TryRead();
+        var credential = ReadSunshineCredential();
         if (credential is null)
             return new(name, "需设置", "当前 Windows 账号没有保存的本机管理凭据。请在下方展开「本机管理」完成设置。", ComponentState.NeedsAttention);
 

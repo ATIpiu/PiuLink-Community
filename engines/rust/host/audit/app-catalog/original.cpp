@@ -37,6 +37,23 @@ struct { std::vector<prep_cmd_t> prep_cmds; } sunshine;
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--id-text") {
+        const auto [base, indexed] = calculate_app_id(argv[2], "", 0);
+        std::cout << json({{"crc", calculate_crc32(argv[2])}, {"base_text", base}, {"indexed_text", indexed}}).dump() << '\n';
+        return 0;
+    }
+    if (argc == 4 && (std::string_view(argv[1]) == "--crc" || std::string_view(argv[1]) == "--crc-only")) {
+        std::string data, hex = argv[2];
+        for (size_t i = 0; i < hex.size(); i += 2)
+            data.push_back(static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+        if (std::string_view(argv[1]) == "--crc-only") {
+            std::cout << calculate_crc32(data) << '\n';
+            return 0;
+        }
+        const auto [base, indexed] = calculate_app_id(data, "", std::stoi(argv[3]));
+        std::cout << json({{"crc", calculate_crc32(data)}, {"ids", {std::stoi(base), std::stoi(indexed)}}}).dump() << '\n';
+        return 0;
+    }
     if (argc != 2) return 2;
     fs::current_path(fs::path(argv[1]).parent_path());
     bool stream_audio = true;

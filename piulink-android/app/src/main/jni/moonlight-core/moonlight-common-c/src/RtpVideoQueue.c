@@ -1,5 +1,9 @@
 #include "piulink_fec.h"
 #include "piulink_portable.h"
+#include "piulink_android_video_reconstruct.h"
+#include "piulink_android_video_transition.h"
+#include "piulink_android_video_packet_stats.h"
+#include "piulink_android_video_rfi.h"
 #include "Limelight-internal.h"
 #include "rs.h"
 
@@ -28,14 +32,7 @@ void RtpvInitializeQueue(PRTP_VIDEO_QUEUE queue) {
 }
 
 static void purgeListEntries(PRTPV_QUEUE_LIST list) {
-    while (list->head != NULL) {
-        PRTPV_QUEUE_ENTRY entry = list->head;
-        list->head = entry->next;
-        free(entry->packet);
-    }
-
-    list->tail = NULL;
-    list->count = 0;
+    pl_android_video_list_purge(list, free);
 }
 
 static void consumeBlock(PRTPV_QUEUE_LIST list, bool deliver);
@@ -43,55 +40,6 @@ static void consumeBlock(PRTPV_QUEUE_LIST list, bool deliver);
 void RtpvCleanupQueue(PRTP_VIDEO_QUEUE queue) {
     purgeListEntries(&queue->pendingFecBlockList);
     pl_frame_discard(&queue->rustFrame, consumeBlock);
-}
-
-static void insertEntryIntoList(PRTPV_QUEUE_LIST list, PRTPV_QUEUE_ENTRY entry) {
-    LC_ASSERT(entry->prev == NULL);
-    LC_ASSERT(entry->next == NULL);
-
-    if (list->head == NULL) {
-        LC_ASSERT(list->count == 0);
-        LC_ASSERT(list->tail == NULL);
-        list->head = list->tail = entry;
-    }
-    else {
-        LC_ASSERT(list->count != 0);
-        PRTPV_QUEUE_ENTRY oldTail = list->tail;
-        entry->prev = oldTail;
-        LC_ASSERT(oldTail->next == NULL);
-        oldTail->next = entry;
-        list->tail = entry;
-    }
-
-    list->count++;
-}
-
-static void removeEntryFromList(PRTPV_QUEUE_LIST list, PRTPV_QUEUE_ENTRY entry) {
-    LC_ASSERT(entry != NULL);
-    LC_ASSERT(list->count != 0);
-    LC_ASSERT(list->head != NULL);
-    LC_ASSERT(list->tail != NULL);
-
-    if (list->head == entry) {
-        list->head = entry->next;
-    }
-    if (list->tail == entry) {
-        list->tail = entry->prev;
-    }
-
-    if (entry->prev != NULL) {
-        LC_ASSERT(entry->prev->next == entry);
-        entry->prev->next = entry->next;
-    }
-    if (entry->next != NULL) {
-        LC_ASSERT(entry->next->prev == entry);
-        entry->next->prev = entry->prev;
-    }
-
-    entry->next = NULL;
-    entry->prev = NULL;
-
-    list->count--;
 }
 
 static void reportFinalFrameFecStatus(PRTP_VIDEO_QUEUE queue) {
@@ -127,26 +75,19 @@ static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_QUEUE_ENTRY newEntry, PRTP
     newEntry->next = NULL;
     newEntry->presentationTimeMs = packet->timestamp / PTS_DIVISOR;
 
-    // FEC recovery packets are synthesized by us, so don't use them to determine OOS data
-    if (!isFecRecovery) {
-        if (outOfSequence) {
-            // This packet was received after a higher sequence number packet, so note that we
-            // received an out of order packet to disable our speculative RFI recovery logic.
-            queue->lastOosFramePresentationTimestamp = newEntry->presentationTimeMs;
-            if (!queue->receivedOosData) {
-                Limelog("Leaving speculative RFI mode after OOS video data at frame %u\n",
-                        queue->currentFrameNumber);
-                queue->receivedOosData = true;
-            }
-        }
-        else if (queue->receivedOosData && newEntry->presentationTimeMs > queue->lastOosFramePresentationTimestamp + SPECULATIVE_RFI_COOLDOWN_PERIOD_MS) {
-            Limelog("Entering speculative RFI mode after sequenced video data at frame %u\n",
-                    queue->currentFrameNumber);
-            queue->receivedOosData = false;
-        }
+    int rfiEvent = pl_android_video_rfi_packet(&queue->receivedOosData,
+            &queue->lastOosFramePresentationTimestamp, newEntry->presentationTimeMs,
+            outOfSequence, isFecRecovery);
+    if (rfiEvent == PL_ANDROID_VIDEO_RFI_LEFT_SPECULATIVE) {
+        Limelog("Leaving speculative RFI mode after OOS video data at frame %u\n",
+                queue->currentFrameNumber);
+    }
+    else if (rfiEvent == PL_ANDROID_VIDEO_RFI_ENTERED_SPECULATIVE) {
+        Limelog("Entering speculative RFI mode after sequenced video data at frame %u\n",
+                queue->currentFrameNumber);
     }
 
-    insertEntryIntoList(&queue->pendingFecBlockList, newEntry);
+    pl_android_video_list_push(&queue->pendingFecBlockList, newEntry);
 
     return true;
 }
@@ -162,73 +103,58 @@ static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_QUEUE_ENTRY newEntry, PRTP
 // Returns 0 if the frame is completely constructed
 static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
     unsigned int totalPackets = queue->bufferDataPackets + queue->bufferParityPackets;
-    unsigned int neededPackets = queue->bufferDataPackets;
+    unsigned int neededPackets;
     int ret;
 
     LC_ASSERT(totalPackets == U16(queue->bufferHighestSequenceNumber - queue->bufferLowestSequenceNumber) + 1U);
-    
-#ifdef FEC_VALIDATION_MODE
-    // We'll need an extra packet to run in FEC validation mode, because we will
-    // be "dropping" one below and recovering it using parity. However, some frames
-    // are so large that FEC is disabled entirely, so don't wait for parity on those.
-    neededPackets += queue->fecPercentage ? 1 : 0;
-#endif
+    LC_ASSERT(totalPackets - queue->bufferDataPackets <= queue->bufferParityPackets);
 
+#ifdef FEC_VALIDATION_MODE
+    const bool validation = true;
+#else
+    const bool validation = false;
+#endif
+    neededPackets = queue->bufferDataPackets +
+            (validation && queue->fecPercentage ? 1U : 0U);
     LC_ASSERT(totalPackets - neededPackets <= queue->bufferParityPackets);
 
-    uint8_t readiness = pl_block_readiness(totalPackets, neededPackets,
-        queue->pendingFecBlockList.count, queue->missingPackets, queue->reportedLostFrame, queue->receivedOosData);
-    if (readiness != 1) {
-        // If we've never received OOS data from this host, we can predict whether this frame will be recoverable
-        // based on the packets we've received (or not) so far. If the number of missing shards exceeds the total
-        // needed shards, there is no hope of recovering the data. The only way we could recover this frame is by
-        // receiving OOS data, which is unlikely because we've not seen any recently from this host.
+    int policy = pl_android_video_reconstruct_policy(
+            queue->bufferDataPackets, queue->bufferParityPackets,
+            queue->pendingFecBlockList.count, queue->missingPackets,
+            queue->reportedLostFrame, queue->receivedOosData, queue->fecPercentage,
+            queue->receivedDataPackets, AppVersionQuad[0], validation);
+    if (policy == PL_ANDROID_VIDEO_PREDICT_LOSS) {
+        notifyFrameLost(queue->currentFrameNumber, true);
+        queue->reportedLostFrame = true;
+        return -1;
+    }
+    if (policy == PL_ANDROID_VIDEO_WAIT) {
         if (!queue->reportedLostFrame && !queue->receivedOosData) {
-            // NB: We use totalPackets - neededPackets instead of just bufferParityPackets here because we require
-            // one extra parity shard for recovery if we're in FEC validation mode.
-            if (readiness == 2) {
-                notifyFrameLost(queue->currentFrameNumber, true);
-                queue->reportedLostFrame = true;
-            }
-            else {
-                // Assert that there are enough remaining packets to possibly recover this frame.
-                LC_ASSERT(neededPackets - queue->pendingFecBlockList.count <= U16(queue->bufferHighestSequenceNumber - queue->receivedHighestSequenceNumber));
-            }
+            LC_ASSERT(neededPackets - queue->pendingFecBlockList.count <=
+                    U16(queue->bufferHighestSequenceNumber - queue->receivedHighestSequenceNumber));
         }
-
-        // Not enough data to recover yet
         return -1;
     }
 
-    // If we make it here and reported a lost frame, we lied to the host. This can happen if we happen to get
-    // unlucky and this particular frame happens to be the one with OOS data, but it should almost never happen.
+    // If we make it here and reported a lost frame, we lied to the host. This can happen if we happen
+    // to get unlucky and this particular frame happens to be the one with OOS data.
     LC_ASSERT(queue->missingPackets <= queue->bufferParityPackets);
     LC_ASSERT(!queue->reportedLostFrame || queue->receivedOosData);
-    if (queue->reportedLostFrame && !queue->receivedOosData) {
-        // If it turns out that we lied to the host, stop further speculative RFI requests for a while.
-        queue->receivedOosData = true;
-        queue->lastOosFramePresentationTimestamp = queue->pendingFecBlockList.head->presentationTimeMs;
+    if (pl_android_video_rfi_correct_prediction(queue->reportedLostFrame,
+            &queue->receivedOosData,
+            &queue->lastOosFramePresentationTimestamp,
+            queue->pendingFecBlockList.head->presentationTimeMs)) {
         Limelog("Leaving speculative RFI mode due to incorrect loss prediction of frame %u\n", queue->currentFrameNumber);
     }
 
-#ifdef FEC_VALIDATION_MODE
-    // If FEC is disabled or unsupported for this frame, we must bail early here.
-    if ((queue->fecPercentage == 0 || AppVersionQuad[0] < 5) &&
-            queue->receivedDataPackets == queue->bufferDataPackets) {
-#else
-    if (queue->receivedDataPackets == queue->bufferDataPackets) {
-#endif
-        // We've received a full frame with no need for FEC.
+    if (policy == PL_ANDROID_VIDEO_COMPLETE_WITHOUT_FEC) {
         return 0;
     }
-
-    if (AppVersionQuad[0] < 5) {
-        // Our FEC recovery code doesn't work properly until Gen 5
-        Limelog("FEC recovery not supported on Gen %d servers\n",
-                AppVersionQuad[0]);
+    if (policy == PL_ANDROID_VIDEO_FEC_UNSUPPORTED) {
+        Limelog("FEC recovery not supported on Gen %d servers\n", AppVersionQuad[0]);
         return -1;
     }
-
+    LC_ASSERT(policy == PL_ANDROID_VIDEO_RUN_FEC);
 
     unsigned char** packets = calloc(totalPackets, sizeof(unsigned char*));
     unsigned char* marks = calloc(totalPackets, sizeof(unsigned char));
@@ -430,23 +356,17 @@ cleanup:
 }
 
 static void stageCompleteFecBlock(PRTP_VIDEO_QUEUE queue) {
-    // Keep C allocation ownership while Rust indexes accepted and recovered shards.
-    for (uint32_t i = 0; i < queue->bufferDataPackets; i++) {
-        PRTPV_QUEUE_ENTRY entry = pl_block_entry(&queue->rustBlock, i);
-        if (!entry) continue; // Reconstruction can discard a corrupt shard.
-        removeEntryFromList(&queue->pendingFecBlockList, entry);
-        entry->receiveTimeMs = queue->bufferFirstRecvTimeMs;
-        insertEntryIntoList(&queue->completedFecBlockList, entry);
-    }
-    purgeListEntries(&queue->pendingFecBlockList);
+    pl_android_video_stage_block(&queue->rustBlock, &queue->pendingFecBlockList,
+            &queue->completedFecBlockList, queue->bufferDataPackets,
+            queue->bufferFirstRecvTimeMs, free);
 }
 
 static void consumeBlock(PRTPV_QUEUE_LIST list, bool deliver) {
-    if (!deliver) { purgeListEntries(list); return; }
-    while (list->head) {
-        PRTPV_QUEUE_ENTRY entry = list->head;
-        removeEntryFromList(list, entry);
-        queueRtpPacket(entry);
+    if (deliver) {
+        pl_android_video_list_deliver(list, queueRtpPacket);
+    }
+    else {
+        purgeListEntries(list);
     }
 }
 
@@ -500,15 +420,17 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
     uint32_t fecIndex = fec.index;
     uint8_t fecCurrentBlockNumber = fec.current;
 
-    if (nvPacket->frameIndex == queue->currentFrameNumber && fecCurrentBlockNumber < queue->multiFecCurrentBlockNumber) {
-        // Reject FEC blocks behind our current block number
+    uint8_t expectedFecBlockNumber = (queue->currentFrameNumber == nvPacket->frameIndex ? queue->multiFecCurrentBlockNumber : 0);
+    int transition = pl_android_video_transition(queue->currentFrameNumber, nvPacket->frameIndex,
+            queue->multiFecCurrentBlockNumber, fecCurrentBlockNumber,
+            queue->pendingFecBlockList.count, queue->multiFecLastBlockNumber);
+    if (transition == PL_ANDROID_VIDEO_REJECT_OLD_BLOCK) {
         return RTPF_RET_REJECTED;
     }
 
     // Reinitialize the queue if it's empty after a frame delivery or
     // if we can't finish a frame before receiving the next one.
-    if (queue->pendingFecBlockList.count == 0 || queue->currentFrameNumber != nvPacket->frameIndex ||
-            queue->multiFecCurrentBlockNumber != fecCurrentBlockNumber) {
+    if (transition != PL_ANDROID_VIDEO_CONTINUE_BLOCK) {
         if (queue->pendingFecBlockList.count != 0) {
             // Report the final status of the FEC queue before dropping this frame
             reportFinalFrameFecStatus(queue);
@@ -525,7 +447,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
                 // If we just missed a block of this frame rather than the whole thing,
                 // we must manually advance the queue to the next frame. Parsing this
                 // frame further is not possible.
-                if (queue->currentFrameNumber == nvPacket->frameIndex) {
+                if (transition == PL_ANDROID_VIDEO_SKIP_MISSED_MULTI_BLOCK) {
                     // Discard any unsubmitted buffers from the previous frame
                     purgeListEntries(&queue->pendingFecBlockList);
                     pl_frame_discard(&queue->rustFrame, consumeBlock);
@@ -552,8 +474,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         
         // We must either start on the current FEC block number for the current frame,
         // or block 0 of a new frame.
-        uint8_t expectedFecBlockNumber = (queue->currentFrameNumber == nvPacket->frameIndex ? queue->multiFecCurrentBlockNumber : 0);
-        if (fecCurrentBlockNumber != expectedFecBlockNumber) {
+        if (transition == PL_ANDROID_VIDEO_SKIP_MISSING_BLOCKS) {
             // Report the final status of the FEC queue before dropping this frame
             reportFinalFrameFecStatus(queue);
 
@@ -594,7 +515,8 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
 
             // If the frame immediately preceding this one was lost, we may have already
             // reported it using our speculative RFI logic. Don't report it again.
-            if (queue->currentFrameNumber + 1 != nvPacket->frameIndex || !queue->reportedLostFrame) {
+            if (pl_android_video_should_report_gap(queue->currentFrameNumber,
+                    nvPacket->frameIndex, queue->reportedLostFrame)) {
                 // NB: We only have to notify for the most recent lost frame, since
                 // the depacketizer will report the RFI range starting at the last
                 // frame it saw.
@@ -648,39 +570,42 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         return RTPF_RET_REJECTED;
     }
     else {
-        // Update total missing packet count
-        if (queue->pendingFecBlockList.count == 1) {
-            // Initialize counts and highest seqnum on the first packet
+        // Update total missing packet count with Rust's sequence-wrap-aware transition.
+        PlAndroidVideoPacketStats beforeStats = {
+            queue->receivedHighestSequenceNumber,
+            queue->missingPackets,
+            queue->receivedDataPackets,
+            queue->receivedParityPackets,
+        };
+        PlAndroidVideoPacketStats afterStats;
+        uint32_t statsAction = pl_android_video_packet_stats(packet->sequenceNumber,
+                queue->bufferLowestSequenceNumber, queue->bufferFirstParitySequenceNumber,
+                queue->pendingFecBlockList.count, &beforeStats, &afterStats);
+
+        if (statsAction & PL_ANDROID_VIDEO_STATS_FIRST_ACCEPTED_PACKET) {
+            // Initialize counts and highest seqnum on the first packet.
             LC_ASSERT(queue->missingPackets == 0);
             LC_ASSERT(queue->receivedHighestSequenceNumber == 0);
-            queue->missingPackets += U16(packet->sequenceNumber - queue->bufferLowestSequenceNumber);
-            queue->receivedHighestSequenceNumber = packet->sequenceNumber;
         }
-        else if (isBefore16(queue->receivedHighestSequenceNumber, packet->sequenceNumber)) {
-            // If we receive a packet above the highest sequence number,
-            // adjust our missing packets count based on that new sequence number.
-            queue->missingPackets += U16(packet->sequenceNumber - queue->receivedHighestSequenceNumber - 1);
-            queue->receivedHighestSequenceNumber = packet->sequenceNumber;
-        }
-        else {
-            // If we receive a packet behind the highest sequence number, but
-            // queuePacket() accepted it, we must have received a missing packet.
+        else if (!(statsAction & PL_ANDROID_VIDEO_STATS_NEW_HIGHEST_SEQUENCE)) {
+            // An accepted packet behind the high-water mark fills a previously missing slot.
             LC_ASSERT(queue->missingPackets > 0);
-            queue->missingPackets--;
         }
 
-        // We explicitly assert less-than because we know we received at least one packet (this one)
-        LC_ASSERT(queue->missingPackets < queue->bufferDataPackets + queue->bufferParityPackets);
-
-        if (isBefore16(packet->sequenceNumber, queue->bufferFirstParitySequenceNumber)) {
-            queue->receivedDataPackets++;
-            LC_ASSERT(queue->receivedDataPackets <= queue->bufferDataPackets);
+        // We explicitly assert less-than because this packet was admitted to the queue.
+        LC_ASSERT(afterStats.missing_packets < queue->bufferDataPackets + queue->bufferParityPackets);
+        if (statsAction & PL_ANDROID_VIDEO_STATS_DATA_PACKET) {
+            LC_ASSERT(afterStats.received_data_packets <= queue->bufferDataPackets);
         }
         else {
-            queue->receivedParityPackets++;
-            LC_ASSERT(queue->receivedParityPackets <= queue->bufferParityPackets);
+            LC_ASSERT(afterStats.received_parity_packets <= queue->bufferParityPackets);
         }
-        
+
+        queue->missingPackets = afterStats.missing_packets;
+        queue->receivedHighestSequenceNumber = afterStats.received_highest_sequence_number;
+        queue->receivedDataPackets = afterStats.received_data_packets;
+        queue->receivedParityPackets = afterStats.received_parity_packets;
+
         // Try to submit this frame. If we haven't received enough packets,
         // this will fail and we'll keep waiting.
         if (reconstructFrame(queue) == 0) {

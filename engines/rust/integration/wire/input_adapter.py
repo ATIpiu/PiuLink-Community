@@ -1,5 +1,14 @@
 """Install the shared Rust gamepad codec and the Sunshine queue merge operation."""
 
+def client_keyboard(text):
+    start = text.index("    // For proper behavior", text.index("int LiSendKeyboardEvent2"))
+    end = text.index("    err = LbqOfferQueueItem", start)
+    return '#include "piulink_fec.h"\n' + text[:start] + """    typedef char PlKeyboardPacketSize[(sizeof(NV_KEYBOARD_PACKET) == 14) ? 1 : -1];
+    pl_write_key((uint8_t*)&holder->packet.keyboard, keyCode, keyAction, modifiers, flags, IS_SUNSHINE());
+
+""" + text[end:]
+
+
 def host_inputs(text):
     begin = text.index("  enum class batch_result_e")
     end = text.index("  /**\n   * @brief Called on a thread pool", begin)
@@ -30,7 +39,7 @@ def host_inputs(text):
         raise ValueError("Unexpected Sunshine input queue entry")
     return text.replace(signature, signature + "\n    if (!pl_valid_input(input_data.data(), input_data.size())) return;")
 
-def client_inputs(text):
+def client_inputs(text, *, native_worker=True):
     start = text.index("    // HACK: We previously used a short for the buttonFlags")
     end = text.index("    holder = allocatePacketHolder",start)
     text = text[:start] + text[end:]
@@ -47,6 +56,8 @@ def client_inputs(text):
     holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
 
 """ + text[end:]
+    if not native_worker:
+        return text
     start = text.index("                if (newPkt->buttonFlags != origPkt->buttonFlags")
     end = text.index("                    // Batching not allowed",start)
     text = text[:start] + """                NV_MULTI_CONTROLLER_PACKET merged = *origPkt;

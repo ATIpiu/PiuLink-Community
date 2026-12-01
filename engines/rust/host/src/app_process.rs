@@ -335,7 +335,7 @@ impl Process {
                     if IsProcessInJob(handle.as_raw_handle(), *job, &mut belongs) != 0
                         && belongs != 0
                     {
-                        *requested |= PostMessageW(window, WM_CLOSE, 0, 0) != 0;
+                        *requested |= SendNotifyMessageW(window, WM_CLOSE, 0, 0) != 0;
                     }
                 }
                 1
@@ -357,8 +357,12 @@ impl Process {
         unsafe {
             TerminateJobObject(job.as_raw_handle(), 1);
         }
-        // Windows tears down a job asynchronously. Undo can depend on a released file.
+        // The active count can reach zero before the process handle signals.
+        // Undo may need files or the working directory held by the application.
         let deadline = Instant::now() + Duration::from_secs(5);
+        unsafe {
+            WaitForSingleObject(self.handle.as_raw_handle(), 5000);
+        }
         while Instant::now() < deadline && self.group_running().unwrap_or(false) {
             thread::sleep(Duration::from_millis(10));
         }

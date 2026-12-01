@@ -2,7 +2,10 @@
 param(
     [Parameter(Mandatory)][string]$RustHost,
     [string]$RustService,
+    [string]$RustDesktopCapture,
+    [string]$ViGEmBusInstaller,
     [Parameter(Mandatory)][string]$Ffmpeg,
+    [string]$VendorCodecsDirectory,
     [Parameter(Mandatory)][string]$Dumpbin,
     [Parameter(Mandatory)][string]$Destination
 )
@@ -10,11 +13,65 @@ $ErrorActionPreference = 'Stop'
 $codecSource = Split-Path (Resolve-Path -LiteralPath $Ffmpeg)
 $dump = (Resolve-Path -LiteralPath $Dumpbin).Path
 if (Test-Path -LiteralPath $Destination) { throw 'Select a new staging directory.' }
+if ($VendorCodecsDirectory) {
+    $vendor = (Resolve-Path -LiteralPath $VendorCodecsDirectory).Path
+    & (Join-Path $PSScriptRoot 'vendor-codecs/Test-VendorCodecs.ps1') -Directory $vendor
+}
+
+function Get-NativeImports([string]$Binary) {
+    $imports = & $dump /nologo /dependents $Binary
+    if ($LASTEXITCODE) { throw "Cannot inspect $Binary." }
+    foreach ($line in $imports) {
+        if ($line -match '^\s+([\w.+-]+\.dll)\s*$') { $Matches[1] }
+    }
+}
+
+function Copy-AppLocalRuntime([string]$Directory, [string[]]$Executables) {
+    $pendingRuntime = [Collections.Generic.Queue[string]]::new()
+    foreach ($exe in $Executables) {
+        foreach ($library in (Get-NativeImports $exe)) { $pendingRuntime.Enqueue($library) }
+    }
+    $seenRuntime = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    while ($pendingRuntime.Count) {
+        $library = $pendingRuntime.Dequeue()
+        if ($library -notmatch '^(vcruntime|msvcp|concrt|vccorlib)14[\w-]*\.dll$' -or !$seenRuntime.Add($library)) { continue }
+        $source = Join-Path $codecSource $library
+        if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing app-local C++ runtime $library." }
+        $signer = Get-AuthenticodeSignature -LiteralPath $source
+        if ($signer.Status -ne 'Valid' -or $signer.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') {
+            throw "Invalid Microsoft runtime signature for $library."
+        }
+        Copy-Item -LiteralPath $source -Destination $Directory -Force
+        foreach ($dependency in (Get-NativeImports $source)) { $pendingRuntime.Enqueue($dependency) }
+    }
+}
+if ($ViGEmBusInstaller) {
+    $installer = (Resolve-Path -LiteralPath $ViGEmBusInstaller).Path
+    $expected = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'vigembus-installer.sha256') -Raw).Trim()
+    if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $expected) {
+        throw 'ViGEmBus installer SHA-256 does not match the pinned release.'
+    }
+    if ((Get-AuthenticodeSignature -LiteralPath $installer).Status -ne 'Valid') {
+        throw 'ViGEmBus installer Authenticode signature could not be verified.'
+    }
+    $scripts = New-Item -ItemType Directory -Path (Join-Path $Destination 'scripts')
+    Copy-Item -LiteralPath $installer -Destination (Join-Path $scripts.FullName 'vigembus_installer.exe')
+}
 $codecDir = New-Item -ItemType Directory -Path (Join-Path $Destination 'codecs')
+if ($VendorCodecsDirectory) {
+    $vendorDir = New-Item -ItemType Directory -Path (Join-Path $codecDir.FullName 'vendor')
+    Get-ChildItem -LiteralPath $vendor -File | Copy-Item -Destination $vendorDir.FullName
+}
 Copy-Item -LiteralPath $RustHost -Destination (Join-Path $Destination 'piulink-stream-host.exe')
+if (!$RustDesktopCapture) { $RustDesktopCapture = Join-Path (Split-Path (Resolve-Path $RustHost)) 'piulink-dxgi-sdr.exe' }
+Copy-Item -LiteralPath $RustDesktopCapture -Destination $codecDir.FullName
 if ($RustService) {
     Copy-Item -LiteralPath $RustService -Destination (Join-Path $Destination 'piulink-stream-service.exe')
 }
+$engineExecutables = @($RustHost)
+if ($RustService) { $engineExecutables += $RustService }
+Copy-AppLocalRuntime -Directory $Destination -Executables $engineExecutables
+Copy-AppLocalRuntime -Directory $codecDir.FullName -Executables @($RustDesktopCapture)
 New-Item -ItemType File -Path (Join-Path $Destination 'piulink-device-access.required') | Out-Null
 $pending = [Collections.Generic.Queue[string]]::new()
 $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -25,11 +82,7 @@ while ($pending.Count) {
     if (!$seen.Add($name)) { continue }
     $source = Join-Path $codecSource $name
     Copy-Item -LiteralPath $source -Destination $codecDir.FullName
-    $imports = & $dump /nologo /dependents $source
-    if ($LASTEXITCODE) { throw "Cannot inspect $name." }
-    foreach ($line in $imports) {
-        if ($line -notmatch '^\s+([\w.+-]+\.dll)\s*$') { continue }
-        $dll = $Matches[1]
+    foreach ($dll in (Get-NativeImports $source)) {
         if ($dll -match '^(api-ms-|ext-ms-)') { continue }
         if (Test-Path -LiteralPath (Join-Path $codecSource $dll) -PathType Leaf) { $pending.Enqueue($dll) }
         elseif (!(Test-Path -LiteralPath (Join-Path ([Environment]::SystemDirectory) $dll) -PathType Leaf)) {

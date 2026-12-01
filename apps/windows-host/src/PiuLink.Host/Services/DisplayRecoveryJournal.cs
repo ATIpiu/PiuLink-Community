@@ -216,7 +216,24 @@ internal static class DisplayRecoveryJournal
     }
 
     private const string GuardianMutexName = @"Local\PiuLink.DisplayRecovery.Agent";
+    private const string GuardianWakeName = @"Local\PiuLink.DisplayRecovery.Wake";
     private static long _nextGuardianWake;
+
+    internal static void RequestGuardianCheck()
+    {
+        try {
+            if (!EventWaitHandle.TryOpenExisting(GuardianWakeName, out var wake)) return;
+            using (wake) wake.Set();
+        } catch (UnauthorizedAccessException) { /* The guardian still polls. */ }
+          catch (IOException) { /* The guardian still polls. */ }
+    }
+
+    private static EventWaitHandle? OpenGuardianWake()
+    {
+        try { return new EventWaitHandle(false, EventResetMode.AutoReset, GuardianWakeName); }
+        catch (UnauthorizedAccessException) { return null; }
+        catch (IOException) { return null; }
+    }
 
     internal static void WakeGuardianIfMissing()
     {
@@ -275,6 +292,8 @@ internal static class DisplayRecoveryJournal
     internal static async Task RetireObsoleteSuperScreenStateAsync(SunshineApiClient api, SunshineDeviceCredential credential,
         string selectedId, SunshineDisplay[] displays, CancellationToken token)
     {
+        // The Rust worker has no Sunshine restore job. The native journal owns recovery.
+        if (PairedDisplaySecurity.IsRustHost) return;
         var path = Path.Combine(AppContext.BaseDirectory, "engine", "config", "display_device.state");
         if (!File.Exists(path)) return;
         var contents = await File.ReadAllBytesAsync(path, token);
@@ -334,7 +353,7 @@ internal static class DisplayRecoveryJournal
                 entry = RestoreMicrophone(entry);
                 if (!desktopRecovered) {
                     Save(entry with { Phase = "Restoring" });
-                    topologyRestored = DisplayTopologyService.RestorePhysicalDesktop(entry.Desktop);
+                    topologyRestored = DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.Exclusive);
                     if (!topologyRestored) throw new IOException("Windows did not verify the recovered desktop.");
                     desktopRecovered = true;
                 }
@@ -413,7 +432,7 @@ internal static class DisplayRecoveryJournal
         foreach (var path in archives) {
             var entry = JsonSerializer.Deserialize<Entry>(File.ReadAllText(path), Json) ?? throw new IOException("保存的桌面布局无法读取。");
             if (!DisplayTopologyService.AllSnapshotTargetsConnected(entry.Desktop)) continue;
-            if (!DisplayTopologyService.RestorePhysicalDesktop(entry.Desktop) || !DisplayTopologyService.AllSnapshotTargetsActive(entry.Desktop))
+            if (!DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.Exclusive) || !DisplayTopologyService.AllSnapshotTargetsActive(entry.Desktop))
                 throw new IOException("Windows 尚未恢复全部显示器的原始位置。已保留布局，可重试。");
             File.Move(path, Path.Combine(DirectoryPath, "recovered-" + Path.GetFileName(path)), true);
             return "已恢复保存的显示器位置和缩放。";
@@ -440,6 +459,7 @@ internal static class DisplayRecoveryJournal
             await Task.Delay(100);
         }
         using var ownedMutex = mutex!;
+        using var wake = OpenGuardianWake();
         using var api = SunshineApiClient.CreateForLoopback();
         DateTimeOffset? disconnectedSince = null;
         var wasStreaming = false;
@@ -447,6 +467,7 @@ internal static class DisplayRecoveryJournal
         int faultAttempts = 0;
         DateTimeOffset nextFaultRetry = DateTimeOffset.MinValue;
         while (Pending) {
+            var pollMilliseconds = 2000;
             try {
                 var entry = Read(); if (entry is null) break;
                 if (entry.RequestId != lastRequestId) {
@@ -478,6 +499,8 @@ internal static class DisplayRecoveryJournal
                     .Concat(Process.GetProcessesByName("piulink-stream-host")).ToArray();
                 var engineDead = active is null && processes.Length == 0;
                 foreach (var process in processes) process.Dispose();
+                pollMilliseconds = PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(
+                    active, entry.Phase, DateTimeOffset.UtcNow - entry.ExpiresAt);
                 if (active == true) {
                     wasStreaming = true;
                     disconnectedSince = null;
@@ -525,7 +548,8 @@ internal static class DisplayRecoveryJournal
                 Directory.CreateDirectory(DirectoryPath);
                 await File.AppendAllTextAsync(Path.Combine(DirectoryPath, "recovery.log"), $"{DateTimeOffset.UtcNow:O} {error.GetType().Name}: {error.Message}\n");
             }
-            await Task.Delay(2000);
+            if (wake is null) await Task.Delay(pollMilliseconds);
+            else await Task.Run(() => wake.WaitOne(pollMilliseconds));
         }
     }
 }

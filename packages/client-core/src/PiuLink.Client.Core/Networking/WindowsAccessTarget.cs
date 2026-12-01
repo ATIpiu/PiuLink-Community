@@ -26,7 +26,7 @@ public sealed class WindowsAccessTarget
 
     public static async Task<WindowsAccessTarget?> FindAsync(HostEndpoint endpoint, string? link, CancellationToken token)
     {
-        var (uuid, deviceAccess) = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token);
+        var (uuid, deviceAccess, _) = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token);
         if (!Guid.TryParse(uuid, out var id)) throw new IOException("主机标识无效。");
         var invite = link is null ? null : HostInvite.Parse(link);
         if (invite != null && invite.HostId != id) throw new AuthenticationException("邀请与目标电脑不匹配。");
