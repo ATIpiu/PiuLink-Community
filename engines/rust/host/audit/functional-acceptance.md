@@ -47,3 +47,13 @@ Host 包括显示恢复失败重试，Client 包括 FFmpeg 输入尾部清零。
 9 个原配对。本套件为未签名开发包，实际升级、整机重启重连、
 软解色彩和实体显示器变动后的捕获恢复仍待验收。
 [解码缓冲与色彩记录](../../../../apps/windows-client/engine/audit/decoder-state/README.md)
+
+开发套件 0.2.185.66 包含 Host 0.2.241、Client 0.2.90 和
+6.1.0-piulink.60。套件已离线解包验收，升级基线记录了当前安装的
+0.2.185.51 和 9 个配对。原配对 Windows 接收器实播覆盖捕获进程恢复
+和虚拟手柄七项字段。实体平板已用原配对完成正式签名 Android
+0.3.333 的三次实播。新版 Windows 套件的安装、服务重启和后续实播
+将在 Windows Sandbox 中运行。当前沙盒测试入口已生成，待本机重启
+完成 Windows Sandbox 的启用。
+[捕获恢复](wgc/README.md#recovery-after-capture-output-changes) ·
+[Windows 手柄](../../../../apps/windows-client/engine/audit/bridge-gamepad/README.md)
