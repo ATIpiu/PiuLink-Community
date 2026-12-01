@@ -59,7 +59,7 @@ if ($RequireEngineRuntime -or $PublicPreview) {
     }
 }
 if ($rust) {
-    if (@($files | Where-Object { $_ -in @('PiuLink.Engine.exe','PiuLink.Engine.Service.exe','piulink_nvenc_rate.dll') }).Count) { throw 'Mixed Rust and Sunshine engine payloads.' }
+    if (@($files | Where-Object { $_ -in @('PiuLink.Engine.exe','PiuLink.Engine.Service.exe','sunshine.exe','sunshinesvc.exe','piulink_nvenc_rate.dll') }).Count) { throw 'Mixed Rust and Sunshine engine payloads.' }
     $requiredFiles = @('piulink-stream-host.exe','piulink-stream-service.exe','piulink-dxgi-sdr.exe','ffmpeg.exe','opus.dll','piulink-device-access.required','PiuLink.ShareTarget.exe','PiuLink.Share.msix','Register-ShareTarget.ps1')
 }
 if ($RequireCli) { $requiredFiles += @('piulink-host.exe', 'piulink-host.dll', 'piulink-host.deps.json', 'piulink-host.runtimeconfig.json') }
