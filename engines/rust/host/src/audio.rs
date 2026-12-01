@@ -312,7 +312,7 @@ fn transmit(
     let opus = unsafe { Opus::open(bitrate, layout, ms) }?;
     let samples = packet_duration_samples(ms)?;
     let continuous = route.continuous;
-    let output = route.acquire(layout.channels)?;
+    let mut output = route.acquire(layout.channels)?;
     let _pro_audio = ProAudio::attach();
     let mut capture = crate::audio_capture::Loopback::new(layout.channels, samples, continuous);
     let mut pcm = vec![0f32; samples * channels];

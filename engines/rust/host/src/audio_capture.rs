@@ -301,12 +301,12 @@ mod tests {
         {
             let mut capture = Loopback::new(2, 240, true);
             let mut frame = [0.; 480];
-            capture.read(&mut frame, || Ok(()));
+            capture.read(&mut frame, || Ok(false));
             let original = capture.capture.as_ref().unwrap().id.clone();
             capture.invalidate();
             assert!(capture.capture.is_none());
             capture.retry_at = Instant::now();
-            capture.read(&mut frame, || Ok(()));
+            capture.read(&mut frame, || Ok(false));
             assert_eq!(capture.capture.as_ref().unwrap().id, original);
         }
         unsafe {
@@ -350,7 +350,7 @@ impl Loopback {
             self.unavailable = true;
         }
     }
-    pub fn read(&mut self, frame: &mut [f32], restore_output: impl FnOnce() -> Result<()>) -> bool {
+    pub fn read(&mut self, frame: &mut [f32], restore_output: impl FnOnce() -> Result<bool>) -> bool {
         let changed = self
             .monitor
             .as_ref()
@@ -358,14 +358,21 @@ impl Loopback {
         if (changed && !self.route_pending)
             || ((self.capture.is_none() || self.route_pending) && Instant::now() >= self.retry_at)
         {
-            if let Err(error) = restore_output() {
-                if !self.route_pending {
-                    eprintln!("Audio: virtual stream output could not be selected, retrying: {error:#}");
+            match restore_output() {
+                Ok(changed_format) => {
+                    if changed_format {
+                        self.capture = None;
+                    }
+                    self.route_pending = false;
                 }
-                self.route_pending = true;
-                self.retry_at = Instant::now() + RETRY_DELAY;
-            } else {
-                self.route_pending = false;
+                Err(error) => {
+                    if !self.route_pending {
+                        self.capture = None;
+                        eprintln!("Audio: virtual stream output could not be selected, retrying: {error:#}");
+                    }
+                    self.route_pending = true;
+                    self.retry_at = Instant::now() + RETRY_DELAY;
+                }
             }
             if self.refresh().is_err() {
                 self.invalidate();

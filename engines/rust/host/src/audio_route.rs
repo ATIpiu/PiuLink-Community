@@ -103,15 +103,19 @@ pub struct AudioRouteCoordinator {
 pub struct AudioRouteLease {
     ownership: Arc<AudioRouteCoordinator>,
     key: RouteKey,
+    format_revision: u64,
 }
 
 impl AudioRouteLease {
-    pub(crate) fn restore_stream_output(&self) -> Result<()> {
+    pub(crate) fn restore_stream_output(&mut self) -> Result<bool> {
         let mut active = self.ownership.state.active.lock().unwrap();
         let route = active.as_mut()
             .filter(|route| route.key == self.key)
             .context("audio route is no longer active")?;
-        route.lease.restore_stream_output()
+        let result = route.lease.restore_stream_output(self.key.channels);
+        let changed = self.format_revision != route.lease.format_revision;
+        self.format_revision = route.lease.format_revision;
+        result.map(|_| changed)
     }
 }
 
@@ -260,7 +264,7 @@ impl Route {
         ownership
             .state
             .acquire(key.clone(), || self.acquire_output(channels))?;
-        Ok(AudioRouteLease { ownership, key })
+        Ok(AudioRouteLease { ownership, key, format_revision: 0 })
     }
 
     fn acquire_output(&self, channels: u8) -> Result<OutputLease> {
@@ -284,43 +288,8 @@ impl Route {
             format: None,
         };
         if virtual_device {
-            let reference = device_format(&policy, &pending.previous[0])?;
-            let bits = crate::audio_format::valid_bits(&reference)
-                .context("invalid reference audio format")?;
-            let old = device_format(&policy, &pending.target)?;
-            let mut accepted = false;
-            for candidate in crate::audio_format::candidates(channels, bits) {
-                if old == candidate {
-                    accepted = true;
-                    break;
-                }
-                pending.format = Some(FormatChange {
-                    original: old.clone(),
-                    selected: candidate.clone(),
-                });
-                lease.record(&pending)?;
-                let applied = apply_format(&policy, &pending.target, &candidate);
-                let readback = device_format(&policy, &pending.target)?;
-                if applied.is_ok() && readback == candidate {
-                    accepted = true;
-                    break;
-                }
-                if readback != old {
-                    // A driver may substitute a different format even when SetDeviceFormat
-                    // reports success. Remember what it actually applied so Drop can undo it.
-                    pending.format = Some(FormatChange {
-                        original: old.clone(),
-                        selected: readback,
-                    });
-                    lease.record(&pending)?;
-                    anyhow::bail!("virtual audio format differs from the negotiated format");
-                }
-                pending.format = None;
-            }
-            ensure!(
-                accepted,
-                "virtual output does not support the negotiated audio format"
-            );
+            let bits = preferred_bits(&policy, &pending.previous[0]);
+            lease.configure_virtual_format(&mut pending, &policy, channels, bits)?;
         }
         lease.record(&pending)?;
         for role in ROLES {
@@ -510,6 +479,13 @@ fn apply_format(policy: &IPolicyConfig, id: &str, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn preferred_bits(policy: &IPolicyConfig, id: &str) -> u16 {
+    device_format(policy, id)
+        .ok()
+        .and_then(|bytes| crate::audio_format::valid_bits(&bytes))
+        .unwrap_or(32)
+}
+
 fn set_default(policy: &IPolicyConfig, id: &str, role: ERole) -> Result<()> {
     let id = HSTRING::from(id);
     unsafe { (policy.vtable().set_default)(policy.as_raw(), PCWSTR(id.as_ptr()), role).ok()? };
@@ -527,6 +503,18 @@ struct Pending {
 struct FormatChange {
     original: Vec<u8>,
     selected: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_apply: Option<Vec<u8>>,
+}
+
+impl FormatChange {
+    fn applied(original: Vec<u8>, selected: Vec<u8>) -> Option<Self> {
+        (original != selected).then_some(Self { original, selected, before_apply: None })
+    }
+
+    fn owns(&self, current: &[u8]) -> bool {
+        current == self.selected || self.before_apply.as_deref() == Some(current)
+    }
 }
 
 impl Pending {
@@ -556,6 +544,7 @@ pub struct OutputLease {
     path: PathBuf,
     owned: bool,
     managed_virtual: bool,
+    format_revision: u64,
 }
 
 impl OutputLease {
@@ -576,6 +565,7 @@ impl OutputLease {
             path,
             owned: false,
             managed_virtual: false,
+            format_revision: 0,
         })
     }
 
@@ -593,7 +583,50 @@ impl OutputLease {
         Ok(())
     }
 
-    fn restore_stream_output(&mut self) -> Result<()> {
+    fn configure_virtual_format(
+        &mut self,
+        pending: &mut Pending,
+        policy: &IPolicyConfig,
+        channels: u8,
+        bits: u16,
+    ) -> Result<()> {
+        let current = device_format(policy, &pending.target)?;
+        let original = pending.format.as_ref()
+            .filter(|change| change.owns(&current))
+            .map_or_else(|| current.clone(), |change| change.original.clone());
+        for candidate in crate::audio_format::candidates(channels, bits) {
+            if current == candidate {
+                pending.format = FormatChange::applied(original, current);
+                return Ok(());
+            }
+            // A crash before SetDeviceFormat finishes can leave either
+            // the previous owned format or the proposed format installed.
+            pending.format = Some(FormatChange {
+                original: original.clone(),
+                selected: candidate.clone(),
+                before_apply: (current != original).then(|| current.clone()),
+            });
+            self.record(pending)?;
+            let applied = apply_format(policy, &pending.target, &candidate);
+            let readback = device_format(policy, &pending.target)?;
+            if readback != current {
+                self.format_revision = self.format_revision.wrapping_add(1);
+                let exact = applied.is_ok() && readback == candidate;
+                pending.format = FormatChange::applied(original, readback);
+                self.record(pending)?;
+                ensure!(exact, "virtual audio format differs from the negotiated format");
+                eprintln!("Audio: virtual stream output selected {bits} valid bits");
+                return Ok(());
+            }
+        }
+        pending.format = FormatChange::applied(original, current);
+        if self.owned {
+            self.record(pending)?;
+        }
+        anyhow::bail!("virtual output does not support the negotiated audio format");
+    }
+
+    fn restore_stream_output(&mut self, channels: u8) -> Result<()> {
         if !self.managed_virtual {
             return Ok(());
         }
@@ -610,8 +643,12 @@ impl OutputLease {
         );
         // Keep later Windows selections recoverable if any role write fails
         // or the Host stops before the audio worker can release the lease.
-        self.record(&pending)?;
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
+        if current[0] != pending.target {
+            let bits = preferred_bits(&policy, &current[0]);
+            self.configure_virtual_format(&mut pending, &policy, channels, bits)?;
+        }
+        self.record(&pending)?;
         let mut first_error = None;
         for role in ROLES {
             let result = devices.role(role).and_then(|id| {
@@ -668,7 +705,7 @@ impl OutputLease {
         );
         if let Some(format) = pending.format {
             let current = device_format(&policy, &pending.target)?;
-            if current == format.selected && current != format.original {
+            if format.owns(&current) && current != format.original {
                 apply_format(&policy, &pending.target, &format.original)?;
                 ensure!(
                     device_format(&policy, &pending.target)? == format.original,
@@ -720,5 +757,22 @@ mod recovery_tests {
         assert!(pending.remember_external_roles(&["headphones", "headphones", "virtual"].map(str::to_owned)));
         assert!(!pending.remember_external_roles(&["virtual"; 3].map(str::to_owned)));
         assert_eq!(pending.previous, ["headphones", "headphones", "monitor"]);
+    }
+
+    #[test]
+    fn interrupted_format_change_remembers_both_owned_formats() {
+        let interrupted = FormatChange {
+            original: vec![10],
+            selected: vec![12],
+            before_apply: Some(vec![11]),
+        };
+        let stored = serde_json::to_vec(&interrupted).unwrap();
+        let recovered: FormatChange = serde_json::from_slice(&stored).unwrap();
+        assert!(recovered.owns(&[11]));
+        assert!(recovered.owns(&[12]));
+        assert!(!recovered.owns(&[13]));
+        let legacy: FormatChange = serde_json::from_str(r#"{"original":[10],"selected":[11]}"#).unwrap();
+        assert!(legacy.owns(&[11]));
+        assert!(!legacy.owns(&[12]));
     }
 }
