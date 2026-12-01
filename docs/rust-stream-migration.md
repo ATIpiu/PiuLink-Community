@@ -285,3 +285,26 @@ eight gray levels in both orders, with the same measured levels as
 disconnect. Per-message ACK, HDR and termination edge cases were verified
 by replay. Control send, start, stop and the asynchronous callback queue
 remain native.
+
+## Android 0.3.342 control delivery and upgrade
+
+The signed nonRootRelease candidate at `9b4fa74` includes the Rust control
+shutdown and ENet send wait. Its package ID is `labs.atipiu.piulink`, version
+code 362. The APK's four ABIs each call the Rust functions from the actual
+native sender and shutdown paths. The emulator upgraded from 0.3.340 using
+the same signing certificate and reached the home activity in 1.346 seconds.
+The physical M367FC kept the published 0.3.341 application.
+
+The development client includes the connection, announcement, keyboard and
+display controls from published 0.3.341. Its manifest and 311 resources match
+that version. Four of 213 Java files differ to retain the Rust decoder, JNI
+and adaptive bitrate integration. All 129 regular unit tests and two new UI
+tests passed. The separate legacy handset audit had the same ten passes and
+nine failures on both the official baseline and the candidate.
+
+The pinned C shutdown and send paths matched 24 and 51 differential traces,
+respectively. Using the production sender and ENet on the tablet, the emulator
+received and authenticated all four test records over Wi-Fi. This independent
+native test covered controls only. Full desktop playback from this signed APK
+against the standalone Windows Host remains unverified. See the
+[control-send device test](../engines/rust/integration/android/audit/control-send/README.md).

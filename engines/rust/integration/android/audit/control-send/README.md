@@ -21,5 +21,10 @@ connected over loopback. Each received four encrypted control records. The recei
 checked the channel, reliability flag, authentication, sequence and payload for an
 unreliable send, a reliable send, channel fallback and a batched send followed by
 the normal input flush. The temporary executables were removed after the runs.
-This measures delivery on each device; it does not measure end-to-end input delay
-or picture continuity over a LAN.
+
+`test-devices.py` also runs these binaries as separate peers. The emulator dials
+the tablet's private Wi-Fi address. The tablet then sends the four records with
+a fresh test key; the emulator authenticates and checks each one and confirms
+receipt to the tablet. All four reached the emulator over the LAN. The test does
+not install an app or change any saved pairing. End-to-end desktop input latency
+and picture continuity require a full streaming session.
