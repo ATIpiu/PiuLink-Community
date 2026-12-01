@@ -59,6 +59,25 @@ final class ClientChecks: XCTestCase {
         XCTAssertFalse(editor.exists)
     }
 
+    func testEditVideoSizeAndCancel() {
+        app.buttons["Settings"].tap()
+        app.buttons["720p"].tap()
+        let size = app.buttons["piulink.videoSize"]
+        XCTAssertTrue(size.waitForExistence(timeout: 10))
+        size.tap()
+        let dialog = app.alerts["Custom Video Resolution"]
+        XCTAssertTrue(dialog.waitForExistence(timeout: 5))
+        XCTAssertEqual(dialog.textFields.element(boundBy: 0).value as? String, "1280")
+        XCTAssertEqual(dialog.textFields.element(boundBy: 1).value as? String, "720")
+        dialog.buttons["Cancel"].tap()
+        XCTAssertTrue(app.buttons["720p"].isSelected)
+        size.tap()
+        dialog.buttons["OK"].tap()
+        XCTAssertFalse(dialog.exists)
+        XCTAssertTrue(app.buttons["Custom"].isSelected)
+        XCTAssertEqual(size.value as? String, "1280 x 720")
+    }
+
     func testSettingsPersist() {
         app.buttons["Settings"].tap()
         let p720 = app.buttons["720p"]

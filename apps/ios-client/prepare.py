@@ -44,6 +44,7 @@ def main():
         subprocess.run([sys.executable, sources.parents[1] / "packages/client-security/prepare.py", "ios", checkout], check=True)
         apply_patch("device-access")
         apply_patch("presentation")
+        apply_patch("video-size")
         subprocess.run([sys.executable, sources / "prepare-key-mapping.py", checkout], check=True)
         for name in ("PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m", "PLDeviceAccess.h", "PLDeviceAccess.m"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
@@ -68,10 +69,10 @@ def main():
         import re
         project_text, count = re.subn(
             r"(CURRENT_PROJECT_VERSION = )1(;(?:(?![{}]).)*?MARKETING_VERSION = 0\.1\.6;)",
-            r"\g<1>110\2", project_text, flags=re.DOTALL)
+            r"\g<1>112\2", project_text, flags=re.DOTALL)
         if count != 2:
             raise ValueError("Unexpected iOS build version settings")
-        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.11;")
+        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.12;")
         lines = project_text.splitlines(keepends=True)
         refs = [line for line in lines if "Mobile.xcframework" in line]
         if len(refs) != 4:
