@@ -305,6 +305,45 @@ nine failures on both the official baseline and the candidate.
 The pinned C shutdown and send paths matched 24 and 51 differential traces,
 respectively. Using the production sender and ENet on the tablet, the emulator
 received and authenticated all four test records over Wi-Fi. This independent
-native test covered controls only. Full desktop playback from this signed APK
-against the standalone Windows Host remains unverified. See the
+native test covered controls only. See the
 [control-send device test](../engines/rust/integration/android/audit/control-send/README.md).
+
+## Networked Windows Sandbox and Android 0.3.342
+
+Before replacing the isolated suite 0.2.185.79 guest, the backup check verified
+18 encrypted Host and client identity and configuration files. The rebuilt
+guest restored the same Host certificate and original Qt pairing. The installed
+Windows client (Qt revision 61) reconnected without enrolling again, displayed
+two desktop color changes at about 30 FPS, and released the Host to authenticated
+idle in 420 ms. The physical Windows installation remained in use separately.
+
+On the first Android attempt, the client reported an incomplete display selection
+response. When the unused lease expired, Windows rejected a redundant
+SetDisplayConfig call with error 87. Replaying the restore with the installed
+management assembly reproduced the error on the Sandbox RDP display. The saved
+and active layout, targets and DPI already matched. Commit `9a8193f` skips the
+display write for an exact, nonpersistent, nonexclusive restore. Starting the
+repaired companion recovered the original faulted transaction without deleting
+the journal. A later instrumented run received an HTTP 200 selection response
+and completed launch, then ended at RTSP control SETUP. The cause of the earlier
+intermittent transport failures is still open.
+
+The signed Android APK then completed two consecutive desktop connections from
+the same card on an x86_64 emulator. Both used the installed standalone Rust
+streaming service and the final management DLL built from the `.79` sources
+with the display recovery fix. Each launch received one-time approval. The
+guest's desktop changed color during each stream, and Android screenshot
+samples tracked the changes. All 441 central samples matched the purple marker
+in both sessions. A separate authenticated Host query returned zero streams and
+zero running applications after each disconnect.
+
+| Measurement | First desktop | Reconnected desktop |
+| --- | ---: | ---: |
+| Android connection stage start to rendered first frame | 2.042 s | 2.067 s |
+| RTSP negotiation | 26 ms | 27 ms |
+| Disconnect tap to Android app library | 157 ms | 178 ms |
+| Disconnect tap to Host public free state and no running app | 622 ms | 411 ms |
+
+Card tap to first frame, including time awaiting the test operator's approval,
+was at most 13.236 s and 13.433 s. These timings cover the emulator-to-Sandbox
+route. The physical M367FC kept its installed 0.3.341 app during this test.
