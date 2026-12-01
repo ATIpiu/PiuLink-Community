@@ -213,19 +213,6 @@ fn confirm_write(code: i32, desired: bool, observed: Result<Option<bool>>) -> Re
     Ok(())
 }
 
-fn monitor_path(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String> {
-    let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
-    info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-        size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-        adapterId: path.targetInfo.adapterId,
-        id: path.targetInfo.id,
-    };
-    ccd::sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })
-        .context("querying the Windows HDR monitor interface")?;
-    Ok(ccd::text(&info.monitorDevicePath))
-}
-
 fn active_target(
     path: &DISPLAYCONFIG_PATH_INFO,
     source_name: String,
@@ -251,7 +238,7 @@ pub(crate) fn active_target_by_monitor_path(identity: &str) -> Result<Option<Act
         .iter()
         .filter(|path| path.targetInfo.targetAvailable != 0)
     {
-        let monitor = monitor_path(path)?;
+        let monitor = ccd::monitor_path(path)?;
         if monitor.eq_ignore_ascii_case(identity) {
             ensure!(matched.is_none(), "the saved HDR monitor path is ambiguous");
             matched = Some(active_target(path, ccd::source_name(path)?, monitor));
@@ -273,7 +260,7 @@ pub(crate) fn active_targets(source_name: &str) -> Result<Vec<ActiveTarget>> {
         if !source.eq_ignore_ascii_case(source_name) {
             continue;
         }
-        let target = active_target(path, source, monitor_path(path)?);
+        let target = active_target(path, source, ccd::monitor_path(path)?);
         ensure!(
             !target.monitor_path.is_empty(),
             "the HDR target has no stable monitor path"

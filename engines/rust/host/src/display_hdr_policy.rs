@@ -1,19 +1,14 @@
+use super::display_preparation::Preparation;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DisplayHdrPolicy {
     automatic: bool,
 }
 
-pub(crate) fn display_preparation_enabled(option: Option<&str>) -> bool {
-    matches!(
-        option,
-        Some("verify_only" | "ensure_active" | "ensure_primary" | "ensure_only_display")
-    )
-}
-
 impl DisplayHdrPolicy {
     pub(crate) fn read(preparation: Option<&str>, hdr: Option<&str>) -> Self {
         Self {
-            automatic: display_preparation_enabled(preparation)
+            automatic: Preparation::read(preparation).is_some()
                 && matches!(hdr, None | Some("auto")),
         }
     }

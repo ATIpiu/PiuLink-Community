@@ -1,5 +1,6 @@
 use super::ccd::{self, identity, sdk, validate_current_database};
 use crate::{
+    engine_config::display_preparation::{self, Preparation},
     display_release::DisplayRetry,
     engine_config::display_remap::{ModeChange, RefreshRate},
 };
@@ -70,39 +71,53 @@ impl ModeLease {
     pub fn apply(
         output: Option<&str>,
         adapter: Option<&str>,
-        change: ModeChange,
+        change: Option<ModeChange>,
+        ensure_primary: bool,
     ) -> Result<Option<Self>> {
         let recovery = ModeRecovery::lock(ModeRecovery::path()?)?;
         recovery.restore_interrupted()?;
-        let (_, output) = super::capture_target(output, adapter)?
-            .context("selected display is unavailable for mode remapping")?;
-        let name = super::text(&output.desc.DeviceName);
         let before = Topology::read()?;
-        let selected = before.find_source(&name)?;
         let baseline = before.active_modes()?;
+        let selected = if ensure_primary && (output.is_some() || change.is_none()) {
+            before.primary_selection(&baseline, output)?
+        } else {
+            let (_, output) = super::capture_target(output, adapter)?
+                .context("selected display is unavailable for mode remapping")?;
+            before.find_source(&super::text(&output.desc.DeviceName))?
+        };
+        let name = ccd::source_name(&before.paths[selected])?;
         let original = baseline[selected];
-        let size = change.resolution.unwrap_or(original.size);
-        let refresh = change.refresh_rate.unwrap_or(original.refresh);
+        let size = change
+            .and_then(|change| change.resolution)
+            .unwrap_or(original.size);
+        let refresh = change
+            .and_then(|change| change.refresh_rate)
+            .unwrap_or(original.refresh);
+        let primary = ensure_primary && output.is_some() && original.position != [0, 0];
         ensure!(
-            size[0] != 0 && size[1] != 0 && refresh.numerator != 0 && refresh.denominator != 0,
+            change.is_none()
+                || (size[0] != 0 && size[1] != 0 && refresh.numerator != 0 && refresh.denominator != 0),
             "cannot apply a zero display mode"
         );
-        if size == original.size && rate_matches(original.refresh, refresh) {
+        let remap = !original.is_mode(size, refresh);
+        if !primary && !remap {
+            if ensure_primary && original.position == [0, 0] {
+                eprintln!("Display already primary: {name}");
+            }
             return Ok(None);
         }
 
-        let mut proposed = before.clone();
-        proposed.change_mode(selected, size, refresh)?;
-        proposed
-            .write(SDC_VALIDATE)
-            .context("validating the mapped display mode")?;
         let mut pending = PendingMode {
             baseline: baseline.clone(),
             selected,
             resolution: size,
             refresh,
+            primary,
             applied: None,
         };
+        let mut proposed = before.clone();
+        pending.prepare(&mut proposed, false)?;
+        proposed.write(SDC_VALIDATE).context("validating the display change")?;
         recovery.record(&pending)?;
         if Topology::read()?.active_modes()? != baseline {
             recovery.archive()?;
@@ -112,19 +127,24 @@ impl ModeLease {
             if let Err(recovery_error) = recovery.restore_interrupted() {
                 eprintln!("Display remapping recovery pending: {recovery_error:#}");
             }
-            return Err(error).context("applying the mapped display mode");
+            return Err(error).context("applying the display change");
         }
         let readback = Topology::read().and_then(|topology| topology.active_modes());
         match readback {
-            Ok(applied) if matching_change(&baseline, &applied, selected, size, refresh) => {
+            Ok(applied) if pending.owns(&applied) => {
                 pending.applied = Some(applied);
                 if let Err(error) = recovery.record(&pending) {
                     eprintln!("Display remapping exact readback could not be saved: {error:#}");
                 }
-                eprintln!(
-                    "Display remapped: {name} {}x{} at {}/{} Hz",
-                    size[0], size[1], refresh.numerator, refresh.denominator
-                );
+                if remap {
+                    eprintln!(
+                        "Display remapped: {name} {}x{} at {}/{} Hz",
+                        size[0], size[1], refresh.numerator, refresh.denominator
+                    );
+                }
+                if primary {
+                    eprintln!("Display selected as primary: {name}");
+                }
                 Ok(Some(Self {
                     before,
                     pending,
@@ -134,13 +154,13 @@ impl ModeLease {
             result => {
                 if result
                     .as_ref()
-                    .is_ok_and(|current| same_routes(&baseline, current))
+                    .is_ok_and(|current| same_routes(&baseline, current, primary))
                 {
                     before
                         .write(SDC_APPLY)
                         .context("rolling back a mismatched display mode")?;
                     ensure!(
-                        Topology::read()?.active_modes()? == baseline,
+                        same_layout(&baseline, &Topology::read()?.active_modes()?, primary),
                         "display mode rollback readback did not match"
                     );
                     recovery.clear()?;
@@ -175,13 +195,44 @@ struct PendingMode {
     selected: usize,
     resolution: [u32; 2],
     refresh: RefreshRate,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    primary: bool,
     applied: Option<Vec<ActiveMode>>,
 }
 
 impl PendingMode {
+    fn original(&self) -> Result<&ActiveMode> {
+        self.baseline.get(self.selected).context("invalid display recovery entry")
+    }
+
+    fn prepare(&self, topology: &mut Topology, restore: bool) -> Result<()> {
+        let original = self.original()?;
+        let selected = if restore && self.primary {
+            topology
+                .active_modes()?
+                .iter()
+                .position(|mode| mode.route == original.route)
+                .context("the recorded primary display route is unavailable")?
+        } else {
+            self.selected
+        };
+        if self.primary {
+            topology.move_origin(selected, if restore { original.position } else { [0, 0] })?;
+        }
+        if !original.is_mode(self.resolution, self.refresh) {
+            let (size, refresh) = if restore {
+                (original.size, original.refresh)
+            } else {
+                (self.resolution, self.refresh)
+            };
+            topology.change_mode(selected, size, refresh)?;
+        }
+        Ok(())
+    }
+
     fn owns(&self, current: &[ActiveMode]) -> bool {
         if let Some(applied) = &self.applied {
-            return current == applied;
+            return same_layout(applied, current, self.primary);
         }
         matching_change(
             &self.baseline,
@@ -189,7 +240,14 @@ impl PendingMode {
             self.selected,
             self.resolution,
             self.refresh,
+            self.primary,
         )
+    }
+}
+
+impl ActiveMode {
+    fn is_mode(&self, size: [u32; 2], refresh: RefreshRate) -> bool {
+        self.size == size && (self.refresh == refresh || rate_matches(self.refresh, refresh))
     }
 }
 
@@ -262,13 +320,10 @@ impl ModeRecovery {
     }
 
     fn restore(&self, pending: &PendingMode, before: Option<Topology>) -> Result<()> {
-        let original = pending
-            .baseline
-            .get(pending.selected)
-            .context("invalid display recovery entry")?;
+        pending.original()?;
         let topology = Topology::read()?;
         let current = topology.active_modes()?;
-        if current == pending.baseline {
+        if same_layout(&pending.baseline, &current, pending.primary) {
             return self.clear();
         }
         if !pending.owns(&current) {
@@ -286,17 +341,17 @@ impl ModeRecovery {
             before
         } else {
             let mut proposed = topology;
-            proposed.change_mode(pending.selected, original.size, original.refresh)?;
+            pending.prepare(&mut proposed, true)?;
             proposed
         };
         proposed.write(SDC_VALIDATE)?;
         ensure!(
-            Topology::read()?.active_modes()? == current,
+            same_layout(&current, &Topology::read()?.active_modes()?, pending.primary),
             "desktop changed during recovery"
         );
         proposed.write(SDC_APPLY)?;
         ensure!(
-            Topology::read()?.active_modes()? == pending.baseline,
+            same_layout(&pending.baseline, &Topology::read()?.active_modes()?, pending.primary),
             "display mode recovery readback did not match"
         );
         self.clear()?;
@@ -315,8 +370,29 @@ fn rate_matches(actual: RefreshRate, requested: RefreshRate) -> bool {
     left.abs_diff(right) * 100 <= u128::from(actual.denominator) * u128::from(requested.denominator)
 }
 
-fn same_routes(before: &[ActiveMode], after: &[ActiveMode]) -> bool {
-    before.len() == after.len() && before.iter().zip(after).all(|(a, b)| a.route == b.route)
+fn routes_match(
+    before: &[ActiveMode],
+    after: &[ActiveMode],
+    unordered: bool,
+    compare: impl Fn(usize, &ActiveMode, &ActiveMode) -> bool,
+) -> bool {
+    before.len() == after.len()
+        && before.iter().enumerate().all(|(index, old)| {
+            let new = if unordered {
+                after.iter().find(|new| new.route == old.route)
+            } else {
+                after.get(index)
+            };
+            new.is_some_and(|new| old.route == new.route && compare(index, old, new))
+        })
+}
+
+fn same_routes(before: &[ActiveMode], after: &[ActiveMode], unordered: bool) -> bool {
+    routes_match(before, after, unordered, |_, _, _| true)
+}
+
+fn same_layout(before: &[ActiveMode], after: &[ActiveMode], unordered: bool) -> bool {
+    routes_match(before, after, unordered, |_, old, new| old == new)
 }
 
 fn matching_change(
@@ -325,22 +401,32 @@ fn matching_change(
     selected: usize,
     size: [u32; 2],
     refresh: RefreshRate,
+    primary: bool,
 ) -> bool {
-    same_routes(before, after)
-        && before
-            .iter()
-            .zip(after)
-            .enumerate()
-            .all(|(index, (old, new))| {
-                if index == selected {
-                    old.position == new.position
-                        && old.orientation[..2] == new.orientation[..2]
-                        && new.size == size
-                        && rate_matches(new.refresh, refresh)
-                } else {
-                    old == new
-                }
-            })
+    let Some(target) = before.get(selected) else {
+        return false;
+    };
+    let origin = if primary { target.position } else { [0, 0] };
+    routes_match(before, after, primary, |index, old, new| {
+        let Some(position) = reposition(old.position, origin, [0, 0]) else {
+            return false;
+        };
+        let old = ActiveMode { position, ..*old };
+        if index == selected && !old.is_mode(size, refresh) {
+            old.position == new.position
+                && old.orientation[..2] == new.orientation[..2]
+                && new.is_mode(size, refresh)
+        } else {
+            old == *new
+        }
+    })
+}
+
+fn reposition(position: [i32; 2], from: [i32; 2], to: [i32; 2]) -> Option<[i32; 2]> {
+    let axis = |i: usize| {
+        i32::try_from(i64::from(position[i]) - i64::from(from[i]) + i64::from(to[i])).ok()
+    };
+    Some([axis(0)?, axis(1)?])
 }
 
 impl Topology {
@@ -374,6 +460,51 @@ impl Topology {
             }
         }
         selected.context("the capture output has no active Windows display path")
+    }
+
+    fn primary_selection(&self, states: &[ActiveMode], output: Option<&str>) -> Result<usize> {
+        let mut positions = Vec::<[i32; 2]>::new();
+        let mut groups = Vec::<Vec<String>>::new();
+        let mut primary = BTreeSet::new();
+        let mut devices = Vec::with_capacity(self.paths.len());
+        for (path, state) in self.paths.iter().zip(states) {
+            let interface = ccd::monitor_path(path)?;
+            ensure!(!interface.is_empty(), "the active display has no monitor interface");
+            let metadata = super::instance_and_edid(&interface);
+            let id = super::display_id(&interface, metadata.as_ref());
+            ensure!(!devices.contains(&id), "duplicate active display identity");
+            if let Some(index) = positions.iter().position(|position| *position == state.position) {
+                groups[index].push(id.clone());
+            } else {
+                positions.push(state.position);
+                groups.push(vec![id.clone()]);
+            }
+            if state.position == [0, 0] {
+                primary.insert(id.clone());
+            }
+            devices.push(id);
+        }
+        ensure!(!primary.is_empty(), "no primary display in the current desktop");
+        let requested = output.map(|value| uuid::Uuid::parse_str(value).map(|id| id.braced().to_string())).transpose()?;
+        let (proposed, target, _) = display_preparation::prepare(Preparation::Primary, requested.as_ref(), &primary, groups.clone())
+            .context("no display to make primary")?;
+        ensure!(proposed == groups, "the selected display must be active before making it primary");
+        devices.iter().position(|id| *id == target).context("the selected display is unavailable")
+    }
+
+    fn move_origin(&mut self, selected: usize, position: [i32; 2]) -> Result<()> {
+        let selected = self.paths.get(selected).context("missing primary display path")?;
+        let index = self.source_index(selected)?;
+        let origin = unsafe { self.modes[index].Anonymous.sourceMode.position };
+        let indices = self.paths.iter().map(|path| self.source_index(path)).collect::<Result<BTreeSet<_>>>()?;
+        for index in indices {
+            let source = unsafe { &mut self.modes[index].Anonymous.sourceMode };
+            let [x, y] = reposition([source.position.x, source.position.y], [origin.x, origin.y], position)
+                .context("the new primary display origin overflows CCD coordinates")?;
+            source.position.x = x;
+            source.position.y = y;
+        }
+        Ok(())
     }
 
     fn source_index(&self, path: &DISPLAYCONFIG_PATH_INFO) -> Result<usize> {
@@ -497,6 +628,7 @@ mod tests {
             selected: 0,
             resolution: [1920, 1080],
             refresh,
+            primary: false,
             applied: None,
         };
         let directory = tempfile::tempdir().unwrap();
@@ -526,8 +658,7 @@ mod tests {
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 
-    #[test]
-    fn a_mapped_mode_keeps_other_paths_and_preserves_fractional_timing() {
+    fn two_display_topology() -> Topology {
         let make_source = |id| DISPLAYCONFIG_MODE_INFO {
             infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
             id,
@@ -559,7 +690,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let before = Topology {
+        Topology {
             paths: vec![make_path(0), make_path(1)],
             modes: vec![
                 make_source(0),
@@ -574,7 +705,12 @@ mod tests {
                     ..Default::default()
                 },
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn a_mapped_mode_keeps_other_paths_and_preserves_fractional_timing() {
+        let before = two_display_topology();
         let mut updated = before.clone();
         let refresh = RefreshRate {
             numerator: 5994,
@@ -587,7 +723,8 @@ mod tests {
             &active,
             1,
             [1280, 720],
-            refresh
+            refresh,
+            false,
         ));
         assert_eq!(
             unsafe { updated.paths[1].targetInfo.Anonymous.modeInfoIdx },
@@ -613,10 +750,45 @@ mod tests {
             &updated.active_modes().unwrap(),
             1,
             [1280, 720],
-            refresh
+            refresh,
+            false,
         ));
         updated.paths[0].sourceInfo.Anonymous.modeInfoIdx = 1;
         assert!(updated.change_mode(1, [1280, 720], refresh).is_err());
+    }
+
+    #[test]
+    fn recovery_recenters_mirrored_sources_once_and_tolerates_ccd_order_changes() {
+        let mut before = two_display_topology();
+        let mode = unsafe { &mut before.modes[1].Anonymous.sourceMode };
+        mode.position.x = -1600;
+        mode.position.y = 550;
+        let mut mirror = before.paths[1];
+        mirror.targetInfo.id = 2;
+        before.paths.push(mirror);
+        let expected = before.active_modes().unwrap();
+        let pending = PendingMode {
+            baseline: expected.clone(),
+            selected: 1,
+            resolution: expected[1].size,
+            refresh: expected[1].refresh,
+            primary: true,
+            applied: None,
+        };
+        let mut current = before.clone();
+        pending.prepare(&mut current, false).unwrap();
+        assert_eq!(
+            current.active_modes().unwrap().iter().map(|mode| mode.position).collect::<Vec<_>>(),
+            [[1600, -550], [0, 0], [0, 0]]
+        );
+        current.paths.swap(0, 2);
+        let persisted: PendingMode = serde_json::from_str(&serde_json::to_string(&pending).unwrap()).unwrap();
+        assert!(persisted.owns(&current.active_modes().unwrap()));
+        let mut foreign = current.active_modes().unwrap();
+        foreign[0].position[0] = 1;
+        assert!(!persisted.owns(&foreign));
+        persisted.prepare(&mut current, true).unwrap();
+        assert!(same_layout(&expected, &current.active_modes().unwrap(), true));
     }
 
     #[test]

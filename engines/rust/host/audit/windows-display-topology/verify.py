@@ -61,6 +61,7 @@ types = original("src/common/include/display_device/types.h")
 (work / "device-preparation.inc").write_text(block(types, "enum class DevicePreparation") + ";\n", encoding="utf-8")
 for name in ("reference.cpp", "candidate.rs"):
     shutil.copy2(SOURCE / name, work / name)
+shutil.copy2(SOURCE.parent.parent / "src/display_preparation.rs", work / "display_preparation.rs")
 includes = (msvc / "include", *(sdk_include / item for item in ("ucrt", "shared", "um")))
 run(bin_dir / "cl.exe", "/nologo", "/EHsc", "/std:c++20", "/MT", "/O2",
     *(f"/I{include}" for include in includes), "reference.cpp", "/Fe:original.exe")

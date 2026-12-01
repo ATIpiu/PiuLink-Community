@@ -116,8 +116,10 @@ int main(int argc, char **argv) {
 (work / "original.cpp").write_text(source, encoding="utf-8")
 production_source = production.read_bytes()
 (work / "display_hdr_policy.rs").write_bytes(production_source)
+(work / "display_preparation.rs").write_bytes(production.with_name("display_preparation.rs").read_bytes())
 (work / "candidate.rs").write_text(r'''
 mod display_hdr_policy;
+mod display_preparation;
 use display_hdr_policy::DisplayHdrPolicy;
 
 fn defined(value: &str) -> Option<&str> {

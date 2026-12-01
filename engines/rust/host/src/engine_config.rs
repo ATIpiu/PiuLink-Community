@@ -10,7 +10,10 @@ pub const DEFAULT_PING_TIMEOUT: Duration = Duration::from_secs(10);
 pub mod display_remap;
 #[path = "display_hdr_policy.rs"]
 mod display_hdr_policy;
-use display_hdr_policy::{display_preparation_enabled, DisplayHdrPolicy};
+#[path = "display_preparation.rs"]
+pub(crate) mod display_preparation;
+use display_preparation::Preparation;
+use display_hdr_policy::DisplayHdrPolicy;
 
 fn structured(value: &str) -> bool {
     value.starts_with('[')
@@ -251,6 +254,7 @@ pub struct VideoSettings {
     pub av1: i32,
     pub encoder_options: EncoderOptions,
     pub display_remapping: Option<display_remap::Remapping>,
+    pub(crate) display_preparation: Option<Preparation>,
     pub(crate) display_hdr: DisplayHdrPolicy,
     pub display_release: crate::display_release::DisplayRelease,
 }
@@ -370,8 +374,9 @@ impl VideoSettings {
         // mode with the software backend opts into this experimental path.
         let software_av1 = encoder.as_deref() == Some("software") && av1 >= 2;
         let display_preparation = option(config, "dd_configuration_option");
+        let preparation = Preparation::read(display_preparation.as_deref());
         let display_remapping = option(config, "dd_mode_remapping").and_then(|mapping| {
-            if !display_preparation_enabled(display_preparation.as_deref()) {
+            if preparation.is_none() {
                 return None;
             }
             let automatic = |key| matches!(option(config, key).as_deref(), None | Some("auto"));
@@ -396,6 +401,7 @@ impl VideoSettings {
             av1,
             encoder_options: EncoderOptions::read(config, software_av1),
             display_remapping,
+            display_preparation: preparation,
             display_hdr: DisplayHdrPolicy::read(
                 display_preparation.as_deref(),
                 option(config, "dd_hdr_option").as_deref(),

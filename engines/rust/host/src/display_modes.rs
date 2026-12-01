@@ -40,6 +40,7 @@ struct Target {
     adapter: Option<String>,
     change: Option<ModeChange>,
     hdr: Option<bool>,
+    ensure_primary: bool,
 }
 
 struct Applied {
@@ -211,6 +212,7 @@ impl DisplayModes {
         adapter: Option<String>,
         change: Option<ModeChange>,
         hdr: Option<bool>,
+        ensure_primary: bool,
         release: DisplayRelease,
         application: Option<&Arc<ApplicationSession>>,
         stop: &Arc<SessionStop>,
@@ -221,7 +223,7 @@ impl DisplayModes {
         let application = application.map(Arc::downgrade);
         let mut pending = state.pending.take();
         self.0.changed.notify_one();
-        if change.is_none() && hdr.is_none() {
+        if change.is_none() && hdr.is_none() && !ensure_primary {
             if let Some(pending) = pending {
                 self.0.restore(&mut state, Some(pending.applied));
             }
@@ -232,6 +234,7 @@ impl DisplayModes {
             adapter,
             change,
             hdr,
+            ensure_primary,
         };
         let matching = |pending: &mut Pending| {
             let same_app = match (pending.application.as_ref(), application.as_ref()) {
@@ -367,9 +370,12 @@ fn restore_once(applied: Applied) {
 
 impl Reversion {
     fn apply(self: &Arc<Self>, state: &mut State, target: Target) -> Result<Option<Applied>> {
-        let mode = match target.change {
-            Some(change) => ModeLease::apply(target.output.as_deref(), target.adapter.as_deref(), change),
-            None => Ok(None),
+        let mode = if target.change.is_some() || target.ensure_primary {
+            ModeLease::apply(
+                target.output.as_deref(), target.adapter.as_deref(), target.change, target.ensure_primary,
+            )
+        } else {
+            Ok(None)
         };
         let mode = match mode {
             Ok(mode) => mode,
@@ -527,7 +533,7 @@ mod tests {
         let stop = Arc::new(SessionStop::new(None));
         let mut state = State {
             apply: Some(PendingApply {
-                target: Target { output: None, adapter: None, change: None, hdr: Some(true) },
+                target: Target { output: None, adapter: None, change: None, hdr: Some(true), ensure_primary: false },
                 deadline: Instant::now(),
                 owner: ApplyOwner::Viewers {
                     lease: Arc::downgrade(&current),
@@ -553,7 +559,7 @@ mod tests {
         let deadline = Instant::now() + RETRY_INTERVAL;
         let new_state = |capture| State {
             apply: Some(PendingApply {
-                target: Target { output: None, adapter: None, change: None, hdr: Some(true) },
+                target: Target { output: None, adapter: None, change: None, hdr: Some(true), ensure_primary: false },
                 deadline,
                 owner: ApplyOwner::Viewers {
                     lease: Arc::downgrade(&lease),
