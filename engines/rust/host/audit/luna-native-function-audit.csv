@@ -944,21 +944,21 @@ src/utility.h,180,184,~FailGuard,replaced,对象析构时若仍处于失败状�
 src/utility.h,186,188,disable,unresolved,disable 将失败状态清除，阻止析构回调。,,,所给 Rust 片段未展示对应禁用操作；需提供 guard 实现及调用处。,039
 src/utility.h,197,199,fail_guard,replaced,fail_guard 转发回调并返回新 guard。,"engines/rust/host/src/dxgi_sdr/nvenc.rs:488 [(api.nvEncUnmapInputResource.unwrap())(self.session, mapped.mappedResource);] | engines/rust/host/src/dxgi_sdr/nvenc.rs:489 [let encoded = result?;]",,跟踪原版 nvenc_base.cpp 的 unmap_guard。Rust 在编码闭包返回后先解除映射，再通过 Result 传播编码错误。此处核对正常与返回错误的释放顺序，未故意触发驱动错误。,039+windows-callsite
 src/utility.h,202,212,append_struct,unresolved,将结构体对象的原始字节追加到字节向量。,,,所给 Rust 片段未展示对应结构体序列化行为；需提供同一协议结构的 Rust 编码路径。,039
-src/utility.h,242,256,Hex,unresolved,按 rev 选择字节方向，以大写十六进制编码元素字节。,,,所给片段中的 hex::encode 不足以确认当前 Windows Rust 路径对应此元素编码及 rev 语义；需提供生产调用与方向约定。,039
+src/utility.h,242,256,Hex,replaced,按 rev 选择字节方向，以大写十六进制编码元素字节。,engines/rust/host/src/admin_password.rs [hash and password field],engines/rust/host/audit/windows-callsite-scope.md [串流和配对的字节转换],旧凭据使用摘要反序和大写编码。诊断格式按单独调用方核对。,039+wire-utilities
 src/utility.h,258,260,begin,unresolved,返回 Hex 可变字符缓冲区的起始迭代器。,,,所给 Rust 片段未展示对应 Hex 类型或可变迭代器；需提供类型定义及使用处。,039
 src/utility.h,262,264,end,unresolved,返回 Hex 可变字符缓冲区的尾后迭代器。,,,所给 Rust 片段未展示对应 Hex 类型或尾后范围语义；需提供类型定义及使用处。,039
 src/utility.h,266,268,begin,unresolved,返回 Hex 常量字符缓冲区的起始迭代器。,,,所给 Rust 片段未展示对应 Hex 类型或常量迭代器；需提供类型定义及使用处。,039
 src/utility.h,270,272,end,unresolved,返回 Hex 常量字符缓冲区的尾后迭代器。,,,所给 Rust 片段未展示对应 Hex 类型或常量尾后范围；需提供类型定义及使用处。,039
 src/utility.h,274,276,cbegin,unresolved,返回 Hex 常量字符缓冲区的常量起始迭代器。,,,所给 Rust 片段未展示对应 Hex 类型或 cbegin 语义；需提供类型定义及使用处。,039
 src/utility.h,278,280,cend,unresolved,返回 Hex 常量字符缓冲区的常量尾后迭代器。,,,所给 Rust 片段未展示对应 Hex 类型或 cend 语义；需提供类型定义及使用处。,039
-src/utility.h,282,284,to_string,unresolved,将 Hex 缓冲区完整转换为字符串。,,,所给片段中的 hex::encode 未证明对应 Hex 字符串转换路径；需提供当前生产路径及调用处。,039
+src/utility.h,282,284,to_string,replaced,将 Hex 缓冲区完整转换为字符串。,engines/rust/host/src/admin_password.rs [encode_upper],engines/rust/host/audit/windows-callsite-scope.md [串流和配对的字节转换],Windows 旧凭据的完整十六进制字符串保留。,039+wire-utilities
 src/utility.h,286,288,to_string_view,unresolved,将 Hex 缓冲区转换为覆盖完整编码内容的 string_view。,,,所给 Rust 片段未展示对应借用字符串视图；需提供相关生产路径。,039
-src/utility.h,292,294,hex,unresolved,创建 Hex 编码对象，并可选择字节方向。,,,所给 Rust 片段未展示对应构造入口及 rev 参数语义；需提供生产实现与调用处。,039
+src/utility.h,292,294,hex,replaced,创建 Hex 编码对象，并可选择字节方向。,engines/rust/host/src/admin_password.rs [hash and encode_upper],engines/rust/host/audit/windows-callsite-scope.md [串流和配对的字节转换],旧凭据显式反序。其他网络字节串按对应协议编码。,039+wire-utilities
 src/utility.h,297,299,log_hex,unresolved,以 0x 前缀和大写十六进制表示值。,,,所给片段中的十六进制用法未证明当前生产路径生成相同日志格式；需提供对应日志调用。,039
-src/utility.h,302,341,hex_vec,unresolved,将迭代器范围编码为大写十六进制，并由 rev 控制字节顺序。,,,所给 Rust 片段未展示对应范围编码或方向约定；需提供生产实现及调用处。,039
-src/utility.h,344,346,hex_vec,unresolved,将容器整体转交给范围版 hex_vec 编码。,,,所给 Rust 片段未展示对应容器编码入口；需提供生产实现及调用处。,039
-src/utility.h,349,402,from_hex,unresolved,忽略非十六进制字符、按字节解析十六进制文本，补零并可反转结果。,,,所给 Rust 片段未展示对应解析规则或错误边界；需提供生产解析实现与调用处。,039
-src/utility.h,404,454,from_hex_vec,unresolved,将十六进制文本解析为字节字符串，并可反转字节顺序。,,,所给 Rust 片段未展示对应字节字符串解析及 rev 语义；需提供生产实现与调用处。,039
+src/utility.h,302,341,hex_vec,partial,将迭代器范围编码为大写十六进制，并由 rev 控制字节顺序。,engines/rust/host/src/enrollment.rs [hex::encode],engines/rust/host/audit/windows-callsite-scope.md [串流和配对的字节转换],配对变长字节匹配。传输输出使用小写。其余迭代器调用待逐个核对。,039+wire-utilities
+src/utility.h,344,346,hex_vec,partial,将容器整体转交给范围版 hex_vec 编码。,engines/rust/host/src/enrollment.rs [plaincert and challengeresponse],engines/rust/host/audit/windows-callsite-scope.md [串流和配对的字节转换],配对使用原始容器字节。其余调用待逐个核对。,039+wire-utilities
+src/utility.h,349,402,from_hex,partial,扫描原始字母数字和分隔符，补零并可反转结果。,engines/rust/host/src/enrollment.rs [fixed decoder] | engines/rust/host/src/session.rs [rikey],engines/rust/host/audit/windows-callsite-scope.md [串流和配对的字节转换],16 字节合法输入对照通过。Rust 要求精确的长度和十六进制字符。配置数值另行核对。,039+wire-utilities
+src/utility.h,404,454,from_hex_vec,partial,将十六进制文本解析为字节字符串，并可反转字节顺序。,engines/rust/host/src/enrollment.rs [hex::decode],engines/rust/host/audit/windows-callsite-scope.md [串流和配对的字节转换],变长配对二进制的合法字节通过。非法输入由 Rust 拒绝。,039+wire-utilities
 src/utility.h,461,465,operator(),unresolved,以 value_type 的原始字节视图计算哈希。,,,所给 Rust 片段未展示对应哈希键或哈希输入表示；需提供相关类型定义及调用处。,039
 src/utility.h,469,471,enm,unresolved,以不可变引用暴露枚举的底层整数值。,,,所给 Rust 片段未展示对应枚举转换路径；需提供相关枚举定义及调用处。,039
 src/utility.h,474,476,enm,unresolved,以可变引用暴露枚举的底层整数值。,,,所给 Rust 片段未展示对应可变枚举转换路径；需提供相关枚举定义及调用处。,039

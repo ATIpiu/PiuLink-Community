@@ -37,4 +37,10 @@ cargo test --locked --release --bin piulink-stream-host mdns -- --include-ignore
 
 ## Windows 平台接口
 
-21 个接口或定义均已核对。捕获帧、COM 资源、默认输入和网络缓冲区由 Rust 所有权与有类型切片管理。NVENC 已有 D3D11 纹理注册。AMF 和 QSV 的现有 FFmpeg 路径接收 CPU 帧，原版的 D3D11 硬件帧交接和 QSV 多线程保护仍待迁移。QSV 的 4:4:4 限制和 AMF 驱动版本限制已接入现有编码探测，192 条 RustAnything 对照覆盖版本和像素格式边界。实际 AMD 与 Intel 设备、HDR 元数据字段范围和 IPv6 批量发送仍需分别核验。逐条处理见[核验表](luna-native-function-audit.csv)。
+21 个接口或定义均已核对。捕获帧、COM 资源、默认输入和网络缓冲区由 Rust 所有权与有类型切片管理。NVENC 已有 D3D11 纹理注册。代码中 AMF 和 QSV 的 FFmpeg 路径使用 CPU 帧。当前打包的 FFmpeg 还缺少这两个编码后端。原版 D3D11 硬件帧交接和 QSV 多线程保护仍待迁移。QSV 的 4:4:4 限制和 AMF 驱动版本限制已接入编码探测，192 条 RustAnything 对照覆盖版本和像素格式边界。IPv6 UDP 分段已通过 Windows 沙盒套接字，对应的真实串流、AMD 与 Intel 编码、HDR 元数据字段范围仍需分别核验。逐条处理见[核验表](luna-native-function-audit.csv)。
+
+## 串流和配对的字节转换
+
+Windows 的旧凭据格式把摘要字节反序后编码成大写十六进制。Rust 的 `admin_password.rs` 保留该顺序和字母大小写。媒体密钥、配对挑战和证书保持原字节顺序。配对传输允许大小写两种十六进制表示。鼠标坐标、滚轮与控制序列在 Rust 中由定宽整数的字节转换读取。
+
+[RustAnything 回放](verify-wire-utilities.py)从固定 Sunshine 的 `src/utility.h` 提取转换函数。133 条不同输入比对覆盖 16 字节密钥、变长字节串、旧凭据顺序、网络有符号短整数和小端控制整数。四个畸形密钥单独验证 Rust 拒绝。结构内存和可选值转换仍按各自调用方核对。
