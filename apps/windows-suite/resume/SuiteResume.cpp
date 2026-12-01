@@ -50,10 +50,46 @@ std::wstring InstalledRoleFolder(const Role& role) {
 }
 
 void CancelInvalidLocation(BOOL& cancel) {
-    constexpr auto message = L"Choose a folder on a fixed local drive where only administrators can change program files.";
-    engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR, message);
-    if (interactive) MessageBoxW(setupWindow, message, L"PiuLink Windows", MB_OK | MB_ICONERROR);
+    engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR,
+        L"The installation directory is not protected or has an unregistered component directory.");
+    if (interactive) {
+        const bool chinese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+        const auto message = keepInstallFolder
+            ? (chinese ? L"当前安装的位置不符合权限要求。请让管理员检查原安装目录及其父目录的权限，再重试升级。现有安装已保留。"
+                       : L"The existing installation folder does not meet the permission requirements. Have an administrator check the folder and its parent folders, then retry the upgrade. The existing installation was kept.")
+            : (chinese ? L"请选择固定本地磁盘上仅管理员可修改的程序目录，或使用默认安装位置。"
+                       : L"Choose a protected folder on a fixed local drive, or use the default installation location.");
+        MessageBoxW(setupWindow, message, L"PiuLink Windows", MB_OK | MB_ICONERROR);
+    }
     cancel = TRUE;
+}
+
+bool ValidateInstallRoot(std::wstring& root, const Role& role) {
+    NormalizeInstallFolder(root);
+    const bool isDefault = _wcsicmp(root.c_str(), defaultInstallFolder.c_str()) == 0;
+    if (!isDefault && !SafeInstallFolder(root)) return false;
+    auto roleFolder = RoleFolder(root, role);
+    const auto attributes = GetFileAttributesW(roleFolder.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    if (isDefault) return true;
+    // Reuse only this component's registered folder during upgrade.
+    return keepInstallFolder &&
+           _wcsicmp(roleFolder.c_str(), InstalledRoleFolder(role).c_str()) == 0 &&
+           SafeInstallFolder(roleFolder);
+}
+
+bool ConfirmDefaultFolder() {
+    const bool chinese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+    const auto explanation = chinese
+        ? L"所选目录无法安全安装。是否改用默认安装位置？\n\n"
+        : L"The selected folder is not suitable for a secure installation. Use the default folder instead?\n\n";
+    const auto message = std::wstring(explanation) + defaultInstallFolder;
+    return MessageBoxW(setupWindow, message.c_str(), L"PiuLink Windows",
+                       MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
 }
 
 void PlanInstallFolder(const Role& role, BOOL& cancel) {
@@ -64,12 +100,18 @@ void PlanInstallFolder(const Role& role, BOOL& cancel) {
         return;
     }
     std::wstring root = keepInstallFolder ? savedInstallFolder : chosen;
-    if (_wcsicmp(root.c_str(), defaultInstallFolder.c_str()) != 0) {
-        if (!SafeInstallFolder(root) ||
-            (!keepInstallFolder && GetFileAttributesW(RoleFolder(root, role).c_str()) != INVALID_FILE_ATTRIBUTES)) {
+    if (!ValidateInstallRoot(root, role)) {
+        auto fallback = defaultInstallFolder;
+        if (!interactive || keepInstallFolder || !ValidateInstallRoot(fallback, role)) {
             CancelInvalidLocation(cancel);
             return;
         }
+        if (!ConfirmDefaultFolder()) {
+            cancel = TRUE;
+            return;
+        }
+        root = std::move(fallback);
+        engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"User selected the default installation folder.");
     }
     if (FAILED(engine->SetVariableString(L"InstallFolder", root.c_str(), FALSE))) CancelInvalidLocation(cancel);
 }

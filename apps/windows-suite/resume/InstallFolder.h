@@ -2,7 +2,13 @@
 
 #include <aclapi.h>
 #include <sddl.h>
+#include <algorithm>
 #include <string>
+
+inline void NormalizeInstallFolder(std::wstring& path) {
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+}
 
 inline bool TrustedInstallerPrincipal(PSID sid, bool inheritedCreator = false) {
     if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid) || IsWellKnownSid(sid, WinLocalSystemSid) ||
@@ -49,9 +55,9 @@ inline bool ProtectedDirectory(HANDLE directory, bool installParent) {
 }
 
 inline bool SafeInstallFolder(std::wstring& path) {
+    NormalizeInstallFolder(path);
     if (path.size() < 4 || path[1] != L':' || path[2] != L'\\' ||
         path.find_first_of(L":/\"<>|?*[]", 2) != std::wstring::npos) return false;
-    while (path.size() > 3 && path.back() == L'\\') path.pop_back();
     // Leave room for the role directories and the longest bundled Qt and engine paths.
     if (path.size() < 4 || path.size() > MAX_PATH - 120) return false;
     for (size_t start = 3; start < path.size();) {
