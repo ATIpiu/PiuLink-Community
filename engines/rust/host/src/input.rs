@@ -339,7 +339,9 @@ impl SessionInput {
     }
     pub fn poll_pointers(&mut self) {
         if let Some(pointers) = &mut self.pointers {
-            pointers.poll();
+            pointers.poll(|| self.target.as_ref().is_some_and(|target| {
+                target.with_viewport(|viewport| viewport.is_some())
+            }));
         }
     }
     pub fn poll_keyboard(&mut self) -> Result<()> {

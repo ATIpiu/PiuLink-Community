@@ -225,6 +225,7 @@ impl Pointers {
     pub fn update(&mut self, packet: Packet, viewport: Option<Viewport>) {
         let point = if packet.event.has_position() {
             let Some(point) = viewport.and_then(|v| v.pointer_pixel(packet.point)) else {
+                self.cancel();
                 return;
             };
             point
@@ -337,12 +338,18 @@ impl Pointers {
         }
     }
 
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self, viewport_available: impl FnOnce() -> bool) {
         let now = Instant::now();
-        if self.touch_due.is_some_and(|due| due <= now) {
+        let touch_due = self.touch_due.is_some_and(|due| due <= now);
+        let pen_due = self.pen_due.is_some_and(|due| due <= now);
+        if (touch_due || pen_due) && !viewport_available() {
+            self.cancel();
+            return;
+        }
+        if touch_due {
             self.send_touches();
         }
-        if self.pen_due.is_some_and(|due| due <= now) {
+        if pen_due {
             self.send_pen();
         }
     }
@@ -381,6 +388,7 @@ mod tests {
 
     thread_local! {
         static FRAMES: RefCell<Vec<Vec<POINTER_TYPE_INFO>>> = const { RefCell::new(Vec::new()) };
+        static FAIL_CREATE: Cell<bool> = const { Cell::new(false) };
         static FAIL: Cell<bool> = const { Cell::new(false) };
         static DESTROYED: Cell<usize> = const { Cell::new(0) };
     }
@@ -390,6 +398,9 @@ mod tests {
         _: u32,
         _: POINTER_FEEDBACK_MODE,
     ) -> HSYNTHETICPOINTERDEVICE {
+        if FAIL_CREATE.replace(false) {
+            return HSYNTHETICPOINTERDEVICE::default();
+        }
         HSYNTHETICPOINTERDEVICE(std::ptr::dangling_mut::<u8>().cast())
     }
 
@@ -427,8 +438,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn touch_overflow_and_delivery_failure_release_state_before_reuse() {
+    fn with_test_api(test: impl FnOnce()) {
         static RECORDER: Api = Api {
             create,
             inject,
@@ -444,6 +454,77 @@ mod tests {
             }
         }
         let _restore = Restore;
+        FAIL_CREATE.set(false);
+        FAIL.set(false);
+        test();
+    }
+
+    #[test]
+    fn failed_devices_leave_no_repeat_or_contact_on_touch_or_pen() {
+        let touch = touch(42, Event::Down, [0.25, 0.5]);
+        let pen = Packet { tool: Tool::Pen { tool: 1, buttons: 0, tilt: None }, ..touch };
+        for packet in [touch, pen] {
+            with_test_api(|| {
+                let mut pointers = Pointers::default();
+                FAIL_CREATE.set(true);
+                pointers.update(packet, Some(VIEW));
+                assert!(FRAMES.with_borrow(Vec::is_empty));
+                assert_eq!(DESTROYED.get(), 0);
+                assert!(pointers.touch_due.is_none() && pointers.pen_due.is_none());
+                pointers.poll(|| panic!("Creation failure left a repeat"));
+
+                pointers.update(packet, Some(VIEW));
+                FAIL.set(true);
+                pointers.cancel();
+                assert_eq!(FRAMES.with_borrow(Vec::len), 2);
+                assert_eq!(DESTROYED.get(), 1);
+                assert!(pointers.touch_due.is_none() && pointers.pen_due.is_none());
+                pointers.update(Packet { event: Event::Move, ..packet }, Some(VIEW));
+                assert_eq!(FRAMES.with_borrow(Vec::len), 2);
+                pointers.update(packet, Some(VIEW));
+                assert_eq!(FRAMES.with_borrow(Vec::len), 3);
+            });
+        }
+    }
+
+    #[test]
+    fn disappearing_viewport_cancels_held_touch_and_pen_once() {
+        for loss_on_refresh in [false, true] {
+            with_test_api(|| {
+                let mut pointers = Pointers::default();
+                let down = touch(5, Event::Down, [0.25, 0.5]);
+                pointers.update(down, Some(VIEW));
+                pointers.update(Packet { tool: Tool::Pen { tool: 1, buttons: 0, tilt: None }, ..down }, Some(VIEW));
+                if loss_on_refresh {
+                    pointers.touch_due = Some(Instant::now());
+                    pointers.poll(|| false);
+                } else {
+                    pointers.update(Packet { event: Event::Move, ..down }, None);
+                }
+                assert!(pointers.touch_due.is_none() && pointers.pen_due.is_none());
+                pointers.poll(|| panic!("No active pointers to refresh"));
+                pointers.cancel();
+                FRAMES.with_borrow(|frames| {
+                    assert_eq!(frames.len(), 4);
+                    let touch = unsafe { frames[2][0].Anonymous.touchInfo };
+                    let pen = unsafe { frames[3][0].Anonymous.penInfo };
+                    assert_eq!(touch.pointerInfo.pointerFlags, POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
+                    assert_eq!(pen.pointerInfo.pointerFlags, POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
+                    assert_eq!(touch.pointerInfo.ptPixelLocation, pen.pointerInfo.ptPixelLocation);
+                    assert_eq!(touch.pointerInfo.ptPixelLocation, POINT { x: 400, y: 530 });
+                });
+                pointers.update(down, Some(VIEW));
+                assert_eq!(pointers.touches.len(), 1);
+            });
+        }
+    }
+
+    #[test]
+    fn touch_overflow_and_delivery_failure_release_state_before_reuse() {
+        with_test_api(replay_overflow_and_failure);
+    }
+
+    fn replay_overflow_and_failure() {
         let mut pointers = Pointers::default();
         let point = [0.25, 0.5];
         pointers.update(touch(1, Event::Move, point), Some(VIEW));
@@ -480,7 +561,7 @@ mod tests {
         assert_eq!(DESTROYED.get(), 1);
         pointers.update(touch(21, Event::Down, point), Some(VIEW));
         pointers.touch_due = Some(Instant::now());
-        pointers.poll();
+        pointers.poll(|| true);
         pointers.update(touch(21, Event::Up, [0.0, 0.0]), None);
         FRAMES.with_borrow(|seen| {
             let repeat = unsafe { seen[seen.len() - 2][0].Anonymous.touchInfo };

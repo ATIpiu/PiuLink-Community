@@ -28,8 +28,32 @@ struct POINTER_INFO { unsigned pointerFlags; point_t ptPixelLocation; };
 #define BOOST_LOG(level) if (false) std::cerr
 #include "pointer.inc"
 
+namespace retry_test {
+using HSYNTHETICPOINTERDEVICE = int;
+struct POINTER_TYPE_INFO {};
+std::string_view inject_results, desktop_ids;
+unsigned calls = 0, syncs = 0;
+char _lastKnownInputDesktop = 'a';
+char syncThreadDesktop() { return desktop_ids.at(syncs++); }
+struct input_raw_t {
+  bool fnInjectSyntheticPointerInput(HSYNTHETICPOINTERDEVICE, const POINTER_TYPE_INFO*, UINT32) {
+    return inject_results.at(calls++) == '1';
+  }
+};
+#include "retry.inc"
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) return 1;
+  if (std::string_view(argv[1]) == "retry" && argc == 4) {
+    using namespace retry_test;
+    inject_results = argv[2];
+    desktop_ids = argv[3];
+    input_raw_t input;
+    bool ok = inject_synthetic_pointer_input(&input, 1, nullptr, 1);
+    std::cout << ok << ' ' << calls << ' ' << syncs << '\n';
+    return 0;
+  }
   if (std::string_view(argv[1]) == "tilt") {
     struct { unsigned penMask; int tiltX, tiltY; } penInfo {};
     const struct { unsigned tilt, rotation; } pen {
