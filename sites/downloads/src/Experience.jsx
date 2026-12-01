@@ -362,6 +362,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "恢复扫码配对和公网直连",
+    tag: "windows-0.2.202",
+    date: "2026-12-01",
+    changes: [
+      "Windows 整合版恢复被控端的扫码配对和公网直连设置，修复部分手机和平板连接时提示没有可用屏幕的问题。",
+      "可从旧版直接升级，已有配对和设置会保留。",
+    ],
+  },
+  {
     title: "查看连接进度和失败原因",
     tag: "windows-0.2.201",
     date: "2026-12-01",
