@@ -8,7 +8,7 @@ foreach ($name in 'original.exe','candidate.exe','window.exe','inputs.jsonl') {
 Push-Location -LiteralPath $out
 try {
     $tool=Join-Path $bin 'rust-anything.exe'
-    $expected=@('1 1 1','1 1 1','1 0 1','0 0 1','0 0 1','1 1 1')
+    $expected=@('1 1 1 1','1 1 1 1','1 0 1 0','0 0 1 0','0 0 1 0','1 1 1 1')
     $i=0
     foreach ($line in Get-Content inputs.jsonl) {
         $row=$line|ConvertFrom-Json

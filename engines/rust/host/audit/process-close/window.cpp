@@ -4,12 +4,13 @@
 #include <string_view>
 
 static bool ignore_close;
+static bool closing;
 static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_CLOSE) {
         std::ofstream("requested") << "close\n";
         if (!ignore_close) {
-            std::ofstream("finished") << "voluntary\n";
-            PostQuitMessage(0);
+            closing = true;
+            PostMessageW(window, WM_APP, 0, 0);
         }
         return 0;
     }
@@ -30,8 +31,10 @@ int main(int argc, char **argv) {
                             nullptr, nullptr, &startup, &child)) return 6;
         CloseHandle(child.hThread);
         auto result = WaitForSingleObject(child.hProcess, 15000);
+        DWORD code = 7;
+        if (result == WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess, &code);
         CloseHandle(child.hProcess);
-        return result == WAIT_OBJECT_0 ? 0 : 7;
+        return static_cast<int>(code);
     }
     if (mode == "windowless") {
         std::ofstream("ready") << "no window\n";
@@ -50,6 +53,7 @@ int main(int argc, char **argv) {
     MSG msg;
     // Sent messages run in the target procedure even when GetMessage filters posted messages.
     const UINT filter = mode == "filtered" ? WM_APP : 0;
-    while (GetMessageW(&msg, nullptr, filter, filter) > 0) DispatchMessageW(&msg);
+    while (!closing && GetMessageW(&msg, nullptr, filter, filter) > 0) DispatchMessageW(&msg);
+    std::ofstream("finished") << "loop exited\n";
     return 0;
 }

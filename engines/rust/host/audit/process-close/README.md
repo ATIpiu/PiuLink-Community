@@ -6,10 +6,12 @@ It creates a real Boost.Process child and job. The Rust driver starts the
 same fixture through the production `app_process::Process` and calls
 `close`, the operation that runs before the application's undo commands.
 
-In Windows Sandbox, RustAnything matched all six scenarios. A marker records
-delivery of WM_CLOSE; a second marker records the application's voluntary exit.
-The reference also waits on a handle to confirm termination. The Rust driver
-checks the process handle and job accounting as soon as `close` returns.
+The fixture records delivery of WM_CLOSE and writes a second marker after
+its message loop exits. A cooperative filtered loop wakes via WM_APP, the
+message it normally dispatches. Both drivers additionally check the kernel's
+process exit code to distinguish voluntary exit from forced termination.
+The reference waits on a handle to confirm termination. The Rust driver checks
+the process handle and job accounting as soon as `close` returns.
 
 | Application | Grace period | Close received | Voluntary exit | Termination confirmed |
 | --- | ---: | --- | --- | --- |
@@ -35,3 +37,34 @@ Place `rust-anything.exe` (5.0.2) beside the three output executables and
 `replay.ps1 -Binaries BUILD -Output EMPTY_TEST_DIRECTORY`. Local guest
 receipts are `process-close-regression.json` and `process-close-replay.json`
 under `work/windows-sandbox-qa/0.2.185.68/results`.
+
+## Cancel during a paired desktop stream
+
+One ordinary paired Qt client streamed the same desktop application twice in
+Windows Sandbox. Both runs presented two distinct desktop colors (256 and
+305 matching receiver samples). The application used a filtered message
+loop and a configured two-second grace period. Each measurement starts
+when the fixture sent the real client-certificate-authenticated `/cancel`.
+
+| First observation after sending cancel | Installed .78 worker | Worker from `b2a5e01` |
+| --- | ---: | ---: |
+| Application exited | 2023 ms, code 1 | 37 ms, code 0 |
+| Successful cancel response | 2039 ms | 85 ms |
+| Authenticated Host idle | 2039 ms | 100 ms |
+| Qt window gone | 84 ms | 100 ms |
+| Qt process exited | 282 ms | 286 ms |
+
+The fixed worker delivered WM_CLOSE and the application wrote its marker
+after leaving the message loop. The .78 application wrote neither marker.
+A preliminary fixture wrote its second marker inside the window procedure,
+before the loop ended. Both applications ultimately exited with code 1
+in those preliminary trials. The corrected six-case RustAnything replay
+and the table above check actual exit codes. A legacy boolean in the live
+harness expects the old marker text; the separate marker readback checks
+the two real files and their matching executable hashes.
+
+Each version was measured once, with a 10 ms observation interval.
+The candidate kept the .78 installation in place and ran in a separate
+profile. The local receipts are `filtered-cooperative-{old,fixed}-53419.json`,
+`filtered-cooperative-{old,fixed}-cancel.json` and
+`filtered-cooperative-markers.json` in the same results directory.

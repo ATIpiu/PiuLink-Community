@@ -19,8 +19,10 @@ fn main() -> Result<()> {
     }
     ensure!(ready.exists(), "fixture window did not start");
     child.close(Duration::from_secs(timeout));
-    let ended = child.exit_code()?.is_some() && !child.group_running()?;
-    println!("{} {} {}", dir.join("requested").exists() as u8, dir.join("finished").exists() as u8, ended as u8);
+    let exit_code = child.exit_code()?;
+    let ended = exit_code.is_some() && !child.group_running()?;
+    println!("{} {} {} {}", dir.join("requested").exists() as u8, dir.join("finished").exists() as u8,
+             ended as u8, (exit_code == Some(0)) as u8);
     // The pre-fix driver can return before teardown; clean the fixture independently.
     let deadline = Instant::now() + Duration::from_secs(5);
     while child.exit_code()?.is_none() && Instant::now() < deadline {
