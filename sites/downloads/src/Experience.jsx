@@ -362,6 +362,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "查看连接进度和失败原因",
+    tag: "windows-0.2.201",
+    date: "2026-12-01",
+    changes: [
+      "Windows 和 Android 会显示邀请直连和主机授权进度。Android 串流中可以查看连接方式，并从失败提示打开诊断。",
+      "macOS 和 Linux 控制端改进了设备管理和连接设置。Linux 被控端增加邀请信令服务设置。",
+    ],
+  },
+  {
     title: "串流键盘支持多条按键映射",
     tag: "windows-0.2.200",
     date: "2026-11-30",

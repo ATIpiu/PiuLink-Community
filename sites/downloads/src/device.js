@@ -6,9 +6,9 @@ const universal = {
     id: "linux-universal",
     arch: "双架构",
     format: "TAR.GZ",
-    version: "0.1.18",
-    bytes: 90489408,
-    url: unixDownload("PiuLink-Client-0.1.18-linux-universal.tar.gz"),
+    version: "0.1.19",
+    bytes: 90505728,
+    url: unixDownload("PiuLink-Client-0.1.19-linux-universal.tar.gz"),
   },
 };
 const platformNames = {
