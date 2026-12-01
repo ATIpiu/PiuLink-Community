@@ -153,3 +153,21 @@ pairing then streamed from the secondary SDR monitor with the .47 receiver
 at 60.1 FPS and received both stereo markers. Synchronization at the input
 injection call sites is tracked separately. Secure desktop capture was not
 part of these trials.
+
+## RAM capture rows, desktop updates and blank images
+
+Pinned Sunshine `14ffa6f` allocates an image descriptor with the display width and height. Its first completion allocates CPU storage, choosing a new buffer if the mapped row pitch changes. With an unknown capture format a real completion fails. The Windows Rust worker instead creates a conversion plane of known dimensions and format and maps its D3D11 staging resource for each read. Each map uses its own driver-reported pitch. Only the visible bytes in each row enter the encoder pipe. Null storage, short pitches, zero geometry and size overflow fail before any read. This also avoids referencing uninitialized padding at the end of the last mapped row.
+
+On Desktop Duplication the original recognizes a desktop update when either `AccumulatedFrames` is nonzero or `LastPresentTime` is nonzero. The Rust worker now accepts both signals, including a real first image with a zero presentation timestamp. If the duplication is lost before an image arrives, it releases the old owner, checks that the selected DXGI factory is still current and reopens that output once. Reopening uses the first request's deadline. Other errors and persistent loss end the attempt. A pointer-only notification with no prior desktop image still waits for an actual desktop texture.
+
+Release Sunshine can clear the entire dummy CPU buffer, including its padding, and preconvert that black image to keep a viewer alive when capture has supplied no frame. The Rust capture worker requires an actual desktop image before its first encode. Its software encoder capability probe already uses a synthetic black source. Sending live black keepalive frames during a pre-first-frame capture timeout remains a behavioral difference.
+
+~~~powershell
+python audit/dda/verify_ram.py --source $sunshine --cxx $cxx --rustc $rustc --rust-anything $rustAnything --output $scratch
+~~~
+
+RustAnything matched 24 image-layout cases and 12 desktop-update cases. The image cases compare visible bytes for tightly packed and padded stride, including repeated larger and smaller pitches at 4 and 8 bytes per pixel. Four independent assertions on the original binary confirmed dummy clearing with fresh and reused buffers and unknown-format rejection. The deferred and failed startup paths use a direct Rust test, including destruction of the old owner and enforcement of one retry.
+
+A paired Windows Qt receiver in Windows Sandbox observed two source colors in a live WGC stream. The test killed only the scratch capture worker after the first color appeared. It then changed the source color, verified that a different PID used the same WGC backend, and sampled the changed pixels inside the same receiver window. On the final build the new marker was visible within 519 ms; the receiver matched 305 pixels. Disconnect and reconnect with the same pairing produced 256 matching pixels in the new viewer. The respective close-to-window-gone times were 103/96 ms, close-to-Host-idle 350/346 ms, and close-to-Qt-process-exit 523/507 ms.
+
+Forcing Desktop Duplication on this Sandbox target produced DXGI_ERROR_ACCESS_LOST on both builds. The new build reopened the duplication once and the second acquisition also lost access. RTSP reached PLAY but no receiver marker was observed. The Sandbox has one virtual monitor; changing physical outputs and validating DDA recovery on the revised binary still require a separate hardware trial. See [sanitized Windows captures](windows-ram-capture.json).

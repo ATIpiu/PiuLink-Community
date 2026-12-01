@@ -1,3 +1,6 @@
+#[path = "image_rows.rs"]
+mod image_rows;
+use image_rows::ImageRows;
 use crate::colorspace::Colorspace;
 use anyhow::{ensure, Context, Result};
 use std::io::Write;
@@ -79,8 +82,7 @@ struct Plane {
     staging: Option<ID3D11Texture2D>,
     shader: ID3D11PixelShader,
     viewport: D3D11_VIEWPORT,
-    rows: usize,
-    row_bytes: usize,
+    rows: ImageRows,
 }
 impl Plane {
     fn new(
@@ -130,12 +132,12 @@ impl Plane {
                 staging,
                 shader: shader.context("creating plane pixel shader")?,
                 viewport,
-                rows: desc.Height as usize,
-                row_bytes: desc.Width as usize * match desc.Format {
+                rows: ImageRows::new(desc.Width, desc.Height, match desc.Format {
                     DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R8_UINT => 1,
                     DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_UINT => 2,
-                    _ => 4,
-                },
+                    DXGI_FORMAT_R16G16_UNORM | DXGI_FORMAT_R8G8B8A8_UINT => 4,
+                    _ => anyhow::bail!("unknown capture plane format {:?}", desc.Format),
+                })?,
             })
         }
     }
@@ -147,14 +149,7 @@ impl Plane {
                 .as_ref()
                 .context("no CPU readback on NVENC texture")?;
             ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
-            let stride = m.RowPitch as usize;
-            let data = std::slice::from_raw_parts(m.pData.cast::<u8>(), stride * self.rows);
-            let result = if stride == self.row_bytes {
-                dst.write_all(data)
-            } else {
-                data.chunks_exact(stride)
-                    .try_for_each(|row| dst.write_all(&row[..self.row_bytes]))
-            };
+            let result = self.rows.write_mapped(m.pData.cast(), m.RowPitch as usize, dst);
             ctx.Unmap(staging, 0);
             result?;
         }

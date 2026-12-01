@@ -27,6 +27,40 @@ mod capture_wake;
 #[path = "thread_desktop.rs"]
 mod thread_desktop;
 
+#[derive(Debug)]
+struct DuplicationLost(&'static str, HRESULT);
+
+impl std::fmt::Display for DuplicationLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Desktop Duplication needs reopening ({}: {})", self.0, self.1)
+    }
+}
+impl std::error::Error for DuplicationLost {}
+
+pub(super) fn open_with_first<S, F>(
+    mut open: impl FnMut() -> Result<S>,
+    mut first: impl FnMut(&mut S, Instant) -> Result<F>,
+) -> Result<(S, F)> {
+    let mut source = open()?;
+    let start = Instant::now();
+    match first(&mut source, start) {
+        Ok(frame) => Ok((source, frame)),
+        Err(error) if error.is::<DuplicationLost>() && start.elapsed() < Duration::from_secs(2) => {
+            // Release the old duplication before asking DXGI for the same output again.
+            drop(source);
+            eprintln!("Reopening Desktop Duplication before its first desktop frame: {error}");
+            let mut replacement = open()?;
+            let frame = first(&mut replacement, start)?;
+            Ok((replacement, frame))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn desktop_updated(accumulated_frames: u32, last_present_time: i64) -> bool {
+    accumulated_frames != 0 || last_present_time != 0
+}
+
 pub(super) fn initial_cursor_visibility() -> bool {
     std::env::var("PIULINK_CAPTURE_CURSOR").as_deref() != Ok("0")
 }
@@ -275,7 +309,7 @@ impl Desktop {
                 Acquisition::Frame => self.held = true,
                 Acquisition::Timeout => return Ok(None),
                 Acquisition::Reinitialize => {
-                    bail!("Desktop Duplication needs reopening (acquire: {status})")
+                    return Err(DuplicationLost("acquire", status).into());
                 }
                 Acquisition::Error => bail!("acquiring DXGI desktop frame: {status}"),
             }
@@ -287,7 +321,7 @@ impl Desktop {
                 eprintln!("Windows masked protected content in Desktop Duplication");
                 self.protected_notice = Some(Instant::now());
             }
-            let presented = info.LastPresentTime != 0;
+            let presented = desktop_updated(info.AccumulatedFrames, info.LastPresentTime);
             let pointer_moved = info.LastMouseUpdateTime != 0;
             if pointer_moved {
                 self.position = info.PointerPosition.Visible.as_bool().then_some([
@@ -395,7 +429,7 @@ impl Desktop {
                 Release::Released => {}
                 Release::AlreadyReleased => eprintln!("Desktop Duplication frame was already released"),
                 Release::Reinitialize => {
-                    bail!("Desktop Duplication needs reopening (release: {status})")
+                    return Err(DuplicationLost("release", status).into());
                 }
                 Release::Error => bail!("releasing DXGI desktop frame: {status}"),
             }
@@ -413,6 +447,40 @@ impl Drop for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_frame_reopens_only_lost_duplication_and_releases_the_old_owner() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        for (failures, lost, expected_opens, expected_frame) in [
+            (0, true, 1, Some(42)),
+            (1, true, 2, Some(42)),
+            (2, true, 2, None),
+            (1, false, 1, None),
+        ] {
+            let device = Rc::new(());
+            let opened = Cell::new(0);
+            let mut deadline_origin = None;
+            let result = open_with_first(
+                || {
+                    assert_eq!(Rc::strong_count(&device), 1);
+                    opened.set(opened.get() + 1);
+                    Ok(device.clone())
+                },
+                |_, origin| {
+                    assert_eq!(*deadline_origin.get_or_insert(origin), origin);
+                    if opened.get() <= failures {
+                        if lost { return Err(DuplicationLost("acquire", DXGI_ERROR_ACCESS_LOST).into()); }
+                        bail!("unrelated capture error");
+                    }
+                    Ok(42)
+                },
+            );
+            assert_eq!(opened.get(), expected_opens);
+            assert_eq!(result.ok().map(|(_, frame)| frame), expected_frame);
+        }
+    }
 
     #[test]
     fn abandoned_acquisition_does_not_own_a_frame() {
@@ -532,10 +600,10 @@ pub(super) enum Source {
 }
 
 impl Source {
-    pub(super) fn first_frame(&mut self, monitor: HMONITOR) -> Result<DesktopFrame> {
+    pub(super) fn first_frame(&mut self, monitor: HMONITOR, start: Instant) -> Result<DesktopFrame> {
         let wake = std::env::var("PIULINK_CAPTURE_WAKE").as_deref() == Ok("1");
         capture_wake::first(
-            Instant::now(), wake, |deadline| self.next_before(deadline),
+            start, wake, |deadline| self.next_before(deadline),
             || {
                 if capture_wake::wake_cursor(monitor) {
                     eprintln!("Desktop capture requested an initial cursor wake");

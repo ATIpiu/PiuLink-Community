@@ -131,14 +131,19 @@ fn run() -> Result<()> {
     };
     let desired_cursor = raw_cursor_control();
     let mut current_cursor = desired_cursor.load(Ordering::Relaxed);
-    let mut desktop = if wgc {
-        capture::Source::Graphics(wgc::Capture::open(&adapter, desc.Monitor, pq, current_cursor)?)
-    } else {
-        let mut source = capture::Source::Duplication(capture::Desktop::open(&adapter, &output, scrgb, pq)?);
-        source.set_cursor_visible(current_cursor);
-        source
-    };
-    let first_frame = desktop.first_frame(desc.Monitor)?;
+    let (mut desktop, first_frame) = capture::open_with_first(
+        || {
+            capture_topology::ensure_current(&factory)?;
+            if wgc {
+                Ok(capture::Source::Graphics(wgc::Capture::open(&adapter, desc.Monitor, pq, current_cursor)?))
+            } else {
+                let mut source = capture::Source::Duplication(capture::Desktop::open(&adapter, &output, scrgb, pq)?);
+                source.set_cursor_visible(current_cursor);
+                Ok(source)
+            }
+        },
+        |source, start| source.first_frame(desc.Monitor, start),
+    )?;
     let (first, slice) = first_frame.texture()?;
     let color = colorspace::Colorspace::from_client(csc, i32::from(main10), pq);
     let converter = gpu::Converter::raw(&first, width, height, color, scale, rotation, chroma444)?;

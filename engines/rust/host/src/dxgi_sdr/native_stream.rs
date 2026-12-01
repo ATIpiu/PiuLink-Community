@@ -183,7 +183,13 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
     let cursor = Arc::new(AtomicBool::new(super::capture::initial_cursor_visibility()));
     let active = Arc::new(AtomicBool::new(true));
     let mut current_cursor = cursor.load(Ordering::Relaxed);
-    let mut capture = LocalCapture::open(method, &output, current_cursor)?;
+    let (mut capture, frame) = super::capture::open_with_first(
+        || {
+            crate::capture_topology::ensure_current(&output.factory)?;
+            LocalCapture::open(method, &output, current_cursor)
+        },
+        |capture, start| capture.source.first_frame(output.desc.Monitor, start),
+    )?;
     {
         let cursor = cursor.clone();
         let active = active.clone();
@@ -196,7 +202,6 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
             active.store(false, Ordering::Release);
         });
     }
-    let frame = capture.source.first_frame(output.desc.Monitor)?;
     let (texture, slice) = frame.texture()?;
     let mut publisher = Published::new(&texture)?;
     ensure!(publisher.publish(&texture, slice)?, "initial shared capture busy");
@@ -245,9 +250,9 @@ impl Input {
         )?))
     }
 
-    fn first_frame(&mut self, monitor: HMONITOR) -> Result<Option<super::capture::DesktopFrame>> {
+    fn first_frame(&mut self, monitor: HMONITOR, start: Instant) -> Result<Option<super::capture::DesktopFrame>> {
         match self {
-            Self::Local(capture) => Ok(Some(capture.source.first_frame(monitor)?)),
+            Self::Local(capture) => Ok(Some(capture.source.first_frame(monitor, start)?)),
             Self::Shared(_) => Ok(None),
         }
     }
@@ -311,8 +316,13 @@ pub fn stream(args: &[String]) -> Result<()> {
     );
     let output = crate::capture_topology::open_checked(index, monitor)?;
     let (white, rotation) = conversion_input(source, &output.desc)?;
-    let mut input = Input::open(source, &output)?;
-    let first_frame = input.first_frame(output.desc.Monitor)?;
+    let (mut input, first_frame) = super::capture::open_with_first(
+        || {
+            crate::capture_topology::ensure_current(&output.factory)?;
+            Input::open(source, &output)
+        },
+        |input, start| input.first_frame(output.desc.Monitor, start),
+    )?;
     let (first, slice) = match (&input, &first_frame) {
         (Input::Shared(reader), _) => (reader.textures()[0].clone(), 0),
         (Input::Local(_), Some(frame)) => frame.texture()?,
