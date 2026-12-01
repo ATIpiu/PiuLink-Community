@@ -33,8 +33,8 @@
     <?if $(var.PublicPreview) = 1 ?>
     <Property Id="PIULINK_REGISTER_SHARE" Secure="yes" />
     <?endif?>
-    <?if $(var.MicrophoneLayoutTest) = 1 ?>
-    <Launch Condition="Installed" Message="Packaging validation only. Obtain the Windows-signed microphone package before installation." />
+    <?if $(var.DriverLayoutTest) = 1 ?>
+    <Launch Condition="Installed" Message="Packaging validation only. Obtain the Windows-signed driver packages before installation." />
     <?endif?>
     <?if $(var.BundleMicrophone) = 1 ?>
     <CustomAction Id="InstallBundledMicrophone" Directory="INSTALLFOLDER"

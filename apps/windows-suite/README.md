@@ -18,6 +18,8 @@ Windows x64 使用同一个整合版 EXE 安装、升级和修复。开始菜单
 
 包含 PiuLink 虚拟麦克风的整合版在构建 Host MSI 时传入 `-p:PiuLinkMicrophonePackage=<微软签名驱动目录>`。该目录需要包含配套签名的 INF、SYS 和 CAT，验证方式见[虚拟麦克风驱动说明](../windows-host/audio-driver/README.md)。构建和核对整合版时都加上 `-WithMicrophone`。
 
+虚拟显示驱动可通过 `-p:PiuLinkVirtualDisplayPackage=<微软签名驱动目录>` 放入安装包，构建和核对整合版时加上 `-WithVirtualDisplay`。当前入口验证并复制驱动文件。设备注册与绑定待在干净的 Windows 上验收。签名要求和复现步骤见[虚拟显示驱动说明](../windows-host/display-driver/README.md)。
+
 生成的 EXE 支持离线安装。构建脚本按 SHA-256 识别两端相同的文件，为 Host 和 Client 生成公共 CAB 和各自的专用 CAB。压缩媒体使用新的 MSI 产品标识。通过原有升级标识替换等版本的独立安装媒体，保留组件、文件路径和配置，以便系统使用新媒体修复和卸载。每个角色使用独立的安装缓存，Windows Installer 可以从本机缓存执行维护。遇到已签名的输入 MSI 或包含特殊安装媒体的 MSI 时，构建脚本会直接嵌入原包。
 
 整合版默认沿用 Host 的版本号。单独更新 Client 或整合版封装时，可通过 `-SuiteVersion` 指定递增的版本号。0.2.136 使用 Host 0.2.135 与 Client 0.2.36，两份原始 MSI 合计 180.3 MiB，整合版 EXE 为 118.5 MiB。

@@ -12,6 +12,7 @@
     <BundleMicrophone Condition="'$(BundleMicrophone)' == ''">0</BundleMicrophone>
     <PiuLinkMicrophonePackage Condition="'$(PiuLinkMicrophonePackage)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\artifacts\PiuLinkMic-signed-x64</PiuLinkMicrophonePackage>
     <MicrophoneLayoutTest Condition="'$(MicrophoneLayoutTest)' == ''">0</MicrophoneLayoutTest>
+    <VirtualDisplayLayoutTest Condition="'$(VirtualDisplayLayoutTest)' == ''">0</VirtualDisplayLayoutTest>
     <DotNetExecutable>$(ProgramW6432)\dotnet\dotnet.exe</DotNetExecutable>
     <PiuLinkSelfContained Condition="'$(PiuLinkSelfContained)' == ''">true</PiuLinkSelfContained>
     <PiuLinkEngineDirectory Condition="'$(PiuLinkEngineDirectory)' == ''"></PiuLinkEngineDirectory>
@@ -28,6 +29,7 @@
 
   <Target Name="PublishPiuLinkHost" BeforeTargets="BeforeBuild">
     <Error Condition="'$(PiuLinkEngineDirectory)' != '' And '$(PiuLinkRustEngineDirectory)' != ''" Text="Select one streaming engine." />
+    <Error Condition="'$(VirtualDisplayLayoutTest)' == '1' And '$(PiuLinkVirtualDisplayPackage)' == ''" Text="Provide a virtual display package to check its MSI layout." />
     <XmlPeek XmlInputPath="$(HostProject)" Query="/Project/PropertyGroup/Version/text()">
       <Output TaskParameter="Result" PropertyName="HostVersion" />
     </XmlPeek>
@@ -44,8 +46,11 @@
       <ShareEnabled Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != '' Or '$(PiuLinkPrebuiltShareDirectory)' != ''">1</ShareEnabled>
       <EnginePublishArgument Condition="'$(PiuLinkEngineDirectory)' != ''">-p:PiuLinkEngineDirectory=&quot;$(PiuLinkEngineDirectory)&quot;</EnginePublishArgument>
       <EnginePublishArgument Condition="'$(RustEngine)' == '1'">-p:PiuLinkRustEngineDirectory=&quot;$(PiuLinkRustEngineDirectory)&quot;</EnginePublishArgument>
-      <DefineConstants>RustEngine=$(RustEngine);PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);MicrophoneLayoutTest=$(MicrophoneLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone)</DefineConstants>
+      <DriverLayoutTest>0</DriverLayoutTest>
+      <DriverLayoutTest Condition="'$(MicrophoneLayoutTest)' == '1' Or '$(VirtualDisplayLayoutTest)' == '1'">1</DriverLayoutTest>
+      <DefineConstants>RustEngine=$(RustEngine);PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);DriverLayoutTest=$(DriverLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone)</DefineConstants>
       <LayoutArgument Condition="'$(MicrophoneLayoutTest)' == '1'">-LayoutTest</LayoutArgument>
+      <DisplayLayoutArgument Condition="'$(VirtualDisplayLayoutTest)' == '1'">-LayoutTest</DisplayLayoutArgument>
     </PropertyGroup>
     <RemoveDir Directories="$(PublishDirectory)" />
     <Exec Command="&quot;$(DotNetExecutable)&quot; publish &quot;$(HostProject)&quot; -c Release -r win-x64 --self-contained $(PiuLinkSelfContained) -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false $(EnginePublishArgument) $(HostVersionArgument) -o &quot;$(PublishDirectory)&quot;" />
@@ -58,6 +63,7 @@
     <Touch Condition="'$(PiuLinkPublicPreview)' == '1' And '$(EmbeddedEngine)' == '1'" Files="$(PublishDirectory)\engine\piulink-device-access.required" AlwaysCreate="true" />
     <Copy Condition="'$(RustEngine)' == '1' And Exists('$(PiuLinkRustEngineDirectory)\scripts\vigembus_installer.exe')" SourceFiles="$(PiuLinkRustEngineDirectory)\scripts\vigembus_installer.exe" DestinationFolder="$(PublishDirectory)\engine\scripts" />
     <Exec Condition="'$(BundleMicrophone)' == '1'" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\audio-driver\Stage-Driver.ps1&quot; -PackageDirectory &quot;$(PiuLinkMicrophonePackage)&quot; -PublishDirectory &quot;$(PublishDirectory)&quot; $(LayoutArgument)" />
+    <Exec Condition="'$(PiuLinkVirtualDisplayPackage)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\display-driver\Stage-Driver.ps1&quot; -PackageDirectory &quot;$(PiuLinkVirtualDisplayPackage)&quot; -PublishDirectory &quot;$(PublishDirectory)&quot; $(DisplayLayoutArgument)" />
     <RemoveDir Directories="$(ShareBuildDirectory)" Condition="'$(ShareEnabled)' == '1'" />
     <Exec Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\share\Build-ShareTarget.ps1&quot; -SigningCertificateThumbprint &quot;$(PiuLinkShareSigningCertificateThumbprint)&quot; -SigningCertificateSubject &quot;$(PiuLinkSharePublisher)&quot; -OutputDirectory &quot;$(ShareBuildDirectory)&quot; -SelfContained &quot;$(PiuLinkSelfContained)&quot;" />
     <Exec Condition="'$(PiuLinkPrebuiltShareDirectory)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;Copy-Item -LiteralPath '$(PiuLinkPrebuiltShareDirectory)\PiuLink.Share.msix' -Destination '$(PublishDirectory)\PiuLink.Share.msix' -Force; Copy-Item -LiteralPath '$(PiuLinkPrebuiltShareDirectory)\ShareTarget' -Destination '$(PublishDirectory)\ShareTarget' -Recurse -Force&quot;" />
