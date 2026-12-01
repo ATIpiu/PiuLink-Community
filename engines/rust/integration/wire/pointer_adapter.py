@@ -5,15 +5,16 @@ def between(text, first, after, replacement):
     a = text.index(first)
     return text[:a] + replacement + text[text.index(after, a):]
 
-def client(text):
-    text=between(text,"                bool more = false;\n\n                if (currentRelativeMouseState", "                // Don't hold",
-        """                bool more = pl_pointer_relative((uint8_t*)&holder->packet.mouseMoveRel,
+def client(text, *, native_worker=True):
+    if native_worker:
+        text=between(text,"                bool more = false;\n\n                if (currentRelativeMouseState", "                // Don't hold",
+            """                bool more = pl_pointer_relative((uint8_t*)&holder->packet.mouseMoveRel,
                     &currentRelativeMouseState.deltaX, &currentRelativeMouseState.deltaY, AppVersionQuad[0] >= 5);
 
 """)
-    # Input thread dispatches using header.magic before serializing the current coordinates.
-    text=between(text,"            holder->packet.mouseMoveAbs.x =", "            // The state change",
-        """            pl_pointer_absolute((uint8_t*)&holder->packet.mouseMoveAbs,
+        # Input thread dispatches using header.magic before serializing the current coordinates.
+        text=between(text,"            holder->packet.mouseMoveAbs.x =", "            // The state change",
+            """            pl_pointer_absolute((uint8_t*)&holder->packet.mouseMoveAbs,
                 currentAbsoluteMouseState.x, currentAbsoluteMouseState.y,
                 currentAbsoluteMouseState.width, currentAbsoluteMouseState.height);
 

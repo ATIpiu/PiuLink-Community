@@ -57,3 +57,12 @@ routes retain their existing budgets. The deployed receiver applied
 all three budgets in paired playback when the fixture supplied the
 managed-overlay route selection. All three rendered at around 60 fps.
 Those sessions carried actual media on loopback.
+
+Windows Client .58 exposes an optional hold-quality-on-loss setting on
+automatic profiles. Older profiles default to off. The saved profile
+passes the option through the Qt child process to the Rust controller.
+The controller suppresses bitrate changes triggered solely by loss
+and avoids a probe in a lossy window. It can still react to measured
+decoder load, presentation stalls with incoming frame activity, and
+independent sustained queue delay. The options ABI and managed profile
+round trip are covered by the portable and client-core test suites.

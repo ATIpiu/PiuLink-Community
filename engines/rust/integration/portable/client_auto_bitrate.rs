@@ -124,6 +124,7 @@ pub struct AutoBitrate {
     initial: u32,
     ceiling: u32,
     fps: u32,
+    hold_quality_on_loss: bool,
     target: u32,
     pending: Option<(u32, u64)>,
     confirmed_startup: bool,
@@ -138,6 +139,15 @@ pub struct AutoBitrate {
 
 impl AutoBitrate {
     fn new(initial: u32, ceiling: u32, fps: u32) -> Option<Self> {
+        Self::new_with_options(initial, ceiling, fps, false)
+    }
+
+    fn new_with_options(
+        initial: u32,
+        ceiling: u32,
+        fps: u32,
+        hold_quality_on_loss: bool,
+    ) -> Option<Self> {
         if !(MIN_KBPS..=MAX_KBPS).contains(&initial) || fps == 0 || fps > 480 {
             return None;
         }
@@ -150,6 +160,7 @@ impl AutoBitrate {
             initial,
             ceiling,
             fps,
+            hold_quality_on_loss,
             target: initial,
             pending: None,
             confirmed_startup: false,
@@ -274,18 +285,24 @@ impl AutoBitrate {
         let incoming_video = received_fps >= self.fps as f32 * 0.55;
         let delayed = self.queue_delay.observe(rtt_ms, carrying_video);
         let queue_cut = self.queue_delay.should_reduce();
-        let transport_pressure = network_loss >= 2.0 || (delayed && carrying_video);
+        let transport_loss = network_loss >= 2.0 || jitter_loss >= 2.0;
+        let hold_loss_window =
+            self.hold_quality_on_loss && (network_loss > 0.0 || jitter_loss > 0.0);
+        let transport_pressure =
+            (!self.hold_quality_on_loss && network_loss >= 2.0) || (delayed && carrying_video);
         // A near-stall in rendered output while the receiver is still carrying
         // video is sufficient evidence of receiver-side overload. Requiring
         // transport loss or RTT growth here delays the corrective trial when
         // packets arrive normally but decode/render cannot keep up.
         let emergency = processing_ms > frame_ms * 1.5
-            || ((transport_pressure || carrying_video || incoming_video)
-                && rendered_fps < self.fps as f32 * 0.35);
+            || ((if self.hold_quality_on_loss {
+                incoming_video || processing_ms > frame_ms * 0.85
+            } else {
+                transport_pressure || carrying_video || incoming_video
+            }) && rendered_fps < self.fps as f32 * 0.35);
         let pressure = emergency
-            || (carrying_video && rendered_fps < self.fps as f32 * 0.88)
-            || network_loss >= 2.0
-            || jitter_loss >= 2.0
+            || (!hold_loss_window && carrying_video && rendered_fps < self.fps as f32 * 0.88)
+            || (transport_loss && !self.hold_quality_on_loss)
             || processing_ms > frame_ms * 0.85;
         self.pressure.push_back(pressure);
         while self.pressure.len() > PRESSURE_WINDOWS {
@@ -327,7 +344,7 @@ impl AutoBitrate {
             }
         }
 
-        if !pressure && !delayed && carrying_video {
+        if !pressure && !delayed && !hold_loss_window && carrying_video {
             self.healthy = self.healthy.saturating_add(1);
         } else {
             self.healthy = 0;
@@ -417,6 +434,27 @@ pub extern "C" fn pl_client_auto_bitrate_new(
     })
 }
 
+/// Creates a controller with optional loss handling. Bit zero of `options`
+/// holds the selected quality against transport loss while preserving the
+/// independent decoder/render overload response.
+#[no_mangle]
+pub extern "C" fn pl_client_auto_bitrate_new_with_options(
+    initial_budget_kbps: u32,
+    ceiling_kbps: u32,
+    fps: u32,
+    options: u32,
+) -> *mut c_void {
+    AutoBitrate::new_with_options(
+        initial_budget_kbps,
+        ceiling_kbps,
+        fps,
+        options & 1 != 0,
+    )
+    .map_or(std::ptr::null_mut(), |state| {
+        Box::into_raw(Box::new(state)).cast()
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_auto_bitrate_free(state: *mut c_void) {
     if !state.is_null() {
@@ -502,6 +540,44 @@ mod tests {
             12000
         );
         assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 1, 0, 499), 0);
+    }
+
+    #[test]
+    fn optional_hold_quality_suppresses_loss_only_changes_but_keeps_receiver_emergency() {
+        let state = pl_client_auto_bitrate_new_with_options(45_000, 45_000, 60, 1);
+        assert!(!state.is_null());
+        for second in 0..12 {
+            assert_eq!(
+                unsafe {
+                    pl_client_auto_bitrate_observe(
+                        state,
+                        second * 1000,
+                        45_000,
+                        40_000,
+                        0.0,
+                        if second % 3 == 1 { 30.0 } else { 60.0 },
+                        if second % 3 == 1 { 5.0 } else { 0.0 },
+                        0.0,
+                        2.0,
+                        2.0,
+                        30,
+                    )
+                },
+                0,
+                "loss-only sample {second} must preserve the current quality"
+            );
+        }
+
+        // Real decode overload remains actionable even while loss is present.
+        assert_eq!(
+            unsafe {
+                pl_client_auto_bitrate_observe(
+                    state, 12_000, 45_000, 40_000, 0.0, 30.0, 5.0, 0.0, 30.0, 2.0, 30,
+                )
+            },
+            10_000
+        );
+        unsafe { pl_client_auto_bitrate_free(state) };
     }
 
     #[test]

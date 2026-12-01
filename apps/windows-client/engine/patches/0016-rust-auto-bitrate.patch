@@ -183,7 +183,7 @@ diff --git a/app/streaming/piulinkbridge.cpp b/app/streaming/piulinkbridge.cpp
              char buffer[1024];
              DWORD read = 0;
              if (!ReadFile(pipeHandle, buffer, (std::min<DWORD>)(available, sizeof(buffer)), &read, nullptr)) break;
-@@ -222,17 +288,30 @@
+@@ -222,17 +288,32 @@
          }
          Sleep(20);
      }
@@ -198,16 +198,18 @@ diff --git a/app/streaming/piulinkbridge.cpp b/app/streaming/piulinkbridge.cpp
  }
  
 -void PiuLinkBridgeStart(int initialBitrateKbps) {
-+void PiuLinkBridgeStart(int initialBitrateKbps, int configuredCapKbps, int fps, bool autoEnabled) {
++void PiuLinkBridgeStart(int initialBitrateKbps, int configuredCapKbps, int fps, bool autoEnabled,
++                        bool holdQualityOnLoss) {
      if (workerHandle) return;
 -    char automatic[2] = {};
 -    const bool autoEnabled = GetEnvironmentVariableA("PIULINK_AUTO_BITRATE", automatic, sizeof(automatic)) == 1 && automatic[0] == '1';
 -    ceilingKbps = autoEnabled ? 150000 : initialBitrateKbps;
 +    ceilingKbps = autoEnabled ? (std::max)(initialBitrateKbps, configuredCapKbps) : initialBitrateKbps;
 +    autoBitrateState = autoEnabled && initialBitrateKbps >= 500 && fps > 0
-+        ? pl_client_auto_bitrate_new(static_cast<uint32_t>(initialBitrateKbps),
-+                                     static_cast<uint32_t>(ceilingKbps),
-+                                     static_cast<uint32_t>(fps))
++        ? pl_client_auto_bitrate_new_with_options(static_cast<uint32_t>(initialBitrateKbps),
++                                                  static_cast<uint32_t>(ceilingKbps),
++                                                  static_cast<uint32_t>(fps),
++                                                  holdQualityOnLoss ? 1u : 0u)
 +        : nullptr;
 +    autoBitrateQuerySent = false;
 +    autoBitrateChangeSent = false;
@@ -294,7 +296,7 @@ diff --git a/app/streaming/piulinkbridge.cpp b/app/streaming/piulinkbridge.cpp
  
  #else
 -void PiuLinkBridgeStart(int) {}
-+void PiuLinkBridgeStart(int, int, int, bool) {}
++void PiuLinkBridgeStart(int, int, int, bool, bool) {}
 +void PiuLinkBridgeConnectionStarted() {}
  void PiuLinkBridgeStop() {}
  void PiuLinkBridgeAddReceivedBytes(int) {}
@@ -302,12 +304,13 @@ diff --git a/app/streaming/piulinkbridge.cpp b/app/streaming/piulinkbridge.cpp
 diff --git a/app/streaming/piulinkbridge.h b/app/streaming/piulinkbridge.h
 --- a/app/streaming/piulinkbridge.h
 +++ b/app/streaming/piulinkbridge.h
-@@ -2,7 +2,8 @@
+@@ -2,7 +2,9 @@
  
  #include "video/decoder.h"
  
 -void PiuLinkBridgeStart(int initialBitrateKbps);
-+void PiuLinkBridgeStart(int initialBitrateKbps, int configuredCapKbps, int fps, bool autoBitrateEnabled);
++void PiuLinkBridgeStart(int initialBitrateKbps, int configuredCapKbps, int fps, bool autoBitrateEnabled,
++                        bool holdQualityOnLoss);
 +void PiuLinkBridgeConnectionStarted();
  void PiuLinkBridgeStop();
  void PiuLinkBridgeAddReceivedBytes(int bytes);
@@ -323,7 +326,7 @@ diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
  // Scaling the icon down on Win32 looks dreadful, so render at lower res
  #define ICON_SIZE 32
  #else
-@@ -1642,15 +1643,46 @@
+@@ -1642,15 +1643,49 @@
                                                                           false);
      }
  
@@ -354,8 +357,11 @@ diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
 +    }
 +#endif
 +
++    const bool holdQualityOnLoss =
++        qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS") == 1;
 +    PiuLinkBridgeStart(m_StreamConfig.bitrate, configuredCapKbps, m_StreamConfig.fps,
-+                       qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE") == 1);
++                       qEnvironmentVariableIntValue("PIULINK_AUTO_BITRATE") == 1,
++                       holdQualityOnLoss);
      int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
                                  &m_VideoCallbacks, &m_AudioCallbacks,
                                  NULL, 0, NULL, 0);

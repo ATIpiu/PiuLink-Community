@@ -4,6 +4,8 @@ using PiuLink.Client.Core.Storage;
 using PiuLink.Client.Core.Streaming;
 using System.IO.Pipes;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 if (args.FirstOrDefault() == "stream" && Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER") is { } helperMode &&
     Environment.GetEnvironmentVariable("PIULINK_ENGINE_PIPE") is { } pipeName)
@@ -19,6 +21,9 @@ if (args.FirstOrDefault() == "stream" && Environment.GetEnvironmentVariable("PIU
     if (helperMode == "missing-pipe") await Task.Delay(Timeout.InfiniteTimeSpan);
     if (Environment.GetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD") is { } resultPath)
         await File.WriteAllTextAsync(resultPath, Environment.GetEnvironmentVariable("PIULINK_CODEC_POLICY") ?? "");
+    if (Environment.GetEnvironmentVariable("PIULINK_TEST_AUTO_RATE_RECORD") is { } autoRatePath)
+        await File.WriteAllTextAsync(autoRatePath,
+            Environment.GetEnvironmentVariable("PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS") ?? "<missing>");
     using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
     await pipe.ConnectAsync(5000);
     await pipe.ReadAsync(new byte[1]);
@@ -33,6 +38,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("LAN discovery retains a valid Host alongside a malformed response", CompanionTests.DiscoverMixedResponses),
     ("Verifies HTTP XML status, quit, fast 409 failure, bounded discovery, and identity disposal", CompanionTests.VerifyBugfixContracts),
     ("Qt child receives the selected codec policy", TestQtCodecEnvironment),
+    ("Loss hold setting remains opt-in across saved profiles and reaches Qt", TestHoldQualityOnLossSetting),
     ("Qt startup races pipe readiness, child exit, and cancellation", TestQtStartupRace),
     ("Parses DNS host with default port", ParseDnsHost),
     ("Parses host with explicit port", ParseHostPort),
@@ -130,6 +136,40 @@ static async Task TestQtCodecEnvironment()
         Environment.SetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD", previous);
         Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", previousMode);
         File.Delete(result);
+    }
+}
+
+static async Task TestHoldQualityOnLossSetting()
+{
+    var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+    var oldProfile = JsonSerializer.SerializeToNode(StreamProfile.Default, options)!.AsObject();
+    oldProfile.Remove("holdQualityOnLoss");
+    var restoredOld = oldProfile.Deserialize<StreamProfile>(options)!;
+    Equal(false, restoredOld.HoldQualityOnLoss);
+    var saved = StreamProfile.Default with { HoldQualityOnLoss = true };
+    var roundTrip = JsonSerializer.Deserialize<StreamProfile>(JsonSerializer.Serialize(saved, options), options)!;
+    Equal(true, roundTrip.HoldQualityOnLoss);
+
+    var result = Path.Combine(Path.GetTempPath(), "piulink-hold-quality-" + Guid.NewGuid().ToString("N"));
+    var previous = Environment.GetEnvironmentVariable("PIULINK_TEST_AUTO_RATE_RECORD");
+    var previousMode = Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER");
+    Environment.SetEnvironmentVariable("PIULINK_TEST_AUTO_RATE_RECORD", result);
+    Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", "pipe-ready");
+    try
+    {
+        var engine = new MoonlightQtCommandService(Path.Combine(AppContext.BaseDirectory,
+            "PiuLink.Client.Core.Tests" + (OperatingSystem.IsWindows() ? ".exe" : "")));
+        foreach (var (profile, expected) in new[] { (saved, "1"), (saved with { HoldQualityOnLoss = false }, "0") })
+        {
+            await using var child = await engine.LaunchStreamAsync(HostEndpoint.Parse("192.168.1.10"), "Desktop", profile);
+            Equal(expected, await File.ReadAllTextAsync(result));
+        }
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("PIULINK_TEST_AUTO_RATE_RECORD", previous);
+        Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", previousMode);
+        if (File.Exists(result)) File.Delete(result);
     }
 }
 

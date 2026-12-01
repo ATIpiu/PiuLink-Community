@@ -114,7 +114,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         DataContext = this;
         foreach (var combo in new[] { ResolutionCombo, FpsCombo, BitrateCombo, AutoBitratePreferenceCombo, DisplayModeCombo, CodecCombo, AudioConfigCombo, CaptureSystemKeysCombo, ColorRangeCombo, GamepadDeadzoneCombo, HostDisplayCombo, DisplayScaleCombo })
             combo.SelectionChanged += StreamSetting_Changed;
-        foreach (var check in new[] { GatherWindowsCheckBox, HdrCheckBox, DesktopMouseCheckBox, AutoBitrateCheckBox, ContentAdaptiveCheckBox, PerformanceOverlayCheckBox,
+        foreach (var check in new[] { GatherWindowsCheckBox, HdrCheckBox, DesktopMouseCheckBox, AutoBitrateCheckBox, HoldQualityOnLossCheckBox, ContentAdaptiveCheckBox, PerformanceOverlayCheckBox,
                      VsyncCheckBox, FramePacingCheckBox, MultiControllerCheckBox, PlayAudioOnHostCheckBox, MuteOnFocusLossCheckBox,
                      BackgroundGamepadCheckBox, SwapGamepadFaceButtonsCheckBox, VirtualGamepadEnabledCheckBox, Yuv444CheckBox, ShareClipboardCheckBox }) {
             check.Checked += StreamSetting_Changed;
@@ -985,6 +985,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         SelectTag(BitrateCombo, profile.BitrateKbps.ToString()); SelectTag(DisplayModeCombo, profile.DisplayMode);
         SelectTag(CodecCombo, profile.VideoCodec); HdrCheckBox.IsChecked = profile.EnableHdr; DesktopMouseCheckBox.IsChecked = profile.DesktopMouseMode;
         AutoBitrateCheckBox.IsChecked = profile.AutoBitrate; ContentAdaptiveCheckBox.IsChecked = false;
+        HoldQualityOnLossCheckBox.IsChecked = profile.HoldQualityOnLoss;
         SelectTag(AutoBitratePreferenceCombo, profile.AutoBitratePreference);
         PerformanceOverlayCheckBox.IsChecked = profile.ShowPerformanceOverlay;
         VsyncCheckBox.IsChecked = profile.EnableVsync; FramePacingCheckBox.IsChecked = profile.FramePacing;
@@ -1106,7 +1107,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         GetSelectedTag(CaptureSystemKeysCombo), VirtualGamepadEnabledCheckBox.IsChecked == true,
         GetSelectedTag(ColorRangeCombo), int.Parse(GetSelectedTag(GamepadDeadzoneCombo)),
         int.Parse(GetSelectedTag(DisplayScaleCombo)), ShareClipboardCheckBox.IsChecked == true,
-        GetSelectedTag(AutoBitratePreferenceCombo));
+        GetSelectedTag(AutoBitratePreferenceCombo), HoldQualityOnLossCheckBox.IsChecked == true);
 
     private async void StreamSetting_Changed(object sender, RoutedEventArgs e) {
         if (ReferenceEquals(sender, AutoBitrateCheckBox)) UpdateBitrateModeUi();
@@ -1141,6 +1142,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         var automatic = AutoBitrateCheckBox.IsChecked == true;
         BitrateCombo.IsEnabled = !automatic;
         AutoBitratePreferenceRow.Visibility = automatic ? Visibility.Visible : Visibility.Collapsed;
+        HoldQualityOnLossRow.Visibility = automatic ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async Task SaveDraftsAsync() {

@@ -369,6 +369,9 @@
               <ComboBoxItem Content="画质优先" Tag="quality"/>
             </ComboBox>
           </HeaderedContentControl>
+          <HeaderedContentControl x:Name="HoldQualityOnLossRow" Style="{StaticResource PreferenceRow}" Header="丢包时保持画质" Tag="仅暂停丢包造成的码率回退；明显的解码或渲染过载仍会降低码率。默认关闭。">
+            <CheckBox x:Name="HoldQualityOnLossCheckBox" IsChecked="False" Style="{StaticResource PreferenceSwitch}" AutomationProperties.Name="丢包时保持画质"/>
+          </HeaderedContentControl>
           <HeaderedContentControl Style="{StaticResource PreferenceRow}" Header="网络用量" Tag="调高能减少快速运动时的模糊，也更占带宽。卡顿或使用手机流量时可以调低。">
             <ComboBox Width="150" MinHeight="32" AutomationProperties.Name="网络用量" x:Name="BitrateCombo" SelectedIndex="1">
               <ComboBoxItem Content="10 Mbps" Tag="10000"/>

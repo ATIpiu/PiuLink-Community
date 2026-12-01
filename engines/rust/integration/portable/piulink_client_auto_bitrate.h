@@ -23,6 +23,10 @@ uint32_t pl_client_auto_bitrate_startup(uint32_t width, uint32_t height,
 PlClientAutoBitrate *pl_client_auto_bitrate_new(uint32_t initialBudgetKbps,
                                                 uint32_t ceilingKbps,
                                                 uint32_t fps);
+PlClientAutoBitrate *pl_client_auto_bitrate_new_with_options(uint32_t initialBudgetKbps,
+                                                             uint32_t ceilingKbps,
+                                                             uint32_t fps,
+                                                             uint32_t options);
 void pl_client_auto_bitrate_free(PlClientAutoBitrate *state);
 uint32_t pl_client_auto_bitrate_observe(PlClientAutoBitrate *state,
                                         uint64_t nowMs,

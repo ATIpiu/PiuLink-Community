@@ -102,6 +102,9 @@ mod gamepad;
 #[path = "../wire/input_batch.rs"]
 mod input_batch;
 #[cfg(any(target_os = "windows", test))]
+#[path = "../wire/android_input_worker.rs"]
+mod input_worker;
+#[cfg(any(target_os = "windows", test))]
 #[path = "../wire/keyboard.rs"]
 mod keyboard;
 #[cfg(any(target_os = "windows", test))]

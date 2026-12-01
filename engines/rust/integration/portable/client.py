@@ -359,6 +359,12 @@ def windows_audio_decode(text):
     return text[:start] + '#include "piulink_audio_decode.inc"\n\n' + text[end:]
 
 
+def windows_input_worker(text):
+    start = text.index("static void inputSendThreadProc(")
+    end = text.index("// This function tells GFE that we support haptics", start)
+    return text[:start] + '#include "piulink_client_input_worker.inc"\n\n' + text[end:]
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
@@ -388,7 +394,9 @@ def integrate(src, platform):
         audio_bridge = (here.parent / "android" / "audio_queue.c").read_text()
         replacements["RtpAudioQueue.c"] = lambda _: audio_bridge
         replacements["RtpAudioQueue.h"] = audio_queue_header
-        replacements["InputStream.c"] = lambda text: client_inputs(client_pointer(client_keyboard(text)))
+        replacements["InputStream.c"] = lambda text: windows_input_worker(
+            client_inputs(client_pointer(client_keyboard(text), native_worker=False), native_worker=False)
+        )
         shutil.copy2(wire / "fec.h", src / "piulink_fec.h")
         replacements["Connection.c"] = connection
         replacements["RtspConnection.c"] = windows_rtsp
@@ -407,6 +415,7 @@ def integrate(src, platform):
         shutil.copy2(here / "client_connection.inc", src / "piulink_connection.inc")
         shutil.copy2(here / "client_audio_decode.inc", src / "piulink_audio_decode.inc")
         shutil.copy2(wire / "android_audio_decode.h", src / "piulink_audio_decode.h")
+        shutil.copy2(here / "client_input_worker.inc", src / "piulink_client_input_worker.inc")
         shutil.copy2(here / "piulink_client_audio_sync.h", src)
         shutil.copy2(here / "piulink_video_receive.h", src)
         shutil.copy2(here / "piulink_client_video_loss.h", src)

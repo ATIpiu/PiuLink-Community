@@ -29,7 +29,8 @@ public sealed record StreamProfile(
     int GamepadDeadzonePercent = 7,
     int DisplayScalePercent = 0,
     bool ShareClipboard = true,
-    string AutoBitratePreference = "balanced")
+    string AutoBitratePreference = "balanced",
+    bool HoldQualityOnLoss = false)
 {
     private static readonly Regex ResolutionPattern = new(
         "^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}$",

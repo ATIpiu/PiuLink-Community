@@ -39,7 +39,7 @@ def host_inputs(text):
         raise ValueError("Unexpected Sunshine input queue entry")
     return text.replace(signature, signature + "\n    if (!pl_valid_input(input_data.data(), input_data.size())) return;")
 
-def client_inputs(text):
+def client_inputs(text, *, native_worker=True):
     start = text.index("    // HACK: We previously used a short for the buttonFlags")
     end = text.index("    holder = allocatePacketHolder",start)
     text = text[:start] + text[end:]
@@ -56,6 +56,8 @@ def client_inputs(text):
     holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
 
 """ + text[end:]
+    if not native_worker:
+        return text
     start = text.index("                if (newPkt->buttonFlags != origPkt->buttonFlags")
     end = text.index("                    // Batching not allowed",start)
     text = text[:start] + """                NV_MULTI_CONTROLLER_PACKET merged = *origPkt;

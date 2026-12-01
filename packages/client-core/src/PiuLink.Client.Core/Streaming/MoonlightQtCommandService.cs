@@ -273,6 +273,8 @@ public sealed class MoonlightQtCommandService
             "quality" => "2",
             _ => "0"
         };
+        process.StartInfo.Environment["PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS"] =
+            profile.HoldQualityOnLoss ? "1" : "0";
         process.StartInfo.Environment["PIULINK_CODEC_POLICY"] = codecPolicy.PreferAv1 ? "efficiency" : "balanced";
         process.StartInfo.Environment["PIULINK_DISPLAY_LEASE"] = displayLease;
         if (profile.ColorRange == "limited") process.StartInfo.Environment["COLOR_RANGE_OVERRIDE"] = "0";
