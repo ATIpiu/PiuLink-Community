@@ -54,6 +54,8 @@
       <PiuLinkPowerShellExecutable Condition="'$(PiuLinkPowerShellExecutable)' == ''">powershell.exe</PiuLinkPowerShellExecutable>
     </PropertyGroup>
     <Exec Condition="'$(EmbeddedEngine)' == '1'" Command="&quot;$(PiuLinkPowerShellExecutable)&quot; -NoProfile -File &quot;$(MSBuildThisFileDirectory)..\Stage-EngineRuntime.ps1&quot; -EngineDirectory &quot;$(PublishDirectory)\engine&quot; -RuntimeDirectory &quot;$(PiuLinkVcRuntimeDirectory)&quot;" />
+    <!-- Public installers enable device access for both the Host UI and the engine. -->
+    <Touch Condition="'$(PiuLinkPublicPreview)' == '1' And '$(EmbeddedEngine)' == '1'" Files="$(PublishDirectory)\engine\piulink-device-access.required" AlwaysCreate="true" />
     <Exec Condition="'$(BundleMicrophone)' == '1'" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\audio-driver\Stage-Driver.ps1&quot; -PackageDirectory &quot;$(PiuLinkMicrophonePackage)&quot; -PublishDirectory &quot;$(PublishDirectory)&quot; $(LayoutArgument)" />
     <RemoveDir Directories="$(ShareBuildDirectory)" Condition="'$(ShareEnabled)' == '1'" />
     <Exec Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\share\Build-ShareTarget.ps1&quot; -SigningCertificateThumbprint &quot;$(PiuLinkShareSigningCertificateThumbprint)&quot; -SigningCertificateSubject &quot;$(PiuLinkSharePublisher)&quot; -OutputDirectory &quot;$(ShareBuildDirectory)&quot; -SelfContained &quot;$(PiuLinkSelfContained)&quot;" />

@@ -41,6 +41,28 @@ Android 用实体 M367FC 从设置发起，经过系统单次安装确认升级�
 
 ## 安装与回归
 
+发布新的 Windows 整合版前，先运行 `apps/windows-suite/Test-WindowsSuite.ps1` 检查整合包里的 Host 和 Client MSI。公开预览的 Host MSI 必须把 `piulink-device-access.required` 安装到引擎目录。实机升级后，在 Host 的「允许连接与配对」检查扫码和公网直连入口，并从 Android 平板的已有电脑卡片打开桌面。
+
+分块更新用已发布的上一版及至少一个中间隔版的整合 EXE，与候选 EXE 一起验证。将官方 SHA-256 核验过的旧包写入如下 JSON，再从 `packages/direct-tunnel` 运行 PowerShell 命令。
+
+```json
+{
+  "version": "0.2.202",
+  "installer": "C:/release/PiuLink-Windows-0.2.202-win-x64.exe",
+  "baselines": [
+    {"version": "0.2.201", "installer": "C:/release/PiuLink-Windows-0.2.201-win-x64.exe"},
+    {"version": "0.2.200", "installer": "C:/release/PiuLink-Windows-0.2.200-win-x64.exe"}
+  ]
+}
+```
+
+```powershell
+$env:PIULINK_WINDOWS_UPGRADE_TEST = 'C:/release/windows-upgrades.json'
+go test ./updates -run '^TestWindowsReleaseUpgrade$' -v -count=1
+```
+
+测试同时检查无旧包和 HTTP 全量返回。每条路径的重建结果都必须匹配候选包的 SHA-256，并记录实际下载字节和复用字节。跨压缩布局后若复用很少，记录该版本的实际下载量。
+
 - 0.2.136 安装生命周期验证：开发机上实际执行了从 0.2.135 升级、破坏两个语言资源后的修复、完整卸载和重装。14 个已有配对和 53 项状态指纹均保留，平板使用原配对再次显示桌面。
 - Windows 增量预览整合包使用两份公开的独立 MSI 对照，核对 Host 1,073 项和 Client 982 项安装文件的路径与哈希。
 - Ubuntu 22.04 WSL2 启动了 x64 图形客户端，并用上一版 Linux Host 的正常命令从 GitHub 增量下载了 0.1.8。下载 166,489 字节，完整重建文件与已发布安装包逐字节相同。ARM64 包检查了 ELF 架构和更新程序的执行权限。

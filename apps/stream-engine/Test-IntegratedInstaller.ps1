@@ -37,7 +37,8 @@ $files = @()
 while ($record = $view.Fetch()) { $files += ($record.StringData(1) -split '\|')[-1] }
 $view.Close()
 $requiredFiles = @('PiuLink.Engine.exe', 'PiuLink.Engine.Service.exe', 'dxgi-info.exe', 'piulink-engine.json', 'PiuLink.ShareTarget.exe', 'PiuLink.Share.msix', 'Register-ShareTarget.ps1')
-if ($RequireEngineRuntime) {
+if ($PublicPreview) { $requiredFiles += 'piulink-device-access.required' }
+if ($RequireEngineRuntime -or $PublicPreview) {
     $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
     $view.Execute()
     $locations = @{}
@@ -47,8 +48,11 @@ if ($RequireEngineRuntime) {
     }
     $view.Close()
     $engineDirectory = $locations['PiuLink.Engine.exe'][-1]
-    foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
-        if ($engineDirectory -notin @($locations[$dll])) { throw "Missing engine-local runtime: $dll" }
+    if ($PublicPreview -and $engineDirectory -notin @($locations['piulink-device-access.required'])) { throw 'Missing device access marker in the engine directory' }
+    if ($RequireEngineRuntime) {
+        foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
+            if ($engineDirectory -notin @($locations[$dll])) { throw "Missing engine-local runtime: $dll" }
+        }
     }
 }
 if ($RequireCli) { $requiredFiles += @('piulink-host.exe', 'piulink-host.dll', 'piulink-host.deps.json', 'piulink-host.runtimeconfig.json') }
