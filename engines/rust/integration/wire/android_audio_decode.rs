@@ -16,7 +16,7 @@ pub struct Ops {
 }
 
 /// Interpret the normalized native-endian RTP audio packet and synchronously
-/// deliver clear Opus or a PLC placeholder through the Android callback shim.
+/// deliver clear Opus or a PLC placeholder through the native callback shim.
 #[no_mangle]
 pub unsafe extern "C" fn pl_audio_decode_input(
     last_sequence: &mut u16,

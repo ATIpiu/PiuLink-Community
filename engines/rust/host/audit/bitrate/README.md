@@ -31,3 +31,29 @@ RustAnything replayed all 46 existing C++ bitrate fixtures against the Rust cand
 The original Windows pairing displayed a HEVC 2560×1440 at 60 FPS desktop in five isolated sessions. The three automatic profiles negotiated 10,000, 8,000 and 15,000 kbps. The Host read back 7,308, 5,708 and 10,988 kbps respectively. The manual 45,000 kbps session retained a 34,988 kbps negotiated encoder target. A loopback trial repeatedly suspended the receiver for 800 ms to create presentation pressure. Rust requested 3,654 kbps from an initial 7,308 kbps, the Host acknowledged it, and the session disconnected normally. The receiver recorded two visible desktop transitions in each session. The original separate Windows computer and its LAN path remain to be retested.
 
 Qt .33 adds an RTT baseline based on the current session and requires three elevated samples with meaningful video demand before delay alone reduces the bitrate. Stale or duplicate samples cannot build up pressure, and a static desktop cannot trigger a recovery probe. Seven Rust policy tests cover these paths, including a stable 280 ms connection and an increase to 520 ms. In paired playback with controlled receiver pressure, .33 repeated the change from 7,308 to 3,654 kbps and rendered a third desktop color after the acknowledgement in the same window. The Client's named pipe published both confirmed values as `engineTargetKbps`. With the older .51 Host on the same computer, .33 rendered at the 10 Mbps startup budget and stayed connected after the readback timed out.
+
+Qt .56 adds the accepted decode-unit cadence to the emergency low-render
+check. The decoder input bytes still determine demand for RTT, ordinary
+pressure and recovery. A production Rust ABI test modeled a 45,000 kbps
+encoder confirmation, 8,000 kbps of compressed input, 60 accepted frames
+per second and 1.2 rendered frames per second. It requested 10,000 kbps.
+A high-cadence, low-byte control trace with healthy rendering and elevated
+RTT held its rate. Twenty focused policy tests and 100 portable Rust tests
+passed.
+
+In paired Windows playback with motion on the actual capture output,
+automatic mode with a 45 Mbps cap negotiated a 10 Mbps startup budget.
+The Host confirmed 6,008 kbps initially and then 6,608 kbps. The manual
+10 and 45 Mbps requests received their respective Host acknowledgements.
+Manual 45 peaked at 42.524 Mbps measured by the receiver. All three
+1440p HEVC sessions rendered at about 60 fps on the development machine
+and disconnected normally. The separate Windows computer that showed
+the original 1.2 fps still needs to run this candidate.
+
+Qt .57 applies the existing preference to the managed-overlay startup
+budget. Balanced starts at 8 Mbps, stable at 6 Mbps and quality at
+14 Mbps, with the configured ceiling still in effect. LAN and unknown
+routes retain their existing budgets. The deployed receiver applied
+all three budgets in paired playback when the fixture supplied the
+managed-overlay route selection. All three rendered at around 60 fps.
+Those sessions carried actual media on loopback.

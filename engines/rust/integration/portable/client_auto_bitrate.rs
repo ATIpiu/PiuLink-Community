@@ -394,7 +394,13 @@ pub extern "C" fn pl_client_auto_bitrate_startup(
                 12_000
             }
         }
-        (0 | 2, _) => 8_000,
+        // Keep unknown/public routes at the conservative balanced budget.
+        // Managed overlays expose the same remote preference budgets as the
+        // Android client: stable trims 25%, while quality opts into 14 Mbps.
+        (2, 0) => 8_000,
+        (2, 1) => 6_000,
+        (2, 2) => 14_000,
+        (0, _) => 8_000,
         _ => 8_000,
     };
     base.min(cap_kbps).clamp(MIN_KBPS, MAX_KBPS)
@@ -484,6 +490,13 @@ mod tests {
             pl_client_auto_bitrate_startup(2560, 1440, 60, 0, 2, 45000),
             8000
         );
+        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 0, 45000), 8000);
+        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 1, 45000), 6000);
+        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 2, 45000), 14000);
+        // Remote preference remains independent of resolution, but both the
+        // configured ceiling and protocol minimum still bound the result.
+        assert_eq!(pl_client_auto_bitrate_startup(1280, 720, 30, 2, 2, 9000), 9000);
+        assert_eq!(pl_client_auto_bitrate_startup(1280, 720, 30, 2, 1, 5000), 5000);
         assert_eq!(
             pl_client_auto_bitrate_startup(2560, 1440, 60, 1, 2, 12000),
             12000

@@ -347,6 +347,18 @@ def windows_rtsp(text):
     return rtsp_handshake(text)
 
 
+def windows_audio_decode(text):
+    for line in (
+        "static PPLT_CRYPTO_CONTEXT audioDecryptionCtx;",
+        "    audioDecryptionCtx = PltCreateCryptoContext();",
+        "    PltDestroyCryptoContext(audioDecryptionCtx);",
+    ):
+        text = once(text, line + "\n", "")
+    start = text.index("static void decodeInputData(")
+    end = text.index("static void AudioReceiveThreadProc(", start)
+    return text[:start] + '#include "piulink_audio_decode.inc"\n\n' + text[end:]
+
+
 def integrate(src, platform):
     here = Path(__file__).resolve().parent
     replacements = {"RtpVideoQueue.h": frame_header, "RtpVideoQueue.c": video, "RtpAudioQueue.c": audio, "ByteBuffer.c": lambda _: '#include "ByteBuffer.h"\n'}
@@ -362,7 +374,6 @@ def integrate(src, platform):
         from block import block_header, block_queue
         from control_poll import control_poll
         from input_adapter import client_inputs, client_keyboard
-        from media_crypto_adapter import client_audio
         from pointer_adapter import client as client_pointer
         from video_reassembly import adapt as video_reassembly
 
@@ -388,12 +399,14 @@ def integrate(src, platform):
                 hdr_feedback(async_callbacks(control_poll(control_cipher(control_interrupt(control_video_loss(text))))))
             )
         )
-        replacements["AudioStream.c"] = lambda text: '#include "piulink_fec.h"\n' + audio_sync(client_audio(text))
+        replacements["AudioStream.c"] = lambda text: audio_sync(windows_audio_decode(text))
         replacements["Limelight-internal.h"] = lambda text: once(
             text, "extern volatile bool ConnectionInterrupted;",
             '#include "piulink_client_termination.h"\n#define ConnectionInterrupted (pl_client_termination_interrupted())',
         )
         shutil.copy2(here / "client_connection.inc", src / "piulink_connection.inc")
+        shutil.copy2(here / "client_audio_decode.inc", src / "piulink_audio_decode.inc")
+        shutil.copy2(wire / "android_audio_decode.h", src / "piulink_audio_decode.h")
         shutil.copy2(here / "piulink_client_audio_sync.h", src)
         shutil.copy2(here / "piulink_video_receive.h", src)
         shutil.copy2(here / "piulink_client_video_loss.h", src)

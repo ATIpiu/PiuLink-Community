@@ -37,6 +37,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_android_video_final_gate
         QMAKE_LFLAGS += /EXPORT:pl_android_video_reassembly_disposition
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_begin /EXPORT:pl_client_audio_sdl_submit
+        QMAKE_LFLAGS += /EXPORT:pl_audio_decode_input
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_sync_new /EXPORT:pl_client_audio_sync_first_packet
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_sync_timeout /EXPORT:pl_client_audio_sync_should_drop
         QMAKE_LFLAGS += /EXPORT:pl_client_audio_sync_pending_packets /EXPORT:pl_client_audio_sync_free

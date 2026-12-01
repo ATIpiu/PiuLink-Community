@@ -32,6 +32,12 @@ mod client_frame_feedback;
 mod enet;
 #[cfg(any(target_os = "windows", test))]
 mod client_audio;
+#[cfg(target_os = "windows")]
+#[path = "../wire/android_audio_decode.rs"]
+mod audio_decode;
+#[cfg(target_os = "windows")]
+#[path = "../wire/audio_sender.rs"]
+mod audio_sender;
 #[cfg(any(target_os = "windows", test))]
 mod client_audio_sync;
 #[cfg(any(target_os = "windows", test))]
