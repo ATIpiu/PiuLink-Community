@@ -107,7 +107,7 @@ fn endpoint_poll_timeout(
     (!remaining.is_zero()).then_some(remaining)
 }
 
-fn packet_duration_samples(ms: u32) -> Result<usize> {
+pub(super) fn packet_duration_samples(ms: u32) -> Result<usize> {
     ensure!(matches!(ms, 5 | 10 | 20 | 40 | 60), "unsupported audio packet duration");
     Ok(ms as usize * 48)
 }

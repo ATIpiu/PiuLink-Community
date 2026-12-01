@@ -180,10 +180,10 @@ impl Mode {
             fec_percentage,
             reference_limit: offer.refs.try_into()?,
         };
+        crate::audio::packet_duration_samples(m.audio_ms)?;
         ensure!(
             (64..=3840).contains(&m.width)
                 && (64..=2160).contains(&m.height)
-                && matches!(m.audio_ms, 5 | 10)
                 && (100..=500_000).contains(&m.bitrate_kbps)
                 && m.csc <= if m.main10 { 5 } else { 3 }
                 && m.width % 2 == 0

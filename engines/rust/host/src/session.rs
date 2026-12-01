@@ -1757,8 +1757,13 @@ mod tests {
                 let forbidden = request(8, "ANNOUNCE", "/", &insufficient_encryption, "403");
                 assert!(forbidden.starts_with("RTSP/1.0 403 Forbidden\r\n"));
                 request(9, "PLAY", "/", "", "455");
-                request(10, "ANNOUNCE", "/", sdp, "200");
-                let play = request(11, "PLAY", "/", "", "200");
+                let duration = |ms: u32| sdp.replace("packetDuration:5", &format!("packetDuration:{ms}"));
+                request(10, "ANNOUNCE", "/", &duration(20), "200");
+                request(11, "ANNOUNCE", "/", &duration(30), "461");
+                request(12, "PLAY", "/", "", "455");
+                request(13, "ANNOUNCE", "/", &duration(40), "200");
+                request(14, "ANNOUNCE", "/", &duration(60), "200");
+                let play = request(15, "PLAY", "/", "", "200");
                 assert!(play.starts_with("RTSP/1.0 200 OK\r\n"));
             });
             stop.request();
