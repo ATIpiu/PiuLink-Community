@@ -17,6 +17,7 @@ for name in ("libdisplaydevice", "rustc", "rust-anything", "output"):
 parser.add_argument("--msvc", type=Path, default=Path(r"C:\BuildTools\VC\Tools\MSVC\14.44.35207"))
 parser.add_argument("--sdk", type=Path, default=Path(r"C:\Program Files (x86)\Windows Kits\10"))
 parser.add_argument("--sdk-version", default="10.0.26100.0")
+parser.add_argument("--paths", action="store_true", help="compare CCD path selection and virtual mode packets")
 args = parser.parse_args()
 args.output.mkdir(exist_ok=True, parents=True)
 work = Path(tempfile.mkdtemp(prefix="topology-", dir=args.output))
@@ -48,46 +49,115 @@ def block(source, signature):
     return source[start:end]
 
 
-win = original("src/windows/settings_utils.cpp")
-functions = (
-    "std::set<std::string> tryGetOtherDevicesInTheSameGroup",
-    "std::vector<std::string> joinConfigurableDevices",
-    "std::set<std::string> flattenTopology",
-    "ActiveTopology computeNewTopology(",
-    "std::tuple<ActiveTopology, std::string, std::set<std::string>> computeNewTopologyAndMetadata(",
-)
-(work / "topology-functions.inc").write_text("\n\n".join(block(win, signature) for signature in functions), encoding="utf-8")
-types = original("src/common/include/display_device/types.h")
-(work / "device-preparation.inc").write_text(block(types, "enum class DevicePreparation") + ";\n", encoding="utf-8")
-for name in ("reference.cpp", "candidate.rs"):
-    shutil.copy2(SOURCE / name, work / name)
-shutil.copy2(SOURCE.parent.parent / "src/display_preparation.rs", work / "display_preparation.rs")
+def write_blocks(name, source, signatures):
+    (work / name).write_text("\n\n".join(block(source, signature) for signature in signatures), encoding="utf-8")
+
+
+def topology_cases():
+    win = original("src/windows/settings_utils.cpp")
+    write_blocks("topology-functions.inc", win, (
+        "std::set<std::string> tryGetOtherDevicesInTheSameGroup",
+        "std::vector<std::string> joinConfigurableDevices",
+        "std::set<std::string> flattenTopology",
+        "ActiveTopology computeNewTopology(",
+        "std::tuple<ActiveTopology, std::string, std::set<std::string>> computeNewTopologyAndMetadata(",
+    ))
+    types = original("src/common/include/display_device/types.h")
+    (work / "device-preparation.inc").write_text(block(types, "enum class DevicePreparation") + ";\n", encoding="utf-8")
+    for label, primary, topology, explicit in (
+        ("single", "A", "A", ("A", "B")),
+        ("extended", "B", "A/B/C", ("A", "B", "D")),
+        ("primary-mirror", "B,A", "B,A/C", ("A", "B", "C", "D")),
+        ("secondary-mirror", "A", "C,B/A/D", ("B", "C", "D", "E")),
+        ("two-mirrors", "C,A", "C,A/D,B", ("A", "B", "C", "D", "E")),
+    ):
+        for mode in ("verify", "active", "primary", "only"):
+            for target in ("", *explicit):
+                yield {"name": f"{label}-{mode}-{target or 'default'}", "args": [mode, target, primary, topology]}
+
+
+def path_cases():
+    win = original("src/windows/win_api_utils.cpp")
+    write_blocks("path-adapter.inc", win, (
+        "bool operator!=(const LUID", "std::string toString(const LUID",
+    ))
+    write_blocks("path-selection.inc", win, (
+        "bool isAvailable(", "bool isActive(", "void setActive(",
+        "void setSourceIndex(", "void setTargetIndex(", "void setDesktopIndex(", "void setCloneGroupId(",
+        "std::optional<ValidatedDeviceInfo> getDeviceInfoForValidPath(",
+        "PathSourceIndexDataMap collectSourceDataForMatchingPaths(",
+        "std::vector<DISPLAYCONFIG_PATH_INFO> makePathsForNewTopology(",
+    ))
+    first = "A,pa,0,1,8,1,1"
+    alternate = "A,pa,0,1,1,0,1"
+    shared = "B,pb,0,1,8,0,1"
+    extended = "B,pb,0,1,1,0,1"
+    other_adapter = "C,pc,0,2,8,0,1"
+    def scenario(name, groups, rows):
+        return {"name": name, "args": [groups, ";".join(rows)]}
+    for label, paths in (
+        ("complete", (first, alternate, extended, shared, other_adapter)),
+        ("answer-by-priority", (first, alternate, shared, extended, other_adapter)),
+        ("insufficient-source", (first, shared, other_adapter)),
+        ("mirror-missing-shared-source", (first, extended, other_adapter)),
+        ("inactive-preferred", (alternate, shared, extended, other_adapter)),
+        ("skip-stale-path", ("X,px,0,1,8,1,0", first, ",ignored,0,1,1,0,1", alternate, shared, extended, other_adapter)),
+    ):
+        for groups in ("A", "B", "A,B", "B,A", "A/B", "B/A", "A,C/B", "B/C,A"):
+            yield scenario(f"{label}-{groups}", groups, paths)
+    for name, groups, paths in (
+        ("empty-topology", "", (first,)),
+        ("no-paths", "A", ()),
+        ("missing-device", "X", (first,)),
+        ("same-monitor-different-id", "A", (first, "X,pa,0,1,2,0,1")),
+        ("same-id-different-monitor", "A", (first, "A,pz,0,1,2,0,1")),
+        ("different-adapter-one-monitor", "A", (first, "A,pa,0,2,2,0,1")),
+        ("duplicate-source", "A", (first, "A,pa,0,1,8,0,1")),
+        ("active-path-out-of-order", "A", (alternate, first)),
+        ("second-active-path", "A", (first, "A,pa,0,1,2,1,1")),
+        ("empty-interface", "A", ("A,,0,1,8,0,1",)),
+    ):
+        yield scenario(name, groups, paths)
+
+
+if args.paths:
+    cases = list(path_cases())
+    reference, candidate, module = "paths_reference.cpp", "paths_candidate.rs", "display_path_selection.rs"
+    name = "display-topology-paths"
+else:
+    cases = list(topology_cases())
+    reference, candidate, module = "reference.cpp", "candidate.rs", "display_preparation.rs"
+    name = "display-topology"
+for filename in (reference, candidate):
+    shutil.copy2(SOURCE / filename, work / filename)
+shutil.copy2(SOURCE.parent.parent / "src" / module, work / module)
 includes = (msvc / "include", *(sdk_include / item for item in ("ucrt", "shared", "um")))
 run(bin_dir / "cl.exe", "/nologo", "/EHsc", "/std:c++20", "/MT", "/O2",
-    *(f"/I{include}" for include in includes), "reference.cpp", "/Fe:original.exe")
+    *(f"/I{include}" for include in includes), reference, "/Fe:original.exe")
 run(args.rustc.resolve(), "--edition=2024", "-C", f"linker={bin_dir / 'link.exe'}",
-    "-O", "candidate.rs", "-o", "candidate.exe")
+    "-O", candidate, "-o", "candidate.exe")
 
-cases = []
-for label, primary, topology, explicit in (
-    ("single", "A", "A", ("A", "B")),
-    ("extended", "B", "A/B/C", ("A", "B", "D")),
-    ("primary-mirror", "B,A", "B,A/C", ("A", "B", "C", "D")),
-    ("secondary-mirror", "A", "C,B/A/D", ("B", "C", "D", "E")),
-    ("two-mirrors", "C,A", "C,A/D,B", ("A", "B", "C", "D", "E")),
-):
-    for mode in ("verify", "active", "primary", "only"):
-        for target in ("", *explicit):
-            cases.append({"name": f"{label}-{mode}-{target or 'default'}", "args": [mode, target, primary, topology]})
 with (work / "inputs.jsonl").open("w", encoding="utf-8") as output:
     for case in cases:
         output.write(json.dumps(case) + "\n")
 
 tool = args.rust_anything.resolve()
-run(tool, "app", "record", ".", "--no-traps", "--timeout", "5", "--name", "display-topology",
+run(tool, "app", "record", ".", "--no-traps", "--timeout", "5", "--name", name,
     "--inputs", "inputs.jsonl", "--", "./original.exe")
 with (work / "replay.json").open("w", encoding="utf-8") as output:
     run(tool, "app", "replay", ".", "--build", "./candidate.exe", "--json", stdout=output)
 result = json.loads((work / "replay.json").read_text(encoding="utf-8"))
 assert result["passed"] == result["total"] == len(cases) and not result["skipped"], result
+if args.paths:
+    collision = ("A/B", "A,pa,1,23,8,1,1;B,pb,12,3,8,1,1")
+    original_result = run(work / "original.exe", *collision, capture_output=True).stdout.strip()
+    candidate_result = run(work / "candidate.exe", *collision, capture_output=True).stdout.strip()
+    assert original_result == "rejected"
+    assert candidate_result == (
+        "selected 0:4294901760:4294967295:1 1:4294901761:4294967295:1"
+    )
+    (work / "adapter-collision.json").write_text(
+        json.dumps({"original": original_result, "rust": candidate_result}, indent=2) + "\n",
+        encoding="utf-8",
+    )
 print(f"Passed {len(cases)} topology replays in {work}")

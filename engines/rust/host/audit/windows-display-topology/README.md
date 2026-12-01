@@ -39,9 +39,30 @@ recovery journal decoding and a conflicting readback. Physical multi-output
 primary switches, activating inactive devices, exclusive topology application,
 and display-related audio migration remain open.
 
+## CCD path selection
+
+The path comparison compiles the original collection and selection functions
+from `src/windows/win_api_utils.cpp:179–395` against Windows SDK structures.
+RustAnything replayed **58 of 58** cases. The comparison checks the source
+chosen per adapter, the original path priority, the packed virtual-mode indices
+and active flag, and rejection of invalid or unavailable paths.
+
+The Rust selector keys sources by the complete adapter identifier. A separate
+test uses adapter IDs with high and low parts `(1, 23)` and `(12, 3)`. The
+original decimal strings both resolve to `123`, causing an erroneous
+source conflict. Rust produces two distinct paths.
+
+The Sandbox SDK accepted the generated virtual-aware path in a validation call
+with the display database. The supplied-config validation with unspecified modes
+returned Win32 87 on that driver. This check also rejected an unknown monitor
+and verified that the visible layout was identical before and afterward. The
+Sandbox presented one active path. Stream-time topology changes and their
+restoration still need to be connected to the Host.
+
 Run on Windows with MSVC, the Windows SDK, Python, MSVC-target Rust and RustAnything
 5.0.2. The output directory receives the C++ recording and `replay.json`.
 
 ~~~powershell
 python verify.py --libdisplaydevice $libdisplaydevice --rustc $rustc --rust-anything $rustAnything --output $scratch
+python verify.py --paths --libdisplaydevice $libdisplaydevice --rustc $rustc --rust-anything $rustAnything --output $scratch
 ~~~

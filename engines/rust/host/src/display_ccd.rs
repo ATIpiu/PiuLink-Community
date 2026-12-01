@@ -34,7 +34,7 @@ pub(super) fn query(
     flags: QUERY_DISPLAY_CONFIG_FLAGS,
 ) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     for _ in 0..5 {
-        // Non-virtual-aware paths use plain source and target mode indices.
+        // Callers interpret the mode unions according to the query flags.
         let (mut paths, mut modes) = (0, 0);
         sdk(unsafe { GetDisplayConfigBufferSizes(flags, &mut paths, &mut modes) } as i32)?;
         let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
