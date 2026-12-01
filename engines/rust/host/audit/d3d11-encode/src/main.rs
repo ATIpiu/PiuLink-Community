@@ -20,6 +20,7 @@ use windows::{
 };
 
 mod encoder;
+mod handover;
 
 #[repr(C)]
 struct BufferRef {
@@ -263,6 +264,17 @@ fn new_nv12_pool(
     pool_size: c_int,
     d3d11: bool,
 ) -> Result<Buffer> {
+    new_nv12_pool_with_size(device_buf, format, pool_size, d3d11, WIDTH, HEIGHT)
+}
+
+fn new_nv12_pool_with_size(
+    device_buf: &Buffer,
+    format: c_int,
+    pool_size: c_int,
+    d3d11: bool,
+    width: u32,
+    height: u32,
+) -> Result<Buffer> {
     unsafe {
         let frames = Buffer(
             NonNull::new(av_hwframe_ctx_alloc(device_buf.0.as_ptr()))
@@ -273,8 +285,8 @@ fn new_nv12_pool(
         (*context).initial_pool_size = pool_size;
         (*context).format = format;
         (*context).sw_format = av_get_pix_fmt(c"nv12".as_ptr());
-        (*context).width = WIDTH as c_int;
-        (*context).height = HEIGHT as c_int;
+        (*context).width = c_int::try_from(width)?;
+        (*context).height = c_int::try_from(height)?;
         if d3d11 {
             let d3d = (*context).hwctx.cast::<D3d11FramesContext>();
             ensure!(!d3d.is_null(), "null AVD3D11VAFramesContext");
@@ -322,33 +334,7 @@ fn write_nv12_surface(device: &ID3D11Device, frame: &Frame, luminance: u8) -> Re
                 && desc.Height % 2 == 0,
             "unexpected frame size"
         );
-        // QSV may align the physical texture beyond the coded dimensions.
-        let plane = (desc.Width * desc.Height) as usize;
-        let mut seed = vec![128u8; plane * 3 / 2];
-        seed[..plane].fill(luminance);
-        let source_data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: seed.as_ptr().cast(),
-            SysMemPitch: desc.Width,
-            SysMemSlicePitch: seed.len() as u32,
-        };
-        let mut source = None;
-        device.CreateTexture2D(
-            &D3D11_TEXTURE2D_DESC {
-                Width: desc.Width,
-                Height: desc.Height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                ..Default::default()
-            },
-            Some(&source_data),
-            Some(&mut source),
-        )?;
-        let source = source.context("missing synthetic NV12 texture")?;
+        let source = solid_nv12_texture(device, desc.Width, desc.Height, luminance)?;
         device.GetImmediateContext()?.CopySubresourceRegion(
             texture,
             array_slice,
@@ -361,6 +347,42 @@ fn write_nv12_surface(device: &ID3D11Device, frame: &Frame, luminance: u8) -> Re
         );
         Ok(array_slice)
     }
+}
+
+fn solid_nv12_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    luminance: u8,
+) -> Result<ID3D11Texture2D> {
+    let plane = (width * height) as usize;
+    let mut seed = vec![128u8; plane * 3 / 2];
+    seed[..plane].fill(luminance);
+    let source_data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: seed.as_ptr().cast(),
+        SysMemPitch: width,
+        SysMemSlicePitch: seed.len() as u32,
+    };
+    let mut texture = None;
+    unsafe {
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            },
+            Some(&source_data),
+            Some(&mut texture),
+        )?;
+    }
+    texture.context("missing synthetic NV12 texture")
 }
 
 fn readback(frame: &Frame) -> Result<u8> {
@@ -392,8 +414,7 @@ fn require_guest() -> Result<()> {
     Ok(())
 }
 
-fn surface_proof() -> Result<()> {
-    require_guest()?;
+fn default_d3d11_device() -> Result<ID3D11Device> {
     let mut device = None;
     unsafe {
         D3D11CreateDevice(
@@ -408,7 +429,12 @@ fn surface_proof() -> Result<()> {
             None,
         )?;
     }
-    let device = device.context("missing D3D11 device")?;
+    device.context("missing D3D11 device")
+}
+
+fn surface_proof() -> Result<()> {
+    require_guest()?;
+    let device = default_d3d11_device()?;
     let d3d11 = new_d3d11_device_buffer(&device)?;
     let frames = new_nv12_pool(
         &d3d11,
@@ -440,8 +466,9 @@ fn main() -> Result<ExitCode> {
         None | Some("--inventory") => inventory(),
         Some("--abi") => abi_layout(),
         Some("--surface") => surface_proof()?,
+        Some("--handover") => handover::proof()?,
         Some("--encode") => return encoder::command(args),
-        _ => bail!("expected --inventory, --abi, --surface, or --encode"),
+        _ => bail!("expected --inventory, --abi, --surface, --handover, or --encode"),
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -1,8 +1,9 @@
 use super::{
-    allocate_surface, av_get_pix_fmt, av_hwdevice_find_type_by_name, av_hwdevice_iterate_types,
+    av_get_pix_fmt, av_hwdevice_find_type_by_name, av_hwdevice_iterate_types,
     avcodec_find_encoder_by_name, avcodec_get_hw_config, new_d3d11_device_buffer, new_nv12_pool,
-    require_guest, write_nv12_surface, Buffer, BufferRef, Frame, FramePrefix, HEIGHT, WIDTH,
+    require_guest, solid_nv12_texture, Buffer, BufferRef, Frame, FramePrefix, HEIGHT, WIDTH,
 };
+use crate::handover::{FrameKind, TextureHandoff};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     ffi::{c_char, c_int, c_void, CStr},
@@ -63,7 +64,6 @@ extern "C" {
         source: *mut BufferRef,
         flags: c_int,
     ) -> c_int;
-    fn av_hwframe_map(dst: *mut FramePrefix, src: *const FramePrefix, flags: c_int) -> c_int;
     fn av_strerror(code: c_int, bytes: *mut c_char, length: usize) -> c_int;
 }
 
@@ -307,6 +307,9 @@ impl Encoder {
 struct Hardware {
     device: ID3D11Device,
     pool: Buffer,
+    source: ID3D11Texture2D,
+    handoff: TextureHandoff,
+    kind: FrameKind,
 }
 
 impl Hardware {
@@ -346,12 +349,15 @@ impl Hardware {
         }
         let device = device.context("D3D11 device on requested adapter")?;
         let native = new_d3d11_device_buffer(&device)?;
-        let pool = if backend == Backend::D3d11Qsv {
+        let (pool, kind) = if backend == Backend::D3d11Qsv {
             // Match the pinned Sunshine QSV initialization order and mapping direction.
             unsafe {
                 let multithread = device.cast::<ID3D11Multithread>()?;
                 let _ = multithread.SetMultithreadProtected(true);
-                ensure!(multithread.GetMultithreadProtected().as_bool(), "D3D11 multithread protection");
+                ensure!(
+                    multithread.GetMultithreadProtected().as_bool(),
+                    "D3D11 multithread protection"
+                );
             };
             let mut derived = null_mut();
             checked(
@@ -361,30 +367,32 @@ impl Hardware {
                 "deriving Intel QSV from the existing D3D11 device",
             )?;
             let derived = Buffer(NonNull::new(derived).context("missing QSV device context")?);
-            new_nv12_pool(&derived, format, 8, false)?
+            (new_nv12_pool(&derived, format, 8, false)?, FrameKind::Qsv)
         } else {
-            new_nv12_pool(&native, format, 8, true)?
+            (new_nv12_pool(&native, format, 8, true)?, FrameKind::D3d11)
         };
-        Ok(Ok(Self { device, pool }))
+        let source = solid_nv12_texture(&device, WIDTH, HEIGHT, 32)?;
+        let handoff = TextureHandoff::from_texture(&source, (WIDTH, HEIGHT))?;
+        Ok(Ok(Self {
+            device,
+            pool,
+            source,
+            handoff,
+            kind,
+        }))
     }
 
-    fn frame(&self, backend: Backend, y: u8) -> Result<(Frame, Option<Frame>)> {
-        let frame = allocate_surface(&self.pool)?;
-        if backend == Backend::D3d11Amf {
-            write_nv12_surface(&self.device, &frame, y)?;
-            return Ok((frame, None));
-        }
-        let view = Frame::alloc()?;
+    fn frame(&self, y: u8) -> Result<(Frame, Option<Frame>)> {
+        let fill = solid_nv12_texture(&self.device, WIDTH, HEIGHT, y)?;
         unsafe {
-            *field::<c_int>(view.0.as_ptr().cast(), abi::FRAME_FORMAT) =
-                av_get_pix_fmt(c"d3d11".as_ptr());
-            checked(
-                av_hwframe_map(view.0.as_ptr(), frame.0.as_ptr(), abi::MAP_WRITE),
-                "mapping a QSV frame back to writable D3D11",
-            )?;
+            self.device
+                .GetImmediateContext()?
+                .CopyResource(&self.source, &fill);
         }
-        write_nv12_surface(&self.device, &view, y)?;
-        Ok((frame, Some(view)))
+        let prepared = self
+            .handoff
+            .prepare(&self.pool, &self.source, 0, self.kind)?;
+        Ok((prepared.frame, prepared.mapped))
     }
 }
 
@@ -496,7 +504,7 @@ fn run(backend: Backend, adapter: Option<u32>) -> Result<Outcome> {
     let mut output = Vec::new();
     for (index, luma) in LUMA.into_iter().enumerate() {
         let (frame, _view) = match &hardware {
-            Some(state) => state.frame(backend, luma)?,
+            Some(state) => state.frame(luma)?,
             None => (software_frame(format, luma)?, None),
         };
         let pts = index as i64;

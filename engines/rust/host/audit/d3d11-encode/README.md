@@ -46,6 +46,22 @@ exit $LASTEXITCODE
 
 The surface test gives FFmpeg an additional COM reference to an existing Rust-owned D3D11 device. FFmpeg allocates two NV12 hardware AVFrames in an array texture. Rust copies a different synthetic GPU texture into each frame's subresource. Both frames remain alive during readback and must return the two distinct luma values, 32 and 208.
 
+## Same-device NV12 handover
+
+`src/handover.rs` accepts the converter's already rendered D3D11 NV12 texture and array index. It derives the immediate context from that texture's device. Input validation runs before acquiring a hardware frame. A fresh FFmpeg frame supplies the destination texture and array index. QSV uses a writable mapped D3D11 view of the QSV input frame. The helper checks the COM device identity and permits only a full, single-mip, non-multisampled copy of identical NV12 dimensions. It releases a failed allocation or mapping through the existing Rust frame owner. A successful handover retains the hardware frame and the optional mapped view through codec submission. The handover itself does not map pixels to CPU memory.
+
+Run `--handover` in the same guest and matching codec PATH as `--surface`. This mode needs libavutil's generic D3D11VA support. It does not require an AMD or Intel encoder.
+
+```powershell
+& '.\piulink-d3d11-frame-probe.exe' --handover
+```
+
+The test reuses one source texture. It uses `av_frame_ref` to hold the first destination as a downstream consumer would while it overwrites the source and copies the second image. A third frame fails until the downstream reference is released. Then the slot can be reused. Other checks cover a different COM device, wrong source geometry, bad array index and a deliberately padded destination. After releasing the Rust pool and device owners, live AVFrames must still read back as luma 208 and 112.
+
+Expected exit 0 and output `status=passed handover=nv12 retained_luma=32,208 recycled_luma=112 pool_capacity=2 source_rejections=3 destination_rejections=1`. The offline unit test checks NV12 shape and index validation. Software control and decode passed after this change with both SDKs. The actual AMD and Intel encoder paths remain separate from this frame-pool test.
+
+Windows Sandbox with suite 0.2.185.72 returned exit 0 and the exact expected output for both the installed .102 DLLs and the isolated vendor .101 DLLs. The fixture recorded retained luma 32 and 208, recycled luma 112, capacity two, three source rejections and one destination rejection in both runs. The two probe SHA-256 values were `B10431E42A066B2A7C5DC4515E5A225DEFF74C2B8736278C9D1A4E7413B8C7A2` and `E6EAF1D49448F5273E5D52D013254AB9BCA63302586DAE0A314F75266DE26FA1` respectively.
+
 For the alternate SDK, keep the separately staged vendor codec closure in the audit path and run its matching probe. Set the guest PATH to those DLLs for the invocation. Run one explicit requested adapter per backend.
 
 ```powershell
@@ -59,6 +75,6 @@ A missing encoder, missing device type, missing advertised hardware-frame format
 
 ## Host integration point
 
-The current `native_stream.rs` already opens WGC or Desktop Duplication on the selected DXGI adapter, optionally reads shared D3D11 textures under a keyed mutex, and renders into a private NVENC texture. The first new worker can reuse the capture input and GPU conversion boundary. Keep the converter's existing single-texture output and copy to each libavcodec-owned texture subresource on the GPU. A shared capture slot only remains locked until GPU conversion, leaving codec submission and driver-owned AVFrames outside that lock.
+The current `native_stream.rs` already opens WGC or Desktop Duplication on the selected DXGI adapter, optionally reads shared D3D11 textures under a keyed mutex, and renders into a private NVENC texture. The new worker can reuse the capture input and GPU conversion boundary. Give the handover the converter's private NV12 texture after the render call has returned. A shared capture slot only remains locked until GPU conversion, leaving hardware-frame allocation, copy and codec submission outside that lock. Queue the producer, copy and next reuse on the same immediate context. The first slice accepts identical NV12 dimensions. If a driver pads its encoder texture, report the mismatch and use the existing fallback until a padded conversion path is verified.
 
 After the scratch worker is validated, add its explicit hardware-backed source near the existing native branch in `media.rs::Capture::spawn`. Keep the NVENC command line and current CPU-backed FFmpeg routes intact. Use the existing `PLFRAME` metadata and packet channel, preserve first-frame deadlines, and fall back if the hardware branch cannot initialize or emit usable output. Require AMD for capture-bound AMF and Intel for capture-bound QSV. This vendor match belongs at the new same-device hardware entry, leaving CPU-backed cross-adapter fallback available. Direct RefPicInvalidation and dynamic bitrate equivalence are separate work after this H.264 frame proof.
