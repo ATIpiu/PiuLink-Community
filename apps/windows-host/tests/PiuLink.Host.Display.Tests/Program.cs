@@ -295,6 +295,13 @@ if (primaryKey != null) {
         Require(GetVirtualDesktopMode(output.Key) == null, "Non-virtual or inactive output offered a live resize");
         Reject(() => ResizeVirtualDesktop(output.Key, output.Key, 1280, 720));
     }
+    Reject(() => ResizeCaptureDesktop(primaryKey, "stale-key", 1280, 720, virtualOnly: false));
+    var captureMode = GetCaptureDesktopMode(primaryKey);
+    if (captureMode != null) {
+        Require(captureMode.Key == primaryKey && captureMode.Modes.Contains(captureMode.Current),
+            "Captured desktop must report its real Windows mode");
+        Console.WriteLine($"PASS physical capture {captureMode.Current} offers {string.Join(", ", captureMode.Modes.Select(m => $"{m.Width}x{m.Height}"))}");
+    }
     Reject(() => ResizeVirtualDesktop(primaryKey, "stale-key", 1280, 720));
     Require(sessionOutputs.Count(o => o.Capture && o.Active) == 1, "Native capture must resolve uniquely.");
     foreach (var secondaryOutput in sessionOutputs.Where(o => !o.Capture && o.Active)) {

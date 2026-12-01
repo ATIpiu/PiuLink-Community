@@ -48,7 +48,8 @@ public sealed class DisplayCompanionServer : IDisposable
     internal sealed record SessionDisplayCommand(string SessionId, string Action, string? Key, int? ExpectedCount,
         int? Width = null, int? Height = null, int? Fps = null);
     internal sealed record SessionDisplayState(DisplayTopologyService.SessionOutput[] Outputs, int? VirtualCount,
-        string CreateStatus, DisplayTopologyService.VirtualDesktopMode? VirtualDesktop = null, SunshineApiClient.VideoSize? EncodedVideo = null);
+        string CreateStatus, DisplayTopologyService.VirtualDesktopMode? VirtualDesktop = null, SunshineApiClient.VideoSize? EncodedVideo = null,
+        DisplayTopologyService.VirtualDesktopMode? CaptureDesktop = null);
     internal Func<string, SessionDisplayCommand, CancellationToken, Task<SessionDisplayState>>? SessionDisplays { get; set; }
     internal Func<string, string, uint?, string?, CancellationToken, Task<PiuLink.Desktop.DesktopClipboard.Snapshot?>>? SessionClipboard { get; set; }
     public Func<string, string, string, CancellationToken, Task<bool>>? UpdateLease { get; set; }
@@ -540,14 +541,14 @@ public sealed class DisplayCompanionServer : IDisposable
             var cmd = root.Deserialize<SessionDisplayCommand>(new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
             if (cmd == null || !Guid.TryParseExact(cmd.SessionId, "D", out _) ||
                 (cmd.Action != "stream-mode" && cmd.Fps != null) ||
-                (cmd.Action is not ("stream-mode" or "resize" or "resize-stream") && (cmd.Width != null || cmd.Height != null)) ||
+                (cmd.Action is not ("stream-mode" or "resize" or "resize-stream" or "resize-display-stream") && (cmd.Width != null || cmd.Height != null)) ||
                 cmd.Action switch {
                     "list" => cmd.Key != null || cmd.ExpectedCount != null,
                     "capture" => !Guid.TryParse(cmd.Key, out _) || cmd.ExpectedCount != null,
                     "stream-mode" => cmd.Key?.Length != 64 || !cmd.Key.All(Uri.IsHexDigit) || cmd.ExpectedCount != null ||
                         cmd.Fps is null or < 15 or > 240 || cmd.Width is null or < 320 or > 8192 || cmd.Height is null or < 240 or > 8192 ||
                         cmd.Width % 2 != 0 || cmd.Height % 2 != 0,
-                    "resize" or "resize-stream" => cmd.Key?.Length != 64 || !cmd.Key.All(Uri.IsHexDigit) || cmd.ExpectedCount != null ||
+                    "resize" or "resize-stream" or "resize-display-stream" => cmd.Key?.Length != 64 || !cmd.Key.All(Uri.IsHexDigit) || cmd.ExpectedCount != null ||
                         cmd.Width is null or <= 0 || cmd.Height is null or <= 0,
                     "enable" or "disable" => cmd.Key?.Length != 64 || !cmd.Key.All(Uri.IsHexDigit) || cmd.ExpectedCount != null,
                     "create" => cmd.Key != null || cmd.ExpectedCount is null or < 0 or >= 16,
