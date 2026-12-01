@@ -10,6 +10,10 @@ const REINIT: i32 = 1;
 pub(crate) const TIMEOUT: i32 = 2;
 const ERROR: i32 = 4;
 
+pub(crate) fn buffer_capacity(device_frames: usize, packet_frames: usize, channels: usize) -> usize {
+    device_frames.max(packet_frames) * 2 * channels
+}
+
 #[repr(C)]
 pub struct Capture<'a> {
     client: *mut c_void,
@@ -38,7 +42,7 @@ pub(crate) unsafe fn drain(
     channels: u32,
     buffer: &mut [f32],
     used: &mut usize,
-    report: extern "C" fn(u32),
+    mut report: impl FnMut(u32),
 ) -> i32 {
     loop {
         match client.GetNextPacketSize() {
@@ -100,8 +104,8 @@ pub(crate) fn read_frame(
     used: &mut usize,
     frame: &mut [f32],
     continuous: bool,
+    report: impl FnMut(u32),
 ) -> i32 {
-    extern "C" fn report(_event: u32) {}
     if !(1..=8).contains(&channels) || *used > buffer.len() || frame.len() > buffer.len() {
         return ERROR;
     }
@@ -156,7 +160,7 @@ pub unsafe extern "C" fn pl_wasapi_sample(
                     cap.channels,
                     slice::from_raw_parts_mut(cap.buffer, cap.capacity),
                     cap.used,
-                    cap.report,
+                    |event| (cap.report)(event),
                 );
                 if code != OK {
                     return code;

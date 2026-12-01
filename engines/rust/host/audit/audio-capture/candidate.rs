@@ -2,6 +2,11 @@ mod wasapi;
 use std::{ffi::c_void, slice};
 use windows::{core::Interface, Win32::Media::Audio::IAudioCaptureClient};
 
+#[no_mangle]
+pub extern "C" fn audit_capacity(device: usize, packet: usize, channels: usize) -> usize {
+    wasapi::buffer_capacity(device, packet, channels)
+}
+
 #[repr(C)]
 pub struct Fixture {
     client: *mut c_void,
@@ -27,5 +32,6 @@ pub unsafe extern "C" fn audit_frame(f: &mut Fixture, output: *mut f32, length: 
         &mut *f.used,
         slice::from_raw_parts_mut(output, length),
         f.continuous,
+        |event| (f.report)(event),
     )
 }

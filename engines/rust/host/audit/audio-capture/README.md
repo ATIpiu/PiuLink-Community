@@ -55,3 +55,31 @@ The Release Host and original paired Windows receiver .43 played HEVC 720p60 at
 tone began, matched both stereo markers and exited with the original output
 roles and endpoint format restored. This run used an isolated Windows profile
 and loopback transport.
+
+## Buffered packets and overflow
+
+The native Host reserves twice the larger of the WASAPI device buffer and the
+negotiated Opus frame, in interleaved samples. For a 960-frame stereo device
+buffer and a 240-frame Opus packet, this provides 3,840 sample slots. The prior
+native Host reserved 2,880. When a burst exceeds capacity, the reader retains
+the prefix that fits and releases the entire WASAPI packet. The Host counts
+discontinuity and overflow notifications separately and reports totals when
+that capture endpoint closes, keeping console I/O off the packet-reading path.
+
+Pass `--source SUNSHINE_GIT_CHECKOUT` to the command above for both comparisons.
+The pinned C++ code at `14ffa6fdaa53f7b51512be2b3d24f3939695403c` matched Rust
+for 60 buffer capacities and 108 complete-packet cases. Those cases compared
+delivered PCM, retained PCM, discontinuity and overflow counts, and the frame
+count released to the driver. An independent comparison with the installed
+PiuLink engine DLL passed 270 cases including sparse reads, device invalidation
+and packet errors. These fixtures use synthetic device packets and Windows
+events. They do not measure the frequency of overruns on a physical endpoint.
+
+In a Windows Sandbox session the Release Host captured its default stereo
+endpoint at 48 kHz and sent encrypted 5 ms Opus packets at 96 kbps. A paired
+Windows Qt receiver wrote 2,551,680 bytes of decoded float PCM. Its 419 Hz left
+marker and subsequent 529 Hz right marker each matched eight 100 ms windows.
+The Host reported one WASAPI discontinuity and zero buffer overflows when
+the client closed. The H.264 viewer reported 32.901 FPS for the 30 FPS request.
+In this run a window close removed the viewer window in 107 ms, the Host
+reported idle at 325 ms and the viewer process exited at 482 ms.

@@ -114,8 +114,11 @@ struct Capture {
     input: IAudioCaptureClient,
     pcm: Vec<f32>,
     used: usize,
+    discontinuities: u64,
+    overflows: u64,
     event: Owned<HANDLE>,
 }
+
 impl Capture {
     fn open(endpoint: IMMDevice, id: Vec<u16>, count: u8, samples: usize) -> Result<Self> {
         let event = unsafe { Owned::new(CreateEventW(None, false, false, None)?) };
@@ -169,7 +172,8 @@ impl Capture {
         .context("WASAPI loopback")?;
         unsafe { client.SetEventHandle(*event) }.context("WASAPI capture event")?;
         let input: IAudioCaptureClient = unsafe { client.GetService() }?;
-        let capacity = (unsafe { client.GetBufferSize()? } as usize + samples * 2) * channels;
+        let capacity =
+            wasapi::buffer_capacity(unsafe { client.GetBufferSize()? } as usize, samples, channels);
         let pcm = vec![0.; capacity];
         unsafe {
             client.Start()?;
@@ -184,6 +188,8 @@ impl Capture {
             input,
             pcm,
             used: 0,
+            discontinuities: 0,
+            overflows: 0,
             event,
         })
     }
@@ -196,6 +202,11 @@ impl Capture {
             &mut self.used,
             frame,
             continuous,
+            |event| match event {
+                1 => self.discontinuities += 1,
+                2 => self.overflows += 1,
+                _ => (),
+            },
         )
     }
 }
@@ -203,6 +214,12 @@ impl Drop for Capture {
     fn drop(&mut self) {
         unsafe {
             let _ = self.client.Stop();
+        }
+        if self.discontinuities != 0 || self.overflows != 0 {
+            eprintln!(
+                "Audio: WASAPI capture reported {} discontinuities and {} buffer overflows",
+                self.discontinuities, self.overflows
+            );
         }
     }
 }
@@ -221,6 +238,15 @@ pub struct Loopback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_buffer_holds_two_of_the_larger_device_or_packet_period() {
+        for channels in [2, 6, 8] {
+            assert_eq!(wasapi::buffer_capacity(960, 240, channels), 1920 * channels);
+            assert_eq!(wasapi::buffer_capacity(240, 960, channels), 1920 * channels);
+            assert_eq!(wasapi::buffer_capacity(480, 480, channels), 960 * channels);
+        }
+    }
 
     #[test]
     fn describes_wasapi_format_with_valid_depth_and_speaker_positions() {
