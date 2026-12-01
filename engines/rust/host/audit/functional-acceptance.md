@@ -340,6 +340,32 @@ Client 0.2.94。Burn 把包内 0.2.75 标为 Obsolete，跳过该 MSI，随后�
 `rollback-76-to-75.json`、`upgrade-77.json`、`restart-77.json`、`installed-77-layout.json`
 和 `paired-upgrade-77-{before,after,restart}.json`。
 
+## Windows Sandbox 套件 .78 升级及实播
+
+整合套件 .78 包含 Host 0.2.253（Rust 源码 `5265467`）、Client
+0.2.96（自身邀请识别修复 `8239786`）以及普通 Qt .60 接收器。沙盒从 .77
+原地升级成功，原 Host 证书、一个原配对和本地管理凭据保留。重启 Rust
+服务后工作进程发生更换，5322 ms 后确认原身份就绪。三次都复用了同一个
+Windows 客户端配对，在接收窗口观察到两次不同的桌面颜色。
+
+| 已安装的 H.264 720p30 客户端 | 渲染 FPS | 关窗至窗口消失 | 关窗至认证空闲 | 关窗至播放器退出 |
+| --- | ---: | ---: | ---: | ---: |
+| 升级前 .77 | 30.185 | 84 ms | 545 ms | 637 ms |
+| 升级后 .78 | 30.097 | 143 ms | 471 ms | 644 ms |
+| .78 服务重启后 | 29.910 | 105 ms | 346 ms | 539 ms |
+
+升级前有一次采样被客体 Windows 对话框遮挡；取消客体提示后原脚本通过。
+安装后的 .96 客户端在历史列表和连接入口均识别当前 Rust Host 的邀请，
+对使用相同回环转发地址、Host ID 不同的远端邀请均允许继续解析。
+安装实例没有 Sunshine 服务、进程或旧 EXE。ShareTarget 与构建机
+签名有效的文件哈希一致；客体验签状态为 UnknownError。此处测试环境是
+单活动 WTS 回退的禁网沙盒，断流起点为播放器 WM_CLOSE。
+
+本地 `work/windows-sandbox-qa/0.2.185.68/results` 保留 `upgrade-78.json`、
+`restart-78.json`、三份 `paired-upgrade-78` 回执、`installed-78-layout.json`
+及 `local-invite-78-installed.json`。套件 SHA-256 为
+`02420F7A50CC953CCA90E046885E0B46D6E3A6CE9E91538E526C96DC0DD0861F`。
+
 ## 实体平板局域网断流基线
 
 ATIPIU-5090 正式 Windows 套件 0.2.202 的 Host 0.2.192 运行改版 Sunshine。
