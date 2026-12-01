@@ -741,6 +741,37 @@ function Changelog() {
   );
 }
 
+const communityGroups = [
+  ["算法前沿讨论", "algorithm"],
+  ["AI 科技生产力工具", "productivity"],
+  ["AI 娱乐工具", "entertainment"],
+];
+
+function Community() {
+  return (
+    <section id="community" className="wrap community" aria-labelledby="community-title">
+      <div className="community-heading">
+        <div><h2 id="community-title">一起交流</h2><p>加入 ATIPIU 的 QQ 社群，聊算法、工具与创作。</p></div>
+        <a href="https://blog.atipiu.org/community/">查看博客社群页面 <Icon name="external" size={14} /></a>
+      </div>
+      <div className="community-grid">
+        {communityGroups.map(([name, slug]) => (
+          <div className="community-topic" key={slug}>
+            <h3>{name}</h3>
+            <div className="community-codes">
+              {[1, 2].map(number => {
+                const url = `https://blog.atipiu.org/assets/community/qq-${slug}-${number}.jpg`;
+                return <a href={url} key={number}><img src={url} alt={`${name} QQ 群 ${number} 二维码`} loading="lazy" /><span>QQ 群 {number} · 查看原图</span></a>;
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="community-note">用 QQ 扫码加入，同一主题的 1、2 群任选其一；手机可打开原图后保存识别。入群情况以 QQ 提示为准。</p>
+    </section>
+  );
+}
+
 export function Experience() {
   const [selected, setSelected] = useState(initial);
   const page = useRef(null);
@@ -791,10 +822,17 @@ export function Experience() {
         <Downloads selected={selected} setSystem={setSystem} />
         <ProductFilm player={player} />
         <Changelog />
+        <Community />
       </main>
       <footer className="wrap footer">
         <span>© {edition.date.slice(0, 4)} ATIPiu Labs</span>
-        <a href="https://svs.gsfc.nasa.gov/4720/">月面数据 · NASA SVS</a>
+        <nav className="footer-links" aria-label="ATIPIU 社交账号与网站信息">
+          <a href="https://blog.atipiu.org/">博客</a>
+          <a href="https://www.xiaohongshu.com/user/profile/63610722000000001f01b8ac">小红书</a>
+          <a href="https://www.douyin.com/user/MS4wLjABAAAAd4xTU3Y2zf-oWyxOcxvolhVusGsPYqmAVfRIlDwt38hJ6WEefz0eEJCE34MAHEtr">抖音</a>
+          <a href="https://space.bilibili.com/113593166">哔哩哔哩</a>
+          <a href="https://svs.gsfc.nasa.gov/4720/">月面数据 · NASA SVS</a>
+        </nav>
       </footer>
     </div>
   );
