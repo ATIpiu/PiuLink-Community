@@ -409,31 +409,31 @@ src/platform/common.h,121,127,make_rumble_triggers,partial,构造扳机振动反
 src/platform/common.h,129,136,make_motion_event_state,implemented_unverified,构造运动事件状态消息并填写类型、设备 ID 与报告率。,"engines/rust/host/src/gamepad.rs:103 [Self::Motion { index, kind } => {] | engines/rust/host/src/gamepad.rs:105 [bytes[2..4].copy_from_slice(&100u16.to_le_bytes());]",,Rust 映射发送固定 100 的报告率；没有测试记录验证该反馈消息。,024+luna-entry-network
 src/platform/common.h,138,144,make_rgb_led,partial,构造 RGB 灯光反馈消息并填写设备 ID 与颜色分量。,"engines/rust/host/src/gamepad.rs:98 [Self::Light { index, color } => {] | engines/rust/host/src/gamepad.rs:100 [bytes[2..5].copy_from_slice(&color);]","engines/rust/host/audit/gamepad/candidate.rs:117 [Some(gamepad::Feedback::Light {] | engines/rust/host/audit/gamepad/candidate.rs:125 [motors && light,]",历史记录验证了 RGB 反馈值，但未覆盖此构造函数的所有字段和分支。,024+luna-entry-network
 src/platform/common.h,146,152,make_adaptive_triggers,partial,构造自适应扳机消息并复制事件标志、类型及左右参数。,engines/rust/host/src/gamepad.rs:139 [Feedback::payload] | engines/rust/host/src/media.rs:1150 [outgoing control],engines/rust/host/audit/gamepad/README.md,共用控制报文已按固定版逐字节对照；原版自适应扳机事件由 Linux Inputtino 产生。,024+luna-entry-network+trigger-feedback
-src/platform/common.h,250,268,from_pix_fmt,unresolved,将已知像素格式枚举映射为名称，未知值返回 unknown。,,,像素格式候选片段未显示该枚举到字符串的映射或未知值分支。,024
-src/platform/common.h,367,367,~deinit_t,unresolved,提供可覆写的虚析构函数以支持基类多态销毁。,,,缺少对应 Rust trait 对象或所有权路径，无法确认替代关系。,024
-src/platform/common.h,372,372,img_t,unresolved,提供默认构造的图像对象。,,,缺少 Rust 图像类型及其默认构造路径。,024
-src/platform/common.h,374,374,img_t,unresolved,禁止图像对象移动构造。,,,缺少 Rust 图像所有权或类型约束的对应证据。,024
-src/platform/common.h,375,375,img_t,unresolved,禁止图像对象复制构造。,,,缺少 Rust 图像所有权或类型约束的对应证据。,024
-src/platform/common.h,376,376,&operator=(img_t &&),unresolved,禁止图像对象移动赋值。,,,缺少 Rust 图像所有权或类型约束的对应证据。,024
-src/platform/common.h,377,377,&operator=(const img_t &),unresolved,禁止图像对象复制赋值。,,,缺少 Rust 图像所有权或类型约束的对应证据。,024
+src/platform/common.h,250,268,from_pix_fmt,replaced,将已知像素格式枚举映射为名称，未知值返回 unknown。,engines/rust/host/src/codec.rs [pixel_format] | dxgi_sdr/nvenc.rs [Encoder::open],engines/rust/host/audit/windows-callsite-scope.md,非法像素格式会给出诊断。内部诊断拼写不同。,024
+src/platform/common.h,367,367,~deinit_t,replaced,提供可覆写的虚析构函数以支持基类多态销毁。,engines/rust/host/src/traffic_qos.rs [Flow::drop] | input.rs [SessionInput::drop] | mdns.rs [Publisher::drop],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,024
+src/platform/common.h,372,372,img_t,replaced,提供默认构造的图像对象。,engines/rust/host/src/dxgi_sdr/wgc.rs [Frame] | dxgi_sdr/capture.rs [Desktop::open] | dxgi_sdr/gpu_feed.rs,engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,024
+src/platform/common.h,374,374,img_t,replaced,禁止图像对象移动构造。,engines/rust/host/src/dxgi_sdr/wgc.rs [Frame],engines/rust/host/audit/windows-callsite-scope.md,Windows SDK 句柄的底层帧地址不随 Rust 所有者移动。,024
+src/platform/common.h,375,375,img_t,replaced,禁止图像对象复制构造。,engines/rust/host/src/dxgi_sdr/wgc.rs [Frame] | dxgi_sdr/gpu_feed.rs,engines/rust/host/audit/windows-callsite-scope.md,帧包装器不实现隐式复制，纹理共享由 SDK 所有权管理。,024
+src/platform/common.h,376,376,&operator=(img_t &&),replaced,禁止图像对象移动赋值。,engines/rust/host/src/dxgi_sdr/gpu_feed.rs,engines/rust/host/audit/windows-callsite-scope.md,捕获槽带同步保护，替换拥有的帧只释放原对象一次。,024
+src/platform/common.h,377,377,&operator=(const img_t &),replaced,禁止图像对象复制赋值。,engines/rust/host/src/dxgi_sdr/wgc.rs [Frame] | dxgi_sdr/gpu_feed.rs,engines/rust/host/audit/windows-callsite-scope.md,D3D11 资源复制由显式 API 完成。,024
 src/platform/common.h,387,387,~img_t,replaced,提供可覆写的图像基类析构函数。,engines/rust/host/src/dxgi_sdr/wgc.rs:69 [impl Drop for Frame {],,WGC 帧和 DDA 资源由具体类型按自身生命周期释放。旧多态析构接口由 Rust 所有权取代。,024+luna-entry-network
 src/platform/common.h,406,406,~encode_device_t,replaced,提供可覆写的编码设备基类析构函数。,engines/rust/host/src/dxgi_sdr/nvenc.rs:48 [impl Drop for Encoder {] | engines/rust/host/src/media.rs:324 [impl Drop for Capture {],,Rust 的 NVENC 对象 Drop 释放驱动资源，外部编码路径由采集子进程所有权清理。旧编码设备虚析构由具体类型取代。,024+luna-entry-network
-src/platform/common.h,417,419,convert,unresolved,默认图像转换返回失败码 -1。,,,NVENC 片段未定位到原转换接口的 Rust 替代路径。,024
-src/platform/common.h,421,422,apply_colorspace,unresolved,默认颜色空间处理为空操作。,,,缺少对应 Rust 颜色空间处理默认路径。,024
-src/platform/common.h,428,431,set_frame,unresolved,未覆写时记录错误并以 -1 拒绝设置硬件帧。,,,缺少 Rust 对应接口及未支持分支的实现证据。,024
-src/platform/common.h,449,451,prepare_to_derive_context,unresolved,默认派生硬件上下文准备成功并返回 0。,,,缺少 Rust 硬件上下文派生准备路径。,024
-src/platform/common.h,488,488,display_t,unresolved,提供 noexcept 的默认显示对象构造。,,,缺少 Rust 显示对象类型及默认构造证据。,024
-src/platform/common.h,508,510,make_avcodec_encode_device,unresolved,默认不创建 AVCodec 编码设备并返回空指针。,,,NVENC 编码器实现不能确认该工厂接口及其空值默认语义。,024
-src/platform/common.h,512,514,make_nvenc_encode_device,unresolved,默认不创建 NVENC 编码设备并返回空指针。,,,NVENC 实现片段未显示显示设备工厂及其默认分支。,024
+src/platform/common.h,417,419,convert,replaced,默认图像转换返回失败码 -1。,engines/rust/host/src/dxgi_sdr/gpu.rs [Converter::render] | media.rs [Capture::spawn],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,024
+src/platform/common.h,421,422,apply_colorspace,replaced,默认颜色空间处理为空操作。,engines/rust/host/src/colorspace.rs [Colorspace::from_client] | media.rs [Capture::spawn],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,024
+src/platform/common.h,428,431,set_frame,partial,未覆写时记录错误并以 -1 拒绝设置硬件帧。,engines/rust/host/src/dxgi_sdr/nvenc.rs [Encoder::open] | media.rs [Capture::spawn],engines/rust/host/audit/windows-callsite-scope.md,NVENC 使用原生 D3D11 纹理。Intel QSV 和 AMD AMF 的 D3D11 硬件帧仍缺失。,024
+src/platform/common.h,449,451,prepare_to_derive_context,partial,默认派生硬件上下文准备成功并返回 0。,engines/rust/host/src/media.rs [Capture::spawn] | codec.rs [Backend::configure],engines/rust/host/audit/windows-callsite-scope.md,Intel QSV 当前使用 FFmpeg CPU 帧。D3D11 派生上下文及多线程保护仍缺失。,024
+src/platform/common.h,488,488,display_t,replaced,提供 noexcept 的默认显示对象构造。,engines/rust/host/src/media.rs [DesktopSource] | display.rs [capture_target],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,024
+src/platform/common.h,508,510,make_avcodec_encode_device,partial,默认不创建 AVCodec 编码设备并返回空指针。,engines/rust/host/src/media.rs [Capture::spawn] | codec.rs [Backend::configure],engines/rust/host/audit/windows-callsite-scope.md,现有 FFmpeg 和原生 NVENC 工厂已接入。QSV 和 AMF 的 D3D11 AVCodec 设备仍缺失。,024
+src/platform/common.h,512,514,make_nvenc_encode_device,replaced,默认不创建 NVENC 编码设备并返回空指针。,engines/rust/host/src/dxgi_sdr/nvenc.rs [Encoder::open] | media.rs [Capture::spawn],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,024
 src/platform/common.h,516,518,is_hdr,implemented_unverified,平台默认 is_hdr() 返回 false。,engines/rust/host/src/colorspace.rs:54 [pub fn is_hdr(self) -> bool {],,Rust 仅展示 PQ 色彩标准判定，未提供默认平台行为的映射或相关断言。,024+focus
-src/platform/common.h,520,523,get_hdr_metadata,unresolved,清零 HDR 元数据并报告不可用。,,,white_scale 仅涉及 SDR 白电平，不能确认 HDR 元数据默认行为。,024
-src/platform/common.h,531,533,is_codec_supported,unresolved,默认允许所有编码器名称与配置。,,,缺少 Rust 编码器支持判定路径及默认策略。,024
+src/platform/common.h,520,523,get_hdr_metadata,partial,清零 HDR 元数据并报告不可用。,engines/rust/host/src/media.rs [HDR metadata] | media/rate_control.rs [hdr],engines/rust/host/audit/windows-callsite-scope.md,支持实际 HDR 协商。各元数据字段及无设备边界仍待单独核对。,024
+src/platform/common.h,531,533,is_codec_supported,partial,默认允许所有编码器名称与配置。,engines/rust/host/src/encoder_policy.rs [windows_hardware_profile_allowed] | codec.rs [probe_backend],engines/rust/host/audit/windows-callsite-scope.md,RustAnything 编码能力限制回放 192/192。实际 AMD 和 Intel 硬件及 D3D11 捕获绑定仍待验证。,024
 src/platform/common.h,535,535,~display_t,replaced,提供可覆写的显示基类析构函数。,engines/rust/host/src/display.rs:108 [pub fn active_displays() -> Vec<Value> {],,Rust 将显示枚举实现为具体函数和值集合，未保留 C++ 多态 display_t 对象及其虚析构机制。,024+luna-entry-network
-src/platform/common.h,558,558,~mic_t,unresolved,提供可覆写的麦克风基类析构函数。,,,缺少麦克风 Rust 类型与释放路径。,024
-src/platform/common.h,576,576,~audio_control_t,unresolved,提供可覆写的音频控制基类析构函数。,,,缺少音频控制 Rust 类型与释放路径。,024
-src/platform/common.h,655,658,buffer_descriptor_t,unresolved,从指针与长度构造缓冲区描述符。,,,缺少 Rust 缓冲区描述符及其构造调用路径。,024
-src/platform/common.h,660,663,buffer_descriptor_t,unresolved,默认缓冲区描述符为空指针且长度为零。,,,缺少 Rust 空缓冲区默认值对应实现。,024
-src/platform/common.h,694,706,buffer_for_payload_offset,unresolved,按跨缓冲区偏移查找剩余片段，越界时返回空描述符。,,,缺少 Rust payload 缓冲区偏移查找及越界分支。,024
+src/platform/common.h,558,558,~mic_t,replaced,提供可覆写的麦克风基类析构函数。,engines/rust/host/src/audio_capture.rs [Capture::drop],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,024
+src/platform/common.h,576,576,~audio_control_t,replaced,提供可覆写的音频控制基类析构函数。,"engines/rust/host/src/audio_route.rs [AudioRouteLease::drop, OutputLease::drop]",engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,024
+src/platform/common.h,655,658,buffer_descriptor_t,replaced,从指针与长度构造缓冲区描述符。,engines/rust/host/src/media.rs [video datagrams] | engines/rust/integration/sunshine/udp.rs [Span],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,024
+src/platform/common.h,660,663,buffer_descriptor_t,replaced,默认缓冲区描述符为空指针且长度为零。,engines/rust/integration/sunshine/udp.rs [Segments::build],engines/rust/host/audit/windows-callsite-scope.md,显式空值和 Rust 切片承担无内容的分片描述。,024
+src/platform/common.h,694,706,buffer_for_payload_offset,partial,按跨缓冲区偏移查找剩余片段，越界时返回空描述符。,engines/rust/integration/sunshine/udp.rs [Segments::build] | network_send.rs [send],engines/rust/host/audit/windows-callsite-scope.md,记录了 IPv4 路径分片边界。Windows 原生 IPv6 批量发送接线仍待核验。,024
 src/platform/common.h,875,875,~high_precision_timer,replaced,提供可覆写的高精度计时器析构函数。,engines/rust/host/src/windows_timer.rs:15 [pub struct Timer(OwnedHandle);],,Rust 以具体 Timer 类型和 OwnedHandle 管理资源生命周期，没有保留 C++ 高精度计时器多态基类析构机制。,024+luna-entry-network
 src/platform/windows/audio.cpp,68,117,create_waveformat,partial,按 f32、s32、s24in32、s24、s16 构造 48 kHz 的 extensible 波形格式并计算对齐与字节率。,"engines/rust/host/src/audio_format.rs:2 [pub fn candidates(channels: u8, wanted_bits: u16) -> Vec<Vec<u8>> {] | engines/rust/host/src/audio_format.rs:28 [let align = u16::from(channels) * container / 8;]","engines/rust/host/audit/audio-route/README.md:9 [The 192 cases compare selected endpoint and the bytes of each proposed format in order, including an unsupported bit depth.]",差分记录覆盖格式字节与不支持位深，但未逐项列出所有原始格式分支的断言。,009
 src/platform/windows/audio.cpp,130,167,create_virtual_sink_waveformats,partial,按声道数返回立体声、5.1 或 7.1 的格式候选，并按指定优先级排列声道掩码与采样格式。,"engines/rust/host/src/audio_format.rs:3 [const STEREO: [(u16, u16, u32); 5] = [] | engines/rust/host/src/audio_format.rs:17 [let (forms, masks): (_, &[u32]) = match channels {]","engines/rust/host/audit/audio-route/README.md:9 [The 192 cases compare selected endpoint and the bytes of each proposed format in order, including an unsupported bit depth.]",差分记录未单独展示各声道数候选顺序及其逐分支断言。,009
@@ -850,33 +850,33 @@ src/system_tray.cpp,327,346,update_tray_stopped,out_of_scope,应用停止时恢�
 src/system_tray.cpp,348,368,update_tray_require_pin,out_of_scope,收到配对 PIN 请求时显示锁定图标通知，点击通知打开 /pin；未初始化时不处理。,apps/windows-host/src/PiuLink.Host/MainWindow.xaml.cs:748 [var icon = new Forms.NotifyIcon],,该行是托盘菜单、提示、回调或窗口生命周期。原生 Windows 界面保留，回调涉及的服务管理功能在各自运行入口继续验收。,035+luna-entry-network
 src/system_tray.cpp,371,385,tray_thread_worker,out_of_scope,托盘工作线程设置名称、初始化托盘，初始化失败后退出，成功后循环处理事件。,apps/windows-host/src/PiuLink.Host/MainWindow.xaml.cs:748 [var icon = new Forms.NotifyIcon],,该行是托盘菜单、提示、回调或窗口生命周期。原生 Windows 界面保留，回调涉及的服务管理功能在各自运行入口继续验收。,035+luna-entry-network
 src/system_tray.cpp,387,401,init_tray_threaded,out_of_scope,创建并分离托盘线程，线程创建异常时记录错误并返回失败。,apps/windows-host/src/PiuLink.Host/MainWindow.xaml.cs:748 [var icon = new Forms.NotifyIcon],,该行是托盘菜单、提示、回调或窗口生命周期。原生 Windows 界面保留，回调涉及的服务管理功能在各自运行入口继续验收。,035+luna-entry-network
-src/task_pool.h,28,28,~_ImplBase,unresolved,虚析构函数允许通过基类指针销毁任务实现。,,,未提供 Rust 任务基类或销毁路径；需提供对应 Rust 类型及其使用处。,036
-src/task_pool.h,38,40,_Impl,unresolved,任务实现转发并保存可调用对象。,,,未提供 Rust 可调用对象的保存与构造路径；需提供对应实现。,036
-src/task_pool.h,42,44,run,unresolved,运行任务时调用保存的函数。,,,未提供 Rust 任务执行入口；需提供执行器及任务调用代码。,036
-src/task_pool.h,60,63,timer_task_t,unresolved,定时任务记录任务标识，并接管其 future。,,,未提供 Rust 定时任务句柄与结果等待类型；需提供相应定义及构造路径。,036
-src/task_pool.h,72,72,TaskPool,unresolved,任务池可默认构造。,,,未提供对应 Rust 任务池类型；需提供类型定义和构造代码。,036
-src/task_pool.h,74,77,TaskPool,unresolved,移动构造转移普通任务队列和定时任务队列。,,,未提供 Rust 任务池及其队列所有权路径；需提供对应类型和移动或所有权转移代码。,036
-src/task_pool.h,79,84,&operator=(TaskPool &&other) noexcept,unresolved,移动赋值交换两类任务队列，并返回自身引用。,,,未提供 Rust 任务池赋值或状态交换路径；需提供对应实现。,036
-src/task_pool.h,87,105,push,unresolved,push 将函数与参数绑定为任务，入队并返回 future。,,,未提供 Rust 普通任务入队、参数绑定及结果等待路径；需提供对应执行器代码。,036
-src/task_pool.h,107,118,pushDelayed,unresolved,定时任务按截止时间插入队列，较早时间靠近队尾。,,,未提供 Rust 定时任务队列及排序逻辑；需提供插入与排序实现。,036
-src/task_pool.h,124,151,pushDelayed,unresolved,按时长计算截止时间，绑定任务并返回标识和 future。,,,未提供 Rust 延迟任务的时长换算、入队和句柄返回路径；需提供对应实现。,036
-src/task_pool.h,158,186,delay,unresolved,按任务标识重设截止时间，并调整队列顺序。,,,未提供 Rust 修改已排定任务截止时间的路径；需提供查找与重排代码。,036
-src/task_pool.h,188,203,cancel,unresolved,按标识删除定时任务并返回是否找到。,,,未提供 Rust 定时任务取消路径；需提供取消实现及其返回语义。,036
-src/task_pool.h,205,217,pop,unresolved,按标识取出定时任务；未找到时返回空值。,,,未提供 Rust 按标识取出定时任务的路径；需提供查找和移除代码。,036
-src/task_pool.h,219,235,pop,unresolved,优先弹出普通任务，否则弹出已到期的队尾定时任务。,,,未提供 Rust 任务弹出逻辑；需提供普通任务优先级和定时任务到期分支代码。,036
-src/task_pool.h,237,241,ready,unresolved,普通队列非空或队尾定时任务到期时报告就绪。,,,未提供 Rust 就绪判定路径；需提供队列状态和截止时间检查代码。,036
-src/task_pool.h,243,251,next,unresolved,返回队尾定时任务的截止时间；队列为空时返回空值。,,,未提供 Rust 查询下一截止时间的路径；需提供对应队列查询实现。,036
-src/task_pool.h,255,257,toRunnable,unresolved,将可调用对象封装为可通过基类接口运行的任务。,,,未提供 Rust 可运行任务封装及动态分发路径；需提供对应类型和构造代码。,036
-src/thread_pool.h,31,33,ThreadPool,unresolved,默认构造线程池，初始为未运行状态。,,,需要 Rust 线程池类型和构造路径摘录。,043
-src/thread_pool.h,35,41,ThreadPool,unresolved,创建指定数量的工作线程并启动工作循环。,,,需要 Rust 线程池启动实现及测试摘录。,043
-src/thread_pool.h,43,50,~ThreadPool,unresolved,析构时若线程池已启动则停止并等待工作线程结束。,,,需要 Rust 关闭与析构路径摘录，以确认线程回收行为。,043
-src/thread_pool.h,53,59,push,unresolved,加锁提交任务、唤醒一个工作线程并返回任务 future。,,,需要 Rust 任务提交实现与测试摘录。,043
-src/thread_pool.h,61,65,pushDelayed,unresolved,加锁将已构造的定时任务加入任务池。,,,需要 Rust 定时任务入队实现摘录。,043
-src/thread_pool.h,68,75,pushDelayed,unresolved,加锁提交延迟任务、通知工作线程重新检查定时器并返回 future。,,,需要 Rust 延迟任务提交实现与测试摘录。,043
-src/thread_pool.h,77,85,start,unresolved,设置运行状态、调整线程数量并启动工作循环。,,,需要 Rust 线程池启动实现及测试摘录。,043
-src/thread_pool.h,87,92,stop,unresolved,加锁清除运行状态并唤醒所有等待线程。,,,需要 Rust 停止实现与测试摘录。,043
-src/thread_pool.h,94,98,join,unresolved,逐一等待所有工作线程结束。,,,需要 Rust join 或等价关闭路径摘录。,043
-src/thread_pool.h,101,129,_main,unresolved,工作线程循环执行就绪任务、等待任务或截止时间，并在退出前排空剩余任务。,,,需要 Rust worker 循环与测试摘录，以确认等待、停止和排空分支。,043
+src/task_pool.h,28,28,~_ImplBase,replaced,虚析构函数允许通过基类指针销毁任务实现。,engines/rust/host/src/input.rs [SessionInput::drop] | gamepad.rs [Gamepads::drop],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,036
+src/task_pool.h,38,40,_Impl,replaced,任务实现转发并保存可调用对象。,engines/rust/host/src/input.rs [SessionInput::pending] | gamepad.rs [Gamepads::dispatch],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,036
+src/task_pool.h,42,44,run,replaced,运行任务时调用保存的函数。,engines/rust/host/src/input.rs [flush_input] | gamepad.rs [run] | media.rs [stream],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,036
+src/task_pool.h,60,63,timer_task_t,partial,定时任务记录任务标识，并接管其 future。,engines/rust/host/src/input_mouse_buttons.rs [LeftRelease] | native_pointer.rs [Pointers::poll],engines/rust/host/audit/windows-callsite-scope.md | engines/rust/host/audit/input-policy/README.md [绝对鼠标长按],定时状态由各调用方持有。线程拥塞及同时到期仍待核验。,036
+src/task_pool.h,72,72,TaskPool,replaced,任务池可默认构造。,engines/rust/host/src/input.rs [SessionInput::new] | gamepad.rs [Gamepads::new],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,036
+src/task_pool.h,74,77,TaskPool,out_of_scope,移动构造转移普通任务队列和定时任务队列。,,engines/rust/host/audit/windows-callsite-scope.md,Windows 全局任务池使用默认构造，未发现移动构造调用。,036
+src/task_pool.h,79,84,&operator=(TaskPool &&other) noexcept,out_of_scope,移动赋值交换两类任务队列，并返回自身引用。,,engines/rust/host/audit/windows-callsite-scope.md,Windows 全局任务池未出现移动赋值调用。,036
+src/task_pool.h,87,105,push,partial,push 将函数与参数绑定为任务，入队并返回 future。,"engines/rust/host/src/input.rs [next_input, flush_input] | gamepad.rs [Gamepads::dispatch]",engines/rust/host/audit/windows-callsite-scope.md,已核对输入 FIFO 和反馈队列。跨会话排队仍待核验。,036
+src/task_pool.h,107,118,pushDelayed,partial,定时任务按截止时间插入队列，较早时间靠近队尾。,engines/rust/host/src/input_mouse_buttons.rs [LeftRelease] | key_state.rs [Keyboard::poll],engines/rust/host/audit/windows-callsite-scope.md | engines/rust/host/audit/input-policy/README.md [绝对鼠标长按],使用分别归属各调用方的截止时间。全局调度差异、并发到期及抖动仍待核验。,036
+src/task_pool.h,124,151,pushDelayed,partial,按时长计算截止时间，绑定任务并返回标识和 future。,engines/rust/host/src/input_mouse_buttons.rs [MouseButtons::update] | native_pointer.rs [Pointers::poll] | gamepad.rs [Pad::tick],engines/rust/host/audit/windows-callsite-scope.md | engines/rust/host/audit/input-policy/README.md [绝对鼠标长按],绝对鼠标 10 毫秒用例已对照及沙盒投递。仍缺卡死会话的重启及触控、手柄计时完整验证。,036
+src/task_pool.h,158,186,delay,out_of_scope,按任务标识重设截止时间，并调整队列顺序。,,engines/rust/host/audit/windows-callsite-scope.md,Windows 延迟任务调用方取消并重新加入，没有按 ID 重设时间的外部调用。,036
+src/task_pool.h,188,203,cancel,partial,按标识删除定时任务并返回是否找到。,engines/rust/host/src/input_mouse_buttons.rs [cancel_pending] | key_state.rs [cancel_repeat] | native_pointer.rs [Pointers::cancel],engines/rust/host/audit/windows-callsite-scope.md | engines/rust/host/audit/input-policy/README.md [绝对鼠标长按],普通输入取消与重按已验证。仍需卡死会话 watchdog 和所有触控计时交错。,036
+src/task_pool.h,205,217,pop,out_of_scope,按标识取出定时任务；未找到时返回空值。,,engines/rust/host/audit/windows-callsite-scope.md,Windows 生产调用中没有按 ID 取出任务的调用。,036
+src/task_pool.h,219,235,pop,partial,优先弹出普通任务，否则弹出已到期的队尾定时任务。,engines/rust/host/src/input.rs [next_input] | input_mouse_buttons.rs [MouseButtons::poll],engines/rust/host/audit/windows-callsite-scope.md,即时输入与到期推送均有调用。全局队列优先关系仍待按用例核对。,036
+src/task_pool.h,237,241,ready,partial,普通队列非空或队尾定时任务到期时报告就绪。,engines/rust/host/src/input.rs [SessionInput::pending] | gamepad.rs [run],engines/rust/host/audit/windows-callsite-scope.md,各资源持有者自行检查就绪。并发和队列堵塞时序仍待验证。,036
+src/task_pool.h,243,251,next,partial,返回队尾定时任务的截止时间；队列为空时返回空值。,engines/rust/host/src/key_state.rs [Keyboard::poll] | gamepad.rs [run],engines/rust/host/audit/windows-callsite-scope.md,使用独立截止时间和接收等待。没有全局最早截止时间的行为证据。,036
+src/task_pool.h,255,257,toRunnable,replaced,将可调用对象封装为可通过基类接口运行的任务。,engines/rust/host/src/gamepad.rs [Gamepads::dispatch] | session.rs [Sessions::launch],engines/rust/host/audit/windows-callsite-scope.md,Windows 运行时使用有类型的任务和移动到线程的 Rust 闭包。,036
+src/thread_pool.h,31,33,ThreadPool,replaced,默认构造线程池，初始为未运行状态。,engines/rust/host/src/main.rs [Host startup] | session.rs [Sessions::launch],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,043
+src/thread_pool.h,35,41,ThreadPool,out_of_scope,创建指定数量的工作线程并启动工作循环。,,engines/rust/host/audit/windows-callsite-scope.md,Windows 只以默认构造创建全局 ThreadPool，再显式启动一个线程。,043
+src/thread_pool.h,43,50,~ThreadPool,replaced,析构时若线程池已启动则停止并等待工作线程结束。,engines/rust/host/src/input.rs [SessionInput::drop] | gamepad.rs [Gamepads::drop] | bin/piulink-stream-service.rs [Worker::drop],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,043
+src/thread_pool.h,53,59,push,partial,加锁提交任务、唤醒一个工作线程并返回任务 future。,engines/rust/host/src/input.rs [flush_input] | gamepad.rs [Gamepads::dispatch],engines/rust/host/audit/windows-callsite-scope.md,有状态输入批次和控制器反馈已有分组验证。跨会话唤醒仍待验证。,043
+src/thread_pool.h,61,65,pushDelayed,out_of_scope,加锁将已构造的定时任务加入任务池。,,engines/rust/host/audit/windows-callsite-scope.md,Windows 调用均传回调和间隔，基类模板内部通过非虚函数调用基类的 pair 重载。,043
+src/thread_pool.h,68,75,pushDelayed,partial,加锁提交延迟任务、通知工作线程重新检查定时器并返回 future。,engines/rust/host/src/input_mouse_buttons.rs [MouseButtons::update] | key_state.rs [Keyboard::poll],engines/rust/host/audit/windows-callsite-scope.md,定时输入已有定向对照。更早截止时间唤醒及并发负载仍待验证。,043
+src/thread_pool.h,77,85,start,replaced,设置运行状态、调整线程数量并启动工作循环。,engines/rust/host/src/session.rs [Sessions::launch] | gamepad.rs [Gamepads::new],engines/rust/host/audit/windows-callsite-scope.md,已按当前 Windows 调用点对应到 Rust。,043
+src/thread_pool.h,87,92,stop,partial,加锁清除运行状态并唤醒所有等待线程。,engines/rust/host/src/main.rs [Host::shutdown] | session.rs [Sessions::shutdown] | bin/piulink-stream-service.rs [Worker::drop],engines/rust/host/audit/windows-callsite-scope.md,服务停止重启已验收。独立的媒体线程卡死恢复待接入。,043
+src/thread_pool.h,94,98,join,partial,逐一等待所有工作线程结束。,engines/rust/host/src/session.rs [Sessions::shutdown] | gamepad.rs [Gamepads::drop],engines/rust/host/audit/windows-callsite-scope.md,有工作状态等待和子进程清理。会话强制退出超时待接入。,043
+src/thread_pool.h,101,129,_main,partial,工作线程循环执行就绪任务、等待任务或截止时间，并在退出前排空剩余任务。,engines/rust/host/src/media.rs [stream] | gamepad.rs [run] | session.rs [Sessions::shutdown],engines/rust/host/audit/windows-callsite-scope.md,已定位各 Windows 执行点。全局调度顺序和停止时的清队行为待分组验证。,043
 src/thread_safe.h,26,39,raise,replaced,raise 在未停止时加锁写入单个状态并唤醒全部等待者。,"engines/rust/host/src/session.rs [stop_clients, shutdown and completion channel] | engines/rust/host/src/media.rs [display_shortcut] | engines/rust/host/src/media_udp.rs [bind session channels]",engines/rust/host/audit/luna-native-function-audit.md [Windows 事件与共享资源的调用点],原版 Windows 的状态通知和切屏事件分别接入会话完成通道、停止通知和单次请求。重新捕获或建立连接时创建新状态。,037+windows-thread-lifecycle
 src/thread_safe.h,42,60,pop,replaced,无期限 pop 在停止或等待期间停止时返回空状态，否则取走并清空状态。,"engines/rust/host/src/session.rs [stop_clients, shutdown and completion channel] | engines/rust/host/src/media.rs [display_shortcut] | engines/rust/host/src/media_udp.rs [bind session channels]",engines/rust/host/audit/luna-native-function-audit.md [Windows 事件与共享资源的调用点],原版 Windows 的状态通知和切屏事件分别接入会话完成通道、停止通知和单次请求。重新捕获或建立连接时创建新状态。,037+windows-thread-lifecycle
 src/thread_safe.h,64,77,pop,partial,限时 pop 等待状态或停止，超时或停止时返回空状态，成功时取走状态。,"engines/rust/host/src/capture_queue.rs [close, recv_timeout, disconnected] | engines/rust/host/src/media.rs [capture worker recovery]",engines/rust/host/audit/luna-native-function-audit.md [Windows 事件与共享资源的调用点],已定位视频采集等待与中断。编码队列在正常 EOF 时排空有效帧，强制终止时是否保留积压仍待验收。,037+windows-thread-lifecycle

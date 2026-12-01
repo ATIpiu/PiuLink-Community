@@ -28,3 +28,13 @@ Rust `mdns::submit` 对每次注册或移除构造独立的回调上下文和完
 git grep -n -E '\balarm_(raw_)?t\b|\bmake_alarm\b' -- ':!src/thread_safe.h'
 cargo test --locked --release --bin piulink-stream-host mdns -- --include-ignored
 ```
+
+## 任务池和线程池
+
+固定源码的 Windows 入口在 `src/main.cpp:297` 启动全局任务池，在 430–431 行停止并等待。生产调用集中在共用输入、Windows 触控与手柄、DDA 首帧和退出监控。Rust 把即时输入交给 `SessionInput`，把控制器命令交给手柄线程，把键盘连发、鼠标释放和触控刷新交给各自会话的状态机。DDA 首帧唤醒由采集助手处理。原版延时任务的返回 future 没有 Windows 调用方消费。
+
+27 个定义定位到这些调用方。其中六个重载在 Windows 路径没有调用，包括两个移动操作、指定 ID 的延迟和弹出操作、带数量的线程池构造，以及线程池的 pair 提交重载。绝对鼠标的 41 条比较和沙盒窗口实际投递见[输入验证](input-policy/README.md#绝对鼠标长按)。高负载下的计时、DS4 重发、手柄 Back 键长按和触控刷新仍需验证。原版 `src/stream.cpp:1992–2025` 中退出卡死 10 秒触发工作进程恢复的行为还待接入。
+
+## Windows 平台接口
+
+21 个接口或定义均已核对。捕获帧、COM 资源、默认输入和网络缓冲区由 Rust 所有权与有类型切片管理。NVENC 已有 D3D11 纹理注册。AMF 和 QSV 的现有 FFmpeg 路径接收 CPU 帧，原版的 D3D11 硬件帧交接和 QSV 多线程保护仍待迁移。QSV 的 4:4:4 限制和 AMF 驱动版本限制已接入现有编码探测，192 条 RustAnything 对照覆盖版本和像素格式边界。实际 AMD 与 Intel 设备、HDR 元数据字段范围和 IPv6 批量发送仍需分别核验。逐条处理见[核验表](luna-native-function-audit.csv)。
