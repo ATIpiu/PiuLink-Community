@@ -40,28 +40,28 @@
     "mapSha256": "eaddfcd8dda4d320dc9d2324c4daa8ffbeb259067271700cbfd4f6488894017c"
   },
   "mac-arm64": {
-    "version": "0.1.18",
-    "tag": "macos-0.1.18",
-    "name": "PiuLink-Mac-0.1.18-osx-arm64-unsigned.zip",
-    "bytes": 104880256,
-    "sha256": "aef0ae92cd5a3de066a346bc6376f1b7540e421f197225e0f10cd6ddcf4c4827",
-    "mapSha256": "cd4f7dae7a466fcd85a0922bbb191f57193a9951a471727288770ba8cf802381"
+    "version": "0.1.19",
+    "tag": "macos-0.1.19",
+    "name": "PiuLink-Mac-0.1.19-osx-arm64-unsigned.zip",
+    "bytes": 104890138,
+    "sha256": "8857c4bec427af6a60dbc2ba11d5c2ef449f4742f0b584b8b5983786002fa3a8",
+    "mapSha256": "57ce37468667f044bbf26c37282bc7f2da6210b3a24beee4361b3e8e8e9805d7"
   },
   "mac-x64": {
-    "version": "0.1.18",
-    "tag": "macos-0.1.18",
-    "name": "PiuLink-Mac-0.1.18-osx-x64-unsigned.zip",
-    "bytes": 106866749,
-    "sha256": "b32f11cc90e1d265ff566af6e795053ecba638f522300e68e82ceb465d654881",
-    "mapSha256": "18709f1bf55af37f8eb73924b6076fb23972d0c11779855a1e2cdc3dcc223793"
+    "version": "0.1.19",
+    "tag": "macos-0.1.19",
+    "name": "PiuLink-Mac-0.1.19-osx-x64-unsigned.zip",
+    "bytes": 106876510,
+    "sha256": "614b5ca4efb9034607579bdd7abef8e5440b36677f08f830b26a8b22c790670e",
+    "mapSha256": "af9ad908f50cbc66ac6811b3f7c76153d217ef850e9e1b629bc7e4ea1b7b3545"
   },
   "mac-universal": {
-    "version": "0.1.18",
-    "tag": "macos-0.1.18",
-    "name": "PiuLink-Mac-0.1.18-universal-unsigned.zip",
-    "bytes": 152501105,
-    "sha256": "2a64a065039a0c6b8b8b98051d507b6dd4310b08856e8f1b8e6e22892744b151",
-    "mapSha256": "c696742b6c64aabf9f5046b642dd557990dc294a00097770583055b04d0fd0bd"
+    "version": "0.1.19",
+    "tag": "macos-0.1.19",
+    "name": "PiuLink-Mac-0.1.19-universal-unsigned.zip",
+    "bytes": 152520681,
+    "sha256": "4e83e61c05c726a3fc1251db89dba7ce45dac14762e7827fe2b48f3f0affc2e6",
+    "mapSha256": "11a927cdc1736d9bc96bf2264ce5037d059695f369f8cf45b1202aaf92ae0088"
   },
   "ios-client": {
     "version": "0.1.11",
