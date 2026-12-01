@@ -709,6 +709,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         Task? clipboard = null;
         IStreamSession? launched = null;
         HostEndpoint? sessionEndpoint = null;
+        GameStreamSessionControl? gameStreamControl = null;
         bool scheduleReconnect = false;
         try
         {
@@ -731,7 +732,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             await ClientLog.WriteAsync($"Stream preparation started for {host.Name}, app {appName}");
             var selectedDisplayId = HostDisplayCombo.SelectedItem is ComboBoxItem choice ? choice.Tag as string : host.DisplayId;
             _drafts[host.Id] = (profile, selectedDisplayId);
-            var inventory = await _companion.GetInventoryAsync(endpoint, token);
+            var (inventory, control) = await _companion.GetStreamingInventoryAsync(endpoint, token);
+            gameStreamControl = control;
             token.ThrowIfCancellationRequested();
             var display = privacy ? HostCompanionClient.ResolvePrivacyDisplay(inventory, profile)
                 : HostCompanionClient.ResolveStreamDisplay(inventory, selectedDisplayId, profile);
@@ -750,8 +752,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                     return;
                 }
                 token.ThrowIfCancellationRequested();
-                var quit = await _qtMoonlight.QuitAsync(endpoint, TimeSpan.FromSeconds(35), token);
-                if (!quit.IsSuccess) throw new IOException("Host 未确认结束原应用，已停止切换屏幕。");
+                await control.QuitAsync(token);
                 sessionId = await _companion.PrepareAsync(endpoint, display, profile, token,
                     await RequestDesktopGrantAsync(host, endpoint, token));
             }
@@ -837,6 +838,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (!_closed && _homeConnecting && exception is DeviceApprovalTimeoutException) HomeFeedback.Text = exception.Message;
         }
         finally {
+            using var disposeControl = gameStreamControl;
             clipboardCancellation.Cancel();
             if (clipboard != null) await clipboard;
             var endRequested = _userRequestedDisconnect;
@@ -851,12 +853,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (endRequested && !_closed && SelectedHost?.Id == host.Id)
                 ScreenStatusText.Text = "远控画面已关闭，正在结束 Host 会话…";
             var hostConfirmed = await StreamHostCleanup.RunAsync(
-                endRequested && launched != null && sessionEndpoint != null ? async () =>
-                {
-                    // Pair/list/stream/quit must all use the packaged Qt engine's identity.
-                    var cleanup = await _qtMoonlight.QuitAsync(sessionEndpoint, TimeSpan.FromSeconds(35), CancellationToken.None);
-                    if (!cleanup.IsSuccess) throw new IOException("Qt quit exited with code " + cleanup.ExitCode);
-                } : null,
+                endRequested && launched != null && gameStreamControl != null
+                    ? () => gameStreamControl.QuitAsync(CancellationToken.None) : null,
                 sessionEndpoint != null ? () => _companion.AbortAsync(sessionEndpoint) : null,
                 endRequested ? () => HostEndpoint.DisconnectInviteAsync(host.InviteLink) : null,
                 message => ClientLog.WriteAsync(message));

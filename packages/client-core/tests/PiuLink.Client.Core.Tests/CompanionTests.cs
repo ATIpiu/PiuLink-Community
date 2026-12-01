@@ -179,6 +179,62 @@ internal static class CompanionTests
         finally { if (Directory.Exists(idDir)) Directory.Delete(idDir, true); }
     }
 
+    public static async Task VerifyGameStreamShutdown()
+    {
+        const string hostId = "a47234ea-2ec0-4ad3-bccf-5ebfe664cf79";
+        const int httpsPort = 49184;
+        var endpoint = HostEndpoint.Parse("127.24.19.7:49189");
+        static HttpResponseMessage Reply(string xml, HttpStatusCode status = HttpStatusCode.OK) =>
+            new(status) { Content = new StringContent($"<root status_code=\"{(int)status}\">{xml}</root>") };
+        static string Status(string id, int app, string state, int pair = 1) =>
+            $"<uniqueid>{id}</uniqueid><PairStatus>{pair}</PairStatus><currentgame>{app}</currentgame><state>{state}</state>";
+
+        var requests = new List<string>();
+        using (var control = new GameStreamSessionControl(endpoint, hostId, httpsPort, new HttpClient(new Handler(request =>
+        {
+            var uri = request.RequestUri!;
+            Check(request.Method == HttpMethod.Get && uri.Scheme == "https" && uri.Host == endpoint.Host &&
+                  uri.Port == httpsPort && uri.Query.Contains("uniqueid=", StringComparison.Ordinal),
+                "cancel and readback must use the captured HTTPS forwarding address and advertised port");
+            requests.Add(uri.AbsolutePath);
+            return Task.FromResult(requests.Count switch
+            {
+                1 => Reply("<cancel>1</cancel>"),
+                2 => Reply(Status(hostId, 42, "SUNSHINE_SERVER_BUSY")),
+                _ => Reply(Status(hostId.ToUpperInvariant(), 0, "SUNSHINE_SERVER_FREE"))
+            });
+        }))))
+        {
+            await control.QuitAsync(default);
+            Check(requests.SequenceEqual(["/cancel", "/serverinfo", "/serverinfo"]),
+                "the public cancel should be dispatched only once while authenticated readback waits for idle");
+        }
+
+        foreach (var (response, expectedCalls) in new[]
+        {
+            (Reply("<cancel>0</cancel>", HttpStatusCode.ServiceUnavailable), 1),
+            (Reply(Status(Guid.NewGuid().ToString(), 0, "SUNSHINE_SERVER_FREE")), 2),
+            (Reply(Status(hostId, 0, "SUNSHINE_SERVER_FREE", pair: 0)), 2),
+            (Reply($"<uniqueid>{hostId}</uniqueid><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state>"), 2)
+        })
+        {
+            int count = 0;
+            using var control = new GameStreamSessionControl(endpoint, hostId, httpsPort, new HttpClient(new Handler(request =>
+            {
+                count++;
+                return Task.FromResult(expectedCalls == 2 && request.RequestUri!.AbsolutePath == "/cancel"
+                    ? Reply("<cancel>1</cancel>") : response);
+            })));
+            try
+            {
+                await control.QuitAsync(default);
+                throw new InvalidOperationException("Shutdown unexpectedly accepted an unconfirmed state.");
+            }
+            catch (Exception error) when (error is IOException or HttpRequestException) { }
+            Check(count == expectedCalls, "shutdown must stop on a rejected cancel or invalid authenticated state");
+        }
+    }
+
     private static void Check(bool value, string message) { if (!value) throw new Exception(message); }
     private static void RejectInventory(JsonNode inventory, string message)
     {

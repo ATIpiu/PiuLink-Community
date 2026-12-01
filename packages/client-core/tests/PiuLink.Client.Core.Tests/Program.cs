@@ -30,6 +30,13 @@ if (args.FirstOrDefault() == "stream" && Environment.GetEnvironmentVariable("PIU
     return 0;
 }
 
+if (args is ["--game-stream-shutdown"])
+{
+    await CompanionTests.VerifyGameStreamShutdown();
+    Console.WriteLine("PASS Direct GameStream cancel keeps the paired HTTPS route and confirms idle.");
+    return 0;
+}
+
 var tests = new (string Name, Func<Task> Run)[]
 {
     ("Windows device identity produces verifiable signatures without exporting its key", DeviceKeyTests.Run),
@@ -37,6 +44,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Clipboard keeps newer copies and does not echo remotely applied text", StreamClipboardTests.Run),
     ("LAN discovery retains a valid Host alongside a malformed response", CompanionTests.DiscoverMixedResponses),
     ("Verifies HTTP XML status, quit, fast 409 failure, bounded discovery, and identity disposal", CompanionTests.VerifyBugfixContracts),
+    ("Direct GameStream cancel keeps the paired HTTPS route and confirms idle", CompanionTests.VerifyGameStreamShutdown),
     ("Qt child receives the selected codec policy", TestQtCodecEnvironment),
     ("Loss hold setting remains opt-in across saved profiles and reaches Qt", TestHoldQualityOnLossSetting),
     ("Qt startup races pipe readiness, child exit, and cancellation", TestQtStartupRace),

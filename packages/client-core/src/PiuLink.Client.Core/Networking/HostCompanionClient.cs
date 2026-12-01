@@ -57,7 +57,27 @@ public sealed class HostCompanionClient : IDisposable
         (display.Width is >= 100 and <= 99999 && display.Height is >= 100 and <= 99999);
     public async Task<HostDisplayInventory> GetInventoryAsync(HostEndpoint endpoint, CancellationToken token) {
         using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
-        using var response = await (paired ?? _http).GetAsync(new UriBuilder("https", endpoint.Host, 48011, "/v1/displays").Uri, HttpCompletionOption.ResponseHeadersRead, token);
+        return await ReadInventoryAsync(endpoint, paired ?? _http, token);
+    }
+
+    public async Task<(HostDisplayInventory Inventory, Streaming.GameStreamSessionControl Control)> GetStreamingInventoryAsync(
+        HostEndpoint endpoint, CancellationToken token)
+    {
+        var control = await Streaming.GameStreamSessionControl.ConnectAsync(endpoint, token);
+        try
+        {
+            return (await ReadInventoryAsync(endpoint, control.Client, token), control);
+        }
+        catch
+        {
+            control.Dispose();
+            throw;
+        }
+    }
+
+    private static async Task<HostDisplayInventory> ReadInventoryAsync(HostEndpoint endpoint, HttpClient http, CancellationToken token)
+    {
+        using var response = await http.GetAsync(new UriBuilder("https", endpoint.Host, 48011, "/v1/displays").Uri, HttpCompletionOption.ResponseHeadersRead, token);
         CheckResponse(response);
         return ParseInventory(await ReadBounded(response, 128 * 1024, token));
     }
