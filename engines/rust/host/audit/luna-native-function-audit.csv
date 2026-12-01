@@ -286,14 +286,14 @@ src/main.cpp,67,85,SessionMonitorWindowProc,unresolved,隐藏窗口处理关闭�
 src/main.cpp,87,93,ConsoleCtrlHandler,unresolved,控制台关闭时记录并触发 Sunshine 退出。,,,所给片段未显示 Rust 控制台关闭处理或对应测试。,021
 src/main.cpp,102,121,mainThreadLoop,unresolved,无主线程功能时等待关闭事件；否则处理托盘事件直至退出。,,,服务控制片段不足以确认 Rust 主线程等待与托盘事件循环的对应行为；需提供 Host 主循环路径。,021
 src/main.cpp,123,442,main,unresolved,解析配置并初始化日志、显示恢复、平台和服务，处理关闭、失败恢复与线程清理后退出。,,,所给片段只覆盖部分服务停止和启动子路径，无法核对主函数初始化顺序、失败分支及完整清理；需提供 Rust Windows 启动入口与生命周期测试。,021
-src/move_by_copy.h,27,29,MoveByCopy,unresolved,构造包装器并移动保存待转换的对象。,,,所给片段未定位该通用包装器在 Rust 中的对应类型或用法。,021
-src/move_by_copy.h,31,31,MoveByCopy,unresolved,默认移动构造包装器。,,,缺少 Rust 对应类型定义，无法确认是否由所有权转移取代。,021
-src/move_by_copy.h,33,35,MoveByCopy,unresolved,复制构造时转为调用赋值操作。,,,缺少 Rust 对应类型及使用位置，无法确认内部复制机制是否已由所有权语义取代。,021
-src/move_by_copy.h,37,37,&operator=(MoveByCopy &&other),unresolved,默认移动赋值包装器。,,,所给片段未显示对应 Rust 类型或转移路径。,021
-src/move_by_copy.h,39,43,&operator=(const MoveByCopy &other),unresolved,复制赋值时通过可变转换移动源对象内部值。,,,缺少 Rust 对应类型及赋值使用位置，无法判定该内部机制是否被替代。,021
-src/move_by_copy.h,45,47,(),unresolved,将包装器转换为待移动对象并移出保存值。,,,所给片段无法定位 Rust 对应转换或消费路径。,021
-src/move_by_copy.h,51,53,cmove,unresolved,将可变对象包装为可移动副本。,,,缺少 Rust 辅助函数及其调用路径，无法确认替代关系。,021
-src/move_by_copy.h,57,59,const_cmove,unresolved,将常量对象强制转换为可移动对象并包装。,,,缺少 Rust 辅助函数及其调用路径，无法确认此行为是否被替代。,021
+src/move_by_copy.h,27,29,MoveByCopy,out_of_scope,构造包装器并移动保存待转换的对象。,,Sunshine 14ffa6f [tracked tree search and src/task_pool.h],锁定的原版源码仅在 CMake 中列出此头文件并由 task_pool.h 引入。所有模板入口均无实例化调用，Windows 串流没有对应运行行为。,021+unused-move-by-copy
+src/move_by_copy.h,31,31,MoveByCopy,out_of_scope,默认移动构造包装器。,,Sunshine 14ffa6f [tracked tree search and src/task_pool.h],锁定的原版源码仅在 CMake 中列出此头文件并由 task_pool.h 引入。所有模板入口均无实例化调用，Windows 串流没有对应运行行为。,021+unused-move-by-copy
+src/move_by_copy.h,33,35,MoveByCopy,out_of_scope,复制构造时转为调用赋值操作。,,Sunshine 14ffa6f [tracked tree search and src/task_pool.h],锁定的原版源码仅在 CMake 中列出此头文件并由 task_pool.h 引入。所有模板入口均无实例化调用，Windows 串流没有对应运行行为。,021+unused-move-by-copy
+src/move_by_copy.h,37,37,&operator=(MoveByCopy &&other),out_of_scope,默认移动赋值包装器。,,Sunshine 14ffa6f [tracked tree search and src/task_pool.h],锁定的原版源码仅在 CMake 中列出此头文件并由 task_pool.h 引入。所有模板入口均无实例化调用，Windows 串流没有对应运行行为。,021+unused-move-by-copy
+src/move_by_copy.h,39,43,&operator=(const MoveByCopy &other),out_of_scope,复制赋值时通过可变转换移动源对象内部值。,,Sunshine 14ffa6f [tracked tree search and src/task_pool.h],锁定的原版源码仅在 CMake 中列出此头文件并由 task_pool.h 引入。所有模板入口均无实例化调用，Windows 串流没有对应运行行为。,021+unused-move-by-copy
+src/move_by_copy.h,45,47,(),out_of_scope,将包装器转换为待移动对象并移出保存值。,,Sunshine 14ffa6f [tracked tree search and src/task_pool.h],锁定的原版源码仅在 CMake 中列出此头文件并由 task_pool.h 引入。所有模板入口均无实例化调用，Windows 串流没有对应运行行为。,021+unused-move-by-copy
+src/move_by_copy.h,51,53,cmove,out_of_scope,将可变对象包装为可移动副本。,,Sunshine 14ffa6f [tracked tree search and src/task_pool.h],锁定的原版源码仅在 CMake 中列出此头文件并由 task_pool.h 引入。所有模板入口均无实例化调用，Windows 串流没有对应运行行为。,021+unused-move-by-copy
+src/move_by_copy.h,57,59,const_cmove,out_of_scope,将常量对象强制转换为可移动对象并包装。,,Sunshine 14ffa6f [tracked tree search and src/task_pool.h],锁定的原版源码仅在 CMake 中列出此头文件并由 task_pool.h 引入。所有模板入口均无实例化调用，Windows 串流没有对应运行行为。,021+unused-move-by-copy
 src/network.cpp,39,48,from_enum_string,unresolved,将 `wan`、`lan` 映射为对应枚举，其余输入默认映射为 `PC`。,,,所给 Rust 摘录未包含网络类型解析实现或对应测试。,022
 src/network.cpp,50,80,from_address,unresolved,将 IPv4-mapped IPv6 规范化后按 PC、LAN 网段分类，其他地址归为 WAN。,,,双栈说明只提及端点规范化，未提供地址分类和网段范围的实现或测试。,022
 src/network.cpp,82,94,to_enum_string,unresolved,将网络类型枚举转换为 `pc`、`lan` 或 `wan`，未知值回退为 `wan`。,,,所给 Rust 摘录未包含枚举格式化路径或对应测试。,022
