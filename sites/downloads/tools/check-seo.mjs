@@ -11,7 +11,10 @@ assert.match(html, /"@type":"SoftwareApplication"/);
 assert.doesNotMatch(html, /<meta[^>]+(?:noindex|nofollow)/i);
 for (const platform of platforms) {
   assert.ok(html.includes(platform.name), platform.name);
-  for (const item of platform.packages) assert.ok(html.includes(item.url), item.url);
+  for (const item of platform.packages) {
+    assert.ok(html.includes(item.url), item.url);
+    if (item.portable) assert.ok(html.includes(item.portable.url), item.portable.url);
+  }
 }
 for (const file of ['beginners.html', 'beginners-en.html', 'about-en.html']) {
   const doc = readFileSync(new URL('../dist/help/' + file, import.meta.url), 'utf8');

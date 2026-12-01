@@ -2,7 +2,14 @@ import { defineConfig } from "vite";
 import { platforms, repository } from "./src/catalog.js";
 
 const escape = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
-const platformLinks = platforms.map((platform) => `<li><strong>${escape(platform.name)}</strong><ul>${platform.packages.map((item) => `<li><a href="${escape(item.url)}">${escape(item.title)} · ${escape(item.version)} · ${escape(item.format)}</a> — ${escape(item.description)}</li>`).join("")}</ul>${platform.note ? `<p>${escape(platform.note)}</p>` : ""}${platform.testNote ? `<p>${escape(platform.testNote)}</p>` : ""}</li>`).join("");
+function packageLink(item) {
+  const main = `<a href="${escape(item.url)}">${escape(item.title)} · ${escape(item.version)} · ${escape(item.format)}</a>`;
+  const portable = item.portable
+    ? ` · <a href="${escape(item.portable.url)}">便携版（${escape(item.portable.format)}）</a>`
+    : "";
+  return `<li>${main}${portable} — ${escape(item.description)}</li>`;
+}
+const platformLinks = platforms.map((platform) => `<li><strong>${escape(platform.name)}</strong><ul>${platform.packages.map(packageLink).join("")}</ul>${platform.note ? `<p>${escape(platform.note)}</p>` : ""}${platform.testNote ? `<p>${escape(platform.testNote)}</p>` : ""}</li>`).join("");
 const staticContent = `<main class="static-content"><h1>PiuLink：远程桌面与游戏串流</h1>
 <p>PiuLink 是兼容 Moonlight 的跨平台远程桌面与游戏串流工具。Windows 被控端使用独立的 Rust 串流引擎。用手机、平板、电视或另一台电脑连接自己的电脑，访问桌面和应用，也可以使用键鼠、触控或手柄。</p>
 <p>Windows 整合版包含控制端和被控端。Android、iOS / iPadOS、鸿蒙、macOS 和 Linux 提供相应客户端或安装包。具体功能与测试范围因平台和版本而异。</p>

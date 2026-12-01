@@ -366,6 +366,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "安卓可通过 P2P 向电脑传文件",
+    tag: "android-0.3.346",
+    date: "2026-12-01",
+    changes: ["在安卓系统分享菜单选择 PiuLink，即可把文件发给配对的电脑。Windows 会自动识别已信任设备，首次发送也无需再次确认。Windows 0.2.228 整合包缩小至 129.61 MiB，Linux 独立被控端已更新至 0.1.12。"],
+  },
+  {
     title: "Windows 设置入口重新整理",
     tag: "windows-0.2.227",
     date: "2026-12-01",
