@@ -362,6 +362,15 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 首页优先连接，新增本机诊断",
+    tag: "windows-0.2.205",
+    date: "2026-12-01",
+    changes: [
+      "首页可直接输入邀请链接或 IP 地址，或从最近三台设备重连。邀请二维码和复制链接仍在首页。",
+      "设置按远程设备、本机和应用分组。可在「本机服务与诊断」查看连接失败的原因和处理办法。",
+    ],
+  },
+  {
     title: "Android 公告适配窄屏和宽屏",
     tag: "android-0.3.340",
     date: "2026-12-01",
