@@ -4,6 +4,8 @@
     <Platform>x64</Platform>
     <InstallerPlatform>x64</InstallerPlatform>
     <OutputName>PiuLink.Host.Setup</OutputName>
+    <!-- A later driver variant must not overwrite a previously copied MSI. -->
+    <CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>false</CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>
     <HostProject>$(MSBuildThisFileDirectory)..\..\src\PiuLink.Host\PiuLink.Host.csproj</HostProject>
     <HostCliProject>$(MSBuildThisFileDirectory)..\..\src\PiuLink.Host.Cli\PiuLink.Host.Cli.csproj</HostCliProject>
     <PublishDirectory>$(MSBuildThisFileDirectory)..\staging\PiuLink.Host</PublishDirectory>
