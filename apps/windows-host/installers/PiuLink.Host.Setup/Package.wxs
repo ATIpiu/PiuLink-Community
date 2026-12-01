@@ -11,6 +11,8 @@
       <RegistrySearch Id="LocalBoundMicrophone" Root="HKLM" Key="SYSTEM\CurrentControlSet\Enum\ROOT\PIULINKVIRTUALMICROPHONE\0000" Name="Service" Type="raw" />
     </Property>
     <Launch Condition='Installed OR (WIX_UPGRADE_DETECTED AND ComputerName ~= "$(var.LocalMicComputer)" AND PIULINK_LOCAL_MIC_SERVICE ~= "SteamStreamingMicrophone")' Message="This local development upgrade requires the existing PiuLink Host and bound microphone on the original computer." />
+    <?elseif $(var.RustEngine) = 1 ?>
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of PiuLink Host is already installed." />
     <?else?>
     <MajorUpgrade DowngradeErrorMessage="A newer version of PiuLink Host is already installed." />
     <?endif?>
