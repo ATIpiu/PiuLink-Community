@@ -19,7 +19,7 @@
   </Window.Resources>
   <Grid Background="{DynamicResource BackgroundBrush}">
     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="204" />
+      <ColumnDefinition Width="220" />
       <ColumnDefinition Width="*" />
     </Grid.ColumnDefinitions>
 
@@ -52,19 +52,12 @@
         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <Grid Margin="10,0">
         <StackPanel>
+          <TextBlock Text="{i18n:Loc Nav.Group.Access}" Style="{StaticResource EyebrowStyle}" Margin="10,2,0,4" />
           <RadioButton x:Name="OverviewNavButton" Tag="{x:Static art:HostSymbol.Overview}" Content="{i18n:Loc Nav.Overview}"
                        GroupName="Navigation"
                        IsChecked="True"
                        Style="{StaticResource HostNavigation}"
                        Checked="OverviewNav_Checked" />
-          <RadioButton x:Name="NetworkNavButton" Tag="{x:Static art:HostSymbol.PrivateNetwork}" Content="{i18n:Loc Nav.PrivateNetwork}"
-                       GroupName="Navigation"
-                       Style="{StaticResource HostNavigation}"
-                       Checked="NetworkNav_Checked" />
-          <RadioButton x:Name="StreamingNavButton" Tag="{x:Static art:HostSymbol.StreamingHost}" Content="{i18n:Loc Nav.StreamingHost}"
-                       GroupName="Navigation"
-                       Style="{StaticResource HostNavigation}"
-                       Checked="StreamingNav_Checked" />
           <RadioButton x:Name="DisplaysNavButton" Tag="{x:Static art:HostSymbol.Displays}" Content="{i18n:Loc Nav.Displays}"
                        GroupName="Navigation"
                        Style="{StaticResource HostNavigation}"
@@ -73,10 +66,20 @@
                        GroupName="Navigation"
                        Style="{StaticResource HostNavigation}"
                        Checked="VirtualDisplayNav_Checked" />
+          <TextBlock Text="{i18n:Loc Nav.Group.Services}" Style="{StaticResource EyebrowStyle}" Margin="10,12,0,4" />
+          <RadioButton x:Name="NetworkNavButton" Tag="{x:Static art:HostSymbol.PrivateNetwork}" Content="{i18n:Loc Nav.PrivateNetwork}"
+                       GroupName="Navigation"
+                       Style="{StaticResource HostNavigation}"
+                       Checked="NetworkNav_Checked" />
+          <RadioButton x:Name="StreamingNavButton" Tag="{x:Static art:HostSymbol.StreamingHost}" Content="{i18n:Loc Nav.StreamingHost}"
+                       GroupName="Navigation"
+                       Style="{StaticResource HostNavigation}"
+                       Checked="StreamingNav_Checked" />
           <RadioButton x:Name="WakeOnLanNavButton" Tag="{x:Static art:HostSymbol.WakeOnLan}" Content="{i18n:Loc Nav.WakeOnLan}"
                        GroupName="Navigation"
                        Style="{StaticResource HostNavigation}"
                        Checked="WakeOnLanNav_Checked" />
+          <TextBlock Text="{i18n:Loc Nav.Group.System}" Style="{StaticResource EyebrowStyle}" Margin="10,12,0,4" />
           <RadioButton x:Name="AdvancedSettingsNavButton" Tag="{x:Static art:HostSymbol.AdvancedSettings}" Content="{i18n:Loc Nav.AdvancedSettings}"
                        GroupName="Navigation"
                        Style="{StaticResource HostNavigation}"
@@ -88,7 +91,7 @@
         </StackPanel>
         <art:NavigationMarker x:Name="NavMarker" Width="3" Height="16" Margin="3,0,0,0" CornerRadius="2"
                                 HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False"
-                                Background="{DynamicResource PrimaryBrush}"/>
+                                Background="{DynamicResource WarmAccentBrush}"/>
         </Grid>
         </ScrollViewer>
         <StackPanel Grid.Row="2" Margin="14,12,14,16">
@@ -114,9 +117,23 @@
         <RowDefinition Height="*" />
       </Grid.RowDefinitions>
 
-      <Border Margin="26,20,20,15" Padding="18,7" CornerRadius="16"
+      <Border Margin="26,20,20,15" CornerRadius="16" ClipToBounds="True"
+              BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1"
               Background="{Binding PlateBrush, ElementName=PageArtwork}">
-      <Grid x:Name="HeaderBand">
+      <Grid>
+        <Border CornerRadius="0,16,16,0" Width="360" HorizontalAlignment="Right" VerticalAlignment="Stretch" IsHitTestVisible="False">
+          <Border.Background>
+            <ImageBrush ImageSource="/PiuLink.Host;component/Assets/ConnectionHorizon.jpg" Stretch="UniformToFill" AlignmentX="Right"/>
+          </Border.Background>
+          <Border.OpacityMask>
+            <RadialGradientBrush Center="0.88,0.22" GradientOrigin="0.88,0.22" RadiusX="0.9" RadiusY="1.05">
+              <GradientStop Offset="0" Color="#99FFFFFF"/>
+              <GradientStop Offset="0.6" Color="#33FFFFFF"/>
+              <GradientStop Offset="1" Color="Transparent"/>
+            </RadialGradientBrush>
+          </Border.OpacityMask>
+        </Border>
+      <Grid x:Name="HeaderBand" Margin="18,7">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="Auto" />
           <ColumnDefinition Width="*" />
@@ -163,6 +180,7 @@
                   AutomationProperties.Name="{i18n:Loc Toolbar.RefreshDiagnostics}"
                   Click="Refresh_Click" />
         </StackPanel>
+      </Grid>
       </Grid>
       </Border>
 

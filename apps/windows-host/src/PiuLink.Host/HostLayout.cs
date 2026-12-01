@@ -31,6 +31,7 @@ public sealed class NavigationMarker : Border
     private readonly ScaleTransform _stretch = new(1, 1, 0, 8);
     private FrameworkElement? _selected;
     private bool _positioned;
+    private bool _pendingPosition;
     private int _revision;
 
     public NavigationMarker()
@@ -52,6 +53,15 @@ public sealed class NavigationMarker : Border
     }
 
     private void LayoutChanged(object sender, SizeChangedEventArgs e) => Position(false);
+    protected override Size ArrangeOverride(Size arrangeBounds)
+    {
+        var result = base.ArrangeOverride(arrangeBounds);
+        if ((_pendingPosition || !_positioned) && _selected is { ActualHeight: > 0 })
+        {
+            Position(false);
+        }
+        return result;
+    }
     private void PreferencesChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (!HostMotion.Enabled) Position(false);
@@ -73,12 +83,17 @@ public sealed class NavigationMarker : Border
 
     private void Position(bool animate)
     {
-        if (!IsLoaded || _selected is not { ActualHeight: > 0 } tab || Parent is not UIElement track) return;
+        if (_selected is not { ActualHeight: > 0 } tab || Parent is not UIElement track)
+        {
+            _pendingPosition = _selected != null;
+            return;
+        }
+        _pendingPosition = false;
         var target = tab.TranslatePoint(new System.Windows.Point(0, tab.ActualHeight / 2), track).Y - Height / 2;
         var from = _offset.Y;
         var stretch = _stretch.ScaleY;
         ClearMotion();
-        if (animate && _positioned && HostMotion.Enabled && IsVisible && Math.Abs(target - from) > .5)
+        if (IsLoaded && animate && _positioned && HostMotion.Enabled && IsVisible && Math.Abs(target - from) > .5)
         {
             _offset.Y = from;
             _stretch.ScaleY = stretch;
