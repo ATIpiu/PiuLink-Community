@@ -4,6 +4,8 @@ import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 
+import java.nio.charset.StandardCharsets;
+
 public class MoonBridge {
     /* See documentation in Limelight.h for information about these functions and constants */
 
@@ -415,7 +417,13 @@ public class MoonBridge {
 
     public static native void sendMouseHighResHScroll(short scrollAmount);
 
-    public static native void sendUtf8Text(String text);
+    public static void sendUtf8Text(String text) {
+        if (text != null && !text.isEmpty()) {
+            sendUtf8TextBytes(text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static native void sendUtf8TextBytes(byte[] text);
 
     public static native String getStageName(int stage);
 

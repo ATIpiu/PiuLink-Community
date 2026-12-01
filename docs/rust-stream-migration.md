@@ -1,10 +1,14 @@
 # Rust streaming core migration
 
-## 当前目标：Windows Host 完全替代 Sunshine
+## 当前迁移范围
 
-当前开发范围是 Windows 被控端。最终验收环境中没有 Sunshine 安装、服务或进程；用户从常规 PiuLink Windows 套件启动 Host，即可使用已有配对完成日常串流。沿用系统 SDK、编解码库和原生界面。下方其他平台的数据是此前的验证记录。
+当前并行迁移 Windows Host、Windows Client 和 Android Client 的串流内核。沿用系统 SDK、编解码库和原生界面。Windows Host 通过常规 PiuLink 套件验收，升级、重启后用原配对的 Windows 客户端和平板连接。验收时核对 Sunshine 安装、服务及进程均已移除。
 
-每次迁移记录原来的 Sunshine 调用点、新 Rust 调用点和实播结果。独立进程验收与混合引擎验收分别记录。客户端验证实际协商的编码、解码出的画面或实际收到的输入，断开后检查资源和显示状态。
+每次迁移记录原调用点、正常构建入口实际执行的 Rust 路径和验证结果。使用 RustAnything 回放原实现行为，并在对应设备验证首帧、持续画面与音频、输入、断开和重连。Windows Client 的自动码率还需在真实局域网复测低帧率时的降码率、恢复与手动档位。Android 使用正式签名的 `nonRootRelease`，升级时保留现有数据和配对。
+
+### 早期 Windows Host 迁移基线
+
+下表记录了第一个独立进程阶段。后续 Windows Host 的功能级进展和实播证据见 [Sunshine 对照核验](../engines/rust/host/audit/README.md)。
 
 | Windows 功能 | 已有证据 | 独立 Host 还需验证 |
 |---|---|---|
@@ -196,3 +200,27 @@ The saved Host card reached first frame in 1.364 and 2.674 seconds.
 A third connection verified eight gray levels in both directions.
 All three used the installed Rust Host with no Sunshine service or
 process and returned to idle after disconnecting.
+
+## Android input sender and IME
+
+Android 0.3.330 (350) runs the input sender loop in Rust. Rust owns input
+dispatch, mouse and controller pacing, controller and pen coalescing,
+motion packet encoding, reliable gyroscope reset, and text ordering.
+The native adapter still owns queue storage, clocks, mutexes and
+encrypted delivery. Java explicitly encodes text as UTF-8 before JNI.
+
+RustAnything matched 59 traces from the original C worker, including
+stop, send failure, and packet-holder cleanup. Two additional tests cover
+rejection of malformed text. The actual Java wrapper and native bridge
+matched six UTF-8 byte sequences. The 101 wire tests and 128 Android unit
+tests passed. The signed universal nonRootRelease built all four ABIs.
+
+M367FC upgraded in place and its installed APK matched the candidate.
+The original paired host card rendered in 1.276 and 1.892 seconds in two
+input trials. Both sessions delivered touch press and release, swipe,
+and F8 to a Windows test window. In a separate session the tablet's
+system IME sent 😂 and 好 to a Windows text field. The Rust Host stayed
+on the installed Windows version and returned to idle after each run.
+Real pen and controller devices still need to exercise this exact
+candidate. The Android producer entry points, input storage and native
+transport worker lifecycle remain part of the client migration.

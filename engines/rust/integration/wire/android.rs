@@ -20,6 +20,8 @@ mod opus_stream;
 #[cfg(target_os = "android")]
 mod android_media;
 #[cfg(any(target_os = "android", test))]
+mod android_input_worker;
+#[cfg(any(target_os = "android", test))]
 mod android_feedback;
 mod client_frame_feedback;
 #[cfg(any(target_os = "android", test))]

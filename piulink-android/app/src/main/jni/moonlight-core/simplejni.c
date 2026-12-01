@@ -113,10 +113,20 @@ Java_com_limelight_nvstream_jni_MoonBridge_sendMouseHighResHScroll(JNIEnv *env, 
 }
 
 JNIEXPORT void JNICALL
-Java_com_limelight_nvstream_jni_MoonBridge_sendUtf8Text(JNIEnv *env, jclass clazz, jstring text) {
-    const char* utf8Text = (*env)->GetStringUTFChars(env, text, NULL);
-    LiSendUtf8TextEvent(utf8Text, strlen(utf8Text));
-    (*env)->ReleaseStringUTFChars(env, text, utf8Text);
+Java_com_limelight_nvstream_jni_MoonBridge_sendUtf8TextBytes(JNIEnv *env, jclass clazz, jbyteArray text) {
+    if (text == NULL) {
+        return;
+    }
+    jsize length = (*env)->GetArrayLength(env, text);
+    if (length == 0) {
+        return;
+    }
+    jbyte* bytes = (*env)->GetByteArrayElements(env, text, NULL);
+    if (bytes == NULL) {
+        return;
+    }
+    LiSendUtf8TextEvent((const char*)bytes, (unsigned int)length);
+    (*env)->ReleaseByteArrayElements(env, text, bytes, JNI_ABORT);
 }
 
 JNIEXPORT void JNICALL
