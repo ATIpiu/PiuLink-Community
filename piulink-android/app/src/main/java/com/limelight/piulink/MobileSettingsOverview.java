@@ -85,6 +85,7 @@ final class MobileSettingsOverview extends LinearLayout {
         touchValue = quickEntry(quick, R.drawable.ic_settings_touch, R.string.settings_touch, 3, open, sections);
 
         group(R.string.settings_devices_group);
+        row(R.string.edit_key_mapping, () -> new KeyMappingEditor(activity).show(), null);
         sections[2] = row(R.string.settings_hardware_pad, () -> open.accept(2), null);
         gamepadValue = label(13, R.color.piulink_text_secondary);
         sections[4] = row(R.string.settings_overlay_pad, () -> open.accept(4), gamepadValue);

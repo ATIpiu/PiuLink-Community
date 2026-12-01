@@ -20,6 +20,36 @@ type roundTrip func(*http.Request) (*http.Response, error)
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func hash(data []byte) string                                         { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 
+func TestPrepareConfirmedRejectsChangedRelease(t *testing.T) {
+	confirmed := Release{"0.2.10", "release-10", "installer.zip", 1, hash([]byte("old")), hash([]byte("map")), ""}
+	saved := httpClient
+	t.Cleanup(func() { httpClient = saved })
+	for _, name := range []string{"version changed", "installer replaced"} {
+		t.Run(name, func(t *testing.T) {
+			current := confirmed
+			if name == "version changed" {
+				current.Version = "0.2.11"
+			} else {
+				current.SHA256 = hash([]byte("new"))
+			}
+			catalog, err := json.Marshal(map[string]Release{"client": current})
+			if err != nil {
+				t.Fatal(err)
+			}
+			httpClient = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+				if r.URL.String() != official+"channels.json" {
+					t.Fatalf("unexpected request after mismatched confirmation: %s", r.URL)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(catalog))}, nil
+			})}
+			result, err := PrepareConfirmed("client", "0.2.9", t.TempDir(), "", confirmed.Version, confirmed.SHA256)
+			if err == nil || !strings.Contains(err.Error(), "available release changed") || result != nil {
+				t.Fatalf("expected changed-release error, got result=%+v, err=%v", result, err)
+			}
+		})
+	}
+}
+
 func TestVerifiedRangeUpdate(t *testing.T) {
 	old := make([]byte, 4<<20)
 	rand.New(rand.NewSource(19)).Read(old)
@@ -122,7 +152,7 @@ func TestVerifiedRangeUpdate(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
 			})}
-			out, err := Prepare("client", "0.2.9", cache, seed)
+			out, err := PrepareConfirmed("client", "0.2.9", cache, seed, rel.Version, rel.SHA256)
 			if strings.HasPrefix(mode, "bad-") || mode == "truncated" || mode == "corrupt" {
 				if err == nil || out != nil {
 					t.Fatal("accepted corrupt update")

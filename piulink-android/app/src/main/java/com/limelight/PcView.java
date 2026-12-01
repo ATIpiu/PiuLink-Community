@@ -28,6 +28,7 @@ import com.limelight.preferences.StreamSettings;
 import com.limelight.ui.AdapterFragment;
 import com.limelight.ui.AdapterFragmentCallbacks;
 import com.limelight.utils.Dialog;
+import com.limelight.utils.ReminderNotifications;
 import com.limelight.utils.HelpLauncher;
 import com.limelight.utils.NetHelper;
 import com.limelight.utils.TailscaleLauncher;
@@ -94,6 +95,10 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     }
 
     @Override public void onBackPressed() {
+        if (desktopRouteRequest != null) {
+            cancelRouteRequest();
+            return;
+        }
         if (homeTabs != null && homeTabs.back()) return;
         super.onBackPressed();
     }
@@ -124,7 +129,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private boolean openingLibrary;
     private static final int REQUEST_DESKTOP_ROUTE = 4803;
     private Thread desktopRouteRequest;
-    private android.app.ProgressDialog routeProgress;
+    private ReminderNotifications.Progress routeProgress;
     private String manualDesktopId;
     private volatile boolean pairingCancelled;
     private boolean freezeUpdates, runningPolling, inForeground, completeOnCreateCalled;
@@ -317,9 +322,15 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 () -> openSavedDesktop(pc, true))) return;
         desktopRouteRequest = new Thread(() -> {
             Thread request = Thread.currentThread();
+            long started = android.os.SystemClock.elapsedRealtime();
             ComputerDetails peer = null;
             try {
-                peer = invitationOnly ? manager.resolveSavedInvitation(pc.uuid) : manager.resolveDesktopRoute(pc.uuid);
+                java.util.function.IntConsumer progress = stage -> runOnUiThread(() -> {
+                    if (desktopRouteRequest == request && routeProgress != null)
+                        routeProgress.setMessage(getText(stage));
+                });
+                peer = invitationOnly ? manager.resolveSavedInvitation(pc.uuid, progress)
+                        : manager.resolveDesktopRoute(pc.uuid, progress);
             } catch (InterruptedException cancelled) {
                 return;
             } catch (IOException | RuntimeException error) {
@@ -328,6 +339,8 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             ComputerDetails result = peer;
             runOnUiThread(() -> {
                 if (desktopRouteRequest != request || !inForeground || isFinishing()) return;
+                LimeLog.info("PiuLink desktop route " + (result == null ? "unavailable" : "verified") +
+                        " in " + (android.os.SystemClock.elapsedRealtime() - started) + " ms");
                 cancelRouteRequest();
                 if (manager == managerBinder && result != null && manager.selectDesktopRoute(result)) {
                     doAppList(result, false, false, true);
@@ -337,16 +350,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 }
             });
         }, "PiuLink desktop route");
-        Thread request = desktopRouteRequest;
-        request.start();
-        getWindow().getDecorView().postDelayed(() -> {
-            if (desktopRouteRequest != request || !inForeground || isFinishing()) return;
-            routeProgress = new android.app.ProgressDialog(this);
-            routeProgress.setMessage(getString(R.string.route_connecting, pc.name));
-            routeProgress.setOnCancelListener(dialog -> cancelRouteRequest());
-            com.limelight.utils.ReminderPreferences.showProgress(this, routeProgress,
-                    getText(R.string.connection_methods), R.string.conn_establishing_title);
-        }, 300);
+        routeProgress = ReminderNotifications.connectionProgress(this, R.string.conn_establishing_title,
+                getText(R.string.connection_methods),
+                getString(invitationOnly ? R.string.invite_finding : R.string.route_checking_saved),
+                this::cancelRouteRequest);
+        desktopRouteRequest.start();
     }
 
     private void cancelRouteRequest() {

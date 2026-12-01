@@ -6,7 +6,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import java.util.UUID;
 import java.nio.charset.StandardCharsets;
-import android.widget.Toast;
 import android.widget.CheckBox;
 
 import com.limelight.R;
@@ -89,7 +88,10 @@ public class Dialog implements Runnable {
         if (activity.isFinishing() || activity.isDestroyed()) return;
         if (errorNotice) ReminderPreferences.migrateNotice(activity, topic, noticeKey(title, message));
         if (topic != 0 && !ReminderPreferences.shouldShow(activity, topic)) {
-            if (errorNotice) Toast.makeText(activity, message, Toast.LENGTH_LONG).show();
+            runOnDismiss.run();
+            return;
+        }
+        if (topic != 0 && ReminderNotifications.show(activity, topic, title, message, errorNotice)) {
             runOnDismiss.run();
             return;
         }

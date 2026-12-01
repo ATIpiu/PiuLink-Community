@@ -1,4 +1,11 @@
 <resources>
+    <string name="connection_probe_lan">區域網路 · 正在探測本機位址…</string>
+    <string name="connection_lookup_invite">邀請連線 · 正在查詢發佈位址…</string>
+    <string name="connection_verify_invite_identity">打洞 · 正在核對主機身分…</string>
+    <string name="connection_register_punch">打洞 · 正在登記連線請求…</string>
+    <string name="connection_probe_punch">打洞 · 正在協商直連…</string>
+    <string name="connection_verify_tunnel">打洞 · 正在透過通道確認主機…</string>
+    <string name="connection_progress_detail">連線路徑 · %1$s\n目前步驟 · %2$s</string>
     <string name="connection_history">連線記錄</string>
     <string name="history_empty">新增電腦後，可以在這裡選擇它的連線方式。</string>
     <string name="history_invite">P2P 邀請 %1$d · %2$s</string>

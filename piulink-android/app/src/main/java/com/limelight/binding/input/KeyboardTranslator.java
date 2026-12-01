@@ -45,7 +45,7 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
     public static final int VK_SEMICOLON = 59;
     public static final int VK_SLASH = 47;
     public static final int VK_SPACE = 32;
-    public static final int VK_PRINTSCREEN = 154;
+    public static final int VK_PRINTSCREEN = 0x2c;
     public static final int VK_TAB = 9;
     public static final int VK_LEFT = 37;
     public static final int VK_RIGHT = 39;
@@ -127,8 +127,6 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
      * @return a GFE keycode for the given keycode
      */
     public short translate(int keycode, int deviceId) {
-        int translated;
-
         // If a device ID was provided, look up the keyboard mapping
         if (deviceId >= 0) {
             KeyboardMapping mapping = keyboardMappings.get(deviceId);
@@ -142,6 +140,11 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
             }
         }
         
+        return translateKeyCode(keycode);
+    }
+
+    public static short translateKeyCode(int keycode) {
+        int translated;
         // This is a poor man's mapping between Android key codes
         // and Windows VK_* codes. For all defined VK_ codes, see:
         // https://msdn.microsoft.com/en-us/library/windows/desktop/dd375731(v=vs.85).aspx
@@ -160,6 +163,9 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
         else if (keycode >= KeyEvent.KEYCODE_F1 &&
                  keycode <= KeyEvent.KEYCODE_F12) {
             translated = (keycode - KeyEvent.KEYCODE_F1) + VK_F1;
+        }
+        else if (keycode >= KeyEvent.KEYCODE_F13 && keycode <= KeyEvent.KEYCODE_F24) {
+            translated = (keycode - KeyEvent.KEYCODE_F13) + VK_F1 + 12;
         }
         else {
             switch (keycode) {
@@ -200,6 +206,7 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
                 break;
                 
             case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
                 translated = 0x0d;
                 break;
 
@@ -343,6 +350,14 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
 
             case KeyEvent.KEYCODE_NUMPAD_ADD:
                 translated = 0x6B;
+                break;
+
+            case KeyEvent.KEYCODE_NUMPAD_COMMA:
+                translated = 0x6c; // VK_SEPARATOR
+                break;
+
+            case KeyEvent.KEYCODE_NUMPAD_EQUALS:
+                translated = 0xbb;
                 break;
 
             case KeyEvent.KEYCODE_NUMPAD_DOT:

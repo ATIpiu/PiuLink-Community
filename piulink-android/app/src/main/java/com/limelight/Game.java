@@ -151,6 +151,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private boolean connecting = false;
     private boolean connected = false;
     private long connectionStartedAt;
+    private boolean firstVideoFrameRendered;
     private long stageStartedAt;
     private boolean autoEnterPip = false;
     private boolean streamPageStopped;
@@ -273,6 +274,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private static final int CONTENT_ADAPTIVE_MAX_ATTEMPTS = 8;
     private AutoBitrateManager.Session autoBitrateSession;
     private String inviteRouteStatus = "";
+    private int connectionRouteLabel = R.string.route_address;
     private int lastRequestedNetworkBitrate;
     private final Runnable restoreInviteBitrate = this::restoreNetworkTargetAfterModeChange;
 
@@ -446,7 +448,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         setContentView(R.layout.activity_game);
 
         // Start the spinner
-        spinner = SpinnerDialog.displayDialog(this, R.string.conn_establishing_title,
+        spinner = SpinnerDialog.displayConnection(this, R.string.conn_establishing_title,
                 getResources().getString(R.string.conn_establishing_msg), true);
 
         // Read the stream preferences
@@ -578,6 +580,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         pcName = Game.this.getIntent().getStringExtra(EXTRA_PC_NAME);
 
         String host = Game.this.getIntent().getStringExtra(EXTRA_HOST);
+        connectionRouteLabel = com.limelight.computers.DirectInviteTunnel.isEndpoint(host)
+                ? R.string.route_invitation
+                : NetHelper.isPrivateHostAddress(host) ? R.string.route_lan : R.string.route_address;
+        spinner.setMessage(getString(R.string.connection_progress_detail,
+                getString(connectionRouteLabel), getString(R.string.conn_establishing_msg)));
         if (com.limelight.computers.DirectInviteTunnel.isEndpoint(host) && NetHelper.isActiveNetworkVpn(this)) {
             inviteRouteStatus = "\n" + getString(com.limelight.computers.DirectInviteTunnel.routeLabel(host));
         }
@@ -2768,6 +2775,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     @Override
+    public void onFirstVideoFrameRendered() {
+        runOnUiThread(() -> {
+            firstVideoFrameRendered = true;
+            if (spinner != null) {
+                spinner.dismiss();
+                spinner = null;
+            }
+        });
+    }
+
+    @Override
     public void onVideoSizeRendered(int width, int height) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed() || width <= 0 || height <= 0 ||
@@ -3512,9 +3530,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void offerInviteRecoveryRetry(int attempt) {
-        com.limelight.utils.ReminderPreferences.retryNotice(this, R.string.monitor_unavailable,
-                R.string.conn_terminated_title, getString(R.string.p2p_recovery_failed), R.string.screen_retry_connection,
-                () -> prepareReplacementStream(attempt), this::cancelTvReconnect);
+        new TouchDialog(this)
+                .setTitle(R.string.conn_terminated_title)
+                .setMessage(R.string.p2p_recovery_failed)
+                .setNeutralButton(R.string.diag_upload, (dialog, which) -> {
+                    startActivity(new Intent(this, com.limelight.preferences.LogActivity.class));
+                    cancelTvReconnect();
+                })
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelTvReconnect())
+                .setPositiveButton(R.string.screen_retry_connection, (dialog, which) -> prepareReplacementStream(attempt))
+                .setOnCancelListener(dialog -> cancelTvReconnect())
+                .show();
     }
 
     private void prepareReplacementDisplay(int attempt) {
@@ -4954,7 +4980,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             @Override
             public void run() {
                 if (spinner != null) {
-                    spinner.setMessage(getResources().getString(R.string.conn_starting) + " " + stage);
+                    spinner.setMessage(getString(R.string.connection_progress_detail,
+                            getString(connectionRouteLabel), stage));
                 }
             }
         });
@@ -5325,18 +5352,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         int methodLabel = "trusted".equals(method) ? R.string.device_trusted_session : "once".equals(method) ?
                 R.string.device_once_session : "password".equals(method) ? R.string.device_password_session : 0;
         String connection = methodLabel == 0 ? label : label + " · " + getString(methodLabel);
-        runOnUiThread(() -> android.widget.Toast.makeText(this, connection + "\n" + getString(R.string.device_connection_warning),
-                android.widget.Toast.LENGTH_LONG).show());
         LimeLog.info("PiuLink stream connected in " +
                 (connectionStartedAt == 0 ? 0 : SystemClock.elapsedRealtime() - connectionStartedAt) + " ms");
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (spinner != null) {
-                    spinner.dismiss();
-                    spinner = null;
-                }
-
                 // A late handshake must not resurrect a stream after Home/lock/exit.
                 if (streamPageStopped || isFinishing() || isDestroyed()) {
                     if (connecting && conn != null) {
@@ -5345,6 +5365,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     return;
                 }
                 connected = true; syncKeyboardOwner();
+                if (spinner != null && !firstVideoFrameRendered)
+                    spinner.setMessage(getString(R.string.connection_waiting_first_frame));
+                com.limelight.utils.ReminderNotifications.show(Game.this, R.string.reminder_stream_connected,
+                        getText(R.string.reminder_stream_connected),
+                        connection + "\n" + getString(R.string.device_connection_warning), false);
 
                 if (television) TvLastSession.connected(Game.this, getIntent());
                 updateInputHints();

@@ -1,112 +1,59 @@
 package com.limelight.utils;
 
-import java.util.ArrayList;
-import java.util.Iterator;
-
 import android.app.Activity;
-import android.app.ProgressDialog;
-import android.content.DialogInterface;
-import android.content.DialogInterface.OnCancelListener;
+import java.util.ArrayList;
 
-public class SpinnerDialog implements Runnable,OnCancelListener {
-    private final int title;
-    private final String message;
-    private final Activity activity;
-    private ProgressDialog progress;
-    private final boolean finish;
+public final class SpinnerDialog {
+    // These are accessed only on the Android UI thread, including calls from stream workers.
+    private static final ArrayList<SpinnerDialog> active = new ArrayList<>();
+    private final Activity owner;
+    private ReminderNotifications.Progress progress;
 
-    private static final ArrayList<SpinnerDialog> rundownDialogs = new ArrayList<>();
+    private SpinnerDialog(Activity owner) { this.owner = owner; }
 
-    private SpinnerDialog(Activity activity, int title, String message, boolean finish)
-    {
-        this.activity = activity;
-        this.title = title;
-        this.message = message;
-        this.progress = null;
-        this.finish = finish;
+    public static SpinnerDialog displayDialog(Activity owner, int title, String message, boolean finish) {
+        return display(owner, title, message, finish, false);
     }
 
-    public static SpinnerDialog displayDialog(Activity activity, int title, String message, boolean finish)
-    {
-        SpinnerDialog spinner = new SpinnerDialog(activity, title, message, finish);
-        activity.runOnUiThread(spinner);
+    public static SpinnerDialog displayConnection(Activity owner, int title, String message, boolean finish) {
+        return display(owner, title, message, finish, true);
+    }
+
+    private static SpinnerDialog display(Activity owner, int title, String message, boolean finish, boolean connection) {
+        SpinnerDialog spinner = new SpinnerDialog(owner);
+        owner.runOnUiThread(() -> {
+            if (owner.isFinishing() || owner.isDestroyed()) return;
+            Runnable cancel = () -> {
+                spinner.dismiss();
+                if (finish) owner.finish();
+            };
+            spinner.progress = connection
+                    ? ReminderNotifications.connectionProgress(owner, title, owner.getText(title), message, cancel)
+                    : ReminderNotifications.progress(owner, title, owner.getText(title), message, cancel);
+            active.add(spinner);
+        });
         return spinner;
     }
 
-    public static void closeDialogs(Activity activity)
-    {
-        synchronized (rundownDialogs) {
-            Iterator<SpinnerDialog> i = rundownDialogs.iterator();
-            while (i.hasNext()) {
-                SpinnerDialog dialog = i.next();
-                if (dialog.activity == activity) {
-                    i.remove();
-                    if (dialog.progress.isShowing()) {
-                        dialog.progress.dismiss();
-                    }
-                }
-            }
-        }
-    }
-
-    public void dismiss()
-    {
-        // Running again with progress != null will destroy it
-        activity.runOnUiThread(this);
-    }
-
-    public void setMessage(final String message)
-    {
-        activity.runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (progress != null && progress.isShowing()) progress.setMessage(message);
+    public static void closeDialogs(Activity owner) {
+        owner.runOnUiThread(() -> {
+            for (SpinnerDialog spinner : new ArrayList<>(active)) {
+                if (spinner.owner == owner) spinner.dismiss();
             }
         });
     }
 
-    @Override
-    public void run() {
-
-        // If we're dying, don't bother doing anything
-        if (activity.isFinishing()) {
-            return;
-        }
-
-        if (progress == null)
-        {
-            progress = new ProgressDialog(activity);
-
-            progress.setTitle(title);
-            progress.setMessage(message);
-            progress.setProgressStyle(ProgressDialog.STYLE_SPINNER);
-            progress.setOnCancelListener(this);
-
-            progress.setCancelable(true);
-            progress.setCanceledOnTouchOutside(false);
-
-
-            synchronized (rundownDialogs) {
-                if (ReminderPreferences.showProgress(activity, progress, activity.getText(title), title))
-                    rundownDialogs.add(this);
+    public void dismiss() {
+        owner.runOnUiThread(() -> {
+            active.remove(this);
+            if (progress != null) {
+                progress.dismiss();
+                progress = null;
             }
-        }
-        else
-        {
-            synchronized (rundownDialogs) {
-                if (rundownDialogs.remove(this) && progress.isShowing()) {
-                    progress.dismiss();
-                }
-            }
-        }
+        });
     }
 
-    @Override
-    public void onCancel(DialogInterface dialog) {
-        synchronized (rundownDialogs) {
-            rundownDialogs.remove(this);
-        }
-
-        if (finish) activity.finish();
+    public void setMessage(String message) {
+        owner.runOnUiThread(() -> { if (progress != null) progress.setMessage(message); });
     }
 }

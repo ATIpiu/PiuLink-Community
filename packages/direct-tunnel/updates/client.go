@@ -190,12 +190,27 @@ func digestFile(path string) string {
 
 // Prepare never installs or executes the result. A failed attempt only discards its own temporary file.
 func Prepare(channel, installed, cache, seed string) (*Result, error) {
+	return prepareUpdate(channel, installed, cache, seed, "", "")
+}
+
+// PrepareConfirmed downloads only the release identified by the caller's confirmation.
+func PrepareConfirmed(channel, installed, cache, seed, confirmedVersion, confirmedSHA256 string) (*Result, error) {
+	if _, ok := version(confirmedVersion); !ok || !hashRE.MatchString(confirmedSHA256) {
+		return nil, errors.New("invalid confirmed release")
+	}
+	return prepareUpdate(channel, installed, cache, seed, confirmedVersion, confirmedSHA256)
+}
+
+func prepareUpdate(channel, installed, cache, seed, confirmedVersion, confirmedSHA256 string) (*Result, error) {
 	r, err := Check(channel, installed)
 	if err != nil {
 		return nil, err
 	}
 	if r == nil {
 		return nil, errors.New("already up to date")
+	}
+	if confirmedVersion != "" && (r.Version != confirmedVersion || r.SHA256 != confirmedSHA256) {
+		return nil, errors.New("the available release changed; check for updates again")
 	}
 	address := r.CDNURL
 	if address == "" {

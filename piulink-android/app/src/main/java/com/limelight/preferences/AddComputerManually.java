@@ -16,7 +16,7 @@ import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.ServerHelper;
-import android.app.ProgressDialog;
+import com.limelight.utils.ReminderNotifications;
 import com.limelight.utils.TailscaleLauncher;
 import com.limelight.utils.UiHelper;
 
@@ -41,18 +41,20 @@ public class AddComputerManually extends ThemedActivity {
     public static final String EXTRA_ROUTE_HOST = "labs.atipiu.piulink.ROUTE_HOST";
     public static final String EXTRA_ROUTE_KEY = "labs.atipiu.piulink.ROUTE_KEY";
     private TextView hostText;
+    private TextView addressError;
+    private TextView passwordHelp;
     private android.widget.EditText connectionPassword;
     private ComputerManagerService.ComputerManagerBinder managerBinder;
     private Thread addThread;
     private android.os.CancellationSignal accessCancellation;
-    private ProgressDialog progress;
+    private ReminderNotifications.Progress progress;
     private boolean serviceBound;
     private boolean visible;
     private String autoAddHost;
     private URI pendingAddress;
     private String pendingHostId;
     private boolean forcePunch;
-    private boolean requestOwner;
+    private boolean pendingOwnerApproval;
     private String confirmedPin;
     private View requestOwnerButton;
     private final ServiceConnection serviceConnection = new ServiceConnection() {
@@ -65,7 +67,7 @@ public class AddComputerManually extends ThemedActivity {
         public void onServiceDisconnected(ComponentName name) {
             managerBinder = null;
             cancelAdd();
-            if (visible && !isFinishing()) hostText.setError(getString(R.string.error_manager_not_running));
+            if (visible && !isFinishing()) showAddressError(R.string.error_manager_not_running);
         }
     };
 
@@ -135,6 +137,10 @@ public class AddComputerManually extends ThemedActivity {
     }
 
     private void submitAddress(String raw, boolean punch, String expectedHostId) {
+        submitAddress(raw, punch, expectedHostId, false);
+    }
+
+    private void submitAddress(String raw, boolean punch, String expectedHostId, boolean askOwner) {
         if (pendingAddress != null || addThread != null) return;
         URI presentation = com.limelight.computers.HostInvite.parsePresentation(raw.trim());
         if (presentation != null) {
@@ -144,31 +150,26 @@ public class AddComputerManually extends ThemedActivity {
                 startActivity(browser);
                 hostText.setText("");
             } catch (android.content.ActivityNotFoundException unavailable) {
-                hostText.setError(getString(R.string.no_presentation_browser));
+                showAddressError(R.string.no_presentation_browser);
             }
             return;
         }
         URI parsed = com.limelight.computers.HostInvite.parseUri(raw.trim());
         if (parsed == null && !punch) parsed = parseRawUserInputToUri(raw);
         if (parsed == null) {
-            hostText.setError(getString(raw.trim().isEmpty() ? R.string.connect_input_empty : R.string.connect_input_invalid));
+            showAddressError(raw.trim().isEmpty() ? R.string.connect_input_empty : R.string.connect_input_invalid);
             hostText.requestFocus();
             return;
         }
         if ("https".equals(parsed.getScheme()) && com.limelight.piulink.InviteVpnChoice.offer(this,
-                () -> submitAddress(raw, punch, expectedHostId))) return;
-        hostText.setError(null);
+                () -> submitAddress(raw, punch, expectedHostId, askOwner))) return;
+        showAddressError(0);
         pendingAddress = parsed;
+        pendingOwnerApproval = askOwner;
         pendingHostId = expectedHostId;
         forcePunch = punch;
-        progress = new ProgressDialog(this);
-        progress.setTitle(R.string.title_add_pc);
-        progress.setMessage(getString("https".equals(parsed.getScheme()) ? R.string.invite_finding : R.string.msg_add_pc));
-        progress.setCanceledOnTouchOutside(false);
-        progress.setButton(ProgressDialog.BUTTON_NEGATIVE, getText(android.R.string.cancel), (d, w) -> cancelAdd());
-        progress.setOnCancelListener(d -> cancelAdd());
-        com.limelight.utils.ReminderPreferences.showProgress(this, progress,
-                getText(R.string.title_add_pc), R.string.title_add_pc);
+        progress = ReminderNotifications.progress(this, R.string.title_add_pc, getText(R.string.title_add_pc),
+                getText("https".equals(parsed.getScheme()) ? R.string.invite_finding : R.string.msg_add_pc), this::cancelAdd);
         startPendingAdd();
     }
 
@@ -179,8 +180,7 @@ public class AddComputerManually extends ThemedActivity {
         String expectedHostId = pendingHostId != null ? pendingHostId : getIntent().getStringExtra(EXTRA_EXPECTED_HOST);
         pendingAddress = null;
         String supplied = connectionPassword.getText().length() == 0 ? null : connectionPassword.getText().toString();
-        boolean askOwner = requestOwner;
-        requestOwner = false;
+        boolean askOwner = pendingOwnerApproval;
         String pin = confirmedPin;
         ComputerManagerService.ComputerManagerBinder binder = managerBinder;
         var cancellation = new android.os.CancellationSignal();
@@ -202,8 +202,7 @@ public class AddComputerManually extends ThemedActivity {
                         .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.device_match, (dlg, w) -> {
                             if (!address.equals(parseRawUserInputToUri(hostText.getText().toString()))) return;
                             confirmedPin = first.fingerprint;
-                            requestOwner = askOwner;
-                            submitAddress(hostText.getText().toString(), punch, expectedHostId);
+                            submitAddress(hostText.getText().toString(), punch, expectedHostId, askOwner);
                         }).show();
                 });
                 return;
@@ -238,15 +237,22 @@ public class AddComputerManually extends ThemedActivity {
                     requestOwnerButton.setVisibility(View.VISIBLE);
                     connectionPassword.setVisibility(View.VISIBLE);
                     connectionPassword.setText("");
-                    connectionPassword.setError(message == R.string.device_access_password_wrong ? getString(message) : null);
-                    if (message == R.string.device_approval_timeout || message == R.string.device_approval_no_reply) {
-                        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-                    }
+                    showPasswordHelp(message == R.string.device_access_password ? 0 : message);
                     connectionPassword.requestFocus();
                     connectionPassword.post(() -> {
                         if (visible && !isFinishing())
                             getSystemService(InputMethodManager.class).showSoftInput(connectionPassword, InputMethodManager.SHOW_IMPLICIT);
                     });
+                } else if (message == R.string.invite_punch_failed_entry_open ||
+                        message == R.string.invite_punch_failed_entry_unknown ||
+                        message == R.string.invite_tunnel_host_unreachable) {
+                    new com.limelight.utils.TouchDialog(this)
+                            .setTitle(R.string.conn_error_title)
+                            .setMessage(message)
+                            .setNeutralButton(R.string.diag_upload, (dialog, which) ->
+                                    startActivity(new Intent(this, LogActivity.class)))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
                 } else if (expectedHostId != null && getIntent().hasExtra(EXTRA_ROUTE_HOST)) {
                     Dialog.displayDialog(this, R.string.conn_error_title, getString(message), () -> {
                         if (visible && managerBinder != null && !isFinishing()) {
@@ -408,7 +414,7 @@ public class AddComputerManually extends ThemedActivity {
         if (value == null || value.length() > 8192 ||
                 (com.limelight.computers.HostInvite.parseUri(value) == null &&
                  com.limelight.computers.HostInvite.parsePresentation(value) == null)) {
-            hostText.setError(getString(R.string.invalid_invite_qr));
+            showAddressError(R.string.invalid_invite_qr);
             return;
         }
         hostText.setText(value);
@@ -427,6 +433,8 @@ public class AddComputerManually extends ThemedActivity {
         bindLocalModel();
 
         this.hostText = findViewById(R.id.hostTextView);
+        addressError = findViewById(R.id.connectionAddressError);
+        passwordHelp = findViewById(R.id.connectionPasswordHelp);
         View scan = findViewById(R.id.scanInvite);
         if (scan != null) {
             scan.setVisibility(getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY) ? View.VISIBLE : View.GONE);
@@ -436,10 +444,8 @@ public class AddComputerManually extends ThemedActivity {
                             .setOrientationLocked(false).setBeepEnabled(false).setBarcodeImageEnabled(false).createScanIntent(this), 4726));
         }
         requestOwnerButton = findViewById(R.id.requestOwner);
-        requestOwnerButton.setOnClickListener(view -> {
-            requestOwner = true;
-            submitAddress(hostText.getText().toString(), forcePunch, pendingHostId);
-        });
+        requestOwnerButton.setOnClickListener(view ->
+                submitAddress(hostText.getText().toString(), forcePunch, pendingHostId, true));
         this.connectionPassword = findViewById(R.id.connectionPassword);
         android.widget.Button togglePassword = findViewById(R.id.togglePassword);
         togglePassword.setOnClickListener(view -> {
@@ -492,11 +498,11 @@ public class AddComputerManually extends ThemedActivity {
             public void afterTextChanged(android.text.Editable s) {}
             public void onTextChanged(CharSequence s, int start, int before, int count) {
                 confirmedPin = null;
-                requestOwner = false;
+                showAddressError(0);
                 connectionPassword.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
                 togglePassword.setText(R.string.access_show);
                 connectionPassword.setText("");
-                connectionPassword.setError(null);
+                showPasswordHelp(0);
                 updateInviteAction(punch);
             }
         });
@@ -535,7 +541,7 @@ public class AddComputerManually extends ThemedActivity {
                 if (key.equals(route.key)) { connectRoute(host, route); return; }
             }
         }
-        hostText.setError(getString(R.string.history_route_gone));
+        showAddressError(R.string.history_route_gone);
     }
 
     private void connectRoute(com.limelight.computers.ConnectionHistory host, com.limelight.computers.ConnectionHistory.Route route) {
@@ -543,15 +549,25 @@ public class AddComputerManually extends ThemedActivity {
     }
 
     private void showHistory() {
-        if (managerBinder == null) { hostText.setError(getString(R.string.error_manager_not_running)); return; }
+        if (managerBinder == null) { showAddressError(R.string.error_manager_not_running); return; }
         ConnectionRoutePicker.show(this, managerBinder, null, this::connectRoute);
     }
 
     // Returns true if the event should be eaten
     private boolean handleDoneEvent() {
-        if (!serviceBound) hostText.setError(getString(R.string.error_manager_not_running));
+        if (!serviceBound) showAddressError(R.string.error_manager_not_running);
         else if (connectionPassword.length() > 0) submitAddress(hostText.getText().toString(), forcePunch, pendingHostId);
         else submitAddress(hostText.getText().toString());
         return true;
+    }
+
+    private void showAddressError(int message) {
+        if (message != 0) addressError.setText(message);
+        addressError.setVisibility(message == 0 ? View.GONE : View.VISIBLE);
+    }
+
+    private void showPasswordHelp(int message) {
+        passwordHelp.setText(message == 0 ? R.string.access_password_hint : message);
+        passwordHelp.setTextColor(getColor(message == 0 ? R.color.piulink_text_secondary : R.color.piulink_danger));
     }
 }

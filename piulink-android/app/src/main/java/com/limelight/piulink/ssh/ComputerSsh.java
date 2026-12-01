@@ -127,10 +127,11 @@ public final class ComputerSsh {
             return;
         }
         String address = computer.activeAddress.address;
-        AlertDialog loading = new TouchDialog(activity).setTitle(R.string.ssh_title)
-                .setMessage(R.string.ssh_reading_host).setNegativeButton(android.R.string.cancel, null).create();
-        boolean shown = com.limelight.utils.ReminderPreferences.showProgress(activity, loading,
-                activity.getText(R.string.ssh_title), R.string.ssh_reading_host);
+        java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        com.limelight.utils.ReminderNotifications.Progress loading =
+                com.limelight.utils.ReminderNotifications.progress(activity, R.string.ssh_reading_host,
+                        activity.getText(R.string.ssh_title), activity.getText(R.string.ssh_reading_host),
+                        () -> cancelled.set(true));
         new Thread(() -> {
             SshProfile result = null;
             boolean windows = false;
@@ -153,9 +154,8 @@ public final class ComputerSsh {
             } finally { if (connection != null) connection.disconnect(); }
             SshProfile profile = result; boolean isWindows = windows;
             activity.runOnUiThread(() -> {
-                if (shown && !loading.isShowing()) return;
                 loading.dismiss();
-                if (activity.isFinishing() || activity.isDestroyed()) return;
+                if (cancelled.get() || activity.isFinishing() || activity.isDestroyed()) return;
                 if (profile == null) {
                     com.limelight.utils.ReminderPreferences.offerAction(activity, R.string.reminder_ssh,
                             R.string.ssh_title, R.string.ssh_host_update_needed, R.string.monitor_refresh,

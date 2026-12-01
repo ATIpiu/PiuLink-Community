@@ -18,6 +18,8 @@ import com.limelight.LimeLog;
 /** Receives files from previously approved computers without involving SSH. */
 public final class FileReceiveService extends Service {
     private static final String CHANNEL = "piulink-files";
+    private static final int PORT = 48012;
+    private static final int LISTENER_ERROR_NOTIFICATION = 48013;
     private volatile ServerSocket listener;
     private final Object lifecycle = new Object();
     private volatile boolean stopping;
@@ -52,8 +54,9 @@ public final class FileReceiveService extends Service {
         super.onCreate();
         if (Build.VERSION.SDK_INT >= 26)
             getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(CHANNEL, "文件传输", NotificationManager.IMPORTANCE_LOW));
-        if (Build.VERSION.SDK_INT >= 29) startForeground(48012, notification("已准备好接收电脑文件"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
-        else startForeground(48012, notification("已准备好接收电脑文件"));
+        Notification starting = notification(getString(R.string.file_receiver_starting));
+        if (Build.VERSION.SDK_INT >= 29) startForeground(PORT, starting, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        else startForeground(PORT, starting);
         android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wifi != null) {
             wifiLock = wifi.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "PiuLink:FileReceiver");
@@ -65,7 +68,7 @@ public final class FileReceiveService extends Service {
             networkCallback = new android.net.ConnectivityManager.NetworkCallback() {
                 private void changed() {
                     synchronized (lifecycle) {
-                        if (stopping) return;
+                        if (stopping || listener == null) return;
                         main.removeCallbacks(refreshAddress);
                         main.postDelayed(refreshAddress, 2000); // Coalesce route changes, then publish the new LAN/Tailscale address.
                     }
@@ -80,11 +83,21 @@ public final class FileReceiveService extends Service {
                         .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), networkCallback);
             } catch (RuntimeException error) { networkCallback = null; LimeLog.errEvent("transfer.android.network_callback_failed", "file-transfer", "network refresh callback unavailable", error, null, null); }
         }
-        new Thread(() -> {
+        new Thread(this::listen, "PiuLink file receiver").start();
+    }
+
+    private void listen() {
+        for (int attempt = 0; !stopping; attempt++) {
             try (ServerSocket server = new ServerSocket()) {
                 synchronized (lifecycle) {
                     if (stopping) return;
-                    server.setReuseAddress(true); server.bind(new InetSocketAddress(48012)); listener = server;
+                    server.setReuseAddress(true);
+                    server.bind(new InetSocketAddress(PORT));
+                    listener = server;
+                    NotificationManager notifications = getSystemService(NotificationManager.class);
+                    notifications.cancel(LISTENER_ERROR_NOTIFICATION);
+                    notifications.notify(PORT, notification(getString(R.string.file_receiver_ready)));
+                    main.post(refreshAddress);
                 }
                 while (!stopping) {
                     Socket socket = server.accept();
@@ -95,19 +108,30 @@ public final class FileReceiveService extends Service {
                         catch (RejectedExecutionException error) { clients.remove(socket); socket.close(); }
                     }
                 }
+                return;
             } catch (IOException error) {
-                if (!stopping) {
-                    LimeLog.errEvent("transfer.android.listener_failed", "file-transfer", "file receiver cannot listen or accept", error, null, LimeLog.fields("port", 48012));
-                    getSystemService(NotificationManager.class).notify(48013, notification("文件接收服务未就绪，请重新打开 PiuLink，并检查 TCP 48012 端口占用。"));
+                boolean bindFailed = error instanceof BindException;
+                if (bindFailed && attempt < 3 && !stopping) {
+                    SystemClock.sleep(250L << attempt);
+                    continue;
+                }
+                synchronized (lifecycle) {
+                    if (stopping) return;
+                    listener = null;
+                    LimeLog.errEvent("transfer.android.listener_failed", "file-transfer", "file receiver cannot listen or accept", error, null, LimeLog.fields("port", PORT));
+                    int message = bindFailed ? R.string.file_receiver_port_busy : R.string.file_receiver_unavailable;
+                    getSystemService(NotificationManager.class).notify(LISTENER_ERROR_NOTIFICATION, notification(getString(message)));
                     stopSelf();
                 }
+                return;
             }
-        }, "PiuLink file receiver").start();
+        }
     }
+
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         // Re-pairing with the existing token is silent and updates the Host's saved peer
         // address. This is required after Wi-Fi, DHCP, or Tailscale changes.
-        FileTransferClient.refreshKnownPairings(this);
+        if (listener != null) FileTransferClient.refreshKnownPairings(this);
         return START_STICKY;
     }
     @Override public IBinder onBind(Intent intent) { return null; }

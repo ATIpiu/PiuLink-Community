@@ -2,6 +2,7 @@ package com.limelight.piulink;
 
 import android.content.SharedPreferences;
 import android.view.KeyEvent;
+import com.limelight.binding.input.KeyboardTranslator;
 import com.limelight.nvstream.input.KeyboardPacket;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -13,12 +14,10 @@ public final class KeyboardCustomization {
     public static final List<Integer> KEYS;
     static {
         ArrayList<Integer> keys = new ArrayList<>();
-        int[] special = {113,114,57,58,59,60,117,118,115,61,66,62,111,67,112,122,123,92,93,19,20,21,22,
-                124,68,69,70,71,72,73,74,75,76,55,56};
-        for (int code : special) keys.add(code);
-        for (int code = KeyEvent.KEYCODE_A; code <= KeyEvent.KEYCODE_Z; code++) keys.add(code);
-        for (int code = KeyEvent.KEYCODE_0; code <= KeyEvent.KEYCODE_9; code++) keys.add(code);
-        for (int code = KeyEvent.KEYCODE_F1; code <= KeyEvent.KEYCODE_F12; code++) keys.add(code);
+        int last = Math.max(KeyEvent.getMaxKeyCode(), KeyEvent.KEYCODE_F24);
+        for (int code = 1; code <= last; code++) {
+            if (KeyboardTranslator.translateKeyCode(code) != 0) keys.add(code);
+        }
         KEYS = Collections.unmodifiableList(keys);
     }
 
@@ -49,12 +48,28 @@ public final class KeyboardCustomization {
     }
 
     public int target(int source) { return targets.get(source, source); }
-    public void setTarget(int source, int target) {
+    public List<Integer> mappedKeys() {
+        List<Integer> keys = new ArrayList<>();
+        for (int i = 0; i < targets.size(); i++) keys.add(targets.keyAt(i));
+        return keys;
+    }
+
+    public void saveMapping(int original, int source, int target) {
         SharedPreferences.Editor edit = prefs.edit();
-        if (source == target) edit.remove("stream.key." + source);
-        else edit.putInt("stream.key." + source, target);
+        if (original != KeyEvent.KEYCODE_UNKNOWN && original != source) {
+            targets.delete(original);
+            edit.remove("stream.key." + original);
+        }
+        if (source == target) {
+            targets.delete(source);
+            edit.remove("stream.key." + source);
+        } else {
+            targets.put(source, target);
+            edit.putInt("stream.key." + source, target);
+        }
         edit.apply();
     }
+
     public ShortcutChord chord(String action) {
         ShortcutChord fallback = ShortcutChord.forAction(action);
         int value = prefs.getInt("stream.chord." + action, -1);
@@ -80,6 +95,13 @@ public final class KeyboardCustomization {
     }
 
     public static String label(int code) {
+        if (code >= KeyEvent.KEYCODE_F13 && code <= KeyEvent.KEYCODE_F24) {
+            return "F" + (13 + code - KeyEvent.KEYCODE_F13);
+        }
+        if (code == KeyEvent.KEYCODE_SYSRQ) return "Print Screen";
+        if (code == KeyEvent.KEYCODE_BREAK) return "Pause";
+        if (code == KeyEvent.KEYCODE_NUMPAD_ENTER) return "Numpad Enter (Enter)";
+        if (code == KeyEvent.KEYCODE_NUMPAD_EQUALS) return "Numpad = (=)";
         return KeyEvent.keyCodeToString(code).replace("KEYCODE_", "").replace("META_", "WIN_")
                 .replace("FORWARD_DEL", "Delete").replaceAll("^DEL$", "Backspace")
                 .replace("_LEFT", " (L)").replace("_RIGHT", " (R)").replace('_', ' ');

@@ -477,7 +477,7 @@ public class MobileFeatureAuditTest {
         AppView view = controller.get();
         ComputerManagerService service = Robolectric.buildService(ComputerManagerService.class).get();
         int[] reads = {0};
-        setField(view, "poller", service.new ApplistPoller(pc, true) {
+        setField(view, "poller", service.new ApplistPoller(pc, true, false) {
             @Override public void pollNow() { reads[0]++; }
         });
         Class<?>[] arguments = {String.class};

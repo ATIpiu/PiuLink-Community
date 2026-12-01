@@ -1,6 +1,7 @@
 package com.limelight.utils;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.preference.PreferenceManager;
 import android.widget.CheckBox;
@@ -19,14 +20,15 @@ public final class ReminderPreferences {
             R.string.ssh_reading_host, R.string.ssh_computer_setup_hint,
             R.string.tv_leave_title, R.string.applist_quit_confirmation, R.string.delete_pc_msg,
             R.string.title_add_pc, R.string.tv_connection_lost, R.string.logs_clear, R.string.ssh_forget, R.string.route_remove, R.string.monitor_end_and_switch,
-            R.string.monitor_unavailable, R.string.monitor_prepare_failed_title, R.string.screen_use_desktop
+            R.string.monitor_unavailable, R.string.monitor_prepare_failed_title, R.string.screen_use_desktop,
+            R.string.reminder_stream_connected
     };
 
     private ReminderPreferences() {}
-    private static SharedPreferences prefs(Activity a) { return PreferenceManager.getDefaultSharedPreferences(a); }
-    private static String key(Activity a, int topic) { return "reminder.show." + a.getResources().getResourceEntryName(topic); }
+    private static SharedPreferences prefs(Context a) { return PreferenceManager.getDefaultSharedPreferences(a); }
+    private static String key(Context a, int topic) { return "reminder.show." + a.getResources().getResourceEntryName(topic); }
 
-    private static boolean enabled(Activity a, int topic) {
+    private static boolean enabled(Context a, int topic) {
         String name = a.getResources().getResourceEntryName(topic);
         SharedPreferences legacy = a.getSharedPreferences("piulink_suppressed_dialogs", Activity.MODE_PRIVATE);
         boolean previousVpnChoice = topic == R.string.invite_vpn_choice_title &&
@@ -42,8 +44,12 @@ public final class ReminderPreferences {
         }
     }
 
-    public static boolean shouldShow(Activity a, int topic) {
+    public static boolean shouldShow(Context a, int topic) {
         return prefs(a).getBoolean(MASTER, true) && enabled(a, topic);
+    }
+
+    static void suppress(Context a, int topic) {
+        prefs(a).edit().putBoolean(key(a, topic), false).apply();
     }
 
     public static CheckBox addCheckbox(Activity a, TouchDialog builder) {
@@ -57,7 +63,7 @@ public final class ReminderPreferences {
     }
 
     public static void remember(Activity a, int topic, CheckBox choice) {
-        if (choice.isChecked()) prefs(a).edit().putBoolean(key(a, topic), false).apply();
+        if (choice.isChecked()) suppress(a, topic);
     }
 
     public static void offerAction(Activity a, int topic, int title, int message, int actionLabel, Runnable action) {
@@ -74,7 +80,6 @@ public final class ReminderPreferences {
     public static void retryNotice(Activity a, int topic, int title, String message, int retryLabel,
             Runnable retry, Runnable cancel) {
         if (!shouldShow(a, topic)) {
-            android.widget.Toast.makeText(a, message, android.widget.Toast.LENGTH_LONG).show();
             cancel.run();
             return;
         }

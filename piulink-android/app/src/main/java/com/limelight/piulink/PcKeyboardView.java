@@ -70,14 +70,25 @@ public final class PcKeyboardView extends LinearLayout {
                 if (android.os.Build.VERSION.SDK_INT >= 26)
                     key.setAutoSizeTextTypeUniformWithConfiguration(8, font, 1, TypedValue.COMPLEX_UNIT_SP);
                 key.setContentDescription(hide ? getResources().getString(R.string.hide_pc_keyboard) : KeyboardCustomization.label(code));
+                if (code == KeyEvent.KEYCODE_META_LEFT) {
+                    if (android.os.Build.VERSION.SDK_INT >= 26)
+                        key.setTooltipText(getResources().getText(R.string.pc_win_key_hint));
+                    key.setOnLongClickListener(v -> {
+                        modifiers ^= KeyboardPacket.MODIFIER_META;
+                        refreshKeys();
+                        return true;
+                    });
+                }
                 key.setOnClickListener(v -> {
                     if (hide) { close.run(); return; }
                     byte mod = KeyboardCustomization.modifier(code);
-                    if (mod != 0) {
+                    if (mod != 0 && code != KeyEvent.KEYCODE_META_LEFT) {
                         modifiers ^= mod;
                         refreshKeys();
                     } else {
-                        listener.press(code, modifiers);
+                        // A tap must send Win itself. Long press can still arm it for a chord.
+                        listener.press(code, code == KeyEvent.KEYCODE_META_LEFT
+                                ? (byte) (modifiers & ~KeyboardPacket.MODIFIER_META) : modifiers);
                         if (!lockModifiers) clearModifiers();
                     }
                 });
