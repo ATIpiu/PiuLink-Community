@@ -19,6 +19,99 @@ enum {
     PL_RTSP_PLAY_AUDIO,
 };
 
+typedef struct {
+    uint32_t videoFormat, featureFlags, encryptionSupported, encryptionRequested;
+    bool referenceFrameInvalidation;
+} PlRtspDescription;
+
+typedef struct {
+    const char *session;
+    size_t sessionLength;
+    uint32_t connectData;
+    uint16_t port;
+    bool portFromHeader;
+    unsigned char ping[16];
+} PlRtspSetupMetadata;
+
+extern bool pl_client_rtsp_description(const uint8_t *, int32_t, uint32_t, uint32_t,
+                                       PlRtspDescription *);
+extern void pl_client_rtsp_setup_metadata(int32_t, const char *, const char *, const char *,
+                                         PlRtspSetupMetadata *);
+
+typedef char PlRtspPingSizeCheck[
+    sizeof(AudioPingPayload.payload) == sizeof(((PlRtspSetupMetadata *)0)->ping) &&
+    sizeof(VideoPingPayload.payload) == sizeof(((PlRtspSetupMetadata *)0)->ping) ? 1 : -1];
+
+static int32_t rtspDescribeEffects(void *context, PRTSP_MESSAGE response) {
+    PSERVER_INFORMATION serverInfo = context;
+    PlRtspDescription description;
+    if (!pl_client_rtsp_description((const uint8_t *)response->payload, response->payloadLength,
+                                     StreamConfig.supportedVideoFormats, serverInfo->serverCodecModeSupport,
+                                     &description)) {
+        Limelog("RTSP DESCRIBE is missing its SDP payload\n");
+        return -1;
+    }
+    NegotiatedVideoFormat = description.videoFormat;
+    if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H264) &&
+            (StreamConfig.width > 4096 || StreamConfig.height > 4096)) {
+        Limelog("WARNING: Host PC doesn't support HEVC. Streaming at resolutions above 4K using H.264 will likely fail!\n");
+    }
+    ReferenceFrameInvalidationSupported = description.referenceFrameInvalidation;
+    if (!ReferenceFrameInvalidationSupported)
+        Limelog("Reference frame invalidation is not supported by this host\n");
+    SunshineFeatureFlags = description.featureFlags;
+    EncryptionFeaturesSupported = description.encryptionSupported;
+    EncryptionFeaturesRequested = description.encryptionRequested;
+    EncryptionFeaturesEnabled = 0;
+    return parseOpusConfigurations(response);
+}
+
+static void rtspCommitPort(uint16_t *port, const PlRtspSetupMetadata *metadata, const char *name) {
+    LC_ASSERT(*port == 0);
+    *port = metadata->port;
+    Limelog("%s port: %u%s\n", name, *port, metadata->portFromHeader ? "" : " (RTSP parsing failed)");
+}
+
+static int32_t rtspSetupEffects(int32_t step, PRTSP_MESSAGE response) {
+    const char *session = step == PL_RTSP_AUDIO ? getOptionContent(response->options, "Session") : NULL;
+    PlRtspSetupMetadata metadata;
+    pl_client_rtsp_setup_metadata(step, getOptionContent(response->options, "Transport"),
+        getOptionContent(response->options, step == PL_RTSP_CONTROL ? "X-SS-Connect-Data" : "X-SS-Ping-Payload"),
+        session, &metadata);
+
+    if (step == PL_RTSP_CONTROL) {
+        ControlConnectData = metadata.connectData;
+        rtspCommitPort(&ControlPortNumber, &metadata, "Control");
+        return 0;
+    }
+    if (step == PL_RTSP_VIDEO) {
+        memset(&VideoPingPayload, 0, sizeof(VideoPingPayload));
+        memcpy(VideoPingPayload.payload, metadata.ping, sizeof(metadata.ping));
+        rtspCommitPort(&VideoPortNumber, &metadata, "Video");
+        return 0;
+    }
+
+    rtspCommitPort(&AudioPortNumber, &metadata, "Audio");
+    memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
+    memcpy(AudioPingPayload.payload, metadata.ping, sizeof(metadata.ping));
+    // Audio was initialized before RTSP. Publish the port even when the next
+    // step fails because the response omitted a usable session ID.
+    notifyAudioPortNegotiationComplete();
+    if (session == NULL) {
+        Limelog("RTSP SETUP streamid=audio is missing session attribute\n");
+        return -1;
+    }
+    sessionIdString = metadata.session != NULL ? malloc(metadata.sessionLength + 1) : NULL;
+    if (sessionIdString == NULL) {
+        Limelog("Failed to duplicate session ID string\n");
+        return -1;
+    }
+    memcpy(sessionIdString, metadata.session, metadata.sessionLength);
+    sessionIdString[metadata.sessionLength] = '\0';
+    hasSessionId = true;
+    return 0;
+}
+
 static int32_t rtspExchange(void *context, int32_t step, const char *target) {
     static const char *labels[] = {
         "OPTIONS", "DESCRIBE", "SETUP streamid=audio", "SETUP streamid=video",
@@ -43,9 +136,9 @@ static int32_t rtspExchange(void *context, int32_t step, const char *target) {
     } else {
         switch (step) {
         case PL_RTSP_DESCRIBE: result = rtspDescribeEffects(context, &response); break;
-        case PL_RTSP_AUDIO: result = rtspAudioEffects(&response); break;
-        case PL_RTSP_VIDEO: rtspVideoEffects(&response); break;
-        case PL_RTSP_CONTROL: rtspControlEffects(&response); break;
+        case PL_RTSP_AUDIO:
+        case PL_RTSP_VIDEO:
+        case PL_RTSP_CONTROL: result = rtspSetupEffects(step, &response); break;
         }
     }
     freeMessage(&response);

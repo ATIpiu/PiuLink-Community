@@ -58,7 +58,8 @@ static PPLT_CRYPTO_CONTEXT encryptionCtx, decryptionCtx;
 
 static int fail, fail_step, description_flags;
 static int responses, frees, audio_notified;
-static char description[256], session[] = "abc-123;timeout=90", invalid_session[] = ";;";
+static char description[512], session[] = "abc-123;timeout=90", invalid_session[] = ";;";
+static char **metadata;
 
 static void enet_address_set_address(ENetAddress *address, struct sockaddr *remote, int size) { assert(size == AddrLen); }
 static void enet_address_set_port(ENetAddress *address, int port) { assert(port == RtspPortNumber); }
@@ -129,31 +130,33 @@ static bool sendVideoAnnounce(PRTSP_MESSAGE response, int *error) {
 #endif
 static void freeMessage(PRTSP_MESSAGE response) { frees++; }
 
-static bool parseSdpAttributeToUInt(const char *payload, const char *name, unsigned int *value) {
-    if (!(description_flags & 8)) return false;
-    if (strstr(name, "featureFlags")) *value = 71;
-    if (strstr(name, "Supported")) *value = 39;
-    if (strstr(name, "Requested")) *value = 35;
-    return true;
-}
 static int parseOpusConfigurations(PRTSP_MESSAGE response) { return fail == 3 ? -4 : 0; }
-static bool parseServerPortFromTransport(PRTSP_MESSAGE response, unsigned short *port) {
-    int step = (int)(uintptr_t)response->options - 1;
-    if (fail == 5 && (fail_step == step || fail_step == -1)) return false;
-    *port = (unsigned short)(55000 + step);
-    return true;
+static char *fixture_option(int index, char *fallback) {
+    if (!metadata) return fallback;
+    return strcmp(metadata[index], "-") ? metadata[index] : NULL;
 }
 static char *getOptionContent(void *options, const char *name) {
-    if (!strcmp(name, "Session")) return fail == 4 ? NULL : fail == 10 ? invalid_session : session;
-    if (!strcmp(name, "X-SS-Connect-Data")) return fail == 6 ? NULL : "0xaabbccdd";
-    return fail == 6 ? "short" : "0123456789abcdef";
+    if (!strcmp(name, "Transport")) {
+        static char transport[64];
+        int step = (int)(uintptr_t)options - 1;
+        if (fail == 5 && (fail_step == step || fail_step == -1)) return NULL;
+        snprintf(transport, sizeof(transport), "unicast;server_port=%d-%d", 55000 + step, 55001 + step);
+        return fixture_option(1, transport);
+    }
+    if (!strcmp(name, "Session")) return fail == 4 ? NULL : fail == 10 ? invalid_session : fixture_option(2, session);
+    if (!strcmp(name, "X-SS-Connect-Data")) return fail == 6 ? NULL : fixture_option(4, "0xaabbccdd");
+    return fail == 6 ? "short" : fixture_option(3, "0123456789abcdef");
 }
 static void notifyAudioPortNegotiationComplete(void) { audio_notified++; puts("audio-ready"); }
 
+#ifndef PORTED
+#include "metadata.inc"
+#endif
 #include "handshake.inc"
 
 int main(int argc, char **argv) {
-    if (argc != 15) return 2;
+    if (argc != 15 && argc != 20) return 2;
+    if (argc == 20) metadata = &argv[15];
     for (int index = 0; index < 3; index++) AppVersionQuad[index] = atoi(argv[index + 1]);
     StreamConfig.bitrate = atoi(argv[4]);
     StreamConfig.audioConfiguration = atoi(argv[5]) << 8;
@@ -164,10 +167,18 @@ int main(int argc, char **argv) {
     };
     StreamConfig.supportedVideoFormats = (int)strtoul(argv[9], NULL, 0);
     description_flags = atoi(argv[11]);
-    snprintf(description, sizeof(description), "v=0\r\n%s%s%s",
+    snprintf(description, sizeof(description), "v=0\r\n%s%s%s%s",
              description_flags & 1 ? "AV1/90000\r\n" : "",
              description_flags & 2 ? "sprop-parameter-sets=AAAAAU\r\n" : "",
-             description_flags & 4 ? "x-nv-video[0].refPicInvalidation\r\n" : "");
+             description_flags & 4 ? "x-nv-video[0].refPicInvalidation\r\n" : "",
+             description_flags & 8 ?
+             "a=x-ss-general.encryptionSupported:0x27\r\n"
+             "a=x-ss-general.encryptionRequested:043\r\n" : "");
+    if (description_flags & 8 && (!metadata || strcmp(metadata[0], "-"))) {
+        size_t length = strlen(description);
+        snprintf(description + length, sizeof(description) - length, "a=x-ss-general.featureFlags:%s\r\n",
+                 metadata ? metadata[0] : "71");
+    }
     fail = atoi(argv[12]);
     fail_step = atoi(argv[13]);
     int result = performRtspHandshake(&server);

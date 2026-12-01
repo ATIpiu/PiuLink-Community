@@ -18,7 +18,7 @@ def main():
     portable = here.parents[4] / "engines/rust/integration/portable"
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(portable))
-    from client import rtsp_handshake, rtsp_record
+    from client import windows_rtsp
 
     manifest = json.loads((here.parents[1] / "upstream.json").read_text(encoding="utf-8"))
     common = args.source.resolve() / "moonlight-common-c/moonlight-common-c"
@@ -41,6 +41,10 @@ def main():
     native = read("RtspConnection.c")
     start = native.index("static bool parseUrlAddrFromRtspUrlString(")
     write("url.inc", native[start:native.index("// SDP attributes are in the form", start)])
+    start = native.index("// Parse the server port from the Transport header")
+    port = native[start:native.index("// Parses the Opus configuration from an RTSP DESCRIBE response", start)]
+    start = native.index("// SDP attributes are in the form")
+    write("metadata.inc", port + native[start:native.index("// Perform RTSP Handshake", start)])
     defines = read("Limelight.h")
     defines = [line for line in defines.splitlines()
                if re.match(r"^#define (STREAM_CFG_|CHANNEL_COUNT_FROM_AUDIO_|VIDEO_FORMAT_|SCM_|CAPABILITY_SLOW_OPUS_DECODER)", line)]
@@ -54,9 +58,9 @@ def main():
     original.mkdir()
     candidate.mkdir()
     (original / "handshake.inc").write_text(native[native.index("// Perform RTSP Handshake"):], encoding="utf-8")
-    source = rtsp_handshake(rtsp_record(native))
+    source = windows_rtsp(native)
     (candidate / "handshake.inc").write_text(
-        source[source.index("extern uint32_t pl_client_rtsp_video_format("):], encoding="utf-8",
+        source[source.index("static void rtspPrepare("):], encoding="utf-8",
     )
     shutil.copyfile(portable / "client_rtsp_handshake.inc", candidate / "piulink_rtsp_handshake.inc")
     lib = work / "client_rtsp_handshake.lib"
@@ -75,9 +79,9 @@ def main():
     session_url = "rtspenc://[2001:db8::1]:48010/"
 
     def args_for(version=default, bitrate=15000, channels=2, remote=0, slow=0, url=session_url,
-                 client=0xff05, server=0x7f0300, sdp=15, failure=0, step=0, free_trace=0):
+                 client=0xff05, server=0x7f0300, sdp=15, failure=0, step=0, free_trace=0, metadata=()):
         return list(map(str, (*version, bitrate, channels, remote, slow, url,
-                              client, server, sdp, failure, step, free_trace)))
+                              client, server, sdp, failure, step, free_trace, *metadata)))
 
     cases = []
     seen = set()
@@ -107,6 +111,27 @@ def main():
         add("response-effect", failure=failure, step=-1)
     for failure in (7, 8, 9):
         add("enet-open", version=(7,1,403), failure=failure, url="rtsp://192.0.2.1:48010/")
+
+    base = ("71", "unicast;server_port=55000-55001;source=192.0.2.5",
+            "abc-123;timeout=90", "0123456789abcdef", "0xaabbccdd")
+    for index, name, values in (
+        (0, "sdp-flags", ("17", "0x1f", "0042", "-1", "-4294967295", "-4294967296",
+                          "4294967295", "4294967296", "0Xffffffff", "0x100000000",
+                          "  +09", "+2suffix", "invalid", "", "-", "0xFE")),
+        (1, "transport", ("server_port=1", "server_port=65535", "server_port=65536",
+                           "server_port=0", "server_port=-1", "server_port=+47998xyz",
+                           "server_port=  047998-65535", "server_port=99999999999999999999",
+                           "server_port=22;server_port=1", "server_port=f;server_port=1",
+                           "xserver_port=12345", "server_port=0x123", "-", "")),
+        (2, "session", ("opaque-token", ";;;session-id;;;timeout=35", "  session ", "ID;", "-")),
+        (3, "ping", ("123456789abcdef", "123456789abcdef01", "                ", "", "-")),
+        (4, "connect", ("0", "010", "+42trailer", "-2", "0xffffffff", "-0xffffffff",
+                         "4294967296", "-4294967296", "0x100000000", "invalid", "-", "")),
+    ):
+        for value in values:
+            metadata = list(base)
+            metadata[index] = value
+            add(name, metadata=metadata)
 
     write("inputs.jsonl", "".join(json.dumps(case) + "\n" for case in cases))
     tool = args.rust_anything.resolve()

@@ -33,12 +33,12 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
   application launch. The Windows Client package uses this Qt engine for pairing, application
   discovery and streaming. `PiuLink.Native.dll` can be built separately for the embedded-stream
   E2E harness.
-- The Windows Qt engine uses the Rust core for connection startup and rollback, RTSP handshake scheduling and request construction, SDP offer generation, video profile selection, RTSP TCP and ENet exchanges, RTSP record encryption and parsing, Opus channel negotiation,
+- The Windows Qt engine uses the Rust core for connection startup and rollback, RTSP handshake scheduling, request construction, DESCRIBE and SETUP response metadata, SDP offer generation, video profile selection, RTSP TCP and ENet exchanges, RTSP record encryption and parsing, Opus channel negotiation,
   video packet assembly, audio/video repair, the receive-side audio jitter queue and packet
   recovery, decoder frame tracking and recovery, decoded-frame scheduling, audio device recovery
   timing, SDL audio queue control, libsoundio buffering and validation of bitrate and
   content-adaptive control messages.
-  Moonlight C handles parts of the SDP answer and session metadata, opens the legacy ENet connection, and drives the native streaming workers. The bundled ENet library handles UDP reliability. C++ owns
+  Moonlight C supplies the response metadata to the native streaming workers and opens the legacy ENet connection. The bundled ENet library handles UDP reliability. C++ owns
   Qt frame presentation and the embedded compatibility engine. WPF and Qt provide the
   Windows interface. FFmpeg and Direct3D provide the codec and graphics APIs.
   [Frame pacing verification](engine/audit/frame-pacer/README.md) ·

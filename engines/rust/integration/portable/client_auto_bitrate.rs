@@ -175,9 +175,37 @@ impl AutoBitrate {
         render_ms: f32,
         rtt_ms: u32,
     ) -> u32 {
+        self.observe_with_received_fps(
+            now_ms,
+            acknowledged,
+            received,
+            0.0,
+            rendered_fps,
+            network_loss,
+            jitter_loss,
+            decode_ms,
+            render_ms,
+            rtt_ms,
+        )
+    }
+
+    fn observe_with_received_fps(
+        &mut self,
+        now_ms: u64,
+        acknowledged: u32,
+        received: u32,
+        received_fps: f32,
+        rendered_fps: f32,
+        network_loss: f32,
+        jitter_loss: f32,
+        decode_ms: f32,
+        render_ms: f32,
+        rtt_ms: u32,
+    ) -> u32 {
         if acknowledged < MIN_KBPS
             || acknowledged > self.ceiling
             || received > MAX_KBPS.saturating_mul(4)
+            || !finite_range(received_fps, 0.0, self.fps as f32 * 2.0)
             || !finite_range(rendered_fps, 0.0, self.fps as f32 * 2.0)
             || !finite_range(network_loss, 0.0, 100.0)
             || !finite_range(jitter_loss, 0.0, 100.0)
@@ -239,6 +267,11 @@ impl AutoBitrate {
         // A static desktop may use only a fraction of its configured bitrate.
         // A low render count alone is meaningful only with enough video demand.
         let carrying_video = received * 100 >= acknowledged * 55;
+        // The frame counter measures decode units accepted in the preceding
+        // stats window. High accepted cadence can reveal a presentation stall
+        // even when compressed byte volume is low. RTT and recovery still use
+        // the original byte-based demand signal.
+        let incoming_video = received_fps >= self.fps as f32 * 0.55;
         let delayed = self.queue_delay.observe(rtt_ms, carrying_video);
         let queue_cut = self.queue_delay.should_reduce();
         let transport_pressure = network_loss >= 2.0 || (delayed && carrying_video);
@@ -247,7 +280,7 @@ impl AutoBitrate {
         // transport loss or RTT growth here delays the corrective trial when
         // packets arrive normally but decode/render cannot keep up.
         let emergency = processing_ms > frame_ms * 1.5
-            || ((transport_pressure || carrying_video)
+            || ((transport_pressure || carrying_video || incoming_video)
                 && rendered_fps < self.fps as f32 * 0.35);
         let pressure = emergency
             || (carrying_video && rendered_fps < self.fps as f32 * 0.88)
@@ -391,6 +424,7 @@ pub unsafe extern "C" fn pl_client_auto_bitrate_observe(
     now_ms: u64,
     acknowledged_kbps: u32,
     received_kbps: u32,
+    received_fps: f32,
     rendered_fps: f32,
     network_loss_percent: f32,
     jitter_loss_percent: f32,
@@ -401,10 +435,11 @@ pub unsafe extern "C" fn pl_client_auto_bitrate_observe(
     let Some(state) = state.cast::<AutoBitrate>().as_mut() else {
         return 0;
     };
-    state.observe(
+    state.observe_with_received_fps(
         now_ms,
         acknowledged_kbps,
         received_kbps,
+        received_fps,
         rendered_fps,
         network_loss_percent,
         jitter_loss_percent,
@@ -560,6 +595,55 @@ mod tests {
             state.observe(0, 45000, 30000, 1.2, 0.0, 0.0, 2.0, 2.0, 20),
             10000
         );
+    }
+
+    #[test]
+    fn incoming_frames_detect_demand_when_decoder_byte_count_is_low() {
+        let state = Box::into_raw(Box::new(AutoBitrate::new(45_000, 45_000, 60).unwrap()))
+            .cast::<c_void>();
+
+        // Decoder-submitted bytes are below the existing 55% delivery test,
+        // but Moonlight saw a full incoming frame cadence before rendering
+        // collapsed. Cut immediately from the 45 Mbps ACK to the 10 Mbps trial.
+        let requested = unsafe {
+            pl_client_auto_bitrate_observe(
+                state, 0, 45_000, 8_000, 60.0, 1.2, 0.0, 0.0, 2.0, 2.0, 20,
+            )
+        };
+        assert_eq!(requested, 10_000);
+        unsafe { pl_client_auto_bitrate_free(state) };
+    }
+
+    #[test]
+    fn sparse_incoming_frames_and_low_byte_rate_do_not_mistake_static_content_for_overload() {
+        let mut state = AutoBitrate::new(45_000, 45_000, 60).unwrap();
+        assert_eq!(
+            state.observe_with_received_fps(
+                0, 45_000, 8_000, 2.0, 1.2, 0.0, 0.0, 2.0, 2.0, 20
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn incoming_frame_cadence_does_not_enable_rtt_only_queue_cuts() {
+        let mut state = AutoBitrate::new(10_000, 10_000, 60).unwrap();
+        for tick in 0..5 {
+            assert_eq!(
+                state.observe_with_received_fps(
+                    tick * 1000, 10_000, 300, 60.0, 60.0, 0.0, 0.0, 2.0, 2.0, 280
+                ),
+                0
+            );
+        }
+        for tick in 5..20 {
+            assert_eq!(
+                state.observe_with_received_fps(
+                    tick * 1000, 10_000, 300, 60.0, 60.0, 0.0, 0.0, 2.0, 2.0, 520
+                ),
+                0
+            );
+        }
     }
 
     #[test]

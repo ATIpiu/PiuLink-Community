@@ -305,24 +305,10 @@ def rtsp_handshake(text):
         first = native.index(start)
         return native[first:native.index(end, first)]
 
-    def response_part(start, end):
-        return take(start, end).replace("response.", "response->").replace("&response,", "response,")
-
     target = take("        // If we have an RTSP URL", "    switch (AppVersionQuad[0])")
     enet = take("        ENetAddress address;", "enet_host_flush(client);") + "enet_host_flush(client);\n"
     cleanup = take("    // Cleanup the ENet stuff", "    return ret;")
-    describe = response_part("        // Look for the SDP attribute that indicates", "        // Parse the Opus surround parameters")
-    audio = response_part("        // Parse the audio port", "        hasSessionId = true;")
-    audio = once(audio, 'sessionIdString = strdup(strtok_r(sessionId, ";", &strtokCtx));',
-                 'char* token = strtok_r(sessionId, ";", &strtokCtx);\n'
-                 '        sessionIdString = token != NULL ? strdup(token) : NULL;')
-    audio = audio.replace("ret = -1;\n            goto Exit;", "return -1;")
-    video = response_part("        // Parse the Sunshine ping payload protocol extension if present\n"
-                          "        memset(&VideoPingPayload", "        freeMessage(&response);")
-    control = response_part("        // Parse the Sunshine control connect data extension", "        freeMessage(&response);")
-    return text[:begin] + """extern uint32_t pl_client_rtsp_video_format(uint32_t, uint32_t, bool, bool);
-
-static void rtspPrepare(void *context, bool enet, int32_t version, bool preferSessionUrl) {
+    return text[:begin] + """static void rtspPrepare(void *context, bool enet, int32_t version, bool preferSessionUrl) {
     PSERVER_INFORMATION serverInfo = context;
     useEnet = enet;
     currentSeqNumber = 1;
@@ -340,41 +326,6 @@ static int32_t rtspOpenEnet(void) {
 static void rtspCleanup(void) {
 """ + cleanup + """}
 
-static int32_t rtspDescribeEffects(void *context, PRTSP_MESSAGE response) {
-    PSERVER_INFORMATION serverInfo = context;
-    if (response->payload == NULL || response->payloadLength == 0) {
-        Limelog("RTSP DESCRIBE is missing its SDP payload\\n");
-        return -1;
-    }
-    NegotiatedVideoFormat = pl_client_rtsp_video_format(
-        StreamConfig.supportedVideoFormats, serverInfo->serverCodecModeSupport,
-        strstr(response->payload, "AV1/90000") != NULL,
-        strstr(response->payload, "sprop-parameter-sets=AAAAAU") != NULL);
-    if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H264) &&
-            (StreamConfig.width > 4096 || StreamConfig.height > 4096)) {
-        Limelog("WARNING: Host PC doesn't support HEVC. Streaming at resolutions above 4K using H.264 will likely fail!\\n");
-    }
-""" + describe + """    return parseOpusConfigurations(response);
-}
-
-static int32_t rtspAudioEffects(PRTSP_MESSAGE response) {
-    char* sessionId;
-    char* pingPayload;
-    char* strtokCtx = NULL;
-""" + audio + """    hasSessionId = true;
-    return 0;
-}
-
-static int32_t rtspVideoEffects(PRTSP_MESSAGE response) {
-    char* pingPayload;
-""" + video + """    return 0;
-}
-
-static int32_t rtspControlEffects(PRTSP_MESSAGE response) {
-    char* connectData;
-""" + control + """    return 0;
-}
-
 #include "piulink_rtsp_handshake.inc"
 """
 
@@ -388,8 +339,11 @@ def windows_rtsp(text):
     end = text.index('#include "piulink_rtsp_record.inc"', start)
     text = text[:start] + text[end:]
     start = text.index("// Send RTSP OPTIONS request")
-    end = text.index("// Parse the server port from the Transport header", start)
+    end = text.index("int32_t pl_client_opus_sdp(", start)
     text = text[:start] + '#include "piulink_rtsp_request.inc"\n\n' + text[end:]
+    start = text.index("// SDP attributes are in the form")
+    end = text.index("// Perform RTSP Handshake", start)
+    text = text[:start] + text[end:]
     return rtsp_handshake(text)
 
 
