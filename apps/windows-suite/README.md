@@ -6,7 +6,9 @@ Windows x64 使用同一个整合版 EXE 安装、升级和修复。开始菜单
 
 普通安装会同时配置发起连接和接收连接所需的组件。如果安装时检测到独立 Sunshine 已占用本机串流服务，整合版只配置发起连接的组件，接收连接继续由已有 Sunshine 负责。以后移除独立 Sunshine，可卸载并重新安装整合版以补齐本机服务。Host 和 Client MSI 是整合包的内部构建输入。
 
-先构建公开预览版 Host MSI 和 x64 Client MSI，再从仓库根目录运行以下命令。
+从 0.2.226 起，整合包使用独立 Rust Host。构建 Host MSI 时，用 `PiuLinkRustEngineDirectory` 指向完整的 Rust 运行时，包含 AMF 和 QSV 编码组件及对应源码。套件构建会校验服务名 `PiuLinkRustStream`，并拒绝混入 Sunshine 的安装载荷。升级后的 Rust Host 首次启动时会检查已有身份和配对资料。
+
+构建好 Rust Host MSI 和 x64 Client MSI 后，从仓库根目录运行以下命令。
 
 ```powershell
 ./apps/windows-suite/Build-WindowsSuite.ps1 -HostMsi <Host.msi> -ClientMsi <Client.msi>
