@@ -39,6 +39,12 @@ pub(super) fn query(
         sdk(unsafe { GetDisplayConfigBufferSizes(flags, &mut paths, &mut modes) } as i32)?;
         let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
         let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        let mut stored_topology = 0;
+        let topology = if flags & QDC_DATABASE_CURRENT != 0 {
+            &mut stored_topology
+        } else {
+            null_mut()
+        };
         let status = unsafe {
             QueryDisplayConfig(
                 flags,
@@ -46,7 +52,7 @@ pub(super) fn query(
                 path_info.as_mut_ptr(),
                 &mut modes,
                 mode_info.as_mut_ptr(),
-                null_mut(),
+                topology,
             )
         };
         if status == ERROR_INSUFFICIENT_BUFFER {

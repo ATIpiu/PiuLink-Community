@@ -493,8 +493,10 @@ impl Sessions {
                         video.adapter.clone(),
                         route.mode,
                         hdr,
-                        video.display_preparation == Some(crate::engine_config::display_preparation::Preparation::Primary)
-                            && (video.output.is_none() || route.output.is_some()),
+                        video.display_preparation.filter(|preparation| {
+                            *preparation != crate::engine_config::display_preparation::Preparation::Verify
+                                && (video.output.is_none() || route.output.is_some())
+                        }),
                         video.display_release,
                         application,
                         &stop,

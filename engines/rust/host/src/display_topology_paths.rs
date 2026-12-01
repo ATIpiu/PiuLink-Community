@@ -6,7 +6,7 @@ use windows_sys::Win32::Devices::Display::*;
 // DISPLAYCONFIG_PATH_ACTIVE from wingdi.h.
 const PATH_ACTIVE: u32 = 1;
 
-fn build(groups: &[Vec<&str>]) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
+pub(super) fn build(groups: &[Vec<&str>]) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
     let mut seen = BTreeSet::new();
     ensure!(
         !groups.is_empty()
@@ -56,9 +56,14 @@ fn build(groups: &[Vec<&str>]) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
         .collect()
 }
 
-fn validation_status(paths: &[DISPLAYCONFIG_PATH_INFO], flags: u32) -> Result<i32> {
+pub(super) const DATABASE: u32 =
+    SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES | SDC_VIRTUAL_MODE_AWARE;
+pub(super) const SUPPLIED: u32 =
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_VIRTUAL_MODE_AWARE;
+
+pub(super) fn set_status(paths: &[DISPLAYCONFIG_PATH_INFO], flags: u32) -> Result<i32> {
     let count = u32::try_from(paths.len())?;
-    Ok(unsafe { SetDisplayConfig(count, paths.as_ptr(), 0, null(), SDC_VALIDATE | flags) })
+    Ok(unsafe { SetDisplayConfig(count, paths.as_ptr(), 0, null(), flags) })
 }
 
 #[test]
@@ -87,12 +92,8 @@ fn windows_validates_selected_topology_paths_without_writing() {
             unsafe { path.targetInfo.Anonymous.modeInfoIdx },
         );
     }
-    let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-    let supplied = validation_status(&paths, flags | SDC_VIRTUAL_MODE_AWARE).unwrap();
-    let database = validation_status(
-        &paths,
-        SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES | SDC_VIRTUAL_MODE_AWARE,
-    ).unwrap();
+    let supplied = set_status(&paths, SDC_VALIDATE | SUPPLIED).unwrap();
+    let database = set_status(&paths, SDC_VALIDATE | DATABASE).unwrap();
     println!("CCD validation returned supplied={supplied}, database={database}");
     assert_eq!(paths.len(), before.len());
     assert!(build(&[vec!["{00000000-0000-0000-0000-000000000000}"]]).is_err());

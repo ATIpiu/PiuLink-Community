@@ -272,7 +272,16 @@ impl Host {
                 let start = |output: Option<String>| {
                     ensure!(self.identity.authorized(client)?, "pairing revoked");
                     let settings = &self.catalog.video;
-                    let output = output.or_else(|| settings.output.as_deref().and_then(display::configured_output));
+                    let output = output.or_else(|| settings.output.as_deref().and_then(|name| {
+                        display::configured_output(name).or_else(|| {
+                            let can_activate = !prepared_display
+                                && settings.display_preparation.is_some_and(|preparation| {
+                                    preparation != engine_config::display_preparation::Preparation::Verify
+                                });
+                            can_activate.then(|| uuid::Uuid::parse_str(name).ok()).flatten()
+                                .map(|id| id.braced().to_string())
+                        })
+                    }));
                     if resume {
                         return self.sessions.launch(
                             client, None, &q, peer, local, output, settings, prepared_display,

@@ -56,8 +56,35 @@ The Sandbox SDK accepted the generated virtual-aware path in a validation call
 with the display database. The supplied-config validation with unspecified modes
 returned Win32 87 on that driver. This check also rejected an unknown monitor
 and verified that the visible layout was identical before and afterward. The
-Sandbox presented one active path. Stream-time topology changes and their
-restoration still need to be connected to the Host.
+Sandbox presented one active path.
+
+## Native Host topology transaction
+
+The native launch path uses the topology planner for ensure-active,
+ensure-primary, and ensure-only-display. An unchanged layout proceeds directly
+to mode and HDR preparation. Before a change, the Host saves the active source
+and target identities, geometry and timings to a durable recovery record.
+It validates the recovery request and the proposed topology before applying.
+The Host checks the observed device groups after the SDK call. Disconnect,
+failed launch and worker recovery restore HDR, the capture mode and the
+original topology in that order. Prepared display sessions keep their existing
+Windows Host route.
+
+Exact supplied modes are preferred for recovery. The fallback uses the stored
+Windows display configuration only when its routes, geometry and timings equal
+the saved baseline. If Windows cannot validate recovery, the Host declines the
+topology change. A mode snapshot regression covers shared mirror sources,
+negative coordinates, fractional target timings and contradictory mirror data.
+
+In the one-output Sandbox, the CCD call reapplied its existing layout. The
+driver exposed a single usable mode and rejected both legacy and virtual-aware
+raw supplied-mode validation with Win32 87. The database snapshot differed
+from the active layout, exercising the recovery preflight rejection. A separate
+process used the common recovery path to verify the still-intact baseline and
+clear the journal. The paired ensure-only-display session rendered HEVC Main10
+at a measured 31.778 FPS and closed to idle SDR in 1211 ms. Real changes between
+physical display layouts, the related audio migration, and physically restoring
+those layouts after disconnect or process failure still require field tests.
 
 Run on Windows with MSVC, the Windows SDK, Python, MSVC-target Rust and RustAnything
 5.0.2. The output directory receives the C++ recording and `replay.json`.

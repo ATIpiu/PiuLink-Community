@@ -17,12 +17,15 @@ use windows_sys::Win32::{
 mod mode_lease;
 #[path = "display_ccd.rs"]
 mod ccd;
-#[cfg(test)]
 #[path = "display_path_selection.rs"]
 mod path_selection;
-#[cfg(test)]
 #[path = "display_topology_paths.rs"]
 mod topology_paths;
+#[path = "display_topology_snapshot.rs"]
+mod topology_snapshot;
+#[path = "display_topology_lease.rs"]
+mod topology_lease;
+pub(crate) use topology_lease::TopologyLease;
 pub(crate) use ccd::validate_current_database;
 #[path = "display_hdr_windows.rs"]
 pub(crate) mod hdr_windows;

@@ -1,8 +1,8 @@
 use crate::{
     app_lifecycle::ApplicationSession,
-    display::{self, HdrLease, ModeLease, ModeRetry},
+    display::{self, HdrLease, ModeLease, ModeRetry, TopologyLease},
     display_release::{DisplayRelease, RETRY_INTERVAL},
-    engine_config::display_remap::ModeChange,
+    engine_config::{display_preparation::Preparation, display_remap::ModeChange},
     shared_capture::CaptureFeeds,
     teardown_watchdog::SessionStop,
 };
@@ -40,11 +40,12 @@ struct Target {
     adapter: Option<String>,
     change: Option<ModeChange>,
     hdr: Option<bool>,
-    ensure_primary: bool,
+    preparation: Option<Preparation>,
 }
 
 struct Applied {
     target: Target,
+    topology: Option<TopologyLease>,
     mode: Option<ModeLease>,
     hdr: Option<HdrLease>,
 }
@@ -124,7 +125,8 @@ impl State {
 
 impl Applied {
     fn still_applied(&self) -> bool {
-        self.mode.as_ref().is_none_or(ModeLease::still_applied)
+        self.topology.as_ref().is_none_or(TopologyLease::still_applied)
+            && self.mode.as_ref().is_none_or(ModeLease::still_applied)
             && self
                 .target
                 .hdr
@@ -212,7 +214,7 @@ impl DisplayModes {
         adapter: Option<String>,
         change: Option<ModeChange>,
         hdr: Option<bool>,
-        ensure_primary: bool,
+        preparation: Option<Preparation>,
         release: DisplayRelease,
         application: Option<&Arc<ApplicationSession>>,
         stop: &Arc<SessionStop>,
@@ -223,7 +225,7 @@ impl DisplayModes {
         let application = application.map(Arc::downgrade);
         let mut pending = state.pending.take();
         self.0.changed.notify_one();
-        if change.is_none() && hdr.is_none() && !ensure_primary {
+        if change.is_none() && hdr.is_none() && preparation.is_none() {
             if let Some(pending) = pending {
                 self.0.restore(&mut state, Some(pending.applied));
             }
@@ -234,7 +236,7 @@ impl DisplayModes {
             adapter,
             change,
             hdr,
-            ensure_primary,
+            preparation,
         };
         let matching = |pending: &mut Pending| {
             let same_app = match (pending.application.as_ref(), application.as_ref()) {
@@ -323,8 +325,9 @@ impl Drop for StreamDisplayMode {
             restore_once(applied);
             return;
         }
-        let unplayed_hdr = applied.hdr.is_some() && !self.first_frame.load(Ordering::Acquire);
-        if unplayed_hdr || (!hold && self.release.delay.is_zero()) {
+        let unplayed_display = (applied.hdr.is_some() || applied.topology.is_some())
+            && !self.first_frame.load(Ordering::Acquire);
+        if unplayed_display || (!hold && self.release.delay.is_zero()) {
             self.reversion.restore(&mut state, Some(applied));
             return;
         }
@@ -346,23 +349,27 @@ impl Drop for StreamDisplayMode {
     }
 }
 
-fn restore_applied(applied: Option<Applied>) -> Result<Option<ModeLease>> {
-    let (hdr, mode) = applied.map_or((None, None), |applied| (applied.hdr, applied.mode));
+fn restore_applied(applied: Option<Applied>) -> Result<(Option<ModeLease>, Option<TopologyLease>)> {
+    let (hdr, mode, topology) = applied.map_or((None, None, None), |applied| {
+        (applied.hdr, applied.mode, applied.topology)
+    });
     match hdr {
         Some(hdr) => hdr.restore()?,
         None => HdrLease::recover_pending()?,
     }
-    Ok(mode)
+    Ok((mode, topology))
 }
 
 pub(crate) fn recover_pending() -> Result<()> {
     restore_applied(None)?;
-    ModeLease::recover_pending()
+    ModeLease::recover_pending()?;
+    TopologyLease::recover_pending()
 }
 
 fn restore_once(applied: Applied) {
-    if let Err(error) = restore_applied(Some(applied)).and_then(|mode| {
-        mode.map_or_else(ModeLease::recover_pending, ModeLease::restore)
+    if let Err(error) = restore_applied(Some(applied)).and_then(|(mode, topology)| {
+        mode.map_or_else(ModeLease::recover_pending, ModeLease::restore)?;
+        topology.map_or_else(TopologyLease::recover_pending, TopologyLease::restore)
     }) {
         eprintln!("Display restoration failed: {error:#}");
     }
@@ -370,21 +377,34 @@ fn restore_once(applied: Applied) {
 
 impl Reversion {
     fn apply(self: &Arc<Self>, state: &mut State, target: Target) -> Result<Option<Applied>> {
-        let mode = if target.change.is_some() || target.ensure_primary {
-            ModeLease::apply(
-                target.output.as_deref(), target.adapter.as_deref(), target.change, target.ensure_primary,
-            )
-        } else {
-            Ok(None)
+        let topology = match target.preparation {
+            Some(choice) => TopologyLease::apply(choice, target.output.as_deref()),
+            None => Ok(None),
         };
-        let mode = match mode {
-            Ok(mode) => mode,
+        let topology = match topology {
+            Ok(topology) => topology,
             Err(error) => {
                 self.restore(state, None);
                 return Err(error);
             }
         };
-        let mut applied = Applied { target, mode, hdr: None };
+        let mut applied = Applied { target, topology, mode: None, hdr: None };
+        let target = &applied.target;
+        let primary = target.preparation == Some(Preparation::Primary);
+        let mode = if target.change.is_some() || primary {
+            ModeLease::apply(
+                target.output.as_deref(), target.adapter.as_deref(), target.change, primary,
+            )
+        } else {
+            Ok(None)
+        };
+        applied.mode = match mode {
+            Ok(mode) => mode,
+            Err(error) => {
+                self.restore(state, Some(applied));
+                return Err(error);
+            }
+        };
         let hdr = match applied.target.hdr {
             Some(desired) => display::hdr_targets(applied.target.output.as_deref())
                 .and_then(|targets| HdrLease::apply(targets, desired)),
@@ -397,7 +417,7 @@ impl Reversion {
                 return Err(error);
             }
         }
-        Ok((applied.mode.is_some() || applied.hdr.is_some()).then_some(applied))
+        Ok((applied.topology.is_some() || applied.mode.is_some() || applied.hdr.is_some()).then_some(applied))
     }
 
     fn retry_apply(self: &Arc<Self>, state: &mut State, mut pending: PendingApply) {
@@ -478,7 +498,13 @@ impl Reversion {
     }
 
     fn attempt(mut retry: ModeRetry, applied: Option<Applied>) -> Option<(Instant, ModeRetry)> {
-        match restore_applied(applied).and_then(|mode| retry.attempt(mode)) {
+        match restore_applied(applied).and_then(|(mode, topology)| {
+            if !retry.attempt(mode)? {
+                return Ok(false);
+            }
+            topology.map_or_else(TopologyLease::recover_pending, TopologyLease::restore)?;
+            Ok(true)
+        }) {
             Ok(true) => return None,
             Ok(false) => {}
             Err(error) => eprintln!("Display restoration pending: {error:#}"),
@@ -533,7 +559,7 @@ mod tests {
         let stop = Arc::new(SessionStop::new(None));
         let mut state = State {
             apply: Some(PendingApply {
-                target: Target { output: None, adapter: None, change: None, hdr: Some(true), ensure_primary: false },
+                target: Target { output: None, adapter: None, change: None, hdr: Some(true), preparation: None },
                 deadline: Instant::now(),
                 owner: ApplyOwner::Viewers {
                     lease: Arc::downgrade(&current),
@@ -559,7 +585,7 @@ mod tests {
         let deadline = Instant::now() + RETRY_INTERVAL;
         let new_state = |capture| State {
             apply: Some(PendingApply {
-                target: Target { output: None, adapter: None, change: None, hdr: Some(true), ensure_primary: false },
+                target: Target { output: None, adapter: None, change: None, hdr: Some(true), preparation: None },
                 deadline,
                 owner: ApplyOwner::Viewers {
                     lease: Arc::downgrade(&lease),
