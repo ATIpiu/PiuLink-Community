@@ -3,7 +3,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
-    ffi::c_void,
+    ffi::{c_char, c_void, CStr},
     net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -225,14 +225,19 @@ type Encode = unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut u8, i32) -
 #[cfg(test)]
 #[path = "../audit/surround/roundtrip.rs"]
 mod roundtrip;
+#[cfg(test)]
+#[path = "../audit/opus-encode-error/worker.rs"]
+mod encode_error;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 // Moonlight reads a maximum of 1400 bytes per audio datagram. Allow for the
 // longer repair header and the mandatory PKCS#7 padding on encrypted shards.
 const MAX_OPUS_BYTES: usize = (1400 - 24) / 16 * 16 - 1;
 struct Opus {
     bitrate: i32,
+    channels: u8,
     state: *mut c_void,
     encode: Encode,
+    describe: unsafe extern "C" fn(i32) -> *const c_char,
     destroy: Destroy,
     _library: Owned<HMODULE>,
 }
@@ -264,6 +269,7 @@ impl Opus {
         let ctl: unsafe extern "C" fn(*mut c_void, i32, ...) -> i32 =
             std::mem::transmute(symbol(b"opus_multistream_encoder_ctl\0")?);
         let encode: Encode = std::mem::transmute(symbol(b"opus_multistream_encode_float\0")?);
+        let describe = std::mem::transmute(symbol(b"opus_strerror\0")?);
         let destroy: Destroy = std::mem::transmute(symbol(b"opus_multistream_encoder_destroy\0")?);
         let mut err = 0;
         let state = create(
@@ -278,8 +284,10 @@ impl Opus {
         ensure!(!state.is_null(), "Opus encoder creation failed: {err}");
         let codec = Self {
             bitrate,
+            channels: layout.channels,
             state,
             encode,
+            describe,
             destroy,
             _library: library,
         };
@@ -349,7 +357,24 @@ fn transmit(
     let mut output = route.acquire(layout.channels)?;
     let _pro_audio = ProAudio::attach();
     let mut capture = crate::audio_capture::Loopback::new(layout.channels, samples, continuous);
-    let mut pcm = vec![0f32; samples * channels];
+    eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
+    send_frames(socket, addr, key, key_id, ms, &opus, stop, |pcm| {
+        capture.read(pcm, || output.restore_stream_output())
+    })
+}
+
+fn send_frames(
+    socket: &UdpSocket,
+    addr: SocketAddr,
+    key: &[u8; 16],
+    key_id: u32,
+    ms: u32,
+    opus: &Opus,
+    stop: &AtomicBool,
+    mut read: impl FnMut(&mut [f32]) -> bool,
+) -> Result<()> {
+    let samples = packet_duration_samples(ms)?;
+    let mut pcm = vec![0f32; samples * usize::from(opus.channels)];
     let mut enc = [0u8; MAX_OPUS_BYTES];
     let mut rtp = [0; 12];
     let mut seq = 0u16;
@@ -358,10 +383,9 @@ fn transmit(
     let period = Duration::from_millis(ms.into());
     let mut pacer = AudioPacer::new(Instant::now(), period);
 
-    eprintln!("Audio: WASAPI rendering endpoint, 48 kHz {channels}-channel Opus at {} bps, {ms} ms, encrypted RTP (continuous={continuous})", opus.bitrate);
     while pacer.wait_until_due(stop) {
         pacer.advance(Instant::now());
-        if !capture.read(&mut pcm, || output.restore_stream_output()) {
+        if !read(&mut pcm) {
             continue;
         }
         let n = unsafe {
@@ -373,7 +397,11 @@ fn transmit(
                 enc.len() as i32,
             )
         };
-        ensure!(n > 0, "Opus encode failed: {n}");
+        if n < 0 {
+            let description = unsafe { CStr::from_ptr((opus.describe)(n)) }.to_string_lossy();
+            bail!("Opus encode failed ({n}): {description}");
+        }
+        ensure!(n > 0, "Opus encoder returned an empty packet");
         let last = seq;
         let timestamp = pts;
         let index = (last % 4) as usize;
