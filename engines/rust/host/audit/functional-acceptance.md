@@ -57,3 +57,13 @@ Host 包括显示恢复失败重试，Client 包括 FFmpeg 输入尾部清零。
 完成 Windows Sandbox 的启用。
 [捕获恢复](wgc/README.md#recovery-after-capture-output-changes) ·
 [Windows 手柄](../../../../apps/windows-client/engine/audit/bridge-gamepad/README.md)
+
+开发套件 0.2.185.68 已在干净的 Windows Sandbox 安装 Host 和 Client。
+沙盒系统没有 VCRUNTIME140.dll。原服务进程因依赖缺失无法加载，运行库
+随包部署到 engine 根目录后，安装退出码为 0。重启服务后进程更换。
+在沙盒内显式启用唯一活跃 WTS 会话并生成测试专用身份后，服务在该用户
+会话启动工作进程，回环 serverinfo 返回空闲状态。
+
+使用安装包内的 Rust Host 和 Qt 接收器另做隔离回环。新 PIN 配对成功，
+双方均保存了对方证书，RTSP PLAY 成功且收到首个视频包。软件解码路径
+报告 Vulkan 初始化失败，尚未确认窗口出现测试图像。
