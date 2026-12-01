@@ -362,6 +362,14 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Android 首页公告可以关闭",
+    tag: "android-0.3.339",
+    date: "2026-12-01",
+    changes: [
+      "点公告右上角的 × 可收起当前公告。重新打开应用时会记住关闭状态，新公告仍会显示。",
+    ],
+  },
+  {
     title: "Android 启动时预检历史连接",
     tag: "android-0.3.338",
     date: "2026-12-01",
