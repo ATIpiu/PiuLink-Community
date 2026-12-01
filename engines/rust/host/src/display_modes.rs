@@ -1,5 +1,7 @@
 use crate::{
-    app_lifecycle::ApplicationSession, display::ModeLease, display_release::DisplayRelease,
+    app_lifecycle::ApplicationSession,
+    display::{ModeLease, ModeRetry},
+    display_release::{DisplayRelease, RETRY_INTERVAL},
     engine_config::display_remap::ModeChange,
 };
 use anyhow::{ensure, Result};
@@ -23,6 +25,7 @@ struct State {
     closed: bool,
     worker_running: bool,
     pending: Option<Pending>,
+    retry: Option<(Instant, ModeRetry)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -75,6 +78,11 @@ pub struct StreamDisplayMode {
 }
 
 impl DisplayModes {
+    pub fn recover_on_start(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        self.0.restore(&mut state, None);
+    }
+
     pub fn begin(
         &self,
         output: Option<String>,
@@ -89,7 +97,9 @@ impl DisplayModes {
         let mut pending = state.pending.take();
         self.0.changed.notify_one();
         let Some(change) = change else {
-            drop(pending);
+            if let Some(pending) = pending {
+                self.0.restore(&mut state, Some(pending.applied.lease));
+            }
             return Ok(None);
         };
         let target = Target {
@@ -112,10 +122,16 @@ impl DisplayModes {
             pending.unwrap().applied
         } else {
             // Complete the previous restoration before taking a new baseline.
-            drop(pending);
-            let Some(lease) =
-                ModeLease::apply(target.output.as_deref(), target.adapter.as_deref(), change)?
-            else {
+            if let Some(pending) = pending {
+                self.0.restore(&mut state, Some(pending.applied.lease));
+            }
+            let result = ModeLease::apply(target.output.as_deref(), target.adapter.as_deref(), change);
+            if result.is_ok() {
+                state.retry = None;
+            } else if state.retry.is_none() {
+                self.0.restore(&mut state, None);
+            }
+            let Some(lease) = result? else {
                 return Ok(None);
             };
             Applied { target, lease }
@@ -131,7 +147,10 @@ impl DisplayModes {
     pub fn close(&self) {
         let mut state = self.0.state.lock().unwrap();
         state.closed = true;
-        drop(state.pending.take());
+        if let Some(pending) = state.pending.take() {
+            restore_once(pending.applied.lease);
+        }
+        state.retry = None;
         self.0.changed.notify_one();
     }
 }
@@ -149,8 +168,12 @@ impl Drop for StreamDisplayMode {
         let hold = self
             .release
             .wait_for_application(application_running(self.application.as_ref()));
-        if state.closed || (!hold && self.release.delay.is_zero()) {
-            drop(applied);
+        if state.closed {
+            restore_once(applied.lease);
+            return;
+        }
+        if !hold && self.release.delay.is_zero() {
+            self.reversion.restore(&mut state, Some(applied.lease));
             return;
         }
         if hold {
@@ -167,8 +190,20 @@ impl Drop for StreamDisplayMode {
             delay: self.release.delay,
             deadline: (!hold).then(|| Instant::now() + self.release.delay),
         });
+        self.reversion.start_worker(&mut state);
+    }
+}
+
+fn restore_once(lease: ModeLease) {
+    if let Err(error) = lease.restore() {
+        eprintln!("Display remapping restore failed: {error:#}");
+    }
+}
+
+impl Reversion {
+    fn start_worker(self: &Arc<Self>, state: &mut State) {
         if !state.worker_running {
-            let reversion = self.reversion.clone();
+            let reversion = self.clone();
             match thread::Builder::new()
                 .name("piulink-display-reversion".into())
                 .spawn(move || reversion.run())
@@ -176,21 +211,49 @@ impl Drop for StreamDisplayMode {
                 Ok(_) => state.worker_running = true,
                 Err(error) => {
                     eprintln!("Display restoration timer was unavailable: {error}");
-                    drop(state.pending.take());
+                    if let Some(pending) = state.pending.take() {
+                        restore_once(pending.applied.lease);
+                    }
+                    state.retry = None;
                 }
             }
         }
-        self.reversion.changed.notify_one();
+        self.changed.notify_one();
     }
-}
 
-impl Reversion {
-    fn run(&self) {
+    fn attempt(mut retry: ModeRetry, lease: Option<ModeLease>) -> Option<(Instant, ModeRetry)> {
+        match retry.attempt(lease) {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(error) => eprintln!("Display mode restoration pending: {error:#}"),
+        }
+        Some((Instant::now() + RETRY_INTERVAL, retry))
+    }
+
+    fn restore(self: &Arc<Self>, state: &mut State, lease: Option<ModeLease>) {
+        state.retry = Self::attempt(ModeRetry::default(), lease);
+        if state.retry.is_some() {
+            self.start_worker(state);
+        }
+    }
+
+    fn run(self: Arc<Self>) {
         let mut state = self.state.lock().unwrap();
-        while let Some(pending) = state.pending.as_mut() {
-            let remaining = pending.remaining(Instant::now());
+        loop {
+            let now = Instant::now();
+            let remaining = if let Some(pending) = state.pending.as_mut() {
+                pending.remaining(now)
+            } else if let Some((deadline, _)) = state.retry.as_ref() {
+                deadline.saturating_duration_since(now)
+            } else {
+                break;
+            };
             if remaining.is_zero() {
-                drop(state.pending.take());
+                if let Some(pending) = state.pending.take() {
+                    self.restore(&mut state, Some(pending.applied.lease));
+                } else if let Some((_, retry)) = state.retry.take() {
+                    state.retry = Self::attempt(retry, None);
+                }
             } else {
                 state = self.changed.wait_timeout(state, remaining).unwrap().0;
             }

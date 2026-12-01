@@ -522,9 +522,6 @@ fn main() -> Result<()> {
     if let Err(error) = stream_mouse_keys::recover() {
         eprintln!("Mouse Keys: pending session restoration: {error:#}");
     }
-    if let Err(error) = display::ModeLease::recover_pending() {
-        eprintln!("Display remapping: pending mode restoration: {error:#}");
-    }
     let catalog = app_catalog::Catalog::open(
         &profile,
         env::current_exe()?
@@ -551,6 +548,7 @@ fn main() -> Result<()> {
         catalog.input,
         diagnostics_history::open(&profile),
     )?;
+    sessions.recover_display_on_start();
     if installed {
         sessions.configure_nvidia(catalog.nvidia_high_power, catalog.nvidia_global_dxgi);
     }

@@ -16,6 +16,7 @@ use windows_sys::Win32::{
 #[path = "display_mode_lease.rs"]
 mod mode_lease;
 pub use mode_lease::ModeLease;
+pub(crate) use mode_lease::ModeRetry;
 
 pub fn shortcut_output(index: usize) -> anyhow::Result<String> {
     use anyhow::Context;

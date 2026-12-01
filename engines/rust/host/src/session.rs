@@ -297,6 +297,10 @@ impl Sessions {
         });
     }
 
+    pub(crate) fn recover_display_on_start(&self) {
+        self.display_modes.recover_on_start();
+    }
+
     pub(crate) fn restore_nvidia(&self) -> Result<()> {
         self.windows.nvidia.as_ref().map_or(Ok(()), NvidiaProfiles::restore)
     }

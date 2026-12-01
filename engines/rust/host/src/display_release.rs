@@ -1,4 +1,24 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
+
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+pub struct DisplayRetry<Device>(BTreeSet<Device>);
+
+impl<Device: Ord> Default for DisplayRetry<Device> {
+    fn default() -> Self {
+        Self(BTreeSet::new())
+    }
+}
+
+impl<Device: Ord> DisplayRetry<Device> {
+    pub fn should_attempt(&self, available: &BTreeSet<Device>) -> bool {
+        self.0 != *available
+    }
+
+    pub fn wait_for_change(&mut self, attempted: BTreeSet<Device>) {
+        self.0 = attempted;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayRelease {

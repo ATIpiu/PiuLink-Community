@@ -1,8 +1,11 @@
-use crate::engine_config::display_remap::{ModeChange, RefreshRate};
+use crate::{
+    display_release::DisplayRetry,
+    engine_config::display_remap::{ModeChange, RefreshRate},
+};
 use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::{fs, io, io::Write, mem::size_of, path::PathBuf, ptr::null_mut};
+use std::{collections::BTreeSet, fs, io, io::Write, mem::size_of, path::PathBuf, ptr::null_mut};
 use windows_sys::Win32::{
     Devices::Display::*,
     Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID},
@@ -25,9 +28,44 @@ struct ActiveMode {
 
 pub struct ModeLease {
     before: Topology,
-    baseline: Vec<ActiveMode>,
-    applied: Vec<ActiveMode>,
+    pending: PendingMode,
     recovery: ModeRecovery,
+}
+
+type DisplayTarget = [u32; 3];
+
+#[derive(Default)]
+pub(crate) struct ModeRetry(DisplayRetry<DisplayTarget>);
+
+impl ModeRetry {
+    /// Returns true when the journal has been resolved or no longer exists.
+    pub fn attempt(&mut self, lease: Option<ModeLease>) -> Result<bool> {
+        let (recovery, before, pending) = if let Some(lease) = lease {
+            (lease.recovery, Some(lease.before), lease.pending)
+        } else {
+            let Some(recovery) = ModeRecovery::open_pending()? else {
+                return Ok(true);
+            };
+            let Some(pending) = recovery.read()? else {
+                return Ok(true);
+            };
+            (recovery, None, pending)
+        };
+        let devices = Topology::available_devices()?;
+        if !self.0.should_attempt(&devices) {
+            return Ok(false);
+        }
+        // A failed validation of Windows' own configuration means that CCD
+        // is temporarily unavailable. Retry without waiting for a new device.
+        validate_current_database()?;
+        match recovery.restore(&pending, before) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                self.0.wait_for_change(devices);
+                Err(error)
+            }
+        }
+    }
 }
 
 impl ModeLease {
@@ -81,7 +119,7 @@ impl ModeLease {
         let readback = Topology::read().and_then(|topology| topology.active_modes());
         match readback {
             Ok(applied) if matching_change(&baseline, &applied, selected, size, refresh) => {
-                pending.applied = Some(applied.clone());
+                pending.applied = Some(applied);
                 if let Err(error) = recovery.record(&pending) {
                     eprintln!("Display remapping exact readback could not be saved: {error:#}");
                 }
@@ -91,8 +129,7 @@ impl ModeLease {
                 );
                 Ok(Some(Self {
                     before,
-                    baseline,
-                    applied,
+                    pending,
                     recovery,
                 }))
             }
@@ -116,30 +153,19 @@ impl ModeLease {
         }
     }
 
-    fn restore(&self) -> Result<()> {
-        let current = Topology::read()?.active_modes()?;
-        if current == self.applied {
-            self.before.write(SDC_APPLY)?;
-            ensure!(
-                Topology::read()?.active_modes()? == self.baseline,
-                "display mode restoration readback did not match"
-            );
-        } else if current != self.baseline {
-            return self.recovery.archive();
-        }
-        self.recovery.clear()
+    pub(crate) fn restore(self) -> Result<()> {
+        self.recovery.restore(&self.pending, Some(self.before))
     }
 
     pub(crate) fn still_applied(&self) -> bool {
         Topology::read()
             .and_then(|topology| topology.active_modes())
-            .is_ok_and(|current| current == self.applied)
+            .is_ok_and(|current| self.pending.owns(&current))
     }
 
     pub fn recover_pending() -> Result<()> {
-        let path = ModeRecovery::path()?;
-        if path.try_exists()? {
-            ModeRecovery::lock(path)?.restore_interrupted()?;
+        if let Some(recovery) = ModeRecovery::open_pending()? {
+            recovery.restore_interrupted()?;
         }
         Ok(())
     }
@@ -195,6 +221,11 @@ impl ModeRecovery {
         Ok(Self { _lock: lock, path })
     }
 
+    fn open_pending() -> Result<Option<Self>> {
+        let path = Self::path()?;
+        path.try_exists()?.then(|| Self::lock(path)).transpose()
+    }
+
     fn record(&self, pending: &PendingMode) -> Result<()> {
         let mut temporary = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
         serde_json::to_writer(&mut temporary, pending)?;
@@ -216,32 +247,56 @@ impl ModeRecovery {
         Ok(())
     }
 
-    fn restore_interrupted(&self) -> Result<()> {
+    fn read(&self) -> Result<Option<PendingMode>> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let pending: PendingMode = serde_json::from_slice(&bytes)?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    fn restore_interrupted(&self) -> Result<()> {
+        if let Some(pending) = self.read()? {
+            self.restore(&pending, None)?;
+        }
+        Ok(())
+    }
+
+    fn restore(&self, pending: &PendingMode, before: Option<Topology>) -> Result<()> {
         let original = pending
             .baseline
             .get(pending.selected)
             .context("invalid display recovery entry")?;
-        let mut topology = Topology::read()?;
+        let topology = Topology::read()?;
         let current = topology.active_modes()?;
         if current == pending.baseline {
             return self.clear();
         }
         if !pending.owns(&current) {
+            let available = Topology::available_devices()?;
+            ensure!(
+                pending
+                    .baseline
+                    .iter()
+                    .all(|mode| available.contains(&[mode.route[3], mode.route[4], mode.route[5]])),
+                "waiting for a recorded display to become available"
+            );
             return self.archive();
         }
-        topology.change_mode(pending.selected, original.size, original.refresh)?;
-        topology.write(SDC_VALIDATE)?;
+        let proposed = if let Some(before) = before {
+            before
+        } else {
+            let mut proposed = topology;
+            proposed.change_mode(pending.selected, original.size, original.refresh)?;
+            proposed
+        };
+        proposed.write(SDC_VALIDATE)?;
         ensure!(
             Topology::read()?.active_modes()? == current,
             "desktop changed during recovery"
         );
-        topology.write(SDC_APPLY)?;
+        proposed.write(SDC_APPLY)?;
         ensure!(
             Topology::read()?.active_modes()? == pending.baseline,
             "display mode recovery readback did not match"
@@ -249,14 +304,6 @@ impl ModeRecovery {
         self.clear()?;
         eprintln!("Display remapping recovered the previous output mode");
         Ok(())
-    }
-}
-
-impl Drop for ModeLease {
-    fn drop(&mut self) {
-        if let Err(error) = self.restore() {
-            eprintln!("Display remapping restore failed: {error:#}");
-        }
     }
 }
 
@@ -310,12 +357,31 @@ fn identity(adapter: LUID, id: u32) -> [u32; 3] {
     [adapter.LowPart, adapter.HighPart as u32, id]
 }
 
+fn validate_current_database() -> Result<()> {
+    sdk(unsafe {
+        SetDisplayConfig(0, null_mut(), 0, null_mut(), SDC_VALIDATE | SDC_USE_DATABASE_CURRENT)
+    })
+    .context("Windows display configuration is temporarily unavailable")
+}
+
 impl Topology {
     fn read() -> Result<Self> {
+        Self::query(QDC_ONLY_ACTIVE_PATHS)
+    }
+
+    fn available_devices() -> Result<BTreeSet<DisplayTarget>> {
+        Ok(Self::query(QDC_ALL_PATHS)?
+            .paths
+            .into_iter()
+            .filter(|path| path.targetInfo.targetAvailable != 0)
+            .map(|path| identity(path.targetInfo.adapterId, path.targetInfo.id))
+            .collect())
+    }
+
+    fn query(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Self> {
         for _ in 0..5 {
             // Query the non-virtual-aware representation. Its source and target
             // indices are plain indices in the returned mode array.
-            let flags = QDC_ONLY_ACTIVE_PATHS;
             let (mut paths, mut modes) = (0, 0);
             sdk(unsafe { GetDisplayConfigBufferSizes(flags, &mut paths, &mut modes) } as i32)?;
             let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
