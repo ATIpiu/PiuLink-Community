@@ -1,8 +1,7 @@
 #include "replay.h"
 #include "piulink_fec.h"
-#include "piulink_android_control_poll.h"
+#include "piulink_android_control_receive.h"
 #include "piulink_android_feedback.h"
-#include "piulink_android_control_route.h"
 #include <stdint.h>
 extern uint32_t pl_enet_wait(uint32_t,uint32_t,uint32_t);
 #include "Limelight-internal.h"
@@ -1030,258 +1029,160 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
     }
 }
 
-static void controlReceiveThreadFunc(void* context) {
-    int err;
+static bool controlReceiveInterrupted(void) {
+    return PltIsThreadInterrupted(&controlReceiveThread);
+}
 
-    // This is only used for ENet
-    if (AppVersionQuad[0] < 5) {
-        return;
+static void lockControlReceive(void) {
+    PltLockMutex(&enetMutex);
+}
+
+static void unlockControlReceive(void) {
+    PltUnlockMutex(&enetMutex);
+}
+
+static int32_t serviceControlReceive(uint32_t timeout, PlAndroidControlEvent* result) {
+    ENetEvent event;
+    int err = serviceEnetHost(client, &event, timeout);
+    if (err == 0 && timeout == 0) {
+        result->waitMs = pl_enet_wait(peer->nextTimeout, client->serviceTime, peer->pingInterval);
+        result->disconnectPending = disconnectPending;
+        result->hasIntercept = client->intercept != NULL;
     }
-
-    while (!PltIsThreadInterrupted(&controlReceiveThread)) {
-        ENetEvent event;
-        enet_uint32 waitTimeMs;
-
-        PltLockMutex(&enetMutex);
-
-        // Poll for new packets and process retransmissions
-        err = serviceEnetHost(client, &event, 0);
-
-        // Compute the next time we need to wake up to handle the RTO timer or a ping.
-        int plan = PL_CONTROL_WAIT_FOR_READABLE;
-        if (err == 0) {
-            waitTimeMs = pl_enet_wait(peer->nextTimeout, client->serviceTime, peer->pingInterval);
-            plan = pl_control_poll_plan(disconnectPending, client->intercept != NULL);
-        }
-        PltUnlockMutex(&enetMutex);
-
-        if (err == 0) {
-            if (plan == PL_CONTROL_WAIT_FOR_READABLE) {
-                // ENet's calculated timeout includes retransmissions and ping scheduling.
-                enet_uint32 condition = ENET_SOCKET_WAIT_RECEIVE;
-                enet_socket_wait(client->socket, &condition, waitTimeMs);
-                continue;
-            }
-
-            PltLockMutex(&enetMutex);
-            err = serviceEnetHost(client, &event, pl_control_poll_timeout(plan));
-            int timeoutAction = pl_control_timeout_result(plan, err);
-            if (timeoutAction == PL_CONTROL_REMOVE_DISCONNECT_INTERCEPT) {
-                // No pending receives remain. Let ENet deliver the disconnect next.
-                client->intercept = NULL;
-                PltUnlockMutex(&enetMutex);
-                continue;
-            }
-            if (timeoutAction == PL_CONTROL_TERMINATE_ON_TIMEOUT) {
-                PltUnlockMutex(&enetMutex);
-                Limelog("Disconnect event timeout expired\n");
-                ListenerCallbacks.connectionTerminated(-1);
-                return;
-            }
-            PltUnlockMutex(&enetMutex);
-        }
-
-        if (err < 0) {
-            // The error from serviceEnetHost() should be propagated via LastSocketError()
-            LC_ASSERT(err == -1);
-
-            err = LastSocketFail();
-            Limelog("Control stream connection failed: %d\n", err);
-            ListenerCallbacks.connectionTerminated(err);
-            return;
-        }
-
+    else if (err > 0) {
+        result->kind = event.type;
         if (event.type == ENET_EVENT_TYPE_RECEIVE) {
-            PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr;
-            int packetLength;
-
-            if (event.packet->dataLength < sizeof(*ctlHdr)) {
-                Limelog("Discarding runt control packet: %d < %d\n", event.packet->dataLength, (int)sizeof(*ctlHdr));
-                enet_packet_destroy(event.packet);
-                continue;
-            }
-
-            ctlHdr = (PNVCTL_ENET_PACKET_HEADER_V1)event.packet->data;
-            ctlHdr->type = LE16(ctlHdr->type);
-
-            if (encryptedControlStream) {
-                // V2 headers can be interpreted as V1 headers for the purpose of examining type,
-                // so this check is safe.
-                if (ctlHdr->type == 0x0001) {
-                    PNVCTL_ENCRYPTED_PACKET_HEADER encHdr;
-
-                    if (event.packet->dataLength < sizeof(NVCTL_ENCRYPTED_PACKET_HEADER)) {
-                        Limelog("Discarding runt encrypted control packet: %d < %d\n", event.packet->dataLength, (int)sizeof(NVCTL_ENCRYPTED_PACKET_HEADER));
-                        enet_packet_destroy(event.packet);
-                        continue;
-                    }
-
-                    // encryptedHeaderType is already byteswapped by aliasing through ctlHdr above
-                    encHdr = (PNVCTL_ENCRYPTED_PACKET_HEADER)event.packet->data;
-                    encHdr->length = LE16(encHdr->length);
-                    encHdr->seq = LE32(encHdr->seq);
-
-                    ctlHdr = NULL;
-                    packetLength = (int)event.packet->dataLength;
-                    if (!decryptControlMessageToV1(encHdr, packetLength, &ctlHdr, &packetLength)) {
-                        Limelog("Failed to decrypt control packet of size %d\n", event.packet->dataLength);
-                        enet_packet_destroy(event.packet);
-                        continue;
-                    }
-
-                    // We need to byteswap the unsealed header too
-                    ctlHdr->type = LE16(ctlHdr->type);
-                }
-                else {
-                    LC_ASSERT_VT(false);
-                    Limelog("Discarding unencrypted packet on encrypted control stream: %04x\n", ctlHdr->type);
-                    enet_packet_destroy(event.packet);
-                    continue;
-                }
-            }
-            else {
-                // Take ownership of the packet data directly for the non-encrypted case
-                packetLength = (int)event.packet->dataLength;
-                event.packet->data = NULL;
-            }
-
-            // We're done with the packet struct
-            enet_packet_destroy(event.packet);
-
-            // All below codepaths must free ctlHdr!!!
-
-            const uint16_t feedbackTypes[] = {
-                (uint16_t)packetTypes[IDX_RUMBLE_DATA],
-                (uint16_t)packetTypes[IDX_RUMBLE_TRIGGER_DATA],
-                (uint16_t)packetTypes[IDX_SET_MOTION_EVENT],
-                (uint16_t)packetTypes[IDX_SET_RGB_LED],
-                (uint16_t)packetTypes[IDX_HDR_INFO]
-            };
-            PlAndroidControlRoute controlRoute = {0};
-            if (!pl_android_control_route(ctlHdr->type, feedbackTypes,
-                    (uint16_t)packetTypes[IDX_TERMINATION], 0x55A1, &controlRoute)) {
-                free(ctlHdr);
-                continue;
-            }
-
-            // Process HDR data immediately to update global HDR enabled state and HDR metadata.
-            if ((controlRoute.flags & PL_CONTROL_ROUTE_ACK) && packetLength == sizeof(*ctlHdr) + 8) {
-                uint32_t words[2];
-                memcpy(words, ctlHdr + 1, sizeof(words));
-                uint32_t operation = LE32(words[0]);
-                if (operation < 4) atomic_store(&piulinkAck[operation], (int)LE32(words[1]));
-            }
-            // The actual client callback will be invoked in the async callback thread.
-            if (controlRoute.flags & PL_CONTROL_ROUTE_HDR) {
-                typedef char PlHdrLayoutCheck[sizeof(SS_HDR_METADATA) ==
-                                              sizeof(uint16_t) * PL_HDR_FIELD_COUNT ? 1 : -1];
-                uint16_t metadata[PL_HDR_FIELD_COUNT];
-                bool enabled;
-                bool sunshine = IS_SUNSHINE();
-                if (packetLength <= (int)sizeof(*ctlHdr) ||
-                        !pl_feedback_hdr((const uint8_t *)(ctlHdr + 1),
-                                         (size_t)packetLength - sizeof(*ctlHdr),
-                                         &enabled, sunshine ? metadata : NULL)) {
-                    free(ctlHdr);
-                    continue;
-                }
-                if (sunshine) {
-                    memcpy(&hdrMetadata, metadata, sizeof(hdrMetadata));
-                }
-                hdrEnabled = enabled;
-            }
-
-            // Process client callbacks in a separate thread
-            if (controlRoute.flags & PL_CONTROL_ROUTE_ASYNC) {
-                queueAsyncCallback(ctlHdr, packetLength, controlRoute.feedback_kind);
-            }
-            else if (controlRoute.flags & PL_CONTROL_ROUTE_TERMINATION) {
-                BYTE_BUFFER bb;
-
-
-                uint32_t terminationErrorCode;
-
-                if (packetLength >= 6) {
-                    // This is the extended termination message which contains a full HRESULT
-                    BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr), packetLength - sizeof(*ctlHdr), BYTE_ORDER_BIG);
-                    BbGet32(&bb, &terminationErrorCode);
-
-                    Limelog("Server notified termination reason: 0x%08x\n", terminationErrorCode);
-
-                    // Normalize the termination error codes for specific values we recognize
-                    switch (terminationErrorCode) {
-                    case 0x800e9403: // NVST_DISCONN_SERVER_VIDEO_ENCODER_CONVERT_INPUT_FRAME_FAILED
-                        terminationErrorCode = ML_ERROR_FRAME_CONVERSION;
-                        break;
-                    case 0x800e9302: // NVST_DISCONN_SERVER_VFP_PROTECTED_CONTENT
-                        terminationErrorCode = ML_ERROR_PROTECTED_CONTENT;
-                        break;
-                    case 0x80030023: // NVST_DISCONN_SERVER_TERMINATED_CLOSED
-                        if (pl_latest_frame() != 0) {
-                            // Pass error code 0 to notify the client that this was not an error
-                            terminationErrorCode = ML_ERROR_GRACEFUL_TERMINATION;
-                        }
-                        else {
-                            // We never saw a frame, so this is probably an error that caused
-                            // NvStreamer to terminate prior to sending any frames.
-                            terminationErrorCode = ML_ERROR_UNEXPECTED_EARLY_TERMINATION;
-                        }
-                        break;
-                    default:
-                        break;
-                    }
-                }
-                else {
-                    uint16_t terminationReason;
-
-                    // This is the short termination message
-                    BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr), packetLength - sizeof(*ctlHdr), BYTE_ORDER_LITTLE);
-                    BbGet16(&bb, &terminationReason);
-
-                    Limelog("Server notified termination reason: 0x%04x\n", terminationReason);
-
-                    // SERVER_TERMINATED_INTENDED
-                    if (terminationReason == 0x0100) {
-                        if (pl_latest_frame() != 0) {
-                            // Pass error code 0 to notify the client that this was not an error
-                            terminationErrorCode = ML_ERROR_GRACEFUL_TERMINATION;
-                        }
-                        else {
-                            // We never saw a frame, so this is probably an error that caused
-                            // NvStreamer to terminate prior to sending any frames.
-                            terminationErrorCode = ML_ERROR_UNEXPECTED_EARLY_TERMINATION;
-                        }
-                    }
-                    else {
-                        // Otherwise pass the reason unmodified
-                        terminationErrorCode = terminationReason;
-                    }
-                }
-
-                // We used to wait for a ENET_EVENT_TYPE_DISCONNECT event, but since
-                // GFE 3.20.3.63 we don't get one for 10 seconds after we first get
-                // this termination message. The termination message should be reliable
-                // enough to end the stream now, rather than waiting for an explicit
-                // disconnect. The server will also not acknowledge our disconnect
-                // message once it sends this message, so we mark the peer as fully
-                // disconnected now to avoid delays waiting for an ack that will
-                // never arrive.
-                PltLockMutex(&enetMutex);
-                enet_peer_disconnect_now(peer, 0);
-                PltUnlockMutex(&enetMutex);
-                ListenerCallbacks.connectionTerminated((int)terminationErrorCode);
-                free(ctlHdr);
-                return;
-            }
-
-            free(ctlHdr);
-        }
-        else if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
-            Limelog("Control stream received unexpected disconnect event\n");
-            ListenerCallbacks.connectionTerminated(-1);
-            return;
+            result->packet = event.packet;
+            result->data = event.packet->data;
+            result->length = event.packet->dataLength;
         }
     }
+    return err;
+}
+
+static void waitControlReadable(uint32_t timeout) {
+    enet_uint32 condition = ENET_SOCKET_WAIT_RECEIVE;
+    enet_socket_wait(client->socket, &condition, timeout);
+}
+
+static void clearControlDisconnectIntercept(void) {
+    client->intercept = NULL;
+}
+
+static int32_t controlReceiveSocketError(void) {
+    return LastSocketFail();
+}
+
+static uint8_t* openControlReceivePacket(uint8_t* data, int32_t length, int32_t* payloadLength) {
+    PNVCTL_ENCRYPTED_PACKET_HEADER encrypted = (PNVCTL_ENCRYPTED_PACKET_HEADER)data;
+    PNVCTL_ENET_PACKET_HEADER_V1 payload = NULL;
+    encrypted->encryptedHeaderType = LE16(encrypted->encryptedHeaderType);
+    encrypted->length = LE16(encrypted->length);
+    encrypted->seq = LE32(encrypted->seq);
+    return decryptControlMessageToV1(encrypted, length, &payload, payloadLength) ? (uint8_t*)payload : NULL;
+}
+
+static void releaseControlReceivePacket(void* packet, bool detached) {
+    ENetPacket* native = packet;
+    if (detached) {
+        native->data = NULL;
+    }
+    enet_packet_destroy(native);
+}
+
+static void logControlReceive(uint8_t notice, uint32_t value) {
+    switch (notice) {
+        case PL_ANDROID_CONTROL_RUNT:
+            Limelog("Discarding runt control packet: %d < %d\n", (int)value, (int)sizeof(NVCTL_ENET_PACKET_HEADER_V1));
+            break;
+        case PL_ANDROID_CONTROL_ENCRYPTED_RUNT:
+            Limelog("Discarding runt encrypted control packet: %d < %d\n", (int)value, (int)sizeof(NVCTL_ENCRYPTED_PACKET_HEADER));
+            break;
+        case PL_ANDROID_CONTROL_UNENCRYPTED:
+            LC_ASSERT_VT(false);
+            Limelog("Discarding unencrypted packet on encrypted control stream: %04x\n", value);
+            break;
+        case PL_ANDROID_CONTROL_DECRYPT_FAILED:
+            Limelog("Failed to decrypt control packet of size %d\n", (int)value);
+            break;
+        case PL_ANDROID_CONTROL_EXTENDED_TERMINATION:
+            Limelog("Server notified termination reason: 0x%08x\n", value);
+            break;
+        case PL_ANDROID_CONTROL_SHORT_TERMINATION:
+            Limelog("Server notified termination reason: 0x%04x\n", value);
+            break;
+        case PL_ANDROID_CONTROL_RUNT_TERMINATION:
+            Limelog("Discarding runt termination message of size %u\n", value);
+            break;
+        case PL_ANDROID_CONTROL_TIMEOUT:
+            Limelog("Disconnect event timeout expired\n");
+            break;
+        case PL_ANDROID_CONTROL_FAILED:
+            Limelog("Control stream connection failed: %d\n", (int32_t)value);
+            break;
+        case PL_ANDROID_CONTROL_DISCONNECTED:
+            Limelog("Control stream received unexpected disconnect event\n");
+            break;
+    }
+}
+
+static void storeControlReceiveAck(uint32_t operation, int32_t value) {
+    atomic_store(&piulinkAck[operation], value);
+}
+
+static void storeControlReceiveHdr(bool enabled, const uint16_t* metadata) {
+    typedef char PlHdrLayoutCheck[sizeof(SS_HDR_METADATA) == sizeof(uint16_t) * PL_HDR_FIELD_COUNT ? 1 : -1];
+    if (metadata != NULL) {
+        memcpy(&hdrMetadata, metadata, sizeof(hdrMetadata));
+    }
+    hdrEnabled = enabled;
+}
+
+static void queueControlReceiveAsync(uint8_t* data, int32_t length, int32_t kind) {
+    queueAsyncCallback((PNVCTL_ENET_PACKET_HEADER_V1)data, length, kind);
+}
+
+static void disconnectControlReceive(void) {
+    enet_peer_disconnect_now(peer, 0);
+}
+
+static void controlReceiveTerminated(int32_t error) {
+    ListenerCallbacks.connectionTerminated(error);
+}
+
+static void controlReceiveThreadFunc(void* context) {
+    const PlAndroidControlReceiveConfig config = {
+        .feedbackTypes = {
+            (uint16_t)packetTypes[IDX_RUMBLE_DATA],
+            (uint16_t)packetTypes[IDX_RUMBLE_TRIGGER_DATA],
+            (uint16_t)packetTypes[IDX_SET_MOTION_EVENT],
+            (uint16_t)packetTypes[IDX_SET_RGB_LED],
+            (uint16_t)packetTypes[IDX_HDR_INFO],
+        },
+        .termination = (uint16_t)packetTypes[IDX_TERMINATION],
+        .modern = AppVersionQuad[0] >= 5,
+        .encrypted = encryptedControlStream,
+        .sunshine = IS_SUNSHINE(),
+    };
+    static const PlAndroidControlReceiveOps ops = {
+        .interrupted = controlReceiveInterrupted,
+        .lock = lockControlReceive,
+        .unlock = unlockControlReceive,
+        .service = serviceControlReceive,
+        .waitReadable = waitControlReadable,
+        .removeIntercept = clearControlDisconnectIntercept,
+        .socketError = controlReceiveSocketError,
+        .open = openControlReceivePacket,
+        .releasePacket = releaseControlReceivePacket,
+        .releasePayload = free,
+        .log = logControlReceive,
+        .ack = storeControlReceiveAck,
+        .hdr = storeControlReceiveHdr,
+        .queueAsync = queueControlReceiveAsync,
+        .disconnectNow = disconnectControlReceive,
+        .terminated = controlReceiveTerminated,
+    };
+    pl_android_control_receive(&config, &ops);
 }
 
 static bool feedbackStopped(void) { return PltIsThreadInterrupted(&lossStatsThread); }

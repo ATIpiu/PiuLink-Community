@@ -263,3 +263,25 @@ returned the Host to idle on disconnect.
 An additional USB ADB trial on the same signed build reached first frame
 in 1.303 seconds. All eight gray levels remained distinct in both chart
 orders, and disconnect returned the Host to idle.
+
+## Android control receive and dispatch
+
+Android 0.3.333 (353) runs the ENet control receive loop in Rust. Rust
+decides when to poll, drain on disconnect, validate and release a
+packet, and dispatch encoder acknowledgements, HDR metadata, input
+feedback and termination. The native adapter retains ENet, locks, the
+AES implementation and callback queue storage.
+
+RustAnything matched 65 traces with the pinned C receive loop. Two
+additional rejection checks covered truncated termination and malformed
+decrypted payloads, including release and continued reception. All 102
+wire tests passed. The signed nonRootRelease linked the Rust entry point
+on all four Android ABIs and upgraded the physical M367FC tablet in place.
+
+The existing pairing opened the desktop three times, with first frame
+times of 1.237, 3.498 and 0.988 seconds. The third trial displayed all
+eight gray levels in both orders, with the same measured levels as
+0.3.332. The installed Windows Rust Host returned to idle after each
+disconnect. Per-message ACK, HDR and termination edge cases were verified
+by replay. Control send, start, stop and the asynchronous callback queue
+remain native.
