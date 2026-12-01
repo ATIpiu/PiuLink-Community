@@ -557,7 +557,7 @@ fn main() -> Result<()> {
         sessions.enable_teardown_watchdog()?;
     }
     sessions.recover_display_on_start();
-    let audio_recovery = audio_route::recover_on_start()
+    let audio_recovery = audio_route::recover_while_running()
         .and(audio_route::recover_display_context());
     if let Err(error) = &audio_recovery {
         eprintln!("Audio: pending output restoration: {error}");

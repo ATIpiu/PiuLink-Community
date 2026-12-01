@@ -310,7 +310,7 @@ fn active_endpoint_ids(devices: &Devices) -> Result<Vec<String>> {
         .collect()
 }
 
-fn com<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(super) fn com<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
     let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if status != RPC_E_CHANGED_MODE {
         status.ok()?;

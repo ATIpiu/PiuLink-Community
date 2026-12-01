@@ -55,3 +55,26 @@ journal replacement, unrelated role and format changes, linked Windows
 roles, and preservation after retry exhaustion. The comparisons used
 simulated endpoints. Physical disconnect and endpoint return remain
 an end-to-end check.
+
+## Restart with a disconnected output
+
+On startup the long-lived Host retries an unfinished session route every two
+seconds, for up to 30 seconds. The recovery record identifies the output that
+the Host selected and the previous output for each Windows role. Older records
+receive a generation under the route lock before the retry is scheduled. A
+one-shot service cleanup helper still returns its synchronous result.
+
+An unavailable output for one role can no longer prevent restoration of the
+other roles or the virtual endpoint format. If Windows changes a second role
+as a side effect of a successful write, the Host records its observed before
+and after values so a retry can undo that change. A later independent device
+choice takes precedence. Starting without a recovery record leaves a user's
+Steam default alone, including when a physical streaming sink is configured.
+
+`verify_role_restore.py --source SUNSHINE_GIT --cxx G++.EXE --rustc RUSTC.EXE
+--rust-anything RUST-ANYTHING.EXE --output SCRATCH` compared all 64 combinations
+of successful, missing, invalid and failed role writes with the pinned
+`audio_control_t::set_sink`. Rust tests separately exercised independent
+outputs, linked role changes, a restart after partial restoration, and a
+previous generation without an ID. These failure and recovery tests used
+injected endpoints. A real multi-output unplug/replug is still pending.

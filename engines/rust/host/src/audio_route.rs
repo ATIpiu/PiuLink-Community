@@ -291,6 +291,7 @@ impl Route {
             generation: Some(uuid::Uuid::new_v4().to_string()),
             target,
             previous,
+            linked: Default::default(),
             format: None,
         };
         if virtual_device {
@@ -504,8 +505,16 @@ struct Pending {
     generation: Option<String>,
     previous: [String; 3],
     target: String,
+    // Windows may change a second role when SetDefaultEndpoint succeeds.
+    // Only an observed side effect is eligible for rollback on the next retry.
+    #[serde(default, skip_serializing_if = "unlinked")]
+    linked: [Option<String>; 3],
     #[serde(default)]
     format: Option<FormatChange>,
+}
+
+fn unlinked(roles: &[Option<String>; 3]) -> bool {
+    roles.iter().all(Option::is_none)
 }
 #[derive(Serialize, Deserialize)]
 struct FormatChange {
@@ -581,16 +590,21 @@ impl OutputLease {
     }
 
     fn record(&mut self, pending: &Pending) -> Result<()> {
+        self.write_pending(pending, self.owned)?;
+        self.owned = true;
+        Ok(())
+    }
+
+    fn write_pending(&self, pending: &Pending, replace: bool) -> Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
         serde_json::to_writer(&mut temp, pending)?;
         temp.flush()?;
         temp.as_file().sync_all()?;
-        if self.owned {
+        if replace {
             temp.persist(&self.path)?;
         } else {
             temp.persist_noclobber(&self.path)?;
         }
-        self.owned = true;
         Ok(())
     }
 
@@ -697,7 +711,7 @@ impl OutputLease {
     }
 
     fn restore_matching(&mut self, generation: Option<&str>) -> Result<()> {
-        let Some(pending) = self.pending()? else {
+        let Some(mut pending) = self.pending()? else {
             return Ok(());
         };
         // A retry may wake after another stream has already recovered the old
@@ -706,30 +720,12 @@ impl OutputLease {
             return Ok(());
         }
         let devices = Devices::open()?;
-        let current = devices.roles()?;
-        // Windows may link roles. Preserve any independent user choice even when
-        // updating the console role also changes the multimedia role.
-        let desired = std::array::from_fn::<_, 3, _>(|i| {
-            if current[i] == pending.target {
-                &pending.previous[i]
-            } else {
-                &current[i]
-            }
-        });
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
-        for (role, id) in ROLES.into_iter().zip(desired) {
-            if devices.role(role)? != *id {
-                set_default(&policy, id, role)?;
-            }
-        }
-        ensure!(
-            devices
-                .roles()?
-                .iter()
-                .zip(desired)
-                .all(|(current, expected)| current == expected),
-            "audio output restoration incomplete"
-        );
+        let roles = restore_roles(&mut pending, |i| devices.role(ROLES[i]), |i, id| {
+            set_default(&policy, id, ROLES[i])
+        }, |pending| self.write_pending(pending, true));
+        // The format is owned independently of the default roles. Restore it
+        // even when a previous speaker for one role is still unavailable.
         if let Some(format) = pending.format {
             let current = device_format(&policy, &pending.target)?;
             if format.owns(&current) && current != format.original {
@@ -740,11 +736,68 @@ impl OutputLease {
                 );
             }
         }
+        roles?;
         fs::remove_file(&self.path)?;
         self.owned = false;
         eprintln!("Audio: session output restored");
         Ok(())
     }
+}
+
+fn restore_roles(
+    pending: &mut Pending,
+    read: impl Fn(usize) -> Result<String>,
+    set: impl Fn(usize, &str) -> Result<()>,
+    save: impl Fn(&Pending) -> Result<()>,
+) -> Result<()> {
+    let mut error = None;
+    for i in 0..3 {
+        let result = read(i).and_then(|current| {
+            if current == pending.previous[i]
+                || (current != pending.target && pending.linked[i].as_ref() != Some(&current))
+            {
+                return Ok(());
+            }
+            let id = pending.previous[i].clone();
+            let before: [_; 3] = std::array::from_fn(|j| read(j).ok());
+            set(i, &id)?;
+            let mut displaced = false;
+            for (j, prior) in before.iter().enumerate() {
+                let Some(prior) = prior else { continue };
+                if j != i && prior != &id && read(j).ok().as_ref() == Some(&id) {
+                    // The role just switched to this write's endpoint. If it
+                    // held an independent selection, capture that actual
+                    // selection instead of restoring an older journal value.
+                    if prior != &pending.target && pending.linked[j].as_ref() != Some(prior) {
+                        pending.previous[j].clone_from(prior);
+                    }
+                    pending.linked[j] = Some(id.clone());
+                    displaced = true;
+                }
+            }
+            if displaced {
+                save(pending)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            error.get_or_insert(e);
+        }
+    }
+    for i in 0..3 {
+        let result = read(i).and_then(|current| {
+            ensure!(
+                current == pending.previous[i]
+                    || (current != pending.target && pending.linked[i].as_ref() != Some(&current)),
+                "audio output role {i} restoration incomplete"
+            );
+            Ok(())
+        });
+        if let Err(e) = result {
+            error.get_or_insert(e);
+        }
+    }
+    error.map_or(Ok(()), Err)
 }
 
 impl Drop for OutputLease {
@@ -753,13 +806,7 @@ impl Drop for OutputLease {
             if let Err(e) = self.restore() {
                 eprintln!("Audio: output restoration pending: {e}");
                 if let Ok(Some(Pending { generation: Some(id), .. })) = self.pending() {
-                    let path = self.path.clone();
-                    if let Err(error) = thread::Builder::new()
-                        .name("audio-output-restore".into())
-                        .spawn(move || retry_restoration(&path, &id))
-                    {
-                        eprintln!("Audio: could not schedule output restoration: {error}");
-                    }
+                    schedule_restoration(self.path.clone(), id);
                 }
             }
         }
@@ -774,12 +821,62 @@ pub fn recover_on_start() -> Result<()> {
     recover_output(&path, None)
 }
 
+// Only the long-lived Host starts a retry worker. One-shot recovery helpers
+// must report their actual result before the supervisor terminates the job.
+pub fn recover_while_running() -> Result<()> {
+    let path = recovery_path()?;
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let mut lease = OutputLease::lock_path(path)?;
+    restore_or_schedule(
+        &mut lease,
+        |lease| display_context::com(|| lease.restore()),
+        schedule_restoration,
+    )
+}
+
+fn restore_or_schedule(
+    lease: &mut OutputLease,
+    restore: impl FnOnce(&mut OutputLease) -> Result<()>,
+    schedule: impl FnOnce(PathBuf, String),
+) -> Result<()> {
+    if lease.pending()?.is_none() {
+        return Ok(());
+    }
+    let Err(error) = restore(lease) else {
+        return Ok(());
+    };
+    let Some(mut pending) = lease.pending()? else {
+        return Err(error);
+    };
+    let generation = match pending.generation.clone() {
+        Some(id) => id,
+        None => {
+            // Older journals have no generation. Bind retries to this record
+            // under the route lock before another Host can acquire it.
+            let id = uuid::Uuid::new_v4().to_string();
+            pending.generation = Some(id.clone());
+            lease.write_pending(&pending, true)?;
+            id
+        }
+    };
+    schedule(lease.path.clone(), generation);
+    Err(error)
+}
+
+fn schedule_restoration(path: PathBuf, id: String) {
+    if let Err(error) = thread::Builder::new()
+        .name("audio-output-restore".into())
+        .spawn(move || retry_restoration(&path, &id))
+    {
+        eprintln!("Audio: could not schedule output restoration: {error}");
+    }
+}
+
 fn recover_output(path: &std::path::Path, generation: Option<&str>) -> Result<()> {
     let mut lease = OutputLease::lock_path(path.to_owned())?;
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-    let result = lease.restore_matching(generation);
-    unsafe { CoUninitialize() };
-    result
+    display_context::com(|| lease.restore_matching(generation))
 }
 
 const RESTORE_RETRIES: usize = 15;
@@ -810,11 +907,128 @@ fn retry_delayed(
 mod recovery_tests {
     use super::*;
 
+    fn pending_restore() -> Pending {
+        Pending {
+            generation: None,
+            previous: ["speaker", "monitor", "headset"].map(str::to_owned),
+            target: "virtual".into(),
+            linked: Default::default(),
+            format: None,
+        }
+    }
+
+    #[test]
+    fn independent_roles_recover_while_another_output_is_unplugged() {
+        use std::cell::RefCell;
+        let mut pending = pending_restore();
+        let current = RefCell::new(["virtual", "virtual", "manual"].map(str::to_owned));
+        let mut apply = |plugged_in: bool| {
+            restore_roles(
+                &mut pending,
+                |i| Ok(current.borrow()[i].clone()),
+                |i, id| {
+                    ensure!(i != 0 || plugged_in, "speaker unplugged");
+                    current.borrow_mut()[i] = id.to_owned();
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+        };
+        assert!(apply(false).is_err());
+        assert_eq!(*current.borrow(), ["virtual", "monitor", "manual"]);
+        apply(true).unwrap();
+        assert_eq!(*current.borrow(), ["speaker", "monitor", "manual"]);
+    }
+
+    #[test]
+    fn restoring_linked_defaults_reinstates_an_independent_user_choice() {
+        use std::cell::RefCell;
+        let current = RefCell::new(["virtual", "virtual", "manual"].map(str::to_owned));
+        restore_roles(
+            &mut pending_restore(),
+            |i| Ok(current.borrow()[i].clone()),
+            |i, id| {
+                current.borrow_mut()[i] = id.into();
+                if i == 0 {
+                    current.borrow_mut()[2] = id.into();
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(*current.borrow(), ["speaker", "monitor", "manual"]);
+    }
+
+    #[test]
+    fn linked_partial_write_is_recoverable_after_process_restart() -> Result<()> {
+        use std::cell::RefCell;
+        let mut pending = pending_restore();
+        let current = RefCell::new(["virtual", "virtual", "manual"].map(str::to_owned));
+        let saved = RefCell::new(None);
+        assert!(restore_roles(
+            &mut pending,
+            |i| Ok(current.borrow()[i].clone()),
+            |i, id| {
+                ensure!(i == 0, "remaining endpoint unavailable");
+                *current.borrow_mut() = std::array::from_fn(|_| id.to_owned());
+                Ok(())
+            },
+            |state| {
+                *saved.borrow_mut() = Some(serde_json::to_vec(state)?);
+                Ok(())
+            }
+        )
+        .is_err());
+        let mut restarted = serde_json::from_slice(&saved.into_inner().unwrap())?;
+        assert_eq!(*current.borrow(), ["speaker", "speaker", "speaker"]);
+        // An independent choice made after the failure takes precedence.
+        current.borrow_mut()[1] = "bluetooth".into();
+        restore_roles(
+            &mut restarted,
+            |i| Ok(current.borrow()[i].clone()),
+            |i, id| {
+                current.borrow_mut()[i] = id.into();
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
+        assert_eq!(*current.borrow(), ["speaker", "bluetooth", "manual"]);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_startup_failure_assigns_a_generation_before_scheduling() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("route.json");
+        let mut lease = OutputLease::lock_path(path.clone())?;
+        let pending = pending_restore();
+        lease.write_pending(&pending, false)?;
+        let mut id = None;
+        assert!(restore_or_schedule(
+            &mut lease,
+            |_| anyhow::bail!("speaker absent"),
+            |p, next| {
+                assert_eq!(p, path);
+                id = Some(next);
+            }
+        )
+        .is_err());
+        assert!(id.is_some());
+        let stored = lease.pending()?.unwrap();
+        assert_eq!(stored.generation, id);
+        assert_eq!(stored.previous, pending.previous);
+        assert_eq!(stored.target, pending.target);
+        restore_or_schedule(&mut lease, |_| Ok(()), |_, _| panic!("unexpected retry"))?;
+        Ok(())
+    }
+
     #[test]
     fn reselecting_virtual_output_preserves_later_external_choices() {
         let mut pending = Pending {
             generation: None,
             previous: ["speakers", "speakers", "headset"].map(str::to_owned),
+            linked: Default::default(),
             target: "virtual".into(),
             format: None,
         };
@@ -870,6 +1084,7 @@ mod recovery_tests {
         let pending = Pending {
             generation: Some("new".into()),
             previous: ["speaker".into(), "multimedia".into(), "communications".into()],
+            linked: Default::default(),
             target: "virtual".into(),
             format: None,
         };
