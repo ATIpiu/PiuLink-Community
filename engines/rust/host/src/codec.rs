@@ -104,6 +104,11 @@ fn staged_vendor_probes_fall_back_to_software_without_vendor_hardware() {
             _ => Probe::default(),
         }).unwrap().unwrap();
         assert_eq!(selection.backend, Backend::Software);
+        let automatic = select_for_displays(true, &settings, |backend| {
+            caps(backend, settings.encoder_options).profile
+        }).unwrap().unwrap();
+        assert!(!matches!(automatic.backend, Backend::AmdVce | Backend::QuickSync));
+        eprintln!("Requested {}, selected {}", preferred.name(), automatic.backend.name());
     }
 }
 
