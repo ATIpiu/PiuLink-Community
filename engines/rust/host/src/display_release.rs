@@ -2,6 +2,10 @@ use std::{collections::BTreeSet, time::Duration};
 
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
+pub(crate) fn reverts_at_app_exit(app_id: i32, launched_name: &str) -> bool {
+    app_id > 0 && !launched_name.is_empty()
+}
+
 pub struct DisplayRetry<Device>(BTreeSet<Device>);
 
 impl<Device: Ord> Default for DisplayRetry<Device> {

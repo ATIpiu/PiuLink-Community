@@ -556,7 +556,7 @@ impl Sessions {
         let worker_done = done.clone();
         let mut ready = None;
         if let Some((app, runtime)) = launch_app.zip(new_app.as_ref()) {
-            ready = Some(runtime.start(app, q)?);
+            ready = Some(runtime.start(app, q, self.display_modes.on_application_exit(runtime, &app.name))?);
             registry.application = Some(runtime.clone());
         } else if let Some(app) = &retained {
             app.attach(&stop)?;

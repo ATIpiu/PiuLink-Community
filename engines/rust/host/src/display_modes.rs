@@ -95,6 +95,23 @@ fn has_live_receiver(stops: &[Weak<SessionStop>]) -> bool {
 }
 
 impl State {
+    fn finish_application(&mut self, application: &Weak<ApplicationSession>, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(pending) = &mut self.pending {
+            if pending.application.as_ref().is_some_and(|owner| owner.ptr_eq(application)) {
+                pending.deadline = Some(now + pending.delay);
+                changed = true;
+            }
+        }
+        if self.apply.as_ref().is_some_and(|pending| matches!(
+            &pending.owner, ApplyOwner::Application { application: owner, .. } if owner.ptr_eq(application)
+        )) {
+            self.apply = None;
+            changed = true;
+        }
+        changed
+    }
+
     fn finish_apply_lease(
         &mut self,
         lease: &Arc<AppliedLease>,
@@ -203,6 +220,27 @@ impl StreamDisplayMode {
 }
 
 impl DisplayModes {
+    pub(crate) fn on_application_exit(
+        &self,
+        session: &Arc<ApplicationSession>,
+        launched_name: &str,
+    ) -> impl FnOnce() + Send + 'static {
+        // The original retains the launched entry even if apps.json is edited before exit.
+        let revert = crate::display_release::reverts_at_app_exit(session.id, launched_name);
+        let owner = Arc::downgrade(session);
+        let coordinator = Arc::downgrade(&self.0);
+        move || {
+            if revert {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    let mut state = coordinator.state.lock().unwrap();
+                    if state.finish_application(&owner, Instant::now()) {
+                        coordinator.changed.notify_one();
+                    }
+                }
+            }
+        }
+    }
+
     pub fn recover_on_start(&self) {
         let mut state = self.0.state.lock().unwrap();
         self.0.restore(&mut state, None);
@@ -551,6 +589,41 @@ impl Reversion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_exit_only_reschedules_the_departing_owners_pending_desktop() {
+        let stop = Arc::new(SessionStop::default());
+        let application = ApplicationSession::new(7, b"owner", &stop);
+        let other = ApplicationSession::new(7, b"owner", &stop);
+        let owner = Arc::downgrade(&application);
+        let other = Arc::downgrade(&other);
+        let target = || Target { output: None, adapter: None, change: None, hdr: None, preparation: None };
+        let now = Instant::now();
+        let delay = Duration::from_millis(3200);
+        let mut state = State {
+            pending: Some(Pending {
+                applied: Applied { target: target(), topology: None, mode: None, hdr: None },
+                application: Some(owner.clone()), delay, deadline: None,
+            }),
+            apply: Some(PendingApply {
+                target: target(), deadline: now,
+                owner: ApplyOwner::Application { application: owner.clone(), release_delay: delay },
+            }),
+            ..Default::default()
+        };
+        assert!(!state.finish_application(&other, now));
+        assert_eq!(state.pending.as_ref().unwrap().deadline, None);
+        assert!(state.apply.is_some());
+        assert!(state.finish_application(&owner, now));
+        assert_eq!(state.pending.as_ref().unwrap().deadline, Some(now + delay));
+        assert!(state.apply.is_none());
+        // A running disconnect timer is scheduled again from actual application exit.
+        let later = now + Duration::from_millis(150);
+        assert!(state.finish_application(&owner, later));
+        assert_eq!(state.pending.as_ref().unwrap().deadline, Some(later + delay));
+        state.pending.take();
+        assert!(!state.finish_application(&owner, later));
+    }
 
     #[test]
     fn an_expired_viewer_cannot_cancel_the_replacement_display_retry() {

@@ -55,6 +55,7 @@ impl ApplicationSession {
         self: &Arc<Self>,
         app: &Application,
         query: &Query,
+        on_finished: impl FnOnce() + Send + 'static,
     ) -> Result<mpsc::Receiver<Result<()>>> {
         let env = environment(app, query);
         let plan = app.plan.clone();
@@ -64,7 +65,7 @@ impl ApplicationSession {
             .name("piulink-application".into())
             .spawn(move || {
                 let launched = Running::launch(plan, env, &session.stop);
-                match launched {
+                let error = match launched {
                     Ok(mut app) => {
                         if send.send(Ok(())).is_ok() {
                             while !session.stop.load(Ordering::Acquire)
@@ -75,13 +76,15 @@ impl ApplicationSession {
                         }
                         session.stop_streams();
                         app.cleanup();
+                        None
                     }
-                    Err(e) => {
-                        session.done.store(true, Ordering::Release);
-                        let _ = send.send(Err(e));
-                    }
-                }
+                    Err(error) => Some(error),
+                };
                 session.done.store(true, Ordering::Release);
+                on_finished();
+                if let Some(error) = error {
+                    let _ = send.send(Err(error));
+                }
             })?;
         Ok(receive)
     }
@@ -90,6 +93,36 @@ impl ApplicationSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_completion_runs_after_the_application_ends_or_fails_to_start() {
+        let scratch = tempfile::tempdir().unwrap();
+        let missing = scratch.path().join("does-not-exist.exe");
+        let entries = serde_json::json!({"env": {}, "apps": [
+            {"name":"Retained app","prep-cmd":[{}]},
+            {"name":"Unavailable app","cmd":missing}
+        ]});
+        std::fs::write(scratch.path().join("apps.json"), entries.to_string()).unwrap();
+        let catalog = crate::app_catalog::Catalog::open(scratch.path(), scratch.path().into(), false).unwrap();
+        for app in catalog.applications().iter() {
+            let stop = Arc::new(SessionStop::default());
+            let session = ApplicationSession::new(app.id, b"owner", &stop);
+            let worker = session.clone();
+            let (notify, finished) = mpsc::channel();
+            let ready = session.start(app, &Query::new(), move || {
+                notify.send(worker.done.load(Ordering::Acquire)).unwrap();
+            }).unwrap();
+            let result = ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            if app.plan.command.is_empty() {
+                assert!(result.is_ok());
+                assert!(finished.try_recv().is_err());
+                session.stop.store(true, Ordering::Release);
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(finished.recv_timeout(Duration::from_secs(3)).unwrap());
+        }
+    }
 
     #[test]
     fn application_exit_stops_each_attached_stream_and_refuses_late_joins() {
