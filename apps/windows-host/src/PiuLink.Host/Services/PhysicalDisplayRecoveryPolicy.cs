@@ -14,6 +14,11 @@ internal sealed class PhysicalDisplayRecoveryPolicy
     public static bool CanRestoreReleasedSession(string phase, bool? active, bool retained) =>
         phase == "Aborted" && active == false && !retained;
 
+    // A sole physical output stays attached. An exclusive virtual or multi-output
+    // session can leave a monitor black even when CCD reports the original layout.
+    public static bool RequiresDesktopRedrive(bool exclusive, bool? targetIsVirtual, int activePathCount) =>
+        exclusive && (targetIsVirtual != false || activePathCount != 1);
+
     public static int GuardianPollMilliseconds(bool? active, string? phase, TimeSpan sinceRelease) =>
         active == true && phase == "Aborted" && sinceRelease >= TimeSpan.Zero &&
         sinceRelease < TimeSpan.FromSeconds(2) ? 150 : 2000;

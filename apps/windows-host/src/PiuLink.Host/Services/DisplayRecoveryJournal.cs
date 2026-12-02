@@ -11,7 +11,12 @@ internal static class DisplayRecoveryJournal
     internal sealed record Entry(string Owner, string RequestId, DateTimeOffset ExpiresAt,
         DisplayTopologyService.Snapshot Desktop, string Configuration, string Phase = "Preparing", string? Fault = null,
         string? CaptureKey = null, string? PreparedDeviceId = null, bool Exclusive = false, bool TransientRoute = false,
-        SessionMicrophoneRoute? Microphone = null, SessionMicrophoneRoute? MicrophoneBaseline = null);
+        SessionMicrophoneRoute? Microphone = null, SessionMicrophoneRoute? MicrophoneBaseline = null,
+        bool? ForceDesktopRedrive = null)
+    {
+        // Journals written by older versions retain the original recovery behavior.
+        public bool RequiresDesktopRedrive() => ForceDesktopRedrive ?? Exclusive;
+    }
     private static readonly JsonSerializerOptions Json = new() { IncludeFields = true, WriteIndented = true };
     private static string DirectoryPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiuLink", "DisplayRecovery");
     private static string JournalPath => Path.Combine(DirectoryPath, "transaction.json");
@@ -189,7 +194,7 @@ internal static class DisplayRecoveryJournal
         entry.Owner == owner && entry.Phase is "Streaming" or "Ready" or "Aborted" or "AwaitingApplication";
 
     public static FileStream Begin(string owner, string requestId, DisplayTopologyService.Snapshot desktop,
-        string configuration, Entry? resumed = null)
+        string configuration, bool forceDesktopRedrive, Entry? resumed = null)
     {
         if (IsAborted(owner, requestId)) throw new OperationCanceledException("This display request was cancelled.");
         Directory.CreateDirectory(DirectoryPath);
@@ -210,7 +215,8 @@ internal static class DisplayRecoveryJournal
                 Exclusive: resumed is not null && existing is not null && existing.Exclusive,
                 TransientRoute: resumed is not null && existing is not null && existing.TransientRoute,
                 Microphone: existing?.Microphone,
-                MicrophoneBaseline: existing?.MicrophoneBaseline ?? existing?.Microphone ?? SessionMicrophoneRoute.TryCaptureBaseline()));
+                MicrophoneBaseline: existing?.MicrophoneBaseline ?? existing?.Microphone ?? SessionMicrophoneRoute.TryCaptureBaseline(),
+                ForceDesktopRedrive: forceDesktopRedrive || existing?.RequiresDesktopRedrive() == true));
             EnsureGuardian(); return preparationLock;
         } catch { preparationLock.Dispose(); throw; }
     }
@@ -353,7 +359,7 @@ internal static class DisplayRecoveryJournal
                 entry = RestoreMicrophone(entry);
                 if (!desktopRecovered) {
                     Save(entry with { Phase = "Restoring" });
-                    topologyRestored = DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.Exclusive);
+                    topologyRestored = DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.RequiresDesktopRedrive());
                     if (!topologyRestored) throw new IOException("Windows did not verify the recovered desktop.");
                     desktopRecovered = true;
                 }
@@ -432,7 +438,8 @@ internal static class DisplayRecoveryJournal
         foreach (var path in archives) {
             var entry = JsonSerializer.Deserialize<Entry>(File.ReadAllText(path), Json) ?? throw new IOException("保存的桌面布局无法读取。");
             if (!DisplayTopologyService.AllSnapshotTargetsConnected(entry.Desktop)) continue;
-            if (!DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.Exclusive) || !DisplayTopologyService.AllSnapshotTargetsActive(entry.Desktop))
+            if (!DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.RequiresDesktopRedrive()) ||
+                !DisplayTopologyService.AllSnapshotTargetsActive(entry.Desktop))
                 throw new IOException("Windows 尚未恢复全部显示器的原始位置。已保留布局，可重试。");
             File.Move(path, Path.Combine(DirectoryPath, "recovered-" + Path.GetFileName(path)), true);
             return "已恢复保存的显示器位置和缩放。";
