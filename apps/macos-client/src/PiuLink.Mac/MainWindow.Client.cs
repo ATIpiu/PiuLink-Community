@@ -36,6 +36,7 @@ public sealed partial class MainWindow
         pair.MinHeight = 44;
 
         var primaryActions = Flow(connect, pair);
+        liveStreamModeButton.Click += async (_, _) => await OpenActiveStreamModeAsync();
         var emptyActions = Flow(add);
         var statusSummary = new TextBlock { Classes = { "client-status-text" } };
         statusSummary.Bind(TextBlock.TextProperty, new Binding(nameof(TextBlock.Text)) { Source = status });
@@ -48,7 +49,8 @@ public sealed partial class MainWindow
             Child = new StackPanel
             {
                 Spacing = 10,
-                Children = { targetLabel, targetName, targetAddress, emptyHint, primaryActions, emptyActions, connectionStatus, accessNotice }
+                Children = { targetLabel, targetName, targetAddress, emptyHint, primaryActions, emptyActions,
+                    connectionStatus, liveStreamModeButton, accessNotice }
             }
         };
 

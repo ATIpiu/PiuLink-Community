@@ -34,7 +34,7 @@ internal static class MacStreamClipboard
         catch (Exception error) when (!token.IsCancellationRequested && IsUnavailable(error)) { return false; }
     }
 
-    internal static async Task<string?> TryPrepareAsync(HostCompanionClient companion, GameStreamSessionControl control,
+    internal static async Task<string?> TryPrepareStreamSessionAsync(HostCompanionClient companion, GameStreamSessionControl control,
         StreamProfile profile, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -45,7 +45,7 @@ internal static class MacStreamClipboard
             try { await companion.AbortAsync(control); }
             catch (Exception cleanup) when (IsUnavailable(cleanup))
             {
-                await LocalLog.WriteAsync($"Could not release clipboard preparation: {cleanup.GetType().Name}");
+                await LocalLog.WriteAsync($"Could not release optional stream preparation: {cleanup.GetType().Name}");
             }
             return null;
         }

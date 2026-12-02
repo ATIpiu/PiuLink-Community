@@ -41,6 +41,9 @@ public sealed class MoonlightQtEngineLocator
 
 public sealed class MoonlightQtCommandService
 {
+    public const string LiveStreamModeReadySignal = "PIULINK_LIVE_STREAM_MODE_READY";
+    private const string ReportLiveStreamModeVariable = "PIULINK_REPORT_LIVE_STREAM_MODE";
+
     public MoonlightQtCommandService(string executablePath)
     {
         ExecutablePath = Path.GetFullPath(executablePath);
@@ -164,9 +167,11 @@ public sealed class MoonlightQtCommandService
     }
 
     // Stock Moonlight.app supports Qt command-line options but has no PiuLink telemetry pipe.
-    public Process LaunchExternalStream(HostEndpoint endpoint, string app, StreamProfile profile, string? displayLease = null) =>
+    public Process LaunchExternalStream(HostEndpoint endpoint, string app, StreamProfile profile, string? displayLease = null,
+        bool reportLiveStreamMode = false) =>
         StartInteractiveProcess(MoonlightCommandBuilder.Stream(endpoint, app, profile, integratedEngine: false), null, profile, endpoint,
-            AutoCodecPolicy.Decide(endpoint, profile), displayLease ?? GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""));
+            AutoCodecPolicy.Decide(endpoint, profile), displayLease ?? GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""),
+            reportLiveStreamMode);
 
     public Task<MoonlightCommandResult> ExecuteAsync(
         IReadOnlyList<string> arguments,
@@ -271,7 +276,7 @@ public sealed class MoonlightQtCommandService
     }
 
     private Process StartInteractiveProcess(IReadOnlyList<string> arguments, string? enginePipeName, StreamProfile profile,
-        HostEndpoint endpoint, AutoCodecDecision codecPolicy, string displayLease)
+        HostEndpoint endpoint, AutoCodecDecision codecPolicy, string displayLease, bool reportLiveStreamMode = false)
     {
         var process = new Process
         {
@@ -280,9 +285,12 @@ public sealed class MoonlightQtCommandService
                 FileName = ExecutablePath,
                 WorkingDirectory = Path.GetDirectoryName(ExecutablePath) ?? AppContext.BaseDirectory,
                 UseShellExecute = false,
-                CreateNoWindow = false
+                CreateNoWindow = false,
+                RedirectStandardOutput = reportLiveStreamMode
             }
         };
+        if (reportLiveStreamMode) process.StartInfo.Environment[ReportLiveStreamModeVariable] = "1";
+        else process.StartInfo.Environment.Remove(ReportLiveStreamModeVariable);
         process.StartInfo.Environment["PIULINK_QT_HEADLESS"] = "1";
         if (enginePipeName != null) process.StartInfo.Environment["PIULINK_ENGINE_PIPE"] = enginePipeName;
         process.StartInfo.Environment["PIULINK_AUTO_BITRATE"] = profile.AutoBitrate ? "1" : "0";

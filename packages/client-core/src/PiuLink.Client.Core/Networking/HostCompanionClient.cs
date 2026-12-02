@@ -178,6 +178,161 @@ public sealed class HostCompanionClient : IDisposable
         }
     }
 
+    public sealed record LiveStreamMode(string Key, HostDisplayMode Mode);
+
+    public async Task<bool> SupportsSessionDisplayAsync(Streaming.GameStreamSessionControl control, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        using var response = await SendSessionDisplayAsync(control,
+            new { sessionId = Guid.NewGuid().ToString("D"), action = "list" }, deadline.Token).ConfigureAwait(false);
+        return response.StatusCode == HttpStatusCode.Forbidden &&
+            await ReadSessionErrorAsync(response, deadline.Token).ConfigureAwait(false) == "session_required";
+    }
+
+    public async Task<LiveStreamMode?> ReadLiveStreamModeAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, CancellationToken token)
+    {
+        ValidateSessionId(sessionId);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        using var response = await SendSessionDisplayAsync(control,
+            new { sessionId, action = "list" }, deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        if (response.StatusCode == HttpStatusCode.Forbidden &&
+            await ReadSessionErrorAsync(response, deadline.Token).ConfigureAwait(false) == "session_required") return null;
+        if (response.StatusCode == HttpStatusCode.Conflict &&
+            await ReadSessionErrorAsync(response, deadline.Token).ConfigureAwait(false) is "display_switching" or "outputs_changed") return null;
+        CheckResponse(response);
+        return ParseLiveStreamMode(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false));
+    }
+
+    public async Task<LiveStreamMode> ChangeLiveStreamModeAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, string key, HostDisplayMode requested, CancellationToken token)
+    {
+        ValidateSessionId(sessionId);
+        if (!IsOutputKey(key)) throw new ArgumentException("Invalid captured output key.", nameof(key));
+        if (requested is null || !IsStreamMode(requested))
+            throw new ArgumentException("Invalid stream mode.", nameof(requested));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        using var response = await SendSessionDisplayAsync(control, new
+        {
+            sessionId,
+            action = "stream-mode",
+            key,
+            width = requested.Width,
+            height = requested.Height,
+            fps = requested.Fps
+        }, deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            string message = await ReadSessionErrorAsync(response, deadline.Token).ConfigureAwait(false) switch
+            {
+                "display_mode_unavailable" or "unsupported_stream_mode" => "Host 不支持所选串流分辨率或帧率。",
+                "outputs_changed" or "display_switching" => "Host 正在切换或已更换画面。请刷新后重试。",
+                _ => "Host 暂时无法切换串流模式。"
+            };
+            throw new HttpRequestException(message, null, response.StatusCode);
+        }
+        CheckResponse(response);
+        var actual = ParseLiveStreamMode(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false));
+        if (actual is null || !string.Equals(key, actual.Key, StringComparison.OrdinalIgnoreCase) || actual.Mode != requested)
+            throw new IOException("Host 回读的串流模式与所选屏幕、分辨率或帧率不一致。");
+        return actual;
+    }
+
+    private static async Task<HttpResponseMessage> SendSessionDisplayAsync(Streaming.GameStreamSessionControl control,
+        object payload, CancellationToken token)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            new UriBuilder("https", control.Endpoint.Host, 48011, "/v1/displays/session").Uri)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload, Json), Encoding.UTF8, "application/json")
+        };
+        return await control.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+    }
+
+    private static async Task<string?> ReadSessionErrorAsync(HttpResponseMessage response, CancellationToken token)
+    {
+        var body = await ReadBounded(response, 4096, token).ConfigureAwait(false);
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            var errors = root.EnumerateObject().Where(property => property.NameEquals("error")).ToArray();
+            return errors is [{ Value.ValueKind: JsonValueKind.String }] ? errors[0].Value.GetString() : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private static LiveStreamMode? ParseLiveStreamMode(string body)
+    {
+        var invalid = () => new IOException("Host 返回的当前串流模式无效。");
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !UniqueProperties(root) ||
+                !root.TryGetProperty("outputs", out var outputs) || outputs.ValueKind != JsonValueKind.Array)
+                throw invalid();
+            JsonElement? capture = null;
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var output in outputs.EnumerateArray())
+            {
+                if (output.ValueKind != JsonValueKind.Object || !UniqueProperties(output) || !output.TryGetProperty("capture", out var captured) ||
+                    captured.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    throw invalid();
+                if (output.TryGetProperty("key", out var value) && value.ValueKind == JsonValueKind.String &&
+                    !keys.Add(value.GetString()!))
+                    throw invalid();
+                if (!captured.GetBoolean()) continue;
+                if (capture.HasValue) throw invalid();
+                capture = output;
+            }
+            if (capture is not { } active || !active.TryGetProperty("active", out var enabled) ||
+                enabled.ValueKind != JsonValueKind.True || !active.TryGetProperty("key", out var id) ||
+                id.ValueKind != JsonValueKind.String || !IsOutputKey(id.GetString()))
+                return null;
+            if (!root.TryGetProperty("encodedVideo", out var video) || video.ValueKind == JsonValueKind.Null)
+                return null;
+            if (video.ValueKind != JsonValueKind.Object || !UniqueProperties(video)) throw invalid();
+            if (!video.TryGetProperty("fps", out var fps) || fps.ValueKind == JsonValueKind.Null)
+                return null;
+            if (fps.ValueKind != JsonValueKind.Number || !fps.TryGetInt32(out var frames)) throw invalid();
+            if (frames == 0) return null; // Older Windows Hosts can report the size but not the frame rate.
+            if (!video.TryGetProperty("width", out var width) || width.ValueKind != JsonValueKind.Number || !width.TryGetInt32(out var w) ||
+                !video.TryGetProperty("height", out var height) || height.ValueKind != JsonValueKind.Number || !height.TryGetInt32(out var h))
+                throw invalid();
+            var mode = new HostDisplayMode(w, h, frames);
+            if (!IsStreamMode(mode)) throw invalid();
+            return new(id.GetString()!, mode);
+        }
+        catch (JsonException error)
+        {
+            throw new IOException("Host 返回的当前串流模式无效。", error);
+        }
+    }
+
+    private static bool IsOutputKey(string? key) => key is { Length: 64 } && key.All(char.IsAsciiHexDigit);
+
+    private static bool UniqueProperties(JsonElement value)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        return value.EnumerateObject().All(property => names.Add(property.Name));
+    }
+
+    private static bool IsStreamMode(HostDisplayMode mode) =>
+        mode.Width is >= 320 and <= 8192 && mode.Height is >= 240 and <= 8192 &&
+        mode.Width % 2 == 0 && mode.Height % 2 == 0 && mode.Fps is >= 15 and <= 240;
+
+    private static void ValidateSessionId(string sessionId)
+    {
+        if (sessionId is not { Length: 36 } || !Guid.TryParseExact(sessionId, "D", out var id) || id == Guid.Empty)
+            throw new ArgumentException("Invalid stream session ID.", nameof(sessionId));
+    }
+
     public async Task<VirtualDesktopSettings> RequestVirtualDesktopAsync(HostEndpoint endpoint, string sessionId,
         CancellationToken token, string? key = null, HostDisplayMode? requested = null) {
         using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;

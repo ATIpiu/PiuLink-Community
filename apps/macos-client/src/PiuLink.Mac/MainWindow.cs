@@ -715,9 +715,10 @@ public sealed partial class MainWindow : Window
         var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
         bool wantsClipboard = mac && profile.MacClipboardOptIn;
         bool canUseClipboard = wantsClipboard && MacStreamClipboard.IsAvailable;
+        bool canUseLiveMode = mac && string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
         using var control = mac && (permit != null || displayId != null)
             ? await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token)
-            : canUseClipboard ? await MacStreamClipboard.TryConnectAsync(endpoint, lifetime.Token) : null;
+            : canUseClipboard || canUseLiveMode ? await MacStreamClipboard.TryConnectAsync(endpoint, lifetime.Token) : null;
         HostDisplay? display = null;
         if (displayId != null)
         {
@@ -727,6 +728,8 @@ public sealed partial class MainWindow : Window
         }
         canUseClipboard = canUseClipboard && control is not null &&
             await MacStreamClipboard.CheckHostSupportAsync(companion, control, lifetime.Token);
+        canUseLiveMode = canUseLiveMode && control is not null &&
+            await HostSupportsLiveModeAsync(companion, control, lifetime.Token);
         bool prepared = permit != null || display != null;
         bool receiverMayBeRunning = false;
         try
@@ -738,19 +741,22 @@ public sealed partial class MainWindow : Window
                 if (control is null) await companion.PrepareAsync(endpoint, display, profile, lifetime.Token, permit);
                 else lease = await companion.PrepareAsync(control, display, profile, lifetime.Token, permit, registerForEngine: false);
             }
-            else if (canUseClipboard && control is not null)
+            else if ((canUseClipboard || canUseLiveMode) && control is not null)
             {
-                lease = await MacStreamClipboard.TryPrepareAsync(companion, control, profile, lifetime.Token) ?? "";
-                canUseClipboard = lease.Length != 0;
+                lease = await MacStreamClipboard.TryPrepareStreamSessionAsync(companion, control, profile, lifetime.Token) ?? "";
+                canUseClipboard &= lease.Length != 0;
             }
+            bool reportLiveMode = canUseLiveMode && !string.IsNullOrEmpty(lease);
             Process launched;
-            try { launched = receiver.LaunchExternalStream(endpoint, app, profile, lease); }
+            try { launched = receiver.LaunchExternalStream(endpoint, app, profile, lease, reportLiveStreamMode: reportLiveMode); }
             catch
             {
                 if (!mac && prepared) await companion.AbortAsync(endpoint);
                 throw;
             }
             using var process = launched;
+            using var liveMode = reportLiveMode && control is not null
+                ? new LiveModeSession(this, companion, control, lease!, process.StandardOutput) : null;
             receiverMayBeRunning = true;
             status.Text = $"正在启动 {EngineName}…";
             var exit = process.WaitForExitAsync(lifetime.Token);

@@ -96,6 +96,120 @@ internal static class CompanionTests
         Check(await channel.ExchangeAsync(22, "fixture", default) is { Applied: true, Sequence: 23 }, "clipboard response was acknowledged");
     }
 
+    public static async Task VerifyLiveStreamMode()
+    {
+        var endpoint = HostEndpoint.Parse("paired.example");
+        var session = Guid.NewGuid().ToString("D");
+        var key = new string('A', 64);
+        var stale = new string('B', 64);
+        var requested = new HostDisplayMode(1920, 1080, 60);
+        var recentProbe = new HashSet<string>();
+        using var fallback = new HttpClient(new Handler(_ => throw new Exception("Unexpected unpaired HTTP fallback")));
+        using var companion = new HostCompanionClient(fallback);
+        var replies = new Queue<(bool Probe, bool Change, HttpStatusCode Status, string Body)>();
+        using var control = new GameStreamSessionControl(endpoint, "pinned-host", 47984, new HttpClient(new Handler(async request =>
+        {
+            var reply = replies.Dequeue();
+            Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://paired.example:48011/v1/displays/session",
+                "live mode requests use the paired companion HTTPS endpoint");
+            Check(request.Content?.Headers.ContentLength is > 0 and <= 1024, "live mode requests include a bounded Content-Length");
+            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync())!.AsObject();
+            var lease = body["sessionId"]!.GetValue<string>();
+            if (reply.Probe)
+            {
+                Check(Guid.TryParseExact(lease, "D", out _) && lease != session && recentProbe.Add(lease),
+                    "capability probes use distinct inactive IDs");
+            }
+            else Check(lease == session, "the request uses the exact prepared session");
+            if (reply.Change)
+                Check(body.Count == 6 && body["action"]?.GetValue<string>() == "stream-mode" &&
+                    body["key"]?.GetValue<string>() == key && body["width"]?.GetValue<int>() == requested.Width &&
+                    body["height"]?.GetValue<int>() == requested.Height && body["fps"]?.GetValue<int>() == requested.Fps,
+                    "the mode mutation uses the Windows wire request shape");
+            else Check(body.Count == 2 && body["action"]?.GetValue<string>() == "list", "probes and readbacks only list");
+            return new HttpResponseMessage(reply.Status) { Content = new StringContent(reply.Body) };
+        })));
+
+        foreach (var (status, body, supported) in new[]
+        {
+            (HttpStatusCode.Forbidden, """{"error":"session_required"}""", true),
+            (HttpStatusCode.Forbidden, """{"error":"device_not_paired"}""", false),
+            (HttpStatusCode.Forbidden, """{"error":"session_required","error":"session_required"}""", false),
+            (HttpStatusCode.Forbidden, "<html>Forbidden</html>", false),
+            (HttpStatusCode.NotFound, """{"error":"unsupported"}""", false),
+            (HttpStatusCode.OK, "{}", false)
+        })
+        {
+            replies.Enqueue((true, false, status, body));
+            Check(await companion.SupportsSessionDisplayAsync(control, default) == supported,
+                "only an exact inactive-session denial establishes route support");
+        }
+
+        string State(string output, string mode, bool enabled = true) => JsonSerializer.Serialize(new
+        {
+            outputs = new[] { new { key = output, active = enabled, capture = true } },
+            encodedVideo = JsonNode.Parse(mode)
+        });
+        foreach (var (invalidSession, invalidKey, invalidMode) in new[]
+        {
+            ($" {session}", key, requested),
+            (Guid.Empty.ToString("D"), key, requested),
+            (session, "macos:12", requested),
+            (session, key, requested with { Width = 1921 }),
+            (session, key, requested with { Fps = 241 })
+        })
+        {
+            try { await companion.ChangeLiveStreamModeAsync(control, invalidSession, invalidKey, invalidMode, default); }
+            catch (ArgumentException) { continue; }
+            throw new Exception("A malformed local mode change must be rejected before sending it.");
+        }
+        const string actualMode = """{"width":1920,"height":1080,"fps":60}""";
+        replies.Enqueue((false, false, HttpStatusCode.OK, State(key, actualMode)));
+        Check(await companion.ReadLiveStreamModeAsync(control, session, default) == new HostCompanionClient.LiveStreamMode(key, requested),
+            "reads the active captured display and exact mode");
+        foreach (var (status, body) in new[]
+        {
+            (HttpStatusCode.Forbidden, """{"error":"session_required"}"""),
+            (HttpStatusCode.Conflict, """{"error":"outputs_changed"}"""),
+            (HttpStatusCode.OK, State(key, """{"width":1920,"height":1080,"fps":null}""")),
+            (HttpStatusCode.OK, State(key, """{"width":1920,"height":1080,"fps":0}""")),
+            (HttpStatusCode.OK, State(key, "null")),
+            (HttpStatusCode.OK, State(key, actualMode, enabled: false)),
+            (HttpStatusCode.OK, State("macos:12", actualMode))
+        })
+        {
+            replies.Enqueue((false, false, status, body));
+            Check(await companion.ReadLiveStreamModeAsync(control, session, default) is null, "an inactive or unsupported mode is unavailable");
+        }
+
+        replies.Enqueue((false, true, HttpStatusCode.OK, State(key.ToLowerInvariant(), actualMode)));
+        Check((await companion.ChangeLiveStreamModeAsync(control, session, key, requested, default)).Mode == requested,
+            "the confirmed mode and stable hex output key must match");
+        foreach (string body in new[]
+        {
+            State(stale, actualMode),
+            State(key, """{"width":1920,"height":1080,"fps":30}"""),
+            State(key, """{"width":1920,"height":1080,"fps":0}"""),
+            State(key, """{"width":1919,"height":1080,"fps":60}"""),
+            State(key, """{"width":1280,"width":1920,"height":1080,"fps":60}"""),
+            $$"""{"outputs":[{"key":"{{key}}","active":true,"capture":true},{"key":"{{stale}}","active":true,"capture":true}],"encodedVideo":{{actualMode}}}"""
+        })
+        {
+            replies.Enqueue((false, true, HttpStatusCode.OK, body));
+            try { await companion.ChangeLiveStreamModeAsync(control, session, key, requested, default); }
+            catch (IOException) { continue; }
+            throw new Exception("A stale, ambiguous, or malformed mode acknowledgment succeeded.");
+        }
+        replies.Enqueue((false, true, HttpStatusCode.Conflict, """{"error":"display_mode_unavailable"}"""));
+        try { await companion.ChangeLiveStreamModeAsync(control, session, key, requested, default); }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Conflict)
+        {
+            Check(replies.Count == 0, "a failed mode change must not be retried");
+            return;
+        }
+        throw new Exception("A mode conflict did not preserve the Host response status.");
+    }
+
     public static async Task RetryMacRouteRefresh()
     {
         var uri = new Uri("http://127.0.0.1:47989/serverinfo");
