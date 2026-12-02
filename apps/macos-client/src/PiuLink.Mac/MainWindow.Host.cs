@@ -473,6 +473,7 @@ public sealed partial class MainWindow
         page.Children.Add(publishedAppsCard);
         page.Children.Add(Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)));
         page.Children.Add(Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")));
+        page.Children.Add(CreateHostWakeCard());
         page.Children.Add(accessCard);
         page.Children.Add(inviteCard);
         page.Children.Add(pinCard);

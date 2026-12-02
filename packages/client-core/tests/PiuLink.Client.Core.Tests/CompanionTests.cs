@@ -9,6 +9,26 @@ using PiuLink.Client.Core.Streaming;
 
 internal static class CompanionTests
 {
+    public static async Task VerifyPairedWakeAddress()
+    {
+        var endpoint = HostEndpoint.Parse("127.0.0.1:49189");
+        const string mac = "02:11:22:AB:CD:EF";
+        int requests = 0;
+        using var control = new GameStreamSessionControl(endpoint, "paired-host", 49184,
+            new HttpClient(new Handler(request =>
+            {
+                Check(request.Method == HttpMethod.Get && request.RequestUri is { Scheme: "https", Port: 49184, AbsolutePath: "/serverinfo" },
+                    "MAC address must come from paired HTTPS on the announced port");
+                string id = ++requests == 1 ? "paired-host" : "different-host";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                    $$"""<root status_code="200"><uniqueid>{{id}}</uniqueid><PairStatus>1</PairStatus><mac>{{mac}}</mac></root>""") });
+            })));
+        Check(await control.ReadWakeAddressAsync(default) == mac, "paired connection returned the remote MAC address");
+        try { await control.ReadWakeAddressAsync(default); }
+        catch (IOException) { return; }
+        throw new Exception("A different Host identity must not update the wake address.");
+    }
+
     public static async Task VerifyFileTransferRegistration()
     {
         var endpoint = HostEndpoint.Parse("127.0.0.1");

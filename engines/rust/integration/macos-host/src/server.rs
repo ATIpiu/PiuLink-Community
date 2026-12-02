@@ -62,6 +62,8 @@ const MAX_FILE_SENDS: usize = 4;
 const PRIVATE_COMPANION_PORT: u16 = 48013;
 const COMPANION_HEADER_LIMIT: usize = 8192;
 const COMPANION_BODY_LIMIT: usize = 4096;
+const INPUT_STATUS_PATH: &str = "/v1/displays/input-status";
+const INPUT_STATUS_BODY_LIMIT: usize = 512;
 const DISPLAY_LEASE_LIFETIME: Duration = Duration::from_secs(45);
 static INPUT_ACCESS_PROMPT: AtomicBool = AtomicBool::new(false);
 
@@ -459,6 +461,50 @@ impl FileTransfers {
 struct FileSendRequest {
     peer_id: String,
     path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InputStatusRequest {
+    session_id: String,
+    action: InputStatusAction,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum InputStatusAction {
+    TextFocus,
+    ViewportPointer,
+    ViewportCaret,
+    VirtualMicrophoneUse,
+}
+
+impl InputStatusRequest {
+    fn parse(body: &[u8]) -> Option<(Uuid, InputStatusAction)> {
+        let request: Self = serde_json::from_slice(body).ok()?;
+        if !valid_command_id(&request.session_id) {
+            return None;
+        }
+        Some((Uuid::parse_str(&request.session_id).ok()?, request.action))
+    }
+}
+
+impl InputStatusAction {
+    fn probe(self, display: u32) -> Option<Value> {
+        match self {
+            Self::TextFocus => {
+                Input::text_focus_at_pointer(display).map(|active| json!({"active": active}))
+            }
+            Self::ViewportPointer | Self::ViewportCaret => {
+                let (pointer, caret) =
+                    Input::viewport(display, matches!(self, Self::ViewportCaret))?;
+                let position = |(x, y)| json!({"x": x, "y": y});
+                Some(json!({"pointer": pointer.map(position), "caret": caret.map(position)}))
+            }
+            // macOS has no virtual microphone for this session.
+            Self::VirtualMicrophoneUse => Some(json!({"active": false})),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1493,6 +1539,7 @@ impl Host {
         let fallback = self.sessions.configured_display();
         let response = match (request.method.as_str(), request.path.as_str()) {
             ("POST", transfer_peers::PAIR_PATH) => self.file_pair(request, channel, certificate),
+            ("POST", INPUT_STATUS_PATH) => self.input_status(&request.body, channel, certificate),
             ("POST", clipboard::PATH) => {
                 let Some(helper) = &self.clipboard else {
                     return Ok((404, json!({"error": "unsupported"})));
@@ -1500,11 +1547,11 @@ impl Host {
                 let Some(command) = clipboard::Request::parse(&request.body) else {
                     return Ok((400, json!({"error": "invalid_clipboard"})));
                 };
-                match self.sessions.with_session_clipboard(
+                match self.sessions.with_prepared_session(
                     certificate,
                     channel,
                     command.id,
-                    |stop| clipboard::exchange(helper, &command, stop),
+                    |_, stop| clipboard::exchange(helper, &command, stop),
                 ) {
                     None => (403, json!({"error": "session_required"})),
                     Some(Ok(Some(snapshot))) => (200, serde_json::to_value(snapshot)?),
@@ -1568,11 +1615,26 @@ impl Host {
                 | "/v1/displays/select"
                 | "/v1/displays/lease"
                 | clipboard::PATH
+                | INPUT_STATUS_PATH
                 | transfer_peers::PAIR_PATH,
             ) => (405, json!({"error": "method_not_allowed"})),
             _ => (404, json!({"error": "unsupported"})),
         };
         Ok(response)
+    }
+
+    fn input_status(&self, body: &[u8], channel: Channel, certificate: &[u8]) -> (u16, Value) {
+        let Some((id, action)) = InputStatusRequest::parse(body) else {
+            return (400, json!({"error": "invalid_request"}));
+        };
+        match self
+            .sessions
+            .with_prepared_session(certificate, channel, id, |display, _| action.probe(display))
+        {
+            Some(Some(status)) => (200, status),
+            Some(None) => (503, json!({"error": "input_unavailable"})),
+            None => (403, json!({"error": "session_required"})),
+        }
     }
 
     fn file_pair(
@@ -1640,10 +1702,12 @@ impl Host {
         }
         let paired = owner.filter(|cert| self.admitted(cert).unwrap_or(false));
         let (code, body) = match (path, paired) {
-            ("/serverinfo", paired) => (
-                200,
-                self.server_info(local, paired.is_some() && args.contains_key("uniqueid")),
-            ),
+            ("/serverinfo", paired) => {
+                let _access = self.access.lock().unwrap();
+                let paired = args.contains_key("uniqueid")
+                    && paired.is_some_and(|cert| self.admitted(cert).unwrap_or(false));
+                (200, self.server_info(local, remote, paired))
+            }
             ("/pair", None) if owner.is_none() => self.legacy_pair(remote, &args),
             ("/pair", Some(_)) if args.get("phrase").is_some_and(|v| v == "pairchallenge") => {
                 (200, "<paired>1</paired>".into())
@@ -1656,7 +1720,22 @@ impl Host {
                     (403, String::new())
                 }
             }
-            ("/appasset", Some(_)) => return reply(stream, "image/png", DESKTOP_ART),
+            ("/appasset", Some(cert)) => {
+                let cover = args
+                    .get("appid")
+                    .and_then(|id| id.parse::<i32>().ok())
+                    .and_then(|id| {
+                        self.catalog
+                            .cover(id, self.sessions.capture_path())
+                            .ok()
+                            .flatten()
+                    });
+                let _access = self.access.lock().unwrap();
+                if self.admitted(cert)? {
+                    return reply(stream, "image/png", cover.as_deref().unwrap_or(DESKTOP_ART));
+                }
+                (403, String::new())
+            }
             ("/launch" | "/resume", Some(cert)) => {
                 self.launch(cert, local, remote, args, path == "/resume")?
             }
@@ -1800,9 +1879,12 @@ impl Host {
         }
     }
 
-    fn server_info(&self, local: SocketAddr, paired: bool) -> String {
+    fn server_info(&self, local: SocketAddr, remote: IpAddr, paired: bool) -> String {
         let app = self.sessions.current_application().unwrap_or(0);
         let codecs = self.sessions.codecs();
+        let mac = paired
+            .then(|| enrollment_transport::wake_mac(local.ip(), remote))
+            .flatten();
         let state = if app == 0 {
             "SUNSHINE_SERVER_FREE"
         } else {
@@ -1812,11 +1894,11 @@ impl Host {
             "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
             "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
             "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
-            "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>00:00:00:00:00:00</mac>",
+            "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>{}</mac>",
             "<PiuLinkSessionClipboard>{}</PiuLinkSessionClipboard>",
             "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
             "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
-        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.ip(), u8::from(self.authority.enabled()), u8::from(self.clipboard.is_some()), u8::from(paired), app, state,
+        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.ip(), u8::from(self.authority.enabled()), mac.as_deref().unwrap_or("00:00:00:00:00:00"), u8::from(self.clipboard.is_some()), u8::from(paired), app, state,
         codecs.flags(), codecs.max_hevc_luma())
     }
 }
@@ -1978,6 +2060,12 @@ fn read_companion_request(
         }
     }
     let clipboard_post = method == "POST" && path == clipboard::PATH;
+    if method == "POST"
+        && path == INPUT_STATUS_PATH
+        && !content_length.is_some_and(|size| (2..=INPUT_STATUS_BODY_LIMIT).contains(&size))
+    {
+        return Err(bad_request());
+    }
     if clipboard_post
         && !content_length.is_some_and(|size| (2..=clipboard::MAX_JSON).contains(&size))
     {
@@ -2139,6 +2227,47 @@ fn reply(out: &mut impl Write, content: &str, body: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_status_parses_windows_actions_and_bounds_its_body() {
+        let session = Uuid::new_v4();
+        for action in [
+            "textFocus",
+            "viewportPointer",
+            "viewportCaret",
+            "virtualMicrophoneUse",
+        ] {
+            let body = json!({"sessionId":session.to_string(),"action":action}).to_string();
+            assert_eq!(
+                InputStatusRequest::parse(body.as_bytes()).map(|(id, _)| id),
+                Some(session)
+            );
+        }
+        for body in [
+            json!({"sessionId":session.simple().to_string(),"action":"textFocus"}),
+            json!({"sessionId":session.to_string(),"action":"inject"}),
+            json!({"sessionId":session.to_string(),"action":true}),
+            json!({"action":"textFocus"}),
+        ] {
+            assert!(InputStatusRequest::parse(&serde_json::to_vec(&body).unwrap()).is_none());
+        }
+        assert_eq!(
+            InputStatusAction::VirtualMicrophoneUse.probe(12),
+            Some(json!({"active":false})),
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for size in [
+            "".to_owned(),
+            "Content-Length: 1\r\n".to_owned(),
+            "Content-Length: 513\r\n".to_owned(),
+        ] {
+            let request = format!("POST {INPUT_STATUS_PATH} HTTP/1.1\r\n{size}\r\n");
+            let rejection = read_companion_request(&mut request.as_bytes(), deadline)
+                .err()
+                .unwrap();
+            assert_eq!((rejection.status, rejection.code), (400, "invalid_request"));
+        }
+    }
 
     #[test]
     fn display_lease_binds_owner_ip_nonce_and_expires_once() {
@@ -2387,6 +2516,51 @@ mod tests {
         let mut host = test_host(identity);
         let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let channel = observed_channel(client_cert.as_ref(), address, address, Protocol::Companion);
+        let loopback = host.server_info(SocketAddr::new(address, 48000), address, true);
+        assert!(loopback.contains("<PairStatus>1</PairStatus>"));
+        assert!(loopback.contains("<mac>00:00:00:00:00:00</mac>"));
+        let asset = |host: &Host, suffix: &str, owner: Option<&[u8]>| {
+            let bytes = format!("GET /appasset{suffix} HTTP/1.1\r\n\r\n").into_bytes();
+            let request_len = bytes.len();
+            let mut stream = io::Cursor::new(bytes);
+            host.request(
+                &mut stream,
+                SocketAddr::new(address, 48000),
+                address,
+                owner,
+                Instant::now() + REQUEST_TIMEOUT,
+            )
+            .unwrap();
+            stream.into_inner().split_off(request_len)
+        };
+        for suffix in ["", "?appid=1", "?appid=unknown", "?appid=20260824"] {
+            let reply = asset(&host, suffix, Some(client_cert.as_ref()));
+            assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"));
+            assert!(reply.ends_with(DESKTOP_ART));
+        }
+        assert!(asset(&host, "?appid=1", None).ends_with(b"<root status_code=\"403\"></root>"));
+        for (action, status, error) in [
+            ("textFocus", 403, "session_required"),
+            ("viewportPointer", 403, "session_required"),
+            ("viewportCaret", 403, "session_required"),
+            ("virtualMicrophoneUse", 403, "session_required"),
+        ] {
+            let input_status = CompanionRequest {
+                method: "POST".into(),
+                path: INPUT_STATUS_PATH.into(),
+                body: Zeroizing::new(
+                    serde_json::to_vec(
+                        &json!({"sessionId": Uuid::new_v4().to_string(), "action": action}),
+                    )
+                    .unwrap(),
+                ),
+            };
+            assert_eq!(
+                host.companion_response(&input_status, channel, client_cert.as_ref())
+                    .unwrap(),
+                (status, json!({"error":error})),
+            );
+        }
         let probe = CompanionRequest {
             method: "POST".into(),
             path: clipboard::PATH.into(),
@@ -2456,6 +2630,8 @@ mod tests {
             [json!({"id": id, "name": "Test device", "enabled": false})]
         );
         assert!(!host.identity.authorized(client_cert.as_ref()).unwrap());
+        assert!(asset(&host, "?appid=1", Some(client_cert.as_ref()))
+            .ends_with(b"<root status_code=\"403\"></root>"));
         assert!(host.identity.tls().is_err());
         assert_eq!(
             host.companion_response(&file_request, channel, client_cert.as_ref())

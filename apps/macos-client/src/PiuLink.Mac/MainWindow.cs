@@ -90,6 +90,7 @@ public sealed partial class MainWindow : Window
         });
         deviceControls.Children.Add(Card("设备管理", Label("已保存的电脑", managedHosts),
             Flow(Action("发现设备", DiscoverHosts), disconnectInvite, remove)));
+        if (OperatingSystem.IsMacOS()) deviceControls.Children.Add(CreateClientWakeCard());
         devices.Children.Add(deviceControls);
 
         connect = Action("开始串流", Stream, "stream", primary: true);
@@ -398,6 +399,7 @@ public sealed partial class MainWindow : Window
         disconnectInvite.IsEnabled = selected && SelectedHost().InviteLink != null;
         connect.IsEnabled = selected && apps.SelectedItem is string;
         if (sendToHost != null) sendToHost.IsEnabled = selected && loaded && !busy;
+        SyncWakeControls();
     }
     private async Task Run(Func<Task> action, string? stage = null)
     {

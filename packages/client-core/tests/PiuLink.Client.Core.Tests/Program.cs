@@ -64,6 +64,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Clipboard keeps newer copies and does not echo remotely applied text", StreamClipboardTests.Run),
     ("Clipboard discovery carries no text and exchange uses its exact prepared session", CompanionTests.VerifyClipboardSession),
     ("File registration uses the Windows TLS v2 companion contract", CompanionTests.VerifyFileTransferRegistration),
+    ("Wake address is read through the paired HTTPS identity", CompanionTests.VerifyPairedWakeAddress),
     ("LAN discovery retains a valid Host alongside a malformed response", CompanionTests.DiscoverMixedResponses),
     ("Verifies HTTP XML status, quit, fast 409 failure, bounded discovery, and identity disposal", CompanionTests.VerifyBugfixContracts),
     ("Direct GameStream cancel keeps the paired HTTPS route and confirms idle", CompanionTests.VerifyGameStreamShutdown),

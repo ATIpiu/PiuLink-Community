@@ -11,6 +11,7 @@ use rustls::{
     ServerConfig, SignatureScheme,
 };
 use std::{
+    ffi::CStr,
     net::{IpAddr, Ipv4Addr},
     ptr,
     sync::Arc,
@@ -118,32 +119,92 @@ pub(crate) fn invitation_addresses(bind: Ipv4Addr) -> Vec<Ipv4Addr> {
 }
 
 fn private_ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
-    let mut address_list = ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut address_list) } != 0 {
+    let Some(list) = InterfaceList::open() else {
         return Vec::new();
+    };
+    list.iter()
+        .filter_map(private_ipv4_interface)
+        .filter(|&(address, mask)| same_subnet(address, address, mask))
+        .collect()
+}
+
+fn private_ipv4_interface(interface: &libc::ifaddrs) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let flags = interface.ifa_flags;
+    if flags & libc::IFF_UP as u32 == 0
+        || flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32 != 0
+    {
+        return None;
     }
-    let list = InterfaceList(address_list);
-    let mut networks = Vec::new();
-    let mut current = list.0;
-    while let Some(interface) = unsafe { current.as_ref() } {
-        let is_up = interface.ifa_flags & libc::IFF_UP as u32 != 0;
-        let is_local_network = interface.ifa_flags & libc::IFF_LOOPBACK as u32 == 0
-            && interface.ifa_flags & libc::IFF_POINTOPOINT as u32 == 0;
-        if is_up && is_local_network {
-            let address = unsafe { ipv4_address(interface.ifa_addr) };
-            let mask = unsafe { ipv4_netmask(interface.ifa_netmask) };
-            if let (Some(address), Some(mask)) = (address, mask) {
-                if address.is_private() && same_subnet(address, address, mask) {
-                    networks.push((address, mask));
-                }
-            }
+    let address = unsafe { ipv4_address(interface.ifa_addr) }?;
+    let mask = unsafe { ipv4_netmask(interface.ifa_netmask) }?;
+    address.is_private().then_some((address, mask))
+}
+
+/// Only advertise the address of the physical route used by the paired LAN peer.
+pub(crate) fn wake_mac(local: IpAddr, remote: IpAddr) -> Option<String> {
+    let (IpAddr::V4(local), IpAddr::V4(remote)) = (local, remote) else {
+        return None;
+    };
+    if !local.is_private() || !remote.is_private() {
+        return None;
+    }
+    let list = InterfaceList::open()?;
+    let inet = list.iter().find(|interface| {
+        private_ipv4_interface(interface)
+            .is_some_and(|(address, mask)| address == local && same_subnet(address, remote, mask))
+    })?;
+    if inet.ifa_name.is_null() {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(inet.ifa_name) };
+    let address = list.iter().find_map(|link| {
+        if link.ifa_name.is_null() || unsafe { CStr::from_ptr(link.ifa_name) } != name {
+            return None;
         }
-        current = interface.ifa_next;
+        // getifaddrs owns each Darwin sockaddr for the lifetime of this list.
+        let addr = link.ifa_addr.cast::<u8>();
+        let length = usize::from(unsafe { *addr.as_ref()? });
+        let bytes = unsafe { std::slice::from_raw_parts(addr, length) };
+        let mac = wake_link_address(bytes)?;
+        let [a, b, c, d, e, f] = mac;
+        Some(format!("{a:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{f:02X}"))
+    });
+    address
+}
+
+fn wake_link_address(bytes: &[u8]) -> Option<[u8; 6]> {
+    // Darwin sockaddr_dl begins with length/family, a 2-byte index, then
+    // type/name length/address length/selector length and variable data.
+    const ETHERNET: u8 = 0x06;
+    const IEEE_80211: u8 = 0x47;
+    let [len, family, _, _, kind, name_len, address_len, _, ..] = *bytes else {
+        return None;
+    };
+    if i32::from(family) != libc::AF_LINK
+        || !matches!(kind, ETHERNET | IEEE_80211)
+        || address_len != 6
+        || usize::from(len) != bytes.len()
+    {
+        return None;
     }
-    networks
+    let start = 8 + usize::from(name_len);
+    let mac: [u8; 6] = bytes.get(start..start + 6)?.try_into().ok()?;
+    (mac[0] & 1 == 0 && mac != [0; 6]).then_some(mac)
 }
 
 struct InterfaceList(*mut libc::ifaddrs);
+
+impl InterfaceList {
+    fn open() -> Option<Self> {
+        let mut list = ptr::null_mut();
+        (unsafe { libc::getifaddrs(&mut list) } == 0).then_some(Self(list))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &libc::ifaddrs> {
+        // The linked list remains live until this owner drops it.
+        unsafe { std::iter::successors(self.0.as_ref(), |node| node.ifa_next.as_ref()) }
+    }
+}
 
 impl Drop for InterfaceList {
     fn drop(&mut self) {
@@ -222,5 +283,39 @@ mod tests {
         assert_eq!(decoded, Some(Ipv4Addr::new(255, 255, 255, 0)));
         let zero = [4u8, libc::AF_INET as u8, 0, 0];
         assert_eq!(unsafe { ipv4_netmask(zero.as_ptr().cast()) }, None);
+    }
+
+    #[test]
+    fn wake_mac_uses_only_valid_unicast_link_addresses() {
+        let mut link = [
+            17,
+            libc::AF_LINK as u8,
+            0,
+            0,
+            0x06,
+            3,
+            6,
+            0,
+            b'e',
+            b'n',
+            b'0',
+            2,
+            0,
+            0,
+            0,
+            0,
+            1,
+        ];
+        assert_eq!(wake_link_address(&link), Some([2, 0, 0, 0, 0, 1]));
+        link[4] = 0x47;
+        assert_eq!(wake_link_address(&link), Some([2, 0, 0, 0, 0, 1]));
+        assert_eq!(wake_link_address(&link[..16]), None);
+        link[5] = 200;
+        assert_eq!(wake_link_address(&link), None);
+        link[5] = 3;
+        link[11] = 0xff;
+        assert_eq!(wake_link_address(&link), None);
+        let ip = "127.0.0.1".parse().unwrap();
+        assert_eq!(wake_mac(ip, ip), None);
     }
 }

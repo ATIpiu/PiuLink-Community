@@ -36,7 +36,8 @@ internal static class Program
         var repository = new JsonHostRepository(Path.Combine(directory, "hosts.json"));
         var first = new HostProfile(Guid.NewGuid(), "示例主机 A", "192.0.2.1", DateTimeOffset.UtcNow,
             RecentApplications: ["Desktop"], DisplayId: "previous-screen",
-            StreamSettings: StreamProfile.Default with { DisplayMode = "borderless", EnableHdr = true });
+            StreamSettings: StreamProfile.Default with { DisplayMode = "borderless", EnableHdr = true },
+            MacAddress: "02:11:22:AA:BB:CC");
         var second = new HostProfile(Guid.NewGuid(), "示例主机 B", "192.0.2.2", DateTimeOffset.UtcNow.AddDays(-1));
         await repository.SaveAsync([first, second], token);
         var window = (MainWindow)Activator.CreateInstance(typeof(MainWindow),
@@ -52,6 +53,22 @@ internal static class Program
             Check(Field<ComboBox>("hosts").SelectedIndex == 0, "recent computer and app restore");
             if (OperatingSystem.IsMacOS())
             {
+                Check(MacNetworkWake.NormalizeAddress(" 02-11-22-aa-bb-cc ") == "02:11:22:AA:BB:CC" &&
+                    MacNetworkWake.NormalizeAddress("FF:FF:FF:FF:FF:FF") is null &&
+                    MacNetworkWake.NormalizeAddress("00:00:00:00:00:00") is null &&
+                    MacNetworkWake.ParseActiveSetting("Currently in use:\n   womp    1\r\n") == true &&
+                    MacNetworkWake.ParseActiveSetting("womp 0\n") == false &&
+                    MacNetworkWake.ParseActiveSetting("not_womp 1") is null,
+                    "Mac Wake-on-LAN recognition rejects unusable MAC addresses and understands current pmset state");
+                Route("我的设备");
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                Check(Control<Button>("发送唤醒包").IsEnabled, "a saved MAC enables Wake-on-LAN for its own host");
+                Field<ComboBox>("hosts").SelectedIndex = 1;
+                Check(!Control<Button>("发送唤醒包").IsEnabled && string.IsNullOrEmpty(Field<TextBox>("wakeAddress").Text),
+                    "switching hosts never inherits the previous Wake-on-LAN MAC");
+                Field<ComboBox>("hosts").SelectedIndex = 0;
+                Route("远程控制");
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                 var run = typeof(MainWindow).GetMethod("Run", BindingFlags.NonPublic | BindingFlags.Instance)!;
                 var routeError = new HttpRequestException("Simulated local route failure",
                     new SocketException((int)SocketError.HostUnreachable));

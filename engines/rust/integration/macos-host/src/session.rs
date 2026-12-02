@@ -186,28 +186,29 @@ impl Sessions {
         })
     }
 
-    pub(crate) fn with_session_clipboard<T>(
+    pub(crate) fn with_prepared_session<T>(
         &self,
         owner: &[u8],
         channel: Channel,
         request: Uuid,
-        exchange: impl FnOnce(&AtomicBool) -> T,
+        operation: impl FnOnce(u32, &AtomicBool) -> T,
     ) -> Option<T> {
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
-        let active = registry.active.as_ref().filter(|active| {
-            active.owner == owner
-                && active.preparation.is_some_and(|prepared| {
-                    prepared.request == request && prepared.channel == channel
-                })
-        })?;
-        // Serialize against clipboard teardown. The helper itself also stops
-        // promptly when the control channel signals a disconnect.
+        let active = registry
+            .active
+            .as_ref()
+            .filter(|active| active.owner == owner)?;
+        let prepared = active
+            .preparation
+            .filter(|prepared| prepared.request == request && prepared.channel == channel)?;
+        // Serialize against session teardown and discard a result if the
+        // control channel signals a disconnect while the operation runs.
         let streaming = active.streaming.lock().unwrap();
         if !*streaming || active.stop.load(Ordering::Acquire) {
             return None;
         }
-        let result = exchange(&active.stop);
+        let result = operation(prepared.display, &active.stop);
         (!active.stop.load(Ordering::Acquire)).then_some(result)
     }
 
@@ -1071,7 +1072,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_requires_the_live_owner_and_consumed_preparation_on_the_same_route() {
+    fn companion_operation_requires_the_live_owner_and_consumed_preparation_on_the_same_route() {
         use crate::device_access::ChannelRoute;
 
         let sessions = Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None);
@@ -1084,9 +1085,9 @@ mod tests {
             remote: "127.0.0.1".parse().unwrap(),
             route: ChannelRoute::Lan,
         };
-        let rejected = || panic!("clipboard backend ran without a live authorized request");
+        let rejected = || panic!("companion backend ran without a live authorized request");
         assert_eq!(
-            sessions.with_session_clipboard(owner, channel, request, |_| rejected()),
+            sessions.with_prepared_session(owner, channel, request, |_, _| rejected()),
             None::<()>
         );
 
@@ -1097,7 +1098,7 @@ mod tests {
         // A legacy stream without a consumed display request cannot opt in
         // merely by guessing the current Host session UUID.
         assert_eq!(
-            sessions.with_session_clipboard(owner, channel, id, |_| rejected()),
+            sessions.with_prepared_session(owner, channel, id, |_, _| rejected()),
             None::<()>
         );
         sessions
@@ -1114,7 +1115,7 @@ mod tests {
         });
         *streaming.lock().unwrap() = false;
         assert_eq!(
-            sessions.with_session_clipboard(owner, channel, request, |_| rejected()),
+            sessions.with_prepared_session(owner, channel, request, |_, _| rejected()),
             None::<()>
         );
         *streaming.lock().unwrap() = true;
@@ -1126,23 +1127,28 @@ mod tests {
             remote: "127.0.0.2".parse().unwrap(),
             ..channel
         };
+        let other_local = Channel {
+            local: "127.0.0.2".parse().unwrap(),
+            ..channel
+        };
         for (certificate, route, candidate) in [
             (owner.as_slice(), channel, id),
             (b"another fixture certificate".as_slice(), channel, request),
             (owner.as_slice(), tunnel, request),
             (owner.as_slice(), other_remote, request),
+            (owner.as_slice(), other_local, request),
         ] {
             assert_eq!(
-                sessions.with_session_clipboard(certificate, route, candidate, |_| rejected()),
+                sessions.with_prepared_session(certificate, route, candidate, |_, _| rejected()),
                 None::<()>
             );
         }
         assert_eq!(
-            sessions.with_session_clipboard(owner, channel, request, |_| "fixture"),
-            Some("fixture")
+            sessions.with_prepared_session(owner, channel, request, |display, _| display),
+            Some(12)
         );
         assert_eq!(
-            sessions.with_session_clipboard(owner, channel, request, |stop| {
+            sessions.with_prepared_session(owner, channel, request, |_, stop| {
                 stop.store(true, Ordering::Release);
                 "not sent after stop"
             }),

@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "input_focus.rs"]
+mod focus;
 #[path = "../../wire/keyboard.rs"]
 mod keyboard;
 
@@ -516,6 +518,19 @@ impl Input {
     pub fn display_active(display: u32) -> bool {
         // CoreGraphics can return an error value for an unknown display ID.
         unsafe { CGDisplayIsActive(display) == 1 }
+    }
+
+    /// Normalized pointer and optional caret geometry for the captured display.
+    pub fn viewport(
+        display: u32,
+        include_caret: bool,
+    ) -> Option<(Option<(f64, f64)>, Option<(f64, f64)>)> {
+        focus::viewport(display, include_caret)
+    }
+
+    /// Reads only whether a visible focused editor is under the user’s pointer.
+    pub fn text_focus_at_pointer(display: u32) -> Option<bool> {
+        focus::text_focus_at_pointer(display)
     }
 
     /// Handles a decrypted and authenticated input report. Unknown or malformed reports return false.

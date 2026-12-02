@@ -1,8 +1,10 @@
+import AppKit
 import CoreGraphics
 import CoreMedia
 import Darwin
 import Foundation
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 import VideoToolbox
 
 private struct CaptureFailure: LocalizedError {
@@ -56,6 +58,7 @@ private struct Options {
     Writes H.264 or HEVC Annex-B to stdout. With --framed, prefixes each access unit with
     its four-byte big-endian byte count.
     Use --encoder-capabilities or --list-displays to query the host without starting capture.
+    Use --application-cover /absolute/path/Application.app to write the app icon as a cover PNG.
     """
 
     init(arguments: [String]) throws {
@@ -360,11 +363,52 @@ private struct Capture {
                 try listDisplays()
                 return
             }
+            if arguments.count == 2, arguments[0] == "--application-cover" {
+                try renderApplicationCover(arguments[1])
+                return
+            }
             try await run(Options(arguments: arguments))
         } catch {
             FileHandle.standardError.write(Data(("PiuLink capture: " + error.localizedDescription + "\n").utf8))
             exit(EXIT_FAILURE)
         }
+    }
+
+    @MainActor
+    private static func renderApplicationCover(_ path: String) throws {
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        guard path.hasPrefix("/"), url.pathExtension.lowercased() == "app",
+            url.resolvingSymlinksInPath().path == path,
+            let metadata = Bundle(url: url)?.infoDictionary,
+            ["CFBundleIconFile", "CFBundleIconName"].contains(where: {
+                (metadata[$0] as? String)?.isEmpty == false
+            }) else {
+            throw CaptureFailure("Published application does not have a readable bundle icon.")
+        }
+        let workspace = NSWorkspace.shared
+        guard let cover = coverPNG(workspace.icon(forFile: path)),
+            cover != coverPNG(workspace.icon(for: .applicationBundle)) else {
+            throw CaptureFailure("Published application has no distinct bundle icon.")
+        }
+        try FileHandle.standardOutput.write(contentsOf: cover)
+    }
+
+    @MainActor
+    private static func coverPNG(_ image: NSImage) -> Data? {
+        let canvas = NSRect(x: 0, y: 0, width: 300, height: 400)
+        guard image.isValid,
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 300, pixelsHigh: 400,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+            let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = graphics
+        graphics.imageInterpolation = .high
+        graphics.cgContext.clear(canvas)
+        image.draw(in: NSRect(x: 30, y: 80, width: 240, height: 240), from: .zero,
+            operation: .sourceOver, fraction: 1)
+        return bitmap.representation(using: .png, properties: [:])
     }
 
     private struct Display: Encodable {

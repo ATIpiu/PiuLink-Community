@@ -47,6 +47,22 @@ public sealed class GameStreamSessionControl : IDisposable
             .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
+    public async Task<string?> ReadWakeAddressAsync(CancellationToken token)
+    {
+        int port = _httpsPort ?? (Endpoint.Port == HostEndpoint.DefaultSunshineHttpPort
+            ? HostEndpoint.DefaultSunshineHttpPort - 5
+            : throw new IOException("Host 未公布有效的 HTTPS 控制端口。"));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        using var response = await SendRequestAsync(port, "serverinfo", deadline.Token).ConfigureAwait(false);
+        var xml = await ReadSuccessXmlAsync(response, deadline.Token).ConfigureAwait(false);
+        var root = XDocument.Parse(xml).Root;
+        if (root?.Element("PairStatus")?.Value != "1" ||
+            !string.Equals(root.Element("uniqueid")?.Value, _hostId, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Host 没有确认当前配对身份。");
+        return root.Element("mac")?.Value;
+    }
+
     public async Task QuitAsync(CancellationToken token)
     {
         int port = _httpsPort ?? throw new IOException("Host 未公布有效的 HTTPS 控制端口。");

@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{ErrorKind, Read},
+    io::{self, ErrorKind, Read},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -17,6 +18,10 @@ const MAX_APPS: usize = 64;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(4);
+const COVER_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_COVER_BYTES: usize = 512 * 1024;
+const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\x2c\0\0\x01\x90";
+const PNG_END: &[u8] = b"\0\0\0\0IEND\xae\x42\x60\x82";
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Application {
@@ -156,6 +161,26 @@ impl Catalog {
             .map(Into::into))
     }
 
+    pub(crate) fn cover(&self, id: i32, capture: &Path) -> Result<Option<Vec<u8>>> {
+        let Some(path) = self.application(id)?.and_then(|app| app.path) else {
+            return Ok(None);
+        };
+        let mut helper = Command::new(capture)
+            .arg("--application-cover")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("application cover helper unavailable")?;
+        let result = read_cover(&mut helper);
+        if result.is_err() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+        }
+        result.map(Some)
+    }
+
     pub(crate) fn publish(&self, body: &str) -> Result<Vec<Application>> {
         ensure!(
             body.len() <= 16_384,
@@ -256,6 +281,73 @@ impl Catalog {
     }
 }
 
+fn read_cover(helper: &mut Child) -> Result<Vec<u8>> {
+    let mut output = helper
+        .stdout
+        .take()
+        .context("application cover output unavailable")?;
+    let fd = output.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 16 * 1024];
+    let mut eof = false;
+    let deadline = Instant::now() + COVER_TIMEOUT;
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "application cover helper timed out"
+        );
+        if !eof {
+            match output.read(&mut buffer) {
+                Ok(0) => eof = true,
+                Ok(length) => {
+                    ensure!(
+                        bytes.len() + length <= MAX_COVER_BYTES,
+                        "application cover is too large"
+                    );
+                    bytes.extend_from_slice(&buffer[..length]);
+                    continue;
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if let Some(status) = helper.try_wait()? {
+            ensure!(status.success(), "application cover helper failed");
+            if eof {
+                ensure!(is_cover_png(&bytes), "invalid application cover PNG");
+                return Ok(bytes);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn is_cover_png(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(PNG_HEADER) || !bytes.ends_with(PNG_END) {
+        return false;
+    }
+    let mut chunks = &bytes[8..];
+    let mut image_data = false;
+    while let Some(header) = chunks.get(..8) {
+        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let Some(rest) = chunks.get(length + 12..) else {
+            return false;
+        };
+        match &header[4..] {
+            b"IDAT" if length > 0 => image_data = true,
+            b"IEND" => return length == 0 && rest.is_empty() && image_data,
+            _ => {}
+        }
+        chunks = rest;
+    }
+    false
+}
+
 fn valid_name(name: &str) -> bool {
     (1..=80).contains(&name.chars().count())
         && !name
@@ -292,7 +384,9 @@ fn canonical_bundle(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
 
     fn app_bundle(path: &Path, name: &str) -> PathBuf {
         let bundle = path.join(name).with_extension("app");
@@ -351,5 +445,46 @@ mod tests {
         fs::rename(&path, path.with_extension("moved")).unwrap();
         assert!(app.open_command().is_err());
         assert_eq!(catalog.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cover_helper_only_serves_published_apps_and_bounds_png_output() {
+        let profile = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(profile.path());
+        let path = app_bundle(profile.path(), "Published App");
+        let id = catalog
+            .publish(&json!({"name":"Published App", "path":path}).to_string())
+            .unwrap()[1]
+            .id;
+        let helper = profile.path().join("capture-helper");
+        fs::write(
+            &helper,
+            b"#!/bin/sh\n[ \"$1\" = --application-cover ] || exit 1\nexec /bin/cat \"$2/Contents/cover.png\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let image = STANDARD
+            .decode(concat!(
+                "iVBORw0KGgoAAAANSUhEUgAAASwAAAGQAQAAAAA8DmDWAAAAJklEQVR4nO3BMQEAAADCoPVPbQwfo",
+                "AAAAAAAAAAAAAAAAAAAAD4GPPAAAUmtUTYAAAAASUVORK5CYII="
+            ))
+            .unwrap();
+        let cover_file = path.join("Contents/cover.png");
+        assert!(catalog.cover(DESKTOP, &helper).unwrap().is_none());
+        assert!(catalog.cover(id + 1, &helper).unwrap().is_none());
+        fs::write(&cover_file, &image).unwrap();
+        assert_eq!(catalog.cover(id, &helper).unwrap(), Some(image.clone()));
+        fs::write(&cover_file, &image[..image.len() - 16]).unwrap();
+        assert!(catalog.cover(id, &helper).is_err());
+        fs::write(&cover_file, vec![0; MAX_COVER_BYTES + 1]).unwrap();
+        assert!(catalog
+            .cover(id, &helper)
+            .unwrap_err()
+            .to_string()
+            .contains("too large"));
+        fs::remove_file(&cover_file).unwrap();
+        assert!(catalog.cover(id, &helper).is_err());
+        catalog.unpublish(id).unwrap();
+        assert!(catalog.cover(id, &helper).unwrap().is_none());
     }
 }
