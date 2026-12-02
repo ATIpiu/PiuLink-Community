@@ -366,6 +366,18 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Android HDR 编解码器协商修复",
+    tag: "android-0.3.351",
+    date: "2026-12-02",
+    changes: ["HDR 串流优先使用两端共同支持的 10 位格式。诊断显示实际解码色彩模式。"],
+  },
+  {
+    title: "Windows 高光层次和共享画面采集修复",
+    tag: "windows-0.2.233",
+    date: "2026-12-02",
+    changes: ["HDR 桌面串流为 SDR 时保留 FP16 采集。共享采集会跳过重复纹理，在编码截止前重试获取新画面。"],
+  },
+  {
     title: "安卓回到前台时保留正在使用的 P2P 通道",
     tag: "android-0.3.350",
     date: "2026-12-02",
