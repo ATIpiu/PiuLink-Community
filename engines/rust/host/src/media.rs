@@ -1,3 +1,4 @@
+use crate::colorspace::{Colorspace, WgcMode};
 use crate::{
     codec::{vendor_frames::VendorFrames, Codec},
     control_transport::{Endpoint, Incoming},
@@ -240,7 +241,7 @@ enum DesktopSource {
     GraphicsCapture {
         index: u32,
         monitor: usize,
-        pq: bool,
+        color: WgcMode,
     },
     Duplication {
         index: u32,
@@ -255,6 +256,22 @@ enum DesktopSource {
 }
 
 impl DesktopSource {
+    fn route(&self) -> &'static str {
+        match self {
+            Self::Native { method, .. } => method,
+            Self::GraphicsCapture { color, .. } => color.method(),
+            Self::Duplication { pq: true, .. } => "scrgb-pq",
+            Self::Duplication { scrgb: true, .. } => "scrgb",
+            Self::Duplication { .. } => "ddx",
+            Self::Gdi { .. } => "gdi",
+        }
+    }
+
+    fn color(&self, mode: Mode) -> Colorspace {
+        let pq = matches!(self.route(), "wgc-pq" | "scrgb-pq");
+        Colorspace::from_client(mode.csc as i32, i32::from(mode.main10), pq)
+    }
+
     fn input(
         &self,
         command: &mut Command,
@@ -278,8 +295,8 @@ impl DesktopSource {
                     monitor.to_string(),
                 ]);
                 match self {
-                    Self::GraphicsCapture { pq, .. } => {
-                        helper.arg(if *pq { "--wgc-pq" } else { "--wgc" });
+                    Self::GraphicsCapture { color, .. } => {
+                        helper.arg(format!("--{}", color.method()));
                     }
                     Self::Duplication { pq: true, .. } => { helper.arg("--scrgb-pq"); }
                     Self::Duplication { scrgb: false, .. } => { helper.arg("--bgra"); }
@@ -531,7 +548,12 @@ impl Capture {
             .ok();
         let hdr = space.filter(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
         let pq = m.main10 && hdr.is_some();
-        let primary = DesktopSource::GraphicsCapture { index, monitor: desc.Monitor.0 as usize, pq };
+        let wgc_color = WgcMode::for_output(hdr.is_some(), m.main10);
+        let primary = DesktopSource::GraphicsCapture {
+            index,
+            monitor: desc.Monitor.0 as usize,
+            color: wgc_color,
+        };
         ensure!(
             !m.main10 || space.is_some(),
             "display color space unavailable"
@@ -556,11 +578,7 @@ impl Capture {
             Some(other) => anyhow::bail!("unsupported Windows capture setting: {other}"),
         };
         let native_wgc = DesktopSource::Native {
-            method: if m.main10 && hdr.is_some() {
-                "wgc-pq"
-            } else {
-                "wgc"
-            },
+            method: wgc_color.method(),
             index,
             monitor: desc.Monitor.0 as usize,
         };
@@ -667,6 +685,21 @@ impl Capture {
                 if let Ok(frame) = capture.frames.recv_timeout(timeout) {
                     capture.first = Some(frame);
                     eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
+                    let color = capture_source.color(m);
+                    eprintln!(
+                        "Video capture route: {} ({}) / {:?}, {}-bit, {} range",
+                        capture_source.route(),
+                        if matches!(input, EncoderInput::Shared(_)) {
+                            "shared GPU"
+                        } else if matches!(capture_source, DesktopSource::Native { .. }) {
+                            "local GPU"
+                        } else {
+                            "raw capture"
+                        },
+                        color.standard,
+                        color.bit_depth,
+                        if color.full_range { "full" } else { "limited" },
+                    );
                     if let Some(hardware) = capture.hardware {
                         eprintln!("FFmpeg hardware frame input: {hardware:?}");
                     }
@@ -747,9 +780,7 @@ impl Capture {
             capture.shared = shared;
             return Ok(capture);
         }
-        let pq = matches!(source, DesktopSource::GraphicsCapture { pq: true, .. }
-                            | DesktopSource::Duplication { pq: true, .. });
-        let color = crate::colorspace::Colorspace::from_client(m.csc as i32, i32::from(m.main10), pq);
+        let color = source.color(m);
         let metadata = color.codec();
         let range = if color.full_range { "pc" } else { "tv" };
         let matrix = if metadata.swscale == 1 {
@@ -1793,7 +1824,7 @@ mod tests {
                 &DesktopSource::GraphicsCapture {
                     index: 0,
                     monitor: output.Monitor.0 as usize,
-                    pq: false,
+                    color: WgcMode::Sdr,
                 },
                 false,
                 EncoderInput::Standard,
@@ -1891,7 +1922,7 @@ mod tests {
                 &DesktopSource::GraphicsCapture {
                     index: 0,
                     monitor: 0,
-                    pq: false,
+                    color: WgcMode::Sdr,
                 },
                 &DesktopSource::Gdi {
                     monitor: output.Monitor.0 as usize,

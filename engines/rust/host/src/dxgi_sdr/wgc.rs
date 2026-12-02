@@ -96,7 +96,7 @@ impl Capture {
         Ok(())
     }
 
-    pub fn open(adapter: &IDXGIAdapter1, monitor: HMONITOR, hdr: bool, cursor_visible: bool) -> Result<Self> {
+    pub fn open(adapter: &IDXGIAdapter1, monitor: HMONITOR, linear: bool, cursor_visible: bool) -> Result<Self> {
         ensure!(GraphicsCaptureSession::IsSupported()?, "WGC unavailable");
         let mut device = None;
         unsafe {
@@ -125,7 +125,7 @@ impl Capture {
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
         let size = item.Size()?;
         ensure!(size.Width > 0 && size.Height > 0, "WGC output is empty");
-        let format = if hdr {
+        let format = if linear {
             DirectXPixelFormat::R16G16B16A16Float
         } else {
             DirectXPixelFormat::B8G8R8A8UIntNormalized
