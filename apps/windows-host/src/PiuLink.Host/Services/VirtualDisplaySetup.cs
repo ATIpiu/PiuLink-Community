@@ -67,31 +67,33 @@ internal static class VirtualDisplaySetup
             throw new IOException("The new virtual display adapter did not match PiuLink ownership.");
         // Driver binding can discard the friendly name set during registration.
         SetProperty(set, ref owned, 12, Name + "\0"); // SPDRP_FRIENDLYNAME
-        if (reboot) throw new IOException("The virtual display needs a restart before Windows can use it.");
-
-        WaitForDeviceState(owned.DevInst, started: true);
+        // The class installer can request a reboot even when this exact devnode is already
+        // running. Complete setup only when Windows verifies the start and persistent stop.
+        if (!WaitForDeviceState(owned.DevInst, started: true))
+            throw new IOException(reboot
+                ? "The virtual display needs a restart before Windows can use it."
+                : "Windows did not start the installed virtual display adapter.");
         if (!VirtualDisplayControlService.IsBundledAdapter())
             throw new IOException("Windows did not retain the new virtual display's ownership marker.");
         // Leaving the newly created device disabled preserves pre-install availability.
         var result = CM_Disable_DevNode(owned.DevInst, DisableWithoutUi | DisablePersistently);
         if (result != 0)
             throw new IOException($"Windows could not disable the new virtual display adapter (CONFIGRET 0x{result:X}).");
-        WaitForDeviceState(owned.DevInst, started: false);
+        if (!WaitForDeviceState(owned.DevInst, started: false))
+            throw new IOException("Windows did not confirm that the new virtual display adapter was disabled.");
     }
 
-    private static void WaitForDeviceState(uint device, bool started)
+    private static bool WaitForDeviceState(uint device, bool started)
     {
         var expectedProblem = started ? 0u : DeviceDisabled;
         for (var attempt = 0; attempt < 60; attempt++)
         {
             if (CM_Get_DevNode_Status(out var status, out var problem, device, 0) == 0 &&
                 problem == expectedProblem && ((status & DeviceStarted) != 0) == started)
-                return;
+                return true;
             Thread.Sleep(250);
         }
-        throw new IOException(started
-            ? "Windows did not start the installed virtual display adapter."
-            : "Windows did not confirm that the new virtual display adapter was disabled.");
+        return false;
     }
 
     internal static void Rollback(Guid product)
