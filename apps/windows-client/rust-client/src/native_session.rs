@@ -271,6 +271,36 @@ pub(crate) fn paired_fixture(
     peer: SocketAddr,
     id: &str,
 ) -> (PairedHost, Arc<rustls::ServerConfig>) {
+    let (host, identity) = paired_fixture_identities(peer, id);
+    (host, identity.server_config())
+}
+
+#[cfg(test)]
+pub(crate) fn paired_fixture_bidirectional(
+    peer: SocketAddr,
+    id: &str,
+) -> (
+    PairedHost,
+    Arc<rustls::ServerConfig>,
+    [Arc<rustls::ClientConfig>; 2],
+) {
+    let (host, identity) = paired_fixture_identities(peer, id);
+    let unrelated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let wrong_identity = Identity::from_pem(
+        rustls::pki_types::CertificateDer::from(host.client_cert().to_vec()),
+        unrelated.cert.pem().as_bytes(),
+        unrelated.signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    (
+        host,
+        identity.server_config(),
+        [identity.client_config(), wrong_identity.client_config()],
+    )
+}
+
+#[cfg(test)]
+fn paired_fixture_identities(peer: SocketAddr, id: &str) -> (PairedHost, Identity) {
     let make_key = || rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let server = make_key();
     let client = make_key();
@@ -302,7 +332,7 @@ pub(crate) fn paired_fixture(
             identity: client_identity,
             config,
         },
-        server_identity.server_config(),
+        server_identity,
     )
 }
 

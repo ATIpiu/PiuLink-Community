@@ -270,7 +270,7 @@ impl FileSession {
     }
 
     pub(crate) fn start_receiver(
-        &self,
+        self,
         inbox: &Path,
         cancelled: &AtomicBool,
         saved: impl Fn(PathBuf) + Send + Sync + 'static,
@@ -280,7 +280,6 @@ impl FileSession {
                 "当前 P2P 通道支持向主机发送文件。要接收文件，请更新主机或使用局域网地址。".into(),
             );
         }
-        let _preparing = self.prepare.lock().map_err(|_| "文件传输会话已关闭。")?;
         check_cancelled(cancelled)?;
         fs::create_dir_all(inbox).map_err(|error| format!("无法创建接收文件夹（{error}）。"))?;
         let inbox =
@@ -292,19 +291,16 @@ impl FileSession {
             .local_addr()
             .map_err(|error| error.to_string())?
             .port();
-        let peer = self.bind(COMPANION_PORT, Some(port), cancelled)?;
-        if self.tunnel.is_none() && peer.receiver_port.unwrap_or(STANDARD_PORT) != port {
-            return Err(
-                "标准接收端口正在使用，请更新对方的 PiuLink Host 以启用 Windows 文件接收。".into(),
-            );
-        }
+        let token = self.bind_receiver(COMPANION_PORT, port, cancelled)?;
         let stopping = Arc::new(AtomicBool::new(false));
         let worker = ReceiverWorker {
             tls,
             stopping: Arc::clone(&stopping),
             inbox,
-            device_id: Arc::clone(&self.device_id),
-            token: peer.token,
+            session: self,
+            companion_port: COMPANION_PORT,
+            port,
+            token: Mutex::new(token),
             saved,
         };
         let listener = thread::Builder::new()
@@ -316,6 +312,21 @@ impl FileSession {
             stopping,
             listener: Some(listener),
         })
+    }
+
+    fn bind_receiver(
+        &self,
+        companion_port: u16,
+        port: u16,
+        cancelled: &AtomicBool,
+    ) -> Result<Zeroizing<String>, String> {
+        let peer = self.bind(companion_port, Some(port), cancelled)?;
+        if self.tunnel.is_none() && peer.receiver_port.unwrap_or(STANDARD_PORT) != port {
+            return Err(
+                "标准接收端口正在使用，请更新对方的 PiuLink Host 以启用 Windows 文件接收。".into(),
+            );
+        }
+        Ok(peer.token)
     }
 }
 
@@ -373,7 +384,11 @@ fn encode_header(
     Ok(encoded)
 }
 
-fn read_header(input: &mut impl Read, device: &str, token: &str) -> io::Result<(String, u64)> {
+fn read_header(
+    input: &mut impl Read,
+    device: &str,
+    authenticate: impl FnOnce(&[u8]) -> io::Result<()>,
+) -> io::Result<(String, u64)> {
     let mut fixed = [0; HEADER_BYTES];
     input.read_exact(&mut fixed)?;
     let header = Header::decode(&fixed).ok_or(io::ErrorKind::InvalidData)?;
@@ -381,13 +396,20 @@ fn read_header(input: &mut impl Read, device: &str, token: &str) -> io::Result<(
     let token_end = device_end + usize::from(header.token);
     let mut fields = Zeroizing::new(vec![0; token_end + usize::from(header.name)]);
     input.read_exact(&mut fields)?;
-    if &fields[..device_end] != device.as_bytes()
-        || !bool::from(fields[device_end..token_end].ct_eq(token.as_bytes()))
-    {
+    if &fields[..device_end] != device.as_bytes() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let name = std::str::from_utf8(&fields[token_end..]).map_err(|_| io::ErrorKind::InvalidData)?;
+    authenticate(&fields[device_end..token_end])?;
     Ok((name.to_owned(), header.size))
+}
+
+fn require_token(wire: &[u8], authorized: &str) -> io::Result<()> {
+    if bool::from(wire.ct_eq(authorized.as_bytes())) {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
 }
 
 fn send_file(
@@ -448,13 +470,14 @@ fn receive_file(
     mut input: impl Read + Write,
     inbox: &Path,
     device: &str,
-    token: &str,
+    authenticate: impl FnOnce(&[u8]) -> io::Result<()>,
     timing: &TransferTiming<'_>,
     saved: impl FnOnce(PathBuf),
 ) -> io::Result<()> {
     let received = (|| {
         timing.check_alive()?;
-        let (name, mut remaining) = read_header(&mut input, device, token)?;
+        let (name, mut remaining) = read_header(&mut input, device, authenticate)?;
+        timing.check_alive()?;
         let mut file = Inbox::new(inbox.to_path_buf(), &name, remaining)?;
         let mut block = [0; MAXIMUM_CHUNK];
         while remaining > 0 {
@@ -492,8 +515,10 @@ struct ReceiverWorker<F> {
     tls: Arc<ServerConfig>,
     stopping: Arc<AtomicBool>,
     inbox: PathBuf,
-    device_id: Arc<str>,
-    token: Zeroizing<String>,
+    session: FileSession,
+    companion_port: u16,
+    port: u16,
+    token: Mutex<Zeroizing<String>>,
     saved: F,
 }
 
@@ -533,11 +558,28 @@ impl<F: Fn(PathBuf) + Send + Sync + 'static> ReceiverWorker<F> {
         let _ = receive_file(
             tls,
             &self.inbox,
-            &self.device_id,
-            &self.token,
+            &self.session.device_id,
+            |wire| self.authenticate(wire, &timing),
             &timing,
             &self.saved,
         );
+    }
+
+    fn authenticate(&self, wire: &[u8], timing: &TransferTiming<'_>) -> io::Result<()> {
+        let mut token = self.token.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        timing.check_alive()?;
+        if require_token(wire, &token).is_ok() {
+            return Ok(());
+        }
+
+        // Only the already pinned TLS peer can reach this step. Ask the same
+        // Host for its current token, then require the incoming token to match it.
+        timing.set_idle(AUTHORIZATION_TIMEOUT);
+        *token = self
+            .session
+            .bind_receiver(self.companion_port, self.port, &self.stopping)
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        require_token(wire, &token)
     }
 }
 
@@ -705,7 +747,22 @@ mod tests {
 
     const DEVICE: &str = "windows-test";
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    const ROTATED_TOKEN: &str = "abcd0123456789efabcd0123456789ef";
     const FIXTURE_HOST: &str = "a3bb47a2-464f-42fe-9dba-f48db4cf151b";
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            Self(env::temp_dir().join(format!("piulink-files-paired-{}", uuid::Uuid::new_v4())))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn accept_tls_fixture(
         listener: &TcpListener,
@@ -763,16 +820,20 @@ mod tests {
         )
     }
 
+    fn reply_to_bind(mut stream: impl Write, reply: serde_json::Value) {
+        let reply = reply.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    }
+
     #[test]
     fn file_session_binds_with_paired_tls_and_receives_an_on_disk_save_ack() {
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let scratch =
-            Scratch(env::temp_dir().join(format!("piulink-files-paired-{}", uuid::Uuid::new_v4())));
+        let scratch = Scratch::new();
         let inbox = scratch.0.join("inbox");
         fs::create_dir_all(&inbox).unwrap();
         let name = "验证 文件.bin";
@@ -791,22 +852,15 @@ mod tests {
         let expected_id = client.device_id.clone();
         let destination = inbox.clone();
         let fixture = thread::spawn(move || {
-            let (mut bind, request) = read_bind_request(&authorization, server.clone());
+            let (bind, request) = read_bind_request(&authorization, server.clone());
             assert_eq!(request["deviceId"], &*expected_id);
             assert_eq!(request["refreshOnly"], true);
             assert_eq!(request["transport"], "tls-v2");
             assert!(request.get("receiverPort").is_none());
-            let reply =
-                serde_json::json!({"token":TOKEN,"port":receiver_port,"transport":"tls-v2"})
-                    .to_string();
-            write!(
+            reply_to_bind(
                 bind,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-            bind.flush().unwrap();
-            drop(bind);
+                serde_json::json!({"token":TOKEN,"port":receiver_port,"transport":"tls-v2"}),
+            );
             let file_stream = accept_tls_fixture(&receiver, server);
             configure_socket(&file_stream.sock).unwrap();
             let stopped = AtomicBool::new(false);
@@ -820,7 +874,7 @@ mod tests {
                 &mut stream,
                 &destination,
                 &expected_id,
-                TOKEN,
+                |wire| require_token(wire, TOKEN),
                 &timing,
                 |path| {
                     assert_eq!(path, destination.join(name));
@@ -840,6 +894,129 @@ mod tests {
         assert!(result.saved);
         assert_eq!(result.bytes_sent, bytes.len() as u64);
         assert_eq!(fs::read(inbox.join(name)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn active_receiver_recovers_the_rotated_token_from_its_paired_host() {
+        let scratch = Scratch::new();
+        let inbox = scratch.0.join("inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        let listener = listen(Ipv4Addr::LOCALHOST.into(), 0).unwrap();
+        let receiver = listener.local_addr().unwrap();
+        let companion = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = companion.local_addr().unwrap();
+        let (peer, outgoing_tls, [incoming_tls, unrelated_tls]) =
+            crate::native_session::paired_fixture_bidirectional(address, FIXTURE_HOST);
+        let session = FileSession::from_paired(peer, None).unwrap();
+        let device = session.device_id.clone();
+        let expected_id = device.clone();
+        let tls = session.host.server_config().unwrap();
+        let (bind_report, bind_events) = std::sync::mpsc::channel();
+        let companion = thread::spawn(move || {
+            for token in [TOKEN, ROTATED_TOKEN, ROTATED_TOKEN, ROTATED_TOKEN] {
+                let (stream, request) = read_bind_request(&companion, Arc::clone(&outgoing_tls));
+                assert_eq!(request["deviceId"], &*expected_id);
+                assert_eq!(request["refreshOnly"], true);
+                assert_eq!(request["transport"], "tls-v2");
+                assert_eq!(request["receiverPort"], DESKTOP_PORT);
+                bind_report.send(()).unwrap();
+                reply_to_bind(
+                    stream,
+                    serde_json::json!({
+                        "token": token, "port": STANDARD_PORT, "transport": "tls-v2",
+                        "receiverPort": DESKTOP_PORT
+                    }),
+                );
+            }
+        });
+        let stopped = Arc::new(AtomicBool::new(false));
+        let token = session
+            .bind_receiver(address.port(), DESKTOP_PORT, &stopped)
+            .unwrap();
+        assert_eq!(&*token, TOKEN);
+        bind_events.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (saved, callbacks) = std::sync::mpsc::channel();
+        let worker = ReceiverWorker {
+            tls,
+            stopping: stopped.clone(),
+            inbox: inbox.clone(),
+            session,
+            companion_port: address.port(),
+            port: DESKTOP_PORT,
+            token: Mutex::new(token),
+            saved: move |path| saved.send(path).unwrap(),
+        };
+        let _receiver = FileReceiver {
+            port: receiver.port(),
+            stopping: stopped,
+            listener: Some(thread::spawn(move || worker.listen(listener))),
+        };
+
+        let bytes = (0..170_119).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let send = |config: &Arc<rustls::ClientConfig>,
+                    device: &str,
+                    token: &str,
+                    name: &str,
+                    send_payload: bool| {
+            let socket = TcpStream::connect_timeout(&receiver, Duration::from_secs(2))?;
+            socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(4)))?;
+            let tls =
+                rustls::ClientConnection::new(config.clone(), "localhost".try_into().unwrap())
+                    .map_err(io::Error::other)?;
+            let mut stream = StreamOwned::new(tls, socket);
+            let header = encode_header(device, token, name, bytes.len() as u64).unwrap();
+            stream.write_all(&header)?;
+            if send_payload {
+                stream.write_all(&bytes)?;
+            }
+            stream.flush()?;
+            let mut ack = [0];
+            stream.read_exact(&mut ack)?;
+            Ok::<_, io::Error>(ack[0])
+        };
+        let name = "轮转后的授权.bin";
+        assert!(send(&unrelated_tls, &device, ROTATED_TOKEN, name, false).is_err());
+        assert_eq!(
+            send(&incoming_tls, DEVICE, ROTATED_TOKEN, name, false).unwrap(),
+            0
+        );
+        assert!(bind_events.try_recv().is_err());
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), 0);
+
+        assert_eq!(
+            send(&incoming_tls, &device, ROTATED_TOKEN, name, true).unwrap(),
+            1
+        );
+        bind_events.recv_timeout(Duration::from_secs(1)).unwrap();
+        let path = callbacks.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(path, inbox.join(name));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        assert_eq!(
+            send(&incoming_tls, &device, ROTATED_TOKEN, name, true).unwrap(),
+            1
+        );
+        assert_eq!(
+            callbacks.recv_timeout(Duration::from_secs(1)).unwrap(),
+            path
+        );
+        assert!(bind_events.try_recv().is_err());
+
+        let wrong = "not-the-authorized-token-0123456789";
+        assert_eq!(
+            send(&incoming_tls, &device, wrong, "invalid.bin", false).unwrap(),
+            0
+        );
+        bind_events.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            send(&incoming_tls, &device, TOKEN, "stale.bin", false).unwrap(),
+            0
+        );
+        bind_events.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(callbacks.try_recv().is_err());
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), 1);
+        companion.join().unwrap();
     }
 
     #[test]
@@ -954,7 +1131,7 @@ mod tests {
             let mut frame = connection.written.as_slice();
             assert_eq!(&frame[..8], b"PIULINK1");
             assert_eq!(
-                read_header(&mut frame, DEVICE, TOKEN).unwrap(),
+                read_header(&mut frame, DEVICE, |wire| require_token(wire, TOKEN)).unwrap(),
                 ("共享.txt".to_owned(), 7)
             );
             assert_eq!(frame, body);
@@ -1001,12 +1178,15 @@ mod tests {
             feed(TOKEN, b"short", 10),
             feed("abcdef0123456789abcdef0123456789", b"payload", 7),
         ] {
-            assert!(
-                receive_file(&mut invalid, &inbox.0, DEVICE, TOKEN, &timing, |_| panic!(
-                    "invalid transfer reported as saved"
-                ))
-                .is_err()
-            );
+            assert!(receive_file(
+                &mut invalid,
+                &inbox.0,
+                DEVICE,
+                |wire| require_token(wire, TOKEN),
+                &timing,
+                |_| panic!("invalid transfer reported as saved")
+            )
+            .is_err());
             assert_eq!(invalid.written, [0]);
             assert_eq!(fs::read_dir(&inbox.0).unwrap().count(), 0);
         }
@@ -1014,11 +1194,18 @@ mod tests {
         let mut saved = Vec::new();
         for payload in [b"first".as_slice(), b"first", b"second"] {
             let mut connection = feed(TOKEN, payload, payload.len() as u64);
-            receive_file(&mut connection, &inbox.0, DEVICE, TOKEN, &timing, |path| {
-                assert_eq!(fs::read(&path).unwrap(), payload);
-                assert_eq!(path.parent(), Some(inbox.0.as_path()));
-                saved.push(path);
-            })
+            receive_file(
+                &mut connection,
+                &inbox.0,
+                DEVICE,
+                |wire| require_token(wire, TOKEN),
+                &timing,
+                |path| {
+                    assert_eq!(fs::read(&path).unwrap(), payload);
+                    assert_eq!(path.parent(), Some(inbox.0.as_path()));
+                    saved.push(path);
+                },
+            )
             .unwrap();
             assert_eq!(connection.written, [1]);
         }
