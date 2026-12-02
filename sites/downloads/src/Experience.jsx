@@ -366,6 +366,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Android 后台直连和串流诊断更新",
+    tag: "android-0.3.353",
+    date: "2026-12-02",
+    changes: ["网络切换后跟踪后台 P2P 重连，并按实际使用的网络计量非 Wi-Fi 空闲流量。", "上传连接日志时保留视频格式、色彩模式、画面输出和解码恢复状态，便于排查闪动和卡顿。"],
+  },
+  {
     title: "Windows 高帧率桌面串流改进",
     tag: "windows-0.2.235",
     date: "2026-12-02",
