@@ -132,11 +132,16 @@ public final class TransferActivity extends ThemedActivity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request == REQUEST_PAIR_COMPUTER && !stopped) {
-            fail(getString(R.string.share_return_from_pair), getString(R.string.share_select_recipient), this::chooseDestination);
+            try {
+                if (loadDestinations().isEmpty()) chooseDestination();
+                else fail(getString(R.string.share_return_from_pair), getString(R.string.share_select_recipient), this::chooseDestination);
+            } catch (Exception e) {
+                fail(getString(R.string.share_load_failure, message(e)));
+            }
         }
     }
 
-    private void chooseDestination() {
+    private List<Destination> loadDestinations() throws Exception {
         List<Destination> profiles = new ArrayList<>();
         try (DatabaseHandle database = new DatabaseHandle(this)) {
             for (ComputerDetails computer : database.manager.getAllComputers()) {
@@ -146,6 +151,12 @@ public final class TransferActivity extends ThemedActivity {
                 }
             }
         }
+        return profiles;
+    }
+
+    private void chooseDestination() {
+        List<Destination> profiles;
+        try { profiles = loadDestinations(); }
         catch (Exception e) { fail(getString(R.string.share_load_failure, message(e))); return; }
         if (pendingUris.isEmpty() && (pendingText == null || pendingText.trim().isEmpty())) {
             fail(getString(R.string.share_no_items));

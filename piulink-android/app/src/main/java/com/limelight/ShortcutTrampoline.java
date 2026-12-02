@@ -1,6 +1,6 @@
 package com.limelight;
 
-import android.app.Activity;
+import com.limelight.utils.ThemedActivity;
 import android.app.Service;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -27,7 +27,7 @@ import java.io.StringReader;
 import java.util.List;
 import java.util.UUID;
 
-public class ShortcutTrampoline extends Activity {
+public class ShortcutTrampoline extends ThemedActivity {
     private String uuidString;
     private NvApp app;
     private int wakeHostTries = 10;
@@ -167,6 +167,7 @@ public class ShortcutTrampoline extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        UiHelper.setLocale(this);
         UiHelper.notifyNewRootView(this);
         ComputerDetails _computer = null;
 

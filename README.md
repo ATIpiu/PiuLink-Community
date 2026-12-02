@@ -19,13 +19,13 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
 | Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.235](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.235) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.353](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.353) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.357](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.357) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
 | Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
 
-Android 0.3.353 改进网络切换后的后台 P2P 重连和非 Wi-Fi 空闲流量计量，上传的串流诊断可查看解码恢复、画面格式和色彩状态。Windows 0.2.235 调整 NVIDIA 被控端的关键帧和静止画面发送策略，减少高帧率串流时细字周期性变糊的现象，并修正 SDR 桌面的亮度曲线标记。
+Android 0.3.357 改进 P2P 后台保活和返回应用时的在线显示，新增 HyperOS 省电设置提示，并修正手动添加电脑、系统分享、日志界面和公告语言。Windows 0.2.235 调整 NVIDIA 被控端的关键帧和静止画面发送策略，减少高帧率串流时细字周期性变糊的现象，并修正 SDR 桌面的亮度曲线标记。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。

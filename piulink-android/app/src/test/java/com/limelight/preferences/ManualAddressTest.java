@@ -24,6 +24,17 @@ public class ManualAddressTest {
         assertEquals(-1, AddComputerManually.parseRawUserInputToUri("::1").getPort());
     }
 
+    @Test public void acceptsHttpSchemeForManualHostEntries() {
+        URI ipv4 = AddComputerManually.parseRawUserInputToUri("http://10.0.2.2:47989");
+        assertEquals("10.0.2.2", ipv4.getHost());
+        assertEquals(47989, ipv4.getPort());
+        URI trailingSlash = AddComputerManually.parseRawUserInputToUri("HTTP://pc.lan:47989/");
+        assertEquals("pc.lan", trailingSlash.getHost());
+        assertEquals(47989, trailingSlash.getPort());
+        assertNull(AddComputerManually.parseRawUserInputToUri("http://"));
+        assertNull(AddComputerManually.parseRawUserInputToUri("http://10.0.2.2:47989/extra"));
+    }
+
     @Test public void rejectsAmbiguousOrIncompleteAddresses() {
         for (String raw : new String[]{"", "pc:", "pc:0", "pc:65536", "pc:x", "pc:9999999999",
                 "https://pc", "me@pc", "pc/path", "pc?query", "pc#name", "[::1]:", "not a host"}) {

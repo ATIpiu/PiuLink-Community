@@ -32,6 +32,7 @@
     <string name="share_source_read">無法讀取 %1$s。</string>
     <string name="share_canceled_msg">已取消傳送。</string>
     <string name="share_load_failure">無法讀取已儲存的電腦：%1$s</string>
+    <string name="share_send_to_piulink">傳送到 PiuLink</string>
     <string name="empty_no_computer">尚未找到電腦</string>
     <string name="empty_discover_or_invite">在同一區域網路開啟電腦上的 PiuLink Host，即可自動找到電腦。從外地連線時，可以直接貼上邀請連結。</string>
     <string name="empty_add_invite_or_address">輸入邀請連結或位址</string>

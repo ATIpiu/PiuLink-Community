@@ -55,6 +55,7 @@ public final class ReminderPreferences {
     public static CheckBox addCheckbox(Activity a, TouchDialog builder) {
         CheckBox remember = new CheckBox(builder.getContext());
         remember.setText(R.string.dialog_dont_show_again);
+        remember.setTextColor(builder.getContext().getColor(R.color.piulink_text_primary));
         FrameLayout area = new FrameLayout(a);
         area.setPadding(TouchDialog.dp(a, 20), 0, TouchDialog.dp(a, 16), 0);
         area.addView(remember);
@@ -101,10 +102,12 @@ public final class ReminderPreferences {
         header.setPadding(TouchDialog.dp(a, 16), TouchDialog.dp(a, 8), 0, 0);
         android.widget.TextView label = new android.widget.TextView(dialog.getContext());
         label.setText(title);
+        label.setTextColor(dialog.getContext().getColor(R.color.piulink_text_primary));
         label.setTextSize(18);
         header.addView(label);
         CheckBox choice = new CheckBox(dialog.getContext());
         choice.setText(R.string.dialog_dont_show_again);
+        choice.setTextColor(dialog.getContext().getColor(R.color.piulink_text_primary));
         choice.setOnCheckedChangeListener((v, checked) ->
                 prefs(a).edit().putBoolean(key(a, topic), !checked).apply());
         header.addView(choice);

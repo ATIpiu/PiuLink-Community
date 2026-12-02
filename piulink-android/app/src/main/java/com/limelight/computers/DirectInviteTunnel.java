@@ -12,11 +12,14 @@ import android.util.Base64;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.PlatformBinding;
+import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.ComputerDetails.AddressTuple;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvHTTP;
+import com.limelight.nvstream.http.PairingManager;
 import org.json.JSONObject;
 import org.json.JSONException;
+import org.xmlpull.v1.XmlPullParserException;
 import mobile.Mobile;
 import mobile.Session;
 import java.io.ByteArrayInputStream;
@@ -118,13 +121,48 @@ public final class DirectInviteTunnel {
     private static final ConcurrentHashMap<String, Path> sessions = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Path> preferredPaths = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, RetainedPath> retained = new ConcurrentHashMap<>();
+    private static final long KEEPALIVE_PROBE_INTERVAL_MS = 10_000;
     private static final long RECONNECT_BACKOFF_MS = 60_000;
 
     private static final class RetainedPath {
-        volatile Path path;
+        final String clientId;
+        final Path path;
+        volatile long verifiedAt;
         long retryAt;
+        long probeAt;
+        int failedProbes;
+        NvHTTP probe;
 
-        RetainedPath(Path path) { this.path = path; }
+        RetainedPath(Path path, String clientId) {
+            this.path = path;
+            this.clientId = clientId;
+        }
+
+        boolean keepAlive(Context context, long now) {
+            if (now < probeAt) return failedProbes < 2;
+            boolean verified = false;
+            try {
+                if (probe == null) {
+                    probe = new NvHTTP(path.address, 0, clientId, path.peerCertificate,
+                            PlatformBinding.getCryptoProvider(context));
+                }
+                ComputerDetails peer = probe.getPinnedLanComputerDetails();
+                verified = path.hostId.equalsIgnoreCase(peer.uuid) && peer.pairState == PairingManager.PairState.PAIRED;
+            } catch (IOException | XmlPullParserException unavailable) {
+                // A transient lost probe can recover on the same QUIC connection.
+            }
+            if (verified) {
+                if (probeAt == 0 || failedProbes > 0) LimeLog.info("PiuLink background P2P verified the retained tunnel");
+                failedProbes = 0;
+                verifiedAt = SystemClock.elapsedRealtime();
+            } else if (++failedProbes == 1) {
+                LimeLog.warning("PiuLink background P2P probe missed on the retained tunnel");
+            } else {
+                verifiedAt = 0;
+            }
+            probeAt = now + KEEPALIVE_PROBE_INTERVAL_MS;
+            return failedProbes < 2;
+        }
     }
 
     private static final Semaphore sessionSlots = new Semaphore(4);
@@ -448,12 +486,25 @@ public final class DirectInviteTunnel {
                 .put("listenHost", listener).put("lease", lease).toString();
     }
 
-    static void retainVerified(Context context, String hostId, AddressTuple address) {
+    static void retainVerified(Context context, String hostId, AddressTuple address, String clientId) {
         if (hostId == null || address == null) return;
         Path path = preferredPaths.get(hostId.toLowerCase(java.util.Locale.ROOT));
         if (path == null || !path.address.equals(address) || !path.session.alive()) return;
-        retained.put(path.hostId, new RetainedPath(path));
+        retained.compute(path.hostId, (id, entry) -> {
+            if (preferredPaths.get(id) != path || !path.session.alive()) return entry;
+            RetainedPath verified = entry != null && entry.path == path ? entry : new RetainedPath(path, clientId);
+            verified.verifiedAt = SystemClock.elapsedRealtime();
+            return verified;
+        });
         P2pKeepAliveService.ensureRunning(context);
+    }
+
+    static long retainedVerificationTime(Context context, String hostId, AddressTuple address) {
+        if (hostId == null || address == null) return 0;
+        String id = hostId.toLowerCase(java.util.Locale.ROOT);
+        RetainedPath entry = retained.get(id);
+        return entry != null && entry.path == preferredPaths.get(id) &&
+                entry.path.address.equals(address) && entry.path.current(context) ? entry.verifiedAt : 0;
     }
 
     static boolean hasRetainedPaths() { return !retained.isEmpty(); }
@@ -469,24 +520,23 @@ public final class DirectInviteTunnel {
         });
     }
 
-    static boolean maintainRetainedPaths(Context context, BooleanSupplier mayReconnect) {
-        if (!recoveryNetworkReady(context)) return false;
+    static boolean maintainRetainedPaths(Context context, BooleanSupplier mayMaintain, BooleanSupplier mayReconnect) {
         for (RetainedPath entry : retained.values()) {
-            if (!mayReconnect.getAsBoolean() || Thread.currentThread().isInterrupted()) return false;
+            if (!mayMaintain.getAsBoolean() || Thread.currentThread().isInterrupted()) return false;
             Path path = entry.path;
-            if (path.invitation == null || path.peerCertificate == null ||
-                    SystemClock.elapsedRealtime() < entry.retryAt) continue;
-            if (path.current(context) && (path.boundNetwork == null ||
-                    path.boundNetwork.equals(NetHelper.allowedInviteNetwork(context)))) continue;
-            if (retained.get(path.hostId) != entry) continue;
+            if (path.invitation == null || path.peerCertificate == null || retained.get(path.hostId) != entry) continue;
+            long now = SystemClock.elapsedRealtime();
+            if (path.current(context)) {
+                Network preferred = path.boundNetwork == null ? null : NetHelper.allowedInviteNetwork(context);
+                if ((preferred == null || preferred.equals(path.boundNetwork)) && entry.keepAlive(context, now)) continue;
+            }
+            if (now < entry.retryAt || !mayReconnect.getAsBoolean() || !recoveryNetworkReady(context)) continue;
             try {
                 Path replacement = reconnectInBackground(context, path.invitation, path.peerCertificate, path,
-                        () -> mayReconnect.getAsBoolean() && retained.get(path.hostId) == entry && entry.path == path);
+                        () -> mayReconnect.getAsBoolean() && retained.get(path.hostId) == entry);
                 if (replacement == null) return false;
-                if (retained.get(path.hostId) == entry) {
-                    entry.path = replacement;
-                    entry.retryAt = 0;
-                } else if (retained.get(path.hostId) == null) {
+                if (!retained.replace(path.hostId, entry, new RetainedPath(replacement, entry.clientId)) &&
+                        retained.get(path.hostId) == null) {
                     stopPath(replacement.key, replacement);
                 }
             } catch (InterruptedException cancelled) {
