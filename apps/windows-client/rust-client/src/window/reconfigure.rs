@@ -62,7 +62,7 @@ impl Window {
         self.selected().and_then(|device| device.id.as_deref())
     }
 
-    fn cancelling_stream(&self) -> bool {
+    pub(super) fn cancelling_stream(&self) -> bool {
         self.cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -80,6 +80,7 @@ impl Window {
     pub(super) unsafe fn refresh_stream_settings(&mut self) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
+        self.sync_connection_layout();
         let Some(stream) = &self.stream else {
             return;
         };
@@ -92,6 +93,34 @@ impl Window {
                 self.update_displays(displays);
                 self.status("串流已连接。可在「连接设置」中应用新设置并重连。");
             }
+        }
+    }
+
+    unsafe fn sync_connection_layout(&mut self) {
+        let ready = self
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.control.is_ready());
+        let connecting = self
+            .stream
+            .as_ref()
+            .is_some_and(|_| !self.closing && !ready);
+        if self.connection_banner != connecting {
+            self.connection_banner = connecting;
+            self.layout();
+            if ready {
+                self.status("串流已连接。");
+            }
+        }
+        let cancel_label = if connecting {
+            "取消连接"
+        } else if self.stream.is_some() {
+            "断开串流"
+        } else {
+            "取消"
+        };
+        if get_text(self.controls.cancel) != cancel_label {
+            set_text(self.controls.cancel, cancel_label);
         }
     }
 
@@ -131,7 +160,7 @@ impl Window {
         let message = if previous.is_some() {
             "正在用新设置重新连接…"
         } else {
-            "正在连接。关闭串流窗口或点击取消即可断开。"
+            "正在查找可用连接线路…"
         };
         let action = Action::Stream {
             target: destination.target.clone(),
@@ -281,6 +310,93 @@ impl Window {
 mod tests {
     use super::*;
 
+    struct HiddenWindow(HWND);
+
+    impl HiddenWindow {
+        unsafe fn create() -> Self {
+            let window = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("PiuLink stream connection test").as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                830,
+                630,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!window.is_null());
+            Self(window)
+        }
+    }
+
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            unsafe {
+                if IsWindow(self.0) != 0 {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pending_connection_uses_the_brand_panel_and_native_cancel() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        unsafe {
+            let root = HiddenWindow::create();
+            let mut window = Window::new(
+                root.0,
+                std::env::current_exe().unwrap(),
+                Rc::new(RefCell::new(Brushes::new(style::Colors::load(false)))),
+                Appearance::load(),
+            );
+            window.layout();
+            let visible = |handle| GetWindowLongW(handle, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            assert!(!visible(window.controls.connection_status));
+            assert!(visible(window.controls.stream));
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            window.cancel = Some(cancel.clone());
+            window.stream = Some(ActiveStream {
+                destination: StreamDestination {
+                    target: "fixture-device".into(),
+                    app: Application {
+                        id: Some(1),
+                        name: "Desktop".into(),
+                    },
+                    privacy: false,
+                    route_id: None,
+                },
+                control: Arc::new(ReconfigureControl::default()),
+            });
+            window.sync_worker_ui();
+            window.status("正在等待远端画面…");
+            assert!(visible(window.controls.connection_status));
+            assert!(!visible(window.controls.stream));
+            assert!(!visible(window.controls.status));
+            assert_eq!(
+                get_text(window.controls.connection_status),
+                "正在等待远端画面…"
+            );
+            assert_eq!(get_text(window.controls.cancel), "取消连接");
+            assert_ne!(IsWindowEnabled(window.controls.cancel), 0);
+
+            window.command(CANCEL, BN_CLICKED as u16);
+            assert!(cancel.load(Ordering::Acquire));
+            assert_eq!(get_text(window.controls.connection_status), "正在取消…");
+            assert_eq!(IsWindowEnabled(window.controls.cancel), 0);
+            window.complete(Ok(Reply::Cancelled));
+            assert!(!visible(window.controls.connection_status));
+            assert!(visible(window.controls.status));
+            assert_eq!(get_text(window.controls.status), "已取消。");
+        }
+    }
+
     #[test]
     fn only_the_active_saved_device_matches_the_handoff() {
         let stream = ActiveStream {
@@ -302,17 +418,6 @@ mod tests {
 
     #[test]
     fn late_cleanup_confirmation_cannot_restart_after_cancel_close_or_device_change() {
-        struct HiddenWindow(HWND);
-        impl Drop for HiddenWindow {
-            fn drop(&mut self) {
-                unsafe {
-                    if IsWindow(self.0) != 0 {
-                        DestroyWindow(self.0);
-                    }
-                }
-            }
-        }
-
         const ACTIVE: &str = "invalid/device fixture";
         for (cancelled, closing, selected_id) in [
             (true, false, ACTIVE),
@@ -320,21 +425,7 @@ mod tests {
             (false, false, "another-device"),
         ] {
             unsafe {
-                let root = HiddenWindow(CreateWindowExW(
-                    0,
-                    wide("STATIC").as_ptr(),
-                    wide("PiuLink reconfigure test").as_ptr(),
-                    WS_OVERLAPPEDWINDOW,
-                    0,
-                    0,
-                    830,
-                    630,
-                    null_mut(),
-                    null_mut(),
-                    GetModuleHandleW(null()),
-                    null(),
-                ));
-                assert!(!root.0.is_null());
+                let root = HiddenWindow::create();
                 let appearance = Appearance::load();
                 let mut window = Window::new(
                     root.0,

@@ -32,6 +32,7 @@ use super::{cancelled, InviteAccess, PromptBridge};
 
 const FRAME_LIMIT: usize = 4096;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn authorize(
     host: &StreamAdvertisement,
     port: u16,
@@ -39,6 +40,7 @@ pub(super) fn authorize(
     label: &str,
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
+    progress: &dyn Fn(&'static str),
 ) -> Result<Option<Zeroizing<String>>, String> {
     cancelled(cancel)?;
     let host_id = Uuid::parse_str(&host.host_id).map_err(|_| "主机标识无效。")?;
@@ -68,10 +70,12 @@ pub(super) fn authorize(
         }
     }
     if invite_pin.is_none() && saved.is_none() && credentials.pin.is_none() {
+        progress("请核对主机身份。");
         let comparison = prompts.ask("compare", label, &pin, "", None, None, cancel, None)?;
         if comparison.decision != "approve" {
             return Err("未确认主机身份。".into());
         }
+        progress("正在验证主机授权…");
     }
 
     let secret = invitation
@@ -88,6 +92,7 @@ pub(super) fn authorize(
         secret.as_deref().map(Vec::as_slice),
         false,
         cancel,
+        progress,
     )?;
     let mut initial_decline = reply.status == "Declined";
     while initial_decline
@@ -97,6 +102,7 @@ pub(super) fn authorize(
         )
     {
         initial_decline = false;
+        progress("请选择连接授权方式。");
         let answer = prompts.ask(
             "authorize",
             label,
@@ -127,6 +133,7 @@ pub(super) fn authorize(
             secret.as_deref().map(Vec::as_slice),
             once,
             cancel,
+            progress,
         )?;
     }
     let permit = reply
@@ -218,6 +225,7 @@ impl AuthClient {
         invite: Option<&[u8]>,
         explicit_approval: bool,
         cancel: &AtomicBool,
+        progress: &dyn Fn(&'static str),
     ) -> Result<Authorization, String> {
         cancelled(cancel)?;
         let mut addr = host.peer;
@@ -286,6 +294,11 @@ impl AuthClient {
             },
         )
         .map_err(|_| "无法发送主机授权证明。")?;
+        progress(if approval {
+            "正在等对方在 PiuLink 中批准连接…"
+        } else {
+            "正在验证主机授权…"
+        });
         let started = Instant::now();
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -585,9 +598,11 @@ mod tests {
                 .unwrap();
             });
             key::DeviceKey::with_fixture(|key| {
+                let progress = std::cell::Cell::new("");
                 let result = client
-                    .exchange(&advertised, socket.port(), key, None, None, true, &cancel)
+                    .exchange(&advertised, socket.port(), key, None, None, true, &cancel, &|message| progress.set(message))
                     .unwrap();
+                assert_eq!(progress.get(), "正在等对方在 PiuLink 中批准连接…");
                 assert_eq!(result.status, "Authorized");
                 assert_eq!(result.permit.unwrap().as_str(), expected_permit);
                 assert_eq!(result.peer.unwrap(), expected_peer);

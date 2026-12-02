@@ -312,6 +312,7 @@ impl Backend {
                                 .as_ref()
                                 .filter(|_| delay.is_none())
                                 .and_then(crate::stream::RecoveryPeer::app_id),
+                            on_progress: &|message| status(message.into()),
                             on_frame: &|app, host| {
                                 if let Some(profile) = profile_id {
                                     if let Ok(device) = devices::record_activity(

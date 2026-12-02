@@ -77,6 +77,7 @@ pub(crate) struct StreamRequest<'a> {
     pub paired_route: Option<&'a PairedHost>,
     pub reconfigure: Option<&'a ReconfigureControl>,
     pub reconfigure_app_id: Option<u32>,
+    pub on_progress: &'a dyn Fn(&'static str),
     pub on_frame: &'a dyn Fn(Application, Uuid),
 }
 
@@ -321,8 +322,17 @@ fn run_stream(
         .and_then(|invite| invite.companion_port)
         .unwrap_or(COMPANION_PORT);
     let authorize = || {
-        access::authorize(&announcement, port, request.invite, label, prompts, cancel)
-            .inspect_err(|_| log_failure(cancel, "connect.auth"))
+        (request.on_progress)("正在验证主机授权…");
+        access::authorize(
+            &announcement,
+            port,
+            request.invite,
+            label,
+            prompts,
+            cancel,
+            request.on_progress,
+        )
+        .inspect_err(|_| log_failure(cancel, "connect.auth"))
     };
     let permit = authorize()?;
     cancelled(cancel)?;
@@ -335,6 +345,7 @@ fn run_stream(
             &newly_paired
         }
     };
+    (request.on_progress)("正在准备主机显示器…");
     let inventory = Inventory::read(host, port, Instant::now() + Duration::from_secs(15), cancel)
         .inspect_err(|_| log_failure(cancel, "connect.control"))?;
     let prepare = |permit: Option<&str>| {
@@ -414,6 +425,7 @@ fn playback(
 ) -> Result<PlaybackEnd, String> {
     let settings = request.settings;
     let reconfigure = request.reconfigure;
+    (request.on_progress)("正在启动远端应用…");
     let pipe = EnginePipe::new()?;
     let parameters = launch::negotiate(
         lease,
@@ -430,6 +442,7 @@ fn playback(
     .inspect_err(|_| log_failure(cancel, "connect.rtsp"))?;
     let application = parameters.application.clone();
     cancelled(cancel)?;
+    (request.on_progress)("正在等待远端画面…");
     let mut session = player.launch(&parameters, &pipe, live, request.auto_reconnect)?;
     drop(parameters);
     session

@@ -1,5 +1,5 @@
 use crate::{
-    auth_dialog::{authorize, Choice},
+    auth_dialog::{authorize, confirm_connection, field_text, Choice},
     commands::{
         Action, Answer, Application, Backend, Device, Display, Prompt, Reply, StreamSettings,
     },
@@ -26,7 +26,9 @@ use windows_sys::Win32::{
     },
     Graphics::Gdi::*,
     System::{
-        LibraryLoader::GetModuleHandleW, SystemServices::SS_LEFTNOWORDWRAP, Threading::CreateMutexW,
+        LibraryLoader::GetModuleHandleW,
+        SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFTNOWORDWRAP},
+        Threading::CreateMutexW,
     },
     UI::{
         Controls::DRAWITEMSTRUCT,
@@ -93,6 +95,7 @@ const RECENT_DEVICE_FIRST: u16 = 145;
 const APPS_ALL: u16 = 148;
 const APPS_RECENT: u16 = 149;
 const CONNECTION_HISTORY: u16 = 150;
+const CONNECTION_STATUS: u16 = 151;
 const RESOLUTION_PRESETS: [(&str, &str); 4] = [
     ("720p", "1280x720"),
     ("1080p", "1920x1080"),
@@ -408,6 +411,7 @@ struct Window {
     receiver: mpsc::Receiver<WorkerMessage>,
     cancel: Option<Arc<AtomicBool>>,
     stream: Option<ActiveStream>,
+    connection_banner: bool,
     reconfigure: Option<PendingReconfigure>,
     history_request: Option<HistoryRequest>,
     history_open: bool,
@@ -461,7 +465,7 @@ unsafe fn complete_worker(hwnd: HWND, state: &RefCell<Window>) {
                 }
             }
             Ok(WorkerMessage::Status(message)) => {
-                if !view.closing && view.reconfigure.is_none() {
+                if !view.closing && view.reconfigure.is_none() && !view.cancelling_stream() {
                     view.status(&message);
                 }
             }
@@ -513,28 +517,36 @@ unsafe fn prompt_answer(hwnd: HWND, mut prompt: Prompt, active: bool) -> Answer 
     match prompt.kind.as_str() {
         "compare" => {
             let prefix: String = prompt.fingerprint.chars().take(16).collect();
-            if confirm(
+            if confirm_connection(
                 hwnd,
+                "核对主机身份",
                 &format!(
                     "{}\n\n请在对方电脑的「允许连接本机」中核对主机标识 {}。两端一致后再连接。",
-                    prompt.host, prefix
+                    field_text(&prompt.host, 100),
+                    prefix,
                 ),
+                "一致，继续",
             ) {
                 answer.decision = "approve";
             }
         }
         "streamReplace" => {
-            if confirm(hwnd, "远端已有其他应用运行。结束它并打开所选应用？") {
+            if confirm_connection(
+                hwnd,
+                "切换远端应用",
+                "远端已有其他应用运行。结束它并打开所选应用？",
+                "结束并连接",
+            ) {
                 answer.decision = "approve";
             }
         }
         "streamReconfigure" => {
-            if MessageBoxW(
+            if confirm_connection(
                 hwnd,
-                wide("应用新的屏幕设置需要结束当前远端应用。请先在远端保存工作。\n\n结束应用并继续重连？").as_ptr(),
-                wide("应用屏幕设置").as_ptr(),
-                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
-            ) == IDOK {
+                "应用屏幕设置",
+                "应用新的屏幕设置需要结束当前远端应用。请先在远端保存工作。\n\n结束应用并继续重连？",
+                "结束并重连",
+            ) {
                 answer.decision = "approve";
             }
         }
@@ -593,6 +605,7 @@ impl Window {
             receiver,
             cancel: None,
             stream: None,
+            connection_banner: false,
             reconfigure: None,
             history_request: None,
             history_open: false,
@@ -617,6 +630,7 @@ impl Window {
             self.editing_device.is_some(),
             self.appearance.layout == SettingsLayout::Presets,
             self.recent_targets.len(),
+            self.connection_banner,
         );
         RedrawWindow(
             self.root,
@@ -661,6 +675,9 @@ impl Window {
 
     unsafe fn status(&self, message: &str) {
         set_text(self.controls.status, message);
+        if self.connection_banner {
+            set_text(self.controls.connection_status, message);
+        }
     }
 
     unsafe fn start(&mut self, action: Action, message: &str) {
@@ -714,7 +731,7 @@ impl Window {
         if self.history_request.is_some() && !self.is_busy() {
             return;
         }
-        if id == CANCEL {
+        if id == CANCEL || (id == IDCANCEL as u16 && self.connection_banner) {
             if self.is_busy() {
                 self.cancel_jobs();
                 self.sync_worker_ui();
@@ -1388,6 +1405,7 @@ struct Controls {
     share_clipboard: HWND,
     stream: HWND,
     status: HWND,
+    connection_status: HWND,
     cancel: HWND,
 }
 
@@ -1513,6 +1531,12 @@ impl Controls {
             share_clipboard: checkbox("文本剪贴板"),
             stream: button(STREAM, "进入桌面"),
             status: create("STATIC", 0, STATUS, ""),
+            connection_status: create(
+                "STATIC",
+                SS_CENTERIMAGE | SS_ENDELLIPSIS,
+                CONNECTION_STATUS,
+                "",
+            ),
             cancel: button(CANCEL, "取消"),
         }
     }
@@ -1594,6 +1618,7 @@ impl Controls {
                     self.recent_devices_label,
                     self.apps_title,
                     self.settings_label,
+                    self.connection_status,
                 ],
             ),
             (fonts.small, &[self.status]),
@@ -1650,6 +1675,7 @@ impl Controls {
         editing: bool,
         presets: bool,
         recent_count: usize,
+        connecting: bool,
     ) {
         let Layout {
             dpi,
@@ -1676,6 +1702,7 @@ impl Controls {
             );
         };
         let home = page == Page::Home;
+        let connecting = home && connecting;
         let settings = page == Page::Settings;
         let add = page == Page::Add;
         set_text(
@@ -1727,15 +1754,27 @@ impl Controls {
             39,
         );
         show(self.add, true, width - 164, 34, 134, 39);
-        show(self.status, true, main + 5, height - 45, body - 94, 27);
-        show(self.cancel, true, width - 99, height - 49, 69, 35);
+        show(self.status, !connecting, main + 5, height - 45, body - 108, 27);
+        if connecting {
+            show(self.cancel, true, width - 155, 249, 99, 36);
+        } else {
+            show(self.cancel, true, width - 119, height - 49, 89, 35);
+        }
 
         let apps_y = history::home_apps_y(recent_count != 0);
         show(self.selected, home, main + 26, 151, body - 175, 43);
         show(self.selected_detail, home, main + 27, 200, body - 190, 24);
-        show(self.stream, home, main + 26, 250, 140, 44);
-        show(self.file_transfer, home, main + 178, 250, 108, 44);
-        show(self.device_ssh, home, main + 298, 250, 100, 44);
+        show(
+            self.connection_status,
+            connecting,
+            main + 51,
+            249,
+            body - 193,
+            36,
+        );
+        show(self.stream, home && !connecting, main + 26, 250, 140, 44);
+        show(self.file_transfer, home && !connecting, main + 178, 250, 108, 44);
+        show(self.device_ssh, home && !connecting, main + 298, 250, 100, 44);
         show(
             self.recent_devices_label,
             home && recent_count != 0,

@@ -76,14 +76,18 @@ impl Window {
             Page::Home => {
                 card(main, 115, body, 200, colors.hero, None);
                 let art_x = width - 158;
-                card(art_x - 11, 156, 100, 111, colors.rail_light, None);
+                let art_y = if self.connection_banner { 137 } else { 156 };
+                card(art_x - 11, art_y, 100, 111, colors.rail_light, None);
                 style::monitor(
                     dc,
-                    Bounds::new(art_x, 175, 77, 52),
+                    Bounds::new(art_x, art_y + 19, 77, 52),
                     dpi,
                     colors.rail,
                     colors.accent,
                 );
+                if self.connection_banner {
+                    card(main + 26, 262, 10, 10, colors.accent, None);
+                }
                 let apps_y = history::home_apps_y(!self.recent_targets.is_empty());
                 card(
                     main,
@@ -131,6 +135,7 @@ impl Window {
         if item.CtlType == ODT_BUTTON {
             let mut rect = item.rcItem;
             let id = item.CtlID as u16;
+            let connect_cancel = id == CANCEL && self.connection_banner && self.page == Page::Home;
             let active_tab = (id == HOME && self.page == Page::Home)
                 || (id == SETTINGS && self.page == Page::Settings);
             let rail_button = matches!(id, HOME | SETTINGS | LOAD | DISCOVER | HOST);
@@ -147,7 +152,7 @@ impl Window {
             });
             let background = if rail_button {
                 brushes.rail
-            } else if id == STREAM || id == FILE_TRANSFER {
+            } else if id == STREAM || id == FILE_TRANSFER || connect_cancel {
                 brushes.hero
             } else if preset.is_some()
                 || matches!(
@@ -179,7 +184,7 @@ impl Window {
                         None
                     },
                 )
-            } else if id == FILE_TRANSFER {
+            } else if id == FILE_TRANSFER || connect_cancel {
                 (colors.rail_light, colors.rail_text, Some(colors.border))
             } else if primary {
                 (colors.accent, colors.on_accent, None)
@@ -189,7 +194,7 @@ impl Window {
                 (colors.card, colors.ink, Some(colors.border))
             };
             let fill = if pressed {
-                if rail_button || id == FILE_TRANSFER {
+                if rail_button || id == FILE_TRANSFER || connect_cancel {
                     colors.rail_light
                 } else {
                     colors.selected
@@ -198,14 +203,14 @@ impl Window {
                 fill
             };
             let color = if disabled {
-                if rail_button || id == FILE_TRANSFER {
+                if rail_button || id == FILE_TRANSFER || connect_cancel {
                     colors.rail_muted
                 } else if primary {
                     colors.on_accent
                 } else {
                     colors.muted
                 }
-            } else if pressed && !rail_button && id != FILE_TRANSFER {
+            } else if pressed && !rail_button && id != FILE_TRANSFER && !connect_cancel {
                 colors.on_selected
             } else {
                 color
@@ -372,6 +377,7 @@ pub(super) unsafe fn control_color(
         DEVICES | DEVICES_LABEL => (colors.rail_muted, colors.rail, brushes.rail),
         SELECTED_DEVICE => (colors.rail_text, colors.hero, brushes.hero),
         SELECTED_DETAIL => (colors.rail_muted, colors.hero, brushes.hero),
+        CONNECTION_STATUS => (colors.rail_text, colors.hero, brushes.hero),
         TITLE | RECENT_DEVICES_LABEL => (colors.ink, colors.canvas, brushes.canvas),
         SUBTITLE | STATUS => (colors.muted, colors.canvas, brushes.canvas),
         _ => (colors.ink, colors.card, brushes.card),

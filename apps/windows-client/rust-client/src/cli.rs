@@ -429,6 +429,7 @@ fn play(
             paired_route: route.paired_peer.as_ref(),
             reconfigure: None,
             reconfigure_app_id: None,
+            on_progress: &|_| {},
             on_frame: &|app, host| {
                 if let Some(profile) = profile {
                     let _ =
