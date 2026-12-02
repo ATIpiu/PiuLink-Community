@@ -277,15 +277,16 @@ impl Inventory {
             .enumerate()
             .map(|(index, display)| {
                 json!({
-                        "captureIndex": index,
-                        "deviceId": format!("macos:{}", display.id),
-                        "name": display_name(display, index),
-                        "isPrimary": display.main,
-                "isVirtual": display.virtual_display,
-                        "width": display.width,
-                        "height": display.height,
-                        "isSelected": selected == Some(display.id),
-                    })
+                    "captureIndex": index,
+                    "deviceId": format!("macos:{}", display.id),
+                    "name": display_name(display, index),
+                    "isPrimary": display.main,
+                    "isVirtual": display.virtual_display,
+                    "supportsExclusiveCapture": false,
+                    "width": display.width,
+                    "height": display.height,
+                    "isSelected": selected == Some(display.id),
+                })
             })
             .collect();
         json!({
@@ -442,17 +443,30 @@ mod tests {
         assert_eq!(inventory_json["displays"].as_array().unwrap().len(), 2);
         assert_eq!(inventory_json["displays"][0]["isVirtual"], false);
         assert_eq!(inventory_json["displays"][1]["isVirtual"], true);
+        assert_eq!(
+            inventory_json["displays"][1]["supportsExclusiveCapture"],
+            false
+        );
         assert_eq!(inventory_json["supportsVirtualDesktopResize"], false);
         let current = inventory.session_response("fixture-host", 2, 1280, 720, 30);
         assert_eq!(current["outputs"][1]["virtual"], true);
         assert_eq!(current["outputs"][1]["capture"], true);
-        let selection = json!({"requestId": REQUEST, "deviceId": "macos:2"});
+        let selection = json!({"requestId": REQUEST, "deviceId": "macos:2", "exclusive": false});
         assert_eq!(
             inventory
                 .selection(selection.to_string().as_bytes(), None)
                 .unwrap()
                 .display,
             2
+        );
+        let exclusive = json!({"requestId": REQUEST, "deviceId": "macos:2", "exclusive": true});
+        assert_eq!(
+            inventory
+                .selection(exclusive.to_string().as_bytes(), None)
+                .err()
+                .unwrap()
+                .status,
+            409
         );
     }
 

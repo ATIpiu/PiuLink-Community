@@ -9,6 +9,7 @@ namespace PiuLink.Client.Core.Networking;
 public sealed record HostDisplay(int CaptureIndex, string DeviceId, string Name, bool IsPrimary, bool IsVirtual,
     int? Width, int? Height, bool IsSelected, int? ScalePercent = null, int[]? ScaleOptions = null, HostDisplayMode[]? Modes = null)
 {
+    public bool SupportsExclusiveCapture { get; init; } = true;
     public string Label => $"{Name} · {(IsVirtual ? "虚拟屏幕" : "物理屏幕")} · {CaptureIndex + 1}";
 }
 public sealed record HostDisplayMode(int Width, int Height, int Fps) { public string Resolution => $"{Width}x{Height}"; }
@@ -95,9 +96,9 @@ public sealed class HostCompanionClient : IDisposable
 
     public static HostDisplay ResolvePrivacyDisplay(HostDisplayInventory inventory, StreamProfile profile)
     {
-        var virtualDisplays = inventory.Displays.Where(display => display.IsVirtual).ToArray();
+        var virtualDisplays = inventory.Displays.Where(display => display is { IsVirtual: true, SupportsExclusiveCapture: true }).ToArray();
         if (virtualDisplays.Length == 0)
-            throw new InvalidOperationException("无法启用隐私屏。请先在对方电脑的屏幕设置中启用虚拟显示器。");
+            throw new InvalidOperationException("隐私屏需要 Host 提供支持独占捕获的虚拟显示器。");
         return virtualDisplays.FirstOrDefault(display => (display.Modes ?? []).Any(mode =>
             mode.Resolution == profile.Resolution && mode.Fps == profile.FramesPerSecond))
             ?? throw new InvalidOperationException("虚拟屏不支持当前分辨率或帧率，请在画面设置中调整后重试。");
@@ -110,7 +111,7 @@ public sealed class HostCompanionClient : IDisposable
             throw new InvalidOperationException("请更新 Host，以使用集中窗口功能。");
         if (display is null && profile.GatherWindows)
             throw new InvalidOperationException("没有可用于集中窗口的物理屏幕。");
-        if (display?.IsVirtual == true && !(display.Modes ?? []).Any(mode =>
+        if (display is { IsVirtual: true, SupportsExclusiveCapture: true } && !(display.Modes ?? []).Any(mode =>
             mode.Resolution == profile.Resolution && mode.Fps == profile.FramesPerSecond))
             throw new InvalidOperationException("该虚拟屏幕不支持当前分辨率或帧率，请从 Host 提供的选项中选择。");
         return display;
@@ -118,11 +119,12 @@ public sealed class HostCompanionClient : IDisposable
 
     public static Dictionary<string, object?> Selection(HostDisplay? display, StreamProfile profile) {
         profile.Validate();
-        var request = new Dictionary<string, object?> { ["deviceId"] = display?.DeviceId, ["exclusive"] = display?.IsVirtual == true };
+        bool exclusive = display is { IsVirtual: true, SupportsExclusiveCapture: true };
+        var request = new Dictionary<string, object?> { ["deviceId"] = display?.DeviceId, ["exclusive"] = exclusive };
         if (display is { IsVirtual: false } && profile.GatherWindows) request["gatherWindows"] = true;
-        if (display is not null && profile.DisplayScalePercent > 0)
+        if ((display is { IsVirtual: false } || exclusive) && profile.DisplayScalePercent > 0)
             request["scalePercent"] = profile.DisplayScalePercent;
-        if (display?.IsVirtual == true) {
+        if (exclusive) {
             var dimensions = profile.Resolution.Split('x');
             request["width"] = int.Parse(dimensions[0]); request["height"] = int.Parse(dimensions[1]);
             request["fps"] = profile.FramesPerSecond;

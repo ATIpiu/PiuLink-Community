@@ -307,6 +307,8 @@ internal static class CompanionTests
             catch (InvalidOperationException) { rejected = true; }
             Check(rejected, "privacy must reject an unavailable virtual mode");
         }
+        Check(inventory.Displays[2].SupportsExclusiveCapture, "older Windows inventories retain virtual exclusive capture");
+        await VerifyMacVirtualCapture(privacyProfile);
         var unnamed = fixture["inventory"]!.DeepClone();
         unnamed["displays"]![0]!["name"] = "";
         Check(HostCompanionClient.ParseInventory(unnamed.ToJsonString()).Displays[0].Name == "Display 1",
@@ -387,6 +389,49 @@ internal static class CompanionTests
             var loaded = (await repo.LoadAsync())[0];
             Check(loaded.StreamSettings == updated.StreamSettings && loaded.DisplayId == updated.DisplayId && loaded.RecentApplications!.SequenceEqual(updated.RecentApplications), "per-host preferences roundtrip");
         } finally { File.Delete(file); }
+    }
+
+    private static async Task VerifyMacVirtualCapture(StreamProfile profile)
+    {
+        var inventory = HostCompanionClient.ParseInventory("""
+            {
+              "exclusiveDisplay": false,
+              "displays": [{
+                "captureIndex": 0, "deviceId": "macos:314159265", "name": "Fixture virtual",
+                "isVirtual": true, "supportsExclusiveCapture": false, "width": 1280, "height": 720
+              }],
+              "virtualResolutions": [], "virtualRefreshRates": []
+            }
+            """);
+        var display = HostCompanionClient.ResolveStreamDisplay(inventory, "macos:314159265", profile)
+            ?? throw new Exception("Mac virtual output was unavailable");
+        Check(display.IsVirtual && !display.SupportsExclusiveCapture && display.Modes?.Length == 0,
+            "Mac virtual capture is selectable without a Windows desktop mode");
+        bool privacyDenied = false;
+        try
+        {
+            HostCompanionClient.ResolvePrivacyDisplay(
+                inventory with { Displays = [display with { Modes = [new(1920, 1080, 60)] }] }, profile);
+        }
+        catch (InvalidOperationException) { privacyDenied = true; }
+        Check(privacyDenied, "a nonexclusive virtual output must never qualify as a privacy display");
+
+        var endpoint = HostEndpoint.Parse("192.0.2.83");
+        const string permit = "fixture-permit";
+        using var http = new HttpClient(new Handler(async request =>
+        {
+            Check(request.RequestUri?.AbsoluteUri == "https://192.0.2.83:48011/v1/displays/select",
+                "Mac virtual capture uses the existing companion lease");
+            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync())!.AsObject();
+            Check(Guid.TryParse(body["requestId"]?.GetValue<string>(), out _), "Mac uses a fresh lease UUID");
+            body.Remove("requestId");
+            Check(JsonNode.DeepEquals(body, JsonNode.Parse("""
+                {"deviceId":"macos:314159265","exclusive":false,"accessPermit":"fixture-permit"}
+                """)), "Mac virtual lease must carry the output and permit without desktop overrides");
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"status\":\"ready\"}") };
+        }));
+        using var client = new HostCompanionClient(http);
+        await client.PrepareAsync(endpoint, display, profile with { DisplayScalePercent = 150 }, default, permit);
     }
     public static async Task DiscoverMixedResponses()
     {
