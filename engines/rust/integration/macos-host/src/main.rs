@@ -17,6 +17,8 @@ mod control;
 #[cfg(target_os = "macos")]
 mod device_access;
 #[cfg(target_os = "macos")]
+mod display_modes;
+#[cfg(target_os = "macos")]
 mod displays;
 #[cfg(target_os = "macos")]
 mod enrollment_transport;

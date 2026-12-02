@@ -181,6 +181,11 @@ public sealed class HostCompanionClient : IDisposable
     }
 
     public sealed record LiveStreamMode(string Key, HostDisplayMode Mode);
+    public sealed record LivePhysicalDisplay(string Key, HostDisplayMode Current, IReadOnlyList<HostDisplayMode> Modes);
+    public sealed record LiveSessionModes(LiveStreamMode? Stream, LivePhysicalDisplay? Physical)
+    {
+        internal HostResolution? EncodedSize { get; init; }
+    }
 
     public async Task<bool> SupportsSessionDisplayAsync(Streaming.GameStreamSessionControl control, CancellationToken token)
     {
@@ -193,6 +198,10 @@ public sealed class HostCompanionClient : IDisposable
     }
 
     public async Task<LiveStreamMode?> ReadLiveStreamModeAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, CancellationToken token) =>
+        (await ReadLiveSessionModesAsync(control, sessionId, token).ConfigureAwait(false))?.Stream;
+
+    public async Task<LiveSessionModes?> ReadLiveSessionModesAsync(Streaming.GameStreamSessionControl control,
         string sessionId, CancellationToken token)
     {
         ValidateSessionId(sessionId);
@@ -206,10 +215,14 @@ public sealed class HostCompanionClient : IDisposable
         if (response.StatusCode == HttpStatusCode.Conflict &&
             await ReadSessionErrorAsync(response, deadline.Token).ConfigureAwait(false) is "display_switching" or "outputs_changed") return null;
         CheckResponse(response);
-        return ParseLiveStreamMode(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false));
+        return ParseLiveSessionModes(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false));
     }
 
     public async Task<LiveStreamMode> ChangeLiveStreamModeAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, string key, HostDisplayMode requested, CancellationToken token) =>
+        (await ChangeLiveSessionStreamModeAsync(control, sessionId, key, requested, token).ConfigureAwait(false)).Stream!;
+
+    public async Task<LiveSessionModes> ChangeLiveSessionStreamModeAsync(Streaming.GameStreamSessionControl control,
         string sessionId, string key, HostDisplayMode requested, CancellationToken token)
     {
         ValidateSessionId(sessionId);
@@ -238,9 +251,50 @@ public sealed class HostCompanionClient : IDisposable
             throw new HttpRequestException(message, null, response.StatusCode);
         }
         CheckResponse(response);
-        var actual = ParseLiveStreamMode(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false));
-        if (actual is null || !string.Equals(key, actual.Key, StringComparison.OrdinalIgnoreCase) || actual.Mode != requested)
+        var actual = ParseLiveSessionModes(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false));
+        if (actual?.Stream is not { } stream || !string.Equals(key, stream.Key, StringComparison.OrdinalIgnoreCase) ||
+            stream.Mode != requested)
             throw new IOException("Host 回读的串流模式与所选屏幕、分辨率或帧率不一致。");
+        return actual;
+    }
+
+    public async Task<LiveSessionModes> ChangeLivePhysicalDisplayAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, LiveSessionModes current, HostDisplayMode requested, CancellationToken token)
+    {
+        ValidateSessionId(sessionId);
+        if (current.Physical is not { } capture || !IsOutputKey(capture.Key) ||
+            requested is null || requested == capture.Current || !IsModeSize(requested.Width, requested.Height) ||
+            !IsPhysicalRefreshRate(requested.Fps) ||
+            requested.Fps != capture.Current.Fps || !capture.Modes.Contains(requested))
+            throw new ArgumentException("The mode is not advertised for this captured physical display.", nameof(requested));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        using var response = await SendSessionDisplayAsync(control, new
+        {
+            sessionId,
+            action = "resize-display-stream",
+            key = capture.Key,
+            width = requested.Width,
+            height = requested.Height
+        }, deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            string message = await ReadSessionErrorAsync(response, deadline.Token).ConfigureAwait(false) switch
+            {
+                "display_mode_unavailable" => "Host 未能应用所选物理屏幕分辨率。",
+                "outputs_changed" or "display_switching" => "Host 正在切换或已更换屏幕。请刷新后重试。",
+                "output_protected" => "Host 当前无法更改正在分享的物理屏幕。",
+                "output_restore_pending" => "Host 正在恢复屏幕设置。恢复后请读取当前画面。",
+                _ => "Host 暂时无法切换物理屏幕分辨率。"
+            };
+            throw new HttpRequestException(message, null, response.StatusCode);
+        }
+        CheckResponse(response);
+        var actual = ParseLiveSessionModes(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false));
+        if (actual?.Physical is not { } desktop || !string.Equals(capture.Key, desktop.Key, StringComparison.OrdinalIgnoreCase) ||
+            desktop.Current != requested || actual.EncodedSize != new HostResolution(requested.Width, requested.Height) ||
+            (current.Stream is { } prior && actual.Stream?.Mode.Fps != prior.Mode.Fps))
+            throw new IOException("Host 回读的物理屏幕或串流画面与所选分辨率不一致。");
         return actual;
     }
 
@@ -269,7 +323,7 @@ public sealed class HostCompanionClient : IDisposable
         catch (JsonException) { return null; }
     }
 
-    private static LiveStreamMode? ParseLiveStreamMode(string body)
+    private static LiveSessionModes? ParseLiveSessionModes(string body)
     {
         var invalid = () => new IOException("Host 返回的当前串流模式无效。");
         try
@@ -297,25 +351,58 @@ public sealed class HostCompanionClient : IDisposable
                 enabled.ValueKind != JsonValueKind.True || !active.TryGetProperty("key", out var id) ||
                 id.ValueKind != JsonValueKind.String || !IsOutputKey(id.GetString()))
                 return null;
+            string key = id.GetString()!;
+            var physical = ReadPhysicalMode(root, active, key);
             if (!root.TryGetProperty("encodedVideo", out var video) || video.ValueKind == JsonValueKind.Null)
-                return null;
+                return new(null, physical);
             if (video.ValueKind != JsonValueKind.Object || !UniqueProperties(video)) throw invalid();
-            if (!video.TryGetProperty("fps", out var fps) || fps.ValueKind == JsonValueKind.Null)
-                return null;
-            if (fps.ValueKind != JsonValueKind.Number || !fps.TryGetInt32(out var frames)) throw invalid();
-            if (frames == 0) return null; // Older Windows Hosts can report the size but not the frame rate.
-            if (!video.TryGetProperty("width", out var width) || width.ValueKind != JsonValueKind.Number || !width.TryGetInt32(out var w) ||
-                !video.TryGetProperty("height", out var height) || height.ValueKind != JsonValueKind.Number || !height.TryGetInt32(out var h))
-                throw invalid();
-            var mode = new HostDisplayMode(w, h, frames);
+            int frames = 0;
+            if (video.TryGetProperty("fps", out var fps) && fps.ValueKind != JsonValueKind.Null &&
+                (fps.ValueKind != JsonValueKind.Number || !fps.TryGetInt32(out frames))) throw invalid();
+            var resolution = ReadModeResolution(video);
+            if (resolution is not null && !IsModeSize(resolution.Width, resolution.Height)) resolution = null;
+            // Older Windows Hosts can confirm the encoded size without reporting the frame rate.
+            if (frames == 0) return new(null, physical) { EncodedSize = resolution };
+            if (resolution is null) throw invalid();
+            var mode = new HostDisplayMode(resolution.Width, resolution.Height, frames);
             if (!IsStreamMode(mode)) throw invalid();
-            return new(id.GetString()!, mode);
+            return new(new(key, mode), physical) { EncodedSize = resolution };
         }
         catch (JsonException error)
         {
             throw new IOException("Host 返回的当前串流模式无效。", error);
         }
     }
+
+    private static LivePhysicalDisplay? ReadPhysicalMode(JsonElement root, JsonElement capture, string key)
+    {
+        if (!capture.TryGetProperty("virtual", out var isVirtual) || isVirtual.ValueKind != JsonValueKind.False ||
+            !root.TryGetProperty("captureDesktop", out var desktop) || desktop.ValueKind != JsonValueKind.Object ||
+            !UniqueProperties(desktop) || !desktop.TryGetProperty("key", out var desktopKey) ||
+            desktopKey.ValueKind != JsonValueKind.String ||
+            !string.Equals(desktopKey.GetString(), key, StringComparison.OrdinalIgnoreCase) ||
+            !desktop.TryGetProperty("current", out var current) || ReadPhysicalMode(current) is not { } currentMode ||
+            !desktop.TryGetProperty("modes", out var modes) || modes.ValueKind != JsonValueKind.Array)
+            return null;
+        var allowed = modes.EnumerateArray().Select(ReadPhysicalMode).OfType<HostDisplayMode>()
+            .Where(mode => mode.Fps == currentMode.Fps && IsModeSize(mode.Width, mode.Height)).Distinct().ToArray();
+        return new(key, currentMode, allowed);
+    }
+
+    private static HostDisplayMode? ReadPhysicalMode(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Object || !UniqueProperties(value) ||
+            ReadModeResolution(value) is not { Width: >= 100 and <= 99999, Height: >= 100 and <= 99999 } size ||
+            !value.TryGetProperty("fps", out var fps) || fps.ValueKind != JsonValueKind.Number ||
+            !fps.TryGetInt32(out int rate) || !IsPhysicalRefreshRate(rate))
+            return null;
+        return new(size.Width, size.Height, rate);
+    }
+
+    private static HostResolution? ReadModeResolution(JsonElement value) =>
+        value.TryGetProperty("width", out var width) && width.ValueKind == JsonValueKind.Number && width.TryGetInt32(out int w) &&
+        value.TryGetProperty("height", out var height) && height.ValueKind == JsonValueKind.Number && height.TryGetInt32(out int h)
+            ? new(w, h) : null;
 
     private static bool IsOutputKey(string? key) => key is { Length: 64 } && key.All(char.IsAsciiHexDigit);
 
@@ -325,9 +412,13 @@ public sealed class HostCompanionClient : IDisposable
         return value.EnumerateObject().All(property => names.Add(property.Name));
     }
 
+    private static bool IsModeSize(int width, int height) =>
+        width is >= 320 and <= 8192 && height is >= 240 and <= 8192 && width % 2 == 0 && height % 2 == 0;
+
     private static bool IsStreamMode(HostDisplayMode mode) =>
-        mode.Width is >= 320 and <= 8192 && mode.Height is >= 240 and <= 8192 &&
-        mode.Width % 2 == 0 && mode.Height % 2 == 0 && mode.Fps is >= 15 and <= 240;
+        IsModeSize(mode.Width, mode.Height) && mode.Fps is >= 15 and <= 240;
+
+    private static bool IsPhysicalRefreshRate(int rate) => rate is >= 0 and <= 480;
 
     private static void ValidateSessionId(string sessionId)
     {

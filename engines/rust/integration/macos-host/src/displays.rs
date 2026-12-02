@@ -43,6 +43,11 @@ pub(crate) enum SessionAction {
         height: u32,
         fps: u32,
     },
+    PhysicalMode {
+        key: [u8; 32],
+        width: u32,
+        height: u32,
+    },
     Unsupported(&'static str),
 }
 
@@ -96,6 +101,16 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
             if key.is_none() && command.expected_count.is_some_and(|n| (0..16).contains(&n)) =>
         {
             SessionAction::Unsupported("output_unavailable")
+        }
+        "resize-display-stream"
+            if output_key.is_some() && dimensions.is_some_and(|(w, h)| w > 0 && h > 0) =>
+        {
+            let (width, height) = dimensions.unwrap();
+            SessionAction::PhysicalMode {
+                key: output_key.unwrap(),
+                width: width as u32,
+                height: height as u32,
+            }
         }
         "resize" | "resize-stream" | "resize-display-stream"
             if has_output && dimensions.is_some_and(|(w, h)| w > 0 && h > 0) =>
@@ -303,6 +318,12 @@ impl Inventory {
 
     pub fn contains(&self, id: u32) -> bool {
         self.0.iter().any(|display| display.id == id)
+    }
+
+    pub fn is_physical(&self, id: u32) -> bool {
+        self.0
+            .iter()
+            .any(|display| display.id == id && !display.virtual_display)
     }
 
     pub fn capture_target(&self, host_id: &str, target: CaptureTarget) -> Option<u32> {

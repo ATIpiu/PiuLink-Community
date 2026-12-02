@@ -11,6 +11,70 @@ private let maxSeconds = 120
 private let maxAccessUnit = 8 * 1024 * 1024
 private let startCode: [UInt8] = [0, 0, 0, 1]
 
+private struct FixtureDisplayMode: Encodable {
+    let id: Int32
+    let width: Int
+    let height: Int
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let refreshRate = 60.0
+
+    init(_ id: Int32, _ width: Int, _ height: Int) {
+        self.id = id
+        self.width = width
+        self.height = height
+        pixelWidth = width
+        pixelHeight = height
+    }
+}
+
+private enum FixtureDisplayModes {
+    private struct Command: Decodable {
+        let displayId: UInt32
+        let expectedCurrentId: Int32
+        let modeId: Int32
+    }
+
+    static let modes = [FixtureDisplayMode(1, 1920, 1080), FixtureDisplayMode(2, 1600, 900),
+                        FixtureDisplayMode(3, 1440, 900)]
+
+    static func run(_ args: [String], state: URL) throws {
+        func current() -> FixtureDisplayMode {
+            let saved = try? String(contentsOf: state, encoding: .utf8)
+            return modes.first { String($0.id) == saved } ?? modes[0]
+        }
+
+        func reply(_ body: [String: Any]) throws {
+            var bytes = try JSONSerialization.data(withJSONObject: body)
+            bytes.append(10)
+            try FileHandle.standardOutput.write(contentsOf: bytes)
+        }
+
+        func json(_ mode: FixtureDisplayMode) throws -> Any {
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(mode))
+        }
+
+        if args == ["--display-modes", String(displayID)] {
+            try reply(["displayId": displayID, "current": json(current()), "modes": modes.map(json)])
+            return
+        }
+        guard args == ["--display-mode-command"] else { throw FixtureError("Invalid mode command") }
+        let original = current()
+        defer { try? String(original.id).write(to: state, atomically: true, encoding: .utf8) }
+        while let line = readLine() {
+            let previous = current()
+            guard let command = try? JSONDecoder().decode(Command.self, from: Data(line.utf8)),
+                  command.displayId == displayID, command.expectedCurrentId == previous.id,
+                  let next = modes.first(where: { $0.id == command.modeId }) else {
+                try reply(["status": "error", "error": "invalid_mode"])
+                continue
+            }
+            try String(next.id).write(to: state, atomically: true, encoding: .utf8)
+            try reply(["status": "ready", "displayId": displayID, "previous": json(previous), "current": json(next)])
+        }
+    }
+}
+
 private struct FixtureError: Error {
     let message: String
     init(_ message: String) { self.message = message }
@@ -246,6 +310,11 @@ private enum HeadlessCapture {
     }
 
     static func run(_ args: [String]) throws {
+        if let command = args.first, command == "--display-modes" || command == "--display-mode-command",
+           let state = ProcessInfo.processInfo.environment["PIULINK_TEST_PHYSICAL_MODE_STATE"] {
+            try FixtureDisplayModes.run(args, state: URL(fileURLWithPath: state))
+            return
+        }
         if args == ["--list-displays"] {
             print("[{\"id\":\(displayID),\"width\":1920,\"height\":1080,\"main\":true,\"x\":0,\"y\":0}]")
             return
@@ -263,6 +332,10 @@ private enum HeadlessCapture {
             return
         }
         let options = try Options(args)
+        if ProcessInfo.processInfo.environment["PIULINK_TEST_PHYSICAL_MODE_STATE"] != nil,
+           options.width == 1440, options.height == 900 {
+            throw FixtureError("Intentional encoder startup failure")
+        }
         let idr = DispatchSemaphore(value: 0)
         _ = signal(SIGPIPE, SIG_IGN)
         _ = signal(SIGUSR1, SIG_IGN)

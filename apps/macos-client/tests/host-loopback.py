@@ -138,6 +138,8 @@ def main():
                         help="check active-session details and disconnect the temporary stream")
     parser.add_argument("--verify-protected-access", action="store_true",
                         help="use temporary protected approvals and reject a replayed streaming lease")
+    parser.add_argument("--verify-physical-display-mode", action="store_true",
+                        help="change a synthetic physical output and verify restoration on disconnect")
     args = parser.parse_args()
     helpers = args.bundle.resolve() / "Contents/Helpers"
     host = helpers / "PiuLinkHost.app/Contents/MacOS"
@@ -146,6 +148,8 @@ def main():
         parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
     if args.verify_protected_access and not args.headless:
         parser.error("Protected-access verification requires --headless and a temporary profile.")
+    if args.verify_physical_display_mode and not args.verify_protected_access:
+        parser.error("Physical mode verification requires --headless and --verify-protected-access.")
     address, family = ("::1", socket.AF_INET6) if args.ipv6 else ("127.0.0.1", socket.AF_INET)
     port = args.port if args.port is not None else available_loopback_port(address, family) if args.headless else 47989
     if not 1024 <= port <= 65500:
@@ -161,6 +165,11 @@ def main():
         env = dict(os.environ, HOME=temporary, CFFIXED_USER_HOME=temporary,
                    XDG_CONFIG_HOME=str(home / "config"), XDG_DATA_HOME=str(home / "data"),
                    SDL_AUDIODRIVER="dummy")
+        mode_state = home / "fixture-display-mode"
+        env.pop("PIULINK_TEST_PHYSICAL_MODE_STATE", None)
+        if args.verify_physical_display_mode:
+            mode_state.write_text("1", encoding="utf-8")
+            env["PIULINK_TEST_PHYSICAL_MODE_STATE"] = str(mode_state)
         capture = host / "PiuLinkCapture"
         if args.headless:
             capture = home / "PiuLinkHeadlessCapture"
@@ -293,10 +302,22 @@ def main():
                     stale = session_reply("disconnect-session", str(uuid.uuid4()))
                     if stale.get("ok") or session_reply("session").get("session") != active:
                         raise RuntimeError("A stale disconnect request affected the current stream")
+                if args.verify_physical_display_mode:
+                    protected_access.verify_physical_display_mode(lease)
+                    if mode_state.read_text(encoding="utf-8") != "2":
+                        raise RuntimeError("The fixture did not apply the acknowledged physical mode.")
                 stopped = session_reply("disconnect-session", active["id"])
                 if not stopped.get("ok") or stopped.get("session") is not None:
                     raise RuntimeError(f"Host did not disconnect the selected session: {stopped}")
                 playback.close()
+                if args.verify_physical_display_mode:
+                    for _ in range(40):
+                        if mode_state.read_text(encoding="utf-8") == "1":
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise RuntimeError("The fixture did not restore the original physical mode.")
+                    print("Authenticated physical display mode and encoder changed; disconnect restored the fixture", flush=True)
                 if protected_access is not None:
                     protected_access.verify_consumed(lease)
                     print("Host rejected replay of the lease consumed by the protected stream", flush=True)

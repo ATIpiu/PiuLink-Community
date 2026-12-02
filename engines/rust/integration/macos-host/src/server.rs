@@ -6,6 +6,7 @@ use crate::{
         read_frame, write_frame, Approval, Authority, ChallengeResponse, Channel, ChannelRoute,
         Decision, Outcome, Proof, Reply, INVITATION_LIFETIME,
     },
+    display_modes,
     displays::{self, Inventory, SessionAction},
     enrollment::{Enrollment, Query},
     enrollment_transport::{self, AUTHENTICATE, DISCOVER, TLS_HANDSHAKE},
@@ -2400,7 +2401,9 @@ impl Host {
         if let SessionAction::Unsupported(code) = action {
             return Ok(error(409, code));
         }
-        if let SessionAction::StreamMode { key, .. } = action {
+        if let SessionAction::StreamMode { key, .. } | SessionAction::PhysicalMode { key, .. } =
+            action
+        {
             if key != displays::output_key(&self.identity.id, current.display) {
                 return Ok(error(409, "outputs_changed"));
             }
@@ -2409,20 +2412,34 @@ impl Host {
             Ok(inventory) => inventory,
             Err(_) => return Ok(error(503, "output_unavailable")),
         };
-        let render = |state: SessionDisplay| {
-            (
-                200,
-                inventory.session_response(
+        let read_desktop = |display| {
+            inventory
+                .is_physical(display)
+                .then(|| display_modes::Inventory::read(self.sessions.capture_path(), display))
+                .flatten()
+        };
+        let describe = |state: SessionDisplay| {
+            read_desktop(state.display).and_then(|modes| {
+                modes.describe(hex::encode(displays::output_key(
                     &self.identity.id,
                     state.display,
-                    state.width,
-                    state.height,
-                    state.fps,
-                ),
-            )
+                )))
+            })
         };
+        let render = |state: SessionDisplay, desktop| {
+            let mut response = inventory.session_response(
+                &self.identity.id,
+                state.display,
+                state.width,
+                state.height,
+                state.fps,
+            );
+            response["captureDesktop"] = json!(desktop);
+            (200, response)
+        };
+        let physical_change = matches!(action, SessionAction::PhysicalMode { .. });
         let (target, changing_mode, update) = match action {
-            SessionAction::List => return Ok(render(current)),
+            SessionAction::List => return Ok(render(current, describe(current))),
             SessionAction::Capture(target) => {
                 let Some(display) = inventory.capture_target(&self.identity.id, target) else {
                     return Ok(error(409, "outputs_changed"));
@@ -2451,6 +2468,28 @@ impl Host {
             }
             SessionAction::StreamMode { .. } => {
                 return Ok(error(409, "outputs_changed"));
+            }
+            SessionAction::PhysicalMode { width, height, .. } => {
+                if !inventory.contains(current.display) {
+                    return Ok(error(409, "outputs_changed"));
+                }
+                let Some(modes) = read_desktop(current.display) else {
+                    return Ok(error(409, "output_protected"));
+                };
+                let Some(change) = modes.select(width, height) else {
+                    return Ok(error(409, "display_mode_unavailable"));
+                };
+                let target = SessionDisplay {
+                    width,
+                    height,
+                    ..current
+                };
+                (
+                    target,
+                    true,
+                    self.sessions
+                        .physical_mode(certificate, channel, id, change, width, height),
+                )
             }
             SessionAction::Unsupported(code) => return Ok(error(409, code)),
         };
@@ -2494,7 +2533,16 @@ impl Host {
             (_, Ok(current))
                 if current.display == target.display && (!changing_mode || current == target) =>
             {
-                Ok(render(current))
+                let desktop = describe(current);
+                if physical_change
+                    && !desktop.as_ref().is_some_and(|desktop| {
+                        desktop.current.width == target.width
+                            && desktop.current.height == target.height
+                    })
+                {
+                    return Ok(error(409, "outputs_changed"));
+                }
+                Ok(render(current, desktop))
             }
             _ => Ok(error(409, "outputs_changed")),
         }

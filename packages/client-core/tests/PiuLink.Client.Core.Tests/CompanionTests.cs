@@ -210,6 +210,122 @@ internal static class CompanionTests
         throw new Exception("A mode conflict did not preserve the Host response status.");
     }
 
+    public static async Task VerifyLivePhysicalDisplay()
+    {
+        var endpoint = HostEndpoint.Parse("paired.example");
+        string session = Guid.NewGuid().ToString("D"), key = new('A', 64), otherKey = new('B', 64);
+        var before = new HostDisplayMode(1280, 720, 60);
+        var desired = new HostDisplayMode(1920, 1080, 60);
+        var replies = new Queue<(bool Resize, HttpStatusCode Status, string Body)>();
+        using var companion = new HostCompanionClient();
+        using var control = new GameStreamSessionControl(endpoint, "pinned-host", 47984, new HttpClient(new Handler(async request =>
+        {
+            var reply = replies.Dequeue();
+            Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://paired.example:48011/v1/displays/session",
+                "physical mode uses the authenticated display companion route");
+            using var input = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var command = input.RootElement;
+            Check(command.GetProperty("sessionId").GetString() == session, "physical mode uses current prepared session");
+            if (reply.Resize)
+                Check(command.EnumerateObject().Count() == 5 && command.GetProperty("action").GetString() == "resize-display-stream" &&
+                    command.GetProperty("key").GetString() == key && command.GetProperty("width").GetInt32() == desired.Width &&
+                    command.GetProperty("height").GetInt32() == desired.Height,
+                    "physical resize uses exact Windows action and leaves refresh settings off the wire");
+            else
+                Check(command.EnumerateObject().Count() == 2 && command.GetProperty("action").GetString() == "list",
+                    "physical discovery is only a read");
+            return new HttpResponseMessage(reply.Status) { Content = new StringContent(reply.Body) };
+        })));
+
+        object Mode(HostDisplayMode mode) => new { width = mode.Width, height = mode.Height, fps = mode.Fps };
+        string State(HostDisplayMode display, HostDisplayMode? encoded, string? desktopKey = null, bool virtualDisplay = false,
+            bool advertise = true) => JsonSerializer.Serialize(new
+            {
+                outputs = new[] { new { key, active = true, capture = true, @virtual = virtualDisplay } },
+                encodedVideo = encoded is null ? null : Mode(encoded),
+                captureDesktop = !advertise ? null : new
+                {
+                    key = desktopKey ?? key,
+                    current = Mode(display),
+                    modes = new[] { Mode(before with { Fps = display.Fps }), Mode(desired with { Fps = display.Fps }),
+                        Mode(desired with { Fps = display.Fps }), Mode(desired with { Fps = 120 }),
+                        Mode(desired with { Width = 1921 }) }
+                }
+            });
+
+        var paired = before with { Fps = 30 };
+        foreach (var body in new[] { State(before, paired, desktopKey: otherKey), State(before, paired, virtualDisplay: true),
+            State(before, paired, advertise: false) })
+        {
+            replies.Enqueue((false, HttpStatusCode.OK, body));
+            var state = await companion.ReadLiveSessionModesAsync(control, session, default);
+            Check(state?.Physical is null && state?.Stream?.Mode == paired, "physical controls need matching advertised physical capture");
+        }
+        replies.Enqueue((false, HttpStatusCode.OK, State(before, paired)));
+        var current = await companion.ReadLiveSessionModesAsync(control, session, default)
+            ?? throw new Exception("Missing modes.");
+        Check(current.Physical?.Modes.SequenceEqual(new[] { before, desired }) == true,
+            "only unique, bounded choices at the captured display's current refresh rate are available");
+        try { await companion.ChangeLivePhysicalDisplayAsync(control, session, current, desired with { Fps = 120 }, default); }
+        catch (ArgumentException) { }
+        Check(replies.Count == 0, "unadvertised mode is rejected without network traffic");
+
+        var confirmed = desired with { Fps = 30 };
+        replies.Enqueue((true, HttpStatusCode.OK, State(desired, confirmed)));
+        var result = await companion.ChangeLivePhysicalDisplayAsync(control, session, current, desired, default);
+        Check(result.Physical?.Current == desired && result.Stream?.Mode == confirmed,
+            "readback confirms physical and encoded resolution with unchanged rates at each layer");
+        foreach (string body in new[] { State(desired, paired), State(before, confirmed), State(desired, confirmed with { Fps = 60 }),
+            State(desired, confirmed, desktopKey: otherKey), State(desired, null) })
+        {
+            replies.Enqueue((true, HttpStatusCode.OK, body));
+            try { await companion.ChangeLivePhysicalDisplayAsync(control, session, current, desired, default); }
+            catch (IOException) { continue; }
+            throw new Exception("Unexpected physical resize acknowledgement.");
+        }
+
+        replies.Enqueue((false, HttpStatusCode.OK, State(before, paired with { Fps = 0 })));
+        var legacy = await companion.ReadLiveSessionModesAsync(control, session, default)
+            ?? throw new Exception("Missing legacy modes.");
+        Check(legacy.Stream is null && legacy.Physical?.Current == before, "only physical mode is available when encoded fps is unknown");
+        replies.Enqueue((true, HttpStatusCode.OK, State(desired, confirmed with { Fps = 0 })));
+        result = await companion.ChangeLivePhysicalDisplayAsync(control, session, legacy, desired, default);
+        Check(result.Physical?.Current == desired, "size-only Windows encoded acknowledgement remains compatible");
+
+        var systemBefore = before with { Fps = 0 };
+        var systemDesired = desired with { Fps = 0 };
+        replies.Enqueue((false, HttpStatusCode.OK, State(systemBefore, paired)));
+        var systemRefresh = await companion.ReadLiveSessionModesAsync(control, session, default)
+            ?? throw new Exception("Missing system-managed desktop modes.");
+        Check(systemRefresh.Physical?.Modes.SequenceEqual(new[] { systemBefore, systemDesired }) == true &&
+            systemRefresh.Stream?.Mode.Fps == 30, "system-managed desktop modes do not alter encoder limits");
+        replies.Enqueue((true, HttpStatusCode.OK, State(systemDesired, confirmed)));
+        result = await companion.ChangeLivePhysicalDisplayAsync(control, session, systemRefresh, systemDesired, default);
+        Check(result.Physical?.Current == systemDesired && result.Stream?.Mode == confirmed,
+            "system-managed refresh remains unchanged and encoded fps stays positive");
+
+        var highRefresh = new HostDisplayMode(8193, 2161, 360);
+        var highRefreshDesired = desired with { Fps = highRefresh.Fps };
+        replies.Enqueue((false, HttpStatusCode.OK, State(highRefresh, paired)));
+        var oversizedDesktop = await companion.ReadLiveSessionModesAsync(control, session, default)
+            ?? throw new Exception("Missing high-refresh desktop modes.");
+        Check(oversizedDesktop.Physical?.Current == highRefresh &&
+            oversizedDesktop.Physical.Modes.Contains(highRefreshDesired) && oversizedDesktop.Stream?.Mode == paired,
+            "native physical timings and current geometry are independent of encoder limits");
+        replies.Enqueue((true, HttpStatusCode.OK, State(highRefreshDesired, confirmed)));
+        result = await companion.ChangeLivePhysicalDisplayAsync(control, session, oversizedDesktop, highRefreshDesired, default);
+        Check(result.Physical?.Current == highRefreshDesired && result.Stream?.Mode == confirmed,
+            "high physical refresh never changes encoded frame rate");
+
+        foreach (int invalidRefresh in new[] { -1, 481 })
+        {
+            replies.Enqueue((false, HttpStatusCode.OK, State(before with { Fps = invalidRefresh }, paired)));
+            var invalid = await companion.ReadLiveSessionModesAsync(control, session, default);
+            Check(invalid?.Physical is null && invalid?.Stream?.Mode == paired,
+                "unusable native timings leave encoded mode controls available");
+        }
+    }
+
     public static async Task RetryMacRouteRefresh()
     {
         var uri = new Uri("http://127.0.0.1:47989/serverinfo");

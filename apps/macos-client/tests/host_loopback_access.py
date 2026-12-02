@@ -138,6 +138,36 @@ class ProtectedAccess:
         """Approve the isolated Qt identity once and consume its permit for a display."""
         return self._prepare(self._authorize("once"))
 
+    def verify_physical_display_mode(self, lease):
+        """Exercise the same physical mode contract used by the desktop Client."""
+        path = "/v1/displays/session"
+        session = str(uuid.UUID(lease))
+        status, original = self._post(path, {"sessionId": session, "action": "list"})
+        desktop = original.get("captureDesktop") or {}
+        if status != 200 or desktop.get("current") != {"width": 1920, "height": 1080, "fps": 60}:
+            raise RuntimeError(f"The fixture did not advertise the original physical mode: {original}")
+        target = {"width": 1600, "height": 900, "fps": 60}
+        key = desktop.get("key")
+        output = next((output for output in original.get("outputs", []) if output.get("capture")), {})
+        if not isinstance(key, str) or output.get("key") != key or output.get("virtual") is not False or target not in desktop.get("modes", []):
+            raise RuntimeError("The fixture did not advertise the target on its active physical output.")
+        command = {"sessionId": session, "action": "resize-display-stream", "key": key,
+                   "width": target["width"], "height": target["height"]}
+        if self._post(path, dict(command, sessionId=str(uuid.uuid4()))) != (403, {"error": "session_required"}):
+            raise RuntimeError("A stale session could change the physical mode.")
+        if self._post(path, dict(command, width=1610)) != (409, {"error": "display_mode_unavailable"}):
+            raise RuntimeError("The fixture accepted an unadvertised physical mode.")
+        if self._post(path, dict(command, width=1440)) != (409, {"error": "display_mode_unavailable"}):
+            raise RuntimeError("The fixture did not reject the intentional encoder startup failure.")
+        status, rolled_back = self._post(path, {"sessionId": session, "action": "list"})
+        if (status != 200 or (rolled_back.get("captureDesktop") or {}).get("current") != desktop["current"] or
+                rolled_back.get("encodedVideo") != original.get("encodedVideo")):
+            raise RuntimeError(f"The fixture did not roll back the unsuccessful mode change: {rolled_back}")
+        status, changed = self._post(path, command)
+        if (status != 200 or (changed.get("captureDesktop") or {}).get("current") != target or
+                changed.get("encodedVideo") != dict(target, fps=30)):
+            raise RuntimeError(f"The fixture did not acknowledge the physical and encoded modes: {changed}")
+
     def verify_consumed(self, lease):
         """Check that a prepared ID cannot launch again after its stream ends."""
         if self._local("Session", "session").get("session") is not None:

@@ -5,6 +5,7 @@ use crate::{
     codec_support::CodecSupport,
     control::Control,
     device_access::Channel,
+    display_modes::{self, PhysicalChange},
     enrollment::Query,
     listener::HostAddress,
     media_udp::{Endpoint, MediaUdp},
@@ -40,6 +41,7 @@ const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const DISPLAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(4);
+const PHYSICAL_MODE_TIMEOUT: Duration = Duration::from_millis(1800);
 const MAX_RTSP_PAYLOAD: u32 = 65_536;
 pub(crate) const HEADLESS_DISPLAY: u32 = 314159265;
 
@@ -129,6 +131,11 @@ impl CaptureState {
 enum CaptureChange {
     Display(u32),
     StreamMode(SessionDisplay),
+    PhysicalMode {
+        change: PhysicalChange,
+        width: u32,
+        height: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,6 +144,7 @@ pub(crate) enum DisplaySwitchError {
     OutputUnavailable,
     Busy,
     InvalidMode,
+    PhysicalMode(display_modes::Error),
 }
 
 impl DisplaySwitchError {
@@ -146,6 +154,10 @@ impl DisplaySwitchError {
             Self::OutputUnavailable => "output_unavailable",
             Self::Busy => "display_switching",
             Self::InvalidMode => "unsupported_stream_mode",
+            Self::PhysicalMode(display_modes::Error::OutputsChanged) => "outputs_changed",
+            Self::PhysicalMode(display_modes::Error::OutputProtected) => "output_protected",
+            Self::PhysicalMode(display_modes::Error::Unavailable) => "display_mode_unavailable",
+            Self::PhysicalMode(display_modes::Error::RestorePending) => "output_restore_pending",
         }
     }
 }
@@ -154,20 +166,21 @@ type DisplayResult = Result<SessionDisplay, DisplaySwitchError>;
 
 pub(crate) enum DisplayUpdate {
     Immediate(SessionDisplay),
-    Pending(mpsc::Receiver<DisplayResult>),
+    Pending(mpsc::Receiver<DisplayResult>, Duration),
 }
 
 impl DisplayUpdate {
     pub(crate) fn wait(self) -> DisplayResult {
         match self {
             Self::Immediate(display) => Ok(display),
-            Self::Pending(reply) => reply
-                .recv_timeout(DISPLAY_SWITCH_TIMEOUT + Duration::from_millis(500))
+            Self::Pending(reply, timeout) => reply
+                .recv_timeout(timeout)
                 .unwrap_or(Err(DisplaySwitchError::OutputUnavailable)),
         }
     }
 }
 
+#[derive(Debug)]
 struct SwitchReservation(Arc<AtomicBool>);
 
 impl Drop for SwitchReservation {
@@ -176,8 +189,10 @@ impl Drop for SwitchReservation {
     }
 }
 
+#[derive(Debug)]
 struct SwitchRequest {
     target: SessionDisplay,
+    physical: Option<PhysicalChange>,
     deadline: Instant,
     reply: mpsc::SyncSender<DisplayResult>,
     reservation: SwitchReservation,
@@ -209,9 +224,9 @@ impl Active {
             return None;
         }
         let current = capture.output;
-        let target = match change {
+        let (target, physical) = match change {
             None => return Some(Ok(DisplayUpdate::Immediate(current))),
-            Some(CaptureChange::Display(display)) => SessionDisplay { display, ..current },
+            Some(CaptureChange::Display(display)) => (SessionDisplay { display, ..current }, None),
             Some(CaptureChange::StreamMode(target)) => {
                 if target.display != current.display {
                     return Some(Err(DisplaySwitchError::OutputsChanged));
@@ -219,7 +234,25 @@ impl Active {
                 if !Mode::from(target).supported() {
                     return Some(Err(DisplaySwitchError::InvalidMode));
                 }
-                target
+                (target, None)
+            }
+            Some(CaptureChange::PhysicalMode {
+                change,
+                width,
+                height,
+            }) => {
+                if change.display != current.display {
+                    return Some(Err(DisplaySwitchError::OutputsChanged));
+                }
+                let target = SessionDisplay {
+                    width,
+                    height,
+                    ..current
+                };
+                if !Mode::from(target).supported() {
+                    return Some(Err(DisplaySwitchError::InvalidMode));
+                }
+                (target, change.changes_display().then_some(change))
             }
         };
         if self.switching.load(Ordering::Acquire) {
@@ -228,7 +261,7 @@ impl Active {
         if !display_active(target.display) {
             return Some(Err(DisplaySwitchError::OutputsChanged));
         }
-        if target == current {
+        if target == current && physical.is_none() {
             return Some(Ok(DisplayUpdate::Immediate(current)));
         }
         if self
@@ -239,8 +272,16 @@ impl Active {
             return Some(Err(DisplaySwitchError::Busy));
         }
         let (send, reply) = mpsc::sync_channel(1);
+        let timeout = DISPLAY_SWITCH_TIMEOUT
+            + Duration::from_millis(500)
+            + if physical.is_some() {
+                PHYSICAL_MODE_TIMEOUT + Duration::from_millis(600)
+            } else {
+                Duration::ZERO
+            };
         let request = SwitchRequest {
             target,
+            physical,
             deadline: Instant::now() + DISPLAY_SWITCH_TIMEOUT,
             reply: send,
             reservation: SwitchReservation(self.switching.clone()),
@@ -248,7 +289,7 @@ impl Active {
         Some(
             self.switches
                 .try_send(request)
-                .map(|()| DisplayUpdate::Pending(reply))
+                .map(|()| DisplayUpdate::Pending(reply, timeout))
                 .map_err(|_| DisplaySwitchError::OutputUnavailable),
         )
     }
@@ -414,6 +455,27 @@ impl Sessions {
             channel,
             request,
             Some(CaptureChange::StreamMode(target)),
+        )
+    }
+
+    pub(crate) fn physical_mode(
+        &self,
+        owner: &[u8],
+        channel: Channel,
+        request: Uuid,
+        change: PhysicalChange,
+        width: u32,
+        height: u32,
+    ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
+        self.prepared_capture_update(
+            owner,
+            channel,
+            request,
+            Some(CaptureChange::PhysicalMode {
+                change,
+                width,
+                height,
+            }),
         )
     }
 
@@ -1014,10 +1076,17 @@ impl Session {
         let epoch = Instant::now();
         let mut first_frame = true;
         let mut candidate = None;
+        let mut physical_modes = None;
+        let mut incumbent_lost = false;
         while !self.stop.load(Ordering::Acquire) {
             if candidate.is_none() {
                 if let Ok(request) = self.switch_requests.try_recv() {
-                    candidate = self.stage_capture(request, offer.codec, display_active);
+                    candidate = self.stage_capture(
+                        request,
+                        offer.codec,
+                        display_active,
+                        &mut physical_modes,
+                    );
                 }
             }
             if let Some(result) = candidate
@@ -1025,7 +1094,7 @@ impl Session {
                 .and_then(|candidate| candidate.poll(offer.codec))
             {
                 let staged = candidate.take().unwrap();
-                let result = result.and_then(|frame| {
+                let mut result = result.and_then(|frame| {
                     self.publish_capture(
                         &staged.request,
                         &frame,
@@ -1036,18 +1105,36 @@ impl Session {
                     )
                 });
                 if result.is_err() {
+                    if let Some(change) = staged.request.physical {
+                        if let Err(failure) =
+                            Self::restore_physical_mode(&mut physical_modes, change)
+                        {
+                            result = Err(failure);
+                        }
+                    }
                     // The incumbent stays live. Refresh its NAL chain if the
                     // candidate used packet counters before losing its socket write.
-                    capture.request_keyframe();
+                    if incumbent_lost && !self.stop.load(Ordering::Acquire) {
+                        let current = self.capture_state.lock().unwrap().output;
+                        capture = CaptureWorker::start(
+                            &self.capture,
+                            Mode::from(current),
+                            offer.codec,
+                            current.display,
+                            false,
+                        )?;
+                    } else if !incumbent_lost {
+                        capture.request_keyframe();
+                    }
                 }
                 staged.finish(&mut capture, result);
+                incumbent_lost = false;
             }
             if self.control.take_keyframe_request() && !first_frame {
                 capture.request_keyframe();
             }
             match capture.frames.recv_timeout(Duration::from_millis(30)) {
-                Ok(frame) => {
-                    let frame = frame?;
+                Ok(Ok(frame)) => {
                     let timestamp = (epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u32;
                     let packets = packetizer.packetize(&frame, timestamp)?;
                     let sent = send_video(&packets, &self.stop, false, |packet| {
@@ -1068,6 +1155,16 @@ impl Session {
                         "screen capture did not return a frame"
                     );
                 }
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected)
+                    if candidate
+                        .as_ref()
+                        .is_some_and(|next| next.request.physical.is_some()) =>
+                {
+                    // Reconfiguring a display can end its old ScreenCaptureKit source.
+                    incumbent_lost = true;
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Ok(Err(error)) => return Err(error.into()),
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("screen capture stopped"),
             }
         }
@@ -1079,6 +1176,7 @@ impl Session {
         request: SwitchRequest,
         codec: Codec,
         display_active: &impl Fn(u32) -> bool,
+        physical_modes: &mut Option<display_modes::Lease>,
     ) -> Option<CaptureSwitch> {
         if self.stop.load(Ordering::Acquire) || Instant::now() >= request.deadline {
             request.finish(Err(DisplaySwitchError::OutputUnavailable));
@@ -1088,7 +1186,65 @@ impl Session {
             request.finish(Err(DisplaySwitchError::OutputsChanged));
             return None;
         }
-        CaptureSwitch::start(&self.capture, codec, request)
+        if let Some(change) = request.physical {
+            let changed = self.apply_physical_mode(physical_modes, change, request.deadline);
+            if let Err(error) = changed {
+                request.finish(Err(error));
+                return None;
+            }
+        }
+        match CaptureSwitch::start(&self.capture, codec, request) {
+            Ok(staged) => Some(staged),
+            Err((request, error)) => {
+                eprintln!("Display switch capture failed: {error}");
+                let failure = request
+                    .physical
+                    .and_then(|change| Self::restore_physical_mode(physical_modes, change).err())
+                    .unwrap_or(DisplaySwitchError::OutputUnavailable);
+                request.finish(Err(failure));
+                None
+            }
+        }
+    }
+
+    fn apply_physical_mode(
+        &self,
+        physical_modes: &mut Option<display_modes::Lease>,
+        change: PhysicalChange,
+        deadline: Instant,
+    ) -> Result<(), DisplaySwitchError> {
+        if physical_modes.is_none() {
+            *physical_modes = Some(
+                display_modes::Lease::open(&self.capture)
+                    .map_err(DisplaySwitchError::PhysicalMode)?,
+            );
+        }
+        let deadline = deadline.min(Instant::now() + PHYSICAL_MODE_TIMEOUT);
+        let result = physical_modes
+            .as_mut()
+            .unwrap()
+            .apply(change, deadline, Some(&self.stop));
+        if result == Err(display_modes::Error::RestorePending) {
+            physical_modes.take();
+        }
+        result.map_err(DisplaySwitchError::PhysicalMode)
+    }
+
+    fn restore_physical_mode(
+        physical_modes: &mut Option<display_modes::Lease>,
+        change: PhysicalChange,
+    ) -> Result<(), DisplaySwitchError> {
+        let deadline = Instant::now() + PHYSICAL_MODE_TIMEOUT;
+        if physical_modes
+            .as_mut()
+            .is_some_and(|lease| lease.apply(change.reversed(), deadline, None).is_ok())
+        {
+            return Ok(());
+        }
+        physical_modes.take();
+        Err(DisplaySwitchError::PhysicalMode(
+            display_modes::Error::RestorePending,
+        ))
     }
 
     fn publish_capture(
@@ -1301,15 +1457,15 @@ struct CaptureSwitch {
 }
 
 impl CaptureSwitch {
-    fn start(path: &Path, codec: Codec, request: SwitchRequest) -> Option<Self> {
+    fn start(
+        path: &Path,
+        codec: Codec,
+        request: SwitchRequest,
+    ) -> Result<Self, (SwitchRequest, anyhow::Error)> {
         let output = request.target;
         match CaptureWorker::start(path, Mode::from(output), codec, output.display, false) {
-            Ok(capture) => Some(Self { request, capture }),
-            Err(error) => {
-                eprintln!("Display switch capture failed: {error}");
-                request.finish(Err(DisplaySwitchError::OutputUnavailable));
-                None
-            }
+            Ok(capture) => Ok(Self { request, capture }),
+            Err(error) => Err((request, error)),
         }
     }
 
@@ -1557,6 +1713,7 @@ pub(crate) mod tests {
             (
                 SwitchRequest {
                     target: mode.session_display(20),
+                    physical: None,
                     deadline: Instant::now() + Duration::from_secs(1),
                     reply,
                     reservation: SwitchReservation(busy.clone()),

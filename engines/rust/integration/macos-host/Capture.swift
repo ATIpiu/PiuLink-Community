@@ -58,6 +58,7 @@ private struct Options {
     Writes H.264 or HEVC Annex-B to stdout. With --framed, prefixes each access unit with
     its four-byte big-endian byte count.
     Use --encoder-capabilities or --list-displays to query the host without starting capture.
+    Use --display-modes ID to query desktop modes or --display-mode-command for a Host-owned mode lease.
     Use --application-cover /absolute/path/Application.app to write the app icon as a cover PNG.
     """
 
@@ -353,6 +354,220 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
 }
 
+private enum DisplayModes {
+    struct Mode: Encodable, Equatable {
+        let id: Int32
+        let width: Int
+        let height: Int
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let refreshRate: Double?
+
+        init(_ mode: CGDisplayMode) {
+            id = mode.ioDisplayModeID
+            width = mode.width
+            height = mode.height
+            pixelWidth = mode.pixelWidth
+            pixelHeight = mode.pixelHeight
+            let refresh = mode.refreshRate
+            refreshRate = refresh.isFinite && refresh > 0 ? refresh : nil
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, width, height, pixelWidth, pixelHeight, refreshRate
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(id, forKey: .id)
+            try fields.encode(width, forKey: .width)
+            try fields.encode(height, forKey: .height)
+            try fields.encode(pixelWidth, forKey: .pixelWidth)
+            try fields.encode(pixelHeight, forKey: .pixelHeight)
+            try fields.encode(refreshRate, forKey: .refreshRate)
+        }
+    }
+
+    private struct Catalog: Encodable {
+        let displayId: CGDirectDisplayID
+        let current: Mode
+        let modes: [Mode]
+    }
+
+    private struct Request: Decodable {
+        let displayId: CGDirectDisplayID
+        let expectedCurrentId: Int32
+        let modeId: Int32
+    }
+
+    private struct Applied: Encodable {
+        let status = "ready"
+        let displayId: CGDirectDisplayID
+        let previous: Mode
+        let current: Mode
+    }
+
+    private struct Rejected: Encodable {
+        let status = "error"
+        let error: String
+    }
+
+    enum Failure: String, LocalizedError {
+        case outputsChanged = "outputs_changed"
+        case outputProtected = "output_protected"
+        case unavailable = "display_mode_unavailable"
+        case restorePending = "output_restore_pending"
+
+        var errorDescription: String? { rawValue }
+    }
+
+    private static func ownerIsOnConsole() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session[kCGSessionOnConsoleKey as String] as? Bool == true,
+              session[kCGSessionLoginDoneKey as String] as? Bool == true,
+              session[kCGSessionUserIDKey as String] as? UInt32 == geteuid() else { return false }
+        if let locked = session["CGSSessionScreenIsLocked"] {
+            return locked as? Bool == false
+        }
+        return true
+    }
+
+    private static func eligible(_ display: CGDirectDisplayID) throws {
+        guard ownerIsOnConsole(), CGDisplayIsInMirrorSet(display) == 0 else {
+            throw Failure.outputProtected
+        }
+        guard display != 0, CGDisplayIsActive(display) != 0, CGDisplayIsAsleep(display) == 0 else {
+            throw Failure.outputsChanged
+        }
+    }
+
+    private static func observed(_ display: CGDirectDisplayID) -> CGDisplayMode? {
+        guard (try? eligible(display)) != nil else { return nil }
+        return CGDisplayCopyDisplayMode(display)
+    }
+
+    private static func modes(_ display: CGDirectDisplayID) throws -> (CGDisplayMode, [CGDisplayMode]) {
+        try eligible(display)
+        guard let current = CGDisplayCopyDisplayMode(display),
+              let choices = CGDisplayCopyAllDisplayModes(display, nil) as? [CGDisplayMode],
+              current.isUsableForDesktopGUI() else { throw Failure.unavailable }
+        // IDs are used for compare-and-set and must name one unambiguous mode.
+        let grouped = Dictionary(grouping: [current] + choices.filter { $0.isUsableForDesktopGUI() },
+                                 by: \.ioDisplayModeID)
+        let available = grouped.values.compactMap { entries -> CGDisplayMode? in
+            guard let first = entries.first, entries.dropFirst().allSatisfy({ Mode($0) == Mode(first) }) else {
+                return nil
+            }
+            return first
+        }.sorted { $0.ioDisplayModeID < $1.ioDisplayModeID }
+        guard available.count <= 128, available.contains(where: { $0.ioDisplayModeID == current.ioDisplayModeID }) else {
+            throw Failure.unavailable
+        }
+        return (current, available)
+    }
+
+    static func list(_ display: CGDirectDisplayID) throws {
+        let (current, available) = try modes(display)
+        try write(Catalog(displayId: display, current: Mode(current), modes: available.map(Mode.init)))
+    }
+
+    private static func configure(_ display: CGDirectDisplayID, mode: CGDisplayMode, expected: Mode) -> Bool {
+        guard observed(display).map(Mode.init) == expected else { return false }
+        var transaction: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&transaction) == .success, let transaction else { return false }
+        guard CGConfigureDisplayWithDisplayMode(transaction, display, mode, nil) == .success,
+              observed(display).map(Mode.init) == expected else {
+            CGCancelDisplayConfiguration(transaction)
+            return false
+        }
+        // The WindowServer reverts this application's temporary changes on exit.
+        return CGCompleteDisplayConfiguration(transaction, .forAppOnly) == .success
+    }
+
+    private static func waitForMode(_ display: CGDirectDisplayID, _ expected: Mode) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.5
+        repeat {
+            if observed(display).map(Mode.init) == expected { return true }
+            Thread.sleep(forTimeInterval: 0.025)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return false
+    }
+
+    // Keep the previous lease state on a failed update. A failed rollback
+    // terminates the helper so the system can release its app-only settings.
+    static func commit<Value: Equatable>(
+        previous: Value, target: Value, apply: () -> Bool,
+        confirm: (Value) -> Bool, rollback: () -> Bool
+    ) throws {
+        if previous == target { return }
+        guard apply() else {
+            throw confirm(previous) ? Failure.unavailable : Failure.outputsChanged
+        }
+        if confirm(target) { return }
+        if confirm(previous) { throw Failure.unavailable }
+        guard rollback(), confirm(previous) else { throw Failure.restorePending }
+        throw Failure.unavailable
+    }
+
+    private static func apply(_ request: Request) throws -> Applied {
+        let (previous, available) = try modes(request.displayId)
+        let old = Mode(previous)
+        guard old.id == request.expectedCurrentId else { throw Failure.outputsChanged }
+        guard let target = available.first(where: { $0.ioDisplayModeID == request.modeId }) else {
+            throw Failure.unavailable
+        }
+        let next = Mode(target)
+        try commit(
+            previous: old, target: next,
+            apply: { configure(request.displayId, mode: target, expected: old) },
+            confirm: { waitForMode(request.displayId, $0) },
+            rollback: {
+                guard let observed = observed(request.displayId).map(Mode.init) else { return false }
+                return configure(request.displayId, mode: previous, expected: observed)
+            }
+        )
+        return Applied(displayId: request.displayId, previous: old, current: next)
+    }
+
+    static func serve() throws {
+        var status = stat()
+        guard fstat(STDIN_FILENO, &status) == 0, (status.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO) else {
+            throw CaptureFailure("Display mode commands require a Host stdin pipe.")
+        }
+        _ = signal(SIGPIPE, SIG_IGN)
+        var line = Data()
+        var input = [UInt8](repeating: 0, count: 256)
+        while true {
+            let count = input.withUnsafeMutableBytes { read(STDIN_FILENO, $0.baseAddress, $0.count) }
+            if count == 0 { return }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { throw CaptureFailure("Display mode command pipe failed.") }
+            for byte in input.prefix(count) {
+                if byte != 10 {
+                    guard line.count < 512 else { throw CaptureFailure("Display mode command exceeded its size limit.") }
+                    line.append(byte)
+                    continue
+                }
+                do {
+                    guard let request = try? JSONDecoder().decode(Request.self, from: line),
+                          request.displayId != 0 else { throw Failure.unavailable }
+                    try write(apply(request))
+                } catch let failure as Failure {
+                    try write(Rejected(error: failure.rawValue))
+                    if failure == .restorePending { return }
+                }
+                line.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
+    private static func write(_ value: some Encodable) throws {
+        var output = try JSONEncoder().encode(value)
+        output.append(10)
+        try FileHandle.standardOutput.write(contentsOf: output)
+    }
+}
+
 @main
 private struct Capture {
     static func main() async {
@@ -371,6 +586,15 @@ private struct Capture {
             }
             if arguments == ["--list-displays"] {
                 try listDisplays()
+                return
+            }
+            if arguments.count == 2, arguments[0] == "--display-modes",
+               let display = CGDirectDisplayID(arguments[1]), display != 0 {
+                try DisplayModes.list(display)
+                return
+            }
+            if arguments == ["--display-mode-command"] {
+                try DisplayModes.serve()
                 return
             }
             if arguments.count == 2, arguments[0] == "--application-cover" {
