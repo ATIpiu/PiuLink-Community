@@ -1,9 +1,8 @@
 import connection from '@ohos.net.connection';
 import socket from '@ohos.net.socket';
-import { buffer } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { huks } from '@kit.UniversalKeystoreKit';
-import { deviceInfo } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { UI } from '../common/UI';
 import { StringUtil } from '../utils/StringUtil';
@@ -29,8 +28,6 @@ export class Grant {
     this.method = method;
   }
 }
-function base64(bytes: Uint8Array): string { return buffer.from(bytes).toString('base64'); }
-function fromBase64(text: string): Uint8Array { const raw = buffer.from(text, 'base64'); return new Uint8Array(raw.buffer, raw.byteOffset, raw.length); }
 function isPin(text: string): boolean { return /^[0-9A-F]{64}$/.test(text); }
 async function digest(bytes: Uint8Array): Promise<string> { return CryptoUtil.bytesToHex(await CryptoUtil.sha256(bytes)).toUpperCase(); }
 async function certPin(der: Uint8Array): Promise<string> {
@@ -130,6 +127,7 @@ async function firstContact(host: string): Promise<string> {
 }
 
 const alias = 'PiuLinkDeviceAccessV1';
+const HUKS_ITEM_NOT_EXIST = 12000011;
 async function signProof(hostKey: string, nonce: string, streamPin: string): Promise<Proof> {
   const props: huks.HuksParam[] = [
     { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_ECC },
@@ -137,7 +135,16 @@ async function signProof(hostKey: string, nonce: string, streamPin: string): Pro
     { tag: huks.HuksTag.HUKS_TAG_PURPOSE, value: huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_SIGN },
     { tag: huks.HuksTag.HUKS_TAG_DIGEST, value: huks.HuksKeyDigest.HUKS_DIGEST_SHA256 }
   ];
-  if (!await huks.isKeyItemExist(alias, { properties: [] })) await huks.generateKeyItem(alias, { properties: props });
+  let keyExists = false;
+  try {
+    keyExists = await huks.isKeyItemExist(alias, { properties: [] });
+  } catch (error) {
+    const keyError = error as BusinessError;
+    if (keyError.code !== HUKS_ITEM_NOT_EXIST) {
+      throw new Error(`检查设备密钥失败 (${keyError.code}): ${keyError.message}`);
+    }
+  }
+  if (!keyExists) await huks.generateKeyItem(alias, { properties: props });
   const pub = (await huks.exportKeyItem(alias, { properties: [] })).outData;
   if (!pub || pub.length !== 91) throw new Error('设备公钥格式无效。');
   const session = await huks.initSession(alias, { properties: props });
@@ -146,7 +153,7 @@ async function signProof(hostKey: string, nonce: string, streamPin: string): Pro
   try { sig = (await huks.finishSession(session.handle, { properties: props, inData: StringUtil.stringToUint8Array(text) })).outData; }
   catch (error) { await huks.abortSession(session.handle, { properties: [] }).catch(() => {}); throw error as Error; }
   if (!sig || sig[0] !== 0x30) throw new Error('设备签名格式无效。');
-  return { key: base64(pub), signature: base64(sig), name: deviceInfo.marketName || deviceInfo.productModel,
+  return { key: CryptoUtil.base64Encode(pub), signature: CryptoUtil.base64Encode(sig), name: deviceInfo.marketName || deviceInfo.productModel,
     requestApproval: false, directAddress: true };
 }
 
@@ -207,7 +214,7 @@ export class DeviceAccess {
   static async authorize(host: string, uuid: string, knownCert: string, context: common.UIAbilityContext): Promise<Grant> {
     const pinKey = 'PiuLink.AccessPin.' + uuid;
     const saved = await PreferencesUtil.get<string>(pinKey, '');
-    const pinned = knownCert ? await certPin(fromBase64(knownCert)) : '';
+    const pinned = knownCert ? await certPin(CryptoUtil.base64Decode(knownCert)) : '';
     if (saved && pinned && saved !== pinned) throw new Error('主机身份已改变。');
     const invite = DeviceAccess.invites.get(uuid.toLowerCase());
     const invitationPin = invite?.pin || '';
@@ -234,13 +241,14 @@ export class DeviceAccess {
         // Self-signed Host. Check the confirmed SPKI before sending any proof or password.
         const remote = await tls.getRemoteCertificate();
         const der = remote.encodingFormat === 1 ? CryptoUtil.pemToDer(StringUtil.uint8ArrayToString(remote.data)) : remote.data;
-        if (await certPin(der) !== pin || (knownCert && base64(der) !== knownCert)) throw new Error('目标电脑身份不符。');
+        const encodedCert = CryptoUtil.base64Encode(der);
+        if (await certPin(der) !== pin || (knownCert && encodedCert !== knownCert)) throw new Error('目标电脑身份不符。');
         const challenge = JSON.parse(await queue.message(Date.now() + 8000)) as Challenge;
         if (!challenge.nonce || !isPin(challenge.nonce)) throw new Error('主机暂未开放设备授权。');
         const proof = await signProof(pin, challenge.nonce, streamPin);
         proof.requestApproval = requestApproval; proof.directAddress = !secret;
         if (password) proof.password = password;
-        if (secret) proof.invitation = base64(CryptoUtil.hexToBytes(secret));
+        if (secret) proof.invitation = CryptoUtil.base64Encode(CryptoUtil.hexToBytes(secret));
         const payload = StringUtil.stringToUint8Array(JSON.stringify(proof));
         const frame = new Uint8Array(4 + payload.length);
         if (payload.length > 4096) throw new Error('连接信息过长。');
@@ -256,7 +264,7 @@ export class DeviceAccess {
         if (reply.status === 'Authorized' && reply.launchPermit && isPin(reply.launchPermit)) {
           await PreferencesUtil.put(pinKey, pin);
           DeviceAccess.invites.delete(uuid.toLowerCase());
-          return new Grant(reply.launchPermit, base64(der), reply.method || '');
+          return new Grant(reply.launchPermit, encodedCert, reply.method || '');
         }
       } finally {
         if (tls) await tls.close().catch(() => {}); else await tcp.close().catch(() => {});

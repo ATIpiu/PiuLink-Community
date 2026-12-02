@@ -7,6 +7,7 @@ const VSYNC_SLACK_MS: i32 = 3;
 pub struct PacerQueue {
     frames: VecDeque<*mut c_void>,
     history: VecDeque<usize>,
+    history_depth_counts: [usize; MAX_QUEUED_FRAMES + 1],
 }
 
 impl PacerQueue {
@@ -14,16 +15,23 @@ impl PacerQueue {
         Self {
             frames: VecDeque::with_capacity(MAX_QUEUED_FRAMES),
             history: VecDeque::new(),
+            history_depth_counts: [0; MAX_QUEUED_FRAMES + 1],
         }
     }
 
     fn advance_history(&mut self, fps: i32, low_watermark: usize) -> bool {
-        let favorable = self.history.iter().any(|&depth| depth <= low_watermark);
+        // Use the previous samples before trimming or recording the new depth.
+        let favorable = self.history_depth_counts[..=low_watermark]
+            .iter()
+            .any(|&count| count != 0);
         let window = (fps / 2).max(1) as usize;
         while self.history.len() >= window {
-            self.history.pop_front();
+            let depth = self.history.pop_front().unwrap();
+            self.history_depth_counts[depth] -= 1;
         }
-        self.history.push_back(self.frames.len());
+        let depth = self.frames.len();
+        self.history.push_back(depth);
+        self.history_depth_counts[depth] += 1;
         favorable
     }
 }
@@ -108,5 +116,29 @@ mod tests {
         assert!(!queue.advance_history(1, 0));
         assert!(queue.advance_history(1, 0));
         assert_eq!(queue.history.len(), 1);
+    }
+
+    #[test]
+    fn history_count_matches_scan_through_pressure_and_refresh_changes() {
+        let mut queue = PacerQueue::new();
+        let mut reference = VecDeque::<usize>::new();
+        for (fps, depths, cycles) in [
+            (240, &[0, 1, 4, 3, 2, 4][..], 32),
+            (144, &[4, 4, 3, 2][..], 48),
+            (1, &[0, 4, 1, 4][..], 1),
+            (60, &[2, 4, 0, 3][..], 16),
+        ] {
+            for depth in depths.iter().copied().cycle().take(depths.len() * cycles) {
+                for low_watermark in 0..=1 {
+                    let expected = reference.iter().any(|&sample| sample <= low_watermark);
+                    while reference.len() >= (fps / 2).max(1) as usize {
+                        reference.pop_front();
+                    }
+                    reference.push_back(depth);
+                    queue.frames.resize(depth, ptr::null_mut());
+                    assert_eq!(queue.advance_history(fps, low_watermark), expected);
+                }
+            }
+        }
     }
 }

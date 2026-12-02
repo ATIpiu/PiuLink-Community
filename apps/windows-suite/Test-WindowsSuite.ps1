@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory)][string]$Bundle,
     [Parameter(Mandatory)][string]$HostMsi,
     [Parameter(Mandatory)][string]$ClientMsi,
-    [Parameter(Mandatory)][string]$WorkDirectory
+    [Parameter(Mandatory)][string]$WorkDirectory,
+    [switch]$WithMicrophone,
+    [switch]$WithVirtualDisplay
 )
 $ErrorActionPreference = 'Stop'
 $Bundle = (Resolve-Path -LiteralPath $Bundle).Path
@@ -106,7 +108,7 @@ foreach ($pkg in $chain) {
     $item = $attached | Where-Object Id -eq $role
     $msi = Join-Path (Join-Path $payload $item.Container) $item.FilePath
     if ($role -eq 'Host') {
-        & "$PSScriptRoot/../stream-engine/Test-IntegratedInstaller.ps1" -InstallerPath $msi -PublicPreview -RequireCli
+        & "$PSScriptRoot/../stream-engine/Test-IntegratedInstaller.ps1" -InstallerPath $msi -PublicPreview -WithPreviewMicrophone:$WithMicrophone -WithVirtualDisplay:$WithVirtualDisplay -RequireCli
     }
     $compact = $pkg.CacheId -like 'PiuLink.*'
     $originalDb = [WixToolset.Dtf.WindowsInstaller.Database]::new($inputs[$role], [WixToolset.Dtf.WindowsInstaller.DatabaseOpenMode]::ReadOnly)

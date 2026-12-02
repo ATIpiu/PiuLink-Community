@@ -27,7 +27,7 @@ function Get-OwnedProcesses {
 }
 function Get-Startup {
     $cmd = (Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue).'PiuLink Host'
-    return $cmd -in @("""$hostRoot\PiuLink.Host.exe""","""$hostRoot\PiuLink.Host.exe"" --silent")
+    return $cmd -in @("""$hostRoot\PiuLink.Host.exe""","""$hostRoot\PiuLink.Host.exe"" --silent","""$hostRoot\PiuLink.Host.exe"" --sign-in")
 }
 function Get-Suite {
     Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object {

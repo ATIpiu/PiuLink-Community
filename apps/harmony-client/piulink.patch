@@ -182,7 +182,23 @@ diff --git a/entry/src/main/ets/service/streaming/NvHttp.ets b/entry/src/main/et
 index b10312a..43d8123 100644
 --- a/entry/src/main/ets/service/streaming/NvHttp.ets
 +++ b/entry/src/main/ets/service/streaming/NvHttp.ets
-@@ -605,7 +605,7 @@ export class NvHttp {
+@@ -11,6 +11,7 @@
+ import { common } from '@kit.AbilityKit';
+ import { fileIo } from '@kit.CoreFileKit';
+ import { http } from '@kit.NetworkKit';
++import nativeLib from 'libmoonlight_nativelib.so';
+ import { deviceInfo } from '@kit.BasicServicesKit';
+ import { BinaryHttpSession, HttpClient, HttpResponse } from '../../utils/HttpClient';
+ import { XmlUtil } from '../../utils/XmlUtil';
+@@ -23,3 +24,7 @@
++interface NativeLaunchParameters {
++  getLaunchUrlQueryParameters(): string | null;
++}
++
+ // HarmonyOS BrightnessInfo exposes peak/headroom but not the panel black level.
+ // Match Sunshine's unknown-display fallback instead of inventing a raised black floor.
+ export const DEFAULT_HDR_MIN_BRIGHTNESS_NITS: number = 0.001;
+@@ -605,7 +610,7 @@ export class NvHttp {
      const transferTimeout = options?.transferTimeout ?? NvHttp.READ_TIMEOUT;
      const connectTimeout = options?.connectTimeout ?? NvHttp.CONNECTION_TIMEOUT;
      const useClientCert = options?.useClientCert ?? false;
@@ -191,7 +207,7 @@ index b10312a..43d8123 100644
  
      if (useClientCert && this.certFilePath && this.keyFilePath) {
        return HttpClient.getWithClientCert(url, this.certFilePath, this.keyFilePath, {
-@@ -1147,7 +1147,7 @@ export class NvHttp {
+@@ -1147,7 +1152,7 @@ export class NvHttp {
      const query = this.buildLaunchQuery(config.appId, config, 'resume');
      const url = this.buildUrl(await this.getHttpsBaseUrl(), 'resume', query);
  
@@ -200,7 +216,7 @@ index b10312a..43d8123 100644
  
      // 使用客户端证书
      const response = await this.doRequest(url, { transferTimeout: 60000, useClientCert: true });
-@@ -1390,7 +1390,7 @@ export class NvHttp {
+@@ -1390,7 +1395,7 @@ export class NvHttp {
        `appid=${appId}&AssetType=2&AssetIdx=0`);
  
      try {
@@ -209,13 +225,15 @@ index b10312a..43d8123 100644
        let data: ArrayBuffer;
  
        if (this.hasCertificateFiles()) {
-@@ -1552,7 +1552,7 @@ export class NvHttp {
+@@ -1552,7 +1557,8 @@ export class NvHttp {
        params.push(`customScreenMode=${config.screenCombinationMode}`);
      }
  
 -    Logger.info('NvHttp', `NvHttp: buildLaunchQuery: ${params.join('&')}`);
 +    Logger.info('NvHttp', `NvHttp: buildLaunchQuery: appId=${appId}`);
-     return params.join('&');
+-    return params.join('&');
++    const nativeParams = (nativeLib as NativeLaunchParameters).getLaunchUrlQueryParameters();
++    return params.join('&') + (nativeParams ?? '');
    }
  
 diff --git a/entry/src/main/ets/utils/HttpClient.ets b/entry/src/main/ets/utils/HttpClient.ets

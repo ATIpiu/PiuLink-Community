@@ -85,7 +85,7 @@ An independent Host must own the process and authenticated host protocol, the pa
 
 ## Remaining ownership
 
-- The dedicated Windows migration branch has a standalone Rust Host that starts without the Sunshine process or service. The compatibility audit and real Windows and Android acceptance still track the remaining original Host behavior.
+- `main` includes the standalone Rust Host and its Windows service. The compatibility audit and real Windows and Android acceptance still track the remaining original Host behavior.
 - Linux suite Host uses Rust video FEC assembly. Its Sunshine capture, encoder, packetization, session and socket paths still need migration. The older standalone distribution can still use the upstream AppImage.
 - Desktop, Apple and Harmony receivers still use C for portions of frame lifecycle, queue ownership, timing, transport and disconnect/recovery. Android already has additional Rust modules for those paths. They must be compared against each client's pinned behavior before reuse.
 - Android still has JNI/native session and MediaCodec integration. Rust ownership of lifecycle, retries and packet delivery must be checked against the signed app's build, including reconnect tests.

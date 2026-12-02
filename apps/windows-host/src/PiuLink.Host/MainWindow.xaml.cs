@@ -732,7 +732,7 @@ public partial class MainWindow : Window
         refreshItem.Click += (_, _) => Dispatcher.Invoke(async () => await RefreshAsync());
         recoverItem.Click += (_, _) => Dispatcher.Invoke(() => RecoverWindows_Click(this, new RoutedEventArgs()));
         logsItem.Click += (_, _) => Dispatcher.Invoke(() => ViewLogs_Click(this, new RoutedEventArgs()));
-        autoStartItem.Click += (_, _) => Dispatcher.Invoke(() => UpdateStartupPreference(autoStartItem, silentItem));
+        autoStartItem.Click += (_, _) => Dispatcher.Invoke(() => UpdateStartupPreference(autoStartItem));
         silentItem.Click += (_, _) => Dispatcher.Invoke(() => UpdateSilentStartupPreference(autoStartItem, silentItem));
         exitItem.Click += (_, _) => Dispatcher.Invoke(RequestExit);
         menu.Items.Add(openItem);
@@ -879,9 +879,9 @@ public partial class MainWindow : Window
         };
     }
 
-    private static void UpdateStartupPreference(Forms.ToolStripMenuItem autoStart, Forms.ToolStripMenuItem silent)
+    private static void UpdateStartupPreference(Forms.ToolStripMenuItem autoStart)
     {
-        try { StartupService.SetEnabled(autoStart.Checked, silent.Checked); }
+        try { StartupService.SetEnabled(autoStart.Checked); }
         catch
         {
             autoStart.Checked = StartupService.IsEnabled;
@@ -892,7 +892,7 @@ public partial class MainWindow : Window
     private static void UpdateSilentStartupPreference(Forms.ToolStripMenuItem autoStart, Forms.ToolStripMenuItem silent)
     {
         HostPreferences.StartSilently = silent.Checked;
-        if (autoStart.Checked) UpdateStartupPreference(autoStart, silent);
+        if (autoStart.Checked) UpdateStartupPreference(autoStart);
     }
 
     private void UpdateTrayStatus(HostSnapshot snapshot)

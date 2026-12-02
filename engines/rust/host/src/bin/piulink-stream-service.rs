@@ -1,11 +1,12 @@
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io,
     mem::size_of,
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
+    path::Path,
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -75,6 +76,51 @@ impl Drop for Environment {
         }
     }
 }
+
+fn launch_in_session(
+    token: &OwnedHandle,
+    executable: &Path,
+    arguments: &str,
+    flags: u32,
+) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let app = wide(executable.as_os_str());
+    let cwd = wide(executable.parent().unwrap().as_os_str());
+    let mut command = OsString::from("\"");
+    command.push(executable.as_os_str());
+    command.push("\" ");
+    command.push(arguments);
+    let mut args = wide(&command);
+    let mut desktop = wide(OsStr::new("winsta0\\default"));
+    unsafe {
+        let mut env = null_mut();
+        checked(CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0))?;
+        let environment = Environment(env);
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: desktop.as_mut_ptr(),
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        checked(CreateProcessAsUserW(
+            token.as_raw_handle(),
+            app.as_ptr(),
+            args.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            flags | CREATE_UNICODE_ENVIRONMENT,
+            environment.0,
+            cwd.as_ptr(),
+            &startup,
+            &mut info,
+        ))?;
+        Ok((
+            OwnedHandle::from_raw_handle(info.hProcess),
+            OwnedHandle::from_raw_handle(info.hThread),
+        ))
+    }
+}
+
 const GRACEFUL_STOP_MS: u32 = 20_000;
 
 fn await_graceful_exit(signal: impl FnOnce() -> bool, wait: impl FnOnce(u32) -> bool) -> bool {
@@ -96,14 +142,7 @@ struct Child {
 impl Child {
     fn start(token: &OwnedHandle, arguments: &str) -> io::Result<Self> {
         let executable = std::env::current_exe()?.with_file_name("piulink-stream-host.exe");
-        let app = wide(executable.as_os_str());
-        let cwd = wide(executable.parent().unwrap().as_os_str());
-        let mut args = wide(OsStr::new(&format!("piulink-stream-host.exe {arguments}")));
-        let mut desktop = wide(OsStr::new("winsta0\\default"));
         unsafe {
-            let mut env = null_mut();
-            checked(CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0))?;
-            let environment = Environment(env);
             let raw_job = CreateJobObjectW(null(), null());
             if raw_job.is_null() {
                 return Err(io::Error::last_os_error());
@@ -117,29 +156,14 @@ impl Child {
                 (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 size_of_val(&limits) as u32,
             ))?;
-            let startup = STARTUPINFOW {
-                cb: size_of::<STARTUPINFOW>() as u32,
-                lpDesktop: desktop.as_mut_ptr(),
-                ..Default::default()
-            };
-            let mut info = PROCESS_INFORMATION::default();
-            checked(CreateProcessAsUserW(
-                token.as_raw_handle(),
-                app.as_ptr(),
-                args.as_mut_ptr(),
-                null(),
-                null(),
-                0,
-                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                environment.0,
-                cwd.as_ptr(),
-                &startup,
-                &mut info,
-            ))?;
-            let process = OwnedHandle::from_raw_handle(info.hProcess);
-            let thread = OwnedHandle::from_raw_handle(info.hThread);
-            if let Err(e) = checked(AssignProcessToJobObject(raw_job, info.hProcess)) {
-                TerminateProcess(info.hProcess, 1);
+            let (process, thread) = launch_in_session(
+                token,
+                &executable,
+                arguments,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            )?;
+            if let Err(e) = checked(AssignProcessToJobObject(raw_job, process.as_raw_handle())) {
+                TerminateProcess(process.as_raw_handle(), 1);
                 return Err(e);
             }
             if ResumeThread(thread.as_raw_handle()) == u32::MAX {
@@ -204,6 +228,18 @@ impl Worker {
         let child = self.child.as_ref().unwrap();
         unsafe { WaitForSingleObject(child.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
     }
+
+    fn launch_tray(&self) -> io::Result<()> {
+        let service = std::env::current_exe()?;
+        let install_root = service
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(io::ErrorKind::NotFound)?;
+        // The UI runs with the signed-in user's token and owns its own lifetime.
+        let executable = install_root.join("PiuLink.Host.exe");
+        launch_in_session(&self.token, &executable, "--sign-in", 0)?;
+        Ok(())
+    }
 }
 
 impl Drop for Worker {
@@ -263,6 +299,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         0,
     );
     let mut worker: Option<Worker> = None;
+    let mut tray_session = None;
     let mut retry = std::time::Instant::now();
     let allow_single_active_wts = ALLOW_SINGLE_ACTIVE_WTS.load(Ordering::Acquire);
     while !STOP.load(Ordering::Acquire) {
@@ -279,6 +316,11 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         {
             worker = Worker::start(session).ok();
             retry = std::time::Instant::now() + Duration::from_secs(5);
+        }
+        if let Some(worker) = worker.as_ref().filter(|w| Some(w.session) != tray_session) {
+            // Worker recovery must never reopen a tray the user has closed.
+            tray_session = Some(worker.session);
+            let _ = worker.launch_tray();
         }
         thread::sleep(Duration::from_millis(250));
     }

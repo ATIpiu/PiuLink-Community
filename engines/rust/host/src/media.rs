@@ -992,6 +992,18 @@ impl Refresh {
         self.pending.take();
     }
 }
+fn copy_video_payload(destination: &mut [u8], offset: usize, header: &[u8; 8], au: &[u8]) {
+    // The short header and the access unit form one logical byte stream.
+    let header_tail = header.get(offset..).unwrap_or_default();
+    let header_len = header_tail.len().min(destination.len());
+    let (prefix, payload) = destination.split_at_mut(header_len);
+    prefix.copy_from_slice(&header_tail[..header_len]);
+
+    let start = (offset + header_len).saturating_sub(header.len());
+    let end = (start + payload.len()).min(au.len());
+    payload[..end - start].copy_from_slice(&au[start..end]);
+}
+
 impl Sender {
     fn send(
         &mut self,
@@ -1020,12 +1032,10 @@ impl Sender {
             ),
             "invalid header"
         );
-        let mut data = Vec::with_capacity(8 + au.len());
-        data.extend_from_slice(&header);
-        data.extend_from_slice(au);
-        let packets = data.len().div_ceil(capacity);
+        let frame_len = header.len() + au.len();
+        let packets = frame_len.div_ceil(capacity);
         let layout = crate::video_fec::FrameLayout::new(
-            data.len() + 32 * packets,
+            frame_len + 32 * packets,
             capacity + 32,
             m.fec_percentage,
         )
@@ -1038,12 +1048,15 @@ impl Sender {
         let elapsed = presented.duration_since(self.epoch).as_nanos();
         let pts = ((elapsed * 90_000 + 500_000_000) / 1_000_000_000) as u32;
         let start = Instant::now().max(self.next_frame_start);
-        let total_shards = data
-            .chunks(layout.source_per_block * capacity)
-            .map(|block| {
-                let count = block.len().div_ceil(capacity) as u32;
-                count + layout.repair(count, m.min_fec).0
-            })
+        let block_capacity = layout.source_per_block * capacity;
+        let block_starts = (0..frame_len).step_by(block_capacity);
+        let source_count = |offset: usize| {
+            (frame_len - offset).min(block_capacity).div_ceil(capacity) as u32
+        };
+        let total_shards = block_starts
+            .clone()
+            .map(source_count)
+            .map(|count| count + layout.repair(count, m.min_fec).0)
             .sum();
         // The legacy pacing limits the sender to a fast LAN. Subdivide each
         // batch so a slower negotiated link doesn't receive a 64 KiB burst.
@@ -1059,12 +1072,11 @@ impl Sender {
             crate::video_sender::pl_pacing_init(&mut pacing, capacity + 32),
             "invalid video shard size"
         );
-        for (b, part) in data.chunks(layout.source_per_block * capacity).enumerate() {
-            let count = part.len().div_ceil(capacity) as u32;
+        for (b, offset) in block_starts.enumerate() {
+            let count = source_count(offset);
             let (parity, percent) = layout.repair(count, m.min_fec);
             let mut shards = vec![vec![0u8; 64 + capacity]; (count + parity) as usize];
-            for (i, chunk) in part.chunks(capacity).enumerate() {
-                let packet = &mut shards[i];
+            for (i, packet) in shards[..count as usize].iter_mut().enumerate() {
                 pl_video_source(
                     (&mut packet[32..64]).try_into()?,
                     self.seq,
@@ -1074,7 +1086,7 @@ impl Sender {
                     b as u8,
                     (blocks - 1) as u8,
                 );
-                packet[64..64 + chunk.len()].copy_from_slice(chunk);
+                copy_video_payload(&mut packet[64..], offset + i * capacity, &header, au);
             }
             if parity != 0 {
                 let buffers: Vec<_> = shards.iter_mut().map(|p| p[32..].as_mut_ptr()).collect();
@@ -1517,6 +1529,24 @@ pub(crate) const TEST_STEREO_SDP: &str = "a=x-nv-audio.surround.channelMask:3\r\
 #[cfg(test)]
 mod tests {
     use super::{TEST_STEREO_SDP as SDP, *};
+
+    #[test]
+    fn video_payload_matches_contiguous_frame_at_shard_boundaries() {
+        let header = [1, 2, 3, 4, 5, 6, 7, 8];
+        let access_unit = [9, 10, 11, 12, 13, 14, 15, 16, 17];
+        for au_len in 0..=access_unit.len() {
+            let au = &access_unit[..au_len];
+            let frame = [&header[..], au].concat();
+            for capacity in 1..=frame.len() + 1 {
+                for (index, expected) in frame.chunks(capacity).enumerate() {
+                    let mut shard = vec![0; capacity];
+                    copy_video_payload(&mut shard, index * capacity, &header, au);
+                    assert_eq!(&shard[..expected.len()], expected);
+                    assert!(shard[expected.len()..].iter().all(|&byte| byte == 0));
+                }
+            }
+        }
+    }
 
     #[test]
     fn announce_failure_statuses_are_typed_and_keep_unsupported_at_461() {

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$InstallerPath, [switch]$LayoutOnly, [switch]$UseThisComputersMicrophone, [switch]$PublicPreview, [switch]$WithPreviewMicrophone, [switch]$RequireCli, [switch]$RequireEngineRuntime, [switch]$RequireVendorCodecs)
+param([Parameter(Mandatory)][string]$InstallerPath, [switch]$LayoutOnly, [switch]$UseThisComputersMicrophone, [switch]$PublicPreview, [switch]$WithPreviewMicrophone, [switch]$WithVirtualDisplay, [switch]$RequireCli, [switch]$RequireEngineRuntime, [switch]$RequireVendorCodecs)
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path -LiteralPath $InstallerPath).Path
 $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -8,8 +8,8 @@ $query = $database.OpenView("SELECT `Value` FROM `Property` WHERE `Property`='Pr
 $query.Execute()
 $packageVersion = [version]$query.Fetch().StringData(1)
 if ($WithPreviewMicrophone -and (!$PublicPreview -or $UseThisComputersMicrophone)) { throw 'Unexpected microphone validation mode.' }
-$driverFree = $UseThisComputersMicrophone -or ($PublicPreview -and !$WithPreviewMicrophone)
-$nativeMicrophone = $packageVersion -ge [version]'0.2.101' -and !$driverFree
+$microphoneFree = $UseThisComputersMicrophone -or ($PublicPreview -and !$WithPreviewMicrophone)
+$nativeMicrophone = $packageVersion -ge [version]'0.2.101' -and !$microphoneFree
 $query.Close()
 $view = $database.OpenView("SELECT `Name` FROM `_Tables` WHERE `Name`='RemoveRegistry'")
 $view.Execute()
@@ -40,7 +40,7 @@ $requiredFiles = @('PiuLink.Engine.exe', 'PiuLink.Engine.Service.exe', 'dxgi-inf
 $rust = 'piulink-stream-service.exe' -in $files
 if ($RequireVendorCodecs -and !$rust) { throw 'Expected a native Rust Host for vendor codec verification.' }
 if ($PublicPreview) { $requiredFiles += 'piulink-device-access.required' }
-if ($RequireEngineRuntime -or $PublicPreview) {
+if ($RequireEngineRuntime -or $PublicPreview -or $WithVirtualDisplay) {
     $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
     $view.Execute()
     $locations = @{}
@@ -69,11 +69,19 @@ if ($rust -and $PublicPreview -and $packageVersion -ge [version]'0.2.228') {
     }
 }
 if ($RequireCli) { $requiredFiles += @('piulink-host.exe', 'piulink-host.dll', 'piulink-host.deps.json', 'piulink-host.runtimeconfig.json') }
-if ($driverFree -and ($LayoutOnly -or ($files -match '\.(sys|cat|inf)$'))) {
-    throw 'A driver-free installer must not contain drivers or use the layout-only mode.'
+$displayFiles = @('MttVDD.inf','MttVDD.dll','MttVDD.cat','vdd_settings.xml','Virtual-Display-Driver-MIT.txt')
+if (!$WithVirtualDisplay -and ($files | Where-Object { $_ -in $displayFiles })) {
+    throw 'Unexpected virtual display driver payload.'
+}
+if ($microphoneFree -and ($files -match '\.(sys|cat|inf)$' | Where-Object { !$WithVirtualDisplay -or $_ -notin $displayFiles })) {
+    throw 'Unexpected driver package in an installer configured without a microphone.'
+}
+if ($LayoutOnly -and !$nativeMicrophone -and !$WithVirtualDisplay) {
+    throw 'Driver layout verification requires a microphone or virtual display payload.'
 }
 if ($nativeMicrophone) { $requiredFiles += @('PiuLinkMic.sys','PiuLinkMic.inf','PiuLinkMic.cat') }
-if ($RequireVendorCodecs) {
+if ($WithVirtualDisplay) { $requiredFiles += $displayFiles }
+if ($RequireVendorCodecs -or $WithVirtualDisplay) {
     $directories = @{}
     $view = $database.OpenView('SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`')
     $view.Execute()
@@ -84,6 +92,20 @@ if ($RequireVendorCodecs) {
         }
     }
     $view.Close()
+}
+if ($WithVirtualDisplay) {
+    if (!$locations['MttVDD.inf']) { throw 'Expected MttVDD.inf in the virtual display payload.' }
+    $displayDirectory = $locations['MttVDD.inf'][-1]
+    $displayFolder = $directories[$displayDirectory]
+    $driversFolder = $directories[$displayFolder.Parent]
+    if ($displayFolder.Name -ne 'display' -or $driversFolder.Name -ne 'drivers' -or $driversFolder.Parent -ne 'INSTALLFOLDER') {
+        throw 'Expected the virtual display package under INSTALLFOLDER/drivers/display.'
+    }
+    foreach ($name in $displayFiles) {
+        if ($displayDirectory -notin @($locations[$name])) { throw "Missing virtual display file beside MttVDD.inf: $name" }
+    }
+}
+if ($RequireVendorCodecs) {
     $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
     $view.Execute()
     $vendorFiles = while ($row = $view.Fetch()) {
@@ -165,9 +187,22 @@ if ($UseThisComputersMicrophone) {
 $view = $database.OpenView('SELECT `Action`, `Type`, `Target` FROM `CustomAction`')
 $view.Execute()
 $actions = @()
+$displayActions = @{
+    InstallBundledVirtualDisplay = @{Type = 0xC22; Command = '--msi-install-display [ProductCode]'}
+    RollbackBundledVirtualDisplay = @{Type = 0xD22; Command = '--msi-rollback-display [ProductCode]'}
+    CommitBundledVirtualDisplay = @{Type = 0xE62; Command = '--msi-commit-display [ProductCode]'}
+    RemoveOwnedVirtualDisplay = @{Type = 0xE62; Command = '/remove-device "ROOT\DISPLAY\PIULINK"'}
+}
 while ($record = $view.Fetch()) {
     $action = $record.StringData(1)
     $actions += $action
+    if ($displayActions.ContainsKey($action)) {
+        $expected = $displayActions[$action]
+        if (!$WithVirtualDisplay -or $record.IntegerData(2) -ne $expected.Type -or
+            !$record.StringData(3).EndsWith($expected.Command, [StringComparison]::Ordinal)) {
+            throw "Unexpected virtual display custom action: $action"
+        }
+    }
     if ($packageVersion -ge [version]'0.2.102') {
         if ($action -eq 'RegisterPiuLinkShareTarget' -and ($record.IntegerData(2) -band 64)) {
             throw 'Share registration failures must be reported to Windows Installer.'
@@ -178,7 +213,7 @@ while ($record = $view.Fetch()) {
 }
 $view.Close()
 $micActions = @('InstallBundledMicrophone','RollbackBundledMicrophone','CommitBundledMicrophone','RemoveOwnedMicrophoneDevice')
-if ($driverFree -and ($actions | Where-Object { $_ -in $micActions })) { throw 'This installer must leave microphone devices alone.' }
+if ($microphoneFree -and ($actions | Where-Object { $_ -in $micActions })) { throw 'This installer must leave microphone devices alone.' }
 if ($PublicPreview) {
     $view = $database.OpenView("SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action`='RegisterPiuLinkShareTarget'")
     $view.Execute()
@@ -192,17 +227,37 @@ if ($nativeMicrophone) { $requiredActions += @('InstallBundledMicrophone','Rollb
 foreach ($requiredAction in $requiredActions) {
     if ($requiredAction -notin $actions) { throw "Share target custom action is missing: $requiredAction" }
 }
-if ($nativeMicrophone) {
-    $view = $database.OpenView('SELECT `Action`, `Sequence` FROM `InstallExecuteSequence`')
+if ($nativeMicrophone -or $WithVirtualDisplay) {
+    $view = $database.OpenView('SELECT `Action`, `Sequence`, `Condition` FROM `InstallExecuteSequence`')
     $view.Execute()
     $order = @{}
-    while ($record = $view.Fetch()) { $order[$record.StringData(1)] = $record.IntegerData(2) }
+    $conditions = @{}
+    while ($record = $view.Fetch()) {
+        $order[$record.StringData(1)] = $record.IntegerData(2)
+        $conditions[$record.StringData(1)] = $record.StringData(3)
+    }
     $view.Close()
+    $sequence = @('InstallFiles')
+    if ($nativeMicrophone) { $sequence += 'RollbackBundledMicrophone','InstallBundledMicrophone','CommitBundledMicrophone' }
+    if ($WithVirtualDisplay) {
+        $sequence += 'RollbackBundledVirtualDisplay','InstallBundledVirtualDisplay','CommitBundledVirtualDisplay','RemoveOwnedVirtualDisplay'
+        if ($conditions['RemoveOwnedVirtualDisplay'] -ne 'Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PIULINK_DISPLAY_DEVICE_NAME="PiuLink Virtual Display"') {
+            throw 'The virtual display removal must target the PiuLink-owned device only on complete uninstall.'
+        }
+        if ($conditions['InstallBundledVirtualDisplay'] -ne 'NOT (REMOVE~="ALL")' -or
+            !$order.ContainsKey('StartServices') -or $order['InstallBundledVirtualDisplay'] -ge $order['StartServices']) {
+            throw 'Virtual display provisioning must complete before starting the installed Host service.'
+        }
+        foreach ($action in $displayActions.Keys) {
+            if ($action -notin $actions) { throw "Missing virtual display custom action: $action" }
+        }
+    }
+    $sequence += 'InstallFinalize'
     $previous = 0
-    foreach ($action in 'InstallFiles','RollbackBundledMicrophone','InstallBundledMicrophone','CommitBundledMicrophone','InstallFinalize') {
-        if ($order[$action] -le $previous) { throw "Unexpected MSI microphone action order: $action" }
+    foreach ($action in $sequence) {
+        if ($order[$action] -le $previous) { throw "Unexpected MSI driver action order: $action" }
         $previous = $order[$action]
     }
-    Write-Output 'PASS bundled PiuLink microphone, install and rollback sequence.'
+    Write-Output 'PASS bundled driver install and rollback sequence.'
 }
 Write-Output 'PASS embedded engine, share target, service registration, migration guard, persistent identity, no nested installer or runtime config'

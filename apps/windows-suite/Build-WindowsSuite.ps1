@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory)][string]$HostMsi,
     [Parameter(Mandatory)][string]$ClientMsi,
     [version]$SuiteVersion,
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [switch]$WithMicrophone,
+    [switch]$WithVirtualDisplay
 )
 $ErrorActionPreference = 'Stop'
 $HostMsi = (Resolve-Path -LiteralPath $HostMsi).Path
@@ -24,7 +26,7 @@ function Read-Product($file, $expectedName) {
 $hostVersion = Read-Product $HostMsi 'PiuLink Host'
 $version = if ($SuiteVersion) { $SuiteVersion } else { $hostVersion }
 $null = Read-Product $ClientMsi 'PiuLink Client'
-& "$PSScriptRoot/../stream-engine/Test-IntegratedInstaller.ps1" -InstallerPath $HostMsi -PublicPreview -RequireCli -RequireEngineRuntime:($hostVersion -ge [version]'0.2.182') -RequireVendorCodecs:($version -ge [version]'0.2.226' -or $hostVersion -ge [version]'0.2.226')
+& "$PSScriptRoot/../stream-engine/Test-IntegratedInstaller.ps1" -InstallerPath $HostMsi -PublicPreview -WithPreviewMicrophone:$WithMicrophone -WithVirtualDisplay:$WithVirtualDisplay -RequireCli -RequireEngineRuntime:($hostVersion -ge [version]'0.2.182') -RequireVendorCodecs:($version -ge [version]'0.2.226' -or $hostVersion -ge [version]'0.2.226')
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $PSScriptRoot "../../artifacts/PiuLink-Windows-$version" }
 $out = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $project = Join-Path $PSScriptRoot 'PiuLink.Windows.wixproj'

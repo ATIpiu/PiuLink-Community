@@ -3,7 +3,13 @@ on:
   workflow_dispatch:
   push:
     branches: [main, codex/harmony-native, codex/harmony-emulator-qa]
-    paths: ['apps/harmony-client/**', 'packages/client-core/key-mapping/**', '.github/workflows/harmony-native.yml']
+    paths:
+      - 'apps/harmony-client/**'
+      - 'engines/rust/integration/portable/**'
+      - 'engines/rust/integration/wire/**'
+      - 'packages/client-core/key-mapping/**'
+      - 'packages/client-security/**'
+      - '.github/workflows/harmony-native.yml'
 permissions:
   contents: read
 env:

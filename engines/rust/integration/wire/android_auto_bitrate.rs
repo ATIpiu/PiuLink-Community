@@ -457,7 +457,8 @@ pub extern "C" fn pl_android_auto_bitrate_startup(
         _ => {}
     }
     if local && downstream_estimate_kbps > 0 {
-        target = target.min(downstream_estimate_kbps.wrapping_mul(70) / 100);
+        let network_budget = i64::from(downstream_estimate_kbps) * 70 / 100;
+        target = i64::from(target).min(network_budget) as i32;
     }
     if metered && save_data_on_metered {
         target = target.min(10_000);
@@ -595,20 +596,27 @@ mod tests {
     }
 
     #[test]
-    fn keeps_java_integer_wrap_and_dimension_clamping_edges() {
-        assert_eq!(
-            budgets(
-                ROUTE_LOCAL,
-                1920,
-                1080,
-                60,
-                i32::MAX,
-                false,
-                TUNING_BALANCED,
-                false
-            ),
-            (3_000, 3_000)
-        );
+    fn high_downstream_estimate_keeps_the_lan_video_budget() {
+        for estimate in [i32::MAX / 70, i32::MAX / 70 + 1, i32::MAX] {
+            assert_eq!(
+                budgets(
+                    ROUTE_LOCAL,
+                    3840,
+                    2160,
+                    60,
+                    estimate,
+                    false,
+                    TUNING_BALANCED,
+                    false
+                ),
+                (60_000, 60_000),
+                "downstream estimate: {estimate} kbps"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_dimension_clamping_and_tuning_fallback() {
         assert_eq!(
             budgets(ROUTE_LOCAL, 0, -1, 0, 0, false, TUNING_BALANCED, false),
             (20_000, 20_000)

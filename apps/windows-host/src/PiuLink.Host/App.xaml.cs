@@ -23,12 +23,35 @@ public partial class App : System.Windows.Application
             return;
         }
         Guid product = default;
+        if (e.Args.Length == 2 && Guid.TryParse(e.Args[1], out product) &&
+            e.Args[0] is "--msi-install-display" or "--msi-rollback-display" or "--msi-commit-display")
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            try
+            {
+                switch (e.Args[0])
+                {
+                    case "--msi-install-display": VirtualDisplaySetup.Install(product); break;
+                    case "--msi-rollback-display": VirtualDisplaySetup.Rollback(product); break;
+                    case "--msi-commit-display": VirtualDisplaySetup.Finish(product); break;
+                }
+                Shutdown(0);
+            }
+            catch (Exception error)
+            {
+                using var log = new LocalLog();
+                await log.WriteAsync("Virtual display installation failed: " + error.Message);
+                Shutdown(1);
+            }
+            return;
+        }
         if ((e.Args.Length == 1 && e.Args[0] == "--install-virtual-microphone") ||
             (e.Args.Length == 2 && Guid.TryParse(e.Args[1], out product) &&
                 e.Args[0] is "--msi-install-microphone" or "--msi-rollback-microphone" or "--msi-commit-microphone")) {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             try {
                 var action = e.Args[0];
+                if (e.Args.Length == 2) VirtualDisplaySetup.SetupSetNonInteractiveMode(true);
                 if (action == "--msi-commit-microphone") VirtualMicrophoneDevice.FinishSetup(product);
                 else if (action == "--msi-rollback-microphone") VirtualMicrophoneDevice.RollbackSetup(product);
                 else {
@@ -57,6 +80,15 @@ public partial class App : System.Windows.Application
             await DisplayRecoveryJournal.RunGuardianAsync();
             Shutdown(); return;
         }
+        var signIn = e.Args.Contains("--sign-in", StringComparer.OrdinalIgnoreCase);
+        var silent = e.Args.Contains("--silent", StringComparer.OrdinalIgnoreCase);
+        if (signIn)
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            await StartupService.WaitForShellAsync();
+            if (!StartupService.IsEnabled) { Shutdown(); return; }
+            silent = HostPreferences.StartSilently;
+        }
         PiuLink.Diagnostics.DiagnosticUpload.Initialize(System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ATIPiu Labs", "PiuLink Host", "logs"), "windows-host");
         if (DisplayRecoveryJournal.Pending) DisplayRecoveryJournal.EnsureGuardian();
@@ -78,7 +110,8 @@ public partial class App : System.Windows.Application
             _instance = new SingleInstanceService();
             if (!_instance.IsPrimary)
             {
-                if (!e.Args.Contains("--silent") && !await _instance.ActivateExistingAsync(launchCommand, 0))
+                // A second sign-in trigger must not bring a window to the foreground.
+                if (!signIn && !silent && !await _instance.ActivateExistingAsync(launchCommand, 0))
                     System.Windows.MessageBox.Show("PiuLink 已在运行，但暂时无法唤回窗口。请从系统托盘打开；如果它运行在其他 Windows 会话，请切回该会话。", "PiuLink");
                 Shutdown();
                 return;
@@ -96,7 +129,8 @@ public partial class App : System.Windows.Application
         }
         catch (UnauthorizedAccessException)
         {
-            System.Windows.MessageBox.Show("PiuLink 已在其他权限或 Windows 用户会话中运行，请返回原会话打开。", "PiuLink");
+            if (!signIn && !silent)
+                System.Windows.MessageBox.Show("PiuLink 已在其他权限或 Windows 用户会话中运行，请返回原会话打开。", "PiuLink");
             Shutdown();
             return;
         }
@@ -122,7 +156,7 @@ public partial class App : System.Windows.Application
             window.ShowFromTray();
             var files = FileSendEntry.Drain();
             if (files.Length > 0) window.SendFilesToPhone(files);
-        } else if (!e.Args.Contains("--silent", StringComparer.OrdinalIgnoreCase)) {
+        } else if (!silent) {
             if (launchCommand == 4) window.ShowAccessCenter();
             else if (!window.OpenIntegrated(launchCommand == 5 ? "Service" : "Home")) window.ShowFromTray();
         }

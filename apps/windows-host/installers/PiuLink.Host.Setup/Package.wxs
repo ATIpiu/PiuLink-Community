@@ -24,11 +24,17 @@
                       Name="InstallLocation" Type="raw" Bitness="always64" />
     </Property>
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
+    <?if $(var.RustEngine) = 1 ?>
+    <Property Id="PIULINK_HOST_TRAY_STARTUP_DEFAULT" Secure="yes">
+      <RegistrySearch Id="ExistingTrayStartupDefault" Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host"
+                      Name="TrayStartupDefault" Type="raw" Bitness="always64" />
+    </Property>
+    <?endif?>
     <?if $(var.PublicPreview) = 1 ?>
     <Property Id="PIULINK_REGISTER_SHARE" Secure="yes" />
     <?endif?>
-    <?if $(var.MicrophoneLayoutTest) = 1 ?>
-    <Launch Condition="Installed" Message="Packaging validation only. Obtain the Windows-signed microphone package before installation." />
+    <?if $(var.DriverLayoutTest) = 1 ?>
+    <Launch Condition="Installed" Message="Packaging validation only. Obtain the Windows-signed driver packages before installation." />
     <?endif?>
     <?if $(var.BundleMicrophone) = 1 ?>
     <CustomAction Id="InstallBundledMicrophone" Directory="INSTALLFOLDER"
@@ -41,6 +47,24 @@
     <?if $(var.BundleMicrophone) = 1 ?>
     <CustomAction Id="RemoveOwnedMicrophoneDevice" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]pnputil.exe&quot; /remove-device &quot;ROOT\PIULINKVIRTUALMICROPHONE\0000&quot;"
+                  Execute="commit" Impersonate="no" Return="ignore" />
+    <?endif?>
+    <?if $(var.BundleVirtualDisplay) = 1 ?>
+    <Property Id="PIULINK_DISPLAY_DEVICE_NAME">
+      <RegistrySearch Id="OwnedDisplayDeviceName" Root="HKLM" Key="SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\PIULINK"
+                      Name="FriendlyName" Type="raw" Bitness="always64" />
+    </Property>
+    <CustomAction Id="InstallBundledVirtualDisplay" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-display [ProductCode]"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RollbackBundledVirtualDisplay" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-rollback-display [ProductCode]"
+                  Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="CommitBundledVirtualDisplay" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-commit-display [ProductCode]"
+                  Execute="commit" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RemoveOwnedVirtualDisplay" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]pnputil.exe&quot; /remove-device &quot;ROOT\DISPLAY\PIULINK&quot;"
                   Execute="commit" Impersonate="no" Return="ignore" />
     <?endif?>
     <?if $(var.ShareEnabled) = 1 ?>
@@ -58,6 +82,17 @@
       <Custom Action="CommitBundledMicrophone" After="InstallBundledMicrophone" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="RemoveOwnedMicrophoneDevice" Before="InstallFinalize"
               Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <?endif?>
+      <?if $(var.BundleVirtualDisplay) = 1 ?>
+      <?if $(var.BundleMicrophone) = 1 ?>
+      <Custom Action="RollbackBundledVirtualDisplay" After="CommitBundledMicrophone" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+      <?else?>
+      <Custom Action="RollbackBundledVirtualDisplay" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+      <?endif?>
+      <Custom Action="InstallBundledVirtualDisplay" After="RollbackBundledVirtualDisplay" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+      <Custom Action="CommitBundledVirtualDisplay" After="InstallBundledVirtualDisplay" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+      <Custom Action="RemoveOwnedVirtualDisplay" Before="InstallFinalize"
+              Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND PIULINK_DISPLAY_DEVICE_NAME=&quot;PiuLink Virtual Display&quot;" />
       <?endif?>
       <?if $(var.ShareEnabled) = 1 ?>
       <?if $(var.PublicPreview) = 1 ?>
@@ -82,6 +117,14 @@
             <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host" Name="InstallLocation"
                            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
           </Component>
+          <?if $(var.RustEngine) = 1 ?>
+          <!-- An absent HKCU Run entry was the old opt-out. Default on only for fresh installations. -->
+          <Component Id="HostTrayStartupDefault" Guid="2E13CE10-D5E5-4938-A463-A4C65A54BB4D"
+                     Condition="(NOT Installed AND NOT WIX_UPGRADE_DETECTED) OR PIULINK_HOST_TRAY_STARTUP_DEFAULT">
+            <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host" Name="TrayStartupDefault"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+          <?endif?>
           <Files Include="$(var.PublishDir)\**">
             <Exclude Files="$(var.PublishDir)\**\*.pdb" />
             <?if $(var.EmbeddedEngine) = 1 ?>

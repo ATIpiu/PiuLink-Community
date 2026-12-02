@@ -18,6 +18,16 @@ typedef struct {
     uint8_t send;
 } PLMappedKey;
 
+enum {
+    PL_KEYPAD_CHARACTER_FLAG = 0x02, /* Rust Host key_scan.rs */
+    PL_KEYPAD_CHARACTER_HELD = 0x0100 /* Client-only bit in legacy Qt's short key set. */
+};
+
+static inline int pl_keypad_character(uint8_t key)
+{
+    return (key >= 0x60 && key <= 0x69) || key == 0x6e;
+}
+
 static inline uint8_t pl_key_modifier(uint8_t key)
 {
     switch (key) {

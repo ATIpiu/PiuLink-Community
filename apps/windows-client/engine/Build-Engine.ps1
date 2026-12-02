@@ -42,7 +42,7 @@ $jom = Join-Path $sourceRoot 'scripts\jom.exe'
 $portable = Join-Path $repoRoot 'engines/rust/integration/portable'
 & $Python (Join-Path $portable 'qt.py') windows $sourceRoot $buildRoot
 if ($LASTEXITCODE) { throw 'Rust client core preparation failed.' }
-& $Python (Join-Path $repoRoot 'packages/client-core/key-mapping/prepare-qt.py') $sourceRoot
+& $Python (Join-Path $repoRoot 'packages/client-core/key-mapping/prepare-qt.py') $sourceRoot --windows-keypad
 if ($LASTEXITCODE) { throw 'Qt keyboard mapping preparation failed.' }
 $nativeCommand = "set `"QMAKEFEATURES=$portable`" && set `"PIULINK_CORE_STAGE=$buildRoot/piulink-core`" && call `"$vcvars`" amd64 && cd /d `"$buildRoot`" && `"$qmake`" -r `"$qmakeProject`" && `"$jom`" -j8 release"
 & cmd.exe /d /s /c $nativeCommand
