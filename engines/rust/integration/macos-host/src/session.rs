@@ -4,6 +4,7 @@ use crate::{
     audio::Audio,
     codec_support::CodecSupport,
     control::Control,
+    device_access::Channel,
     enrollment::Query,
     listener::HostAddress,
     media_udp::{Endpoint, MediaUdp},
@@ -69,13 +70,21 @@ pub(crate) enum LaunchApplication {
     Resume(i32),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Preparation {
+    pub request: Uuid,
+    pub channel: Channel,
+    pub display: u32,
+}
+
 struct Active {
     id: Uuid,
     owner: Vec<u8>,
     address: IpAddr,
     application: i32,
     mode: Mode,
-    streaming: Arc<AtomicBool>,
+    preparation: Option<Preparation>,
+    streaming: Arc<Mutex<bool>>,
     stop: Arc<AtomicBool>,
     worker: JoinHandle<()>,
 }
@@ -169,12 +178,37 @@ impl Sessions {
             width: active.mode.width,
             height: active.mode.height,
             fps: active.mode.fps,
-            phase: if active.streaming.load(Ordering::Acquire) {
+            phase: if *active.streaming.lock().unwrap() {
                 "streaming"
             } else {
                 "starting"
             },
         })
+    }
+
+    pub(crate) fn with_session_clipboard<T>(
+        &self,
+        owner: &[u8],
+        channel: Channel,
+        request: Uuid,
+        exchange: impl FnOnce(&AtomicBool) -> T,
+    ) -> Option<T> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        let active = registry.active.as_ref().filter(|active| {
+            active.owner == owner
+                && active.preparation.is_some_and(|prepared| {
+                    prepared.request == request && prepared.channel == channel
+                })
+        })?;
+        // Serialize against clipboard teardown. The helper itself also stops
+        // promptly when the control channel signals a disconnect.
+        let streaming = active.streaming.lock().unwrap();
+        if !*streaming || active.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let result = exchange(&active.stop);
+        (!active.stop.load(Ordering::Acquire)).then_some(result)
     }
 
     pub(crate) fn disconnect(&self, id: Uuid) -> bool {
@@ -202,9 +236,9 @@ impl Sessions {
         remote: IpAddr,
         query: Query,
         application: LaunchApplication,
-        selected_display: Option<u32>,
+        preparation: Option<Preparation>,
     ) -> Result<u16> {
-        let display = selected_display.or(self.display);
+        let display = preparation.map(|lease| lease.display).or(self.display);
         if let Some(display) = display {
             ensure!(
                 Input::display_active(display),
@@ -283,7 +317,7 @@ impl Sessions {
         let resumable = Arc::new(AtomicBool::new(
             application.is_none() || application_id == DESKTOP,
         ));
-        let streaming = Arc::new(AtomicBool::new(false));
+        let streaming = Arc::new(Mutex::new(false));
         let session = Session {
             rtsp,
             audio: Some(audio),
@@ -322,6 +356,7 @@ impl Sessions {
             address: remote,
             application: application_id,
             mode,
+            preparation,
             streaming,
             stop,
             worker,
@@ -490,7 +525,7 @@ struct Session {
     token: u32,
     ping: String,
     id: String,
-    streaming: Arc<AtomicBool>,
+    streaming: Arc<Mutex<bool>>,
     stop: Arc<AtomicBool>,
     capture: PathBuf,
 }
@@ -645,6 +680,12 @@ impl Session {
     }
 
     fn stream(&self, offer: Offer) -> Result<()> {
+        struct StreamingScope<'a>(&'a Mutex<bool>);
+        impl Drop for StreamingScope<'_> {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() = false;
+            }
+        }
         let deadline = Instant::now() + NEGOTIATION_TIMEOUT;
         let target = loop {
             if self.stop.load(Ordering::Acquire) {
@@ -661,6 +702,7 @@ impl Session {
         let capture = CaptureWorker::start(&self.capture, self.mode, offer.codec, self.display)?;
         let mut packetizer =
             Packetizer::with_codec(&self.key, offer.packet_size, 20, offer.min_fec, offer.codec)?;
+        let _streaming_scope = StreamingScope(&self.streaming);
         let epoch = Instant::now();
         let mut first_frame = true;
         while !self.stop.load(Ordering::Acquire) {
@@ -689,7 +731,7 @@ impl Session {
                         }
                     }
                     if first_frame && sent {
-                        self.streaming.store(true, Ordering::Release);
+                        *self.streaming.lock().unwrap() = true;
                         println!("Streaming to {target}");
                         if !self.control.connected() {
                             eprintln!("Waiting for authenticated control.");
@@ -981,7 +1023,7 @@ mod tests {
         );
         assert!(!sessions.disconnect(Uuid::new_v4()));
         assert!(sessions.busy());
-        streaming.store(true, Ordering::Release);
+        *streaming.lock().unwrap() = true;
         assert_eq!(sessions.overview().unwrap().phase, "streaming");
         assert!(sessions.disconnect(id));
         assert_eq!(drained.try_recv(), Ok(()));
@@ -1011,7 +1053,8 @@ mod tests {
                 address: "127.0.0.1".parse().unwrap(),
                 application: DESKTOP,
                 mode: Mode::parse("1280x720x30").unwrap(),
-                streaming: Arc::new(AtomicBool::new(false)),
+                preparation: None,
+                streaming: Arc::new(Mutex::new(false)),
                 stop,
                 worker,
             },
@@ -1025,6 +1068,88 @@ mod tests {
             application: DESKTOP,
             resumable: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    #[test]
+    fn clipboard_requires_the_live_owner_and_consumed_preparation_on_the_same_route() {
+        use crate::device_access::ChannelRoute;
+
+        let sessions = Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None);
+        let owner = b"fixture certificate";
+        let id = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let channel = Channel {
+            owner: [41; 32],
+            local: "127.0.0.1".parse().unwrap(),
+            remote: "127.0.0.1".parse().unwrap(),
+            route: ChannelRoute::Lan,
+        };
+        let rejected = || panic!("clipboard backend ran without a live authorized request");
+        assert_eq!(
+            sessions.with_session_clipboard(owner, channel, request, |_| rejected()),
+            None::<()>
+        );
+
+        let (active, drained) = test_active(id, owner);
+        let streaming = active.streaming.clone();
+        sessions.registry.lock().unwrap().active = Some(active);
+        *streaming.lock().unwrap() = true;
+        // A legacy stream without a consumed display request cannot opt in
+        // merely by guessing the current Host session UUID.
+        assert_eq!(
+            sessions.with_session_clipboard(owner, channel, id, |_| rejected()),
+            None::<()>
+        );
+        sessions
+            .registry
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .preparation = Some(Preparation {
+            request,
+            channel,
+            display: 12,
+        });
+        *streaming.lock().unwrap() = false;
+        assert_eq!(
+            sessions.with_session_clipboard(owner, channel, request, |_| rejected()),
+            None::<()>
+        );
+        *streaming.lock().unwrap() = true;
+        let tunnel = Channel {
+            route: ChannelRoute::Tunnel,
+            ..channel
+        };
+        let other_remote = Channel {
+            remote: "127.0.0.2".parse().unwrap(),
+            ..channel
+        };
+        for (certificate, route, candidate) in [
+            (owner.as_slice(), channel, id),
+            (b"another fixture certificate".as_slice(), channel, request),
+            (owner.as_slice(), tunnel, request),
+            (owner.as_slice(), other_remote, request),
+        ] {
+            assert_eq!(
+                sessions.with_session_clipboard(certificate, route, candidate, |_| rejected()),
+                None::<()>
+            );
+        }
+        assert_eq!(
+            sessions.with_session_clipboard(owner, channel, request, |_| "fixture"),
+            Some("fixture")
+        );
+        assert_eq!(
+            sessions.with_session_clipboard(owner, channel, request, |stop| {
+                stop.store(true, Ordering::Release);
+                "not sent after stop"
+            }),
+            None
+        );
+        assert_eq!(drained.recv_timeout(Duration::from_secs(1)), Ok(()));
+        sessions.shutdown();
     }
 
     #[test]

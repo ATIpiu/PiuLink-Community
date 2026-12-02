@@ -2,19 +2,27 @@ using Snapshot = PiuLink.Client.Core.Networking.HostCompanionClient.ClipboardSna
 
 namespace PiuLink.Client.Core.Networking;
 
-public sealed class StreamClipboardSync(uint localSequence)
+public sealed class StreamClipboardSync(uint localSequence, uint? initialRemoteSequence)
 {
-    private uint? remoteSequence;
+    private uint? remoteSequence = initialRemoteSequence;
 
-    // One exchange runs at a time on the caller's clipboard thread.
-    public async Task PollAsync(uint currentLocalSequence, Func<uint, string?, Snapshot?> localClipboard,
+    public StreamClipboardSync(uint localSequence) : this(localSequence, null) { }
+
+    // The caller runs one exchange at a time and supplies the platform's clipboard access.
+    public Task PollAsync(uint currentLocalSequence, Func<uint, string?, Snapshot?> localClipboard,
+        Func<uint?, string?, CancellationToken, Task<Snapshot?>> remoteClipboard, CancellationToken token) =>
+        PollAsync((sequence, text, _) => Task.FromResult(text is null && currentLocalSequence == sequence
+            ? new Snapshot(sequence, null, false) : localClipboard(sequence, text)), remoteClipboard, token);
+
+    public async Task PollAsync(Func<uint, string?, CancellationToken, Task<Snapshot?>> localClipboard,
         Func<uint?, string?, CancellationToken, Task<Snapshot?>> remoteClipboard, CancellationToken token)
     {
         Snapshot? pending = null;
         bool localNonTextCopy = false;
-        if (remoteSequence.HasValue && currentLocalSequence != localSequence)
+        token.ThrowIfCancellationRequested();
+        if (remoteSequence.HasValue)
         {
-            pending = localClipboard(localSequence, null);
+            pending = await localClipboard(localSequence, null, token);
             if (pending is null) return;
             if (pending.Text is null && pending.Sequence != localSequence)
             {
@@ -23,6 +31,7 @@ public sealed class StreamClipboardSync(uint localSequence)
             }
         }
 
+        token.ThrowIfCancellationRequested();
         var reply = await remoteClipboard(remoteSequence, pending?.Text, token);
         token.ThrowIfCancellationRequested();
         if (reply is null) return;
@@ -35,7 +44,7 @@ public sealed class StreamClipboardSync(uint localSequence)
         }
         else if (!localNonTextCopy && remoteSequence.HasValue && reply.Sequence != remoteSequence && reply.Text is { } text)
         {
-            var applied = localClipboard(localSequence, text);
+            var applied = await localClipboard(localSequence, text, token);
             if (applied is null) return;
             if (applied.Applied) localSequence = applied.Sequence;
         }

@@ -9,6 +9,37 @@ using PiuLink.Client.Core.Streaming;
 
 internal static class CompanionTests
 {
+    public static async Task VerifyClipboardSession()
+    {
+        var endpoint = HostEndpoint.Parse("127.0.0.1");
+        string activeSession = Guid.NewGuid().ToString("D");
+        int requests = 0;
+        using var control = new GameStreamSessionControl(endpoint, "paired-host", 47984, new HttpClient(new Handler(async request =>
+        {
+            Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://127.0.0.1:48011/v1/displays/clipboard",
+                "clipboard exchange uses the authenticated companion route");
+            var content = request.Content!;
+            Check(content.Headers.ContentLength > 0, "clipboard request is bounded by Content-Length for Windows Host");
+            var data = JsonNode.Parse(await content.ReadAsStringAsync())!.AsObject();
+            string session = data["sessionId"]!.GetValue<string>();
+            if (++requests <= 2)
+            {
+                Check(Guid.TryParseExact(session, "D", out _) && session != activeSession && data.Count == 1,
+                    "clipboard discovery uses an inactive ID and contains no clipboard data");
+                return requests == 1 ? new(HttpStatusCode.Forbidden) { Content = new StringContent("{\"error\":\"session_required\"}") }
+                    : new(HttpStatusCode.NotFound) { Content = new StringContent("{\"error\":\"unsupported\"}") };
+            }
+            Check(session == activeSession && data["sequence"]?.GetValue<uint>() == 22 && data["text"]?.GetValue<string>() == "fixture",
+                "clipboard text uses the exact prepared stream ID");
+            return new(HttpStatusCode.OK) { Content = new StringContent("{\"sequence\":23,\"text\":null,\"applied\":true}") };
+        })));
+        using var companion = new HostCompanionClient();
+        Check(await companion.SupportsSessionClipboardAsync(control, default), "the Windows inactive-session response advertises support");
+        Check(!await companion.SupportsSessionClipboardAsync(control, default), "a disabled clipboard stays unavailable");
+        using var channel = companion.OpenClipboard(control, activeSession);
+        Check(await channel.ExchangeAsync(22, "fixture", default) is { Applied: true, Sequence: 23 }, "clipboard response was acknowledged");
+    }
+
     public static async Task RetryMacRouteRefresh()
     {
         var uri = new Uri("http://127.0.0.1:47989/serverinfo");

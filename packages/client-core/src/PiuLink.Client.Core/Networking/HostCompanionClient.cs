@@ -203,9 +203,31 @@ public sealed class HostCompanionClient : IDisposable
     {
         if (!Guid.TryParseExact(sessionId, "D", out _)) throw new ArgumentException("Invalid stream session ID.", nameof(sessionId));
         var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
-        return new ClipboardChannel(paired ?? _http, paired is not null,
-            new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/clipboard").Uri, sessionId);
+        return new ClipboardChannel(paired ?? _http, paired is not null, ClipboardEndpoint(endpoint), sessionId);
     }
+
+    public ClipboardChannel OpenClipboard(Streaming.GameStreamSessionControl control, string sessionId)
+    {
+        if (!Guid.TryParseExact(sessionId, "D", out _)) throw new ArgumentException("Invalid stream session ID.", nameof(sessionId));
+        return new ClipboardChannel(control.Client, false, ClipboardEndpoint(control.Endpoint), sessionId);
+    }
+
+    public async Task<bool> SupportsSessionClipboardAsync(Streaming.GameStreamSessionControl control, CancellationToken token)
+    {
+        // Existing Hosts already deny this route before reading the clipboard for an unknown session.
+        using var request = new HttpRequestMessage(HttpMethod.Post, ClipboardEndpoint(control.Endpoint))
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new { sessionId = Guid.NewGuid().ToString("D") }, Json),
+                Encoding.UTF8, "application/json")
+        };
+        using var response = await control.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        if (response.StatusCode != HttpStatusCode.Forbidden) return false;
+        using var error = JsonDocument.Parse(await ReadBounded(response, 1024, token));
+        return error.RootElement.ValueKind == JsonValueKind.Object && error.RootElement.TryGetProperty("error", out var reason) &&
+            reason.ValueKind == JsonValueKind.String && reason.GetString() == "session_required";
+    }
+
+    private static Uri ClipboardEndpoint(HostEndpoint endpoint) => new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/clipboard").Uri;
 
     public sealed record ClipboardSnapshot(uint Sequence, string? Text, bool Applied);
 

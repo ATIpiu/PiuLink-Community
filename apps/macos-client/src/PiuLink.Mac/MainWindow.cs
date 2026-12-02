@@ -40,6 +40,7 @@ public sealed partial class MainWindow : Window
     private readonly CheckBox muteOnBlur = new() { Content = "切到其他窗口时静音" };
     private readonly CheckBox multipleGamepads = new() { Content = "允许多个手柄" };
     private readonly CheckBox audioOnHost = new() { Content = "两端同时播放声音" };
+    private readonly CheckBox macClipboard = new() { Content = "串流时双向同步文字剪贴板", IsChecked = false };
     private readonly ComboBox hostDisplay = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBlock displayHint = new() { Classes = { "hint" } };
     private readonly Button connect;
@@ -191,6 +192,12 @@ public sealed partial class MainWindow : Window
         options.Children.Add(Label("声道", audioMode));
         options.Children.Add(Flow(audioOnHost, muteOnBlur));
         options.Children.Add(Flow(desktopMouse, multipleGamepads));
+        if (OperatingSystem.IsMacOS())
+        {
+            options.Children.Add(macClipboard);
+            options.Children.Add(new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap,
+                Text = "仅与支持此功能的主机同步串流期间新复制的文字。" });
+        }
         options.Children.Add(Flow(keyMappingsButton));
         options.Children.Add(new TextBlock { Text = $"{EngineName}路径", FontWeight = FontWeight.SemiBold });
         options.Children.Add(new TextBlock { Classes = { "hint" }, Text = OperatingSystem.IsLinux()
@@ -697,8 +704,11 @@ public sealed partial class MainWindow : Window
         using var companion = new HostCompanionClient();
         string? permit = await RequestPermit(endpoint);
         var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
+        bool wantsClipboard = mac && profile.MacClipboardOptIn;
+        bool canUseClipboard = wantsClipboard && MacStreamClipboard.IsAvailable;
         using var control = mac && (permit != null || displayId != null)
-            ? await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token) : null;
+            ? await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token)
+            : canUseClipboard ? await MacStreamClipboard.TryConnectAsync(endpoint, lifetime.Token) : null;
         HostDisplay? display = null;
         if (displayId != null)
         {
@@ -706,6 +716,8 @@ public sealed partial class MainWindow : Window
                 : await companion.GetInventoryAsync(control, lifetime.Token);
             display = HostCompanionClient.ResolveStreamDisplay(currentDisplays, displayId, profile);
         }
+        canUseClipboard = canUseClipboard && control is not null &&
+            await MacStreamClipboard.CheckHostSupportAsync(companion, control, lifetime.Token);
         bool prepared = permit != null || display != null;
         bool receiverMayBeRunning = false;
         try
@@ -716,6 +728,11 @@ public sealed partial class MainWindow : Window
             {
                 if (control is null) await companion.PrepareAsync(endpoint, display, profile, lifetime.Token, permit);
                 else lease = await companion.PrepareAsync(control, display, profile, lifetime.Token, permit, registerForEngine: false);
+            }
+            else if (canUseClipboard && control is not null)
+            {
+                lease = await MacStreamClipboard.TryPrepareAsync(companion, control, profile, lifetime.Token) ?? "";
+                canUseClipboard = lease.Length != 0;
             }
             Process launched;
             try { launched = receiver.LaunchExternalStream(endpoint, app, profile, lease); }
@@ -735,7 +752,8 @@ public sealed partial class MainWindow : Window
                 if (!mac && prepared) await companion.AbortAsync(endpoint);
                 throw new IOException($"{EngineName} 启动后立即退出（{process.ExitCode}）。请检查引擎路径、配对和串流参数。");
             }
-            status.Text = $"{EngineName} 正在运行。";
+            status.Text = wantsClipboard && !canUseClipboard
+                ? $"{EngineName} 正在运行。此连接的文字剪贴板同步不可用。" : $"{EngineName} 正在运行。";
             var next = saved.Select(h => h.Id == host.Id ? h with {
                 StreamSettings = profile, DisplayId = displayId, RecentApplications = [app],
                 LastConnectedAt = DateTimeOffset.UtcNow, Address = endpoint.MoonlightTarget
@@ -746,7 +764,9 @@ public sealed partial class MainWindow : Window
                 status.Text = $"{EngineName} 正在运行。本次串流设置未能保存。";
                 await LocalLog.WriteAsync("Could not save stream preferences: " + error.Message);
             }
-            await exit;
+            if (canUseClipboard && control is not null && !string.IsNullOrEmpty(lease))
+                await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease));
+            else await exit;
             receiverMayBeRunning = false;
             if (process.ExitCode != 0) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:process.ExitCode);
             status.Text = process.ExitCode == 0 ? "串流已结束。" : "串流未正常结束，请检查主机和网络后重试。";
@@ -761,6 +781,38 @@ public sealed partial class MainWindow : Window
                 {
                     await LocalLog.WriteAsync("Could not release prepared display: " + error.Message);
                 }
+            }
+        }
+    }
+
+    private async Task WaitForStreamWithClipboardAsync(Task exit, HostCompanionClient.ClipboardChannel clipboard)
+    {
+        using (clipboard)
+        using (var session = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token))
+        {
+            if (exit.IsCompleted)
+            {
+                await exit;
+                return;
+            }
+
+            async Task SynchronizeAsync()
+            {
+                try { await MacStreamClipboard.RunAsync(clipboard, session.Token); }
+                catch (OperationCanceledException) when (session.IsCancellationRequested) { }
+                catch (Exception error) when (MacStreamClipboard.IsUnavailable(error))
+                {
+                    if (!closed && !exit.IsCompleted) status.Text = $"{EngineName} 正在运行。文字剪贴板同步已停止。";
+                    await LocalLog.WriteAsync($"Stream clipboard unavailable: {error.GetType().Name}");
+                }
+            }
+
+            var sync = SynchronizeAsync();
+            try { await exit; }
+            finally
+            {
+                session.Cancel();
+                await sync;
             }
         }
     }
@@ -805,6 +857,7 @@ public sealed partial class MainWindow : Window
         audioOnHost.IsChecked = profile.PlayAudioOnHost;
         muteOnBlur.IsChecked = profile.MuteOnFocusLoss;
         multipleGamepads.IsChecked = profile.MultiController;
+        macClipboard.IsChecked = profile.MacClipboardOptIn;
     }
 
     private StreamProfile ReadStreamSettings(HostProfile host)
@@ -823,7 +876,8 @@ public sealed partial class MainWindow : Window
             DesktopMouseMode = desktopMouse.IsChecked == true,
             PlayAudioOnHost = audioOnHost.IsChecked == true,
             MuteOnFocusLoss = muteOnBlur.IsChecked == true,
-            MultiController = multipleGamepads.IsChecked == true
+            MultiController = multipleGamepads.IsChecked == true,
+            MacClipboardOptIn = OperatingSystem.IsMacOS() ? macClipboard.IsChecked == true : host.StreamSettings?.MacClipboardOptIn ?? false
         };
         profile.Validate();
         return profile;

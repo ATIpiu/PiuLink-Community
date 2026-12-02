@@ -44,6 +44,7 @@ public sealed partial class MainWindow
         var viewLog = new Button { Content = "打开主机日志", MinHeight = 40 };
         var automaticDisplay = new CaptureDisplayChoice(null, "主屏幕（自动）");
         var captureDisplay = new ComboBox { ItemsSource = new[] { automaticDisplay }, SelectedIndex = 0 };
+        var shareClipboard = new CheckBox { Content = "允许客户端共享文字剪贴板", IsChecked = false };
         var displayHint = HostHint(string.Empty);
         var refreshDisplays = new Button { Content = "刷新屏幕", MinHeight = 40 };
         var pin = new TextBox { MaxLength = 4, PasswordChar = '•', Watermark = "四位配对码", MinWidth = 150 };
@@ -95,6 +96,7 @@ public sealed partial class MainWindow
             var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
             captureDisplay.IsEnabled = selectDisplay;
             refreshDisplays.IsEnabled = selectDisplay;
+            shareClipboard.IsEnabled = !running && !changing && host.IsAvailable && host.CanShareClipboard;
             launch.IsEnabled = !changing && !running && !refreshingDisplays && host.IsAvailable &&
                 selectedDisplay is { Available: true };
             stop.IsEnabled = !changing && running;
@@ -282,7 +284,7 @@ public sealed partial class MainWindow
                 {
                     await stopExternalInviteAsync();
                     if (start)
-                        await host.StartAsync(selectedDisplay!.Id, lifetime.Token);
+                        await host.StartAsync(selectedDisplay!.Id, lifetime.Token, shareClipboard.IsChecked == true);
                     else
                         await host.StopAsync(lifetime.Token);
                 }
@@ -408,7 +410,7 @@ public sealed partial class MainWindow
             () => Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")),
             "无法打开辅助功能设置。");
 
-        page.Children.Add(Card("主机状态", state, Flow(launch, stop, viewLog)));
+        page.Children.Add(Card("主机状态", state, shareClipboard, Flow(launch, stop, viewLog)));
         page.Children.Add(Card("串流会话", sessionState, sessionPeer, sessionHint, Flow(disconnectSession)));
         page.Children.Add(publishedAppsCard);
         page.Children.Add(Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)));

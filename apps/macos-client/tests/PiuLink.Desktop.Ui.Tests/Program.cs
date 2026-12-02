@@ -121,6 +121,12 @@ internal static class Program
             Check(Field<ComboBox>("hosts").SelectedIndex == 1 && !Field<Button>("disconnectInvite").IsEnabled,
                 "management selection synchronizes and disables P2P disconnect for a direct host");
             Route("串流设置");
+            if (OperatingSystem.IsMacOS())
+            {
+                var clipboard = Control<CheckBox>("串流时双向同步文字剪贴板");
+                Check(clipboard.IsChecked == false, "Mac clipboard sharing defaults off for previously saved settings");
+                clipboard.IsChecked = true;
+            }
             var codec = Field<ComboBox>("codec");
             codec.SelectedItem = codec.Items.Single(item => item?.ToString() == "HEVC");
             Field<CheckBox>("muteOnBlur").IsChecked = true;
@@ -135,6 +141,10 @@ internal static class Program
             Route("串流设置");
             Check(Field<ComboBox>("displayMode").SelectedItem?.ToString() == "无边框窗口" && Field<CheckBox>("hdr").IsChecked == true,
                 "switching hosts restores their independent settings");
+            if (OperatingSystem.IsMacOS())
+                Check(Control<CheckBox>("串流时双向同步文字剪贴板").IsChecked == false &&
+                      saved.Single(host => host.Id == second.Id).StreamSettings?.MacClipboardOptIn == true,
+                    "Mac clipboard opt-in is stored only for the selected Host");
             var displayPicker = Field<ComboBox>("hostDisplay");
             Check(!displayPicker.IsEnabled && displayPicker.SelectedItem?.ToString() == "上次保存的屏幕",
                 "stored explicit screen remains selected until host inventory is available");

@@ -88,6 +88,7 @@ internal sealed class MacHostRuntime : IDisposable
     private static string EnginePath => Path.Combine(EngineDirectory, "PiuLinkHost");
     private static string CapturePath => Path.Combine(EngineDirectory, "PiuLinkCapture");
     internal bool CanListDisplays => OperatingSystem.IsMacOSVersionAtLeast(13) && File.Exists(CapturePath);
+    internal bool CanShareClipboard => File.Exists(Path.Combine(EngineDirectory, "PiuLinkClipboard"));
     internal bool IsAvailable => CanListDisplays && File.Exists(EnginePath);
     internal bool IsRunning { get { lock (state) return ready; } }
     internal string? LastError { get { lock (state) return lastError; } }
@@ -160,7 +161,7 @@ internal sealed class MacHostRuntime : IDisposable
         }
     }
 
-    internal async Task StartAsync(uint? displayId, CancellationToken cancellationToken)
+    internal async Task StartAsync(uint? displayId, CancellationToken cancellationToken, bool shareClipboard = false)
     {
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -169,6 +170,7 @@ internal sealed class MacHostRuntime : IDisposable
             if (IsRunning) return;
             await StopProcessAsync().ConfigureAwait(false);
             if (!IsAvailable) throw new InvalidOperationException("此安装包缺少内置的 Rust 主机或采集引擎。");
+            if (shareClipboard && !CanShareClipboard) throw new InvalidOperationException("此安装包缺少文字剪贴板组件。");
             string profile = Path.Combine(DesktopPlatform.Config, "Host");
             Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
             File.WriteAllText(LogPath, string.Empty);
@@ -185,6 +187,11 @@ internal sealed class MacHostRuntime : IDisposable
                     "--port", Port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--name", Dns.GetHostName()
                 }
             };
+            if (shareClipboard)
+            {
+                start.ArgumentList.Add("--clipboard");
+                start.ArgumentList.Add("true");
+            }
             if (displayId is { } selectedDisplay)
             {
                 start.ArgumentList.Add("--display-id");

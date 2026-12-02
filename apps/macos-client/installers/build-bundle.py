@@ -87,24 +87,29 @@ def build_host(bundle, version, arch, cargo_output, identity):
     host = binaries / "PiuLinkHost"
     capture = binaries / "PiuLinkCapture"
     audio = binaries / "PiuLinkAudioCapture"
+    clipboard = binaries / "PiuLinkClipboard"
     shutil.copy2(cargo_output / target / "release/PiuLinkHost", host)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
         "-parse-as-library", "-O", HOST / "Capture.swift", "-o", capture)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
         "-parse-as-library", "-O", HOST / "AudioCapture.swift", "-o", audio)
+    run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
+        "-parse-as-library", "-O", HOST / "Clipboard.swift", "-o", clipboard)
     app_info(bundle, "PiuLinkHost", "labs.atipiu.piulink.mac.host", "PiuLink Host", version, "13.0",
              LSBackgroundOnly=True,
              NSLocalNetworkUsageDescription="Stream this Mac to a paired device on your network.")
-    for executable in (host, capture, audio):
+    for executable in (host, capture, audio, clipboard):
         run("xcrun", "lipo", executable, "-verify_arch", arch)
     sign(capture, identity, "--identifier", "labs.atipiu.piulink.mac.capture")
     sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture")
+    sign(clipboard, identity, "--identifier", "labs.atipiu.piulink.mac.clipboard")
     # Give macOS a stable bundle identifier for the Host's privacy permissions.
     sign(bundle, identity)
     run("codesign", "--verify", "--strict", bundle)
     if platform.machine() == arch:
         run(host, "--help")
         run(capture, "--help")
+        run(clipboard, "--help")
 
 
 def main():

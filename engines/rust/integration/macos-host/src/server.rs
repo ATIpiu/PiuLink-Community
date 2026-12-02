@@ -1,5 +1,6 @@
 use crate::{
     applications::{Application, Catalog},
+    clipboard,
     codec_support::CodecSupport,
     device_access::{
         read_frame, write_frame, Approval, Authority, ChallengeResponse, Channel, ChannelRoute,
@@ -10,7 +11,7 @@ use crate::{
     enrollment_transport::{self, AUTHENTICATE, DISCOVER, TLS_HANDSHAKE},
     identity::Identity,
     paired_clients,
-    session::{LaunchApplication, Sessions},
+    session::{LaunchApplication, Preparation, Sessions},
 };
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -40,7 +41,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const HELP: &str =
-    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID]";
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false]";
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
 const MAX_ACCESS_CLIENTS: usize = 8;
@@ -61,6 +62,7 @@ struct Options {
     port: u16,
     name: String,
     display: Option<u32>,
+    clipboard: bool,
 }
 
 impl Options {
@@ -72,6 +74,7 @@ impl Options {
         let mut port = DEFAULT_GAMESTREAM_PORT;
         let mut name = String::from("PiuLink Mac");
         let mut display = None;
+        let mut clipboard = false;
         while let Some(flag) = args.next() {
             let value = args
                 .next()
@@ -82,6 +85,9 @@ impl Options {
                 "--bind" => bind = value.parse()?,
                 "--port" => port = value.parse()?,
                 "--name" => name = value,
+                "--clipboard" => {
+                    clipboard = value.parse().context("Clipboard must be true or false")?
+                }
                 "--display-id" => {
                     let id = value.parse::<u32>().context("Invalid display ID")?;
                     ensure!(id != 0, "Invalid display ID");
@@ -110,6 +116,7 @@ impl Options {
             port,
             name,
             display,
+            clipboard,
         })
     }
 }
@@ -140,6 +147,10 @@ pub(crate) fn run() -> Result<()> {
         listener.set_nonblocking(true)?;
     }
     let codecs = probe_codecs(&options.capture);
+    let clipboard = options
+        .clipboard
+        .then(|| clipboard::helper(&options.capture))
+        .flatten();
     let host = Arc::new(Host {
         enrollment_tls: enrollment_transport::tls(&identity)?,
         identity,
@@ -148,6 +159,7 @@ pub(crate) fn run() -> Result<()> {
         authority,
         access: Mutex::new(AccessState::default()),
         sessions: Sessions::new(options.capture, options.port, codecs, options.display),
+        clipboard,
         name: options.name,
         bind: options.bind,
         port: options.port,
@@ -366,6 +378,7 @@ struct Host {
     authority: Authority,
     access: Mutex<AccessState>,
     sessions: Sessions,
+    clipboard: Option<PathBuf>,
     name: String,
     bind: Ipv4Addr,
     port: u16,
@@ -474,11 +487,15 @@ impl AccessState {
             .take_if(|lease| lease.route == ChannelRoute::Tunnel);
     }
 
-    fn consume(&mut self, request: Uuid, channel: Channel) -> Option<u32> {
+    fn consume(&mut self, request: Uuid, channel: Channel) -> Option<Preparation> {
         self.expire();
         self.pending_display
             .take_if(|lease| lease.request == request && lease.matches_channel(channel))
-            .map(|lease| lease.display)
+            .map(|lease| Preparation {
+                request: lease.request,
+                channel,
+                display: lease.display,
+            })
     }
 
     fn launch_display(
@@ -486,7 +503,7 @@ impl AccessState {
         request: Option<&str>,
         channel: Channel,
         required: bool,
-    ) -> Option<Option<u32>> {
+    ) -> Option<Option<Preparation>> {
         if let Some(value) = request.filter(|value| !value.is_empty()) {
             let id = Uuid::parse_str(value).ok()?;
             return self.consume(id, channel).map(Some);
@@ -1166,17 +1183,23 @@ impl Host {
 
     fn companion_request(
         &self,
-        stream: &mut (impl Read + Write),
+        stream: &mut StreamOwned<ServerConnection, TcpStream>,
         channel: Channel,
         certificate: &[u8],
         deadline: Instant,
     ) -> Result<()> {
-        let request = match read_companion_request(stream, deadline) {
-            Ok(request) => request,
-            Err(error) => {
-                return companion_reply(stream, error.status, json!({"error": error.code}), None)
-            }
-        };
+        let request =
+            match read_companion_request(&mut DeadlineReader { stream, deadline }, deadline) {
+                Ok(request) => request,
+                Err(error) => {
+                    return companion_reply(
+                        stream,
+                        error.status,
+                        json!({"error": error.code}),
+                        None,
+                    )
+                }
+            };
         let (status, body) = self.companion_response(&request, channel, certificate)?;
         let allow = (status == 405).then_some(if request.path == "/v1/displays" {
             "GET"
@@ -1202,6 +1225,25 @@ impl Host {
         }
         let fallback = self.sessions.configured_display();
         let response = match (request.method.as_str(), request.path.as_str()) {
+            ("POST", clipboard::PATH) => {
+                let Some(helper) = &self.clipboard else {
+                    return Ok((404, json!({"error": "unsupported"})));
+                };
+                let Some(command) = clipboard::Request::parse(&request.body) else {
+                    return Ok((400, json!({"error": "invalid_clipboard"})));
+                };
+                match self.sessions.with_session_clipboard(
+                    certificate,
+                    channel,
+                    command.id,
+                    |stop| clipboard::exchange(helper, &command, stop),
+                ) {
+                    None => (403, json!({"error": "session_required"})),
+                    Some(Ok(Some(snapshot))) => (200, serde_json::to_value(snapshot)?),
+                    Some(Ok(None)) => (409, json!({"error": "clipboard_busy"})),
+                    Some(Err(_)) => (503, json!({"error": "clipboard_unavailable"})),
+                }
+            }
             ("GET", "/v1/displays") => match Inventory::read(self.sessions.capture_path()) {
                 Ok(inventory) => (200, inventory.response(fallback)),
                 Err(error) => {
@@ -1252,9 +1294,10 @@ impl Host {
                 Ok(_) => (409, json!({"status": "conflict"})),
                 Err(error) => (error.status, json!({"error": error.code})),
             },
-            (_, "/v1/displays" | "/v1/displays/select" | "/v1/displays/lease") => {
-                (405, json!({"error": "method_not_allowed"}))
-            }
+            (
+                _,
+                "/v1/displays" | "/v1/displays/select" | "/v1/displays/lease" | clipboard::PATH,
+            ) => (405, json!({"error": "method_not_allowed"})),
             _ => (404, json!({"error": "unsupported"})),
         };
         Ok(response)
@@ -1431,7 +1474,7 @@ impl Host {
                 return Ok(rejection(503));
             }
         };
-        let Some(display) = access.launch_display(prepared_request, channel, protected) else {
+        let Some(preparation) = access.launch_display(prepared_request, channel, protected) else {
             return Ok(rejection(403));
         };
         let application = if resume {
@@ -1441,7 +1484,7 @@ impl Host {
         };
         match self
             .sessions
-            .launch(cert, local, remote, args, application, display)
+            .launch(cert, local, remote, args, application, preparation)
         {
             Ok(port) => Ok((
                 200,
@@ -1470,9 +1513,10 @@ impl Host {
             "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
             "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
             "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>00:00:00:00:00:00</mac>",
+            "<PiuLinkSessionClipboard>{}</PiuLinkSessionClipboard>",
             "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
             "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
-        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.ip(), u8::from(self.authority.enabled()), u8::from(paired), app, state,
+        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.ip(), u8::from(self.authority.enabled()), u8::from(self.clipboard.is_some()), u8::from(paired), app, state,
         codecs.flags(), codecs.max_hevc_luma())
     }
 }
@@ -1557,7 +1601,7 @@ impl Read for DeadlineReader<'_> {
 struct CompanionRequest {
     method: String,
     path: String,
-    body: Vec<u8>,
+    body: Zeroizing<Vec<u8>>,
 }
 
 struct RequestRejection {
@@ -1573,8 +1617,8 @@ fn read_companion_request(
         status: 400,
         code: "invalid_request",
     };
-    let mut wire = Vec::with_capacity(1024);
-    let mut buffer = [0; 1024];
+    let mut wire = Zeroizing::new(Vec::with_capacity(1024));
+    let mut buffer = Zeroizing::new([0; 1024]);
     let mut search = 0;
     let head_end = loop {
         if let Some(end) = wire[search..]
@@ -1625,6 +1669,15 @@ fn read_companion_request(
             content_length = Some(value.parse::<usize>().map_err(|_| bad_request())?);
         }
     }
+    let clipboard_post = method == "POST" && path == clipboard::PATH;
+    if clipboard_post
+        && !content_length.is_some_and(|size| (2..=clipboard::MAX_JSON).contains(&size))
+    {
+        return Err(RequestRejection {
+            status: 400,
+            code: "invalid_clipboard",
+        });
+    }
     if method == "POST" && content_length.is_none() {
         return Err(RequestRejection {
             status: 411,
@@ -1632,13 +1685,13 @@ fn read_companion_request(
         });
     }
     let length = content_length.unwrap_or(0);
-    if length > COMPANION_BODY_LIMIT {
+    if !clipboard_post && length > COMPANION_BODY_LIMIT {
         return Err(RequestRejection {
             status: 413,
             code: "body_too_large",
         });
     }
-    let mut body = wire.split_off(head_end);
+    let mut body = Zeroizing::new(wire.split_off(head_end));
     if body.len() > length || (method != "POST" && length != 0) {
         return Err(bad_request());
     }
@@ -1698,7 +1751,7 @@ fn companion_reply(
         503 => "Service Unavailable",
         _ => "Bad Request",
     };
-    let body = serde_json::to_vec(&response)?;
+    let body = Zeroizing::new(serde_json::to_vec(&response)?);
     write!(
         stream,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
@@ -1783,7 +1836,11 @@ mod tests {
         assert_eq!(access.consume(unrelated_request, channel), None);
         assert_eq!(
             access.launch_display(Some(&request.to_string()), channel, true),
-            Some(Some(12))
+            Some(Some(Preparation {
+                request,
+                channel,
+                display: 12
+            }))
         );
         assert_eq!(access.consume(request, channel), None);
         assert!(access.abort(request, channel));
@@ -1822,7 +1879,11 @@ mod tests {
         assert_eq!(access.launch_display(Some(&request_text), lan, true), None);
         assert_eq!(
             access.launch_display(Some(&request_text), tunnel, true),
-            Some(Some(12))
+            Some(Some(Preparation {
+                request,
+                channel: tunnel,
+                display: 12
+            }))
         );
         assert_eq!(
             access.launch_display(Some(&request_text), tunnel, true),
@@ -1847,7 +1908,7 @@ mod tests {
             .unwrap();
         assert_eq!(decoded.method, "POST");
         assert_eq!(decoded.path, "/v1/displays/select");
-        assert_eq!(decoded.body, b"{}");
+        assert_eq!(decoded.body.as_slice(), b"{}");
 
         for (request, status) in [
             (b"POST /v1/displays/lease HTTP/1.1\r\n\r\n".as_slice(), 411),
@@ -1864,6 +1925,48 @@ mod tests {
                 .unwrap()
                 .status,
             431
+        );
+    }
+
+    #[test]
+    fn clipboard_http_allows_its_extended_body_limit_without_widening_other_routes() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let body = format!(
+            r#"{{"sessionId":"{}","sequence":9,"text":"{}"}}"#,
+            Uuid::new_v4(),
+            "字".repeat(32_768)
+        );
+        let request = format!(
+            "POST {} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            clipboard::PATH,
+            body.len(),
+        );
+        let decoded = read_companion_request(&mut request.as_bytes(), deadline)
+            .ok()
+            .unwrap();
+        assert!(clipboard::Request::parse(&decoded.body).is_some());
+        let oversized = format!(
+            "POST {} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            clipboard::PATH,
+            clipboard::MAX_JSON + 1
+        );
+        assert_eq!(
+            read_companion_request(&mut oversized.as_bytes(), deadline)
+                .err()
+                .unwrap()
+                .code,
+            "invalid_clipboard",
+        );
+        let selection = format!(
+            "POST /v1/displays/select HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        assert_eq!(
+            read_companion_request(&mut selection.as_bytes(), deadline)
+                .err()
+                .unwrap()
+                .status,
+            413
         );
     }
 
@@ -1888,6 +1991,7 @@ mod tests {
             enrollment: Enrollment::default(),
             access: Mutex::new(AccessState::default()),
             sessions: Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None),
+            clipboard: None,
             name: "Test host".into(),
             bind: Ipv4Addr::LOCALHOST,
             port: 47989,
@@ -1896,7 +2000,28 @@ mod tests {
             stopped: AtomicBool::new(false),
         };
 
-        let host = test_host(identity);
+        let mut host = test_host(identity);
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let channel = observed_channel(client_cert.as_ref(), address, address, Protocol::Companion);
+        let probe = CompanionRequest {
+            method: "POST".into(),
+            path: clipboard::PATH.into(),
+            body: Zeroizing::new(
+                serde_json::to_vec(&json!({"sessionId": Uuid::new_v4().to_string()})).unwrap(),
+            ),
+        };
+        assert_eq!(
+            host.companion_response(&probe, channel, client_cert.as_ref())
+                .unwrap(),
+            (404, json!({"error":"unsupported"}))
+        );
+        // No actual clipboard process is called for an inactive session.
+        host.clipboard = Some(directory.path().join("missing fixture helper"));
+        assert_eq!(
+            host.companion_response(&probe, channel, client_cert.as_ref())
+                .unwrap(),
+            (403, json!({"error":"session_required"}))
+        );
         let device = host
             .device_command("devices", std::iter::empty())
             .unwrap()
@@ -1906,12 +2031,10 @@ mod tests {
             .device_command("device-enabled", [id, "False"].into_iter())
             .is_err());
         assert_eq!(host.identity.tls().unwrap().1, [client_cert.clone()]);
-        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        host.access.lock().unwrap().prepare(
-            Uuid::new_v4(),
-            observed_channel(client_cert.as_ref(), address, address, Protocol::Companion),
-            12,
-        );
+        host.access
+            .lock()
+            .unwrap()
+            .prepare(Uuid::new_v4(), channel, 12);
 
         let disabled = host
             .device_command("device-enabled", [id, "false"].into_iter())
