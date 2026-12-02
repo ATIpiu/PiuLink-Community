@@ -374,6 +374,10 @@
     <string name="stream_quick_settings">Stream settings</string>
     <string name="stream_disconnect">Disconnect</string>
     <string name="background_stream_unavailable">Picture-in-Picture is unavailable on this device</string>
+    <string name="p2p_keepalive_channel">P2P connection</string>
+    <string name="p2p_keepalive_active">PiuLink P2P connection is active</string>
+    <string name="p2p_keepalive_detail">Keep the connection available in the background</string>
+    <string name="p2p_keepalive_disconnect">Disconnect P2P</string>
     <string name="background_stream_channel">Background stream</string>
     <string name="background_stream_channel_summary">Keeps the current PiuLink session ready while another app is open</string>
     <string name="background_stream_active">PiuLink is running in the background</string>

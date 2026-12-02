@@ -25,6 +25,7 @@ public final class PiuLinkApplication extends Application {
             public void onActivityResumed(Activity activity) {
                 if (activity instanceof AppView) resumedAppLists.add((AppView) activity);
                 com.limelight.piulink.transfer.FileReceiveService.start(activity);
+                com.limelight.computers.P2pKeepAliveService.ensureRunning(activity);
             }
             public void onActivityCreated(android.app.Activity a, android.os.Bundle b) { }
             public void onActivityStarted(android.app.Activity a) { }

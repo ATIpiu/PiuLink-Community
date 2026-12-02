@@ -506,6 +506,7 @@ public class ComputerManagerService extends Service {
                 if (link != null) rememberAcceptedInvitation(found.uuid, link);
                 com.limelight.piulink.access.DeviceAccessFlow.remember(ComputerManagerService.this,
                         found.uuid, pin, found.activeAddress.address, access.launchPermit, access.method);
+                DirectInviteTunnel.retainVerified(ComputerManagerService.this, found.uuid, found.activeAddress);
                 return true;
             } catch (InterruptedException | IOException failure) { throw failure; }
             catch (Exception failure) { throw new IOException("Device authentication unavailable", failure); }
@@ -642,6 +643,7 @@ public class ComputerManagerService extends Service {
                 if (!saved.uuid.equalsIgnoreCase(peer.uuid) || peer.pairState != PairingManager.PairState.PAIRED) return null;
                 peer.activeAddress = address;
                 peer.serverCert = saved.serverCert;
+                DirectInviteTunnel.retainVerified(ComputerManagerService.this, saved.uuid, address);
                 return peer;
             } catch (IOException | XmlPullParserException unavailable) {
                 return null;

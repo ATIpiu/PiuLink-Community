@@ -77,6 +77,7 @@ public final class DirectInviteTunnel {
         final Network defaultNetwork, boundNetwork;
         final boolean preferPhysical;
         private final Route route;
+        private volatile boolean retained;
         private final long establishedMs = SystemClock.elapsedRealtime();
 
         boolean retryForExplicitInvite(Context context) {
@@ -97,9 +98,13 @@ public final class DirectInviteTunnel {
 
         boolean current(Context ctx) {
             ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
+            Network visibleDefault = cm.getActiveNetwork();
+            // Android can withhold active-network information in the background.
+            // Reuse a healthy tunnel unless a different bearer is actually observed.
             return session.alive() && preferPhysical == NetHelper.preferPhysicalInviteNetwork(ctx)
-                    && java.util.Objects.equals(defaultNetwork, cm.getActiveNetwork())
-                    && (boundNetwork == null || cm.getNetworkCapabilities(boundNetwork) != null);
+                    && (visibleDefault == null || java.util.Objects.equals(defaultNetwork, visibleDefault))
+                    && (boundNetwork == null || visibleDefault == null
+                            || cm.getNetworkCapabilities(boundNetwork) != null);
         }
     }
 
@@ -409,6 +414,26 @@ public final class DirectInviteTunnel {
         return new JSONObject().put("role", "source").put("clientId", "source")
                 .put("reverseFileTransfer", true)
                 .put("listenHost", listener).put("lease", lease).toString();
+    }
+
+    static void retainVerified(Context context, String hostId, AddressTuple address) {
+        if (hostId == null || address == null) return;
+        Path path = preferredPaths.get(hostId.toLowerCase(java.util.Locale.ROOT));
+        if (path == null || !path.address.equals(address) || !path.session.alive()) return;
+        path.retained = true;
+        P2pKeepAliveService.ensureRunning(context);
+    }
+
+    static boolean hasRetainedPaths() {
+        for (Path path : sessions.values())
+            if (path.retained && path.session.alive()) return true;
+        return false;
+    }
+
+    static void disconnectRetainedPaths() {
+        sessions.forEach((key, path) -> {
+            if (path.retained) stopPath(key, path);
+        });
     }
 
     static void close(String uuid) {

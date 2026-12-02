@@ -270,6 +270,10 @@
     <string name="stream_quick_settings">串流设置</string>
     <string name="stream_disconnect">断开连接</string>
     <string name="background_stream_unavailable">这台设备无法进入画中画模式</string>
+    <string name="p2p_keepalive_channel">P2P 连接</string>
+    <string name="p2p_keepalive_active">PiuLink P2P 通道已连接</string>
+    <string name="p2p_keepalive_detail">在后台保持通道可用</string>
+    <string name="p2p_keepalive_disconnect">断开 P2P</string>
     <string name="background_stream_channel">后台串流</string>
     <string name="background_stream_channel_summary">打开其他应用时保留当前 PiuLink 会话</string>
     <string name="background_stream_active">PiuLink 正在后台保持连接</string>

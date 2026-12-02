@@ -75,6 +75,7 @@
         android:theme="@style/AppTheme">
 
         <service android:name=".piulink.transfer.FileReceiveService" android:exported="false" android:foregroundServiceType="connectedDevice" />
+        <service android:name=".computers.P2pKeepAliveService" android:exported="false" android:foregroundServiceType="connectedDevice" />
         <activity android:name=".piulink.transfer.OpenReceivedFileActivity"
             android:exported="false" android:excludeFromRecents="true" android:taskAffinity=""
             android:theme="@android:style/Theme.NoDisplay" />
