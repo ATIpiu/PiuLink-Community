@@ -190,6 +190,13 @@ type StoredIdentity = (CertificateDer<'static>, Vec<u8>, Zeroizing<Vec<u8>>);
 pub(crate) const SETTINGS_PATH: &str = r"Software\Moonlight Game Streaming Project\Moonlight";
 
 #[cfg(windows)]
+pub(crate) fn remembered_paired_host(
+    address: &crate::devices::Endpoint,
+) -> Result<Option<uuid::Uuid>, String> {
+    registry::remembered_paired_host(address)
+}
+
+#[cfg(windows)]
 pub(crate) struct InviteCredentials {
     pub pin: Option<CertificateDer<'static>>,
     pub certificate: Vec<u8>,
@@ -228,7 +235,7 @@ mod registry {
         System::Registry::{
             RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
             RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
-            REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
+            REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ,
         },
         System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
     };
@@ -236,6 +243,92 @@ mod registry {
     const MAX_VALUE_BYTES: u32 = 128 * 1024;
     const UNPAIRED: RegistryError =
         RegistryError::Data("该地址未绑定到唯一的已配对 Host，请刷新并重新配对。");
+
+    pub(super) fn remembered_paired_host(
+        address: &crate::devices::Endpoint,
+    ) -> Result<Option<uuid::Uuid>, String> {
+        let host = address.host.split('%').next().unwrap_or(&address.host);
+        // The local aliases used by P2P leases can be allocated to other Hosts later.
+        if host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback() || ip.is_unspecified())
+        {
+            return Ok(None);
+        }
+        for attempt in 0..3 {
+            match read_remembered_endpoint(address) {
+                Err(RegistryError::Status(ERROR_KEY_DELETED)) if attempt < 2 => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => return result.map_err(RegistryError::message),
+            }
+        }
+        unreachable!()
+    }
+
+    fn read_remembered_endpoint(
+        address: &crate::devices::Endpoint,
+    ) -> Result<Option<uuid::Uuid>, RegistryError> {
+        let Some(settings) = Key::open(HKEY_CURRENT_USER, &wide(SETTINGS_PATH))? else {
+            return Ok(None);
+        };
+        let Some(hosts) = paired_hosts(&settings)? else {
+            return Ok(None);
+        };
+        let mut matching = Vec::new();
+        for index in 0.. {
+            let Some(name) = hosts.child_name(index)? else {
+                break;
+            };
+            let row = Key::open(hosts.0, &name)?.ok_or(RegistryError::Status(ERROR_KEY_DELETED))?;
+            let Some(name) = row.get("manualaddress")? else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case(address.host.as_bytes()) {
+                continue;
+            }
+            let port = row.port("manualport")?;
+            if port.is_some_and(|port| port != address.port) {
+                continue;
+            }
+            let id = row
+                .get("uuid")?
+                .as_ref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|id| id.parse::<uuid::Uuid>().ok())
+                .filter(|id| !id.is_nil());
+            let has_pin = row
+                .get("srvcert")?
+                .is_some_and(|pem| certificates(unwrap_pem(&pem)).is_ok());
+            matching.push((port, id.filter(|_| has_pin)));
+        }
+        Ok(unique_endpoint_binding(address.port, matching))
+    }
+
+    fn unique_endpoint_binding(
+        expected_port: u16,
+        rows: impl IntoIterator<Item = (Option<u16>, Option<uuid::Uuid>)>,
+    ) -> Option<uuid::Uuid> {
+        let mut found = None;
+        for (port, stored) in rows {
+            if port? != expected_port {
+                continue;
+            }
+            let id = stored?;
+            if found.replace(id).is_some() {
+                return None;
+            }
+        }
+        found
+    }
+
+    fn paired_hosts(settings: &Key) -> Result<Option<Key>, RegistryError> {
+        match settings.subkey("hostsbackup")? {
+            Some(backup) => Ok(Some(backup)),
+            None => settings.subkey("hosts"),
+        }
+    }
 
     pub(super) fn read(host_id: &str) -> Result<StoredIdentity, String> {
         for attempt in 0..3 {
@@ -367,10 +460,7 @@ mod registry {
         let Some(settings) = Key::open(HKEY_CURRENT_USER, &wide(SETTINGS_PATH))? else {
             return Ok(None);
         };
-        let hosts = match settings.subkey("hostsbackup")? {
-            Some(backup) => Some(backup),
-            None => settings.subkey("hosts")?,
-        };
+        let hosts = paired_hosts(&settings)?;
         let mut pin = None;
         if let Some(hosts) = hosts {
             for index in 0.. {
@@ -473,13 +563,24 @@ mod registry {
                 // QSettings stores a printable QByteArray as a Windows string.
                 let value = Zeroizing::new(format!("@ByteArray({pem})"));
                 Ok(Zeroizing::new(
-                    value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+                    value
+                        .encode_utf16()
+                        .chain([0])
+                        .flat_map(u16::to_le_bytes)
+                        .collect::<Vec<_>>(),
                 ))
             };
             let private_data = serialize(&identity.private_key)?;
             let certificate_data = serialize(&identity.certificate)?;
             let write = |name: &[u16], data: &[u8]| unsafe {
-                RegSetValueExW(self.0, name.as_ptr(), 0, REG_SZ, data.as_ptr(), data.len() as u32)
+                RegSetValueExW(
+                    self.0,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr(),
+                    data.len() as u32,
+                )
             };
             let private = wide("key");
             let result = write(&private, &private_data);
@@ -531,6 +632,43 @@ mod registry {
         }
 
         fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, RegistryError> {
+            let Some((kind, mut bytes)) = self.raw(name)? else {
+                return Ok(None);
+            };
+            match kind {
+                REG_BINARY => {
+                    while bytes.last() == Some(&0) {
+                        bytes.pop();
+                    }
+                    Ok(Some(bytes))
+                }
+                REG_SZ => decode_registry_text(&bytes)
+                    .map(|text| Some(Zeroizing::new(text.into_bytes())))
+                    .ok_or(RegistryError::Data("本地配对记录的文本编码无效。")),
+                _ => Err(RegistryError::Data("本地配对记录的格式不受支持。")),
+            }
+        }
+
+        fn port(&self, name: &str) -> Result<Option<u16>, RegistryError> {
+            Ok(self.raw(name)?.and_then(|(kind, bytes)| {
+                let value = match kind {
+                    REG_DWORD => bytes
+                        .as_slice()
+                        .try_into()
+                        .ok()
+                        .map(u32::from_le_bytes)
+                        .map(u64::from),
+                    REG_QWORD => bytes.as_slice().try_into().ok().map(u64::from_le_bytes),
+                    REG_SZ => decode_registry_text(&bytes).and_then(|text| text.parse().ok()),
+                    _ => None,
+                };
+                value
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|port| *port != 0)
+            }))
+        }
+
+        fn raw(&self, name: &str) -> Result<Option<(u32, Zeroizing<Vec<u8>>)>, RegistryError> {
             let name = wide(name);
             let mut length = 0;
             let mut kind = 0;
@@ -549,7 +687,7 @@ mod registry {
                 ERROR_SUCCESS => {}
                 code => return Err(RegistryError::Status(code)),
             }
-            if length > MAX_VALUE_BYTES || !matches!(kind, REG_BINARY | REG_SZ) {
+            if length > MAX_VALUE_BYTES {
                 return Err(RegistryError::Data("本地配对记录的格式不受支持。"));
             }
             let mut bytes = Zeroizing::new(vec![0u8; length as usize]);
@@ -567,32 +705,57 @@ mod registry {
                 return Err(RegistryError::Status(result));
             }
             bytes.truncate(length as usize);
-            match kind {
-                REG_BINARY => {
-                    while bytes.last() == Some(&0) {
-                        bytes.pop();
-                    }
-                    Ok(Some(bytes))
-                }
-                REG_SZ if bytes.len() % 2 == 0 => {
-                    let decoded = char::decode_utf16(
-                        bytes
-                            .chunks_exact(2)
-                            .map(|byte| u16::from_le_bytes([byte[0], byte[1]]))
-                            .take_while(|code| *code != 0),
-                    )
-                    .collect::<Result<String, _>>()
-                    .map_err(|_| RegistryError::Data("本地配对记录的文本编码无效。"))?;
-                    Ok(Some(Zeroizing::new(decoded.into_bytes())))
-                }
-                _ => Err(RegistryError::Data("本地配对记录的格式不受支持。")),
-            }
+            Ok(Some((kind, bytes)))
         }
+    }
+
+    fn decode_registry_text(bytes: &[u8]) -> Option<String> {
+        if bytes.len() % 2 != 0 {
+            return None;
+        }
+        char::decode_utf16(
+            bytes
+                .chunks_exact(2)
+                .map(|byte| u16::from_le_bytes([byte[0], byte[1]]))
+                .take_while(|code| *code != 0),
+        )
+        .collect::<Result<_, _>>()
+        .ok()
     }
 
     impl Drop for Key {
         fn drop(&mut self) {
             unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    #[cfg(test)]
+    mod endpoint_tests {
+        use super::*;
+
+        #[test]
+        fn permits_only_one_paired_record_for_the_exact_known_port() {
+            let first = uuid::Uuid::new_v4();
+            let second = uuid::Uuid::new_v4();
+            assert_eq!(
+                unique_endpoint_binding(
+                    48000,
+                    [(Some(47989), Some(first)), (Some(48000), Some(second))]
+                ),
+                Some(second)
+            );
+            assert_eq!(
+                unique_endpoint_binding(
+                    48000,
+                    [(Some(48000), Some(first)), (Some(48000), Some(second))]
+                ),
+                None
+            );
+            assert_eq!(
+                unique_endpoint_binding(48000, [(None, Some(first)), (Some(48000), Some(second))]),
+                None
+            );
+            assert_eq!(unique_endpoint_binding(48000, [(Some(48000), None)]), None);
         }
     }
 }

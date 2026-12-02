@@ -52,6 +52,7 @@ pub(crate) fn target(input: &str) -> Result<Target, Error> {
             metadata: TargetMetadata {
                 raw_address: String::new(),
                 invite_link: Some(Zeroizing::new(input.trim().to_owned())),
+                expected_host: None,
             },
             device: None,
             mac: None,
@@ -70,6 +71,7 @@ pub(crate) fn target(input: &str) -> Result<Target, Error> {
         metadata: TargetMetadata {
             raw_address: endpoint.moonlight_target(),
             invite_link: None,
+            expected_host: None,
         },
         device: None,
         mac: None,

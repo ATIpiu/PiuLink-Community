@@ -607,8 +607,8 @@ pub fn run() -> io::Result<()> {
         let hdr_ready = if config.hdr {
             let frame = letterbox(
                 state.viewport(window),
-                config.width.max(1) as i32,
-                config.height.max(1) as i32,
+                config.width.clamp(1, 8192) as i32,
+                config.height.clamp(1, 8192) as i32,
             );
             if let Ok(surface) = VideoSurface::new(window, frame, VideoColor::Hdr10) {
                 state.surface.replace(Some(surface));

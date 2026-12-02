@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod enet;
+
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_millis(250);
 const MAX_MESSAGE: usize = 128 * 1024;
@@ -142,11 +144,12 @@ pub struct MediaSetup {
 pub fn negotiate(request: &SetupRequest<'_>, stopped: &AtomicBool) -> io::Result<MediaSetup> {
     let video_profile = request.video_profile()?;
     let [major, minor, patch, _] = request.version;
-    if major < 5 || ((5..=7).contains(&major) && patch < 404) {
+    if major < 5 {
         return Err(unsupported(
-            "This host requires the older RTSP/ENet handshake",
+            "GameStream versions before generation 5 are unsupported",
         ));
     }
+    let legacy_enet = (5..=7).contains(&major) && patch < 404;
     if request.width == 0
         || request.width > 8192
         || request.height == 0
@@ -162,12 +165,21 @@ pub fn negotiate(request: &SetupRequest<'_>, stopped: &AtomicBool) -> io::Result
         8 => 0x63f,
         _ => return Err(invalid("Invalid audio channel count")),
     };
-    let (peer, encrypted) = session_peer(request.peer, request.session_url)?;
+    let (peer, encrypted) = session_peer(request.peer, request.session_url, legacy_enet)?;
     let authority = peer.to_string();
-    let base_target = format!(
-        "{}://{authority}",
-        if encrypted { "rtspenc" } else { "rtsp" }
-    );
+    let base_target = if legacy_enet {
+        if request.bitrate_kbps >= 15_000 && (request.local || request.channels == 2) {
+            format!("rtspru://{authority}")
+        } else {
+            // GFE uses the advertised target to decide whether to send high-bitrate audio.
+            format!("rtspru://0.0.0.0:{}", peer.port())
+        }
+    } else {
+        format!(
+            "{}://{authority}",
+            if encrypted { "rtspenc" } else { "rtsp" }
+        )
+    };
     let client_version = match major {
         5 => 12,
         6 => 13,
@@ -176,8 +188,14 @@ pub fn negotiate(request: &SetupRequest<'_>, stopped: &AtomicBool) -> io::Result
     let mut rtsp = Rtsp {
         peer,
         authority: &authority,
+        enet: if legacy_enet {
+            Some(enet::Enet::connect(peer, stopped)?)
+        } else {
+            None
+        },
         key: encrypted.then_some(request.key),
         client_version,
+        major,
         stopped,
         request_seq: 0,
         server_seq: 0,
@@ -212,19 +230,18 @@ pub fn negotiate(request: &SetupRequest<'_>, stopped: &AtomicBool) -> io::Result
     let video = rtsp.setup("streamid=video/0/0", Some(session))?;
     let control = rtsp.setup(control_target, Some(session))?;
     for other in [&video, &control] {
-        if other
+        let other_session = other
             .get("session")
             .and_then(|field| field.split(';').next())
-            .map(str::trim)
-            != Some(session)
-        {
+            .map(str::trim);
+        if other_session != Some(session) && !(legacy_enet && other_session.is_none()) {
             return Err(invalid("RTSP setup replied for a different session"));
         }
     }
-    let video_channel = media_channel(peer, &video)?;
-    let audio_channel = media_channel(peer, &audio)?;
+    let video_channel = media_channel(peer, &video, legacy_enet.then_some(47998))?;
+    let audio_channel = media_channel(peer, &audio, legacy_enet.then_some(48000))?;
     let control = (
-        server_address(peer, &control)?,
+        server_address(peer, &control, legacy_enet.then_some(47999))?,
         control
             .get("x-ss-connect-data")
             .and_then(|value| value.parse::<u32>().ok())
@@ -299,8 +316,10 @@ pub fn negotiate(request: &SetupRequest<'_>, stopped: &AtomicBool) -> io::Result
 struct Rtsp<'a> {
     peer: SocketAddr,
     authority: &'a str,
+    enet: Option<enet::Enet>,
     key: Option<&'a [u8; 16]>,
     client_version: i32,
+    major: i32,
     stopped: &'a AtomicBool,
     request_seq: u32,
     server_seq: u32,
@@ -308,7 +327,12 @@ struct Rtsp<'a> {
 
 impl Rtsp<'_> {
     fn setup(&mut self, target: &str, session: Option<&str>) -> io::Result<Response> {
-        let mut headers = vec![("Transport", "unicast;X-GS-ClientPort=50000-50001"), DATE];
+        let transport = if self.enet.is_some() && self.major < 6 {
+            " "
+        } else {
+            "unicast;X-GS-ClientPort=50000-50001"
+        };
+        let mut headers = vec![("Transport", transport), DATE];
         if let Some(session) = session {
             headers.push(("Session", session));
         }
@@ -326,7 +350,6 @@ impl Rtsp<'_> {
             .request_seq
             .checked_add(1)
             .ok_or_else(|| invalid("RTSP sequence exhausted"))?;
-        let deadline = Instant::now() + EXCHANGE_TIMEOUT;
         let mut message = vec![
             0;
             if self.key.is_some() {
@@ -337,13 +360,41 @@ impl Rtsp<'_> {
         ];
         write!(
             message,
-            "{method} {target} RTSP/1.0\r\nCSeq: {}\r\nX-GS-ClientVersion: {}\r\nHost: {}\r\n",
-            self.request_seq, self.client_version, self.authority
+            "{method} {target} RTSP/1.0\r\nCSeq: {}\r\nX-GS-ClientVersion: {}\r\n",
+            self.request_seq, self.client_version
         )?;
+        if self.enet.is_none() {
+            write!(message, "Host: {}\r\n", self.authority)?;
+        }
         for (name, value) in headers {
             write!(message, "{name}: {value}\r\n")?;
         }
-        write!(message, "Content-Length: {}\r\n\r\n", body.len())?;
+        if self.enet.is_none() || !body.is_empty() {
+            write!(message, "Content-Length: {}\r\n", body.len())?;
+        }
+        message.extend_from_slice(b"\r\n");
+        let response = if let Some(enet) = &mut self.enet {
+            enet.exchange(
+                self.stopped,
+                self.request_seq,
+                message,
+                body,
+                method == "DESCRIBE",
+            )?
+        } else {
+            self.exchange_tcp(message, body)?
+        };
+        if response.status != 200 {
+            return Err(io::Error::other(format!(
+                "RTSP {method} returned status {}",
+                response.status
+            )));
+        }
+        Ok(response)
+    }
+
+    fn exchange_tcp(&mut self, mut message: Vec<u8>, body: &[u8]) -> io::Result<Response> {
+        let deadline = Instant::now() + EXCHANGE_TIMEOUT;
         message.extend_from_slice(body);
         if let Some(key) = self.key {
             if !rtsp_record::seal(key, false, self.request_seq, &mut message) {
@@ -355,13 +406,13 @@ impl Rtsp<'_> {
         stream.set_read_timeout(Some(POLL))?;
         stream.set_write_timeout(Some(POLL))?;
         for chunk in message.chunks(536) {
-            self.check_deadline(deadline)?;
+            check_deadline(self.stopped, deadline)?;
             stream.write_all(chunk)?;
         }
         let mut reply = Vec::new();
         let mut block = [0; 4096];
         loop {
-            self.check_deadline(deadline)?;
+            check_deadline(self.stopped, deadline)?;
             match stream.read(&mut block) {
                 Ok(0) => break,
                 Ok(size) if size <= MAX_MESSAGE - reply.len() => {
@@ -398,19 +449,12 @@ impl Rtsp<'_> {
         } else {
             reply.as_slice()
         };
-        let response = Response::parse(clear, self.request_seq)?;
-        if response.status != 200 {
-            return Err(io::Error::other(format!(
-                "RTSP {method} returned status {}",
-                response.status
-            )));
-        }
-        Ok(response)
+        Response::parse(clear, self.request_seq)
     }
 
     fn connect(&self, deadline: Instant) -> io::Result<TcpStream> {
         loop {
-            self.check_deadline(deadline)?;
+            check_deadline(self.stopped, deadline)?;
             match TcpStream::connect_timeout(&self.peer, POLL) {
                 Ok(stream) => return Ok(stream),
                 Err(error)
@@ -422,21 +466,21 @@ impl Rtsp<'_> {
             }
         }
     }
+}
 
-    fn check_deadline(&self, deadline: Instant) -> io::Result<()> {
-        if self.stopped.load(Ordering::Acquire) {
-            Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Stream setup cancelled",
-            ))
-        } else if Instant::now() >= deadline {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "RTSP exchange timed out",
-            ))
-        } else {
-            Ok(())
-        }
+fn check_deadline(stopped: &AtomicBool, deadline: Instant) -> io::Result<()> {
+    if stopped.load(Ordering::Acquire) {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Stream setup cancelled",
+        ))
+    } else if Instant::now() >= deadline {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "RTSP exchange timed out",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -448,6 +492,15 @@ struct Response {
 
 impl Response {
     fn parse(message: &[u8], sequence: u32) -> io::Result<Self> {
+        let (mut response, body) = Self::parse_header(message, sequence)?;
+        if body.len() != response.body_length()?.unwrap_or(0) {
+            return Err(invalid("RTSP body length does not match its header"));
+        }
+        response.body.extend_from_slice(body);
+        Ok(response)
+    }
+
+    fn parse_header(message: &[u8], sequence: u32) -> io::Result<(Self, &[u8])> {
         let end = message
             .windows(4)
             .position(|part| part == b"\r\n\r\n")
@@ -486,18 +539,17 @@ impl Response {
         {
             return Err(invalid("RTSP response sequence does not match the request"));
         }
-        let body = &message[end + 4..];
-        let length = match response.get("content-length") {
-            Some(value) => value
-                .parse::<usize>()
-                .map_err(|_| invalid("Invalid RTSP content length"))?,
-            None => 0,
-        };
-        if body.len() != length {
-            return Err(invalid("RTSP body length does not match its header"));
-        }
-        response.body.extend_from_slice(body);
-        Ok(response)
+        Ok((response, &message[end + 4..]))
+    }
+
+    fn body_length(&self) -> io::Result<Option<usize>> {
+        self.get("content-length")
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| invalid("Invalid RTSP content length"))
+            })
+            .transpose()
     }
 
     fn get(&self, name: &str) -> Option<&str> {
@@ -508,7 +560,11 @@ impl Response {
     }
 }
 
-fn server_address(mut peer: SocketAddr, response: &Response) -> io::Result<SocketAddr> {
+fn server_address(
+    mut peer: SocketAddr,
+    response: &Response,
+    fallback: Option<u16>,
+) -> io::Result<SocketAddr> {
     let port = response
         .get("transport")
         .and_then(|value| {
@@ -518,12 +574,17 @@ fn server_address(mut peer: SocketAddr, response: &Response) -> io::Result<Socke
         })
         .and_then(|value| value.split('-').next()?.parse::<u16>().ok())
         .filter(|&port| port != 0)
+        .or(fallback)
         .ok_or_else(|| invalid("Host did not provide a media port"))?;
     peer.set_port(port);
     Ok(peer)
 }
 
-fn media_channel(peer: SocketAddr, response: &Response) -> io::Result<Channel> {
+fn media_channel(
+    peer: SocketAddr,
+    response: &Response,
+    fallback: Option<u16>,
+) -> io::Result<Channel> {
     let ping = response
         .get("x-ss-ping-payload")
         .map(|value| {
@@ -534,7 +595,7 @@ fn media_channel(peer: SocketAddr, response: &Response) -> io::Result<Channel> {
         })
         .transpose()?;
     Ok(Channel {
-        peer: server_address(peer, response)?,
+        peer: server_address(peer, response, fallback)?,
         ping,
     })
 }
@@ -547,7 +608,11 @@ fn sdp_value(description: &str, name: &str) -> Option<u32> {
         .and_then(|(_, value)| value.trim().parse().ok())
 }
 
-fn session_peer(mut peer: SocketAddr, url: &str) -> io::Result<(SocketAddr, bool)> {
+fn session_peer(
+    mut peer: SocketAddr,
+    url: &str,
+    legacy_enet: bool,
+) -> io::Result<(SocketAddr, bool)> {
     if url.len() > 1024 || !url.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(invalid("Invalid RTSP session URL"));
     }
@@ -555,8 +620,10 @@ fn session_peer(mut peer: SocketAddr, url: &str) -> io::Result<(SocketAddr, bool
         .split_once("://")
         .ok_or_else(|| invalid("Invalid RTSP scheme"))?;
     let encrypted = match scheme {
-        "rtspenc" => true,
+        "rtspenc" if !legacy_enet => true,
+        "rtspenc" => return Err(unsupported("Encrypted RTSP requires TCP")),
         "rtsp" => false,
+        "rtspru" if legacy_enet => false,
         _ => return Err(invalid("Invalid RTSP scheme")),
     };
     let authority = value.split('/').next().unwrap_or_default();
@@ -564,18 +631,30 @@ fn session_peer(mut peer: SocketAddr, url: &str) -> io::Result<(SocketAddr, bool
         return Err(invalid("Invalid RTSP authority"));
     }
     let port = if let Some(remainder) = authority.strip_prefix('[') {
-        remainder
+        let (_, suffix) = remainder
             .split_once(']')
-            .and_then(|(_, rest)| rest.strip_prefix(':'))
+            .ok_or_else(|| invalid("Invalid RTSP authority"))?;
+        if suffix.is_empty() {
+            None
+        } else {
+            Some(
+                suffix
+                    .strip_prefix(':')
+                    .ok_or_else(|| invalid("Invalid RTSP authority"))?,
+            )
+        }
     } else {
         authority.split_once(':').map(|(_, port)| port)
-    }
-    .ok_or_else(|| invalid("The launch response did not provide an RTSP port"))?;
-    let port = port
-        .parse::<u16>()
-        .ok()
-        .filter(|&port| port != 0)
-        .ok_or_else(|| invalid("Invalid RTSP port"))?;
+    };
+    let port = match port {
+        Some(port) => port
+            .parse::<u16>()
+            .ok()
+            .filter(|&port| port != 0)
+            .ok_or_else(|| invalid("Invalid RTSP port"))?,
+        None if legacy_enet => 48010,
+        None => return Err(invalid("The launch response did not provide an RTSP port")),
+    };
     peer.set_port(port);
     Ok((peer, encrypted))
 }

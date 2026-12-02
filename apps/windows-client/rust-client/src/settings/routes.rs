@@ -1,0 +1,355 @@
+use super::{confirm, open_panel, set_text, wide, Bounds, Dialog, Page, Typography, Work, CLOSE};
+use crate::{
+    auth_dialog::field_text,
+    commands::Device,
+    devices::routes::{self, RouteInfo, RouteKind},
+};
+use std::path::Path;
+use uuid::Uuid;
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM},
+    UI::{
+        Controls::EM_SETLIMITTEXT, Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*,
+    },
+};
+use zeroize::Zeroizing;
+
+pub(super) const LIST: u16 = 560;
+const REFRESH: u16 = 561;
+const SELECTED_LABEL: u16 = 562;
+const RENAME: u16 = 563;
+const REMOVE: u16 = 564;
+const ACTIVATE: u16 = 565;
+const ADDRESS: u16 = 566;
+const NEW_LABEL: u16 = 567;
+const ADD: u16 = 568;
+const ROUTE_DETAIL: u16 = 569;
+const LABEL_LIMIT: usize = 64;
+const ADDRESS_LIMIT: usize = 4096;
+
+pub(super) struct Panel {
+    profile: String,
+    pub(super) applied: Option<Device>,
+    pub(super) closing: bool,
+    list: Vec<RouteInfo>,
+}
+
+pub(super) enum Outcome {
+    Catalog {
+        list: Vec<RouteInfo>,
+        selection: Option<Uuid>,
+        message: &'static str,
+        added: bool,
+    },
+    Activated(Device),
+}
+
+pub(crate) unsafe fn edit_routes(
+    owner: HWND,
+    executable: &Path,
+    profile: &str,
+) -> Result<Option<Device>, String> {
+    open_panel(
+        owner,
+        executable,
+        Page::Routes,
+        Some(Panel {
+            profile: profile.to_owned(),
+            applied: None,
+            closing: false,
+            list: Vec::new(),
+        }),
+    )
+}
+
+impl Dialog {
+    pub(super) unsafe fn initialize_routes(&mut self) {
+        let frame = Bounds::new;
+        let page = Some(Page::Routes);
+        self.text(
+            "可为同一台电脑保存局域网、其他网络地址或 PiuLink 邀请。切换线路前会验证主机身份。",
+            frame(28, 73, 572, 30),
+            page,
+        );
+        self.button("刷新", REFRESH, frame(616, 69, 108, 35), page);
+        self.add(
+            "LISTBOX",
+            "",
+            WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
+            LIST,
+            frame(48, 137, 652, 137),
+            page,
+            Typography::Body,
+        );
+        self.add(
+            "STATIC",
+            "",
+            0,
+            ROUTE_DETAIL,
+            frame(48, 282, 652, 22),
+            page,
+            Typography::Body,
+        );
+        self.text("线路名称", frame(48, 317, 81, 23), page);
+        self.route_edit(SELECTED_LABEL, frame(131, 312, 218, 30), LABEL_LIMIT);
+        self.button("重命名", RENAME, frame(359, 309, 101, 35), page);
+        self.button("删除", REMOVE, frame(470, 309, 92, 35), page);
+        self.button("设为当前线路", ACTIVATE, frame(572, 309, 128, 35), page);
+        self.text("添加备用线路", frame(48, 365, 195, 25), page);
+        self.text("地址或邀请链接", frame(48, 404, 111, 23), page);
+        self.route_edit(ADDRESS, frame(165, 399, 535, 30), ADDRESS_LIMIT);
+        self.text("线路名称（可选）", frame(48, 451, 119, 23), page);
+        self.route_edit(NEW_LABEL, frame(165, 446, 399, 30), LABEL_LIMIT);
+        self.button("添加线路", ADD, frame(574, 443, 126, 35), page);
+        self.route_buttons();
+    }
+
+    unsafe fn route_edit(&mut self, id: u16, bounds: Bounds, limit: usize) {
+        let handle = self.add(
+            "EDIT",
+            "",
+            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            id,
+            bounds,
+            Some(Page::Routes),
+            Typography::Body,
+        );
+        SendMessageW(handle, EM_SETLIMITTEXT, limit, 0);
+    }
+
+    pub(super) unsafe fn load_routes(&mut self) {
+        let Some(panel) = &self.routes else { return };
+        let profile = panel.profile.clone();
+        let selection = self.selected_route().map(|route| route.id);
+        self.started("正在读取连接线路…", move |_| {
+            let list = routes::list(&profile)?;
+            Ok(catalog(list, selection, "", false))
+        });
+    }
+
+    unsafe fn selected_route(&self) -> Option<&RouteInfo> {
+        let panel = self.routes.as_ref()?;
+        let index = SendMessageW(self.route_control(LIST), LB_GETCURSEL, 0, 0);
+        panel.list.get(usize::try_from(index).ok()?)
+    }
+
+    pub(super) unsafe fn route_selection_changed(&self) {
+        let selected = self.selected_route();
+        let label = selected
+            .map(|route| field_text(&route.label, LABEL_LIMIT))
+            .unwrap_or_default();
+        set_text(self.route_control(SELECTED_LABEL), &label);
+        let detail = match selected {
+            None => "暂无可选线路。".to_owned(),
+            Some(route) if !route.active => route
+                .last_used
+                .as_deref()
+                .map(|used| format!("上次使用 {}", field_text(used, 50)))
+                .unwrap_or_else(|| "切换前将验证这台电脑的身份。".to_owned()),
+            Some(_) => "新连接使用此线路。".to_owned(),
+        };
+        set_text(self.route_control(ROUTE_DETAIL), &detail);
+        self.route_buttons();
+    }
+
+    pub(super) unsafe fn route_buttons(&self) {
+        let idle = self.cancellation.is_none();
+        let selected = self.selected_route();
+        let alternate = selected.is_some_and(|route| !route.active);
+        for (id, enabled) in [
+            (LIST, idle),
+            (REFRESH, idle),
+            (SELECTED_LABEL, idle && selected.is_some()),
+            (RENAME, idle && selected.is_some()),
+            (ACTIVATE, idle && alternate),
+            (REMOVE, idle && alternate),
+            (ADDRESS, idle),
+            (NEW_LABEL, idle),
+            (ADD, idle),
+        ] {
+            EnableWindow(self.route_control(id), i32::from(enabled));
+        }
+    }
+
+    pub(super) unsafe fn route_command(&mut self, id: u16) {
+        if id == CLOSE {
+            self.close();
+            return;
+        }
+        if self.cancellation.is_some() {
+            return;
+        }
+        let Some(panel) = &self.routes else { return };
+        let profile = panel.profile.clone();
+        let selection = self.selected_route().map(|route| (route.id, route.active));
+        match (id, selection) {
+            (REFRESH, _) => self.load_routes(),
+            (ADD, _) => {
+                let address = read(self.route_control(ADDRESS), ADDRESS_LIMIT);
+                let label = read(self.route_control(NEW_LABEL), LABEL_LIMIT);
+                if address.trim().is_empty() {
+                    self.status("请填写 IP 地址、主机名或 PiuLink 邀请链接。");
+                    return;
+                }
+                self.started("正在保存备用线路…", move |cancel| {
+                    let list = routes::add(&profile, address.trim(), label.trim(), cancel)?;
+                    Ok(catalog(list, None, "备用线路已添加。", true))
+                });
+            }
+            (RENAME, Some((route, _))) => {
+                let label = read(self.route_control(SELECTED_LABEL), LABEL_LIMIT);
+                if label.trim().is_empty() {
+                    self.status("请输入新的线路名称。");
+                    return;
+                }
+                self.started("正在保存线路名称…", move |cancel| {
+                    let list = routes::rename(&profile, route, label.trim(), cancel)?;
+                    Ok(catalog(list, Some(route), "线路名称已保存。", false))
+                });
+            }
+            (REMOVE, Some((route, false)))
+                if confirm(self.hwnd, "删除选中的备用线路？", "删除连接线路") =>
+            {
+                self.started("正在删除备用线路…", move |cancel| {
+                    let list = routes::remove(&profile, route, cancel)?;
+                    Ok(catalog(list, None, "备用线路已删除。", false))
+                });
+            }
+            (ACTIVATE, Some((route, false))) => {
+                self.started("正在验证并切换线路…", move |cancel| {
+                    routes::activate(&profile, route, cancel)
+                        .map(Outcome::Activated)
+                        .map(Work::Routes)
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) unsafe fn routes_complete(&mut self, outcome: Outcome) {
+        let Some(panel) = &mut self.routes else {
+            return;
+        };
+        match outcome {
+            Outcome::Activated(device) => {
+                panel.applied = Some(device);
+                DestroyWindow(self.hwnd);
+            }
+            Outcome::Catalog {
+                list,
+                selection,
+                message,
+                added,
+            } => {
+                panel.list = list;
+                let field = GetDlgItem(self.hwnd, i32::from(LIST));
+                SendMessageW(field, LB_RESETCONTENT, 0, 0);
+                for route in &panel.list {
+                    SendMessageW(
+                        field,
+                        LB_ADDSTRING,
+                        0,
+                        wide(&row_text(route)).as_ptr() as LPARAM,
+                    );
+                }
+                let index = route_index(&panel.list, selection);
+                SendMessageW(field, LB_SETCURSEL, index, 0);
+                if added {
+                    set_text(self.route_control(ADDRESS), "");
+                    set_text(self.route_control(NEW_LABEL), "");
+                }
+                self.route_selection_changed();
+                self.status(message);
+            }
+        }
+    }
+
+    unsafe fn route_control(&self, id: u16) -> HWND {
+        GetDlgItem(self.hwnd, i32::from(id))
+    }
+}
+
+fn catalog(
+    list: Vec<RouteInfo>,
+    selection: Option<Uuid>,
+    message: &'static str,
+    added: bool,
+) -> Work {
+    Work::Routes(Outcome::Catalog {
+        list,
+        selection,
+        message,
+        added,
+    })
+}
+
+unsafe fn read(control: HWND, limit: usize) -> Zeroizing<String> {
+    let mut words = Zeroizing::new(vec![0u16; limit + 1]);
+    let length = GetWindowTextW(control, words.as_mut_ptr(), words.len() as i32).max(0) as usize;
+    Zeroizing::new(String::from_utf16_lossy(&words[..length]))
+}
+
+fn route_index(list: &[RouteInfo], selection: Option<Uuid>) -> usize {
+    selection
+        .and_then(|id| list.iter().position(|route| route.id == id))
+        .or_else(|| list.iter().position(|route| route.active))
+        .unwrap_or(0)
+}
+
+fn row_text(route: &RouteInfo) -> String {
+    let kind = match route.kind {
+        RouteKind::Direct => "网络地址",
+        RouteKind::Invite => "PiuLink 邀请",
+    };
+    let state = if route.active { "当前" } else { "备用" };
+    let label = field_text(&route.label, 52);
+    match (&route.kind, &route.address) {
+        (RouteKind::Direct, Some(address)) => format!(
+            "{state}  ·  {label}  ·  {kind}  ·  {}",
+            field_text(address, 105)
+        ),
+        _ => format!("{state}  ·  {label}  ·  {kind}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(number: u128, kind: RouteKind, active: bool) -> RouteInfo {
+        RouteInfo {
+            id: Uuid::from_u128(number),
+            label: "Workstation".into(),
+            kind,
+            address: None,
+            active,
+            last_used: None,
+        }
+    }
+
+    #[test]
+    fn rows_never_show_invitation_addresses_and_label_direction_controls() {
+        let mut invite = route(1, RouteKind::Invite, false);
+        invite.label = "Work\u{202e}station".into();
+        invite.address = Some("https://example.invalid/i/private".into());
+        assert_eq!(row_text(&invite), "备用  ·  Work station  ·  PiuLink 邀请");
+        let mut direct = route(2, RouteKind::Direct, true);
+        direct.address = Some("192.168.1.10".into());
+        assert_eq!(
+            row_text(&direct),
+            "当前  ·  Workstation  ·  网络地址  ·  192.168.1.10"
+        );
+    }
+
+    #[test]
+    fn keeps_the_selected_route_across_reordering_or_falls_back_to_active() {
+        let list = [
+            route(1, RouteKind::Direct, false),
+            route(3, RouteKind::Invite, false),
+            route(2, RouteKind::Direct, true),
+        ];
+        assert_eq!(route_index(&list, Some(Uuid::from_u128(3))), 1);
+        assert_eq!(route_index(&list, Some(Uuid::from_u128(4))), 2);
+        assert_eq!(route_index(&list, None), 2);
+    }
+}

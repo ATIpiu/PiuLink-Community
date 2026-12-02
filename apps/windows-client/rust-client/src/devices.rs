@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 pub(crate) mod cli;
 mod network;
 mod repository;
+pub(crate) mod routes;
 
 pub(crate) use network::{is_local_approval_route, DirectInviteError, Invite};
 use repository::Repository;
@@ -99,6 +100,7 @@ fn is_hostname(host: &str) -> bool {
 pub(crate) struct TargetMetadata {
     pub raw_address: String,
     pub invite_link: Option<Zeroizing<String>>,
+    expected_host: Option<Uuid>,
 }
 
 #[derive(Debug)]
@@ -137,6 +139,7 @@ pub(crate) fn target_metadata(target: &str) -> Result<TargetMetadata, String> {
         return Ok(TargetMetadata {
             raw_address: String::new(),
             invite_link: Some(Zeroizing::new(target.trim().to_owned())),
+            expected_host: None,
         });
     }
     let repository = Repository::local()?;
@@ -147,6 +150,7 @@ pub(crate) fn target_metadata(target: &str) -> Result<TargetMetadata, String> {
     Ok(TargetMetadata {
         raw_address: target.to_owned(),
         invite_link: None,
+        expected_host: None,
     })
 }
 
@@ -154,16 +158,25 @@ pub(crate) fn resolve_metadata(
     metadata: TargetMetadata,
     cancelled: &AtomicBool,
 ) -> Result<(String, Option<crate::invite::Route>), String> {
-    match metadata.invite_link {
+    let (address, route) = match metadata.invite_link {
         Some(link) => {
+            if let Some(expected) = metadata.expected_host {
+                if Invite::parse(&link)?.host_id != expected {
+                    return Err(routes::WRONG_HOST.into());
+                }
+            }
             let route = crate::invite::resolve(&link, &metadata.raw_address, cancelled)?;
-            Ok((route.address().to_owned(), Some(route)))
+            (route.address().to_owned(), Some(route))
         }
-        None => Ok((
+        None => (
             Endpoint::parse(&metadata.raw_address)?.moonlight_target(),
             None,
-        )),
+        ),
+    };
+    if let Some(expected) = metadata.expected_host {
+        routes::verify_paired_host(&address, Some(expected), cancelled)?;
     }
+    Ok((address, route))
 }
 
 pub(crate) fn handle(action: Action, cancelled: &AtomicBool) -> Result<Reply, String> {
@@ -350,6 +363,7 @@ fn edit_profile(
             return Err("邀请设备的地址由 PiuLink 更新。可在此修改设备名称。".into());
         }
         ensure_address_available(profiles, address, Some(id))?;
+        routes::record_address_edit(&mut profiles[index], address)?;
     }
     profiles[index].edit(
         name,

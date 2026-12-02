@@ -1,3 +1,5 @@
+param([switch]$SkipInstaller)
+
 $ErrorActionPreference = 'Stop'
 if ($env:USERNAME -ne 'WDAGUtilityAccount' -or $PSScriptRoot -ine 'C:\PiuLinkQA\Input') {
     throw 'Run this check through the PiuLink Windows Sandbox configuration.'
@@ -5,7 +7,7 @@ if ($env:USERNAME -ne 'WDAGUtilityAccount' -or $PSScriptRoot -ine 'C:\PiuLinkQA\
 
 $results = 'C:\PiuLinkQA\Results'
 $report = [ordered]@{ Status = 'Starting'; Scope = 'InstallAndRestartService'; Started = (Get-Date).ToString('o') }
-$receipt = Join-Path $results 'install-result.json'
+$receipt = Join-Path $results $(if ($SkipInstaller) { 'installed-suite-result.json' } else { 'install-result.json' })
 
 Add-Type -TypeDefinition @'
 using System;
@@ -61,10 +63,15 @@ try {
     $expected = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'suite-version.txt') -Raw).Trim()
     $bundle = Join-Path $PSScriptRoot 'PiuLink-Windows.exe'
     $log = Join-Path $results 'suite-install.log'
-    $installation = Start-Process -FilePath $bundle -ArgumentList "-quiet -norestart -log $log" -WindowStyle Hidden -Wait -PassThru
-    $report.InstallerExitCode = $installation.ExitCode
-    if ($installation.ExitCode -notin 0, 3010) { throw "Suite installer exited $($installation.ExitCode)." }
-    $report.GuestRestartRequired = $installation.ExitCode -eq 3010
+    if (!$SkipInstaller) {
+        $installation = Start-Process -FilePath $bundle -ArgumentList "-quiet -norestart -log $log" -WindowStyle Hidden -PassThru
+        $installation.WaitForExit()
+        $report.InstallerExitCode = $installation.ExitCode
+        if ($installation.ExitCode -notin 0, 3010) { throw "Suite installer exited $($installation.ExitCode)." }
+        $report.GuestRestartRequired = $installation.ExitCode -eq 3010
+    } else {
+        $report.Scope = 'VerifyInstalledSuite'
+    }
     $paths = 'HKLM:/Software/Microsoft/Windows/CurrentVersion/Uninstall/*',
         'HKLM:/Software/WOW6432Node/Microsoft/Windows/CurrentVersion/Uninstall/*'
     $suite = @(Get-ItemProperty $paths -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'PiuLink Windows')
@@ -90,19 +97,15 @@ try {
             throw "The integrated shortcut does not launch the Rust client: $path."
         }
     }
-    $process = Start-Process -FilePath (Join-Path $desktop 'PiuLink.lnk') -PassThru
-    if (!$process.WaitForInputIdle(10000)) { throw 'The native controller did not enter its event loop.' }
-    $deadline = (Get-Date).AddSeconds(10)
-    do {
-        $process.Refresh()
-        if (!$process.HasExited -and $process.MainWindowHandle.ToInt64() -ne 0) { break }
-        Start-Sleep -Milliseconds 200
-    } until ($process.HasExited -or (Get-Date) -ge $deadline)
-    if ($process.HasExited -or $process.MainWindowHandle.ToInt64() -eq 0) {
-        throw 'The native controller did not open a window.'
-    }
+    Start-Process -FilePath (Join-Path $desktop 'PiuLink.lnk')
+    $controller = Wait-NativeWindow 'PiuLinkRustClient' 'PiuLink 控制端' 12
+    [uint32]$controllerPid = 0
+    [void][NativeSuiteCheck]::GetWindowThreadProcessId($controller, [ref]$controllerPid)
+    $process = Get-Process -Id $controllerPid
+    if ($process.Path -ine $client) { throw 'The shortcut did not open the installed Rust controller.' }
     $report.NativeClient = $process.Path
-    $null = $process.CloseMainWindow()
+    [void][NativeSuiteCheck]::PostMessage($controller, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (!$process.WaitForExit(8000)) { throw 'The native controller did not close before the activation check.' }
     if ((Get-Service -Name SunshineService -ErrorAction SilentlyContinue) -or
         (Test-Path -LiteralPath (Join-Path $root 'PiuLink Host/engine/sunshine.exe'))) {
         throw 'The clean installation deployed a legacy Sunshine executable or service.'

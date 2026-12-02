@@ -4,12 +4,15 @@ mod access;
 mod logs;
 #[path = "settings/profile.rs"]
 mod profile;
+#[path = "settings/routes.rs"]
+mod routes;
 #[path = "settings/system.rs"]
 mod system;
 #[path = "settings/update.rs"]
 mod update;
 
 use self::system::{wide, Installation};
+use crate::commands::Device;
 use crate::window_style::{self as style, Bounds, Fonts};
 use std::{
     cell::RefCell,
@@ -34,6 +37,7 @@ use windows_sys::Win32::{
 };
 
 pub(crate) use profile::edit_profile;
+pub(crate) use routes::edit_routes;
 pub(crate) use system::{Appearance, Layout, Theme};
 pub(crate) const APPEARANCE_CHANGED: u32 = WM_APP + 20;
 
@@ -79,14 +83,19 @@ pub(crate) fn record_event(code: &str) {
 }
 
 pub(crate) unsafe fn open(owner: HWND, executable: &Path) -> Result<(), String> {
-    open_panel(owner, executable, Page::Appearance)
+    open_panel(owner, executable, Page::Appearance, None).map(|_| ())
 }
 
 pub(crate) unsafe fn open_local_access(owner: HWND, executable: &Path) -> Result<(), String> {
-    open_panel(owner, executable, Page::Access)
+    open_panel(owner, executable, Page::Access, None).map(|_| ())
 }
 
-unsafe fn open_panel(owner: HWND, executable: &Path, page: Page) -> Result<(), String> {
+unsafe fn open_panel(
+    owner: HWND,
+    executable: &Path,
+    page: Page,
+    routes: Option<routes::Panel>,
+) -> Result<Option<Device>, String> {
     let class_name = wide("PiuLinkNativeSettings");
     let instance = GetModuleHandleW(null());
     let class = WNDCLASSW {
@@ -129,14 +138,13 @@ unsafe fn open_panel(owner: HWND, executable: &Path, page: Page) -> Result<(), S
         .clamp(work.left, (work.right - width).max(work.left));
     let y = (parent.top + (parent.bottom - parent.top - height) / 2)
         .clamp(work.top, (work.bottom - height).max(work.top));
-    let access = page == Page::Access;
     let hwnd = CreateWindowExW(
         WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
         class_name.as_ptr(),
-        wide(if access {
-            "PiuLink · 允许连接本机"
-        } else {
-            "PiuLink · 应用设置"
+        wide(match page {
+            Page::Access => "PiuLink · 允许连接本机",
+            Page::Routes => "PiuLink · 连接线路",
+            _ => "PiuLink · 应用设置",
         })
         .as_ptr(),
         flags,
@@ -153,7 +161,7 @@ unsafe fn open_panel(owner: HWND, executable: &Path, page: Page) -> Result<(), S
         return Err("无法打开 PiuLink 设置窗口。".into());
     }
     let state = Box::new(RefCell::new(Dialog::new(
-        hwnd, owner, executable, dpi, page,
+        hwnd, owner, executable, dpi, page, routes,
     )));
     SetWindowLongPtrW(
         hwnd,
@@ -163,18 +171,24 @@ unsafe fn open_panel(owner: HWND, executable: &Path, page: Page) -> Result<(), S
     {
         let mut state = state.borrow_mut();
         state.show(page);
-        if access {
-            state.refresh_access(false);
-            SetTimer(hwnd, ACCESS_TIMER, 1800, None);
-        } else {
-            state.load_languages();
+        match page {
+            Page::Access => {
+                state.refresh_access(false);
+                SetTimer(hwnd, ACCESS_TIMER, 1800, None);
+            }
+            Page::Routes => state.load_routes(),
+            _ => state.load_languages(),
         }
     }
     EnableWindow(owner, 0);
     ShowWindow(hwnd, SW_SHOWNORMAL);
     SetFocus(GetDlgItem(
         hwnd,
-        if access { ACCESS_NAME } else { APPEARANCE_TAB } as i32,
+        match page {
+            Page::Access => ACCESS_NAME,
+            Page::Routes => routes::LIST,
+            _ => APPEARANCE_TAB,
+        } as i32,
     ));
     let mut message = MSG::default();
     loop {
@@ -189,7 +203,7 @@ unsafe fn open_panel(owner: HWND, executable: &Path, page: Page) -> Result<(), S
             break;
         }
         if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize {
-            DestroyWindow(hwnd);
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
         } else if IsDialogMessageW(hwnd, &message) == 0 {
             TranslateMessage(&message);
             DispatchMessageW(&message);
@@ -203,7 +217,8 @@ unsafe fn open_panel(owner: HWND, executable: &Path, page: Page) -> Result<(), S
     if state.borrow().appearance_changed {
         PostMessageW(owner, APPEARANCE_CHANGED, 0, 0);
     }
-    Ok(())
+    let routes = state.borrow_mut().routes.take();
+    Ok(routes.and_then(|panel| panel.applied))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,6 +229,7 @@ enum Page {
     Guide,
     Access,
     InviteCode,
+    Routes,
 }
 
 struct Control {
@@ -271,6 +287,7 @@ enum Work {
     Uploaded(String),
     AccessUpdated(access::State, AccessReply),
     Languages(Option<access::Languages>, bool),
+    Routes(routes::Outcome),
 }
 
 #[derive(Clone, Copy)]
@@ -309,6 +326,7 @@ struct Dialog {
     access_state: access::State,
     languages: Option<access::Languages>,
     invite_code: Option<qrcode::QrCode>,
+    routes: Option<routes::Panel>,
     stage: UpdateStage,
     cancellation: Option<Arc<AtomicBool>>,
     send: mpsc::Sender<Result<Work, String>>,
@@ -316,7 +334,14 @@ struct Dialog {
 }
 
 impl Dialog {
-    unsafe fn new(hwnd: HWND, owner: HWND, executable: &Path, dpi: i32, page: Page) -> Self {
+    unsafe fn new(
+        hwnd: HWND,
+        owner: HWND,
+        executable: &Path,
+        dpi: i32,
+        page: Page,
+        routes: Option<routes::Panel>,
+    ) -> Self {
         let appearance = Appearance::load();
         let (send, receive) = mpsc::channel();
         let mut dialog = Self {
@@ -334,7 +359,7 @@ impl Dialog {
             report_text: null_mut(),
             version_label: null_mut(),
             update_button: null_mut(),
-            installation: if page == Page::Access {
+            installation: if matches!(page, Page::Access | Page::Routes) {
                 None
             } else {
                 system::installation(executable)
@@ -343,6 +368,7 @@ impl Dialog {
             access_state: access::State::default(),
             languages: None,
             invite_code: None,
+            routes,
             stage: UpdateStage::Ready,
             cancellation: None,
             send,
@@ -373,9 +399,10 @@ impl Dialog {
             Typography::Body,
         );
         self.button("关闭", CLOSE, label(624, 528, 100, 36), None);
-        if self.page == Page::Access {
-            self.initialize_access();
-            return;
+        match self.page {
+            Page::Access => return self.initialize_access(),
+            Page::Routes => return self.initialize_routes(),
+            _ => {}
         }
         for (index, (title, id)) in [
             ("外观与语言", APPEARANCE_TAB),
@@ -839,6 +866,7 @@ impl Dialog {
                 Page::Guide => "使用帮助",
                 Page::Access => "允许连接本机",
                 Page::InviteCode => "邀请二维码",
+                Page::Routes => "连接线路",
             },
         );
         self.layout();
@@ -923,6 +951,9 @@ impl Dialog {
         if matches!(self.page, Page::Access | Page::InviteCode) {
             self.access_controls();
         }
+        if self.page == Page::Routes {
+            self.route_buttons();
+        }
     }
 
     unsafe fn update(&mut self) {
@@ -993,6 +1024,7 @@ impl Dialog {
                 self.status("");
             }
             Ok(Work::Uploaded(receipt)) => self.status(&format!("诊断已提交。报告编号 {receipt}")),
+            Ok(Work::Routes(result)) => self.routes_complete(result),
             Ok(Work::Languages(list, saved)) => {
                 self.show_languages(list);
                 if saved {
@@ -1032,6 +1064,9 @@ impl Dialog {
             }
             Err(error) => self.status(&error),
         }
+        if IsWindow(self.hwnd) != 0 && self.routes.as_ref().is_some_and(|panel| panel.closing) {
+            DestroyWindow(self.hwnd);
+        }
     }
 
     unsafe fn show_result(&self, result: Result<(), String>, success: &str) {
@@ -1042,6 +1077,10 @@ impl Dialog {
     }
 
     unsafe fn command(&mut self, id: u16) {
+        if self.page == Page::Routes {
+            self.route_command(id);
+            return;
+        }
         match id {
             APPEARANCE_TAB => self.show(Page::Appearance),
             UPDATE_TAB => self.show(Page::Update),
@@ -1059,7 +1098,7 @@ impl Dialog {
             ACCESS_ALLOW => self.access_pair(),
             ACCESS_APPROVE => self.access_approve(),
             SET_HOST_LANGUAGE => self.set_host_language(),
-            CLOSE => { DestroyWindow(self.hwnd); }
+            CLOSE => self.close(),
             APPLY_APPEARANCE => {
                 let chosen = |id| SendMessageW(GetDlgItem(self.hwnd, id), CB_GETCURSEL, 0, 0);
                 let theme = match chosen(THEME as i32) { 1 => Theme::Day, 2 => Theme::Night, _ => Theme::System };
@@ -1115,6 +1154,16 @@ impl Dialog {
             REPO => self.show_result(system::open(self.hwnd, "https://github.com/ATIpiu/PiuLink-Community"), ""),
             SUPPORT => self.show_result(system::open(self.hwnd, "https://github.com/ATIpiu/PiuLink-Community/blob/main/apps/windows-client/README.md"), ""),
             _ => {}
+        }
+    }
+
+    unsafe fn close(&mut self) {
+        if let (Some(panel), Some(cancel)) = (&mut self.routes, &self.cancellation) {
+            cancel.store(true, Ordering::Relaxed);
+            panel.closing = true;
+            self.status("正在停止线路操作…");
+        } else {
+            DestroyWindow(self.hwnd);
         }
     }
 
@@ -1265,6 +1314,16 @@ unsafe extern "system" fn window_proc(
                 dialog.command(wparam as u16);
                 return 0;
             }
+            WM_COMMAND
+                if wparam as u16 == routes::LIST && (wparam >> 16) as u32 == LBN_SELCHANGE =>
+            {
+                dialog.route_selection_changed();
+                return 0;
+            }
+            WM_CLOSE => {
+                dialog.close();
+                return 0;
+            }
             WORKER_COMPLETE => {
                 dialog.done();
                 return 0;
@@ -1276,7 +1335,7 @@ unsafe extern "system" fn window_proc(
                 dialog.refresh_access(true);
                 return 0;
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let child = lparam as HWND;
                 let is_card = child != dialog.heading && child != dialog.status;
                 let dc = wparam as HDC;

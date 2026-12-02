@@ -229,7 +229,7 @@ fn authorization_template(host: &str, fingerprint: &str, status: &str) -> Vec<u3
         .collect()
 }
 
-fn field_text(text: &str, limit: usize) -> String {
+pub(crate) fn field_text(text: &str, limit: usize) -> String {
     text.chars()
         .map(|character| {
             if character.is_control()

@@ -1,4 +1,4 @@
-use super::{check_cancelled, validate_settings, Endpoint, TargetMetadata};
+use super::{check_cancelled, routes::History, validate_settings, Endpoint, TargetMetadata};
 use crate::commands::{Device, StreamSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -74,7 +74,19 @@ impl Profile {
                 .string("inviteLink")
                 .filter(|value| !value.trim().is_empty())
                 .map(|value| Zeroizing::new(value.to_owned())),
+            expected_host: History::load(self)?.expected_host(),
         })
+    }
+
+    pub(super) fn save_history(&mut self, history: &History) -> Result<(), String> {
+        let record = serde_json::to_value(history).map_err(|_| INVALID.to_owned())?;
+        self.0.insert("connectionRoutes".into(), record);
+        Ok(())
+    }
+
+    pub(super) fn select_route(&mut self, address: &str, invitation: Option<&str>) {
+        self.0.insert("address".into(), json!(address));
+        self.0.insert("inviteLink".into(), json!(invitation));
     }
 
     pub(super) fn value(&self, key: &str) -> &Value {
@@ -162,6 +174,11 @@ pub(super) fn find<'a>(
 pub(super) struct Repository(PathBuf);
 
 impl Repository {
+    #[cfg(test)]
+    pub(super) fn for_test(path: PathBuf) -> Self {
+        Self(path)
+    }
+
     pub(super) fn local() -> Result<Self, String> {
         let local = std::env::var_os("LOCALAPPDATA")
             .filter(|path| !path.is_empty())
@@ -276,6 +293,7 @@ fn validate(profiles: &[Profile]) -> Result<(), String> {
         if let Some(settings) = device.stream_settings {
             validate_settings(&settings).map_err(|_| INVALID.to_owned())?;
         }
+        History::load(profile).map_err(|_| INVALID.to_owned())?;
     }
     Ok(())
 }

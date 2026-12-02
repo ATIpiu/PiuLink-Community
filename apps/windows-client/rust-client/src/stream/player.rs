@@ -16,7 +16,7 @@ use windows_sys::Win32::{
 };
 use zeroize::Zeroizing;
 
-use super::{cancelled, launch::NegotiatedLaunch, pipe::EnginePipe, wait};
+use super::{cancelled, launch::NegotiatedLaunch, pipe::EnginePipe, wait, CANCELLED};
 
 pub(super) struct Player(PathBuf);
 
@@ -94,6 +94,9 @@ impl Session {
         loop {
             cancelled(cancel)?;
             if let Some(exit) = self.poll()? {
+                if exit.success() {
+                    return Err(CANCELLED.into());
+                }
                 return Err(format!("播放器尚未打开串流窗口（退出状态 {exit}）。"));
             }
             if pipe.poll_connection(self.child.id())? {

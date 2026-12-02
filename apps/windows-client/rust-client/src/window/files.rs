@@ -78,12 +78,8 @@ impl Window {
             };
             let report = |message| post(WorkerMessage::FileStatus(message));
             let result = (|| {
-                let metadata = devices::target_metadata(&target)?;
-                let route = metadata.invite_link.as_ref().map(|link| {
-                    invite::resolve(link, &metadata.raw_address, &cancel)
-                }).transpose()?;
-                let endpoint = route.as_ref().map_or(metadata.raw_address.as_str(), invite::Route::address);
-                let session = FileSession::open(endpoint, route.as_ref().and_then(invite::Route::file_route))?;
+                let (endpoint, route) = devices::resolve_metadata(devices::target_metadata(&target)?, &cancel)?;
+                let session = FileSession::open(&endpoint, route.as_ref().and_then(invite::Route::file_route))?;
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(FileOutcome::Cancelled);
                 }

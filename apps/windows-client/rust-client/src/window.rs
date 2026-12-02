@@ -74,6 +74,7 @@ const RESOLUTION_PRESET: u16 = 131;
 const FPS_PRESET: u16 = 135;
 const RESOLUTION_FIELD: u16 = 139;
 const FPS_FIELD: u16 = 140;
+const DEVICE_ROUTES: u16 = 141;
 const RESOLUTION_PRESETS: [(&str, &str); 4] = [
     ("720p", "1280x720"),
     ("1080p", "1920x1080"),
@@ -660,6 +661,7 @@ impl Window {
                 self.show_page(Page::Add, self.controls.add_name);
             }
             (HOST, BN_CLICKED) => self.open_local_access(),
+            (DEVICE_ROUTES, BN_CLICKED) => self.open_device_routes(),
             (LOAD, BN_CLICKED) => self.start(Action::LoadDevices, "正在刷新已保存的电脑…"),
             (DISCOVER, BN_CLICKED) => self.start(Action::Discover, "正在局域网搜索 PiuLink Host…"),
             (SAVE, BN_CLICKED) => {
@@ -767,6 +769,24 @@ impl Window {
     unsafe fn open_local_access(&self) {
         if let Err(message) = crate::settings::open_local_access(self.root, &self.executable) {
             self.status(&message);
+        }
+    }
+
+    unsafe fn open_device_routes(&mut self) {
+        let Some(profile) = self.selected().and_then(|device| device.id.clone()) else {
+            self.status("请先保存这台电脑，再添加备用线路。");
+            return;
+        };
+        match settings::edit_routes(self.root, &self.executable, &profile) {
+            Ok(Some(device)) => {
+                if let Some(saved) = self.saved.iter_mut().find(|saved| saved.id == device.id) {
+                    *saved = device;
+                }
+                self.rebuild_devices(Some(&profile));
+                self.status("已切换当前连接线路。");
+            }
+            Ok(None) => {}
+            Err(error) => self.status(&error),
         }
     }
 
@@ -1124,6 +1144,7 @@ struct Controls {
     add: HWND,
     host: HWND,
     edit_device: HWND,
+    device_routes: HWND,
     start_app: HWND,
     selected_detail: HWND,
     apps_title: HWND,
@@ -1221,6 +1242,7 @@ impl Controls {
             add: button(ADD, "＋ 添加设备"),
             host: button(HOST, "允许连接本机"),
             edit_device: button(EDIT_DEVICE, "设备信息"),
+            device_routes: button(DEVICE_ROUTES, "连接线路"),
             start_app: button(SELECTED_APP, "连接应用"),
             selected_detail: label(
                 SELECTED_DETAIL,
@@ -1298,6 +1320,7 @@ impl Controls {
             self.add,
             self.host,
             self.edit_device,
+            self.device_routes,
             self.start_app,
             self.discover,
             self.compatibility,
@@ -1470,6 +1493,7 @@ impl Controls {
             (self.wake, 69, 65),
             (self.edit_device, 142, 86),
             (self.quit_remote, 236, 116),
+            (self.device_routes, 360, 104),
         ] {
             show(handle, home, main + x, height - 96, w, 33);
         }

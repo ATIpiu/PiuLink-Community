@@ -271,6 +271,28 @@ mod tests {
             region.right += 80;
             region.bottom += 45;
             surface.present(&black, size, region).unwrap();
+            surface
+                .clip_overlays(
+                    region,
+                    [
+                        Some(RECT {
+                            left: 28,
+                            top: 30,
+                            right: 70,
+                            bottom: 42,
+                        }),
+                        None,
+                    ],
+                )
+                .unwrap();
+            use windows_sys::Win32::Graphics::Gdi::{GetWindowRgn, PtInRegion};
+            let shape = CreateRectRgn(0, 0, 0, 0);
+            assert!(!shape.is_null());
+            assert!(GetWindowRgn(surface.window, shape) > 0);
+            assert_eq!(PtInRegion(shape, 20, 10), 0);
+            assert_ne!(PtInRegion(shape, 70, 20), 0);
+            DeleteObject(shape);
+            surface.clip_overlays(region, [None, None]).unwrap();
             assert!(surface.visible);
             surface.hide();
             assert!(!surface.visible);
