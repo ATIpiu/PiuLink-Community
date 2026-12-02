@@ -366,6 +366,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 高帧率桌面串流改进",
+    tag: "windows-0.2.235",
+    date: "2026-12-02",
+    changes: ["NVIDIA 被控端按需发送关键帧。桌面静止时减少重复帧，恢复变化时读取最新画面。", "主机发送队列满后立即请求恢复帧，缩短画面停顿。", "修正 SDR 桌面的 sRGB 色彩标记，使接收端能按正确的亮度曲线显示画面。"],
+  },
+  {
     title: "Windows 高帧率细字闪糊修复",
     tag: "windows-0.2.234",
     date: "2026-12-02",
