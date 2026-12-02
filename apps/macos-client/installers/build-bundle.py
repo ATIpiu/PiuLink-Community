@@ -148,6 +148,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
         "-parse-as-library", "-O", HOST / "Microphone.swift", "-o", microphone)
     app_info(bundle, "PiuLinkHost", HOST_ID, "PiuLink Host", version, "13.0",
              LSBackgroundOnly=True,
+             NSBonjourServices=["_nvstream._tcp"],
              NSLocalNetworkUsageDescription="Stream this Mac to a paired device on your network.")
     for executable in (host, capture, audio, clipboard, microphone):
         run("xcrun", "lipo", executable, "-verify_arch", arch)
@@ -245,6 +246,7 @@ def main():
                     entry.rename(managed / entry.name)
             (binaries / "PiuLink.Mac.dll").symlink_to("../Resources/managed/PiuLink.Mac.dll")
             app_info(bundle, "PiuLink.Mac", "labs.atipiu.piulink.mac", "PiuLink", version, "12.0",
+                     NSBonjourServices=["_nvstream._tcp"],
                      NSLocalNetworkUsageDescription="Connect to PiuLink devices on the local network.")
             shutil.copy2(INSTALLERS.parent / "README.md", resources)
             receiver_copy = helpers / "PiuLinkStream.app"

@@ -8,6 +8,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using PiuLink.Client.Core.Models;
+using PiuLink.Client.Core.Networking;
 using PiuLink.Client.Core.Storage;
 using PiuLink.Mac;
 
@@ -60,6 +61,14 @@ internal static class Program
             Check(Field<ComboBox>("hosts").SelectedIndex == 0, "recent computer and app restore");
             if (OperatingSystem.IsMacOS())
             {
+                var discoveredId = Guid.NewGuid();
+                var ipv6 = new DiscoveredHost("Advertised computer", "[fe80::2%7]:41715") { HostId = discoveredId };
+                var ipv4 = new DiscoveredHost("Advertised computer", "192.0.2.2:41715") { HostId = discoveredId };
+                var legacy = new DiscoveredHost("Legacy computer", "192.0.2.3");
+                Check(MainWindow.MergeDiscoveredHosts([ipv6, ipv4, legacy, legacy], new HashSet<string>())
+                    .SequenceEqual([ipv4, legacy]), "discovery deduplicates host identity and prefers a reachable IPv4 route");
+                Check(MainWindow.MergeDiscoveredHosts([ipv4, ipv6], new HashSet<string> { ipv6.Address })
+                    .SequenceEqual([ipv6]), "discovery keeps the saved address of the same Host");
                 Check(MacNetworkWake.NormalizeAddress(" 02-11-22-aa-bb-cc ") == "02:11:22:AA:BB:CC" &&
                     MacNetworkWake.NormalizeAddress("FF:FF:FF:FF:FF:FF") is null &&
                     MacNetworkWake.NormalizeAddress("00:00:00:00:00:00") is null &&

@@ -52,6 +52,8 @@ Mac Host 可将当前串流的手柄按键、方向键、摇杆和扳机映射�
 
 随包接收器收到首个由 VideoToolbox 解码的 H.264 或 HEVC 帧后，若 Host 提供会话画面控制，「远程控制」会显示「调整当前串流画面」。可在此读取当前模式并调整编码分辨率、帧率，设置只用于这次连接。
 
+「我的设备 → 发现设备」会查找局域网中的 Bonjour 串流主机，并核对主机返回的服务信息。macOS 请求本地网络权限时，可在「系统设置 → 隐私与安全性 → 本地网络」查看 PiuLink 的权限。[Apple 本地网络隐私说明](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
+
 主机列表保存于 `~/Library/Application Support/PiuLink/hosts.json`。配对凭据由 Moonlight 管理。窗口关闭不会强制终止已运行的串流。配对等待最多 120 秒，应用列表等待最多 20 秒；失败后可重试。保存文件损坏时会禁止覆盖，需修复该文件后重新启动。
 
 ## 构建与发布状态

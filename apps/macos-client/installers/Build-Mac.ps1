@@ -76,6 +76,7 @@ foreach ($rid in $Runtime) {
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSBonjourServices</key><array><string>_nvstream._tcp</string></array>
 <key>NSLocalNetworkUsageDescription</key><string>Connect to your PiuLink hosts on the local network.</string>
 </dict></plist>
 "@

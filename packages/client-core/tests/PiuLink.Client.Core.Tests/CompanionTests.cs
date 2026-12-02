@@ -395,6 +395,27 @@ internal static class CompanionTests
                 "<root><appversion>7.1</appversion><hostname>Test Host</hostname></root>") })));
         var hosts = await LanHostDiscoveryService.ProbeAddressesAsync(http, ["127.0.0.2", "127.0.0.3"], default);
         Check(hosts.Count == 1 && hosts[0] == new DiscoveredHost("Test Host", "127.0.0.3"), "Mixed discovery results");
+        var identity = Guid.NewGuid();
+        const int advertisedPort = 41715;
+        var advertised = new HostEndpoint("fe80::2%7", advertisedPort);
+        var refused = new HostEndpoint("127.0.0.1", advertisedPort + 1);
+        int requests = 0;
+        using var bonjourHttp = new HttpClient(new Handler(request =>
+        {
+            ++requests;
+            if (request.RequestUri is { Port: advertisedPort, AbsolutePath: "/serverinfo" } uri)
+            {
+                Check(uri.DnsSafeHost == advertised.Host, "discovery preserves the advertised IPv6 scope");
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                    $"<root status_code=\"200\"><appversion>7.1</appversion><hostname>Bonjour Host</hostname><uniqueid>{identity:D}</uniqueid></root>") });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                "<root status_code=\"403\"><appversion>7.1</appversion><hostname>Refused</hostname></root>") });
+        }));
+        var bonjour = await LanHostDiscoveryService.ProbeEndpointsAsync(bonjourHttp, [advertised, refused, advertised], default);
+        Check(requests == 2 && bonjour.Count == 1 && bonjour[0].HostId == identity &&
+            bonjour[0].Address == "[fe80::2%7]:41715" && bonjour[0].Name == "Bonjour Host",
+            "advertised endpoint, port, protocol status and host identity must agree");
         using var stopped = new CancellationTokenSource();
         stopped.Cancel();
         try { await LanHostDiscoveryService.ProbeAddressesAsync(http, ["127.0.0.3"], stopped.Token); throw new Exception("Discovery ignored cancellation"); }

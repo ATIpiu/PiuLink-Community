@@ -468,8 +468,32 @@ public sealed partial class MainWindow : Window
     private async Task DiscoverHosts()
     {
         status.Text = "正在查找局域网中的电脑…";
-        var found = await new LanHostDiscoveryService().DiscoverAsync(lifetime.Token);
         var known = new HashSet<string>(saved.Select(host => host.Address), StringComparer.OrdinalIgnoreCase);
+        var discovery = new LanHostDiscoveryService();
+        var subnet = discovery.DiscoverAsync(lifetime.Token);
+        IReadOnlyList<DiscoveredHost> found;
+        if (OperatingSystem.IsMacOS())
+        {
+            async Task<IReadOnlyList<DiscoveredHost>> DiscoverBonjourAsync()
+            {
+                try
+                {
+                    var endpoints = await MacLanDiscovery.DiscoverAsync(lifetime.Token);
+                    return await discovery.ProbeEndpointsAsync(endpoints, lifetime.Token);
+                }
+                catch (IOException error)
+                {
+                    await LocalLog.WriteAsync(error.Message);
+                    return [];
+                }
+            }
+            var sources = await Task.WhenAll(DiscoverBonjourAsync(), subnet);
+            found = MergeDiscoveredHosts(sources.SelectMany(source => source), known);
+        }
+        else
+        {
+            found = await subnet;
+        }
         var additions = found.Where(host => known.Add(host.Address))
             .Select(host => new HostProfile(Guid.NewGuid(), host.Name, host.Address, DateTimeOffset.UtcNow)).ToArray();
         if (additions.Length != 0)
@@ -482,6 +506,13 @@ public sealed partial class MainWindow : Window
         status.Text = found.Count == 0 ? "附近没有找到可连接的电脑。" :
             additions.Length == 0 ? "发现的电脑已在列表中。" : $"已发现并添加 {additions.Length} 台电脑。";
     }
+
+    internal static DiscoveredHost[] MergeDiscoveredHosts(IEnumerable<DiscoveredHost> hosts, IReadOnlySet<string> known) =>
+        hosts.OrderByDescending(host => known.Contains(host.Address))
+            .ThenBy(host => host.Address.StartsWith('['))
+            .DistinctBy(host => host.HostId is { } id ? $"id:{id:D}" : $"address:{host.Address}", StringComparer.OrdinalIgnoreCase)
+            .OrderBy(host => host.Name).ToArray();
+
     private async Task AddHost(bool useP2p)
     {
         var input = address.Text?.Trim() ?? "";
