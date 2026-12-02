@@ -8,6 +8,10 @@ if (args is ["--windows-client-self-test"]) {
     await WindowsClientTransferTests.RunAsync();
     return;
 }
+if (args is ["--directory-self-test"]) {
+    await TransferSecurityTests.RunDirectoryAsync();
+    return;
+}
 if (args.Length is < 2 or > 3 || !File.Exists(args[0])) throw new ArgumentException("Specify a synthetic test file, the paired device ID, and optionally --stale-snapshot.");
 var peers = new FileTransferPairingStore().Peers();
 var peer = peers.Single(p => p.DeviceId == args[1]);

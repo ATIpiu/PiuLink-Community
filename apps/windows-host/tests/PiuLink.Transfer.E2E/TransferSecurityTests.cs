@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
+using PiuLink.Host.Core.Diagnostics;
 using PiuLink.Host.Services;
 
 internal static class TransferSecurityTests
@@ -67,6 +68,14 @@ internal static class TransferSecurityTests
                 store.Bind(request, Trusted) == first &&
                 store.Peers().Single(p => p.CertificateFingerprint == phoneId).ReceiverPort == 48013,
                 "Desktop receiver port survives an ordinary upload authorization refresh");
+            bool DirectoryAdvertised() => store.Peers().Single(p => p.CertificateFingerprint == phoneId).DirectoryV1;
+            Check(store.Bind(request with { DirectoryV1 = true }, Trusted) == first && !DirectoryAdvertised(),
+                "Directory capability requires explicit receiver registration");
+            Check(store.Bind(request with { ReceiverPort = 48013, DirectoryV1 = true }, Trusted) == first &&
+                DirectoryAdvertised() && store.Bind(request, Trusted) == first && DirectoryAdvertised(),
+                "Directory capability survives ordinary file upload authorization");
+            Check(store.Bind(request with { ReceiverPort = 48013 }, Trusted) == first && !DirectoryAdvertised(),
+                "A newly registered legacy receiver only accepts regular files");
             try
             {
                 store.Bind(request with { ReceiverPort = 22 }, Trusted);
@@ -89,6 +98,78 @@ internal static class TransferSecurityTests
             Console.WriteLine("PASS trusted first upload without approval, LAN/P2P refresh and proven legacy migration");
         }
         finally { Registry.CurrentUser.DeleteSubKeyTree(path, throwOnMissingSubKey: false); }
+    }
+
+    internal static async Task RunDirectoryAsync()
+    {
+        Check(DirectoryFileTransfer.IsAvailable, "The current Rust archive DLL was not supplied.");
+        var scratch = Directory.CreateTempSubdirectory("PiuLinkDirectoryHostTests-");
+        try
+        {
+            var source = scratch.CreateSubdirectory("原始资料");
+            var nested = source.CreateSubdirectory("记录").CreateSubdirectory("附件");
+            source.CreateSubdirectory("空文件夹");
+            var binary = RandomNumberGenerator.GetBytes(196_619);
+            await File.WriteAllBytesAsync(Path.Combine(nested.FullName, "会议.bin"), binary);
+            await File.WriteAllTextAsync(Path.Combine(source.FullName, "会议.bin"), "top-level name remains distinct");
+            var archive = Path.Combine(scratch.FullName, "directory.pdir");
+            var inbox = scratch.CreateSubdirectory("inbox");
+            using var log = new LocalLog(scratch.CreateSubdirectory("logs").FullName);
+            using var sender = CreateCertificate("Directory Test Device");
+            using var receiver = CreateCertificate("Directory Test Host");
+            var senderPin = FileTransferTls.Fingerprint(sender);
+            var receiverPin = FileTransferTls.Fingerprint(receiver);
+            const string device = "windows-directory-test";
+            var secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var ct = stop.Token;
+            using var server = new FileTransferServer(
+                (id, token, pin) => id == device && token == secret && pin == senderPin,
+                log, cert => cert is not null && FileTransferTls.Fingerprint(cert) == senderPin,
+                () => new X509Certificate2(receiver), inbox.FullName, useIpv6: false);
+            Check(server.Start(IPAddress.Loopback, 0) && server.BoundEndpoint is not null, "Failed to bind an isolated receiver.");
+
+            var bytes = DirectoryFileTransfer.Pack(source.FullName, archive, ct);
+            Check(bytes > binary.Length && new FileInfo(archive).Length == bytes, "The actual Rust DLL did not write the directory archive.");
+            await using var archiveStream = File.OpenRead(archive);
+            await Send(archiveStream, "已收目录", true);
+            archiveStream.Position = 0;
+            await Send(archiveStream, "已收目录", true);
+            foreach (var name in new[] { "已收目录", "已收目录 (2)" })
+            {
+                var root = Path.Combine(inbox.FullName, name);
+                var nestedBytes = await File.ReadAllBytesAsync(Path.Combine(root, "记录", "附件", "会议.bin"), ct);
+                Check(binary.SequenceEqual(nestedBytes), "Directory ACK did not preserve the nested file bytes.");
+                Check(await File.ReadAllTextAsync(Path.Combine(root, "会议.bin"), ct) == "top-level name remains distinct",
+                    "Two files with the same basename in different directories were conflated.");
+                Check(Directory.Exists(Path.Combine(root, "空文件夹")), "An empty folder was discarded.");
+            }
+
+            archiveStream.Position = 0;
+            await Send(archiveStream, "普通归档.pdir", false);
+            Check(File.Exists(Path.Combine(inbox.FullName, "普通归档.pdir")) && !Directory.Exists(Path.Combine(inbox.FullName, "普通归档.pdir")),
+                "A legacy ordinary file must never be unpacked as a directory.");
+            await using var malformed = new MemoryStream([1, 2, 3, 4]);
+            await Rejected(() => Send(malformed, "拒绝无效目录", true));
+            archiveStream.Position = 0;
+            await Rejected(() => Send(archiveStream, "../escape", true));
+            Check(inbox.GetDirectories().Select(path => path.Name).Order().SequenceEqual(new[] { "已收目录", "已收目录 (2)" }.Order()) &&
+                !Directory.Exists(Path.Combine(scratch.FullName, "escape")), "Rejected folders left a partial result or escaped the receipt location.");
+            Console.WriteLine("PASS actual Windows Host pinned mTLS directory protocol, Rust FFI archive save/ACK, nested Chinese filenames, empty folders, unique collision suffixes, legacy ordinary archive bytes and negative ACKs.");
+
+            Task Send(Stream input, string name, bool directory) =>
+                FileTransferSender.SendToPeerAsync(input, input.Length, name, device, secret, receiverPin, [], sender,
+                    cert => cert is not null && FileTransferTls.Fingerprint(cert) == receiverPin,
+                    ct, tunnelPorts: [server.BoundEndpoint!.Port], directory: directory);
+        }
+        finally { scratch.Delete(recursive: true); }
+
+        static async Task Rejected(Func<Task> action)
+        {
+            try { await action(); }
+            catch (IOException error) when (error.Message.Contains("对方拒绝", StringComparison.Ordinal)) { return; }
+            throw new InvalidOperationException("An invalid directory envelope received a success acknowledgement.");
+        }
     }
 
     private static async Task TransferAsync(X509Certificate2 host, X509Certificate2 phone,
