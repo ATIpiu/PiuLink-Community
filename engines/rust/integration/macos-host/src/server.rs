@@ -10,6 +10,7 @@ use crate::{
     enrollment::{Enrollment, Query},
     enrollment_transport::{self, AUTHENTICATE, DISCOVER, TLS_HANDSHAKE},
     identity::Identity,
+    input::Input,
     paired_clients,
     session::{LaunchApplication, Preparation, Sessions},
 };
@@ -54,6 +55,7 @@ const PRIVATE_COMPANION_PORT: u16 = 48013;
 const COMPANION_HEADER_LIMIT: usize = 8192;
 const COMPANION_BODY_LIMIT: usize = 4096;
 const DISPLAY_LEASE_LIFETIME: Duration = Duration::from_secs(45);
+static INPUT_ACCESS_PROMPT: AtomicBool = AtomicBool::new(false);
 
 struct Options {
     profile: PathBuf,
@@ -611,6 +613,20 @@ impl Host {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let reply = self.session_command(command, parts);
                         println!("Session reply {request} {reply}");
+                    }
+                }
+                Some(command @ ("input-access" | "input-access-request")) => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        if parts.next().is_some() {
+                            println!(
+                                "Input access reply {request} {}",
+                                json!({"ok": false, "allowed": false, "error": "Unexpected input access arguments"})
+                            );
+                        } else if command == "input-access-request" {
+                            request_input_access(request);
+                        } else {
+                            reply_input_access(request, false);
+                        }
                     }
                 }
                 Some(command @ ("apps" | "publish-app" | "unpublish-app")) => {
@@ -1770,6 +1786,48 @@ fn valid_command_id(value: &str) -> bool {
     value.len() == 36 && Uuid::parse_str(value).is_ok()
 }
 
+fn input_access_result(
+    request: bool,
+    preflight: impl FnOnce() -> bool,
+    prompt: impl FnOnce() -> bool,
+) -> Value {
+    let allowed = preflight() || (request && prompt());
+    json!({"ok": true, "allowed": allowed})
+}
+
+fn reply_input_access(request: &str, prompt: bool) {
+    let reply = input_access_result(prompt, Input::has_access, Input::request_access);
+    println!("Input access reply {request} {reply}");
+}
+
+fn request_input_access(request: &str) {
+    if INPUT_ACCESS_PROMPT.swap(true, Ordering::AcqRel) {
+        reply_input_access(request, false);
+        return;
+    }
+    let id = request.to_owned();
+    if thread::Builder::new()
+        .name("piulink-input-permission".into())
+        .spawn(move || {
+            struct PendingPrompt;
+            impl Drop for PendingPrompt {
+                fn drop(&mut self) {
+                    INPUT_ACCESS_PROMPT.store(false, Ordering::Release);
+                }
+            }
+            let _pending = PendingPrompt;
+            reply_input_access(&id, true);
+        })
+        .is_err()
+    {
+        INPUT_ACCESS_PROMPT.store(false, Ordering::Release);
+        println!(
+            "Input access reply {request} {}",
+            json!({"ok": false, "allowed": false, "error": "Could not request input access"})
+        );
+    }
+}
+
 fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -1925,6 +1983,35 @@ mod tests {
                 .unwrap()
                 .status,
             431
+        );
+    }
+
+    #[test]
+    fn input_access_observes_live_state_and_prompts_only_on_explicit_request() {
+        use std::cell::Cell;
+
+        let allowed = Cell::new(false);
+        let preflight = || allowed.get();
+        let unexpected_prompt = || panic!("Status must not display the permission prompt");
+        assert_eq!(
+            input_access_result(false, preflight, unexpected_prompt),
+            json!({"ok": true, "allowed": false}),
+        );
+        assert_eq!(
+            input_access_result(true, preflight, || {
+                // The system can open Settings before the owner actually enables access.
+                false
+            }),
+            json!({"ok": true, "allowed": false}),
+        );
+        allowed.set(true);
+        assert_eq!(
+            input_access_result(false, preflight, unexpected_prompt),
+            json!({"ok": true, "allowed": true}),
+        );
+        assert_eq!(
+            input_access_result(true, preflight, unexpected_prompt),
+            json!({"ok": true, "allowed": true}),
         );
     }
 

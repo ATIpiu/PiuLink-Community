@@ -1,7 +1,13 @@
 //! Translate authenticated GameStream input reports for a captured macOS display.
 //! The session must authenticate the sender before passing reports to this backend.
 
-use std::{collections::BTreeSet, ffi::c_void, io, ptr::NonNull};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{c_char, c_void},
+    io,
+    ptr::{addr_of, NonNull},
+    time::{Duration, Instant},
+};
 
 #[path = "../../wire/keyboard.rs"]
 mod keyboard;
@@ -21,6 +27,7 @@ const CG_RIGHT_DRAG: u32 = 7;
 const CG_OTHER_DOWN: u32 = 25;
 const CG_OTHER_UP: u32 = 26;
 const CG_OTHER_DRAG: u32 = 27;
+const CG_MOUSE_CLICK_STATE: u32 = 1;
 const CG_MOUSE_DELTA_X: u32 = 4;
 const CG_MOUSE_DELTA_Y: u32 = 5;
 const CG_PIXEL_SCROLL: u32 = 0;
@@ -32,6 +39,7 @@ const MAX_UTF8_TEXT_BYTES: usize = 32;
 const UNMAPPED_VIRTUAL_KEY: u16 = 0xff;
 // One GameStream wheel tick is 120 units. Quartz uses about 10 pixels per line.
 const WHEEL_UNITS_PER_PIXEL: i32 = 12;
+const MULTI_CLICK_SLOP_POINTS: f64 = 4.0;
 
 type DisplayId = u32;
 type EventRef = *mut c_void;
@@ -88,6 +96,19 @@ extern "C" {
     fn CFRelease(object: *const c_void);
 }
 
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    #[link_name = "OBJC_CLASS_$_NSEvent"]
+    static NS_EVENT_CLASS: u8;
+}
+
+#[link(name = "objc")]
+extern "C" {
+    fn sel_registerName(name: *const c_char) -> *const c_void;
+    #[link_name = "objc_msgSend"]
+    fn send_event_double(class: *const c_void, selector: *const c_void) -> f64;
+}
+
 struct Event(NonNull<c_void>);
 
 impl Event {
@@ -103,6 +124,10 @@ impl Event {
             CGEventSetFlags(self.0.as_ptr(), flags);
             CGEventPost(0, self.0.as_ptr()); // kCGHIDEventTap
         }
+    }
+
+    fn set_click_count(&self, count: i64) {
+        unsafe { CGEventSetIntegerValueField(self.0.as_ptr(), CG_MOUSE_CLICK_STATE, count) };
     }
 }
 
@@ -351,12 +376,98 @@ fn mouse_event(button: u32, pressed: bool) -> u32 {
     }
 }
 
+fn double_click_interval() -> Duration {
+    // NSEvent.doubleClickInterval returns a C double on both supported Mac ABIs.
+    let seconds = unsafe {
+        let selector = sel_registerName(c"doubleClickInterval".as_ptr());
+        send_event_double(addr_of!(NS_EVENT_CLASS).cast(), selector)
+    };
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|duration| !duration.is_zero())
+        .unwrap_or(Duration::from_millis(500))
+}
+
+fn near_click(origin: Point, position: Point) -> bool {
+    (origin.x - position.x).abs() <= MULTI_CLICK_SLOP_POINTS
+        && (origin.y - position.y).abs() <= MULTI_CLICK_SLOP_POINTS
+}
+
+struct Press {
+    origin: Point,
+    started: Instant,
+    count: i64,
+    eligible: bool,
+}
+
+struct Clicks {
+    held: BTreeMap<u32, Press>,
+    previous: Option<(u32, Press)>,
+    interval: Duration,
+}
+
+impl Clicks {
+    fn new(interval: Duration) -> Self {
+        Self {
+            held: BTreeMap::new(),
+            previous: None,
+            interval,
+        }
+    }
+
+    fn press(&mut self, button: u32, at: Point, now: Instant) -> i64 {
+        let single_button = self.held.is_empty();
+        let count = self
+            .previous
+            .take()
+            .filter(|(previous_button, press)| {
+                single_button
+                    && *previous_button == button
+                    && now.saturating_duration_since(press.started) <= self.interval
+                    && near_click(press.origin, at)
+            })
+            .map_or(1, |(_, press)| press.count.saturating_add(1));
+        for press in self.held.values_mut() {
+            press.eligible = false;
+        }
+        self.held.insert(
+            button,
+            Press {
+                origin: at,
+                started: now,
+                count,
+                eligible: single_button,
+            },
+        );
+        count
+    }
+
+    fn release(&mut self, button: u32, at: Point, now: Instant) -> i64 {
+        // The caller filters out button-up packets without a matching press.
+        let press = self.held.remove(&button).unwrap();
+        let count = press.count;
+        self.previous = (press.eligible
+            && now.saturating_duration_since(press.started) <= self.interval
+            && near_click(press.origin, at))
+        .then_some((button, press));
+        count
+    }
+
+    fn motion(&mut self, at: Point) {
+        self.previous
+            .take_if(|(_, press)| !near_click(press.origin, at));
+        for press in self.held.values_mut() {
+            press.eligible &= near_click(press.origin, at);
+        }
+    }
+}
+
 /// Session-owned CoreGraphics input. Drops held keys and buttons when the session ends.
 pub struct Input {
     display: DisplayId,
     video: [u32; 2],
     keys: BTreeSet<u16>,
-    buttons: BTreeSet<u32>,
+    clicks: Clicks,
     pointer: Option<Point>,
     wheel_remainder: [i32; 2],
 }
@@ -396,7 +507,7 @@ impl Input {
             display,
             video,
             keys: BTreeSet::new(),
-            buttons: BTreeSet::new(),
+            clicks: Clicks::new(double_click_interval()),
             pointer: None,
             wheel_remainder: [0; 2],
         })
@@ -500,13 +611,22 @@ impl Input {
     }
 
     fn motion(&mut self, at: Point, delta: Option<[i16; 2]>) -> io::Result<()> {
-        let (kind, button) = match self.buttons.first().copied() {
-            Some(0) => (CG_LEFT_DRAG, 0),
-            Some(1) => (CG_RIGHT_DRAG, 1),
-            Some(button) => (CG_OTHER_DRAG, button),
-            None => (CG_MOVE, 0),
+        let (kind, button, count) = match self.clicks.held.first_key_value() {
+            Some((&button, press)) => (
+                match button {
+                    0 => CG_LEFT_DRAG,
+                    1 => CG_RIGHT_DRAG,
+                    _ => CG_OTHER_DRAG,
+                },
+                button,
+                press.count,
+            ),
+            None => (CG_MOVE, 0, 0),
         };
         let event = Self::mouse_event(kind, at, button)?;
+        if count > 0 {
+            event.set_click_count(count);
+        }
         if let Some([x, y]) = delta {
             unsafe {
                 CGEventSetIntegerValueField(event.0.as_ptr(), CG_MOUSE_DELTA_X, i64::from(x));
@@ -514,23 +634,25 @@ impl Input {
             }
         }
         event.post(cg_flags(self.modifiers(None)));
+        self.clicks.motion(at);
         self.pointer = Some(at);
         Ok(())
     }
 
     fn button(&mut self, index: u32, pressed: bool) -> io::Result<()> {
-        if pressed == self.buttons.contains(&index) {
+        if pressed == self.clicks.held.contains_key(&index) {
             return Ok(());
         }
-        let event =
-            Self::mouse_event(mouse_event(index, pressed), self.pointer_location()?, index)?;
-        unsafe { CGEventSetIntegerValueField(event.0.as_ptr(), 1, 1) }; // kCGMouseEventClickState
-        event.post(cg_flags(self.modifiers(None)));
-        if pressed {
-            self.buttons.insert(index);
+        let at = self.pointer_location()?;
+        let event = Self::mouse_event(mouse_event(index, pressed), at, index)?;
+        let now = Instant::now();
+        let count = if pressed {
+            self.clicks.press(index, at, now)
         } else {
-            self.buttons.remove(&index);
-        }
+            self.clicks.release(index, at, now)
+        };
+        event.set_click_count(count);
+        event.post(cg_flags(self.modifiers(None)));
         Ok(())
     }
 
@@ -570,11 +692,12 @@ impl Input {
 
     pub fn release_all(&mut self) -> io::Result<()> {
         let mut first_error = None;
-        for button in self.buttons.iter().copied().collect::<Vec<_>>() {
+        for button in self.clicks.held.keys().copied().collect::<Vec<_>>() {
             if let Err(error) = self.button(button, false) {
                 first_error.get_or_insert(error);
             }
         }
+        self.clicks.previous = None;
         for key in self.keys.iter().copied().collect::<Vec<_>>() {
             if let Err(error) = self.key(key, false, 0) {
                 first_error.get_or_insert(error);
@@ -596,12 +719,67 @@ mod tests {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
+        fn CGEventGetIntegerValueField(event: EventRef, field: u32) -> i64;
         fn CGEventKeyboardGetUnicodeString(
             event: EventRef,
             max_length: usize,
             actual_length: *mut usize,
             text: *mut u16,
         );
+    }
+
+    #[test]
+    fn timed_clicks_carry_native_click_count_on_down_up_and_drag() {
+        let at = Point { x: 30.0, y: 30.0 };
+        let mut clicks = Clicks::new(Duration::from_millis(500));
+        let start = Instant::now();
+        let step = |millis| start + Duration::from_millis(millis);
+        let check = |kind, count, expected| {
+            let event = Input::mouse_event(kind, at, 0).unwrap();
+            event.set_click_count(count);
+            // Inspect a real Quartz event without posting it to the user's session.
+            assert_eq!(
+                unsafe { CGEventGetIntegerValueField(event.0.as_ptr(), CG_MOUSE_CLICK_STATE) },
+                expected,
+            );
+        };
+
+        for (down, count) in [(0, 1), (100, 2), (200, 3)] {
+            check(CG_LEFT_DOWN, clicks.press(0, at, step(down)), count);
+            check(CG_LEFT_DRAG, clicks.held[&0].count, count);
+            check(CG_LEFT_UP, clicks.release(0, at, step(down + 10)), count);
+        }
+        assert!(!double_click_interval().is_zero());
+        clicks.previous.as_mut().unwrap().1.count = i64::MAX;
+        assert_eq!(clicks.press(0, at, step(300)), i64::MAX);
+    }
+
+    #[test]
+    fn click_chains_reset_after_time_distance_drag_and_button_switch() {
+        let at = Point { x: 30.0, y: 30.0 };
+        let far = Point { x: 35.0, y: 30.0 };
+        let mut clicks = Clicks::new(Duration::from_millis(300));
+        let start = Instant::now();
+        let step = |millis| start + Duration::from_millis(millis);
+        let click = |clicks: &mut Clicks, button, point, time| {
+            let count = clicks.press(button, point, step(time));
+            assert_eq!(clicks.release(button, point, step(time + 10)), count);
+            count
+        };
+
+        assert_eq!(click(&mut clicks, 0, at, 0), 1);
+        assert_eq!(click(&mut clicks, 0, at, 310), 1);
+        assert_eq!(click(&mut clicks, 0, far, 340), 1);
+        clicks.motion(at);
+        clicks.motion(far);
+        assert_eq!(click(&mut clicks, 0, far, 380), 1);
+        assert_eq!(clicks.press(0, far, step(420)), 2);
+        clicks.motion(at);
+        clicks.motion(far);
+        assert_eq!(clicks.release(0, far, step(450)), 2);
+        assert_eq!(click(&mut clicks, 0, far, 490), 1);
+        assert_eq!(click(&mut clicks, 1, far, 520), 1);
+        assert_eq!(click(&mut clicks, 0, far, 550), 1);
     }
 
     fn absolute_report(point: [i16; 2], extent: [i16; 2]) -> [u8; 18] {

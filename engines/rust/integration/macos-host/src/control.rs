@@ -22,6 +22,7 @@ const RECORD_HEADER: usize = 28;
 const RECORD_MAX: usize = 65539;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
+const INPUT_PERMISSION_INTERVAL: Duration = Duration::from_millis(500);
 const REPLAY_WINDOW: u32 = 1024;
 const INPUT_DATA: u16 = 0x0206;
 const REQUEST_IDR: u16 = 0x0302;
@@ -54,8 +55,14 @@ impl Control {
         stopped: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         Self::start_with_input(local, allowed_remote, token, key, stopped, move || {
-            let mut input = Input::new(display, video)?;
-            Ok(move |packet: &[u8]| input.handle_packet(packet))
+            Ok(permission_gated_input(
+                Input::has_access,
+                move || {
+                    let mut input = Input::new(display, video)?;
+                    Ok(move |packet: &[u8]| input.handle_packet(packet))
+                },
+                Instant::now,
+            ))
         })
     }
 
@@ -149,6 +156,52 @@ impl Control {
     /// Coalesces multiple encrypted keyframe requests between encoder ticks.
     pub fn take_keyframe_request(&self) -> bool {
         self.signals.keyframe.swap(false, Ordering::AcqRel)
+    }
+}
+
+fn permission_gated_input<I>(
+    mut allowed: impl FnMut() -> bool,
+    mut connect: impl FnMut() -> io::Result<I>,
+    mut now: impl FnMut() -> Instant,
+) -> impl FnMut(&[u8]) -> io::Result<bool>
+where
+    I: FnMut(&[u8]) -> io::Result<bool>,
+{
+    let mut input: Option<I> = None;
+    let mut next_check = None;
+    let mut permitted = false;
+    let mut logged_error = false;
+    move |packet| {
+        let instant = now();
+        if next_check.is_none_or(|deadline| instant >= deadline) {
+            next_check = Some(instant + INPUT_PERMISSION_INTERVAL);
+            let currently_allowed = allowed();
+            if currently_allowed && !permitted {
+                // Release old held keys and buttons once macOS can accept those events again.
+                input = None;
+            }
+            permitted = currently_allowed;
+            if permitted && input.is_none() {
+                match connect() {
+                    Ok(receiver) => {
+                        input = Some(receiver);
+                        logged_error = false;
+                    }
+                    Err(error) if !logged_error => {
+                        eprintln!("Remote input unavailable: {error}");
+                        logged_error = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if !permitted {
+            return Ok(false);
+        }
+        match &mut input {
+            Some(receiver) => receiver(packet),
+            None => Ok(false),
+        }
     }
 }
 
@@ -343,7 +396,49 @@ mod tests {
     use super::*;
     use crate::input::{decode_packet, InputReport};
     use rusty_enet::{Event, Packet};
-    use std::sync::mpsc;
+    use std::{cell::Cell, sync::mpsc};
+
+    #[test]
+    fn session_input_acquires_releases_and_recovers_without_restarting() -> io::Result<()> {
+        struct Sink<'a>(&'a Cell<usize>);
+        impl Drop for Sink<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let permission = Cell::new(false);
+        let clock = Cell::new(Instant::now());
+        let acquisitions = Cell::new(0);
+        let releases = Cell::new(0);
+        let acquire = || {
+            acquisitions.set(acquisitions.get() + 1);
+            let sink = Sink(&releases);
+            let acquisitions = &acquisitions;
+            Ok(move |packet: &[u8]| {
+                let _ = &sink;
+                assert_eq!(sink.0.get() + 1, acquisitions.get());
+                Ok(packet == b"input")
+            })
+        };
+        let mut input = permission_gated_input(|| permission.get(), acquire, || clock.get());
+        assert!(!input(b"input")?);
+        permission.set(true);
+        assert!(!input(b"input")?);
+        assert_eq!(acquisitions.get(), 0);
+        clock.set(clock.get() + INPUT_PERMISSION_INTERVAL);
+        assert!(input(b"input")?);
+        permission.set(false);
+        clock.set(clock.get() + INPUT_PERMISSION_INTERVAL);
+        assert!(!input(b"input")?);
+        assert_eq!(releases.get(), 0);
+        permission.set(true);
+        clock.set(clock.get() + INPUT_PERMISSION_INTERVAL);
+        assert!(input(b"input")?);
+        assert_eq!(acquisitions.get(), 2);
+        drop(input);
+        assert_eq!(releases.get(), 2);
+        Ok(())
+    }
 
     fn record(key: &[u8; 16], host: bool, seq: u32, kind: u16, body: &[u8]) -> Vec<u8> {
         let mut wire = vec![0; 24];

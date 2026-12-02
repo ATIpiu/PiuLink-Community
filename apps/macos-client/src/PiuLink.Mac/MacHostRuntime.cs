@@ -54,6 +54,7 @@ internal sealed class MacHostRuntime : IDisposable
     private const string SessionReplyPrefix = "Session reply ";
     private const string AppReplyPrefix = "App reply ";
     private const string AccessReplyPrefix = "Device access reply ";
+    private const string InputAccessReplyPrefix = "Input access reply ";
     private const string InviteReplyPrefix = "Invite reply ";
     private const string AccessApprovalPrefix = "Device access approval ";
     private const string AccessApprovalEndedPrefix = "Device access approval ended ";
@@ -65,6 +66,7 @@ internal sealed class MacHostRuntime : IDisposable
     private sealed record DeviceReply(bool Ok, MacHostDevice[]? Devices, string? Error);
     private sealed record AppReply(bool Ok, MacHostApp[]? Apps, string? Error);
     private sealed record AccessReply(bool Ok, MacHostAccessSettings? Settings, string? Error);
+    private sealed record InputAccessReply(bool Ok, bool? Allowed, string? Error);
     private sealed record InviteReply(bool Ok, string[]? Addresses, MacHostInvitation? Invitation, string? Error);
     private Process? engine;
     private bool ready;
@@ -393,6 +395,24 @@ internal sealed class MacHostRuntime : IDisposable
 
     private static bool IsFingerprint(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
+    internal async Task<bool> ReadInputAccessAsync(bool prompt, CancellationToken cancellationToken)
+    {
+        string command = prompt ? "input-access-request" : "input-access";
+        InputAccessReply reply;
+        try
+        {
+            reply = await RequestAdminAsync<InputAccessReply>(InputAccessReplyPrefix, request => $"{command} {request:D}",
+                TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException("主机没有及时返回辅助功能授权状态。", error);
+        }
+        if (!reply.Ok || reply.Allowed is not { } allowed)
+            throw new IOException(reply.Error ?? "主机未返回有效的辅助功能授权状态。");
+        return allowed;
+    }
+
     internal Task<MacHostInviteState> ListInvitesAsync(CancellationToken cancellationToken) =>
         UpdateInvitesAsync(request => $"invite-list {request:D}", false, cancellationToken);
 
@@ -593,6 +613,7 @@ internal sealed class MacHostRuntime : IDisposable
                 line.StartsWith(SessionReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(AppReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(AccessReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(InputAccessReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(InviteReplyPrefix, StringComparison.Ordinal))
             {
                 if (adminReplyPrefix is { } prefix && line.StartsWith(prefix, StringComparison.Ordinal))

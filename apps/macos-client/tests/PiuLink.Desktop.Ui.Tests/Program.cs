@@ -81,6 +81,9 @@ internal static class Program
                     "navigation opens the local Mac host page");
                 Check(!Control<Button>("停止主机").IsEnabled && !Control<Button>("确认配对").IsEnabled,
                     "opening the app leaves Mac hosting and pairing stopped");
+                Check(!Control<Button>("请求辅助功能权限").IsEnabled && Control<Button>("辅助功能设置").IsEnabled &&
+                      window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "启动主机后可检查远程键盘和鼠标权限。"),
+                    "Mac remote input status remains unknown while stopped and the system prompt requires a running Host");
                 var accessMode = Control<CheckBox>("启用设备授权");
                 Check(accessMode.IsChecked == false && !accessMode.IsEnabled && !Control<Button>("保存授权设置").IsEnabled,
                     "Mac Host device access is opt-in and only editable for a verified running Host");
