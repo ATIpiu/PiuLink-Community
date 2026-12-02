@@ -334,12 +334,12 @@ public final class SessionDisplayControls {
     }
 
     private void request(String action, String key, int count, String waiting) {
-        request(action, key, count, waiting, null, false);
+        request(action, key, count, waiting, null);
     }
 
-    private void request(String action, String key, int count, String waiting, DisplayInventoryClient.Mode mode,
-                         boolean rememberResolution) {
-        String revision = rememberResolution
+    private void request(String action, String key, int count, String waiting, DisplayInventoryClient.Mode mode) {
+        boolean resizing = "resize-display-stream".equals(action) || "resize-stream".equals(action);
+        String revision = resizing
                 ? com.limelight.preferences.PreferenceConfiguration.displaySettingsRevision(activity) : null;
         if (requesting || !visible()) return;
         scroll.removeCallbacks(poll);
@@ -369,11 +369,15 @@ public final class SessionDisplayControls {
                     if (video == null || video.optInt("fps") != mode.fps || video.optInt("width") != mode.width ||
                             video.optInt("height") != mode.height) throw new DisplayInventoryClient.SessionError("display_mode_unavailable");
                     activity.runOnUiThread(() -> {
-                        if (!activity.isFinishing() && !activity.isDestroyed()) {
-                            streamMode.applied(mode.fps);
-                            if (rememberResolution && isPhysicalCapture(result, key))
-                                streamMode.resolutionApplied(mode.width, mode.height, revision);
-                        }
+                        if (!activity.isFinishing() && !activity.isDestroyed()) streamMode.applied(mode.fps);
+                    });
+                } else if (resizing) {
+                    boolean virtual = result.optJSONObject("virtualDesktop") != null;
+                    DisplayInventoryClient.Mode desktop = DisplayInventoryClient.confirmedDesktopMode(result, key, mode,
+                            "resize-display-stream".equals(action) ? "captureDesktop" : "virtualDesktop");
+                    activity.runOnUiThread(() -> {
+                        if (!activity.isFinishing() && !activity.isDestroyed())
+                            streamMode.resolutionApplied(desktop, virtual, revision);
                     });
                 }
                 activity.runOnUiThread(() -> { if (visible() && number == requestNumber) render(result); });
@@ -391,7 +395,11 @@ public final class SessionDisplayControls {
                             status.setText(R.string.screen_refresh_retry);
                             status.setVisibility(View.VISIBLE);
                             schedulePoll();
-                        } else showError(reason, automatic);
+                        } else {
+                            showError(reason, automatic);
+                            if (resizing && error instanceof java.io.IOException &&
+                                    !(error instanceof DisplayInventoryClient.SessionError)) schedulePoll();
+                        }
                     }
                 });
             }
@@ -399,17 +407,6 @@ public final class SessionDisplayControls {
     }
 
     private boolean visible() { return dialog.isShowing() && !activity.isFinishing() && !activity.isDestroyed(); }
-
-    private static boolean isPhysicalCapture(JSONObject state, String key) {
-        JSONArray outputs = state.optJSONArray("outputs");
-        if (outputs == null) return false;
-        for (int i = 0; i < outputs.length(); i++) {
-            JSONObject output = outputs.optJSONObject(i);
-            if (output != null && key.equals(output.optString("key")) && output.optBoolean("capture"))
-                return !output.optBoolean("virtual");
-        }
-        return false;
-    }
 
     void render(JSONObject state) {
         JSONArray outputs = state.optJSONArray("outputs");
@@ -436,7 +433,17 @@ public final class SessionDisplayControls {
             for (int i = 0; i < outputs.length(); i++) {
                 JSONObject output = outputs.optJSONObject(i);
                 if (output != null && output.optBoolean("capture") && output.optBoolean("active")) {
-                    addStreamModes(output.optString("key"), state.optJSONObject("encodedVideo"));
+                    String key = output.optString("key");
+                    JSONObject video = state.optJSONObject("encodedVideo");
+                    JSONObject desktop = state.optJSONObject("captureDesktop");
+                    boolean anyDisplay = desktop != null;
+                    if (!anyDisplay && output.optBoolean("virtual")) desktop = state.optJSONObject("virtualDesktop");
+                    if (desktop == null) {
+                        label(activity.getString(R.string.screen_desktop_resize_unavailable));
+                    } else {
+                        addResolutionPicker(key, desktop, video, anyDisplay ? "resize-display-stream" : "resize-stream");
+                    }
+                    addFrameRates(key, video);
                     break;
                 }
             }
@@ -445,48 +452,84 @@ public final class SessionDisplayControls {
         if (scrollY > 0) scroll.post(() -> scroll.scrollTo(0, scrollY));
     }
 
-    private void addStreamModes(String key, JSONObject video) {
-        if (video == null || video.optInt("fps") <= 0) return;
-        int w = video.optInt("width"), h = video.optInt("height"), rate = video.optInt("fps");
-        if (w <= 0 || h <= 0 || key.length() != 64) return;
-        streamPicker(key, video, supportedStreamModes(w, h, rate, false), false);
-        streamPicker(key, video, supportedStreamModes(w, h, rate, true), true);
-    }
+    private void addResolutionPicker(String key, JSONObject desktop, JSONObject video, String action) {
+        JSONObject current = desktop.optJSONObject("current");
+        JSONArray modes = desktop.optJSONArray("modes");
+        if (current == null || modes == null || video == null || video.optInt("fps") <= 0 ||
+                key.length() != 64 || !key.equals(desktop.optString("key"))) return;
 
-    private java.util.List<DisplayInventoryClient.Mode> supportedStreamModes(int w, int h, int rate, boolean frameRates) {
-        int[] modes = MoonBridge.rustStreamModeChoices(w, h, rate, frameRates);
-        java.util.List<DisplayInventoryClient.Mode> supported = new java.util.ArrayList<>();
-        for (int i = 0; i < modes.length; i += 3) {
-            int width = modes[i], height = modes[i + 1], fps = modes[i + 2];
-            if (width == w && height == h && fps == rate || streamMode.supports(width, height, fps))
-                supported.add(new DisplayInventoryClient.Mode(width, height, fps));
+        int displayHz = current.optInt("fps"), videoFps = video.optInt("fps");
+        int currentWidth = current.optInt("width"), currentHeight = current.optInt("height");
+        int videoWidth = video.optInt("width"), videoHeight = video.optInt("height");
+        java.util.List<DisplayInventoryClient.Mode> choices = new java.util.ArrayList<>();
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        int selected = -1;
+        for (int i = 0; i < modes.length(); i++) {
+            JSONObject item = modes.optJSONObject(i);
+            if (item == null || item.optInt("fps") != displayHz) continue;
+            int w = item.optInt("width"), h = item.optInt("height");
+            if (w <= 0 || h <= 0 || (w & 1) != 0 || (h & 1) != 0) continue;
+            String label = w + " × " + h;
+            if (labels.contains(label) || !streamMode.supports(w, h, videoFps)) continue;
+            if (w == currentWidth && h == currentHeight && w == videoWidth && h == videoHeight)
+                selected = choices.size();
+            choices.add(new DisplayInventoryClient.Mode(w, h, displayHz));
+            labels.add(label);
         }
-        return supported;
+        if (choices.isEmpty()) {
+            label(activity.getString(R.string.screen_video_resize_decoder));
+            return;
+        }
+        final int checked = selected;
+        Button resolution = new Button(activity);
+        styleAction(resolution, R.drawable.ic_computer);
+        resolution.setText(checked < 0 ? activity.getString(R.string.stream_session_resolution)
+                : activity.getString(R.string.stream_session_resolution_value, currentWidth, currentHeight));
+        resolution.setOnClickListener(v -> {
+            if (requesting) return;
+            TouchDialog.positionOnStreamLeft(new TouchDialog(activity)
+                    .setTitle(R.string.stream_session_resolution)
+                    .setSingleChoiceItems(labels.toArray(new String[0]), checked, (picker, which) -> {
+                        picker.dismiss();
+                        if (which != checked) request(action, key, -1,
+                                activity.getString(R.string.stream_session_resolution_changing), choices.get(which));
+                    }).setNegativeButton(android.R.string.cancel, null).show(), activity);
+        });
+        content.addView(resolution);
+        label(activity.getString(R.string.stream_session_resolution_explained));
     }
 
-    private void streamPicker(String key, JSONObject video, java.util.List<DisplayInventoryClient.Mode> modes, boolean fps) {
-        if (modes.isEmpty()) return;
-        String title = activity.getString(fps ? R.string.session_fps : R.string.stream_device_picture_quality);
+    private void addFrameRates(String key, JSONObject video) {
+        if (video == null || key.length() != 64) return;
+        int w = video.optInt("width"), h = video.optInt("height"), rate = video.optInt("fps");
+        if (w <= 0 || h <= 0 || rate <= 0) return;
+        int[] modes = MoonBridge.rustStreamModeChoices(w, h, rate, true);
+        if (modes.length == 0) return;
+        String title = activity.getString(R.string.session_fps);
         heading(content, title);
-        label(activity.getString(fps ? R.string.stream_device_frame_rate_explained
-                : R.string.stream_device_picture_quality_explained));
-        int columns = fps ? 3 : 2;
+        label(activity.getString(R.string.stream_device_frame_rate_explained));
+        int columns = 3;
+        int shown = 0;
         LinearLayout row = null;
-        for (int i = 0; i < modes.size(); i++) {
-            if (i % columns == 0) { row = new LinearLayout(activity); content.addView(row); }
-            DisplayInventoryClient.Mode mode = modes.get(i);
-            String value = fps ? mode.fps + " FPS" : mode.width + " × " + mode.height;
-            boolean selected = video.optInt("width") == mode.width && video.optInt("height") == mode.height &&
-                    video.optInt("fps") == mode.fps;
-            Button button = choice(value, selected);
+        for (int i = 0; i < modes.length; i += 3) {
+            int fps = modes[i + 2];
+            if (fps != rate && !streamMode.supports(w, h, fps)) continue;
+            if (shown % columns == 0) {
+                row = new LinearLayout(activity);
+                content.addView(row);
+            }
+            String value = fps + " FPS";
+            Button button = choice(value, fps == rate);
             button.setContentDescription(title + " · " + value);
             button.setOnClickListener(v -> {
-                if (!selected && !requesting) request("stream-mode", key, -1,
-                        activity.getString(R.string.screen_resizing), mode, !fps);
+                if (fps != rate && !requesting) request("stream-mode", key, -1,
+                        activity.getString(R.string.stream_device_frame_rate_changing),
+                        new DisplayInventoryClient.Mode(w, h, fps));
             });
             row.addView(button, equalCell());
+            shown++;
         }
-        for (int i = modes.size(); i % columns != 0; i++) row.addView(new View(activity), equalCell());
+        for (int i = shown; i % columns != 0; i++) row.addView(new View(activity), equalCell());
     }
 
     private LinearLayout.LayoutParams equalCell() {

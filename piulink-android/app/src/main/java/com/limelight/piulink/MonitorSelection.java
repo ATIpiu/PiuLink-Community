@@ -278,7 +278,7 @@ public final class MonitorSelection {
     public interface StreamMode {
         boolean supports(int width, int height, int fps);
         void applied(int fps);
-        default void resolutionApplied(int width, int height, String revision) {}
+        default void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {}
     }
 
     public interface CaptureChanged { void move(int width, int height); }
@@ -423,9 +423,15 @@ public final class MonitorSelection {
             @Override public void applied(int fps) {
                 selection.streamMode.applied(fps);
             }
-            @Override public void resolutionApplied(int width, int height, String revision) {
-                if (isCurrent(activity, selection))
-                    rememberPhysicalResolution(activity, host, width, height, revision);
+            @Override public void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {
+                if (!isCurrent(activity, selection)) return;
+                selection.captureChanged.move(desktop.width, desktop.height);
+                if (virtual) {
+                    preferences(activity).edit().putString(key(host) + RESOLUTION_SUFFIX, desktop.resolution())
+                            .putInt(key(host) + REFRESH_RATE_SUFFIX, desktop.fps).apply();
+                } else {
+                    rememberPhysicalResolution(activity, host, desktop.width, desktop.height, revision);
+                }
             }
         };
         SessionDisplayControls.show(activity, address, selection.session, initial, streamMode, (panel, inventory) -> {

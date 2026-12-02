@@ -10,7 +10,10 @@
     <string name="stream_restore_displays">Restore physical monitors</string>
     <string name="stream_restore_displays_transition">Restore the physical monitor layout? The current stream will restart briefly.</string>
     <string name="stream_switch_display_now">Switch</string>
-    <string name="stream_device_picture_quality">Video clarity</string>
-    <string name="stream_device_picture_quality_explained">Changes the streamed video resolution. The Windows desktop stays the same size.</string>
     <string name="stream_device_frame_rate_explained">Higher frame rates make motion smoother and need more network and device capacity.</string>
+    <string name="stream_session_resolution">Resolution</string>
+    <string name="stream_session_resolution_value">Resolution · %1$d × %2$d</string>
+    <string name="stream_session_resolution_explained">Changes the Windows desktop and streamed video resolution together.</string>
+    <string name="stream_session_resolution_changing">Changing resolution…</string>
+    <string name="stream_device_frame_rate_changing">Changing frame rate…</string>
 </resources>

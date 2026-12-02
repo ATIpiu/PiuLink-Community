@@ -10,7 +10,10 @@
     <string name="stream_restore_displays">恢复实体显示器</string>
     <string name="stream_restore_displays_transition">恢复电脑原来的显示器布局。切换时串流会短暂中断。</string>
     <string name="stream_switch_display_now">切换</string>
-    <string name="stream_device_picture_quality">清晰度</string>
-    <string name="stream_device_picture_quality_explained">只改变本设备收到的画面分辨率，Windows 桌面大小不变。</string>
     <string name="stream_device_frame_rate_explained">帧率越高，动作越流畅，对网络和设备性能的要求也越高。</string>
+    <string name="stream_session_resolution">分辨率</string>
+    <string name="stream_session_resolution_value">分辨率 · %1$d × %2$d</string>
+    <string name="stream_session_resolution_explained">同时调整 Windows 桌面和串流画面的分辨率。</string>
+    <string name="stream_session_resolution_changing">正在切换分辨率…</string>
+    <string name="stream_device_frame_rate_changing">正在切换帧率…</string>
 </resources>
