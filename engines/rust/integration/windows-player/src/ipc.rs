@@ -85,6 +85,13 @@ impl Bridge {
         })
     }
 
+    pub fn waiting_for_presentation(&mut self, minimized: bool) -> io::Result<()> {
+        self.send(serde_json::json!({
+            "protocolVersion": 1, "phase": "waitingForPresentation",
+            "firstFrame": false, "minimized": minimized,
+        }))
+    }
+
     pub fn report(
         &mut self,
         fps: f64,

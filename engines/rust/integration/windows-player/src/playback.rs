@@ -54,6 +54,9 @@ pub trait PlaybackHooks {
 
     fn startup(&mut self, _phase: StartupPhase) {}
     fn negotiated_video(&mut self, _profile: VideoProfile) {}
+    fn service_presentation(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 
     fn bitrate_sample(&mut self, _sample: BitrateSample) {}
 
@@ -143,6 +146,7 @@ pub fn play(
     let mut audio_data = [0; 4096];
     let mut text = None::<TextTransfer>;
     while !stopped.load(Ordering::Acquire) {
+        hooks.service_presentation()?;
         if !control.service(|kind, payload| {
             if hdr && kind == HDR_STATUS {
                 if let Some(enabled) = payload.first() {
@@ -237,6 +241,7 @@ pub fn play(
                         Err(error) => return Err(io::Error::other(error)),
                     };
                     if decoded.present(hooks, host_hdr == Some(true))? {
+                        control.mark_video_decoded();
                         last_frame = Some(Instant::now());
                     }
                 }

@@ -30,7 +30,7 @@ pub(crate) use access::remember_paired_host;
 use display::{Inventory, Lease, Mode, PrepareError, COMPANION_PORT};
 use pipe::{EnginePipe, ReadStatus};
 pub(crate) use player::edit_key_mappings;
-use player::Player;
+use player::{Player, StartOutcome};
 
 const CANCELLED: &str = "串流操作已取消。";
 
@@ -426,7 +426,7 @@ fn playback(
     let settings = request.settings;
     let reconfigure = request.reconfigure;
     (request.on_progress)("正在启动远端应用…");
-    let pipe = EnginePipe::new()?;
+    let mut pipe = EnginePipe::new()?;
     let parameters = launch::negotiate(
         lease,
         endpoint,
@@ -441,13 +441,25 @@ fn playback(
     )
     .inspect_err(|_| log_failure(cancel, "connect.rtsp"))?;
     let application = parameters.application.clone();
+    let recovery = || {
+        let mut peer = RecoveryPeer::from_host(lease.host);
+        peer.app_id = application.id;
+        peer
+    };
     cancelled(cancel)?;
     (request.on_progress)("正在等待远端画面…");
     let mut session = player.launch(&parameters, &pipe, live, request.auto_reconnect)?;
     drop(parameters);
-    session
-        .startup(&pipe, cancel)
+    let startup = session
+        .startup(&mut pipe, cancel)
         .inspect_err(|_| log_failure(cancel, "connect.frame"))?;
+    if matches!(startup, StartOutcome::Interrupted) {
+        return if request.auto_reconnect {
+            Ok(PlaybackEnd::Interrupted(recovery()))
+        } else {
+            Err("远端连接在显示首帧前中断。".into())
+        };
+    }
     crate::settings::record_event("app.event");
     if let Some(control) = reconfigure {
         control.set_ready(true);
@@ -471,9 +483,7 @@ fn playback(
             match session.poll() {
                 Ok(Some(exit)) if exit.success() => break Ok(PlaybackEnd::Closed),
                 Ok(Some(exit)) if request.auto_reconnect && exit.code() == Some(10) => {
-                    let mut peer = RecoveryPeer::from_host(lease.host);
-                    peer.app_id = application.id;
-                    break Ok(PlaybackEnd::Interrupted(peer));
+                    break Ok(PlaybackEnd::Interrupted(recovery()));
                 }
                 Ok(Some(exit)) => {
                     log_failure(cancel, "connect.ended");
@@ -481,11 +491,7 @@ fn playback(
                 }
                 Ok(None) => {
                     if reconfigure.is_some_and(ReconfigureControl::is_requested) {
-                        break session.stop().map(|()| {
-                            let mut peer = RecoveryPeer::from_host(lease.host);
-                            peer.app_id = application.id;
-                            PlaybackEnd::Reconfigure(peer)
-                        });
+                        break session.stop().map(|()| PlaybackEnd::Reconfigure(recovery()));
                     }
                     thread::sleep(Duration::from_millis(50));
                 }

@@ -316,6 +316,7 @@ struct Controls {
     can_restore_auto: bool,
     auto_active: AtomicBool,
     painting: AtomicBool,
+    first_presented: AtomicBool,
     render_measurement: Mutex<(u32, Duration)>,
     performance: Mutex<Performance>,
     muted: AtomicBool,
@@ -334,6 +335,8 @@ struct Hooks {
     input: mpsc::Receiver<Input>,
     telemetry: Option<Bridge>,
     telemetry_name: Option<String>,
+    first_reported: bool,
+    last_startup_notice: Instant,
     measured: Instant,
     frame_count: u32,
     controls: Arc<Controls>,
@@ -359,6 +362,19 @@ impl PlaybackHooks for Hooks {
         if let Ok(mut performance) = self.controls.performance.lock() {
             performance.profile = Some(profile);
         }
+    }
+
+    fn service_presentation(&mut self) -> io::Result<()> {
+        if self.first_reported || self.telemetry.is_none() {
+            return Ok(());
+        }
+        if self.controls.first_presented.load(Ordering::Acquire) {
+            self.report(0.0, true)?;
+            self.first_reported = true;
+        } else if self.last_startup_notice.elapsed() >= Duration::from_secs(1) {
+            self.report_pending_presentation()?;
+        }
+        Ok(())
     }
 
     fn frame(&mut self, frame: Nv12Frame) -> io::Result<()> {
@@ -401,7 +417,9 @@ impl PlaybackHooks for Hooks {
 
     fn input(&mut self) -> Option<Input> {
         let fps = f64::from(self.controls.fps_milli.load(Ordering::Relaxed)) / 1000.0;
-        let bridge_input = if let Some(pipe) = &mut self.telemetry {
+        let bridge_input = if let Some(pipe) =
+            self.telemetry.as_mut().filter(|_| self.first_reported)
+        {
             let microphone = self.controls.microphone_intent.swap(0, Ordering::AcqRel);
             let sent = if microphone != 0 {
                 pipe.request_microphone(microphone > 0)
@@ -537,7 +555,7 @@ impl Hooks {
         self.frame_count += 1;
         if let Some(name) = self.telemetry_name.take() {
             self.telemetry = Some(Bridge::open(&name)?);
-            self.report(0.0, true)?;
+            self.report_pending_presentation()?;
         } else if self.measured.elapsed() >= Duration::from_secs(1) {
             self.report(
                 f64::from(self.frame_count) / self.measured.elapsed().as_secs_f64(),
@@ -570,13 +588,25 @@ impl Hooks {
         self.controls
             .fps_milli
             .store((fps * 1000.0) as i32, Ordering::Relaxed);
-        if let Some(pipe) = &mut self.telemetry {
+        if let Some(pipe) = self
+            .telemetry
+            .as_mut()
+            .filter(|_| first || self.first_reported)
+        {
             pipe.report(
                 fps,
                 first,
                 self.controls.live_display,
                 self.rate.telemetry(),
             )?;
+        }
+        Ok(())
+    }
+
+    fn report_pending_presentation(&mut self) -> io::Result<()> {
+        if let Some(pipe) = &mut self.telemetry {
+            pipe.waiting_for_presentation(!self.controls.painting.load(Ordering::Relaxed))?;
+            self.last_startup_notice = Instant::now();
         }
         Ok(())
     }
@@ -612,6 +642,7 @@ fn new_state(
         can_restore_auto: config.auto_bitrate,
         auto_active: AtomicBool::new(config.auto_bitrate),
         painting: AtomicBool::new(true),
+        first_presented: AtomicBool::new(false),
         render_measurement: Mutex::default(),
         performance: Mutex::default(),
         muted: AtomicBool::new(false),
@@ -790,6 +821,8 @@ pub fn run() -> io::Result<()> {
             input: inbox,
             telemetry: None,
             telemetry_name: name,
+            first_reported: false,
+            last_startup_notice: Instant::now(),
             measured: Instant::now(),
             frame_count: 0,
             controls,
@@ -999,7 +1032,7 @@ unsafe extern "system" fn wndproc(
             state.stop.store(true, Ordering::Release);
             DestroyWindow(window);
         }
-        SESSION_ENDED if wparam == 1 && state.auto_reconnect && state.playing.get() => {
+        SESSION_ENDED if wparam == 1 && state.auto_reconnect => {
             state.playing.set(false);
             state.update_system_keys(window);
             state.release();
@@ -1010,7 +1043,13 @@ unsafe extern "system" fn wndproc(
             if let Some(pad) = state.virtual_pad.borrow().as_ref() {
                 pad.set_enabled(false);
             }
-            state.phase.set("远端画面中断，正在准备重连…");
+            state
+                .phase
+                .set(if state.controls.first_presented.load(Ordering::Acquire) {
+                    "远端画面中断，正在准备重连…"
+                } else {
+                    "连接在显示首帧前中断，正在准备重连…"
+                });
             SetTimer(window, SPINNER, 140, None);
             if SetTimer(window, FINISH_FOR_RECONNECT, 650, None) == 0 {
                 DestroyWindow(window);
@@ -1091,7 +1130,8 @@ unsafe extern "system" fn wndproc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | SYSTEM_KEY => {
             if message == SYSTEM_KEY
-                && (!state.controls.focused.load(Ordering::Relaxed) || state.compact.get().is_some())
+                && (!state.controls.focused.load(Ordering::Relaxed)
+                    || state.compact.get().is_some())
             {
                 return 0;
             }
@@ -1497,7 +1537,10 @@ impl State {
         if !self.playing.get() || modifiers & 7 != 7 || self.keys.borrow().contains(&code) {
             return false;
         }
-        if !matches!(code, b'M' | b'X' | b'S' | b'C' | b'D' | b'Q' | b'L' | b'V' | b'P') {
+        if !matches!(
+            code,
+            b'M' | b'X' | b'S' | b'C' | b'D' | b'Q' | b'L' | b'V' | b'P'
+        ) {
             return false;
         }
         self.shortcut_keys.borrow_mut().insert(code);
@@ -1923,6 +1966,7 @@ impl State {
                         .get_or_init(|| Bitmap::from_frame(&frame, self.full_color_range))
                         .draw(dc, target));
             if presenting && painted && frame.serial != self.presented.replace(frame.serial) {
+                self.controls.first_presented.store(true, Ordering::Release);
                 if let Ok(mut render) = self.controls.render_measurement.lock() {
                     render.0 = render.0.saturating_add(1);
                     render.1 += now.elapsed();

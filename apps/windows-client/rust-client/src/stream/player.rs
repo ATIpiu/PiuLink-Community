@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use std::{
     env,
     io::Write,
@@ -16,7 +17,12 @@ use windows_sys::Win32::{
 };
 use zeroize::Zeroizing;
 
-use super::{cancelled, launch::NegotiatedLaunch, pipe::EnginePipe, wait, CANCELLED};
+use super::{
+    cancelled,
+    launch::NegotiatedLaunch,
+    pipe::{EnginePipe, ReadStatus},
+    wait, CANCELLED,
+};
 
 pub(super) struct Player(PathBuf);
 
@@ -107,22 +113,53 @@ pub(super) struct Session {
     _job: OwnedHandle,
 }
 
+pub(super) enum StartOutcome {
+    Presented,
+    Interrupted,
+}
+
 impl Session {
-    pub fn startup(&mut self, pipe: &EnginePipe, cancel: &AtomicBool) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(25);
+    pub fn startup(
+        &mut self,
+        pipe: &mut EnginePipe,
+        cancel: &AtomicBool,
+    ) -> Result<StartOutcome, String> {
+        const TIMEOUT: Duration = Duration::from_secs(25);
+        let mut deadline = Instant::now() + TIMEOUT;
+        let mut connected = false;
+        let mut disconnected = false;
         loop {
             cancelled(cancel)?;
             if let Some(exit) = self.poll()? {
                 if exit.success() {
                     return Err(CANCELLED.into());
                 }
-                return Err(format!("播放器尚未打开串流窗口（退出状态 {exit}）。"));
+                if exit.code() == Some(10) {
+                    return Ok(StartOutcome::Interrupted);
+                }
+                return Err(format!("播放器在显示远端首帧前退出（状态 {exit}）。"));
             }
-            if pipe.poll_connection(self.child.id())? {
-                return Ok(());
+            if !connected {
+                connected = pipe.poll_connection(self.child.id())?;
+            }
+            if connected && !disconnected {
+                match pipe.read()? {
+                    ReadStatus::Line(message) => match startup_notice(&message)? {
+                        StartupEvent::Presented => return Ok(StartOutcome::Presented),
+                        StartupEvent::Minimized => deadline = Instant::now() + TIMEOUT,
+                        StartupEvent::Pending => {}
+                    },
+                    ReadStatus::Pending => {}
+                    ReadStatus::Closed => disconnected = true,
+                }
             }
             if Instant::now() >= deadline {
-                return Err("播放器未连接到私有串流控制通道。".into());
+                return Err(if disconnected {
+                    "播放器在显示远端首帧前关闭了控制通道。"
+                } else {
+                    "等待播放器显示远端首帧超时。"
+                }
+                .into());
             }
             wait(cancel, Duration::from_millis(25))?;
         }
@@ -155,6 +192,75 @@ impl Session {
         let _ = self.child.kill();
         let _ = self.child.wait();
         Err("播放器未在时间内正常退出，请手动重连。".into())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartupNotice {
+    protocol_version: u8,
+    phase: Option<String>,
+    #[serde(default)]
+    first_frame: bool,
+    #[serde(default)]
+    minimized: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartupEvent {
+    Presented,
+    Minimized,
+    Pending,
+}
+
+fn startup_notice(message: &[u8]) -> Result<StartupEvent, String> {
+    let notice: StartupNotice =
+        serde_json::from_slice(message).map_err(|_| "播放器返回了无效的启动事件。")?;
+    if notice.protocol_version != 1 {
+        return Err("播放器的串流控制协议版本不受支持。".into());
+    }
+    match (
+        notice.phase.as_deref(),
+        notice.first_frame,
+        notice.minimized,
+    ) {
+        (Some("playing"), true, false) => Ok(StartupEvent::Presented),
+        (_, true, _) => Err("播放器返回了无效的首帧事件。".into()),
+        (Some("waitingForPresentation"), false, true) => Ok(StartupEvent::Minimized),
+        _ => Ok(StartupEvent::Pending),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_requires_an_explicit_playing_first_frame_on_protocol_v1() {
+        for unrelated in [
+            br#"{"protocolVersion":1,"phase":"playing","firstFrame":false}"#.as_slice(),
+            br#"{"protocolVersion":1,"phase":"playing"}"#,
+            br#"{"protocolVersion":1,"microphoneRequested":true}"#,
+        ] {
+            assert_eq!(startup_notice(unrelated).unwrap(), StartupEvent::Pending);
+        }
+        assert_eq!(
+            startup_notice(br#"{"protocolVersion":1,"phase":"playing","firstFrame":true}"#)
+                .unwrap(),
+            StartupEvent::Presented
+        );
+        assert_eq!(
+            startup_notice(br#"{"protocolVersion":1,"phase":"waitingForPresentation","firstFrame":false,"minimized":true}"#)
+                .unwrap(),
+            StartupEvent::Minimized
+        );
+        for invalid in [
+            br#"{"protocolVersion":1,"phase":"waiting","firstFrame":true}"#.as_slice(),
+            br#"{"protocolVersion":2,"phase":"playing","firstFrame":true}"#,
+            br#"{"protocolVersion":1,"phase":"playing","firstFrame":"true"}"#,
+        ] {
+            assert!(startup_notice(invalid).is_err());
+        }
     }
 }
 
