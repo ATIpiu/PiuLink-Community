@@ -248,13 +248,20 @@ func authenticateConnection(
 	cfg Config,
 	key []byte,
 	hostFingerprint string,
-) (bool, error) {
+) (reverse bool, err error) {
+	defer func() {
+		if err != nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+	}()
 	if cfg.Role == RoleSource {
 		stream, err := connection.OpenStreamSync(ctx)
 		if err != nil {
 			return false, fmt.Errorf("open authentication stream: %w", err)
 		}
 		defer stream.Close()
+		stop := authStreamDeadline(ctx, stream)
+		defer stop()
 		request := makeAuthMessage(
 			"auth", cfg.Lease.LeaseID, cfg.ClientID, "", hostFingerprint, key)
 		// This opt-in stays inside the encrypted, authenticated QUIC stream.
@@ -280,6 +287,8 @@ func authenticateConnection(
 		return false, fmt.Errorf("accept authentication stream: %w", err)
 	}
 	defer stream.Close()
+	stop := authStreamDeadline(ctx, stream)
+	defer stop()
 	var request authMessage
 	if err := readFramedJSON(stream, &request); err != nil {
 		return false, err
@@ -293,6 +302,16 @@ func authenticateConnection(
 		"auth_ok", cfg.Lease.LeaseID, cfg.ClientID, request.Nonce, hostFingerprint, key)
 	response.ReceiveFiles = cfg.ReverseFileTransfer && request.ReceiveFiles
 	return response.ReceiveFiles, writeFramedJSON(stream, response)
+}
+
+func authStreamDeadline(ctx context.Context, stream *quic.Stream) func() bool {
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = stream.SetDeadline(deadline)
+	}
+	return context.AfterFunc(ctx, func() {
+		stream.CancelRead(streamError)
+		stream.CancelWrite(streamError)
+	})
 }
 
 func makeAuthMessage(

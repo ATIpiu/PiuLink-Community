@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,13 +14,15 @@ import (
 )
 
 const (
-	FileTransferPort uint16 = 48012
-	RoleSource       Role   = "source"
-	RoleHost         Role   = "host"
+	FileTransferPort     uint16 = 48012
+	companionPort        uint16 = 48011
+	privateCompanionPort uint16 = 48013
+	RoleSource           Role   = "source"
+	RoleHost             Role   = "host"
 )
 
 var (
-	DefaultTCPPorts = []uint16{47984, 47989, 48010, 48011}
+	DefaultTCPPorts = []uint16{47984, 47989, 48010, companionPort}
 	DefaultUDPPorts = []uint16{47998, 47999, 48000, 48010}
 )
 
@@ -58,6 +61,7 @@ type Config struct {
 	Role                Role
 	ListenHost          string
 	ForwardHost         string
+	PrivateCompanion    bool
 	EphemeralFilePort   bool `json:"-"`
 	ReverseFileTransfer bool `json:"-"`
 	TCPPorts            []uint16
@@ -122,7 +126,22 @@ func (c *Config) normalize() error {
 	if err := validatePorts(c.UDPPorts); err != nil {
 		return fmt.Errorf("UDP ports: %w", err)
 	}
+	if c.PrivateCompanion {
+		if c.Role != RoleHost || c.ForwardHost != "127.0.0.1" {
+			return errors.New("private companion forwarding requires the local IPv4 Host")
+		}
+		if !slices.Contains(c.TCPPorts, companionPort) || slices.Contains(c.TCPPorts, privateCompanionPort) {
+			return errors.New("private companion forwarding requires virtual TCP port 48011 and excludes 48013")
+		}
+	}
 	return nil
+}
+
+func (c Config) forwardTCPPort(port uint16) uint16 {
+	if c.PrivateCompanion && port == companionPort {
+		return privateCompanionPort
+	}
+	return port
 }
 
 func (c Config) peerClientID() string {

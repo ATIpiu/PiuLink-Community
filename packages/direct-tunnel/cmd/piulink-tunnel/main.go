@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/atipiu/piulink/packages/tunnel"
@@ -22,6 +23,7 @@ type inputConfig struct {
 	Role                tunnel.Role  `json:"role"`
 	ListenHost          string       `json:"listenHost,omitempty"`
 	ForwardHost         string       `json:"forwardHost,omitempty"`
+	PrivateCompanion    bool         `json:"privateCompanion,omitempty"`
 	TCPPorts            []uint16     `json:"tcpPorts,omitempty"`
 	UDPPorts            []uint16     `json:"udpPorts,omitempty"`
 	ReverseFileTransfer bool         `json:"reverseFileTransfer,omitempty"`
@@ -86,14 +88,15 @@ func run() error {
 	if err := decoder.Decode(&input); err != nil {
 		return fmt.Errorf("read tunnel configuration from stdin: %w", err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// The parent owns stdin. Closing it also tears down pending ICE checks.
 	go func() { _, _ = io.Copy(io.Discard, os.Stdin); stop() }()
 	session, err := tunnel.Start(ctx, tunnel.Config{
 		Lease: input.Lease, ClientID: input.ClientID, Role: input.Role,
 		ListenHost: input.ListenHost, ForwardHost: input.ForwardHost,
-		TCPPorts: input.TCPPorts, UDPPorts: input.UDPPorts,
+		PrivateCompanion: input.PrivateCompanion,
+		TCPPorts:         input.TCPPorts, UDPPorts: input.UDPPorts,
 		ReverseFileTransfer: input.ReverseFileTransfer,
 	})
 	if err != nil {

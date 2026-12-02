@@ -20,17 +20,21 @@ internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, str
 internal sealed record MacHostAccessSettings(bool Enabled, bool HasPassword, string HostFingerprint);
 internal sealed record MacHostAccessApproval(Guid Id, string Name, string Address, string? Fingerprint, bool CanTrust);
 internal sealed record MacHostInvitation(Guid Id, Guid HostId, string HostFingerprint, string[] Addresses,
-    long ExpiresAtUnixSeconds, string? Secret)
+    long ExpiresAtUnixSeconds, string? Secret, string? Mode)
 {
+    internal bool IsExternal => Mode == "p2p";
     internal bool IsActive => ExpiresAtUnixSeconds > DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     public override string ToString() => Id.ToString("D");
 
-    internal HostInvite CreateLink(string address)
+    internal HostInvite CreateLink(string? address, string? owner = null)
     {
-        if (!IsActive || Secret is not { } secret || !Addresses.Contains(address, StringComparer.Ordinal))
+        if (!IsActive || Secret is not { } secret || (IsExternal
+            ? owner is null || address is not null
+            : owner is not null || !Addresses.Contains(address, StringComparer.Ordinal)))
             throw new IOException("邀请已过期或所选地址已不可用。");
-        var room = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        var invite = new HostInvite(room, HostId, HostKey: HostFingerprint, AccessSecret: secret, LocalHints: address);
+        var room = owner is null ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant()
+            : HostInvite.FromOwner(owner, HostId).Room;
+        var invite = new HostInvite(room, HostId, HostKey: HostFingerprint, AccessSecret: secret, LocalHints: address ?? "");
         return HostInvite.Parse(invite.Link) ?? throw new IOException("主机无法生成有效的邀请链接。");
     }
 }
@@ -70,6 +74,7 @@ internal sealed class MacHostRuntime : IDisposable
     private string? pendingNonce;
     private string? pairedAddress;
     private long pairingRevision;
+    private long deviceAccessRevision;
     private long pendingSince;
     private string? submittedNonce;
     private TaskCompletionSource<bool>? pinResult;
@@ -88,6 +93,7 @@ internal sealed class MacHostRuntime : IDisposable
     internal string? LastError { get { lock (state) return lastError; } }
     internal string? PairedAddress { get { lock (state) return pairedAddress; } }
     internal long PairingRevision { get { lock (state) return pairingRevision; } }
+    internal long DeviceAccessRevision { get { lock (state) return deviceAccessRevision; } }
     internal MacHostAccessApproval? PendingAccessApproval
     {
         get
@@ -341,9 +347,13 @@ internal sealed class MacHostRuntime : IDisposable
     internal Task<MacHostAccessSettings> ReadDeviceAccessAsync(CancellationToken cancellationToken) =>
         UpdateDeviceAccessAsync(request => $"device-access {request:D}", cancellationToken);
 
-    internal Task<MacHostAccessSettings> SaveDeviceAccessAsync(bool enabled, string? password, CancellationToken cancellationToken) =>
-        UpdateDeviceAccessAsync(request => $"device-access-set {request:D} " +
-            JsonSerializer.Serialize(new { enabled, password }, ReplyJsonOptions), cancellationToken);
+    internal async Task<MacHostAccessSettings> SaveDeviceAccessAsync(bool enabled, string? password, CancellationToken cancellationToken)
+    {
+        var settings = await UpdateDeviceAccessAsync(request => $"device-access-set {request:D} " +
+            JsonSerializer.Serialize(new { enabled, password }, ReplyJsonOptions), cancellationToken).ConfigureAwait(false);
+        lock (state) ++deviceAccessRevision;
+        return settings;
+    }
 
     internal Task<MacHostAccessSettings> DecideDeviceAccessAsync(Guid approval, string decision, CancellationToken cancellationToken)
     {
@@ -384,8 +394,16 @@ internal sealed class MacHostRuntime : IDisposable
         if (!IsDirectInviteAddress(address)) throw new ArgumentException("无效的邀请直连地址。", nameof(address));
         var state = await UpdateInvitesAsync(request => $"invite-create {request:D} {address}", true, cancellationToken)
             .ConfigureAwait(false);
-        if (state.Invitation is not { } invitation || invitation.Addresses[0] != address)
+        if (state.Invitation is not { IsExternal: false } invitation || invitation.Addresses[0] != address)
             throw new IOException("主机未返回所选地址的新邀请。");
+        return state;
+    }
+
+    internal async Task<MacHostInviteState> CreateExternalInviteAsync(CancellationToken cancellationToken)
+    {
+        var state = await UpdateInvitesAsync(request => $"invite-create {request:D} p2p", true, cancellationToken)
+            .ConfigureAwait(false);
+        if (state.Invitation is not { IsExternal: true }) throw new IOException("主机未返回外部 P2P 邀请。");
         return state;
     }
 
@@ -427,7 +445,9 @@ internal sealed class MacHostRuntime : IDisposable
             (invite.Id == Guid.Empty || invite.HostId == Guid.Empty || !IsFingerprint(invite.HostFingerprint) ||
              invite.HostFingerprint != invite.HostFingerprint.ToUpperInvariant() ||
              invite.ExpiresAtUnixSeconds is <= 0 or > 253402300799 ||
-             invite.Addresses is not { Length: 1 } || !IsDirectInviteAddress(invite.Addresses[0]) ||
+             invite.Mode is not (null or "direct" or "p2p") ||
+             (invite.IsExternal ? invite.Addresses is not { Length: 0 }
+                 : invite.Addresses is not { Length: 1 } || !IsDirectInviteAddress(invite.Addresses[0])) ||
              (includeSecret ? !IsFingerprint(invite.Secret) || invite.Secret != invite.Secret?.ToUpperInvariant() : invite.Secret is not null))))
             throw new IOException("主机返回了无效的邀请状态。");
         return new MacHostInviteState(addresses, reply.Invitation);

@@ -2,8 +2,8 @@ use crate::{
     applications::{Application, Catalog},
     codec_support::CodecSupport,
     device_access::{
-        read_frame, write_frame, Approval, Authority, ChallengeResponse, Channel, Decision,
-        Outcome, Proof, Reply, INVITATION_LIFETIME,
+        read_frame, write_frame, Approval, Authority, ChallengeResponse, Channel, ChannelRoute,
+        Decision, Outcome, Proof, Reply, INVITATION_LIFETIME,
     },
     displays::{self, Inventory},
     enrollment::{Enrollment, Query},
@@ -49,6 +49,7 @@ const REQUEST_LIMIT: usize = 24 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const COMPANION_OFFSET: u16 = 22;
 const DEFAULT_GAMESTREAM_PORT: u16 = 47989;
+const PRIVATE_COMPANION_PORT: u16 = 48013;
 const COMPANION_HEADER_LIMIT: usize = 8192;
 const COMPANION_BODY_LIMIT: usize = 4096;
 const DISPLAY_LEASE_LIFETIME: Duration = Duration::from_secs(45);
@@ -170,6 +171,7 @@ pub(crate) fn run() -> Result<()> {
                 Err(error) => return Err(error.into()),
             }
         }
+        host.accept_tunnel()?;
         thread::sleep(Duration::from_millis(10));
     }
     host.sessions.shutdown();
@@ -377,6 +379,13 @@ enum Protocol {
     Http,
     GameStreamTls,
     Companion,
+    TunnelCompanion,
+}
+
+impl Protocol {
+    fn is_companion(self) -> bool {
+        matches!(self, Self::Companion | Self::TunnelCompanion)
+    }
 }
 
 #[derive(Default)]
@@ -384,11 +393,12 @@ struct AccessState {
     pending_display: Option<DisplayLease>,
     approval: Option<PendingApproval>,
     invitation: Option<ActiveInvitation>,
+    tunnel_listener: Option<TcpListener>,
 }
 
 struct ActiveInvitation {
     id: Uuid,
-    address: Ipv4Addr,
+    address: Option<Ipv4Addr>,
     expires_at_unix_seconds: u64,
 }
 
@@ -404,6 +414,7 @@ struct DisplayLease {
     owner: [u8; 32],
     address: IpAddr,
     local: IpAddr,
+    route: ChannelRoute,
     display: u32,
     expires: Instant,
 }
@@ -411,6 +422,10 @@ struct DisplayLease {
 impl DisplayLease {
     fn same_peer(&self, owner: [u8; 32], remote: IpAddr, local: IpAddr) -> bool {
         self.owner == owner && self.address == remote && self.local == local
+    }
+
+    fn matches_channel(&self, channel: Channel) -> bool {
+        self.route == channel.route && self.same_peer(channel.owner, channel.remote, channel.local)
     }
 }
 
@@ -423,9 +438,7 @@ impl AccessState {
     fn can_prepare(&mut self, request: Uuid, channel: Channel, display: u32) -> bool {
         self.expire();
         self.pending_display.as_ref().is_none_or(|lease| {
-            lease.request == request
-                && lease.display == display
-                && lease.same_peer(channel.owner, channel.remote, channel.local)
+            lease.request == request && lease.display == display && lease.matches_channel(channel)
         })
     }
 
@@ -438,18 +451,33 @@ impl AccessState {
             owner: channel.owner,
             address: channel.remote,
             local: channel.local,
+            route: channel.route,
             display,
             expires: Instant::now() + DISPLAY_LEASE_LIFETIME,
         });
     }
 
+    fn is_tunnel_launch(&self, request: Option<&str>, channel: Channel) -> bool {
+        let Some(request) = request.and_then(|value| Uuid::parse_str(value).ok()) else {
+            return false;
+        };
+        self.pending_display.as_ref().is_some_and(|lease| {
+            lease.route == ChannelRoute::Tunnel
+                && lease.request == request
+                && lease.same_peer(channel.owner, channel.remote, channel.local)
+        })
+    }
+
+    fn close_tunnel(&mut self) {
+        self.tunnel_listener.take();
+        self.pending_display
+            .take_if(|lease| lease.route == ChannelRoute::Tunnel);
+    }
+
     fn consume(&mut self, request: Uuid, channel: Channel) -> Option<u32> {
         self.expire();
         self.pending_display
-            .take_if(|lease| {
-                lease.request == request
-                    && lease.same_peer(channel.owner, channel.remote, channel.local)
-            })
+            .take_if(|lease| lease.request == request && lease.matches_channel(channel))
             .map(|lease| lease.display)
     }
 
@@ -478,10 +506,11 @@ impl AccessState {
 
     fn abort(&mut self, request: Uuid, channel: Channel) -> bool {
         self.expire();
-        if self.pending_display.as_ref().is_none_or(|lease| {
-            lease.request == request
-                && lease.same_peer(channel.owner, channel.remote, channel.local)
-        }) {
+        if self
+            .pending_display
+            .as_ref()
+            .is_none_or(|lease| lease.request == request && lease.matches_channel(channel))
+        {
             self.pending_display = None;
             true
         } else {
@@ -494,12 +523,28 @@ fn certificate_owner(certificate: &[u8]) -> [u8; 32] {
     Sha256::digest(certificate).into()
 }
 
-fn observed_channel(certificate: &[u8], local: IpAddr, remote: IpAddr) -> Channel {
+fn observed_channel(
+    certificate: &[u8],
+    local: IpAddr,
+    remote: IpAddr,
+    protocol: Protocol,
+) -> Channel {
+    let route = if protocol == Protocol::TunnelCompanion {
+        if local.is_loopback() && remote.is_loopback() {
+            ChannelRoute::Tunnel
+        } else {
+            ChannelRoute::Unavailable
+        }
+    } else if enrollment_transport::local_route(local, remote) {
+        ChannelRoute::Lan
+    } else {
+        ChannelRoute::Unavailable
+    };
     Channel {
         owner: certificate_owner(certificate),
         local,
         remote,
-        local_route: enrollment_transport::local_route(local, remote),
+        route,
     }
 }
 
@@ -573,7 +618,9 @@ impl Host {
                         println!("Device access reply {request} {reply}");
                     }
                 }
-                Some(command @ ("invite-create" | "invite-list" | "invite-revoke")) => {
+                Some(
+                    command @ ("invite-create" | "invite-list" | "invite-renew" | "invite-revoke"),
+                ) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let payload = command_payload(&line, command, request);
                         let reply = self.invitation_command(command, payload).unwrap_or_else(
@@ -614,6 +661,7 @@ impl Host {
                 if changed {
                     access.pending_display = None;
                     access.invitation = None;
+                    access.close_tunnel();
                     if let Some(approval) = &mut access.approval {
                         approval.sender.take();
                     }
@@ -669,10 +717,12 @@ impl Host {
             || access
                 .invitation
                 .as_ref()
-                .is_some_and(|invite| !addresses.contains(&invite.address))
+                .and_then(|invite| invite.address)
+                .is_some_and(|address| !addresses.contains(&address))
         {
             self.authority.close_invitation();
             access.invitation = None;
+            access.close_tunnel();
         }
         let secret = match command {
             "invite-list" if payload.is_empty() => None,
@@ -685,18 +735,43 @@ impl Host {
                     self.port == DEFAULT_GAMESTREAM_PORT,
                     "Invitations require the standard Host ports"
                 );
-                let address: Ipv4Addr = payload.parse().context("Select a Host IPv4 address")?;
-                ensure!(
-                    addresses.contains(&address),
-                    "Selected address is unavailable on this Host"
-                );
                 let host_id =
                     Uuid::parse_str(&self.identity.id).context("Invalid Host identity")?;
                 ensure!(!host_id.is_nil(), "Invalid Host identity");
-                let expires_at_unix_seconds = (SystemTime::now() + INVITATION_LIFETIME)
-                    .duration_since(UNIX_EPOCH)?
-                    .as_secs();
-                let secret = self.authority.mint_invitation(IpAddr::V4(address))?;
+                let expires_at_unix_seconds = invitations_expiry()?;
+                let (address, secret) = if payload == "p2p" {
+                    ensure!(
+                        self.bind.is_unspecified() || self.bind == Ipv4Addr::LOCALHOST,
+                        "P2P invitations require the Host to listen on 127.0.0.1"
+                    );
+                    let listener = if access.tunnel_listener.is_none() {
+                        let listener =
+                            TcpListener::bind((Ipv4Addr::LOCALHOST, PRIVATE_COMPANION_PORT))
+                                .context("P2P Host Companion listener")?;
+                        listener.set_nonblocking(true)?;
+                        Some(listener)
+                    } else {
+                        None
+                    };
+                    let secret = self.authority.mint_tunnel_invitation()?;
+                    if let Some(listener) = listener {
+                        access.tunnel_listener = Some(listener);
+                    }
+                    access
+                        .pending_display
+                        .take_if(|lease| lease.route == ChannelRoute::Tunnel);
+                    (None, secret)
+                } else {
+                    let address: Ipv4Addr =
+                        payload.parse().context("Select a Host IPv4 address")?;
+                    ensure!(
+                        addresses.contains(&address),
+                        "Selected address is unavailable on this Host"
+                    );
+                    let secret = self.authority.mint_invitation(IpAddr::V4(address))?;
+                    access.close_tunnel();
+                    (Some(address), secret)
+                };
                 access.invitation = Some(ActiveInvitation {
                     id: Uuid::new_v4(),
                     address,
@@ -704,18 +779,21 @@ impl Host {
                 });
                 Some(Zeroizing::new(hex::encode_upper(secret.as_ref())))
             }
-            "invite-revoke" => {
-                ensure!(valid_command_id(payload), "Invalid invitation ID");
-                let id = Uuid::parse_str(payload)?;
+            "invite-renew" => {
+                let expires_at_unix_seconds = invitations_expiry()?;
+                let invite = active_invitation(&mut access, payload)?;
                 ensure!(
-                    access
-                        .invitation
-                        .as_ref()
-                        .is_some_and(|invite| invite.id == id),
-                    "Invitation is no longer active"
+                    invite.address.is_none() && self.authority.renew_tunnel_invitation(),
+                    "P2P invitation is no longer active"
                 );
+                invite.expires_at_unix_seconds = expires_at_unix_seconds;
+                None
+            }
+            "invite-revoke" => {
+                active_invitation(&mut access, payload)?;
                 self.authority.close_invitation();
                 access.invitation = None;
+                access.close_tunnel();
                 None
             }
             _ => bail!("Invalid invitation command"),
@@ -725,7 +803,8 @@ impl Host {
                 "id": invite.id.to_string(),
                 "hostId": self.identity.id,
                 "hostFingerprint": self.authority.host_pin(),
-                "addresses": [invite.address.to_string()],
+                "addresses": invite.address.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>(),
+                "mode": if invite.address.is_some() { "direct" } else { "p2p" },
                 "expiresAtUnixSeconds": invite.expires_at_unix_seconds,
             });
             if let Some(secret) = &secret {
@@ -848,6 +927,30 @@ impl Host {
         self.paired_devices()
     }
 
+    fn accept_tunnel(self: &Arc<Self>) -> Result<()> {
+        let socket = {
+            let Ok(mut access) = self.access.try_lock() else {
+                return Ok(());
+            };
+            let Some(listener) = access.tunnel_listener.as_ref() else {
+                return Ok(());
+            };
+            if !self.authority.tunnel_active() {
+                self.authority.close_invitation();
+                access.invitation = None;
+                access.close_tunnel();
+                return Ok(());
+            }
+            match listener.accept() {
+                Ok((socket, _)) => socket,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        };
+        self.accept(socket, Protocol::TunnelCompanion);
+        Ok(())
+    }
+
     fn accept(self: &Arc<Self>, stream: TcpStream, protocol: Protocol) {
         if self.connections.fetch_add(1, Ordering::Acquire) >= MAX_CLIENTS {
             self.connections.fetch_sub(1, Ordering::Release);
@@ -874,26 +977,30 @@ impl Host {
         if protocol == Protocol::Http {
             return self.request(&mut socket, local, remote, None, deadline);
         }
-        if protocol == Protocol::Companion {
+        let route = observed_channel(&[], local.ip(), remote, protocol).route;
+        if protocol == Protocol::TunnelCompanion && !self.authority.tunnel_active() {
+            return Ok(());
+        }
+        if protocol.is_companion() {
             let mut prefix = [0];
             if socket.peek(&mut prefix)? != 1 {
                 return Ok(());
             }
             match prefix[0] {
-                DISCOVER
-                    if self.authority.enabled()
-                        && enrollment_transport::local_route(local.ip(), remote) =>
-                {
+                DISCOVER if self.authority.enabled() && route == ChannelRoute::Lan => {
                     socket.read_exact(&mut prefix)?;
                     socket.write_all(self.authority.host_pin().as_bytes())?;
                     return Ok(());
                 }
-                AUTHENTICATE
-                    if self.authority.enabled()
-                        && enrollment_transport::local_route(local.ip(), remote) =>
-                {
+                AUTHENTICATE if self.authority.enabled() && route != ChannelRoute::Unavailable => {
                     socket.read_exact(&mut prefix)?;
-                    return self.serve_device_access(socket, local.ip(), remote, deadline);
+                    return self.serve_device_access(
+                        socket,
+                        local.ip(),
+                        remote,
+                        protocol,
+                        deadline,
+                    );
                 }
                 TLS_HANDSHAKE => (),
                 _ => return Ok(()),
@@ -906,8 +1013,9 @@ impl Host {
             paired.iter().any(|cert| cert.as_ref() == owner),
             "client certificate is not paired"
         );
-        if protocol == Protocol::Companion {
-            self.companion_request(&mut stream, local.ip(), remote, &owner, deadline)?;
+        if protocol.is_companion() {
+            let channel = observed_channel(&owner, local.ip(), remote, protocol);
+            self.companion_request(&mut stream, channel, &owner, deadline)?;
         } else {
             self.request(&mut stream, local, remote, Some(&owner), deadline)?;
         }
@@ -921,6 +1029,7 @@ impl Host {
         socket: TcpStream,
         local: IpAddr,
         remote: IpAddr,
+        protocol: Protocol,
         deadline: Instant,
     ) -> Result<()> {
         if self.access_connections.fetch_add(1, Ordering::Acquire) >= MAX_ACCESS_CLIENTS {
@@ -930,8 +1039,10 @@ impl Host {
         let _slot = AccessConnection(&self.access_connections);
         let mut stream = handshake(socket, self.enrollment_tls.clone(), deadline)?;
         let certificate = peer_certificate(&stream)?;
-        let channel = observed_channel(&certificate, local, remote);
-        let challenge = self.authority.begin(channel, true);
+        let channel = observed_channel(&certificate, local, remote, protocol);
+        let challenge = self
+            .authority
+            .begin(channel, protocol == Protocol::Companion);
         let response = write_frame(
             &mut stream,
             &ChallengeResponse {
@@ -1056,8 +1167,7 @@ impl Host {
     fn companion_request(
         &self,
         stream: &mut (impl Read + Write),
-        local: IpAddr,
-        remote: IpAddr,
+        channel: Channel,
         certificate: &[u8],
         deadline: Instant,
     ) -> Result<()> {
@@ -1067,7 +1177,7 @@ impl Host {
                 return companion_reply(stream, error.status, json!({"error": error.code}), None)
             }
         };
-        let (status, body) = self.companion_response(&request, local, remote, certificate)?;
+        let (status, body) = self.companion_response(&request, channel, certificate)?;
         let allow = (status == 405).then_some(if request.path == "/v1/displays" {
             "GET"
         } else {
@@ -1079,8 +1189,7 @@ impl Host {
     fn companion_response(
         &self,
         request: &CompanionRequest,
-        local: IpAddr,
-        remote: IpAddr,
+        channel: Channel,
         certificate: &[u8],
     ) -> Result<(u16, Value)> {
         let mut access = self.access.lock().unwrap();
@@ -1088,7 +1197,9 @@ impl Host {
         if !self.identity.authorized_for_mode(certificate, protected)? {
             return Ok((403, json!({"error": "device_not_paired"})));
         }
-        let channel = observed_channel(certificate, local, remote);
+        if channel.route == ChannelRoute::Tunnel && !self.authority.route_enabled(channel) {
+            return Ok((403, json!({"error": "device_authorization_required"})));
+        }
         let fallback = self.sessions.configured_display();
         let response = match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/v1/displays") => match Inventory::read(self.sessions.capture_path()) {
@@ -1292,8 +1403,16 @@ impl Host {
         }
         let protected = self.authority.enabled();
         let prepared_request = args.get("piulinkprepared").map(String::as_str);
-        let channel = observed_channel(cert, local.ip(), remote);
-        if protected && (!channel.local_route || prepared_request.is_none_or(str::is_empty)) {
+        let mut channel = observed_channel(cert, local.ip(), remote, Protocol::GameStreamTls);
+        // The dedicated companion relay proves authorization. GameStream still
+        // arrives on its standard port and must present that exact bound lease.
+        if access.is_tunnel_launch(prepared_request, channel) {
+            channel.route = ChannelRoute::Tunnel;
+        }
+        if protected
+            && (!self.authority.route_enabled(channel)
+                || prepared_request.is_none_or(str::is_empty))
+        {
             return Ok(rejection(403));
         }
         let id = if resume {
@@ -1356,6 +1475,25 @@ impl Host {
         ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.ip(), u8::from(self.authority.enabled()), u8::from(paired), app, state,
         codecs.flags(), codecs.max_hevc_luma())
     }
+}
+
+fn active_invitation<'a>(
+    access: &'a mut AccessState,
+    value: &str,
+) -> Result<&'a mut ActiveInvitation> {
+    ensure!(valid_command_id(value), "Invalid invitation ID");
+    let id = Uuid::parse_str(value)?;
+    access
+        .invitation
+        .as_mut()
+        .filter(|invite| invite.id == id)
+        .context("Invitation is no longer active")
+}
+
+fn invitations_expiry() -> Result<u64> {
+    Ok((SystemTime::now() + INVITATION_LIFETIME)
+        .duration_since(UNIX_EPOCH)?
+        .as_secs())
 }
 
 fn command_payload<'a>(line: &'a str, command: &str, request: &str) -> &'a str {
@@ -1607,7 +1745,7 @@ mod tests {
             owner: [5; 32],
             local: address,
             remote: address,
-            local_route: true,
+            route: ChannelRoute::Lan,
         };
         let other_owner = Channel {
             owner: [6; 32],
@@ -1658,6 +1796,46 @@ mod tests {
         access.prepare(unrelated_request, other_owner, 13);
         assert!(access.abort(unrelated_request, other_owner));
         assert!(access.pending_display.is_none());
+    }
+
+    #[test]
+    fn tunnel_preparation_requires_exact_launch_lease_and_cannot_be_reused() {
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lan = observed_channel(b"certificate", address, address, Protocol::GameStreamTls);
+        let tunnel = observed_channel(b"certificate", address, address, Protocol::TunnelCompanion);
+        assert_ne!(lan.route, tunnel.route);
+        assert_eq!(tunnel.route, ChannelRoute::Tunnel);
+        let request = Uuid::new_v4();
+        let request_text = request.to_string();
+        let mut access = AccessState::default();
+        access.prepare(request, tunnel, 12);
+        assert!(!access.abort(request, lan));
+        assert!(!access.is_tunnel_launch(Some(&Uuid::new_v4().to_string()), lan));
+        assert!(!access.is_tunnel_launch(
+            Some(&request_text),
+            Channel {
+                owner: [0; 32],
+                ..lan
+            }
+        ));
+        assert!(access.is_tunnel_launch(Some(&request_text), lan));
+        assert_eq!(access.launch_display(Some(&request_text), lan, true), None);
+        assert_eq!(
+            access.launch_display(Some(&request_text), tunnel, true),
+            Some(Some(12))
+        );
+        assert_eq!(
+            access.launch_display(Some(&request_text), tunnel, true),
+            None
+        );
+
+        access.prepare(request, tunnel, 12);
+        access.close_tunnel();
+        assert!(!access.is_tunnel_launch(Some(&request_text), lan));
+        assert_eq!(
+            access.launch_display(Some(&request_text), tunnel, true),
+            None
+        );
     }
 
     #[test]
@@ -1731,7 +1909,7 @@ mod tests {
         let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
         host.access.lock().unwrap().prepare(
             Uuid::new_v4(),
-            observed_channel(client_cert.as_ref(), address, address),
+            observed_channel(client_cert.as_ref(), address, address, Protocol::Companion),
             12,
         );
 

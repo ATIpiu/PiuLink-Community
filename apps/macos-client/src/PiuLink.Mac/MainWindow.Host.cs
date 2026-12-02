@@ -19,10 +19,23 @@ public sealed partial class MainWindow
     private Control CreateMacHostPage()
     {
         var host = new MacHostRuntime();
+        var inviteChanges = new SemaphoreSlim(1, 1);
+        Func<Task> stopExternalInviteAsync = () => Task.CompletedTask;
+        async Task<MacHostAccessSettings> SaveAccessAsync(bool enabled, string? password, CancellationToken token)
+        {
+            await inviteChanges.WaitAsync(token);
+            try
+            {
+                await stopExternalInviteAsync();
+                return await host.SaveDeviceAccessAsync(enabled, password, token);
+            }
+            finally { inviteChanges.Release(); }
+        }
         var page = Page(HostRoute, "在另一台设备上连接并控制这台 Mac。");
         var (publishedAppsCard, syncPublishedApps, refreshPublishedApps) = CreatePublishedAppsCard(host);
-        var (accessCard, syncDeviceAccess, refreshDeviceAccess, pollAccessApproval) = CreateHostAccessCard(host);
-        var (inviteCard, syncInvites, refreshInvites) = CreateHostInviteCard(host, syncDeviceAccess);
+        var (accessCard, syncDeviceAccess, hasAccessPassword, refreshDeviceAccess, pollAccessApproval) = CreateHostAccessCard(host, SaveAccessAsync);
+        var (inviteCard, syncInvites, refreshInvites, stopInviteAsync) = CreateHostInviteCard(host, syncDeviceAccess, hasAccessPassword, inviteChanges);
+        stopExternalInviteAsync = stopInviteAsync;
         var state = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
         var address = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
@@ -264,10 +277,16 @@ public sealed partial class MainWindow
             RefreshHostState();
             try
             {
-                if (start)
-                    await host.StartAsync(selectedDisplay!.Id, lifetime.Token);
-                else
-                    await host.StopAsync(lifetime.Token);
+                await inviteChanges.WaitAsync(lifetime.Token);
+                try
+                {
+                    await stopExternalInviteAsync();
+                    if (start)
+                        await host.StartAsync(selectedDisplay!.Id, lifetime.Token);
+                    else
+                        await host.StopAsync(lifetime.Token);
+                }
+                finally { inviteChanges.Release(); }
                 actionMessage = null;
                 pin.Text = string.Empty;
             }

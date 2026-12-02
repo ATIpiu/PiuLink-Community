@@ -8,11 +8,16 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
+	"time"
 
 	quic "github.com/quic-go/quic-go"
 )
 
-const tcpStreamHeaderSize = 5
+const (
+	tcpStreamHeaderSize = 5
+	tcpSetupTimeout     = 5 * time.Second
+)
 
 type sourceUDPProxy struct {
 	connection *net.UDPConn
@@ -92,19 +97,25 @@ func (s *Session) acceptLocalTCP(ctx context.Context, listener net.Listener, por
 
 func (s *Session) forwardLocalTCP(ctx context.Context, local net.Conn, port uint16) {
 	defer local.Close()
-	stream, err := s.connection.OpenStreamSync(ctx)
+	setup, cancel := context.WithTimeout(ctx, tcpSetupTimeout)
+	defer cancel()
+	stream, err := s.connection.OpenStreamSync(setup)
 	if err != nil {
 		return
 	}
 	s.tcpStreams.Add(1)
 	header := []byte{'P', 'T', 1, 0, 0}
 	binary.BigEndian.PutUint16(header[3:5], port)
+	deadline, _ := setup.Deadline()
+	_ = stream.SetWriteDeadline(deadline)
 	if _, err = stream.Write(header); err != nil {
 		stream.CancelRead(streamError)
 		stream.CancelWrite(streamError)
 		return
 	}
-	proxyTCP(local, stream)
+	_ = stream.SetWriteDeadline(time.Time{})
+	cancel()
+	proxyTCP(ctx, local, stream)
 }
 
 func (s *Session) acceptRemoteTCP(ctx context.Context, ports []uint16) {
@@ -118,12 +129,16 @@ func (s *Session) acceptRemoteTCP(ctx context.Context, ports []uint16) {
 			if err != nil {
 				return
 			}
-			go s.forwardRemoteTCP(stream, allowed)
+			go s.forwardRemoteTCP(ctx, stream, allowed)
 		}
 	}()
 }
 
-func (s *Session) forwardRemoteTCP(stream *quic.Stream, allowed map[uint16]struct{}) {
+func (s *Session) forwardRemoteTCP(ctx context.Context, stream *quic.Stream, allowed map[uint16]struct{}) {
+	setup, cancel := context.WithTimeout(ctx, tcpSetupTimeout)
+	defer cancel()
+	deadline, _ := setup.Deadline()
+	_ = stream.SetReadDeadline(deadline)
 	header := make([]byte, tcpStreamHeaderSize)
 	if _, err := io.ReadFull(stream, header); err != nil ||
 		header[0] != 'P' || header[1] != 'T' || header[2] != 1 {
@@ -137,32 +152,46 @@ func (s *Session) forwardRemoteTCP(stream *quic.Stream, allowed map[uint16]struc
 		stream.CancelWrite(streamError)
 		return
 	}
-	target, err := net.Dial("tcp", net.JoinHostPort(s.cfg.ForwardHost, fmt.Sprint(port)))
+	var dialer net.Dialer
+	target, err := dialer.DialContext(setup, "tcp", net.JoinHostPort(s.cfg.ForwardHost, fmt.Sprint(s.cfg.forwardTCPPort(port))))
 	if err != nil {
 		stream.CancelRead(streamError)
 		stream.CancelWrite(streamError)
 		return
 	}
+	_ = stream.SetReadDeadline(time.Time{})
+	cancel()
 	s.tcpStreams.Add(1)
 	defer target.Close()
-	proxyTCP(target, stream)
+	proxyTCP(ctx, target, stream)
 }
 
-func proxyTCP(tcpConnection net.Conn, stream *quic.Stream) {
-	done := make(chan struct{}, 2)
+func proxyTCP(ctx context.Context, tcpConnection net.Conn, stream *quic.Stream) {
+	abort := func() {
+		_ = tcpConnection.Close()
+		stream.CancelRead(streamError)
+		stream.CancelWrite(streamError)
+	}
+	stop := context.AfterFunc(ctx, abort)
+	defer stop()
+	done := make(chan error, 2)
 	go func() {
-		_, _ = io.Copy(stream, tcpConnection)
-		_ = stream.Close()
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(tcpConnection, stream)
-		if tcp, ok := tcpConnection.(*net.TCPConn); ok {
-			_ = tcp.CloseWrite()
+		_, err := io.Copy(stream, tcpConnection)
+		if err == nil {
+			err = stream.Close()
 		}
-		done <- struct{}{}
+		done <- err
 	}()
-	<-done
+	go func() {
+		_, err := io.Copy(tcpConnection, stream)
+		if tcp, ok := tcpConnection.(*net.TCPConn); ok && err == nil {
+			err = tcp.CloseWrite()
+		}
+		done <- err
+	}()
+	if err := <-done; err != nil {
+		abort()
+	}
 	<-done
 }
 
@@ -224,7 +253,7 @@ func (s *Session) startHostUDP(ctx context.Context) error {
 		}
 		connection, err := net.DialUDP("udp", nil, target)
 		if err != nil {
-			return fmt.Errorf("open Sunshine UDP forward for port %d: %w", port, err)
+			return fmt.Errorf("open Host UDP forward for port %d: %w", port, err)
 		}
 		_ = connection.SetReadBuffer(4 << 20)
 		_ = connection.SetWriteBuffer(4 << 20)
@@ -245,6 +274,12 @@ func (s *Session) readHostUDP(ctx context.Context, port uint16, connection *net.
 	for {
 		n, err := connection.Read(buffer)
 		if err != nil {
+			// The per-session receiver may not exist yet when an early
+			// ping arrives. A connected UDP socket remains usable after
+			// receiving ICMP port-unreachable from the local Host.
+			if ctx.Err() == nil && (errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET)) {
+				continue
+			}
 			return
 		}
 		if err := s.raw.send(port, buffer[:n]); err != nil && ctx.Err() != nil {

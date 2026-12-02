@@ -87,6 +87,9 @@ internal static class Program
                 Check(!Control<Button>("创建直连邀请").IsEnabled && !Control<Button>("复制邀请链接").IsEnabled &&
                       !Control<Button>("撤销邀请").IsEnabled && !Control<Button>("刷新邀请状态").IsEnabled,
                     "Mac direct invitations require a running host and do not create or copy a link on startup");
+                var externalInvite = Control<CheckBox>("外部 P2P 邀请");
+                Check(externalInvite.IsChecked == false && !externalInvite.IsEnabled,
+                    "Mac external P2P invitation requires explicit opt-in and a verified running Host");
                 Check(!Control<Button>("断开串流").IsEnabled &&
                       window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "串流会话"),
                     "Mac Host shows an overview and disables disconnect without a current session");

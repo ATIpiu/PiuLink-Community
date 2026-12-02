@@ -152,11 +152,18 @@ fn bounded_json(bytes: &[u8]) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelRoute {
+    Lan,
+    Tunnel,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Channel {
     pub owner: [u8; 32],
     pub local: IpAddr,
     pub remote: IpAddr,
-    pub local_route: bool,
+    pub route: ChannelRoute,
 }
 
 pub(crate) struct Challenge {
@@ -341,8 +348,27 @@ struct Permit {
 
 struct Invitation {
     digest: [u8; 32],
-    local: IpAddr,
+    route: InvitationRoute,
     expires: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InvitationRoute {
+    Direct(IpAddr),
+    Tunnel,
+}
+
+impl InvitationRoute {
+    fn allows(self, channel: Channel) -> bool {
+        match self {
+            Self::Direct(address) => channel.route == ChannelRoute::Lan && channel.local == address,
+            Self::Tunnel => {
+                channel.route == ChannelRoute::Tunnel
+                    && channel.local.is_loopback()
+                    && channel.remote.is_loopback()
+            }
+        }
+    }
 }
 
 struct State {
@@ -370,7 +396,7 @@ impl State {
             .as_ref()
             .is_some_and(|invite| invite.expires <= now)
         {
-            self.invitation = None;
+            self.close_invitation();
         }
     }
 
@@ -379,16 +405,48 @@ impl State {
         self.permits.clear();
     }
 
-    fn invitation_valid(&self, digest: &[u8; 32], local: IpAddr, now: Instant) -> bool {
+    fn close_invitation(&mut self) {
+        if self
+            .invitation
+            .take()
+            .is_some_and(|invite| invite.route == InvitationRoute::Tunnel)
+        {
+            self.entries
+                .retain(|_, entry| entry.channel.route != ChannelRoute::Tunnel);
+            self.permits
+                .retain(|_, permit| permit.channel.route != ChannelRoute::Tunnel);
+        }
+    }
+
+    fn tunnel_active(&self, now: Instant) -> bool {
+        self.settings.enabled
+            && self.invitation.as_ref().is_some_and(|invite| {
+                invite.route == InvitationRoute::Tunnel && invite.expires > now
+            })
+    }
+
+    fn route_enabled(&self, channel: Channel, now: Instant) -> bool {
+        match channel.route {
+            ChannelRoute::Lan => true,
+            ChannelRoute::Tunnel => {
+                self.tunnel_active(now) && InvitationRoute::Tunnel.allows(channel)
+            }
+            ChannelRoute::Unavailable => false,
+        }
+    }
+
+    fn invitation_valid(&self, digest: &[u8; 32], channel: Channel, now: Instant) -> bool {
         self.invitation.as_ref().is_some_and(|invite| {
-            invite.local == local && invite.expires > now && bool::from(invite.digest.ct_eq(digest))
+            invite.route.allows(channel)
+                && invite.expires > now
+                && bool::from(invite.digest.ct_eq(digest))
         })
     }
 
     fn verify_invitation(
         &self,
         encoded: Option<&str>,
-        local: IpAddr,
+        channel: Channel,
         now: Instant,
     ) -> Option<[u8; 32]> {
         let secret = Zeroizing::new(STANDARD.decode(encoded?).ok()?);
@@ -396,14 +454,15 @@ impl State {
             return None;
         }
         let digest = Sha256::digest(&*secret).into();
-        self.invitation_valid(&digest, local, now).then_some(digest)
+        self.invitation_valid(&digest, channel, now)
+            .then_some(digest)
     }
 
     fn entry_invitation_valid(&self, entry: &Entry, now: Instant) -> bool {
         entry
             .invitation
             .as_ref()
-            .is_none_or(|digest| self.invitation_valid(digest, entry.channel.local, now))
+            .is_none_or(|digest| self.invitation_valid(digest, entry.channel, now))
     }
 
     fn binding_status(&self, device: &Device) -> Option<&'static str> {
@@ -502,9 +561,7 @@ impl Authority {
         state.settings = settings;
         state.clear_pending();
         state.failed_passwords.clear();
-        if !enabled {
-            state.invitation = None;
-        }
+        state.close_invitation();
         Ok(())
     }
 
@@ -514,20 +571,50 @@ impl Authority {
             matches!(local, IpAddr::V4(address) if !address.is_unspecified() && !address.is_multicast() && !address.is_broadcast()),
             "the invitation requires an explicit IPv4 address"
         );
+        self.mint_for(InvitationRoute::Direct(local))
+    }
+
+    pub fn mint_tunnel_invitation(&self) -> Result<Zeroizing<[u8; 32]>> {
+        self.mint_for(InvitationRoute::Tunnel)
+    }
+
+    fn mint_for(&self, route: InvitationRoute) -> Result<Zeroizing<[u8; 32]>> {
         let mut state = self.state.lock().unwrap();
         ensure!(state.settings.enabled, "device access is disabled");
         let mut secret = Zeroizing::new([0; 32]);
         OsRng.fill_bytes(&mut *secret);
+        state.close_invitation();
         state.invitation = Some(Invitation {
             digest: Sha256::digest(&*secret).into(),
-            local,
+            route,
             expires: Instant::now() + INVITATION_LIFETIME,
         });
         Ok(secret)
     }
 
     pub fn close_invitation(&self) {
-        self.state.lock().unwrap().invitation = None;
+        self.state.lock().unwrap().close_invitation();
+    }
+
+    pub fn tunnel_active(&self) -> bool {
+        self.state.lock().unwrap().tunnel_active(Instant::now())
+    }
+
+    pub fn renew_tunnel_invitation(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        if !state.tunnel_active(now) {
+            return false;
+        }
+        state.invitation.as_mut().unwrap().expires = now + INVITATION_LIFETIME;
+        true
+    }
+
+    pub fn route_enabled(&self, channel: Channel) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .route_enabled(channel, Instant::now())
     }
 
     pub fn invitation_active(&self) -> bool {
@@ -572,10 +659,13 @@ impl Authority {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         state.purge(now);
+        let allow_approval = allow_approval && channel.route == ChannelRoute::Lan;
         if !state.settings.enabled
-            || !channel.local_route
+            || !state.route_enabled(channel, now)
             || state.entries.len() >= MAX_PENDING
-            || (!allow_approval && state.settings.password.is_none())
+            || (channel.route == ChannelRoute::Lan
+                && !allow_approval
+                && state.settings.password.is_none())
         {
             return None;
         }
@@ -630,12 +720,14 @@ impl Authority {
         if let Some(status) = state.binding_status(&device) {
             return Ok(Outcome::reject(status));
         }
-        if is_new && (!proof.direct_address || proof.invitation.is_some()) {
-            let Some(digest) = state.verify_invitation(
-                proof.invitation.as_deref(),
-                entry.channel.local,
-                Instant::now(),
-            ) else {
+        if is_new
+            && (entry.channel.route != ChannelRoute::Lan
+                || !proof.direct_address
+                || proof.invitation.is_some())
+        {
+            let Some(digest) =
+                state.verify_invitation(proof.invitation.as_deref(), entry.channel, Instant::now())
+            else {
                 return Ok(Outcome::reject("InviteRequired"));
             };
             entry.invitation = Some(digest);
@@ -778,7 +870,11 @@ impl Authority {
     pub fn reserve(&self, token: &str, channel: Channel, request: Uuid) -> bool {
         let mut state = self.state.lock().unwrap();
         state.purge(Instant::now());
-        if !state.settings.enabled || request.is_nil() || !is_token(token) {
+        if !state.settings.enabled
+            || !state.route_enabled(channel, Instant::now())
+            || request.is_nil()
+            || !is_token(token)
+        {
             return false;
         }
         let Some(permit) = state.permits.get_mut(token) else {
@@ -795,6 +891,7 @@ impl Authority {
         let mut state = self.state.lock().unwrap();
         state.purge(Instant::now());
         if !state.settings.enabled
+            || !state.route_enabled(channel, Instant::now())
             || !is_token(token)
             || !state
                 .permits
@@ -936,7 +1033,7 @@ mod tests {
             owner: [owner; 32],
             local: "127.0.0.1".parse().unwrap(),
             remote: remote.parse().unwrap(),
-            local_route: true,
+            route: ChannelRoute::Lan,
         }
     }
 
@@ -1046,7 +1143,7 @@ mod tests {
         assert!(host.begin(client, true).is_none());
         host.configure(true, Some("Long password 你好")).unwrap();
         let mut external = client;
-        external.local_route = false;
+        external.route = ChannelRoute::Unavailable;
         assert!(host.begin(external, true).is_none());
 
         let challenge = host.begin(client, false).unwrap();
@@ -1334,7 +1431,7 @@ mod tests {
         different.local = "127.0.0.2".parse().unwrap();
         let (challenge, proof) = invitation_proof(&host, &signer, different, &*secret, true);
         rejected(host.evaluate(&challenge, proof).unwrap(), "InviteRequired");
-        different.local_route = false;
+        different.route = ChannelRoute::Unavailable;
         assert!(host.begin(different, true).is_none());
 
         let (challenge, proof) = invitation_proof(&host, &signer, client, &[1; 31], true);
@@ -1417,5 +1514,59 @@ mod tests {
         host.configure(false, None).unwrap();
         host.configure(true, None).unwrap();
         assert!(!host.invitation_active());
+    }
+
+    #[test]
+    fn tunnel_requires_its_own_invitation_and_never_prompts_the_lan_owner() {
+        let profile = tempfile::tempdir().unwrap();
+        let host = Authority::open(profile.path(), b"tunnel invitation Host").unwrap();
+        host.configure(true, Some("TemporaryPass7")).unwrap();
+        let lan = channel(13, "127.0.0.1");
+        let tunnel = Channel {
+            route: ChannelRoute::Tunnel,
+            ..lan
+        };
+        let signer = Signer::new();
+        assert!(host.begin(tunnel, true).is_none());
+        let secret = host.mint_tunnel_invitation().unwrap();
+
+        let ordinary = host.begin(tunnel, true).unwrap();
+        let proof = signer.proof(&host, &ordinary, tunnel, Some("TemporaryPass7"), true);
+        rejected(host.evaluate(&ordinary, proof).unwrap(), "InviteRequired");
+        let (challenge, proof) = invitation_proof(&host, &signer, lan, &*secret, true);
+        rejected(host.evaluate(&challenge, proof).unwrap(), "InviteRequired");
+        let (challenge, proof) = invitation_proof(&host, &signer, tunnel, &*secret, true);
+        rejected(
+            host.evaluate(&challenge, proof).unwrap(),
+            "PasswordRequired",
+        );
+
+        assert!(host.renew_tunnel_invitation());
+        let (challenge, mut proof) = invitation_proof(&host, &signer, tunnel, &*secret, true);
+        proof.password = Some("TemporaryPass7".into());
+        let grant = enrollment(host.evaluate(&challenge, proof).unwrap());
+        let reply = host.enroll(grant, |_| Ok(())).unwrap();
+        assert_eq!(reply.method, Some("password"));
+        let permit = reply.launch_permit.unwrap();
+        let request = Uuid::new_v4();
+        assert!(!host.reserve(&permit, lan, request));
+        assert!(host.reserve(&permit, tunnel, request));
+
+        host.close_invitation();
+        assert!(host.begin(tunnel, true).is_none());
+        assert!(!host.renew_tunnel_invitation());
+        assert!(!host.consume(&permit, tunnel, request));
+        host.mint_tunnel_invitation().unwrap();
+        assert!(!host.consume(&permit, tunnel, request));
+        let now = Instant::now();
+        host.state
+            .lock()
+            .unwrap()
+            .invitation
+            .as_mut()
+            .unwrap()
+            .expires = now;
+        assert!(host.begin(tunnel, true).is_none());
+        assert!(!host.renew_tunnel_invitation());
     }
 }

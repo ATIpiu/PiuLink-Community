@@ -528,7 +528,7 @@ public sealed partial class MainWindow : Window
         }};
         return await dialog.ShowDialog<bool>(owner);
     }
-    private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, string status)
+    private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, string status, bool canRequestOwner)
     {
         var dialog = new Window
         {
@@ -537,13 +537,15 @@ public sealed partial class MainWindow : Window
         };
         var password = new TextBox { PasswordChar = '●', MaxLength = 128, Watermark = "连接密码" };
         var submit = new Button { Content = "使用密码", IsEnabled = false, Classes = { "connect" } };
-        var once = new Button { Content = "请求主机授权" };
+        var once = new Button { Content = "请求主机授权", IsVisible = canRequestOwner };
         var cancel = new Button { Content = "取消", IsCancel = true };
         password.TextChanged += (_, _) => submit.IsEnabled = !string.IsNullOrEmpty(password.Text);
         submit.Click += (_, _) => dialog.Close(1);
         once.Click += (_, _) => dialog.Close(2);
         cancel.Click += (_, _) => dialog.Close(0);
-        var prompt = status switch
+        var prompt = !canRequestOwner
+            ? status == "PasswordRejected" ? "密码不正确，请重试。" : "请输入 Host 的连接密码。"
+            : status switch
         {
             "PasswordRejected" => "密码不正确，可重试或请求主机授权。",
             "ApprovalTimedOut" => "等待主机确认已超时。可输入连接密码继续，也可以再次请求主机授权。",
@@ -578,14 +580,15 @@ public sealed partial class MainWindow : Window
         if (target == null) return null;
         if (target.CompareOnHost && !await ConfirmPeer(false, target.Fingerprint[..16]))
             throw new OperationCanceledException();
-        status.Text = "正在向主机申请连接，请留意被控电脑上的确认窗口…";
+        bool canRequestOwner = host.InviteLink == null || !IsTunnelEndpoint(endpoint.Host);
+        status.Text = canRequestOwner ? "正在向主机申请连接，请留意被控电脑上的确认窗口…" : "正在验证连接身份…";
         if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Starting device authorization for {endpoint.MoonlightTarget}");
         var result = await target.AuthorizeAsync(null, false, lifetime.Token);
         bool initialDecline = OperatingSystem.IsMacOS() && result.Status == "Declined";
         while (initialDecline || result.CanEnterPassword)
         {
             initialDecline = false;
-            var decision = await ChooseAccess(target, result.Status);
+            var decision = await ChooseAccess(target, result.Status, canRequestOwner);
             if (decision == null) throw new OperationCanceledException();
             status.Text = decision.Value.Once ? "正在等待电脑主人确认连接…" : "正在核验连接密码…";
             result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, lifetime.Token);

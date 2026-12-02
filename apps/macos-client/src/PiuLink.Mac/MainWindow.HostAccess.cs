@@ -7,7 +7,8 @@ namespace PiuLink.Mac;
 
 public sealed partial class MainWindow
 {
-    private (Control View, Func<bool> Sync, Func<Task> Refresh, Func<Task> PollApproval) CreateHostAccessCard(MacHostRuntime host)
+    private (Control View, Func<bool> Sync, Func<bool> HasPassword, Func<Task> Refresh, Func<Task> PollApproval) CreateHostAccessCard(
+        MacHostRuntime host, Func<bool, string?, CancellationToken, Task<MacHostAccessSettings>> saveAccessAsync)
     {
         var enabled = new CheckBox { Content = "启用设备授权", IsChecked = false };
         var password = new TextBox { PasswordChar = '●', MaxLength = 128, Watermark = "新密码（留空保留当前密码）" };
@@ -192,11 +193,11 @@ public sealed partial class MainWindow
             bool useAccess = enabled.IsChecked == true;
             string? replacement = string.IsNullOrEmpty(password.Text) ? null : password.Text;
             password.Text = "";
-            await UpdateAsync(token => host.SaveDeviceAccessAsync(useAccess, replacement, token), "正在保存授权设置…");
+            await UpdateAsync(token => saveAccessAsync(useAccess, replacement, token), "正在保存授权设置…");
         };
         var view = Card("设备授权", status, enabled,
             Label("连接密码（8 至 128 字符）", password), fingerprintField, feedback, Flow(save, refresh));
         Sync();
-        return (view, Sync, Refresh, PollApproval);
+        return (view, Sync, () => verified is { Enabled: true, HasPassword: true }, Refresh, PollApproval);
     }
 }
