@@ -3,7 +3,34 @@ use windows_sys::Win32::UI::Controls::{
     ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, ODT_BUTTON, ODT_LISTBOX,
 };
 
+pub(super) unsafe fn animations_enabled() -> bool {
+    let mut enabled: i32 = 0;
+    SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        (&mut enabled as *mut i32).cast(),
+        0,
+    ) != 0
+        && enabled != 0
+}
+
 impl Window {
+    pub(super) unsafe fn tick_connection_progress(&mut self) {
+        if self.connection_banner
+            && self.page == Page::Home
+            && self.animate_connection
+            && !self.cancelling_stream()
+            && IsIconic(self.root) == 0
+        {
+            self.connection_tick = self.connection_tick.wrapping_add(1);
+            let frame = Layout::read(self.root, self.fonts.dpi);
+            let track = frame.connection_progress();
+            if track.w >= 36 {
+                InvalidateRect(self.root, &track.rect(frame.dpi), 0);
+            }
+        }
+    }
+
     pub(super) unsafe fn paint(&self) {
         let mut paint = PAINTSTRUCT::default();
         let dc = BeginPaint(self.root, &mut paint);
@@ -13,6 +40,20 @@ impl Window {
         let brushes = self.brushes.borrow();
         let colors = brushes.colors;
         let frame = Layout::read(self.root, self.fonts.dpi);
+        let progress = (self.page == Page::Home && self.connection_banner)
+            .then(|| frame.connection_progress());
+        if let Some(track) = progress.filter(|track| track.w >= 36) {
+            let track = track.rect(frame.dpi);
+            if paint.rcPaint.left >= track.left
+                && paint.rcPaint.right <= track.right
+                && paint.rcPaint.top >= track.top
+                && paint.rcPaint.bottom <= track.bottom
+            {
+                draw_connection_progress(dc, track, self.connection_tick, &brushes);
+                EndPaint(self.root, &paint);
+                return;
+            }
+        }
         let Layout {
             dpi,
             width,
@@ -76,7 +117,7 @@ impl Window {
             Page::Home => {
                 card(main, 115, body, 200, colors.hero, None);
                 let art_x = width - 158;
-                let art_y = if self.connection_banner { 137 } else { 156 };
+                let art_y = 156;
                 card(art_x - 11, art_y, 100, 111, colors.rail_light, None);
                 style::monitor(
                     dc,
@@ -85,8 +126,8 @@ impl Window {
                     colors.rail,
                     colors.accent,
                 );
-                if self.connection_banner {
-                    card(main + 26, 262, 10, 10, colors.accent, None);
+                if let Some(track) = progress.filter(|track| track.w >= 36) {
+                    draw_connection_progress(dc, track.rect(dpi), self.connection_tick, &brushes);
                 }
                 let apps_y = history::home_apps_y(!self.recent_targets.is_empty());
                 card(
@@ -385,6 +426,24 @@ impl Window {
     }
 }
 
+unsafe fn draw_connection_progress(dc: HDC, track: RECT, tick: u8, brushes: &Brushes) {
+    let colors = brushes.colors;
+    let height = track.bottom - track.top;
+    let width = track.right - track.left;
+    let moving_width = width / 4;
+    let step = i32::from(tick) % 16;
+    let offset = (width - moving_width) * step.min(16 - step) / 8;
+    let marker = RECT {
+        left: track.left + offset,
+        right: track.left + offset + moving_width,
+        ..track
+    };
+    FillRect(dc, &track, brushes.hero);
+    let outline = colors.high_contrast.then_some(colors.border);
+    style::rounded(dc, track, height, colors.rail_light, outline);
+    style::rounded(dc, marker, height, colors.accent, outline);
+}
+
 pub(super) unsafe fn control_color(
     brushes: &Brushes,
     message: u32,
@@ -396,7 +455,16 @@ pub(super) unsafe fn control_color(
         DEVICES | DEVICES_LABEL => (colors.rail_muted, colors.rail, brushes.rail),
         SELECTED_DEVICE => (colors.rail_text, colors.hero, brushes.hero),
         SELECTED_DETAIL => (colors.rail_muted, colors.hero, brushes.hero),
-        CONNECTION_STATUS => (colors.rail_text, colors.hero, brushes.hero),
+        CONNECTION_HEADING => (
+            if colors.high_contrast {
+                colors.rail_text
+            } else {
+                colors.accent
+            },
+            colors.hero,
+            brushes.hero,
+        ),
+        CONNECTION_STATUS => (colors.rail_muted, colors.hero, brushes.hero),
         TITLE | RECENT_DEVICES_LABEL => (colors.ink, colors.canvas, brushes.canvas),
         SUBTITLE | STATUS => (colors.muted, colors.canvas, brushes.canvas),
         _ => (colors.ink, colors.card, brushes.card),

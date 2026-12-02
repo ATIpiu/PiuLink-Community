@@ -48,6 +48,12 @@ impl Player {
 
     fn command(&self) -> Command {
         let mut command = Command::new(&self.0);
+        let theme = if crate::settings::Appearance::load().dark() {
+            "dark"
+        } else {
+            "light"
+        };
+        command.env("PIULINK_PLAYER_APPEARANCE", theme);
         if let Some(parent) = self.0.parent() {
             command.current_dir(parent);
         }

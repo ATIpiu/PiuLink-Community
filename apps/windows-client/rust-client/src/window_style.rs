@@ -1,4 +1,14 @@
-use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::{
+        Dwm::{
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+        },
+        Gdi::*,
+    },
+    UI::Input::KeyboardAndMouse::GetActiveWindow,
+};
 
 pub type Color = u32;
 pub const CANVAS: Color = rgb(241, 245, 244);
@@ -19,6 +29,7 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Colors {
+    pub high_contrast: bool,
     pub canvas: Color,
     pub card: Color,
     pub ink: Color,
@@ -58,6 +69,7 @@ impl Colors {
             let highlight = GetSysColor(COLOR_HIGHLIGHT);
             let highlight_text = GetSysColor(COLOR_HIGHLIGHTTEXT);
             return Self {
+                high_contrast: true,
                 canvas: window,
                 card: window,
                 ink: text,
@@ -87,6 +99,7 @@ impl Colors {
             (CANVAS, WHITE, INK, MUTED, BORDER, PALE)
         };
         Self {
+            high_contrast: false,
             canvas,
             card,
             ink,
@@ -103,6 +116,52 @@ impl Colors {
             on_selected: ink,
         }
     }
+}
+
+const SYSTEM_CAPTION_COLOR: u32 = u32::MAX;
+
+pub(crate) unsafe fn apply_caption(window: HWND, colors: Colors, dark: bool) {
+    caption_attribute(
+        window,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        u32::from(dark && !colors.high_contrast),
+    );
+    for (attribute, color) in [
+        (DWMWA_CAPTION_COLOR, colors.rail),
+        (DWMWA_TEXT_COLOR, colors.rail_text),
+    ] {
+        caption_attribute(
+            window,
+            attribute,
+            if colors.high_contrast {
+                SYSTEM_CAPTION_COLOR
+            } else {
+                color
+            },
+        );
+    }
+    apply_caption_border(window, colors, GetActiveWindow() == window);
+}
+
+pub(crate) unsafe fn apply_caption_border(window: HWND, colors: Colors, active: bool) {
+    let color = if colors.high_contrast {
+        SYSTEM_CAPTION_COLOR
+    } else if active {
+        colors.rail_light
+    } else {
+        colors.rail
+    };
+    caption_attribute(window, DWMWA_BORDER_COLOR, color);
+}
+
+unsafe fn caption_attribute(window: HWND, attribute: i32, value: u32) {
+    // Older DWM versions retain their native frame when an attribute is unavailable.
+    let _ = DwmSetWindowAttribute(
+        window,
+        attribute as u32,
+        (&value as *const u32).cast(),
+        std::mem::size_of_val(&value) as u32,
+    );
 }
 
 #[derive(Clone, Copy)]

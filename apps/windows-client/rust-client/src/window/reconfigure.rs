@@ -107,6 +107,7 @@ impl Window {
             .is_some_and(|_| !self.closing && !ready);
         if self.connection_banner != connecting {
             self.connection_banner = connecting;
+            self.connection_tick = 0;
             self.layout();
             if ready {
                 self.status("串流已连接。");
@@ -359,6 +360,8 @@ mod tests {
             window.layout();
             let visible = |handle| GetWindowLongW(handle, GWL_STYLE) as u32 & WS_VISIBLE != 0;
             assert!(!visible(window.controls.connection_status));
+            assert!(!visible(window.controls.connection_heading));
+            assert!(visible(window.controls.selected_detail));
             assert!(visible(window.controls.stream));
 
             let cancel = Arc::new(AtomicBool::new(false));
@@ -378,6 +381,9 @@ mod tests {
             window.sync_worker_ui();
             window.status("正在等待远端画面…");
             assert!(visible(window.controls.connection_status));
+            assert!(visible(window.controls.connection_heading));
+            assert_eq!(get_text(window.controls.connection_heading), "正在建立串流");
+            assert!(!visible(window.controls.selected_detail));
             assert!(!visible(window.controls.stream));
             assert!(!visible(window.controls.status));
             assert_eq!(
@@ -393,6 +399,8 @@ mod tests {
             assert_eq!(IsWindowEnabled(window.controls.cancel), 0);
             window.complete(Ok(Reply::Cancelled));
             assert!(!visible(window.controls.connection_status));
+            assert!(!visible(window.controls.connection_heading));
+            assert!(visible(window.controls.selected_detail));
             assert!(visible(window.controls.status));
             assert_eq!(get_text(window.controls.status), "已取消。");
         }

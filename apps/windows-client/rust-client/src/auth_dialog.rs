@@ -125,6 +125,20 @@ unsafe extern "system" fn dialog_proc(
             update_style(dialog);
             0
         }
+        WM_NCACTIVATE => {
+            if let Some(state) = state(dialog) {
+                if let Ok(style) = state.style.try_borrow() {
+                    if let Some(style) = style.as_ref() {
+                        crate::window_style::apply_caption_border(
+                            dialog,
+                            style.brushes.colors,
+                            wparam != 0,
+                        );
+                    }
+                }
+            }
+            0
+        }
         WM_PAINT | WM_PRINTCLIENT => {
             if let Some(state) = state(dialog) {
                 if let Some(style) = state.style.borrow().as_ref() {
@@ -282,7 +296,8 @@ unsafe fn update_style(dialog: HWND) {
         return;
     };
     let dpi = GetDpiForWindow(dialog).max(96) as i32;
-    let colors = Colors::load(Appearance::load().dark());
+    let dark = Appearance::load().dark();
+    let colors = Colors::load(dark);
     let mut slot = state.style.borrow_mut();
     if slot
         .as_ref()
@@ -296,6 +311,7 @@ unsafe fn update_style(dialog: HWND) {
     };
     let old_style = slot.replace(appearance);
     drop(slot);
+    style::apply_caption(dialog, colors, dark);
     let style = state.style.borrow();
     let fonts = &style.as_ref().unwrap().fonts;
     for (control, font) in [

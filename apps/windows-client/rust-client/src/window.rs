@@ -99,6 +99,7 @@ const CONNECTION_STATUS: u16 = 151;
 const APPS_FAVORITES: u16 = 152;
 const APPS_SEARCH: u16 = 153;
 const APP_FAVORITE: u16 = 154;
+const CONNECTION_HEADING: u16 = 155;
 const RESOLUTION_PRESETS: [(&str, &str); 4] = [
     ("720p", "1280x720"),
     ("1080p", "1920x1080"),
@@ -202,9 +203,10 @@ pub fn run() {
             return;
         }
         let appearance = Appearance::load();
-        let brushes = Rc::new(RefCell::new(Brushes::new(style::Colors::load(
-            appearance.dark(),
-        ))));
+        let dark = appearance.dark();
+        let colors = style::Colors::load(dark);
+        style::apply_caption(root, colors, dark);
+        let brushes = Rc::new(RefCell::new(Brushes::new(colors)));
         let state = Box::new(WindowData {
             model: RefCell::new(Window::new(root, executable, brushes.clone(), appearance)),
             brushes,
@@ -301,15 +303,29 @@ unsafe extern "system" fn window_proc(
             settings::APPEARANCE_CHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED
         ) {
             let appearance = Appearance::load();
-            let colors = style::Colors::load(appearance.dark());
-            if let Ok(mut brushes) = state.brushes.try_borrow_mut() {
-                if brushes.colors != colors {
+            let dark = appearance.dark();
+            let colors = style::Colors::load(dark);
+            let changed = if let Ok(mut brushes) = state.brushes.try_borrow_mut() {
+                let changed = brushes.colors != colors;
+                if changed {
                     *brushes = Brushes::new(colors);
                 }
+                changed
+            } else {
+                false
+            };
+            if changed {
+                style::apply_caption(hwnd, colors, dark);
             }
             if let Ok(mut model) = state.model.try_borrow_mut() {
                 model.appearance = appearance;
+                model.animate_connection = presentation::animations_enabled();
                 model.layout();
+            }
+        }
+        if message == WM_NCACTIVATE {
+            if let Ok(brushes) = state.brushes.try_borrow() {
+                style::apply_caption_border(hwnd, brushes.colors, wparam != 0);
             }
         }
         if matches!(
@@ -331,6 +347,7 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_TIMER if wparam == STREAM_SETTINGS_TIMER => {
                     state.refresh_stream_settings();
+                    state.tick_connection_progress();
                     return 0;
                 }
                 WM_ERASEBKGND => return 1,
@@ -364,7 +381,10 @@ unsafe extern "system" fn window_proc(
                     state.layout();
                     return 0;
                 }
-                WM_COMMAND if lparam != 0 => {
+                WM_COMMAND
+                    if lparam != 0
+                        || (wparam as u16 == IDCANCEL as u16 && state.connection_banner) =>
+                {
                     state.command(wparam as u16, (wparam >> 16) as u16);
                     return 0;
                 }
@@ -416,6 +436,8 @@ struct Window {
     cancel: Option<Arc<AtomicBool>>,
     stream: Option<ActiveStream>,
     connection_banner: bool,
+    connection_tick: u8,
+    animate_connection: bool,
     reconfigure: Option<PendingReconfigure>,
     history_request: Option<HistoryRequest>,
     history_open: bool,
@@ -611,6 +633,8 @@ impl Window {
             cancel: None,
             stream: None,
             connection_banner: false,
+            connection_tick: 0,
+            animate_connection: presentation::animations_enabled(),
             reconfigure: None,
             history_request: None,
             history_open: false,
@@ -680,9 +704,7 @@ impl Window {
 
     unsafe fn status(&self, message: &str) {
         set_text(self.controls.status, message);
-        if self.connection_banner {
-            set_text(self.controls.connection_status, message);
-        }
+        set_text(self.controls.connection_status, message);
     }
 
     unsafe fn start(&mut self, action: Action, message: &str) {
@@ -691,8 +713,8 @@ impl Window {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
-        self.sync_worker_ui();
         self.status(message);
+        self.sync_worker_ui();
         let sender = self.sender.clone();
         let window = self.root as usize;
         thread::spawn(move || {
@@ -1358,6 +1380,15 @@ impl Layout {
             body: width - main - 30,
         }
     }
+
+    fn connection_cancel(&self) -> Bounds {
+        Bounds::new(self.width - 299, 253, 113, 38)
+    }
+
+    fn connection_progress(&self) -> Bounds {
+        let left = self.main + 26;
+        Bounds::new(left, 270, self.connection_cancel().x - left - 20, 4)
+    }
 }
 
 fn safe_address(address: &str) -> &str {
@@ -1433,6 +1464,7 @@ struct Controls {
     share_clipboard: HWND,
     stream: HWND,
     status: HWND,
+    connection_heading: HWND,
     connection_status: HWND,
     cancel: HWND,
 }
@@ -1567,6 +1599,7 @@ impl Controls {
             share_clipboard: checkbox("文本剪贴板"),
             stream: button(STREAM, "进入桌面"),
             status: create("STATIC", 0, STATUS, ""),
+            connection_heading: label(CONNECTION_HEADING, "正在建立串流"),
             connection_status: create(
                 "STATIC",
                 SS_CENTERIMAGE | SS_ENDELLIPSIS,
@@ -1656,7 +1689,7 @@ impl Controls {
                     self.recent_devices_label,
                     self.apps_title,
                     self.settings_label,
-                    self.connection_status,
+                    self.connection_heading,
                 ],
             ),
             (fonts.small, &[self.status]),
@@ -1665,6 +1698,7 @@ impl Controls {
                 &[
                     self.subtitle,
                     self.selected_detail,
+                    self.connection_status,
                     self.add_name,
                     self.add_address,
                     self.app_search_label,
@@ -1796,21 +1830,37 @@ impl Controls {
         show(self.add, true, width - 164, 34, 134, 39);
         show(self.status, !connecting, main + 5, height - 45, body - 108, 27);
         if connecting {
-            show(self.cancel, true, width - 155, 249, 99, 36);
+            let Bounds { x, y, w, h } = frame.connection_cancel();
+            show(self.cancel, true, x, y, w, h);
         } else {
             show(self.cancel, true, width - 119, height - 49, 89, 35);
         }
 
         let apps_y = history::home_apps_y(recent_count != 0);
         show(self.selected, home, main + 26, 151, body - 175, 43);
-        show(self.selected_detail, home, main + 27, 200, body - 190, 24);
+        show(
+            self.selected_detail,
+            home && !connecting,
+            main + 27,
+            200,
+            body - 190,
+            24,
+        );
+        show(
+            self.connection_heading,
+            connecting,
+            main + 26,
+            202,
+            body - 185,
+            24,
+        );
         show(
             self.connection_status,
             connecting,
-            main + 51,
-            249,
-            body - 193,
-            36,
+            main + 26,
+            226,
+            body - 185,
+            25,
         );
         show(self.stream, home && !connecting, main + 26, 250, 140, 44);
         show(self.file_transfer, home && !connecting, main + 178, 250, 108, 44);
