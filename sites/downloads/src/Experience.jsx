@@ -366,6 +366,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 高帧率细字闪糊修复",
+    tag: "windows-0.2.234",
+    date: "2026-12-02",
+    changes: ["为 NVIDIA 编码的关键帧留出短时码率空间，合并紧邻的恢复请求，改善高帧率串流的文字稳定性。"],
+  },
+  {
     title: "Android HDR 编解码器协商修复",
     tag: "android-0.3.351",
     date: "2026-12-02",
