@@ -366,6 +366,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "安卓 P2P 支持后台保活和换网恢复",
+    tag: "android-0.3.349",
+    date: "2026-12-02",
+    changes: ["已验证的 P2P 通道可在应用退到后台后保持。换网后会尝试恢复，非 Wi-Fi 时控制后台保活和重连流量。"],
+  },
+  {
     title: "安卓可通过 P2P 向电脑传文件",
     tag: "android-0.3.346",
     date: "2026-12-01",

@@ -1,7 +1,7 @@
 export const repository = "https://github.com/ATIpiu/PiuLink-Community";
 export const edition = {
-  date: "2026-12-01",
-  displayDate: "2026.12.01",
+  date: "2026-12-02",
+  displayDate: "2026.12.02",
   channel: "Windows Rust 串流主线",
 };
 
@@ -39,22 +39,22 @@ export const platforms = [
         title: "通用版（推荐）",
         role: "mobile",
         description: "适合手机和平板。串流之外，也可以从系统分享菜单向已配对的电脑发送文件。",
-        version: "0.3.346",
+        version: "0.3.349",
         arch: "通用",
         format: "APK",
-        bytes: 61062647,
-        url: published("android-0.3.346", "PiuLink-Android-0.3.346-nonRoot-universal-release.apk"),
+        bytes: 61081183,
+        url: published("android-0.3.349", "PiuLink-Android-0.3.349-nonRoot-universal-release.apk"),
       },
       {
         id: "android-arm64",
         title: "ARM64 精简版",
         role: "mobile",
         description: "仅含 arm64-v8a，适合 64 位 ARM 设备。与通用版提供相同的串流快捷键。",
-        version: "0.3.346",
+        version: "0.3.349",
         arch: "ARM64",
         format: "APK",
-        bytes: 18917152,
-        url: published("android-0.3.346", "PiuLink-Android-0.3.346-nonRoot-arm64-v8a-release.apk"),
+        bytes: 18919144,
+        url: published("android-0.3.349", "PiuLink-Android-0.3.349-nonRoot-arm64-v8a-release.apk"),
       },
     ],
   },

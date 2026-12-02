@@ -18,12 +18,14 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版，小包或完整 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.194](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.194) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.309](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.309) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.228](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.228) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.349](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.349) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
 | Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
+
+Android 0.3.349 支持已验证的 P2P 通道在后台保活和换网后恢复，可从通知关闭。非 Wi-Fi 网络下会限制后台空闲保活和重连的流量。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。
