@@ -38,6 +38,7 @@ use windows_sys::Win32::{
 
 mod files;
 mod presentation;
+mod qr_import;
 
 const COMPLETE: u32 = WM_APP + 1;
 const DEVICES: u16 = 100;
@@ -76,6 +77,7 @@ const RESOLUTION_FIELD: u16 = 139;
 const FPS_FIELD: u16 = 140;
 const DEVICE_ROUTES: u16 = 141;
 const DEVICE_SSH: u16 = 142;
+const IMPORT_QR: u16 = 143;
 const RESOLUTION_PRESETS: [(&str, &str); 4] = [
     ("720p", "1280x720"),
     ("1080p", "1920x1080"),
@@ -378,6 +380,7 @@ enum WorkerMessage {
     Status(String),
     FileStatus(String),
     FileFinished(Result<FileOutcome, String>),
+    QrImported(Result<qr_import::Import, &'static str>),
 }
 
 enum FileOutcome {
@@ -411,6 +414,10 @@ unsafe fn complete_worker(hwnd: HWND, state: &RefCell<Window>) {
             }
             Ok(WorkerMessage::FileFinished(result)) => {
                 view.finish_files(result);
+                return;
+            }
+            Ok(WorkerMessage::QrImported(result)) => {
+                view.complete_qr(result);
                 return;
             }
             Ok(WorkerMessage::NeedsInput(prompt, reply)) => {
@@ -676,6 +683,9 @@ impl Window {
             (HOST, BN_CLICKED) => self.open_local_access(),
             (DEVICE_ROUTES, BN_CLICKED) => self.open_device_routes(),
             (DEVICE_SSH, BN_CLICKED) => self.open_ssh(),
+            (IMPORT_QR, BN_CLICKED) if self.page == Page::Add && self.editing_device.is_none() => {
+                self.import_qr();
+            }
             (LOAD, BN_CLICKED) => self.start(Action::LoadDevices, "正在刷新已保存的电脑…"),
             (DISCOVER, BN_CLICKED) => self.start(Action::Discover, "正在局域网搜索 PiuLink Host…"),
             (SAVE, BN_CLICKED) => {
@@ -1171,6 +1181,7 @@ struct Controls {
     add_name: HWND,
     address_label: HWND,
     add_address: HWND,
+    import_qr: HWND,
     save: HWND,
     remove: HWND,
     selected: HWND,
@@ -1273,6 +1284,7 @@ impl Controls {
             add_name: edit(0),
             address_label: text("地址或邀请链接"),
             add_address: edit(0),
+            import_qr: button(IMPORT_QR, "导入二维码图片"),
             save: button(SAVE, "保存设备"),
             remove: button(REMOVE, "移除设备"),
             selected: label(SELECTED_DEVICE, "添加一台电脑"),
@@ -1343,6 +1355,7 @@ impl Controls {
             self.devices,
             self.apps,
             self.save,
+            self.import_qr,
             self.remove,
             self.pair,
             self.load_apps,
@@ -1609,6 +1622,7 @@ impl Controls {
         show(self.address_label, add, main + 22, 233, body - 44, 24);
         show(self.add_address, add, main + 22, 267, body - 44, 31);
         show(self.save, add, main + 22, 335, 120, 38);
+        show(self.import_qr, add && !editing, main + 155, 335, 151, 38);
         show(self.remove, add && editing, width - 153, 335, 102, 38);
     }
 
