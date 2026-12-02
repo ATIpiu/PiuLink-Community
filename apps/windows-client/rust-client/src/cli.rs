@@ -170,7 +170,10 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
         }
         ["apps", target] => {
             let (address, _route) = resolve(profiles::target(target)?, cancel)?;
-            let items = native_session::apps(&address, cancel)?;
+            let items: Vec<_> = native_session::apps(&address, cancel)?
+                .into_iter()
+                .map(|app| app.name)
+                .collect();
             print_list(&items, json_output, "No applications published.", |name| {
                 outln(format_args!("{name}"))
             })?;
@@ -386,6 +389,9 @@ fn play(
         ));
     }
     let saved = target.device.as_ref();
+    let profile = saved
+        .and_then(|device| device.id.as_deref())
+        .and_then(|id| id.parse::<Uuid>().ok());
     let label = saved.map(|device| device.name.clone());
     let settings = saved
         .and_then(|device| device.stream_settings.clone())
@@ -393,22 +399,41 @@ fn play(
     let display = saved.and_then(|device| device.display_id.clone());
     let (settings, display, privacy) =
         stream_options(settings, display, options).map_err(Error::Usage)?;
-    let (address, route) = resolve(target, cancel)?;
+    let route = if let Some(profile) = profile {
+        devices::routes::resolve_for_stream(&profile.to_string(), cancel)?
+    } else {
+        let (address, tunnel) = resolve(target, cancel)?;
+        devices::routes::StreamRoute {
+            address,
+            tunnel,
+            paired_peer: None,
+            route_id: None,
+        }
+    };
+    let address = &route.address;
     let one_time_requested = AtomicBool::new(false);
     eprintln!("Streaming {app} from {address}. Close the window or press Ctrl+C to disconnect.");
     match stream::run(
         stream::StreamRequest {
-            address: &address,
+            address,
             app,
+            app_id: None,
             display: display.as_deref(),
             settings: &settings,
             privacy,
             label: label.as_deref(),
-            invite: route.as_ref().map(stream::InviteAccess::from_route),
+            invite: route.tunnel.as_ref().map(stream::InviteAccess::from_route),
             auto_reconnect: false,
             reconnect_to: None,
+            paired_route: route.paired_peer.as_ref(),
             reconfigure: None,
             reconfigure_app_id: None,
+            on_frame: &|app, host| {
+                if let Some(profile) = profile {
+                    let _ =
+                        crate::devices::record_activity(profile, route.route_id, host, app, cancel);
+                }
+            },
         },
         cancel,
         |prompt, sender| terminal_answer(prompt, sender, &one_time_requested),

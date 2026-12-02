@@ -26,6 +26,8 @@ const ADDRESS: u16 = 566;
 const NEW_LABEL: u16 = 567;
 const ADD: u16 = 568;
 const ROUTE_DETAIL: u16 = 569;
+const MODE: u16 = 570;
+const MODE_DETAIL: u16 = 571;
 const LABEL_LIMIT: usize = 64;
 const ADDRESS_LIMIT: usize = 4096;
 
@@ -34,6 +36,7 @@ pub(super) struct Panel {
     pub(super) applied: Option<Device>,
     pub(super) closing: bool,
     list: Vec<RouteInfo>,
+    fixed: Option<bool>,
 }
 
 pub(super) enum Outcome {
@@ -42,8 +45,10 @@ pub(super) enum Outcome {
         selection: Option<Uuid>,
         message: &'static str,
         added: bool,
+        fixed: Option<bool>,
     },
     Activated(Device),
+    Mode(bool),
 }
 
 pub(crate) unsafe fn edit_routes(
@@ -60,6 +65,7 @@ pub(crate) unsafe fn edit_routes(
             applied: None,
             closing: false,
             list: Vec::new(),
+            fixed: None,
         }),
     )
 }
@@ -74,6 +80,16 @@ impl Dialog {
             page,
         );
         self.button("刷新", REFRESH, frame(616, 69, 108, 35), page);
+        self.add(
+            "STATIC",
+            "",
+            0,
+            MODE_DETAIL,
+            frame(48, 112, 480, 22),
+            page,
+            Typography::Body,
+        );
+        self.button("固定当前线路", MODE, frame(548, 105, 152, 29), page);
         self.add(
             "LISTBOX",
             "",
@@ -96,7 +112,7 @@ impl Dialog {
         self.route_edit(SELECTED_LABEL, frame(131, 312, 218, 30), LABEL_LIMIT);
         self.button("重命名", RENAME, frame(359, 309, 101, 35), page);
         self.button("删除", REMOVE, frame(470, 309, 92, 35), page);
-        self.button("设为当前线路", ACTIVATE, frame(572, 309, 128, 35), page);
+        self.button("固定此线路", ACTIVATE, frame(572, 309, 128, 35), page);
         self.text("添加备用线路", frame(48, 365, 195, 25), page);
         self.text("地址或邀请链接", frame(48, 404, 111, 23), page);
         self.route_edit(ADDRESS, frame(165, 399, 535, 30), ADDRESS_LIMIT);
@@ -124,8 +140,14 @@ impl Dialog {
         let profile = panel.profile.clone();
         let selection = self.selected_route().map(|route| route.id);
         self.started("正在读取连接线路…", move |_| {
-            let list = routes::list(&profile)?;
-            Ok(catalog(list, selection, "", false))
+            let (list, fixed) = routes::list(&profile)?;
+            Ok(Work::Routes(Outcome::Catalog {
+                list,
+                selection,
+                message: "",
+                added: false,
+                fixed: Some(fixed),
+            }))
         });
     }
 
@@ -137,6 +159,14 @@ impl Dialog {
 
     pub(super) unsafe fn route_selection_changed(&self) {
         let selected = self.selected_route();
+        let fixed = self.routes.as_ref().and_then(|panel| panel.fixed);
+        let (mode, action) = match fixed {
+            Some(true) => ("固定线路 · 始终使用当前线路", "开启自动选线"),
+            Some(false) => ("自动选线 · 当前线路优先", "固定当前线路"),
+            None => ("正在读取线路模式…", "固定当前线路"),
+        };
+        set_text(self.route_control(MODE_DETAIL), mode);
+        set_text(self.route_control(MODE), action);
         let label = selected
             .map(|route| field_text(&route.label, LABEL_LIMIT))
             .unwrap_or_default();
@@ -148,6 +178,7 @@ impl Dialog {
                 .as_deref()
                 .map(|used| format!("上次使用 {}", field_text(used, 50)))
                 .unwrap_or_else(|| "切换前将验证这台电脑的身份。".to_owned()),
+            Some(_) if fixed == Some(false) => "新连接优先尝试此线路。".to_owned(),
             Some(_) => "新连接使用此线路。".to_owned(),
         };
         set_text(self.route_control(ROUTE_DETAIL), &detail);
@@ -161,6 +192,13 @@ impl Dialog {
         for (id, enabled) in [
             (LIST, idle),
             (REFRESH, idle),
+            (
+                MODE,
+                idle && self
+                    .routes
+                    .as_ref()
+                    .is_some_and(|panel| panel.fixed.is_some()),
+            ),
             (SELECTED_LABEL, idle && selected.is_some()),
             (RENAME, idle && selected.is_some()),
             (ACTIVATE, idle && alternate),
@@ -183,9 +221,17 @@ impl Dialog {
         }
         let Some(panel) = &self.routes else { return };
         let profile = panel.profile.clone();
+        let fixed = panel.fixed;
         let selection = self.selected_route().map(|route| (route.id, route.active));
         match (id, selection) {
             (REFRESH, _) => self.load_routes(),
+            (MODE, _) => {
+                let Some(fixed) = fixed else { return };
+                self.started("正在保存线路模式…", move |cancel| {
+                    routes::set_fixed(&profile, !fixed, cancel)?;
+                    Ok(Work::Routes(Outcome::Mode(!fixed)))
+                });
+            }
             (ADD, _) => {
                 let address = read(self.route_control(ADDRESS), ADDRESS_LIMIT);
                 let label = read(self.route_control(NEW_LABEL), LABEL_LIMIT);
@@ -237,12 +283,25 @@ impl Dialog {
                 panel.applied = Some(device);
                 DestroyWindow(self.hwnd);
             }
+            Outcome::Mode(fixed) => {
+                panel.fixed = Some(fixed);
+                self.route_selection_changed();
+                self.status(if fixed {
+                    "已固定当前线路。"
+                } else {
+                    "已开启自动选线。"
+                });
+            }
             Outcome::Catalog {
                 list,
                 selection,
                 message,
                 added,
+                fixed,
             } => {
+                if fixed.is_some() {
+                    panel.fixed = fixed;
+                }
                 panel.list = list;
                 let field = GetDlgItem(self.hwnd, i32::from(LIST));
                 SendMessageW(field, LB_RESETCONTENT, 0, 0);
@@ -282,6 +341,7 @@ fn catalog(
         selection,
         message,
         added,
+        fixed: None,
     })
 }
 

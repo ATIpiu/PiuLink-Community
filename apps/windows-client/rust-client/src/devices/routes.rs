@@ -17,6 +17,9 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+mod automatic;
+pub(crate) use automatic::{resolve_for_stream, StreamRoute};
+
 pub(super) const WRONG_HOST: &str = "这条连接方式指向另一台电脑，原设备的配对和设置已保留。";
 const INVALID: &str = "已保存的连接方式无效。";
 const ROUTE_MISSING: &str = "找不到选中的连接方式。";
@@ -43,6 +46,8 @@ pub(crate) struct RouteInfo {
 pub(super) struct History {
     active: String,
     host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed: Option<bool>,
     routes: Vec<StoredRoute>,
 }
 
@@ -180,6 +185,7 @@ impl History {
         Ok(Self {
             active: id.clone(),
             host_id: None,
+            fixed: None,
             routes: vec![StoredRoute {
                 id,
                 label: String::new(),
@@ -224,6 +230,12 @@ impl History {
 
     pub(super) fn expected_host(&self) -> Option<Uuid> {
         self.host_id.as_deref().and_then(guid)
+    }
+
+    fn is_fixed(&self) -> bool {
+        // Before this field was introduced, a validated activation was an explicit
+        // choice. Keep that behavior unless the user enables automatic fallback.
+        self.fixed.unwrap_or(self.host_id.is_some())
     }
 
     fn row(&self, id: &str) -> Result<&StoredRoute, String> {
@@ -279,14 +291,27 @@ impl History {
     }
 }
 
-pub(crate) fn list(profile_id: &str) -> Result<Vec<RouteInfo>, String> {
+pub(crate) fn list(profile_id: &str) -> Result<(Vec<RouteInfo>, bool), String> {
     let id = parse_profile(profile_id)?;
     let profiles = Repository::local()?.load()?;
     let profile = profiles
         .iter()
         .find(|profile| profile.id() == Some(id))
         .ok_or(MISSING)?;
-    History::load(profile)?.public()
+    let history = History::load(profile)?;
+    Ok((history.public()?, history.is_fixed()))
+}
+
+pub(crate) fn set_fixed(
+    profile_id: &str,
+    fixed: bool,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    change(profile_id, cancelled, |history| {
+        history.fixed = Some(fixed);
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 pub(crate) fn add(
@@ -426,6 +451,7 @@ fn activate_with(
         profile.select_route(&address, row.destination.link());
         current.active = id;
         current.host_id = Some(discovered.to_string());
+        current.fixed = Some(true);
         profile.save_history(&current)?;
         profile.device()
     })
@@ -450,9 +476,6 @@ fn change(
 }
 
 pub(super) fn record_address_edit(profile: &mut Profile, address: &str) -> Result<(), String> {
-    if profile.value("connectionRoutes").is_null() {
-        return Ok(());
-    }
     let mut history = History::load(profile)?;
     let destination = Destination::Direct {
         address: address.to_owned(),
@@ -474,6 +497,52 @@ pub(super) fn record_address_edit(profile: &mut Profile, address: &str) -> Resul
             id
         }
     };
+    profile.save_history(&history)
+}
+
+pub(super) fn record_used(
+    profile: &mut Profile,
+    route_id: Uuid,
+    host_id: Uuid,
+    stamp: &str,
+) -> Result<(), String> {
+    if host_id.is_nil() {
+        return Err(WRONG_HOST.into());
+    }
+    let used = OffsetDateTime::parse(stamp, &Rfc3339).map_err(|_| INVALID)?;
+    let mut history = History::load(profile)?;
+    let route_id = route_id.to_string();
+    match history.expected_host() {
+        Some(expected) if expected != host_id => return Err(WRONG_HOST.into()),
+        None if history.active != route_id
+            && history
+                .row(&history.active)?
+                .destination
+                .remembered_host()?
+                != Some(host_id) =>
+        {
+            return Err(CHANGED.into());
+        }
+        _ => {}
+    }
+    let route = history.row_mut(&route_id)?;
+    if route
+        .destination
+        .invitation_host()?
+        .is_some_and(|expected| host_id != expected)
+    {
+        return Err(WRONG_HOST.into());
+    }
+    if route
+        .last_used
+        .as_deref()
+        .and_then(|prior| OffsetDateTime::parse(prior, &Rfc3339).ok())
+        .is_none_or(|prior| used > prior)
+    {
+        route.last_used = Some(stamp.to_owned());
+    }
+    history.fixed = Some(history.is_fixed());
+    history.host_id = Some(host_id.to_string());
     profile.save_history(&history)
 }
 
@@ -605,6 +674,53 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn first_verified_session_binds_host_and_records_only_the_selected_route() {
+        let host = Uuid::from_u128(42);
+        let mut profile = Profile::new("Desk", "old.local", None, None).unwrap();
+        let original = profile.id().unwrap();
+        record_address_edit(&mut profile, "new.local").unwrap();
+        profile.select_route("new.local", None);
+        let history = History::load(&profile).unwrap();
+        let current = guid(&history.active).unwrap();
+        assert_ne!(current, original);
+        let stamp = "2026-11-10T16:00:00Z";
+        assert!(record_used(&mut profile, original, host, stamp).is_err());
+
+        record_used(&mut profile, current, host, stamp).unwrap();
+        let history = History::load(&profile).unwrap();
+        assert_eq!(history.expected_host(), Some(host));
+        assert_eq!(history.fixed, Some(false));
+        assert_eq!(
+            history
+                .row(&current.to_string())
+                .unwrap()
+                .last_used
+                .as_deref(),
+            Some(stamp)
+        );
+        assert!(history
+            .row(&original.to_string())
+            .unwrap()
+            .last_used
+            .is_none());
+
+        assert!(record_used(&mut profile, current, Uuid::from_u128(43), stamp).is_err());
+        assert!(record_used(&mut profile, Uuid::from_u128(99), host, stamp).is_err());
+        record_used(&mut profile, original, host, stamp).unwrap();
+        let history = History::load(&profile).unwrap();
+        assert_eq!(history.active, current.to_string());
+        assert_eq!(profile.string("address"), Some("new.local"));
+        assert_eq!(
+            history
+                .row(&original.to_string())
+                .unwrap()
+                .last_used
+                .as_deref(),
+            Some(stamp)
+        );
     }
 
     #[test]

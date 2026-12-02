@@ -85,6 +85,17 @@ pub(crate) struct PairedHost {
 }
 
 impl PairedHost {
+    pub(crate) fn advertisement(&self) -> StreamAdvertisement {
+        StreamAdvertisement {
+            host_id: self.status.id.clone(),
+            host: self.endpoint.host.clone(),
+            peer: self.peer,
+            endpoint_port: self.endpoint.port,
+            device_access: self.status.device_access,
+            https_port: self.status.https_port,
+        }
+    }
+
     pub(crate) fn discover(address: &str) -> Result<Self, String> {
         Self::discover_cancellable(address, None)
     }
@@ -303,21 +314,43 @@ pub(crate) fn paired_fixture(
     )
 }
 
-pub(crate) fn apps(address: &str, cancel: &AtomicBool) -> Result<Vec<String>, String> {
+pub(crate) fn apps(
+    address: &str,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::commands::Application>, String> {
     let host = PairedHost::discover_cancellable(address, Some(cancel))?;
+    paired_apps(&host, cancel)
+}
+
+pub(crate) fn paired_apps(
+    host: &PairedHost,
+    cancel: &AtomicBool,
+) -> Result<Vec<crate::commands::Application>, String> {
     let response =
         host.game_request_cancellable("applist", Instant::now() + HTTP_TIMEOUT, Some(cancel))?;
     require_success(&response)?;
     let xml = parse_xml(&response.body)?;
-    let root = success_root(&xml)?;
-    let mut names = Vec::new();
-    for app in root.children().filter(|node| node.has_tag_name("App")) {
-        let name = child_text(app, "AppTitle")
-            .filter(|name| !name.trim().is_empty())
-            .ok_or("Host 返回了无效的应用列表。")?;
-        names.push(name.to_owned());
-    }
-    Ok(names)
+    parse_app_list(success_root(&xml)?)
+}
+
+pub(crate) fn parse_app_list(
+    root: roxmltree::Node<'_, '_>,
+) -> Result<Vec<crate::commands::Application>, String> {
+    root.children()
+        .filter(|node| node.has_tag_name("App"))
+        .map(|app| {
+            let name = child_text(app, "AppTitle")
+                .filter(|name| !name.trim().is_empty())
+                .ok_or("Host 返回了无效的应用列表。")?;
+            let id = child_text(app, "ID")
+                .and_then(|id| id.parse::<u32>().ok())
+                .filter(|id| *id != 0);
+            Ok(crate::commands::Application {
+                id,
+                name: name.to_owned(),
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn displays(address: &str) -> Result<Vec<NativeDisplay>, String> {

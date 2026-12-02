@@ -1,5 +1,5 @@
 use crate::{
-    commands::StreamSettings,
+    commands::{Application, StreamSettings},
     native_session::{HttpResponse, PairedHost},
 };
 use rand::{rngs::OsRng, RngCore};
@@ -27,7 +27,7 @@ const APPLICATION_CHANGED: &str = "远端应用在重新连接前发生变化。
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NegotiatedLaunch<'a> {
     #[serde(skip)]
-    pub(super) app_id: u32,
+    pub(super) application: Application,
     pub endpoint: &'a str,
     pub peer_address: String,
     pub rtsp_url: String,
@@ -74,9 +74,11 @@ pub(super) fn negotiate<'a>(
     bridge: &PromptBridge<'_>,
     cancel: &AtomicBool,
     expected_app: Option<u32>,
+    selected_app: Option<u32>,
 ) -> Result<NegotiatedLaunch<'a>, String> {
     let host = lease.host;
-    let app_id = app_id(host, app, cancel)?;
+    let application = published_application(host, app, selected_app.or(expected_app), cancel)?;
+    let app_id = application.id.ok_or("Host 未返回所选应用的 ID。")?;
     if expected_app.is_some_and(|expected| expected != app_id) {
         return Err(APPLICATION_CHANGED.into());
     }
@@ -147,7 +149,7 @@ pub(super) fn negotiate<'a>(
     )
     .ok_or("Host 没有返回有效的 RTSP 会话地址。")?;
     Ok(NegotiatedLaunch {
-        app_id,
+        application,
         endpoint,
         peer_address: match peer {
             std::net::SocketAddr::V6(addr) if addr.scope_id() != 0 => addr.to_string(),
@@ -281,43 +283,54 @@ fn server_info_until(
     })
 }
 
-fn app_id(host: &PairedHost, requested: &str, cancel: &AtomicBool) -> Result<u32, String> {
+fn published_application(
+    host: &PairedHost,
+    requested: &str,
+    selected: Option<u32>,
+    cancel: &AtomicBool,
+) -> Result<Application, String> {
     let response = host.game_request_cancellable(
         "applist",
         Instant::now() + Duration::from_secs(8),
         Some(cancel),
     )?;
     let xml = successful_xml(&response)?;
-    select_app_id(xml.root_element(), requested)
+    select_application(xml.root_element(), requested, selected)
 }
 
-fn select_app_id(root: Node<'_, '_>, requested: &str) -> Result<u32, String> {
-    let apps = root
-        .children()
-        .filter(|item| item.has_tag_name("App"))
-        .filter_map(|app| {
-            let title = node(app, "AppTitle")?;
-            let id = node(app, "ID")
-                .and_then(|id| id.parse::<u32>().ok())
-                .filter(|id| *id != 0)?;
-            Some((title, id))
-        });
+fn select_application(
+    root: Node<'_, '_>,
+    requested: &str,
+    selected: Option<u32>,
+) -> Result<Application, String> {
+    let published = crate::native_session::parse_app_list(root)?;
+    let apps = published.into_iter().filter(|app| app.id.is_some());
+    if let Some(id) = selected {
+        let mut matches = apps.filter(|app| app.id == Some(id));
+        let app = matches
+            .next()
+            .ok_or("Host 没有发布所选应用。请刷新应用列表。")?;
+        if matches.next().is_some() {
+            return Err("Host 为多个应用返回了同一个 ID。请在远端调整应用后重新连接。".into());
+        }
+        return Ok(app);
+    }
     let mut exact = apps
         .clone()
-        .filter(|(title, _)| title.eq_ignore_ascii_case(requested));
-    if let Some((_, id)) = exact.next() {
+        .filter(|app| app.name.eq_ignore_ascii_case(requested));
+    if let Some(app) = exact.next() {
         if exact.next().is_some() {
             return Err("Host 上有多个同名应用。请在远端调整名称后重新连接。".into());
         }
-        return Ok(id);
+        return Ok(app);
     }
     if requested.eq_ignore_ascii_case("Desktop") {
-        let mut localized = apps.filter(|(title, _)| matches!(*title, "桌面" | "远程桌面"));
-        if let Some((_, id)) = localized.next() {
+        let mut localized = apps.filter(|app| matches!(app.name.as_str(), "桌面" | "远程桌面"));
+        if let Some(app) = localized.next() {
             if localized.next().is_some() {
                 return Err("Host 发布了多个桌面入口。请从应用列表选择要打开的桌面。".into());
             }
-            return Ok(id);
+            return Ok(app);
         }
     }
     Err("Host 没有发布所选应用。请刷新应用列表。".into())
@@ -497,12 +510,31 @@ mod tests {
         let root = xml("<App><AppTitle>游戏</AppTitle><ID>1</ID></App><App><AppTitle>桌面</AppTitle><ID>2</ID></App>");
         let document = Document::parse(&root).unwrap();
         assert_eq!(
-            select_app_id(document.root_element(), "Desktop").unwrap(),
-            2
+            select_application(document.root_element(), "Desktop", None)
+                .unwrap()
+                .id,
+            Some(2)
         );
-        assert!(select_app_id(document.root_element(), "Not Desktop").is_err());
+        assert!(select_application(document.root_element(), "Not Desktop", None).is_err());
         let root = xml("<App><AppTitle>游戏</AppTitle><ID>1</ID></App>");
         let document = Document::parse(&root).unwrap();
-        assert!(select_app_id(document.root_element(), "Desktop").is_err());
+        assert!(select_application(document.root_element(), "Desktop", None).is_err());
+    }
+
+    #[test]
+    fn explicit_catalog_id_keeps_same_named_and_renamed_applications_distinct() {
+        let root = Document::parse(concat!(
+            "<root><App><AppTitle>Game</AppTitle><ID>10</ID></App>",
+            "<App><AppTitle>Game</AppTitle><ID>20</ID></App></root>"
+        ))
+        .unwrap();
+        assert!(select_application(root.root_element(), "Game", None).is_err());
+        assert_eq!(
+            select_application(root.root_element(), "Previous name", Some(20))
+                .unwrap()
+                .id,
+            Some(20)
+        );
+        assert!(select_application(root.root_element(), "Game", Some(30)).is_err());
     }
 }

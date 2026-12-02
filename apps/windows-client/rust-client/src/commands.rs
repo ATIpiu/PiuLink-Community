@@ -13,6 +13,28 @@ pub struct Device {
     pub address: String,
     pub stream_settings: Option<StreamSettings>,
     pub display_id: Option<String>,
+    #[serde(deserialize_with = "optional_metadata", default)]
+    pub created_at: Option<String>,
+    #[serde(deserialize_with = "optional_metadata", default)]
+    pub last_connected_at: Option<String>,
+    #[serde(deserialize_with = "optional_metadata", default)]
+    pub recent_applications: Option<Vec<String>>,
+    #[serde(deserialize_with = "optional_metadata", default)]
+    pub recent_apps: Option<Vec<Application>>,
+}
+
+fn optional_metadata<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Application {
+    pub id: Option<u32>,
+    pub name: String,
 }
 
 impl Device {
@@ -83,6 +105,7 @@ pub enum Action {
     Stream {
         target: String,
         app: String,
+        app_id: Option<u32>,
         display: Option<String>,
         settings: StreamSettings,
         privacy: bool,
@@ -100,7 +123,7 @@ pub enum Reply {
     Configured(Device),
     Removed,
     Paired,
-    Apps(Vec<String>),
+    Apps(Vec<Application>),
     Displays(Vec<Display>),
     StreamClosed,
     StreamInterrupted(crate::stream::RecoveryPeer),
@@ -149,7 +172,7 @@ impl Backend {
         cancelled: &AtomicBool,
         prompt: impl Fn(Prompt, mpsc::Sender<Answer>) + Send + Sync,
     ) -> Result<Reply, String> {
-        Self::call_with_status(action, cancelled, prompt, |_| {})
+        Self::call_with_status(action, cancelled, prompt, |_| {}, |_| {})
     }
 
     pub fn call_with_status(
@@ -157,6 +180,7 @@ impl Backend {
         cancelled: &AtomicBool,
         prompt: impl Fn(Prompt, mpsc::Sender<Answer>) + Send + Sync,
         status: impl Fn(String),
+        activity: impl Fn(Device),
     ) -> Result<Reply, String> {
         use crate::{devices, invite, native_session};
         match &action {
@@ -182,10 +206,21 @@ impl Backend {
                     native_session::NativePair::Cancelled => Ok(Reply::Cancelled),
                 };
             }
-            Action::Apps(target) | Action::Displays(target) | Action::Quit(target) => {
+            Action::Apps(target) => {
+                let route = devices::routes::resolve_for_stream(target, cancelled)?;
+                let apps = match &route.paired_peer {
+                    Some(peer) => native_session::paired_apps(peer, cancelled),
+                    None => native_session::apps(&route.address, cancelled),
+                };
+                return if cancelled.load(Ordering::Acquire) {
+                    Ok(Reply::Cancelled)
+                } else {
+                    apps.map(Reply::Apps)
+                };
+            }
+            Action::Displays(target) | Action::Quit(target) => {
                 let (address, _route) = Self::resolve(target, cancelled)?;
                 let result = match &action {
-                    Action::Apps(_) => native_session::apps(&address, cancelled).map(Reply::Apps),
                     Action::Displays(_) => native_session::displays(&address).map(|displays| {
                         Reply::Displays(
                             displays
@@ -208,13 +243,15 @@ impl Backend {
             Action::Stream {
                 target,
                 app,
+                app_id,
                 display,
                 settings,
                 privacy,
                 reconfigure_from,
                 reconfigure,
             } => {
-                let mut reconnect_to = None;
+                let mut reconnect_to: Option<crate::stream::RecoveryPeer> = None;
+                let profile_id = target.parse().ok();
                 for (attempt, delay) in [None, Some(2), Some(5), Some(10)].into_iter().enumerate() {
                     if cancelled.load(Ordering::Relaxed) {
                         return Ok(Reply::Cancelled);
@@ -227,33 +264,56 @@ impl Backend {
                             return Ok(Reply::Cancelled);
                         }
                     }
-                    let (address, route) = match Self::resolve(target, cancelled) {
+                    let route = match devices::routes::resolve_for_stream(target, cancelled) {
                         Ok(endpoint) => endpoint,
                         Err(_) if delay.is_some() => continue,
                         Err(error) => return Err(error),
                     };
                     if delay.is_some() {
-                        if native_session::stream_advertisement(&address).is_err() {
+                        if route.paired_peer.is_none()
+                            && native_session::stream_advertisement(&route.address).is_err()
+                        {
                             continue;
                         }
                         status(format!("正在重新连接远端桌面（{attempt}/3）…"));
                     }
                     let result = crate::stream::run(
                         crate::stream::StreamRequest {
-                            address: &address,
+                            address: &route.address,
                             app,
+                            app_id: reconnect_to
+                                .as_ref()
+                                .and_then(crate::stream::RecoveryPeer::app_id)
+                                .or(*app_id),
                             display: display.as_deref(),
                             settings,
                             privacy: *privacy,
                             label: None,
-                            invite: route.as_ref().map(crate::stream::InviteAccess::from_route),
+                            invite: route
+                                .tunnel
+                                .as_ref()
+                                .map(crate::stream::InviteAccess::from_route),
                             auto_reconnect: true,
                             reconnect_to: reconnect_to.as_ref().or(reconfigure_from.as_ref()),
+                            paired_route: route.paired_peer.as_ref(),
                             reconfigure: Some(reconfigure),
                             reconfigure_app_id: reconfigure_from
                                 .as_ref()
                                 .filter(|_| delay.is_none())
                                 .and_then(crate::stream::RecoveryPeer::app_id),
+                            on_frame: &|app, host| {
+                                if let Some(profile) = profile_id {
+                                    if let Ok(device) = devices::record_activity(
+                                        profile,
+                                        route.route_id,
+                                        host,
+                                        app,
+                                        cancelled,
+                                    ) {
+                                        activity(device);
+                                    }
+                                }
+                            },
                         },
                         cancelled,
                         &prompt,

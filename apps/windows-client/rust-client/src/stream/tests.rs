@@ -248,6 +248,7 @@ fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() 
         &prompts,
         &cancel,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(launched.rtsp_url, RTSP);

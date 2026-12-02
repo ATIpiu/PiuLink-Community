@@ -202,6 +202,11 @@ pub(crate) fn remembered_paired_host(
 }
 
 #[cfg(windows)]
+pub(crate) fn paired_host_fingerprint(host_id: &str) -> Result<[u8; 32], String> {
+    Identity::read(host_id).map(|identity| identity.pinned_host_fingerprint())
+}
+
+#[cfg(windows)]
 pub(crate) struct InviteCredentials {
     pub pin: Option<CertificateDer<'static>>,
     pub certificate: Vec<u8>,

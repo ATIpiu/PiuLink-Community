@@ -95,6 +95,25 @@ fn subnet_mask(prefix: u8) -> u32 {
     u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
 }
 
+pub(super) fn on_link_ipv4(endpoint: &Endpoint) -> bool {
+    let Ok(target) = endpoint.host.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    if target.is_loopback() || target.is_unspecified() {
+        return false;
+    }
+    ipv4_interfaces().is_ok_and(|interfaces| {
+        interfaces.iter().any(|interface| {
+            interface.active
+                && (1..=32).contains(&interface.prefix)
+                && interface.address != target
+                && (u32::from(target) ^ u32::from(interface.address))
+                    & subnet_mask(interface.prefix)
+                    == 0
+        })
+    })
+}
+
 pub(crate) fn is_local_approval_route(source: IpAddr, target: IpAddr) -> bool {
     let (IpAddr::V4(source), IpAddr::V4(target)) = (source.to_canonical(), target.to_canonical())
     else {

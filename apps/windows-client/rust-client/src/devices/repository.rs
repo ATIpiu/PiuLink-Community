@@ -1,5 +1,5 @@
 use super::{check_cancelled, routes::History, validate_settings, Endpoint, TargetMetadata};
-use crate::commands::{Device, StreamSettings};
+use crate::commands::{Application, Device, StreamSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
@@ -127,6 +127,36 @@ impl Profile {
         self.0.insert("displayId".into(), json!(display));
     }
 
+    pub(super) fn record_activity(&mut self, app: Application, stamp: &str) {
+        const MAX_RECENT: usize = 32;
+        let mut recent: Vec<Application> = serde_json::from_value(self.value("recentApps").clone())
+            .unwrap_or_else(|_| {
+                serde_json::from_value::<Vec<String>>(self.value("recentApplications").clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|name| Application { id: None, name })
+                    .collect()
+            });
+        recent.retain(|previous| match (app.id, previous.id) {
+            (Some(selected), Some(other)) => selected != other,
+            _ => app.name.to_lowercase() != previous.name.to_lowercase(),
+        });
+        recent.insert(0, app);
+        recent.truncate(MAX_RECENT);
+        let mut distinct = HashSet::new();
+        let legacy: Vec<_> = recent
+            .iter()
+            .filter_map(|app| {
+                distinct
+                    .insert(app.name.to_lowercase())
+                    .then_some(app.name.as_str())
+            })
+            .collect();
+        self.0.insert("lastConnectedAt".into(), json!(stamp));
+        self.0.insert("recentApplications".into(), json!(legacy));
+        self.0.insert("recentApps".into(), json!(recent));
+    }
+
     pub(super) fn edit(&mut self, name: &str, address: &str, host_changed: bool) {
         self.0.insert("name".into(), json!(name));
         self.0.insert("address".into(), json!(address));
@@ -136,7 +166,7 @@ impl Profile {
     }
 }
 
-fn now() -> Result<String, String> {
+pub(super) fn now() -> Result<String, String> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|_| "无法生成设备记录的时间。".into())
@@ -400,6 +430,36 @@ mod tests {
         let reloaded = repository.load().unwrap();
         assert!(reloaded[0].device().unwrap().display_id.is_none());
         assert_eq!(reloaded[0].string("inviteLink"), Some("fixture-invite"));
+    }
+
+    #[test]
+    fn stream_history_preserves_legacy_names_and_keeps_same_named_ids_distinct() {
+        let mut profile = Profile::new("Desk", "desk.local", None, None).unwrap();
+        profile
+            .0
+            .insert("recentApplications".into(), json!(["Older app", "Game"]));
+        let stamp = "2026-12-03T00:00:00Z";
+        for (id, name) in [(1, "Game"), (2, "Game"), (1, "Renamed game")] {
+            profile.record_activity(
+                Application {
+                    id: Some(id),
+                    name: name.into(),
+                },
+                stamp,
+            );
+        }
+        let device = profile.device().unwrap();
+        assert_eq!(device.last_connected_at.as_deref(), Some(stamp));
+        let apps = device.recent_apps.unwrap();
+        assert_eq!(
+            apps.iter().map(|app| app.id).collect::<Vec<_>>(),
+            vec![Some(1), Some(2), None]
+        );
+        assert_eq!(
+            device.recent_applications.unwrap(),
+            ["Renamed game", "Game", "Older app"]
+        );
+        assert_eq!(device.address, "desk.local");
     }
 
     #[test]

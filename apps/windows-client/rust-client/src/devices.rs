@@ -179,6 +179,34 @@ pub(crate) fn resolve_metadata(
     Ok((address, route))
 }
 
+pub(crate) fn record_activity(
+    profile_id: Uuid,
+    route_id: Option<Uuid>,
+    host_id: Uuid,
+    app: crate::commands::Application,
+    cancel: &AtomicBool,
+) -> Result<Device, String> {
+    Repository::local()?.mutate(cancel, |profiles| {
+        let stamp = repository::now()?;
+        let profile = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(profile_id))
+            .ok_or(repository::MISSING)?;
+        if profile
+            .target_metadata()?
+            .expected_host
+            .is_some_and(|expected| host_id != expected)
+        {
+            return Err(routes::WRONG_HOST.into());
+        }
+        if let Some(route_id) = route_id {
+            routes::record_used(profile, route_id, host_id, &stamp)?;
+        }
+        profile.record_activity(app, &stamp);
+        profile.device()
+    })
+}
+
 pub(crate) fn handle(action: Action, cancelled: &AtomicBool) -> Result<Reply, String> {
     let result = handle_device_action(action, cancelled);
     match result {
