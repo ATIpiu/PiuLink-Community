@@ -36,6 +36,8 @@ pub struct VideoRateMetrics {
     pub unrecovered_frames: u64,
     pub complete_source_shards: u64,
     pub recovered_source_shards: u64,
+    host_processing_100us: u64,
+    host_processing_frames: u64,
 }
 
 impl VideoRateMetrics {
@@ -48,6 +50,9 @@ impl VideoRateMetrics {
             received_kbps: (self.received_bytes as f64 * 8.0 / (seconds * 1_000.0)).round() as u32,
             received_fps: (self.assembled_units as f64 / seconds) as f32,
             network_loss_percent: percent(self.unrecovered_frames, self.expected_frames),
+            host_ms: (self.host_processing_frames > 0).then(|| {
+                self.host_processing_100us as f32 / self.host_processing_frames as f32 / 10.0
+            }),
             fec_recovered_source_percent: percent(
                 self.recovered_source_shards,
                 self.complete_source_shards,
@@ -203,6 +208,10 @@ impl VideoReceiver {
             return ReceiveEvent::NeedKeyframe;
         };
         self.bitrate_frame(number, false);
+        if unit.host_latency_100us != 0 {
+            self.bitrate.host_processing_100us += u64::from(unit.host_latency_100us);
+            self.bitrate.host_processing_frames += 1;
+        }
         if unit.keyframe {
             self.needs_keyframe = false;
         }
@@ -416,10 +425,13 @@ pub(crate) mod tests {
         let sample = window.sample(Duration::from_secs(2));
         assert_eq!(sample.received_fps, 0.5);
         assert_eq!(sample.network_loss_percent, Some(0.0));
+        assert_eq!(sample.host_ms, Some(1.2));
         assert!(sample
             .fec_recovered_source_percent
             .is_some_and(|value| (value - 100.0 / 6.0).abs() < 0.01));
-        assert_eq!(receiver.take_bitrate_metrics().expected_frames, 0);
+        let empty = receiver.take_bitrate_metrics();
+        assert_eq!(empty.expected_frames, 0);
+        assert_eq!(empty.sample(Duration::from_secs(1)).host_ms, None);
     }
 
     #[test]

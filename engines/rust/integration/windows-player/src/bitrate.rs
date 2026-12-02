@@ -22,6 +22,7 @@ pub struct BitrateSample {
     pub jitter_loss_percent: Option<f32>,
     pub decode_ms: Option<f32>,
     pub render_ms: Option<f32>,
+    pub host_ms: Option<f32>,
     pub rtt_ms: Option<u32>,
     pub fec_recovered_source_percent: Option<f32>,
 }

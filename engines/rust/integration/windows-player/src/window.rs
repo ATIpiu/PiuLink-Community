@@ -5,6 +5,7 @@ use crate::{
     mappings::{self, KeyMap},
     mouse::{AbsoluteClip, RelativeMouse},
     pads::Pads,
+    performance::Performance,
     stream_bar,
     system_keys::{Policy as SystemKeyPolicy, SystemKeys, SYSTEM_KEY},
     virtual_pad::{VirtualPad, VirtualPadInput},
@@ -314,6 +315,7 @@ struct Controls {
     auto_active: AtomicBool,
     painting: AtomicBool,
     render_measurement: Mutex<(u32, Duration)>,
+    performance: Mutex<Performance>,
     muted: AtomicBool,
     stats: AtomicBool,
     cursor_hidden: AtomicBool,
@@ -348,6 +350,12 @@ impl PlaybackHooks for Hooks {
     fn startup(&mut self, phase: StartupPhase) {
         unsafe {
             PostMessageW(self.window as HWND, STARTUP_PHASE, phase as usize, 0);
+        }
+    }
+
+    fn negotiated_video(&mut self, profile: VideoProfile) {
+        if let Ok(mut performance) = self.controls.performance.lock() {
+            performance.profile = Some(profile);
         }
     }
 
@@ -492,6 +500,12 @@ impl PlaybackHooks for Hooks {
         }
         self.rate.observe(self.rate_time(), sample);
         self.publish_rate();
+        if let Ok(mut performance) = self.controls.performance.lock() {
+            performance.sample = Some(sample);
+        }
+        if self.controls.stats.load(Ordering::Relaxed) {
+            unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+        }
     }
 }
 
@@ -597,6 +611,7 @@ fn new_state(
         auto_active: AtomicBool::new(config.auto_bitrate),
         painting: AtomicBool::new(true),
         render_measurement: Mutex::default(),
+        performance: Mutex::default(),
         muted: AtomicBool::new(false),
         stats: AtomicBool::new(config.show_performance_overlay),
         cursor_hidden: AtomicBool::new(false),
@@ -1743,15 +1758,22 @@ impl State {
         } else {
             None
         };
-        let fps = self.controls.fps_milli.load(Ordering::Relaxed);
         let toolbar = chrome
             .as_ref()
             .filter(|_| fullscreen && self.show_toolbar.get())
             .map(|skin| skin.fullscreen_panel(viewport));
-        let stats = chrome
-            .as_ref()
-            .filter(|_| fps > 0 && self.controls.stats.load(Ordering::Relaxed))
-            .map(|skin| skin.fps_panel(viewport));
+        let stats = self
+            .controls
+            .stats
+            .load(Ordering::Relaxed)
+            .then(|| {
+                let skin = chrome.as_ref()?;
+                let frame = frame.as_ref()?;
+                let info = *self.controls.performance.lock().ok()?;
+                let panel = skin.performance_panel(viewport, toolbar)?;
+                Some((panel, info.lines(frame.width, frame.height)))
+            })
+            .flatten();
         let microphone = self
             .controls
             .microphone
@@ -1775,7 +1797,11 @@ impl State {
                 window,
                 frame,
                 target,
-                [toolbar, stats, microphone.map(|(_, rect)| rect)],
+                [
+                    toolbar,
+                    stats.as_ref().map(|(panel, _)| *panel),
+                    microphone.map(|(_, rect)| rect),
+                ],
             ),
             _ => false,
         };
@@ -1831,8 +1857,8 @@ impl State {
                 if toolbar.is_some() {
                     skin.paint_fullscreen_controls(dc, viewport, self.hovered.get());
                 }
-                if let Some(panel) = stats {
-                    skin.paint_fps(dc, panel, f64::from(fps) / 1000.0);
+                if let Some((panel, lines)) = stats {
+                    skin.paint_performance(dc, panel, &lines);
                 }
                 if let Some((label, panel)) = microphone {
                     skin.paint_microphone(dc, panel, label);

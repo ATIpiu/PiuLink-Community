@@ -358,25 +358,41 @@ impl Chrome {
         )
     }
 
-    pub fn fps_panel(&self, area: RECT) -> RECT {
-        rect(
-            area.left + self.s(12),
-            area.top + self.s(12),
-            self.s(95),
-            self.s(27),
-        )
+    pub fn performance_panel(&self, area: RECT, toolbar: Option<RECT>) -> Option<RECT> {
+        let margin = self.s(12);
+        let width = self.s(318).min(area.right - area.left - 2 * margin);
+        let height = self.s(94);
+        let mut top = area.top;
+        if let Some(toolbar) = toolbar {
+            if toolbar.left < area.left + margin + width {
+                top = top.max(toolbar.bottom);
+            }
+        }
+        top += margin;
+        (width >= self.s(240) && top + height + margin <= area.bottom)
+            .then(|| rect(area.left + margin, top, width, height))
     }
 
-    pub unsafe fn paint_fps(&self, dc: HDC, panel: RECT, fps: f64) {
+    pub unsafe fn paint_performance(&self, dc: HDC, panel: RECT, lines: &[String; 4]) {
         rounded(dc, panel, self.s(8), TITLE, Some(BORDER));
-        text(
-            dc,
-            panel,
-            self.body,
-            &format!("{fps:.1} FPS"),
-            FG,
-            DT_CENTER,
-        );
+        for (index, line) in lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let left = panel.left + self.s(12);
+            let row = rect(
+                left,
+                panel.top + self.s(6 + 20 * index as i32),
+                panel.right - left - self.s(10),
+                self.s(20),
+            );
+            let (font, color) = if index == 0 {
+                (self.title, ACCENT)
+            } else {
+                (self.body, FG)
+            };
+            text(dc, row, font, line, color, DT_LEFT);
+        }
     }
 
     pub fn microphone_panel(&self, area: RECT) -> RECT {

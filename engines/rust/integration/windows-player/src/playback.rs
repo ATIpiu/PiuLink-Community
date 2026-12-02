@@ -53,6 +53,7 @@ pub trait PlaybackHooks {
     }
 
     fn startup(&mut self, _phase: StartupPhase) {}
+    fn negotiated_video(&mut self, _profile: VideoProfile) {}
 
     fn bitrate_sample(&mut self, _sample: BitrateSample) {}
 
@@ -98,6 +99,7 @@ pub fn play(
     })?;
     hooks.startup(StartupPhase::Negotiating);
     let setup = negotiate(request, stopped)?;
+    hooks.negotiated_video(setup.video_profile);
     let hdr = setup.video_profile.bit_depth() == 10;
     let control_protocol = NegotiatedControl::select(request.version, setup.encryption)?;
     let mut video = MediaSocket::open(setup.video, false)?;

@@ -15,6 +15,8 @@ mod mouse;
 #[cfg(windows)]
 mod pads;
 #[cfg(windows)]
+mod performance;
+#[cfg(windows)]
 #[path = "../../portable/client_stream_bar.rs"]
 mod stream_bar;
 #[cfg(windows)]
