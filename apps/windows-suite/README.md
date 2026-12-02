@@ -1,10 +1,12 @@
 # Windows 整合版
 
-Windows x64 使用同一个整合版 EXE 安装、升级和修复。开始菜单中只有 PiuLink。打开后可以直接连接其他电脑或邀请对方连接本机。画面、声音、键盘鼠标和更新都在设置里。
+整合版支持 Windows 10 1809（内部版本 17763）及以上的 64 位 Windows。使用同一个整合版 EXE 安装、升级和修复。开始菜单中只有 PiuLink。打开后可以直接连接其他电脑或邀请对方连接本机。画面、声音、键盘鼠标和更新都在设置里。
 
 首次安装时，点击安装器中的「选项」可更改安装位置。请选择固定本地磁盘上仅管理员可修改的程序目录。所选目录不符合要求时，可以在安装器里确认改用 Program Files 下的默认位置。Host 和 Client 分别安装在所选目录下的 `PiuLink Host` 和 `PiuLink Client` 子目录中。升级和修复会检查并沿用已安装的位置。
 
 普通安装会同时配置发起连接和接收连接所需的组件。如果安装时检测到独立 Sunshine 已占用本机串流服务，整合版只配置发起连接的组件，接收连接继续由已有 Sunshine 负责。以后移除独立 Sunshine，可卸载并重新安装整合版以补齐本机服务。Host 和 Client MSI 是整合包的内部构建输入。
+
+如果安装报告 PiuLinkRustStream 无法启动，请保留整合安装日志及 Host MSI 日志，并核对 Windows「系统」事件日志中同一时间的 Service Control Manager 记录。整合版可用 `/log` 指定日志位置。`0x80070643` 是安装失败的汇总码，服务的具体失败原因要从上述日志核对。
 
 从 0.2.226 起，整合包使用独立 Rust Host。构建 Host MSI 时，用 `PiuLinkRustEngineDirectory` 指向完整的 Rust 运行时，包含 AMF 和 QSV 编码组件及对应源码。套件构建会校验服务名 `PiuLinkRustStream`，并拒绝混入 Sunshine 的安装载荷。升级后的 Rust Host 首次启动时会检查已有身份和配对资料。
 从 0.2.228 起，Rust Host 的主编码器使用[专用 FFmpeg 构建](../../engines/rust/host/primary-codecs/README.md)。安装器同时携带主编码器构建配方、第三方许可、x264/x265 源码，以及与 AMD/Intel 编码器共用的 FFmpeg 源码归档。

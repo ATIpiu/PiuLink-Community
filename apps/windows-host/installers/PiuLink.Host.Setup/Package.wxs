@@ -6,6 +6,12 @@
            Version="$(var.HostVersion)"
            Codepage="936"
            Scope="perMachine">
+    <Property Id="PIULINK_WINDOWS_BUILD">
+      <RegistrySearch Id="WindowsBuildNumber" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR (VersionNT64 AND PIULINK_WINDOWS_BUILD &gt;= 17763)"
+            Message="PiuLink Host requires 64-bit Windows 10 version 1809 (build 17763) or later." />
     <?if "$(var.LocalMicComputer)" != "" ?>
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of PiuLink Host is already installed." />
     <Property Id="PIULINK_LOCAL_MIC_SERVICE">

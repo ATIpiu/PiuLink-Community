@@ -40,7 +40,7 @@ $requiredFiles = @('PiuLink.Engine.exe', 'PiuLink.Engine.Service.exe', 'dxgi-inf
 $rust = 'piulink-stream-service.exe' -in $files
 if ($RequireVendorCodecs -and !$rust) { throw 'Expected a native Rust Host for vendor codec verification.' }
 if ($PublicPreview) { $requiredFiles += 'piulink-device-access.required' }
-if ($RequireEngineRuntime -or $PublicPreview -or $WithVirtualDisplay) {
+if ($rust -or $RequireEngineRuntime -or $PublicPreview -or $WithVirtualDisplay) {
     $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
     $view.Execute()
     $locations = @{}
@@ -52,6 +52,9 @@ if ($RequireEngineRuntime -or $PublicPreview -or $WithVirtualDisplay) {
     $engineName = if ($rust) { 'piulink-stream-host.exe' } else { 'PiuLink.Engine.exe' }
     $engineDirectory = $locations[$engineName][-1]
     if ($PublicPreview -and $engineDirectory -notin @($locations['piulink-device-access.required'])) { throw 'Missing device access marker in the engine directory' }
+    if ($rust -and (!$engineDirectory -or $engineDirectory -notin @($locations['vcruntime140.dll']))) {
+        throw 'Missing Rust streaming service runtime in the engine directory: VCRUNTIME140.dll'
+    }
     if ($RequireEngineRuntime -and !$rust) {
         foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
             if ($engineDirectory -notin @($locations[$dll])) { throw "Missing engine-local runtime: $dll" }

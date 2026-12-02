@@ -9,6 +9,8 @@
           LicenseUrl="https://github.com/ATIpiu/PiuLink-Community/blob/main/LICENSE.md"
           LaunchTarget="[InstallFolder]\PiuLink Client\PiuLink.Client.exe" />
     </BootstrapperApplication>
+    <bal:Condition Condition="WixBundleInstalled OR (VersionNT64 AND WindowsBuildNumber &gt;= 17763)"
+                   Message="PiuLink requires 64-bit Windows 10 version 1809 (build 17763) or later." />
     <Variable Name="PiuLinkInstallHost" Type="numeric" Value="0" />
     <Variable Name="InstallFolder" Type="formatted" Value="[ProgramFiles64Folder]ATIPiu Labs" bal:Overridable="yes" />
     <Chain>
