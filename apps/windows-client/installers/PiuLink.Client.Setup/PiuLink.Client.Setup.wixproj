@@ -9,7 +9,7 @@
     <ClientVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(ClientProject)')), '(?&lt;=&lt;Version&gt;)[^&lt;]+(?=&lt;/Version&gt;)').Value)</ClientVersion>
     <OutputName>PiuLink-Client-$(ClientVersion)-win-x64</OutputName>
     <BindTrackingFilePrefix>$(OutputName)</BindTrackingFilePrefix>
-    <PublishDirectory>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\windows-client-msi\payload</PublishDirectory>
+    <PublishDirectory>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\..\artifacts\windows-client-msi\payload'))</PublishDirectory>
     <DefineConstants>PublishDir=$(PublishDirectory);ClientVersion=$(ClientVersion);LicenseRtf=$(MSBuildThisFileDirectory)..\..\..\windows-suite\PiuLink-License.zh-CN.rtf</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
