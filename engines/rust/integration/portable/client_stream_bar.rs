@@ -29,6 +29,8 @@ const DISPLAY_MODE: i32 = 6;
 const BITRATE: i32 = 7;
 const DISCONNECT: i32 = 8;
 const TOGGLE_MICROPHONE: i32 = 9;
+pub(crate) const TOGGLE_COMPACT: i32 = 10;
+const COMPACT_MENU_ITEM: usize = 43;
 
 const DISPLAY_PENDING: i32 = 1;
 const DISPLAY_APPLIED: i32 = 2;
@@ -242,6 +244,7 @@ fn menu_action(id: usize) -> MenuAction {
         31..=40 => (BITRATE, BITRATES[id - 31]),
         41 => (BITRATE, -1),
         42 => (DISPLAY_MODE, REFRESH_DISPLAY_MENU),
+        COMPACT_MENU_ITEM => (TOGGLE_COMPACT, 0),
         id if (FIRST_DISPLAY_TOKEN as usize..=i32::MAX as usize).contains(&id) => {
             (DISPLAY_MODE, id as i32)
         }
@@ -321,7 +324,7 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
     tick: Option<MenuTick>,
     context: *mut c_void,
 ) -> MenuAction {
-    show_menu(window, state, tick, context, None, None)
+    show_menu(window, state, tick, context, None, None, None)
 }
 
 pub(crate) struct MicrophoneMenu<'a> {
@@ -335,8 +338,17 @@ pub(crate) unsafe fn native_menu(
     state: &MenuState,
     anchor: (i32, i32),
     microphone: Option<MicrophoneMenu<'_>>,
+    compact: Option<bool>,
 ) -> MenuAction {
-    show_menu(window, state, None, null_mut(), Some(anchor), microphone)
+    show_menu(
+        window,
+        state,
+        None,
+        null_mut(),
+        Some(anchor),
+        microphone,
+        compact,
+    )
 }
 
 unsafe fn show_menu(
@@ -346,6 +358,7 @@ unsafe fn show_menu(
     context: *mut c_void,
     anchor: Option<(i32, i32)>,
     microphone: Option<MicrophoneMenu<'_>>,
+    compact: Option<bool>,
 ) -> MenuAction {
     let (Some(state), Some(menu)) = (state.as_ref(), Menu::new()) else {
         return MenuAction::default();
@@ -476,6 +489,23 @@ unsafe fn show_menu(
         MINIMIZE as usize,
         local("Minimize stream window", "最小化串流窗口"),
     );
+    if let Some(compact) = compact {
+        menu.append(
+            checked(compact),
+            COMPACT_MENU_ITEM,
+            if compact {
+                local(
+                    "Exit picture-in-picture\tCtrl+Alt+Shift+P",
+                    "退出小窗\tCtrl+Alt+Shift+P",
+                )
+            } else {
+                local(
+                    "Enter picture-in-picture\tCtrl+Alt+Shift+P",
+                    "进入小窗\tCtrl+Alt+Shift+P",
+                )
+            },
+        );
+    }
     menu.append(
         checked(state.muted),
         TOGGLE_MUTE as usize,
@@ -739,6 +769,13 @@ mod tests {
             }
         );
         assert_eq!(menu_action(99), MenuAction::default());
+        assert_eq!(
+            menu_action(COMPACT_MENU_ITEM),
+            MenuAction {
+                kind: TOGGLE_COMPACT,
+                value: 0
+            }
+        );
         assert_eq!(
             menu_action(42),
             MenuAction {

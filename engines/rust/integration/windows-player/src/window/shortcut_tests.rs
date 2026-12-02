@@ -143,6 +143,66 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
         assert!(sent.iter().any(|event| matches!(event, Input::Key { code: b'V', released: found, .. } if *found == released)));
     }
 
+    let mut limits = MINMAXINFO::default();
+    event(
+        window.0,
+        WM_GETMINMAXINFO,
+        0,
+        (&mut limits as *mut MINMAXINFO) as isize,
+    );
+    assert_ne!(
+        unsafe {
+            SetWindowPos(
+                window.0,
+                null_mut(),
+                0,
+                0,
+                limits.ptMinTrackSize.x + 50,
+                limits.ptMinTrackSize.y + 50,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        },
+        0
+    );
+    let original_rect = window_rect(window.0);
+    let previous_clip = clip();
+    state.pointer_region_override.set(Some(true));
+    chord(window.0, b'P');
+    assert!(state.compact.get().is_some());
+    assert!(!state.pointer_lock_requested());
+    assert_ne!(
+        unsafe { GetWindowLongPtrW(window.0, GWL_EXSTYLE) } & WS_EX_TOPMOST as isize,
+        0
+    );
+    assert_ne!(window_rect(window.0), original_rect);
+    assert_eq!(unsafe { IsWindowVisible(window.0) }, 0);
+    assert_ne!(unsafe { GetForegroundWindow() }, window.0);
+    assert_eq!(clip(), previous_clip);
+    event(
+        window.0,
+        WM_GETMINMAXINFO,
+        0,
+        (&mut limits as *mut MINMAXINFO) as isize,
+    );
+    assert_eq!(limits.ptMinTrackSize.y, unsafe {
+        CompactWindow::min_height(window.0)
+    });
+
+    chord(window.0, b'P');
+    assert!(state.compact.get().is_none());
+    assert!(state.pointer_lock_requested());
+    assert_eq!(
+        unsafe { GetWindowLongPtrW(window.0, GWL_EXSTYLE) } & WS_EX_TOPMOST as isize,
+        0
+    );
+    assert_eq!(window_rect(window.0), original_rect);
+    assert_eq!(unsafe { IsWindowVisible(window.0) }, 0);
+    assert_eq!(clip(), previous_clip);
+    assert!(received
+        .try_iter()
+        .all(|event| !matches!(event, Input::Key { code: b'P', .. })));
+    state.pointer_region_override.set(None);
+
     chord(window.0, b'D');
     assert_ne!(unsafe { IsIconic(window.0) }, 0);
     assert_ne!(unsafe { GetForegroundWindow() }, window.0);
@@ -220,5 +280,11 @@ fn chord(window: HWND, key: u8) {
 fn clip() -> (i32, i32, i32, i32) {
     let mut rect = RECT::default();
     assert_ne!(unsafe { GetClipCursor(&mut rect) }, 0);
+    (rect.left, rect.top, rect.right, rect.bottom)
+}
+
+fn window_rect(window: HWND) -> (i32, i32, i32, i32) {
+    let mut rect = RECT::default();
+    assert_ne!(unsafe { GetWindowRect(window, &mut rect) }, 0);
     (rect.left, rect.top, rect.right, rect.bottom)
 }

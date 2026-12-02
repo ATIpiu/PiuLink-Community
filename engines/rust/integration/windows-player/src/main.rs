@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod chrome;
 #[cfg(windows)]
+mod compact;
+#[cfg(windows)]
 mod frame_pacing;
 #[cfg(windows)]
 mod ipc;

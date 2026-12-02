@@ -1,5 +1,6 @@
 use crate::{
     chrome::{self, Button, Chrome},
+    compact::CompactWindow,
     frame_pacing::FramePacer,
     ipc::{Bridge, MicrophoneState, MicrophoneStatus},
     mappings::{self, KeyMap},
@@ -282,6 +283,7 @@ struct State {
     pointer_video_size: Cell<Option<(u32, u32)>>,
     absolute: Cell<bool>,
     windowed: Cell<Option<WINDOWPLACEMENT>>,
+    compact: Cell<Option<CompactWindow>>,
     controls: Arc<Controls>,
     chrome: RefCell<Option<Chrome>>,
     show_toolbar: Cell<bool>,
@@ -639,6 +641,7 @@ fn new_state(
         pointer_video_size: Cell::new(None),
         absolute: Cell::new(config.desktop_mouse_mode),
         windowed: Cell::new(None),
+        compact: Cell::new(None),
         controls,
         chrome: RefCell::new(None),
         show_toolbar: Cell::new(false),
@@ -901,7 +904,14 @@ unsafe extern "system" fn wndproc(
         WM_GETMINMAXINFO => {
             if let Some(info) = (lparam as *mut MINMAXINFO).as_mut() {
                 chrome::work_area(window, info);
+                if state.compact.get().is_some() {
+                    info.ptMinTrackSize.y = CompactWindow::min_height(window);
+                }
             }
+        }
+        WM_SYSCOMMAND if wparam & 0xfff0 == SC_MAXIMIZE as usize => {
+            state.restore_compact(window);
+            return DefWindowProcW(window, message, wparam, lparam);
         }
         WM_DPICHANGED => {
             state.chrome.replace(Some(Chrome::new(window)));
@@ -1080,7 +1090,9 @@ unsafe extern "system" fn wndproc(
             return DefWindowProcW(window, message, wparam, lparam);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | SYSTEM_KEY => {
-            if message == SYSTEM_KEY && !state.controls.focused.load(Ordering::Relaxed) {
+            if message == SYSTEM_KEY
+                && (!state.controls.focused.load(Ordering::Relaxed) || state.compact.get().is_some())
+            {
                 return 0;
             }
             let code = wparam as u8;
@@ -1210,12 +1222,14 @@ unsafe extern "system" fn wndproc(
                 }
                 SetFocus(window);
                 if button == 1 && !state.absolute.get() && !state.relative_mouse.active() {
-                    if let Some(video) = state.video_bounds(window) {
-                        if state.relative_mouse.capture(window, video) {
-                            SetCursor(null_mut());
-                        } else {
-                            state.mouse.set(Some(point));
-                        }
+                    if state.compact.get().is_none()
+                        && state
+                            .video_bounds(window)
+                            .is_some_and(|video| state.relative_mouse.capture(window, video))
+                    {
+                        SetCursor(null_mut());
+                    } else {
+                        state.mouse.set(Some(point));
                     }
                 }
                 state.buttons.borrow_mut().insert(button);
@@ -1334,7 +1348,8 @@ impl State {
                 ShowWindow(window, SW_MINIMIZE);
             }
             Button::Maximize => {
-                let command = if IsZoomed(window) != 0 {
+                let restored_compact = self.restore_compact(window).is_some();
+                let command = if !restored_compact && IsZoomed(window) != 0 {
                     SW_RESTORE
                 } else {
                     SW_MAXIMIZE
@@ -1397,7 +1412,8 @@ impl State {
             .map_or((area.right / 2, 40), |chrome| {
                 chrome.menu_anchor(area, self.windowed.get().is_some())
             });
-        let action = stream_bar::native_menu(window, &state, anchor, microphone);
+        let compact = Some(self.compact.get().is_some());
+        let action = stream_bar::native_menu(window, &state, anchor, microphone, compact);
         self.pointer_lock_suspended.set(false);
         self.update_system_keys(window);
         match action.kind {
@@ -1438,6 +1454,7 @@ impl State {
                 });
                 self.change_microphone(enable);
             }
+            stream_bar::TOGGLE_COMPACT => self.toggle_compact(window),
             _ => {}
         }
         self.update_pointer_lock(window);
@@ -1480,7 +1497,7 @@ impl State {
         if !self.playing.get() || modifiers & 7 != 7 || self.keys.borrow().contains(&code) {
             return false;
         }
-        if !matches!(code, b'M' | b'X' | b'S' | b'C' | b'D' | b'Q' | b'L' | b'V') {
+        if !matches!(code, b'M' | b'X' | b'S' | b'C' | b'D' | b'Q' | b'L' | b'V' | b'P') {
             return false;
         }
         self.shortcut_keys.borrow_mut().insert(code);
@@ -1488,11 +1505,12 @@ impl State {
             match code {
                 b'M' => self.toggle_mouse_mode(window),
                 b'X' => self.toggle_fullscreen(window),
+                b'P' => self.toggle_compact(window),
                 b'S' => {
                     self.controls.stats.fetch_xor(true, Ordering::Relaxed);
                 }
                 b'C' if self.absolute.get() => self.toggle_cursor(),
-                b'L' => {
+                b'L' if self.compact.get().is_none() => {
                     self.pointer_region_override
                         .set(Some(!self.pointer_lock_requested()));
                     self.update_pointer_lock(window);
@@ -1530,7 +1548,7 @@ impl State {
                 value: 1,
             });
         }
-        if self.controls.focused.load(Ordering::Relaxed) {
+        if self.compact.get().is_none() && self.controls.focused.load(Ordering::Relaxed) {
             if let Some(video) = self.video_bounds(window) {
                 self.relative_mouse.capture(window, video);
             }
@@ -1555,6 +1573,7 @@ impl State {
 
     unsafe fn update_system_keys(&self, window: HWND) {
         let target = if self.playing.get()
+            && self.compact.get().is_none()
             && !self.stop.load(Ordering::Relaxed)
             && self.controls.focused.load(Ordering::Relaxed)
             && IsIconic(window) == 0
@@ -1580,9 +1599,11 @@ impl State {
     }
 
     fn pointer_lock_requested(&self) -> bool {
-        self.pointer_region_override
-            .get()
-            .unwrap_or(self.fullscreen_pointer_lock && self.windowed.get().is_some())
+        self.compact.get().is_none()
+            && self
+                .pointer_region_override
+                .get()
+                .unwrap_or(self.fullscreen_pointer_lock && self.windowed.get().is_some())
     }
 
     unsafe fn update_pointer_lock(&self, window: HWND) {
@@ -1656,7 +1677,61 @@ impl State {
             .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32))
     }
 
+    unsafe fn toggle_compact(&self, window: HWND) {
+        if let Some(was_fullscreen) = self.restore_compact(window) {
+            if was_fullscreen {
+                self.toggle_fullscreen(window);
+            }
+            return;
+        }
+        let Some(size) = self
+            .picture
+            .lock()
+            .ok()
+            .and_then(|frame| frame.as_ref().map(|frame| (frame.width, frame.height)))
+        else {
+            return;
+        };
+        let Some(bounds) = CompactWindow::bounds(window, size) else {
+            return;
+        };
+        let was_fullscreen = self.windowed.get().is_some();
+        let pointer_was_suspended = self.pointer_lock_suspended.replace(true);
+        if was_fullscreen {
+            self.toggle_fullscreen(window);
+        }
+        let Some(previous) = CompactWindow::save(window, was_fullscreen) else {
+            self.pointer_lock_suspended.set(pointer_was_suspended);
+            if was_fullscreen {
+                self.toggle_fullscreen(window);
+            }
+            return;
+        };
+        self.release();
+        self.compact.set(Some(previous));
+        self.update_system_keys(window);
+        let shown = CompactWindow::show(window, bounds);
+        self.pointer_lock_suspended.set(pointer_was_suspended);
+        if !shown {
+            self.restore_compact(window);
+            if was_fullscreen {
+                self.toggle_fullscreen(window);
+            }
+        }
+        InvalidateRect(window, null(), 0);
+    }
+
+    unsafe fn restore_compact(&self, window: HWND) -> Option<bool> {
+        let previous = self.compact.take()?;
+        self.release();
+        previous.restore(window);
+        self.update_system_keys(window);
+        self.update_pointer_lock(window);
+        Some(previous.was_fullscreen)
+    }
+
     unsafe fn toggle_fullscreen(&self, window: HWND) {
+        self.restore_compact(window);
         self.release();
         self.show_toolbar.set(false);
         if let Some(placement) = self.windowed.take() {
