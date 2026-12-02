@@ -59,8 +59,8 @@ public class DiagnosticReportTest {
     @Test public void playbackReportKeepsOnlyBoundedStateValues() throws Exception {
         File file = logs.newFile("piulink-android-20261126-00.jsonl");
         String[] events = {"video_format", "video_transfer", "decoder_recovery",
-                "cursor_mode", "hdr_mode", "surface_state", "decoder_recovery", "cursor_mode"};
-        Object[] values = {0x100, -1, 2, 0, 1, 0, 12, "1"};
+                "cursor_mode", "hdr_mode", "surface_state", "decoder_recovery", "cursor_mode", "video_transfer"};
+        Object[] values = {0x100, 0, 2, 0, 1, 0, 12, "1", -1};
         List<String> lines = new ArrayList<>();
         for (int i = 0; i < events.length; i++) {
             lines.add(new JSONObject(line("stream.android." + events[i], i))
@@ -74,6 +74,8 @@ public class DiagnosticReportTest {
         for (int i = 0; i < 6; i++) assertEquals(values[i], rows.getJSONObject(i).get("value"));
         assertFalse(rows.getJSONObject(6).has("value"));
         assertFalse(rows.getJSONObject(7).has("value"));
+        assertEquals("stream.android.video_transfer", rows.getJSONObject(8).getString("code"));
+        assertFalse(rows.getJSONObject(8).has("value"));
         assertFalse(rows.toString().contains("private"));
     }
 

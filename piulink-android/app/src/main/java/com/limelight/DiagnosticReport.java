@@ -61,7 +61,7 @@ public final class DiagnosticReport {
         int value = fields.optInt("state");
         boolean valid = switch (code) {
             case "stream.android.video_format" -> value > 0 && value <= 0xffff;
-            case "stream.android.video_transfer" -> value >= -1 && value <= 7;
+            case "stream.android.video_transfer" -> value >= 0 && value <= 7;
             case "stream.android.decoder_recovery" -> value >= 1 && value <= 4;
             case "stream.android.cursor_mode" -> value >= 0 && value <= 2;
             case "stream.android.hdr_mode", "stream.android.surface_state" -> value == 0 || value == 1;
