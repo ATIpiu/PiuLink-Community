@@ -595,5 +595,11 @@
     <string name="remote_pinch_summary">Send mouse wheel input at the remote pointer.</string>
     <string name="remote_pinch_help">Place the pointer over a chart, then spread or pinch two fingers. Apps that zoom with the wheel will zoom. Turn this off to magnify the picture on this device.</string>
     <string name="update_installed_version">Installed version %1$s</string>
+    <string name="pair_host_rejected">The PC rejected pairing (code %1$d). Open PiuLink Host and check whether this device is allowed, then try again.</string>
+    <string name="stream_launch_rejected">The PC rejected this session. Check device authorization on the PC.</string>
+    <string name="stream_launch_disconnected">The network connection was interrupted while opening the desktop. Reconnect and try again.</string>
+    <string name="stream_launch_timeout">The PC did not respond to the launch request in time.</string>
+    <string name="stream_launch_tls">The secure connection to the PC could not be verified. Check pairing and the identity of the PC.</string>
+    <string name="stream_launch_unconfirmed">The PC did not confirm that the desktop started. Check the running session on the PC before retrying.</string>
 </resources>
 

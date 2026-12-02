@@ -703,15 +703,19 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         doPair(computer, true);
     }
 
+    private void openDeviceAccessPairing(ComputerDetails computer) {
+        startActivityForResult(new Intent(this, AddComputerManually.class)
+                .putExtra(AddComputerManually.EXTRA_AUTO_ADD_HOST, computer.activeAddress.toString())
+                .putExtra(AddComputerManually.EXTRA_EXPECTED_HOST, computer.uuid), REQUEST_DESKTOP_ROUTE);
+    }
+
     private void doPair(final ComputerDetails computer, boolean announcePairing) {
         if (computer.deviceAccessRequired) {
             if (computer.state != ComputerDetails.State.ONLINE || computer.activeAddress == null) {
                 showConnectionAssistant(computer);
                 return;
             }
-            startActivityForResult(new Intent(this, AddComputerManually.class)
-                    .putExtra(AddComputerManually.EXTRA_AUTO_ADD_HOST, computer.activeAddress.toString())
-                    .putExtra(AddComputerManually.EXTRA_EXPECTED_HOST, computer.uuid), REQUEST_DESKTOP_ROUTE);
+            openDeviceAccessPairing(computer);
             return;
         }
         if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null) {
@@ -737,6 +741,9 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 NvHTTP httpConn = null;
                 String message;
                 boolean success = false;
+                boolean requiresDeviceAccess = false;
+                String failureReason = "unknown";
+                int failureCode = 0;
                 try {
                     // Stop updates and wait while pairing
                     pairingBinder.waitForPollingStopped();
@@ -790,47 +797,59 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     }
                     else {
                         final String serverInfo = httpConn.getServerInfo(true);
-                        final String pinStr = PairingManager.generatePinString();
-                        showPairingPinDialogAndWait(pinStr, httpConn);
+                        requiresDeviceAccess = NvHTTP.requiresDeviceAccess(serverInfo);
+                        if (requiresDeviceAccess) {
+                            message = null;
+                        } else {
+                            final String pinStr = PairingManager.generatePinString();
+                            showPairingPinDialogAndWait(pinStr, httpConn);
 
-                        if (pairingCancelled) throw new java.io.InterruptedIOException("Pairing cancelled");
-                        PairingManager pairingManager = httpConn.getPairingManager();
+                            if (pairingCancelled) throw new java.io.InterruptedIOException("Pairing cancelled");
+                            PairingManager pairingManager = httpConn.getPairingManager();
 
-                        PairState pairState = pairingManager.pair(serverInfo, pinStr);
-                        if (pairState == PairState.PIN_WRONG) {
-                            message = getResources().getString(R.string.pair_incorrect_pin);
-                        }
-                        else if (pairState == PairState.FAILED) {
-                            if (computer.runningGameId != 0) {
-                                message = getResources().getString(R.string.pair_pc_ingame);
+                            PairState pairState = pairingManager.pair(serverInfo, pinStr);
+                            if (pairState == PairState.PIN_WRONG) {
+                                message = getResources().getString(R.string.pair_incorrect_pin);
+                            }
+                            else if (pairState == PairState.FAILED) {
+                                if (computer.runningGameId != 0) {
+                                    message = getResources().getString(R.string.pair_pc_ingame);
+                                }
+                                else {
+                                    message = getResources().getString(R.string.pair_fail);
+                                }
+                            }
+                            else if (pairState == PairState.ALREADY_IN_PROGRESS) {
+                                message = getResources().getString(R.string.pair_already_in_progress);
+                            }
+                            else if (pairState == PairState.PAIRED) {
+                                // Just navigate to the app view without displaying a toast
+                                message = null;
+                                success = true;
+
+                                // Pin this certificate for later HTTPS use
+                                persistPairingCertificate(computer, pairingManager);
                             }
                             else {
-                                message = getResources().getString(R.string.pair_fail);
+                                // Should be no other values
+                                message = null;
                             }
-                        }
-                        else if (pairState == PairState.ALREADY_IN_PROGRESS) {
-                            message = getResources().getString(R.string.pair_already_in_progress);
-                        }
-                        else if (pairState == PairState.PAIRED) {
-                            // Just navigate to the app view without displaying a toast
-                            message = null;
-                            success = true;
-
-                            // Pin this certificate for later HTTPS use
-                            persistPairingCertificate(computer, pairingManager);
-                        }
-                        else {
-                            // Should be no other values
-                            message = null;
                         }
                     }
                 } catch (UnknownHostException e) {
+                    failureReason = "dns";
                     message = getResources().getString(R.string.error_unknown_host);
                 } catch (FileNotFoundException e) {
+                    failureReason = "offline";
                     message = getResources().getString(R.string.error_404);
                 } catch (com.limelight.nvstream.http.HostHttpResponseException e) {
-                    message = e.getErrorCode() == 429 ? getString(R.string.pair_busy_retry) : e.getLocalizedMessage();
+                    failureCode = e.getErrorCode();
+                    failureReason = DiagnosticReport.connectionReason(e);
+                    if (failureCode == 429) message = getString(R.string.pair_busy_retry);
+                    else if (failureCode == 401 || failureCode == 403) message = getString(R.string.pair_host_rejected, failureCode);
+                    else message = e.getLocalizedMessage();
                 } catch (XmlPullParserException | IOException e) {
+                    failureReason = DiagnosticReport.connectionReason(e);
                     message = e.getLocalizedMessage();
                 } catch (RuntimeException invalidReply) {
                     LimeLog.warning("Pairing stopped: " + invalidReply.getClass().getSimpleName());
@@ -852,8 +871,10 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 }
 
                 final String toastMessage = message;
-                if (!success && !pairingCancelled) DiagnosticReport.connection(PcView.this, "pair", "unknown", 0);
+                if (!success && !requiresDeviceAccess && !pairingCancelled)
+                    DiagnosticReport.connection(PcView.this, "pair", failureReason, failureCode);
                 final boolean toastSuccess = success;
+                final boolean openAuthorization = requiresDeviceAccess;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -866,7 +887,9 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                             Toast.makeText(PcView.this, toastMessage, Toast.LENGTH_LONG).show();
                         }
 
-                        if (toastSuccess) {
+                        if (openAuthorization) {
+                            openDeviceAccessPairing(computer);
+                        } else if (toastSuccess) {
                             // Open the app list after a successful pairing attempt
                             doAppList(computer, true, false);
                         }

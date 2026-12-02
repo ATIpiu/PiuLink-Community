@@ -51,6 +51,9 @@ public class DiagnosticReportTest {
         assertEquals("dns", DiagnosticReport.connectionReason(new java.net.UnknownHostException("private name")));
         assertEquals("tls", DiagnosticReport.connectionReason(new javax.net.ssl.SSLHandshakeException("private details")));
         assertEquals("unknown", DiagnosticReport.connectionReason(new java.io.IOException("unreachable")));
+        assertEquals("unreachable", DiagnosticReport.connectionReason(new java.net.SocketException("Connection reset")));
+        assertEquals("rejected", DiagnosticReport.connectionReason(
+                new com.limelight.nvstream.http.HostHttpResponseException(403, null)));
     }
 
     @Test public void pollingBurstAfterRestartPreservesLastStallAndStart() throws Exception {

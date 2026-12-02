@@ -5162,13 +5162,34 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     @Override
+    public void launchFailed(String appName, Exception failure) {
+        int code = failure instanceof com.limelight.nvstream.http.HostHttpResponseException
+                ? ((com.limelight.nvstream.http.HostHttpResponseException) failure).getErrorCode() : 0;
+        String reason = DiagnosticReport.connectionReason(failure);
+        DiagnosticReport.connection(this, "stream", reason, code);
+        int detail = switch (reason) {
+            case "rejected" -> R.string.stream_launch_rejected;
+            case "unreachable" -> R.string.stream_launch_disconnected;
+            case "timeout" -> R.string.stream_launch_timeout;
+            case "dns" -> R.string.error_unknown_host;
+            case "tls" -> R.string.stream_launch_tls;
+            default -> R.string.stream_launch_unconfirmed;
+        };
+        showStageFailure(appName, 0, code, getString(detail));
+    }
+
+    @Override
     public void stageFailed(final String stage, final int portFlags, final int errorCode) {
         DiagnosticReport.connection(this, DiagnosticReport.streamStage(stage), "protocol", errorCode);
+        showStageFailure(stage, portFlags, errorCode, null);
+    }
+
+    private void showStageFailure(String stage, int portFlags, int errorCode, String detail) {
         // Perform a connection test if the failure could be due to a blocked port
         // This does network I/O, so don't do it on the main thread.
         final boolean privatePeerPath = NetHelper.isActiveNetworkVpn(this) ||
                 NetHelper.isPrivateHostAddress(getIntent().getStringExtra(EXTRA_HOST));
-        final int portTestResult = privatePeerPath
+        final int portTestResult = privatePeerPath || portFlags == 0
                 ? MoonBridge.ML_TEST_RESULT_INCONCLUSIVE
                 : MoonBridge.testClientConnectivity(ServerHelper.CONNECTION_TEST_SERVER, 443, portFlags);
 
@@ -5195,7 +5216,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         Toast.makeText(Game.this, getResources().getText(R.string.video_decoder_init_failed), Toast.LENGTH_LONG).show();
                     }
 
-                    String dialogText = getResources().getString(R.string.conn_error_msg) + " " + stage +" (error "+errorCode+")";
+                    String dialogText = getString(R.string.conn_error_msg) + " " + stage;
+                    if (errorCode != 0) dialogText += " (" + getString(R.string.error_code_prefix) + " " + errorCode + ")";
+                    if (detail != null) dialogText += "\n\n" + detail;
 
                     if (portFlags != 0) {
                         dialogText += "\n\n" + getResources().getString(R.string.check_ports_msg) + "\n" +

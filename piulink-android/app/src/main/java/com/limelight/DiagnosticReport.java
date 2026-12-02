@@ -126,13 +126,20 @@ public final class DiagnosticReport {
 
     public static String connectionReason(Throwable failure) {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof com.limelight.nvstream.http.HostHttpResponseException) {
+                int code = ((com.limelight.nvstream.http.HostHttpResponseException) cause).getErrorCode();
+                if (code == 401 || code == 403) return "rejected";
+                if (code == 404) return "offline";
+                return "protocol";
+            }
             if (cause instanceof java.net.SocketTimeoutException) return "timeout";
             if (cause instanceof java.net.UnknownHostException) return "dns";
             if (cause instanceof javax.net.ssl.SSLException) return "tls";
-            if (cause instanceof java.net.ConnectException) return "unreachable";
-            if (cause instanceof java.net.NoRouteToHostException) return "unreachable";
+            if (cause instanceof java.net.SocketException || cause instanceof java.io.EOFException)
+                return "unreachable";
             if (cause instanceof java.io.FileNotFoundException) return "offline";
-            if (cause instanceof java.net.ProtocolException || cause instanceof org.json.JSONException) return "protocol";
+            if (cause instanceof java.net.ProtocolException || cause instanceof org.json.JSONException ||
+                    cause instanceof org.xmlpull.v1.XmlPullParserException) return "protocol";
         }
         return "unknown";
     }

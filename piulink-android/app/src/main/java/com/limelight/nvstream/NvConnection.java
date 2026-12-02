@@ -536,7 +536,7 @@ public class NvConnection {
                 try { connectionAllowed.acquire(); }
                 catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
-                    context.connListener.stageFailed(appName, 0, 0);
+                    if (!stopRequested) context.connListener.launchFailed(appName, error);
                     return;
                 }
                 synchronized (sessionControl) {
@@ -549,21 +549,14 @@ public class NvConnection {
                     boolean appStarted;
                     synchronized (sessionControl) { appStarted = startApp(); }
                     if (!appStarted) {
-                        context.connListener.stageFailed(appName, 0, 0);
+                        context.connListener.launchFailed(appName, null);
                         return;
                     }
                     ownsHostSession = true;
                     if (stopRequested) return;
                     context.connListener.stageComplete(appName);
-                } catch (HostHttpResponseException e) {
-                    e.printStackTrace();
-                    context.connListener.displayMessage(e.getMessage());
-                    context.connListener.stageFailed(appName, 0, e.getErrorCode());
-                    return;
                 } catch (XmlPullParserException | IOException e) {
-                    e.printStackTrace();
-                    context.connListener.displayMessage(e.getMessage());
-                    context.connListener.stageFailed(appName, MoonBridge.ML_PORT_FLAG_TCP_47984 | MoonBridge.ML_PORT_FLAG_TCP_47989, 0);
+                    if (!stopRequested) context.connListener.launchFailed(appName, e);
                     return;
                 }
 

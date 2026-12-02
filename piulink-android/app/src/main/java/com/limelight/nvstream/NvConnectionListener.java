@@ -4,6 +4,7 @@ public interface NvConnectionListener {
     void stageStarting(String stage);
     void stageComplete(String stage);
     void stageFailed(String stage, int portFlags, int errorCode);
+    void launchFailed(String appName, Exception failure);
     
     void connectionStarted();
     void connectionTerminated(int errorCode);

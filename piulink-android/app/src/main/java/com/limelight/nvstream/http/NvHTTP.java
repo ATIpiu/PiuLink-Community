@@ -322,6 +322,10 @@ public class NvHTTP {
         return "1".equals(getXmlString(serverInfo, "piulink_control", false));
     }
 
+    public static boolean requiresDeviceAccess(String serverInfo) throws IOException, XmlPullParserException {
+        return "1".equals(getXmlString(serverInfo, "PiuLinkDeviceAccess", false));
+    }
+
     static String getXmlString(String str, String tagname, boolean throwIfMissing) throws XmlPullParserException, IOException {
         return getXmlString(new StringReader(str), tagname, throwIfMissing);
     }
@@ -440,7 +444,7 @@ public class NvHTTP {
         details.runningGameId = getCurrentGame(serverInfo);
 
         // The MJOLNIR codename was used by GFE but never by any third-party server
-        details.deviceAccessRequired = "1".equals(getXmlString(serverInfo, "PiuLinkDeviceAccess", false));
+        details.deviceAccessRequired = requiresDeviceAccess(serverInfo);
         details.nvidiaServer = getXmlString(serverInfo, "state", true).contains("MJOLNIR");
 
         // We could reach it so it's online

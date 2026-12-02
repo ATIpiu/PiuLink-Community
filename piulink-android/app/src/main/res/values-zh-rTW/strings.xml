@@ -282,4 +282,10 @@
     <string name="remote_pinch_title">雙指控制電腦滾輪</string>
     <string name="remote_pinch_summary">在遠端滑鼠所在位置捲動。</string>
     <string name="remote_pinch_help">將滑鼠移到圖表上，再用兩指張開或捏合。支援滾輪縮放的圖表會放大或縮小。關閉後，雙指只縮放這台裝置上的畫面。</string>
+    <string name="pair_host_rejected">主機拒絕配對（錯誤碼 %1$d）。請在電腦上開啟 PiuLink 被控端，檢查裝置授權後再試。</string>
+    <string name="stream_launch_rejected">主機拒絕本次串流。請在電腦上檢查裝置授權。</string>
+    <string name="stream_launch_disconnected">開啟桌面時網路連線中斷。請重新連線後再試。</string>
+    <string name="stream_launch_timeout">主機未及時回應啟動請求。</string>
+    <string name="stream_launch_tls">無法驗證與主機的安全連線。請檢查配對與主機身分。</string>
+    <string name="stream_launch_unconfirmed">主機未確認桌面已啟動。請先查看電腦上的串流狀態再試。</string>
 </resources>
