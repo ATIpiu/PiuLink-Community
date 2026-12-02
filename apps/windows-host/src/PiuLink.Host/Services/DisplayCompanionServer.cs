@@ -301,14 +301,17 @@ public sealed class DisplayCompanionServer : IDisposable
                     if (!root.TryGetProperty("transport", out var transport) || transport.GetString() != "tls-v2") {
                         await WriteResponseAsync(stream, 409, new { error = "transfer_update_required" }, cancellationToken); return;
                     }
+                    int? receiverPort = root.TryGetProperty("receiverPort", out var advertisedPort)
+                        ? advertisedPort.GetInt32() : null;
+                    if (!FileTransferPairRequest.ValidReceiverPort(receiverPort)) throw new JsonException();
                     var request = new FileTransferPairRequest(root.GetProperty("deviceId").GetString() ?? "", root.GetProperty("deviceName").GetString() ?? "Android device", root.TryGetProperty("token", out var token) ? token.GetString() : null, transferRemote.Address.ToString(),
-                        root.TryGetProperty("refreshOnly", out var refresh) && refresh.GetBoolean(), certificateFingerprint);
+                        root.TryGetProperty("refreshOnly", out var refresh) && refresh.GetBoolean(), certificateFingerprint, receiverPort);
                     if (request.DeviceName.Length is < 1 or > 80 || request.DeviceName.Any(char.IsControl)) throw new JsonException();
                     var response = await _pairFileTransfer(request, cancellationToken);
                     if (response is null) await WriteResponseAsync(stream, 403, new { error = "pairing_denied" }, cancellationToken);
                     else await WriteResponseAsync(stream, 200, response, cancellationToken);
                 }
-                catch (Exception exception) when (exception is JsonException or KeyNotFoundException or ArgumentException or InvalidOperationException)
+                catch (Exception exception) when (exception is JsonException or KeyNotFoundException or ArgumentException or InvalidOperationException or FormatException)
                 { await WriteResponseAsync(stream, 400, new { error = "invalid_request" }, cancellationToken); }
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 { await WriteResponseAsync(stream, 503, new { error = "pairing_failed" }, cancellationToken); }
@@ -647,6 +650,20 @@ public sealed class DisplayCompanionServer : IDisposable
 
             var modesByTarget = state.Displays.Where(display => display.IsVirtual).ToDictionary(display => display.DeviceId,
                 ReadModes);
+            Dictionary<string, string>? sessionOutputKeys = null;
+            if (SessionDisplays != null)
+            {
+                try
+                {
+                    sessionOutputKeys = DisplayTopologyService.ActiveSessionOutputKeys(state.Displays
+                        .Where(display => display.Bounds != null)
+                        .Select(display => (display.DeviceId, display.DisplayName)));
+                }
+                catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
+                {
+                    // An unavailable topology must not make the older inventory endpoint unusable.
+                }
+            }
             var displays = state.Displays.Select((display, index) =>
             {
                 var scale = _selectWithScale is null
@@ -659,6 +676,7 @@ public sealed class DisplayCompanionServer : IDisposable
                     name = !string.IsNullOrWhiteSpace(display.FriendlyName) ? display.FriendlyName :
                         !string.IsNullOrWhiteSpace(display.DisplayName) ? display.DisplayName : $"Display {index + 1}",
                     windowsName = display.DisplayName,
+                    sessionOutputKey = sessionOutputKeys?.GetValueOrDefault(display.DeviceId),
                     display.Bounds,
                     display.IsPrimary,
                     display.IsVirtual,
@@ -687,6 +705,7 @@ public sealed class DisplayCompanionServer : IDisposable
                 {
                     state.ExclusiveDisplay,
                     supportsSessionDisplays = SessionDisplays != null,
+                    supportsSessionOutputKeys = sessionOutputKeys != null,
                     supportsVirtualDesktopResize = SessionDisplays != null,
                     supportsWindowGathering = _selectWithWindows is not null,
                     supportsDisplayScaling = _selectWithScale is not null,

@@ -319,7 +319,7 @@ public partial class MainWindow : Window
         cancellationToken.ThrowIfCancellationRequested();
         var token = _fileTransferPairings.Bind(request,
             fingerprint => PairedDisplaySecurity.ReadPairedFingerprints()?.Contains(fingerprint) == true);
-        return Task.FromResult<FileTransferPairResponse?>(token is null ? null : new("ready", token, FileTransferServer.Port));
+        return Task.FromResult<FileTransferPairResponse?>(token is null ? null : new("ready", token, FileTransferServer.Port, ReceiverPort: request.ReceiverPort));
     }
 
     private static bool IsTrustedPairingRequest(string remoteAddress) =>
@@ -722,7 +722,7 @@ public partial class MainWindow : Window
         var refreshItem = new Forms.ToolStripMenuItem("Refresh status");
         var recoverItem = new Forms.ToolStripMenuItem("Recover hidden windows");
         var logsItem = new Forms.ToolStripMenuItem("View logs");
-        var sendItem = new Forms.ToolStripMenuItem("发送文件到手机…");
+        var sendItem = new Forms.ToolStripMenuItem("发送文件到设备…");
         sendItem.Click += (_, _) => Dispatcher.Invoke(() => SendFilesToPhone());
         var autoStartItem = new Forms.ToolStripMenuItem("Launch at sign-in") { CheckOnClick = true, Checked = StartupService.IsEnabled };
         var silentItem = new Forms.ToolStripMenuItem("Start silently in tray") { CheckOnClick = true, Checked = HostPreferences.StartSilently };
@@ -769,7 +769,7 @@ public partial class MainWindow : Window
         ShowFromTray();
         if (paths is null)
         {
-            var picker = new Microsoft.Win32.OpenFileDialog { Title = "选择发送到手机的文件", Multiselect = true };
+            var picker = new Microsoft.Win32.OpenFileDialog { Title = "选择要发送的文件", Multiselect = true };
             if (picker.ShowDialog(InteractionWindow) != true) return;
             paths = picker.FileNames;
         }
@@ -779,11 +779,11 @@ public partial class MainWindow : Window
             paired?.Contains(peer.CertificateFingerprint) == true).ToList();
         if (peers.Count == 0)
         {
-            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "请在已配对的手机上打开 PiuLink 并连接这台电脑，然后再发送文件。", "PiuLink 文件传输");
+            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "请在已配对的设备上打开 PiuLink 并启用文件接收，然后再发送文件。", "PiuLink 文件传输");
             return;
         }
         var panel = new System.Windows.Controls.StackPanel { Margin = new Thickness(24, 20, 24, 20) };
-        var dialog = PiuLink.Desktop.DesktopDialog.Create(InteractionWindow, "发送到哪台手机？",
+        var dialog = PiuLink.Desktop.DesktopDialog.Create(InteractionWindow, "发送到哪台设备？",
             new System.Windows.Controls.ScrollViewer { Content = panel });
         var dialogLifetime = new CancellationTokenSource();
         bool dialogClosed = false;
@@ -821,7 +821,7 @@ public partial class MainWindow : Window
                 foreach (var choice in destinations) choice.IsEnabled = false;
                 int nextFile = 0;
                 for (int i = 0; i < files.Length; i++)
-                    files[i].Text = Path.GetFileName(paths[i]) + (acknowledged.Contains(i) ? " · 手机已保存" : " · 等待发送");
+                    files[i].Text = Path.GetFileName(paths[i]) + (acknowledged.Contains(i) ? " · 对方已保存" : " · 等待发送");
                 try {
                     for (; nextFile < paths.Length; nextFile++) {
                         if (acknowledged.Contains(nextFile)) continue;
@@ -837,18 +837,18 @@ public partial class MainWindow : Window
                             if (dialogClosed || !ReferenceEquals(current, sending)) return;
                             progressBar.Value = value.Total == 0 ? 100 : 100.0 * value.Sent / value.Total;
                             row.Text = status.Text = $"{label} · {value.Sent / 1048576.0:F1}/{value.Total / 1048576.0:F1} MiB · " +
-                                (value.Sent == value.Total ? "等待手机保存确认" : $"{value.Sent / 1048576.0 / Math.Max(0.1, clock.Elapsed.TotalSeconds):F1} MiB/s");
+                                (value.Sent == value.Total ? "等待对方确认保存" : $"{value.Sent / 1048576.0 / Math.Max(0.1, clock.Elapsed.TotalSeconds):F1} MiB/s");
                         });
                         try {
                             await FileTransferSender.SendAsync(peer, path, current.Token, progress);
                             acknowledged.Add(nextFile);
-                            row.Text = file + " · 手机已保存";
+                            row.Text = file + " · 对方已保存";
                         }
                         catch (OperationCanceledException) when (current.IsCancellationRequested && !dialogClosed) {
                             row.Text = file + " · 已取消";
                         }
                     }
-                    status.Text = $"手机已确认保存 {acknowledged.Count}/{paths.Length} 个文件。";
+                    status.Text = $"对方已确认保存 {acknowledged.Count}/{paths.Length} 个文件。";
                     if (acknowledged.Count == paths.Length) button.Content = "发送完成";
                     else status.Text += " 点击设备可重试未完成的文件。";
                 } catch (OperationCanceledException) when (dialogClosed) {

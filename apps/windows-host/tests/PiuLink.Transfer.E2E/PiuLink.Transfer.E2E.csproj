@@ -7,8 +7,11 @@
   <Compile Include="../../src/PiuLink.Host/Services/FileTransferPairing.cs" Link="FileTransferPairing.cs" />
   <Compile Include="../../src/PiuLink.Host/Services/FileTransferPairingStore.cs" Link="FileTransferPairingStore.cs" />
   <ProjectReference Include="../../src/PiuLink.Host.Core/PiuLink.Host.Core.csproj" />
+  <ProjectReference Include="../../../../packages/client-core/src/PiuLink.Client.Core/PiuLink.Client.Core.csproj" />
   <Compile Include="../../src/PiuLink.Host/Services/PairedDisplaySecurity.cs" Link="PairedDisplaySecurity.cs" />
   <Compile Include="../../src/PiuLink.Host/Services/FileTransferTls.cs" Link="FileTransferTls.cs" />
   <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  <None Include="$(PiuLinkFileTransferDll)" Link="piulink_file_transfer.dll" CopyToOutputDirectory="PreserveNewest"
+        Condition="'$(PiuLinkFileTransferDll)' != ''" />
  </ItemGroup>
 </Project>

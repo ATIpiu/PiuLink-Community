@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using PiuLink.Client.Core.Models;
@@ -7,7 +6,8 @@ using PiuLink.Client.Core.Models;
 namespace PiuLink.Client.Core.Networking;
 
 public sealed record HostDisplay(int CaptureIndex, string DeviceId, string Name, bool IsPrimary, bool IsVirtual,
-    int? Width, int? Height, bool IsSelected, int? ScalePercent = null, int[]? ScaleOptions = null, HostDisplayMode[]? Modes = null)
+    int? Width, int? Height, bool IsSelected, int? ScalePercent = null, int[]? ScaleOptions = null, HostDisplayMode[]? Modes = null,
+    string? SessionOutputKey = null)
 {
     public string Label => $"{Name} · {(IsVirtual ? "虚拟屏幕" : "物理屏幕")} · {CaptureIndex + 1}";
 }
@@ -15,12 +15,15 @@ public sealed record HostDisplayMode(int Width, int Height, int Fps) { public st
 public sealed record HostResolution(int Width, int Height) { public string Id => $"{Width}x{Height}"; }
 public sealed record HostDisplayInventory(bool ExclusiveDisplay, HostDisplay[] Displays, HostResolution[] VirtualResolutions,
     int[] VirtualRefreshRates, bool SupportsWindowGathering = false, bool SupportsDisplayScaling = false,
-    bool SupportsVirtualDesktopResize = false);
+    bool SupportsVirtualDesktopResize = false, bool SupportsSessionDisplays = false, bool SupportsSessionOutputKeys = false)
+{
+    public bool SupportsLiveSessionDisplays => SupportsSessionDisplays || SupportsVirtualDesktopResize;
+}
 public sealed record VirtualDesktopSettings(string Key, HostDisplayMode Current, HostDisplayMode[] Modes);
 
 public sealed class RetainedDisplayRouteException() : IOException("电脑仍保留原应用。可用原屏幕恢复，或先结束应用再更换屏幕。");
 
-public sealed class HostCompanionClient : IDisposable
+public sealed partial class HostCompanionClient : IDisposable
 {
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
@@ -198,19 +201,15 @@ public sealed class HostCompanionClient : IDisposable
     public async Task<HostDisplayMode> RequestLiveStreamModeAsync(HostEndpoint endpoint, string sessionId,
         int selection, CancellationToken token)
     {
-        if (!Guid.TryParseExact(sessionId, "D", out _)) throw new ArgumentException("Invalid stream session ID.", nameof(sessionId));
+        ValidateLiveSession(sessionId);
         if (selection is not (-1280 or -1920 or -2560 or -3840 or 24 or 30 or 45 or 60 or 90 or 120 or 144))
             throw new ArgumentOutOfRangeException(nameof(selection));
 
         using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
         var client = paired ?? _http;
-        var address = new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/session").Uri;
-        using var listed = await ReadAsync(new { sessionId, action = "list" });
-        var state = listed.RootElement.Deserialize<LiveSessionDisplayState>(Json);
-        var current = state?.EncodedVideo;
-        var capture = state?.Outputs?.SingleOrDefault(output => output.Capture && output.Active);
-        if (current is not { Width: >= 320 and <= 8192, Height: >= 240 and <= 8192, Fps: >= 15 and <= 240 } ||
-            capture?.Key is not { Length: 64 } key || !key.All(Uri.IsHexDigit))
+        var state = await ReadLiveSessionAsync(endpoint, client, new { sessionId, action = "list" }, token);
+        if (state.EncodedVideo is not { } current || !IsEncodedMode(current) ||
+            FindActiveCapture(state)?.Key is not { } key)
             throw new IOException("当前主机或桌面尚未提供实时串流画面设置。");
 
         var target = selection > 0 ? current with { Fps = selection } : ResizeStreamMode(current, -selection);
@@ -218,22 +217,11 @@ public sealed class HostCompanionClient : IDisposable
         if (target.Width is < 320 or > 8192 || target.Height is < 240 or > 8192)
             throw new IOException("此分辨率超出当前串流画面的可用范围。");
 
-        using var applied = await ReadAsync(new { sessionId, action = "stream-mode", key,
-            target.Width, target.Height, target.Fps });
-        if (!applied.RootElement.TryGetProperty("encodedVideo", out var video) ||
-            video.Deserialize<HostDisplayMode>(Json) != target)
+        var applied = await ReadLiveSessionAsync(endpoint, client, new { sessionId, action = "stream-mode", key,
+            target.Width, target.Height, target.Fps }, token);
+        if (applied.EncodedVideo != target)
             throw new IOException("主机回读的串流分辨率或帧率与所选设置不一致。");
         return target;
-
-        async Task<JsonDocument> ReadAsync<T>(T payload)
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Post, address) { Content = JsonContent.Create(payload, options: Json) };
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-            if (response.StatusCode == HttpStatusCode.Conflict)
-                throw new IOException("主机无法应用所选画面设置，请选择其他分辨率或帧率。");
-            CheckResponse(response);
-            return JsonDocument.Parse(await ReadBounded(response, 128 * 1024, token));
-        }
     }
 
     private static HostDisplayMode ResizeStreamMode(HostDisplayMode current, int longEdge)
@@ -244,9 +232,6 @@ public sealed class HostCompanionClient : IDisposable
             Height = 2 * (int)Math.Round(current.Height * scale / 2, MidpointRounding.AwayFromZero)
         };
     }
-
-    private sealed record LiveSessionDisplayState(LiveSessionOutput[]? Outputs, HostDisplayMode? EncodedVideo);
-    private sealed record LiveSessionOutput(string? Key, bool Capture, bool Active);
 
     public async Task<ClipboardChannel> OpenClipboardAsync(HostEndpoint endpoint, string sessionId, CancellationToken token)
     {

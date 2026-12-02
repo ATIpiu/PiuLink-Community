@@ -1,0 +1,1073 @@
+use crate::{
+    auth_dialog::{authorize, Choice},
+    commands::{Action, Answer, Backend, Device, Display, Prompt, Reply, StreamSettings},
+};
+use rand::Rng;
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    path::PathBuf,
+    ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Graphics::Gdi::{GetStockObject, COLOR_BTNFACE, DEFAULT_GUI_FONT},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        HiDpi::{
+            GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        },
+        WindowsAndMessaging::*,
+    },
+};
+
+const COMPLETE: u32 = WM_APP + 1;
+const DEVICES: u16 = 100;
+const APPLICATIONS: u16 = 101;
+const LOAD: u16 = 102;
+const DISCOVER: u16 = 103;
+const SAVE: u16 = 104;
+const REMOVE: u16 = 105;
+const PAIR: u16 = 106;
+const LOAD_APPS: u16 = 107;
+const LOAD_DISPLAYS: u16 = 108;
+const WAKE: u16 = 109;
+const QUIT_REMOTE: u16 = 110;
+const STREAM: u16 = 111;
+const CANCEL: u16 = 112;
+const COMPATIBILITY: u16 = 113;
+const FILE_TRANSFER: u16 = 114;
+const SAVE_SETTINGS: u16 = 115;
+const KEY_MAPPINGS: u16 = 116;
+
+pub fn run() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let Ok(executable) = std::env::current_exe() else {
+            return;
+        };
+        let instance = GetModuleHandleW(null());
+        let class_name = wide("PiuLinkRustClient");
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_BTNFACE + 1) as _,
+            lpszClassName: class_name.as_ptr(),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return;
+        }
+        let title = wide("PiuLink 控制端");
+        let dpi = GetDpiForSystem().max(96) as i32;
+        let mut desktop = windows_sys::Win32::Foundation::RECT::default();
+        let (mut width, mut height) = (1000 * dpi / 96, 710 * dpi / 96);
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            (&mut desktop as *mut windows_sys::Win32::Foundation::RECT).cast(),
+            0,
+        ) != 0
+        {
+            width = width.min(desktop.right - desktop.left);
+            height = height.min(desktop.bottom - desktop.top);
+        }
+        let root = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if root.is_null() {
+            return;
+        }
+        let state = Box::new(RefCell::new(Window::new(root, executable)));
+        SetWindowLongPtrW(
+            root,
+            GWLP_USERDATA,
+            (&*state as *const RefCell<Window>) as isize,
+        );
+        {
+            let mut state = state.borrow_mut();
+            state.layout();
+            state.populate_settings(&StreamSettings::default());
+            state.start(Action::LoadDevices, "正在读取已保存的电脑…");
+        }
+        ShowWindow(root, SW_SHOWNORMAL);
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(root, &message) == 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Window>;
+    if message == WM_DESTROY {
+        PostQuitMessage(0);
+        return 0;
+    }
+    if let Some(state) = state.as_ref() {
+        if message == COMPLETE {
+            complete_worker(hwnd, state);
+            return 0;
+        }
+        if let Ok(mut state) = state.try_borrow_mut() {
+            match message {
+                WM_SIZE => {
+                    state.layout();
+                    return 0;
+                }
+                WM_GETMINMAXINFO => {
+                    let info = &mut *(lparam as *mut MINMAXINFO);
+                    let ratio = GetDpiForWindow(hwnd).max(96) as i32;
+                    info.ptMinTrackSize.x = 830 * ratio / 96;
+                    info.ptMinTrackSize.y = 590 * ratio / 96;
+                    return 0;
+                }
+                WM_DPICHANGED => {
+                    let rect = &*(lparam as *const windows_sys::Win32::Foundation::RECT);
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    state.layout();
+                    return 0;
+                }
+                WM_COMMAND if lparam != 0 => {
+                    state.command(wparam as u16, (wparam >> 16) as u16);
+                    return 0;
+                }
+                WM_CLOSE => {
+                    if let Some(cancel) = &state.cancel {
+                        cancel.store(true, Ordering::Relaxed);
+                        state.closing = true;
+                        state.status("正在关闭客户端服务…");
+                    } else {
+                        DestroyWindow(hwnd);
+                    }
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+    }
+    DefWindowProcW(hwnd, message, wparam, lparam)
+}
+
+struct Window {
+    root: HWND,
+    executable: PathBuf,
+    controls: Controls,
+    saved: Vec<Device>,
+    discovered: Vec<Device>,
+    visible: Vec<Device>,
+    apps: Vec<String>,
+    displays: Vec<Display>,
+    display_choice: Option<String>,
+    sender: mpsc::Sender<WorkerMessage>,
+    receiver: mpsc::Receiver<WorkerMessage>,
+    cancel: Option<Arc<AtomicBool>>,
+    closing: bool,
+    prompt_open: bool,
+}
+
+enum WorkerMessage {
+    Completed(Result<Reply, String>),
+    NeedsInput(Prompt, mpsc::Sender<Answer>),
+}
+
+unsafe fn complete_worker(hwnd: HWND, state: &RefCell<Window>) {
+    // Auth dialogs run a nested Win32 message loop. Release the state borrow
+    // before opening one and drain anything queued when it closes.
+    loop {
+        let Ok(mut view) = state.try_borrow_mut() else {
+            return;
+        };
+        if view.prompt_open {
+            return;
+        }
+        match view.receiver.try_recv() {
+            Ok(WorkerMessage::Completed(result)) => {
+                view.complete(result);
+                return;
+            }
+            Ok(WorkerMessage::NeedsInput(prompt, reply)) => {
+                let active = !view.closing
+                    && view
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|flag| !flag.load(Ordering::Relaxed));
+                view.prompt_open = true;
+                drop(view);
+                let answer = prompt_answer(hwnd, prompt, active);
+                state.borrow_mut().prompt_open = false;
+                let _ = reply.send(answer);
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+unsafe fn prompt_answer(hwnd: HWND, mut prompt: Prompt, active: bool) -> Answer {
+    use zeroize::Zeroizing;
+    let incoming = Zeroizing::new(prompt.text.take());
+    let mut answer = Answer {
+        id: prompt.id,
+        decision: "cancel",
+        password: None,
+        sequence: None,
+        text: None,
+        applied: false,
+    };
+    if !active {
+        return answer;
+    }
+    match prompt.kind.as_str() {
+        "compare" => {
+            let prefix: String = prompt.fingerprint.chars().take(16).collect();
+            if confirm(
+                hwnd,
+                &format!(
+                    "{}\n\n请在对方电脑的「允许连接本机」中核对主机标识 {}。两端一致后再连接。",
+                    prompt.host, prefix
+                ),
+            ) {
+                answer.decision = "approve";
+            }
+        }
+        "authorize" => match authorize(hwnd, &prompt.host, &prompt.fingerprint, &prompt.status) {
+            Choice::Cancel => {}
+            Choice::Once => answer.decision = "once",
+            Choice::Password(password) => {
+                answer.decision = "password";
+                answer.password = Some(password);
+            }
+        },
+        "clipboard" => {
+            answer.decision = "clipboard";
+            if let Some(snapshot) =
+                crate::clipboard::exchange(hwnd, prompt.sequence, incoming.as_deref())
+            {
+                answer.sequence = Some(snapshot.sequence);
+                answer.text = snapshot.text;
+                answer.applied = snapshot.applied;
+            }
+        }
+        _ => {}
+    }
+    answer
+}
+
+impl Window {
+    unsafe fn new(root: HWND, executable: PathBuf) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            root,
+            executable,
+            controls: Controls::new(root),
+            saved: Vec::new(),
+            discovered: Vec::new(),
+            visible: Vec::new(),
+            apps: Vec::new(),
+            displays: Vec::new(),
+            display_choice: None,
+            sender,
+            receiver,
+            cancel: None,
+            closing: false,
+            prompt_open: false,
+        }
+    }
+
+    unsafe fn layout(&self) {
+        self.controls.layout(self.root);
+    }
+
+    unsafe fn status(&self, message: &str) {
+        set_text(self.controls.status, message);
+    }
+
+    unsafe fn start(&mut self, action: Action, message: &str) {
+        if self.cancel.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(cancel.clone());
+        self.controls.set_busy(true);
+        self.status(message);
+        let backend = Backend::beside(&self.executable);
+        let sender = self.sender.clone();
+        let window = self.root as usize;
+        thread::spawn(move || {
+            let input_sender = sender.clone();
+            let result = backend.call(action, &cancel, move |prompt, answer| {
+                if input_sender
+                    .send(WorkerMessage::NeedsInput(prompt, answer))
+                    .is_ok()
+                {
+                    PostMessageW(window as HWND, COMPLETE, 0, 0);
+                }
+            });
+            let _ = sender.send(WorkerMessage::Completed(result));
+            PostMessageW(window as HWND, COMPLETE, 0, 0);
+        });
+    }
+
+    unsafe fn command(&mut self, id: u16, notification: u16) {
+        if id == CANCEL {
+            if let Some(cancel) = &self.cancel {
+                cancel.store(true, Ordering::Relaxed);
+                self.status("正在取消…");
+                set_enabled(self.controls.cancel, false);
+            }
+            return;
+        }
+        if self.cancel.is_some() {
+            return;
+        }
+        match (id, notification as u32) {
+            (DEVICES, LBN_SELCHANGE) => self.device_changed(),
+            (APPLICATIONS, LBN_DBLCLK) | (STREAM, BN_CLICKED) => self.start_stream(),
+            (LOAD, BN_CLICKED) => self.start(Action::LoadDevices, "正在刷新已保存的电脑…"),
+            (DISCOVER, BN_CLICKED) => self.start(Action::Discover, "正在局域网搜索 PiuLink Host…"),
+            (SAVE, BN_CLICKED) => {
+                let name = get_text(self.controls.add_name).trim().to_owned();
+                let address = get_text(self.controls.add_address).trim().to_owned();
+                if name.is_empty() || address.is_empty() || address.contains(['\r', '\n']) {
+                    self.status("请输入设备名称和地址或邀请链接。");
+                    return;
+                }
+                self.start(Action::Save(name, address), "正在保存电脑…");
+            }
+            (REMOVE, BN_CLICKED) => {
+                let Some(device) = self.selected() else {
+                    self.status("请先选择一台已保存的电脑。");
+                    return;
+                };
+                let Some(id) = device.id.clone() else {
+                    self.status("这台电脑还没有保存。");
+                    return;
+                };
+                if confirm(self.root, &format!("从本机设备列表删除“{}”？", device.name))
+                {
+                    self.start(Action::Remove(id), "正在删除本机设备记录…");
+                }
+            }
+            (PAIR, BN_CLICKED) => {
+                if let Some(device) = self.selected() {
+                    let target = device.target().to_owned();
+                    let pin = format!("{:04}", rand::thread_rng().gen_range(0..10_000));
+                    self.start(
+                        Action::Pair(target, pin.clone()),
+                        &format!("请在远端 PiuLink Host 输入 PIN {pin}。"),
+                    );
+                } else {
+                    self.status("请先选择一台电脑。");
+                }
+            }
+            (LOAD_APPS, BN_CLICKED) => self.with_target(Action::Apps, "正在读取远程应用…"),
+            (LOAD_DISPLAYS, BN_CLICKED) => {
+                self.with_target(Action::Displays, "正在读取远端显示器…")
+            }
+            (WAKE, BN_CLICKED) => self.with_target(Action::Wake, "正在发送唤醒请求…"),
+            (QUIT_REMOTE, BN_CLICKED) => {
+                if self.selected().is_some()
+                    && confirm(
+                        self.root,
+                        "结束远端当前运行的串流应用？请先保存远端的工作。",
+                    )
+                {
+                    self.with_target(Action::Quit, "正在结束远端应用…");
+                }
+            }
+            (FILE_TRANSFER, BN_CLICKED) => {
+                let Some(id) = self.selected().and_then(|device| device.id.as_ref()) else {
+                    self.status("请先保存这台电脑，再打开文件传输。");
+                    return;
+                };
+                let child = std::process::Command::new(
+                    self.executable.with_file_name("PiuLink.Client.exe"),
+                )
+                .args(["--transfer-profile", id])
+                .spawn();
+                match child {
+                    Ok(_) => self.status("已打开文件传输。"),
+                    Err(error) => self.status(&format!("无法打开文件传输（{error}）。")),
+                }
+            }
+            (SAVE_SETTINGS, BN_CLICKED) => {
+                let Some(id) = self.selected().and_then(|device| device.id.clone()) else {
+                    self.status("请先保存这台电脑。");
+                    return;
+                };
+                match self.stream_settings() {
+                    Ok((settings, display)) => self.start(
+                        Action::Configure(id, settings, display),
+                        "正在保存该设备的连接设置…",
+                    ),
+                    Err(message) => self.status(&message),
+                }
+            }
+            (KEY_MAPPINGS, BN_CLICKED) => {
+                let engine = self.executable.with_file_name("moonlight-qt");
+                let player = ["PiuLink-Stream.exe", "PiuLink-Moonlight.exe"]
+                    .into_iter()
+                    .map(|name| engine.join(name))
+                    .find(|path| path.is_file());
+                let Some(player) = player else {
+                    self.status("找不到包内串流引擎。");
+                    return;
+                };
+                match std::process::Command::new(player)
+                    .current_dir(engine)
+                    .arg("--piulink-key-mappings")
+                    .spawn()
+                {
+                    Ok(_) => self.status("已打开按键映射。"),
+                    Err(error) => self.status(&format!("无法打开按键映射（{error}）。")),
+                }
+            }
+            (COMPATIBILITY, BN_CLICKED) => match std::process::Command::new(
+                self.executable.with_file_name("PiuLink.Client.exe"),
+            )
+            .spawn()
+            {
+                Ok(_) => self.status("已打开完整设置客户端。"),
+                Err(error) => self.status(&format!("无法打开完整设置客户端（{error}）。")),
+            },
+            _ => {}
+        }
+    }
+
+    unsafe fn with_target(&mut self, action: impl FnOnce(String) -> Action, message: &str) {
+        if let Some(device) = self.selected() {
+            self.start(action(device.target().to_owned()), message);
+        } else {
+            self.status("请先选择一台电脑。");
+        }
+    }
+
+    unsafe fn selected(&self) -> Option<&Device> {
+        selected(self.controls.devices, LB_GETCURSEL).and_then(|index| self.visible.get(index))
+    }
+
+    unsafe fn rebuild_devices(&mut self, select_target: Option<&str>) {
+        self.visible.clone_from(&self.saved);
+        for found in &self.discovered {
+            if !self
+                .visible
+                .iter()
+                .any(|device| device.address.eq_ignore_ascii_case(&found.address))
+            {
+                self.visible.push(found.clone());
+            }
+        }
+        reset(self.controls.devices, LB_RESETCONTENT);
+        for device in &self.visible {
+            append(
+                self.controls.devices,
+                LB_ADDSTRING,
+                &format!("{}    {}", device.name, device.address),
+            );
+        }
+        if !self.visible.is_empty() {
+            let index = select_target
+                .and_then(|target| {
+                    self.visible
+                        .iter()
+                        .position(|device| device.target() == target)
+                })
+                .unwrap_or(0);
+            SendMessageW(self.controls.devices, LB_SETCURSEL, index, 0);
+        }
+        self.device_changed();
+    }
+
+    unsafe fn device_changed(&mut self) {
+        let device = self.selected().cloned();
+        self.apps.clear();
+        self.displays.clear();
+        self.display_choice = device.as_ref().and_then(|device| device.display_id.clone());
+        reset(self.controls.apps, LB_RESETCONTENT);
+        reset(self.controls.display, CB_RESETCONTENT);
+        append(self.controls.display, CB_ADDSTRING, "使用已保存或自动选择");
+        SendMessageW(self.controls.display, CB_SETCURSEL, 0, 0);
+        set_text(
+            self.controls.selected,
+            &device
+                .as_ref()
+                .map(|device| device.name.clone())
+                .unwrap_or_else(|| "选择一台电脑".into()),
+        );
+        if let Some(device) = &device {
+            set_text(self.controls.add_name, &device.name);
+            set_text(self.controls.add_address, &device.address);
+        }
+        let settings = device
+            .and_then(|device| device.stream_settings)
+            .unwrap_or_default();
+        self.populate_settings(&settings);
+    }
+
+    unsafe fn populate_settings(&self, settings: &StreamSettings) {
+        let controls = &self.controls;
+        set_text(controls.resolution, &settings.resolution);
+        set_text(controls.fps, &settings.frames_per_second.to_string());
+        set_text(controls.bitrate, &settings.bitrate_kbps.to_string());
+        choose(
+            controls.rate,
+            if !settings.auto_bitrate {
+                0
+            } else {
+                choice(
+                    &settings.auto_bitrate_preference,
+                    &["balanced", "stable", "quality"],
+                ) + 1
+            },
+        );
+        choose(
+            controls.codec,
+            choice(&settings.video_codec, &["auto", "H.264", "HEVC", "AV1"]),
+        );
+        choose(
+            controls.mode,
+            choice(
+                &settings.display_mode,
+                &["fullscreen", "windowed", "borderless"],
+            ),
+        );
+        choose(
+            controls.audio,
+            choice(
+                &settings.audio_configuration,
+                &["stereo", "5.1-surround", "7.1-surround"],
+            ),
+        );
+        check(controls.hdr, settings.enable_hdr);
+        check(controls.desktop_mouse, settings.desktop_mouse_mode);
+        check(controls.play_audio_on_host, settings.play_audio_on_host);
+        check(controls.vsync, settings.enable_vsync);
+        check(controls.share_clipboard, settings.share_clipboard);
+        check(controls.privacy, false);
+    }
+
+    unsafe fn start_stream(&mut self) {
+        let Some(device) = self.selected() else {
+            self.status("请先选择一台电脑。");
+            return;
+        };
+        let app = selected(self.controls.apps, LB_GETCURSEL).and_then(|index| self.apps.get(index));
+        let Some(app) = app.cloned() else {
+            self.status("请先读取并选择要连接的远程应用。");
+            return;
+        };
+        let (settings, display) = match self.stream_settings() {
+            Ok(values) => values,
+            Err(message) => {
+                self.status(&message);
+                return;
+            }
+        };
+        self.start(
+            Action::Stream {
+                target: device.target().to_owned(),
+                app,
+                display,
+                settings,
+                privacy: checked(self.controls.privacy),
+            },
+            "正在连接。关闭串流窗口或点击取消即可断开。",
+        );
+    }
+
+    unsafe fn stream_settings(&self) -> Result<(StreamSettings, Option<String>), String> {
+        let controls = &self.controls;
+        let fps = get_text(controls.fps);
+        let bitrate = get_text(controls.bitrate);
+        let (Ok(fps), Ok(bitrate)) = (fps.trim().parse::<u16>(), bitrate.trim().parse::<u32>())
+        else {
+            return Err("请输入有效的整数帧率和码率。".into());
+        };
+        let rate = selected(controls.rate, CB_GETCURSEL).unwrap_or(1);
+        let settings = StreamSettings {
+            resolution: get_text(controls.resolution).trim().to_owned(),
+            frames_per_second: fps,
+            bitrate_kbps: bitrate,
+            auto_bitrate: rate != 0,
+            auto_bitrate_preference: ["balanced", "balanced", "stable", "quality"][rate.min(3)]
+                .into(),
+            video_codec: combo_value(controls.codec, &["auto", "H.264", "HEVC", "AV1"]),
+            display_mode: combo_value(controls.mode, &["fullscreen", "windowed", "borderless"]),
+            audio_configuration: combo_value(
+                controls.audio,
+                &["stereo", "5.1-surround", "7.1-surround"],
+            ),
+            enable_hdr: checked(controls.hdr),
+            desktop_mouse_mode: checked(controls.desktop_mouse),
+            play_audio_on_host: checked(controls.play_audio_on_host),
+            enable_vsync: checked(controls.vsync),
+            share_clipboard: checked(controls.share_clipboard),
+        };
+        let display = selected(controls.display, CB_GETCURSEL)
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| self.displays.get(i))
+            .map(|display| display.device_id.clone())
+            .or_else(|| self.display_choice.clone());
+        Ok((settings, display))
+    }
+
+    unsafe fn complete(&mut self, result: Result<Reply, String>) {
+        self.cancel = None;
+        if self.closing {
+            DestroyWindow(self.root);
+            return;
+        }
+        self.controls.set_busy(false);
+        let status = match result {
+            Ok(Reply::Devices(devices)) => {
+                let target = self.selected().map(|device| device.target().to_owned());
+                self.saved = devices;
+                self.rebuild_devices(target.as_deref());
+                format!("已保存 {} 台电脑。", self.saved.len())
+            }
+            Ok(Reply::Discovered(devices)) => {
+                let target = self.selected().map(|device| device.target().to_owned());
+                self.discovered = devices;
+                self.rebuild_devices(target.as_deref());
+                format!("局域网发现 {} 台电脑。", self.discovered.len())
+            }
+            Ok(Reply::Saved(device)) => {
+                let target = device.target().to_owned();
+                self.saved.push(device);
+                self.rebuild_devices(Some(&target));
+                "已保存电脑。".into()
+            }
+            Ok(Reply::Configured(device)) => {
+                self.display_choice.clone_from(&device.display_id);
+                if let Some(entry) = self.saved.iter_mut().find(|entry| entry.id == device.id) {
+                    *entry = device.clone();
+                }
+                if let Some(entry) = self.visible.iter_mut().find(|entry| entry.id == device.id) {
+                    *entry = device;
+                }
+                "已保存该设备的连接设置。".into()
+            }
+            Ok(Reply::Removed) => {
+                if let Some(id) = self.selected().and_then(|device| device.id.clone()) {
+                    self.saved.retain(|device| device.id.as_ref() != Some(&id));
+                }
+                self.rebuild_devices(None);
+                "已从本机删除设备记录。".into()
+            }
+            Ok(Reply::Paired) => {
+                self.with_target(Action::Apps, "配对成功，正在读取应用…");
+                return;
+            }
+            Ok(Reply::Apps(apps)) => {
+                self.apps = apps;
+                reset(self.controls.apps, LB_RESETCONTENT);
+                for app in &self.apps {
+                    append(self.controls.apps, LB_ADDSTRING, app);
+                }
+                if !self.apps.is_empty() {
+                    SendMessageW(self.controls.apps, LB_SETCURSEL, 0, 0);
+                }
+                format!("主机发布了 {} 个应用。", self.apps.len())
+            }
+            Ok(Reply::Displays(displays)) => {
+                self.displays = displays;
+                reset(self.controls.display, CB_RESETCONTENT);
+                append(self.controls.display, CB_ADDSTRING, "使用已保存或自动选择");
+                for display in &self.displays {
+                    append(self.controls.display, CB_ADDSTRING, &display.name);
+                }
+                let selected = self
+                    .display_choice
+                    .as_ref()
+                    .and_then(|id| {
+                        self.displays
+                            .iter()
+                            .position(|display| &display.device_id == id)
+                    })
+                    .map_or(0, |index| index + 1);
+                choose(self.controls.display, selected);
+                format!("主机报告 {} 块显示器。", self.displays.len())
+            }
+            Ok(Reply::StreamClosed) => "已断开串流。".into(),
+            Ok(Reply::Woken) => "已发送唤醒请求。".into(),
+            Ok(Reply::ClosedRemoteApp) => "远端应用已结束。".into(),
+            Ok(Reply::Cancelled) => "已取消。".into(),
+            Err(message) => message,
+        };
+        self.status(&status);
+    }
+}
+
+struct Controls {
+    title: HWND,
+    load: HWND,
+    discover: HWND,
+    compatibility: HWND,
+    key_mappings: HWND,
+    devices_label: HWND,
+    devices: HWND,
+    name_label: HWND,
+    add_name: HWND,
+    address_label: HWND,
+    add_address: HWND,
+    save: HWND,
+    remove: HWND,
+    selected: HWND,
+    pair: HWND,
+    load_apps: HWND,
+    load_displays: HWND,
+    wake: HWND,
+    quit_remote: HWND,
+    file_transfer: HWND,
+    apps: HWND,
+    settings_label: HWND,
+    save_settings: HWND,
+    resolution: HWND,
+    fps: HWND,
+    bitrate: HWND,
+    rate: HWND,
+    mode: HWND,
+    codec: HWND,
+    audio: HWND,
+    display: HWND,
+    setting_labels: [HWND; 8],
+    hdr: HWND,
+    desktop_mouse: HWND,
+    play_audio_on_host: HWND,
+    vsync: HWND,
+    privacy: HWND,
+    share_clipboard: HWND,
+    stream: HWND,
+    status: HWND,
+    cancel: HWND,
+}
+
+impl Controls {
+    unsafe fn new(parent: HWND) -> Self {
+        let create = |class, style, id, label| control(parent, class, style, id, label);
+        let text = |label| create("STATIC", 0, 0, label);
+        let button = |id, label| create("BUTTON", WS_TABSTOP, id, label);
+        let checkbox = |label| create("BUTTON", WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0, label);
+        let edit = || {
+            create(
+                "EDIT",
+                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+                0,
+                "",
+            )
+        };
+        let list = |id| {
+            create(
+                "LISTBOX",
+                WS_TABSTOP
+                    | WS_BORDER
+                    | WS_VSCROLL
+                    | LBS_NOTIFY as u32
+                    | LBS_NOINTEGRALHEIGHT as u32,
+                id,
+                "",
+            )
+        };
+        let combo = |values: &[&str]| {
+            let handle = create(
+                "COMBOBOX",
+                WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                0,
+                "",
+            );
+            for value in values {
+                append(handle, CB_ADDSTRING, value);
+            }
+            choose(handle, 0);
+            handle
+        };
+        Self {
+            title: text("PiuLink 远程控制"),
+            load: button(LOAD, "刷新设备"),
+            discover: button(DISCOVER, "查找局域网设备"),
+            compatibility: button(COMPATIBILITY, "完整设置"),
+            key_mappings: button(KEY_MAPPINGS, "按键映射"),
+            devices_label: text("设备"),
+            devices: list(DEVICES),
+            name_label: text("设备名称"),
+            add_name: edit(),
+            address_label: text("地址或邀请链接"),
+            add_address: edit(),
+            save: button(SAVE, "保存设备"),
+            remove: button(REMOVE, "移除设备"),
+            selected: text("选择一台电脑"),
+            pair: button(PAIR, "配对"),
+            load_apps: button(LOAD_APPS, "读取应用"),
+            load_displays: button(LOAD_DISPLAYS, "读取显示器"),
+            wake: button(WAKE, "唤醒"),
+            quit_remote: button(QUIT_REMOTE, "结束远端应用"),
+            file_transfer: button(FILE_TRANSFER, "文件传输"),
+            apps: list(APPLICATIONS),
+            settings_label: text("本次连接设置"),
+            save_settings: button(SAVE_SETTINGS, "保存设置"),
+            resolution: edit(),
+            fps: edit(),
+            bitrate: edit(),
+            rate: combo(&["固定", "自动 · 均衡", "自动 · 稳定", "自动 · 画质"]),
+            mode: combo(&["全屏", "窗口", "无边框全屏"]),
+            codec: combo(&["自动", "H.264", "HEVC", "AV1"]),
+            audio: combo(&["立体声", "5.1 声道", "7.1 声道"]),
+            display: combo(&["使用已保存或自动选择"]),
+            setting_labels: [
+                "分辨率",
+                "帧率",
+                "码率（Kbps）",
+                "码率模式",
+                "窗口模式",
+                "视频编码",
+                "声道",
+                "显示器",
+            ]
+            .map(text),
+            hdr: checkbox("HDR"),
+            desktop_mouse: checkbox("桌面鼠标"),
+            play_audio_on_host: checkbox("主机播放声音"),
+            vsync: checkbox("垂直同步"),
+            privacy: checkbox("隐私屏"),
+            share_clipboard: checkbox("文本剪贴板"),
+            stream: button(STREAM, "开始串流"),
+            status: text(""),
+            cancel: button(CANCEL, "取消"),
+        }
+    }
+
+    unsafe fn set_busy(&self, busy: bool) {
+        for handle in [
+            self.load,
+            self.discover,
+            self.compatibility,
+            self.key_mappings,
+            self.devices,
+            self.apps,
+            self.save,
+            self.remove,
+            self.pair,
+            self.load_apps,
+            self.load_displays,
+            self.wake,
+            self.quit_remote,
+            self.file_transfer,
+            self.save_settings,
+            self.stream,
+        ] {
+            set_enabled(handle, !busy);
+        }
+        set_enabled(self.cancel, busy);
+    }
+
+    unsafe fn layout(&self, root: HWND) {
+        let mut rect = windows_sys::Win32::Foundation::RECT::default();
+        if GetClientRect(root, &mut rect) == 0 {
+            return;
+        }
+        let dpi = GetDpiForWindow(root).max(96) as i32;
+        let scale = |n| n * dpi / 96;
+        let width = rect.right * 96 / dpi;
+        let height = rect.bottom * 96 / dpi;
+        let place = |handle, x, y, w: i32, h: i32| {
+            MoveWindow(
+                handle,
+                scale(x),
+                scale(y),
+                scale(w.max(1)),
+                scale(h.max(1)),
+                1,
+            );
+        };
+        let left = 24;
+        let rail_width = (width * 27 / 100).clamp(208, 275);
+        let body = left + rail_width + 24;
+        let body_width = width - body - 24;
+        let controls_y = height - 236;
+        let footer_y = height - 50;
+
+        place(self.title, left, 26, 220, 23);
+        place(self.load, width - 471, 19, 90, 30);
+        place(self.discover, width - 370, 19, 132, 30);
+        place(self.key_mappings, width - 227, 19, 96, 30);
+        place(self.compatibility, width - 120, 19, 96, 30);
+        place(self.devices_label, left, 79, rail_width, 20);
+        place(self.devices, left, 107, rail_width, height - 287);
+        place(self.name_label, left, height - 171, rail_width, 19);
+        place(self.add_name, left, height - 149, rail_width, 24);
+        place(self.address_label, left, height - 121, rail_width, 19);
+        place(self.add_address, left, height - 99, rail_width, 24);
+        place(self.save, left, footer_y, 106, 28);
+        place(self.remove, left + 117, footer_y, 106, 28);
+
+        place(self.selected, body, 79, body_width, 20);
+        for (handle, x, w) in [
+            (self.pair, 0, 62),
+            (self.load_apps, 70, 80),
+            (self.load_displays, 158, 90),
+            (self.wake, 256, 55),
+            (self.quit_remote, 319, 105),
+            (self.file_transfer, 432, 90),
+        ] {
+            place(handle, body + x, 106, w, 28);
+        }
+        place(self.apps, body, 145, body_width, controls_y - 156);
+        place(self.settings_label, body, controls_y, body_width, 21);
+        place(self.save_settings, width - 120, controls_y - 5, 96, 26);
+        let columns = body_width / 2;
+        for (index, handle) in [
+            self.resolution,
+            self.fps,
+            self.bitrate,
+            self.rate,
+            self.mode,
+            self.codec,
+            self.audio,
+            self.display,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = body + (index % 2) as i32 * columns;
+            let y = controls_y + 26 + (index / 2) as i32 * 30;
+            place(self.setting_labels[index], x, y + 4, 96, 18);
+            let popup_height = if index >= 3 { 190 } else { 24 };
+            place(handle, x + 98, y, columns - 114, popup_height);
+        }
+        for (handle, x, w) in [
+            (self.hdr, 0, 58),
+            (self.desktop_mouse, 60, 88),
+            (self.play_audio_on_host, 150, 108),
+            (self.vsync, 260, 84),
+            (self.privacy, 346, 68),
+            (self.share_clipboard, 416, 98),
+        ] {
+            place(handle, body + x, controls_y + 151, w, 26);
+        }
+        place(self.status, body, footer_y - 3, body_width - 200, 43);
+        place(self.stream, width - 204, footer_y, 106, 28);
+        place(self.cancel, width - 87, footer_y, 63, 28);
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+unsafe fn control(parent: HWND, class: &str, style: u32, id: u16, label: &str) -> HWND {
+    let handle = CreateWindowExW(
+        0,
+        wide(class).as_ptr(),
+        wide(label).as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        0,
+        0,
+        1,
+        1,
+        parent,
+        id as usize as *mut c_void,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    SendMessageW(
+        handle,
+        WM_SETFONT,
+        GetStockObject(DEFAULT_GUI_FONT as i32) as usize,
+        0,
+    );
+    handle
+}
+
+unsafe fn get_text(handle: HWND) -> String {
+    let mut text = vec![0; GetWindowTextLengthW(handle).clamp(0, 8192) as usize + 1];
+    let size = GetWindowTextW(handle, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+    String::from_utf16_lossy(&text[..size])
+}
+
+unsafe fn set_text(handle: HWND, label: &str) {
+    SetWindowTextW(handle, wide(label).as_ptr());
+}
+
+unsafe fn set_enabled(handle: HWND, enabled: bool) {
+    windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(handle, i32::from(enabled));
+}
+
+unsafe fn append(handle: HWND, message: u32, text: &str) {
+    SendMessageW(handle, message, 0, wide(text).as_ptr() as LPARAM);
+}
+
+unsafe fn reset(handle: HWND, message: u32) {
+    SendMessageW(handle, message, 0, 0);
+}
+
+unsafe fn selected(handle: HWND, message: u32) -> Option<usize> {
+    usize::try_from(SendMessageW(handle, message, 0, 0)).ok()
+}
+
+unsafe fn choose(handle: HWND, index: usize) {
+    SendMessageW(handle, CB_SETCURSEL, index, 0);
+}
+
+unsafe fn check(handle: HWND, enabled: bool) {
+    SendMessageW(handle, BM_SETCHECK, usize::from(enabled), 0);
+}
+
+unsafe fn checked(handle: HWND) -> bool {
+    SendMessageW(handle, BM_GETCHECK, 0, 0) == 1
+}
+
+unsafe fn combo_value(handle: HWND, options: &[&str]) -> String {
+    selected(handle, CB_GETCURSEL)
+        .and_then(|index| options.get(index))
+        .unwrap_or(&options[0])
+        .to_string()
+}
+
+fn choice(value: &str, options: &[&str]) -> usize {
+    options.iter().position(|item| *item == value).unwrap_or(0)
+}
+
+unsafe fn confirm(window: HWND, message: &str) -> bool {
+    MessageBoxW(
+        window,
+        wide(message).as_ptr(),
+        wide("PiuLink").as_ptr(),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    ) == IDYES
+}

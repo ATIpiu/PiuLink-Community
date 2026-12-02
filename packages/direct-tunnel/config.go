@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	FileTransferPort uint16 = 48012
-	RoleSource       Role   = "source"
-	RoleHost         Role   = "host"
+	FileTransferPort       uint16 = 48012
+	DesktopFileReceivePort uint16 = 48013
+	RoleSource             Role   = "source"
+	RoleHost               Role   = "host"
 )
 
 var (
@@ -51,19 +52,20 @@ func ServiceBase(value string) (string, error) {
 }
 
 type Config struct {
-	ICENetwork          transport.Net `json:"-"`
-	ICEInterface        string        `json:"-"`
-	Lease               Lease
-	ClientID            string
-	Role                Role
-	ListenHost          string
-	ForwardHost         string
-	EphemeralFilePort   bool `json:"-"`
-	ReverseFileTransfer bool `json:"-"`
-	TCPPorts            []uint16
-	UDPPorts            []uint16
-	StartupTimeout      time.Duration
-	IdleTimeout         time.Duration
+	ICENetwork            transport.Net `json:"-"`
+	ICEInterface          string        `json:"-"`
+	Lease                 Lease
+	ClientID              string
+	Role                  Role
+	ListenHost            string
+	ForwardHost           string
+	EphemeralFilePort     bool   `json:"-"`
+	ReverseFileTransfer   bool   `json:"-"`
+	ReverseFileTargetPort uint16 `json:"-"`
+	TCPPorts              []uint16
+	UDPPorts              []uint16
+	StartupTimeout        time.Duration
+	IdleTimeout           time.Duration
 }
 
 func (c *Config) normalize() error {
@@ -95,6 +97,10 @@ func (c *Config) normalize() error {
 	}
 	if c.Role != RoleSource && c.Role != RoleHost {
 		return errors.New("role must be source or host")
+	}
+	if c.ReverseFileTargetPort != 0 && (c.Role != RoleSource || !c.ReverseFileTransfer ||
+		c.ReverseFileTargetPort != DesktopFileReceivePort) {
+		return errors.New("invalid desktop file receive port")
 	}
 	if c.Lease.LeaseID == "" || c.Lease.Ticket == "" || c.ClientID == "" {
 		return errors.New("lease ID, ticket, and client ID are required")

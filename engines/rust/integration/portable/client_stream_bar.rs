@@ -1,9 +1,11 @@
+use crate::windows_bridge_policy::display_menu_payload;
 use std::{
     cell::Cell,
     ffi::c_void,
     ptr::null_mut,
     slice,
     sync::atomic::{AtomicI32, Ordering::Relaxed},
+    sync::Mutex,
 };
 
 const WIDTH: i32 = 316;
@@ -30,8 +32,65 @@ const DISCONNECT: i32 = 8;
 const DISPLAY_PENDING: i32 = 1;
 const DISPLAY_APPLIED: i32 = 2;
 const DISPLAY_FAILED: i32 = 3;
+const REFRESH_DISPLAY_MENU: i32 = -1;
+const FIRST_DISPLAY_TOKEN: i32 = 1000;
+const MAX_DISPLAY_ITEMS: usize = 128;
+const MAX_DISPLAY_TITLE_BYTES: usize = 160;
 static DISPLAY_REQUEST: AtomicI32 = AtomicI32::new(0);
 static DISPLAY_STATUS: AtomicI32 = AtomicI32::new(0);
+static DISPLAY_ITEMS: Mutex<Vec<DisplayItem>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DisplayItem {
+    token: i32,
+    desktop: bool,
+    current: bool,
+    title: String,
+}
+
+fn parse_display_items(payload: &[u8]) -> Option<Vec<DisplayItem>> {
+    let mut items = Vec::new();
+    if payload.is_empty() {
+        return Some(items);
+    }
+    for row in std::str::from_utf8(payload).ok()?.split(';') {
+        let [token, kind, current, title] = row.split(',').collect::<Vec<_>>().try_into().ok()?;
+        let token: i32 = token.parse().ok()?;
+        if token < FIRST_DISPLAY_TOKEN
+            || items.len() >= MAX_DISPLAY_ITEMS
+            || items.iter().any(|item: &DisplayItem| item.token == token)
+            || title.is_empty()
+            || title.len() > MAX_DISPLAY_TITLE_BYTES * 2
+            || title.len() % 2 != 0
+            || !title.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let bytes = (0..title.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&title[index..index + 2], 16).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let title = String::from_utf8(bytes).ok()?;
+        if title.trim().is_empty() || title.chars().any(char::is_control) {
+            return None;
+        }
+        items.push(DisplayItem {
+            token,
+            desktop: match kind {
+                "1" => false,
+                "2" => true,
+                _ => return None,
+            },
+            current: match current {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            },
+            title,
+        });
+    }
+    Some(items)
+}
 
 #[repr(C)]
 struct Rect {
@@ -180,6 +239,10 @@ fn menu_action(id: usize) -> MenuAction {
         30 => (BITRATE, 0),
         31..=40 => (BITRATE, BITRATES[id - 31]),
         41 => (BITRATE, -1),
+        42 => (DISPLAY_MODE, REFRESH_DISPLAY_MENU),
+        id if (FIRST_DISPLAY_TOKEN as usize..=i32::MAX as usize).contains(&id) => {
+            (DISPLAY_MODE, id as i32)
+        }
         _ => return MenuAction::default(),
     };
     MenuAction { kind, value }
@@ -189,11 +252,36 @@ fn menu_action(id: usize) -> MenuAction {
 pub extern "C" fn pl_client_stream_display_reset() {
     DISPLAY_REQUEST.store(0, Relaxed);
     DISPLAY_STATUS.store(0, Relaxed);
+    DISPLAY_ITEMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
+
+/// Installs one complete snapshot from the owner of the local engine pipe.
+/// `data` must point to a readable buffer of `len` bytes for this call.
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_display_menu_update(data: *const u8, len: usize) -> bool {
+    if data.is_null() || len == 0 || len > 65_536 {
+        return false;
+    }
+    let Some(items) =
+        display_menu_payload(slice::from_raw_parts(data, len)).and_then(parse_display_items)
+    else {
+        return false;
+    };
+    *DISPLAY_ITEMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = items;
+    true
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_queue(value: i32) {
-    if (SIZE_EDGES.iter().any(|&edge| value == -edge) || FRAME_RATES.contains(&value))
+    if (SIZE_EDGES.iter().any(|&edge| value == -edge)
+        || FRAME_RATES.contains(&value)
+        || value == REFRESH_DISPLAY_MENU
+        || value >= FIRST_DISPLAY_TOKEN)
         && DISPLAY_STATUS.swap(DISPLAY_PENDING, Relaxed) != DISPLAY_PENDING
     {
         DISPLAY_REQUEST.store(value, Relaxed);
@@ -241,12 +329,12 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
     let checked = |active| if active { CHECKED } else { 0 };
     let desktop_status = DISPLAY_STATUS.load(Relaxed);
     if state.live_display {
+        let disabled = if desktop_status == DISPLAY_PENDING {
+            DISABLED
+        } else {
+            0
+        };
         if let (Some(sizes), Some(rates)) = (Menu::new(), Menu::new()) {
-            let disabled = if desktop_status == DISPLAY_PENDING {
-                DISABLED
-            } else {
-                0
-            };
             for (index, edge) in SIZE_EDGES.iter().enumerate() {
                 sizes.append(
                     disabled,
@@ -260,6 +348,30 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
             menu.submenu(sizes, local("Stream resolution", "串流分辨率"));
             menu.submenu(rates, local("Frame rate", "帧率"));
         }
+        let items = DISPLAY_ITEMS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        for (is_desktop, label) in [
+            (false, local("Capture display", "切换显示器")),
+            (true, local("Host desktop resolution", "主机桌面分辨率")),
+        ] {
+            if !items.iter().any(|item| item.desktop == is_desktop) {
+                continue;
+            }
+            if let Some(choices) = Menu::new() {
+                for item in items.iter().filter(|item| item.desktop == is_desktop) {
+                    let flags = if item.current {
+                        CHECKED | DISABLED
+                    } else {
+                        disabled
+                    };
+                    choices.append(flags, item.token as usize, &item.title.replace('&', "&&"));
+                }
+                menu.submenu(choices, label);
+            }
+        }
+        menu.append(disabled, 42, local("Refresh displays", "刷新显示器列表"));
         let status = match desktop_status {
             DISPLAY_PENDING => local("Applying display settings…", "正在应用显示设置…"),
             DISPLAY_APPLIED => local("Display settings confirmed by host", "主机已确认显示设置"),
@@ -587,6 +699,59 @@ mod tests {
             }
         );
         assert_eq!(menu_action(99), MenuAction::default());
+        assert_eq!(
+            menu_action(42),
+            MenuAction {
+                kind: DISPLAY_MODE,
+                value: REFRESH_DISPLAY_MENU
+            }
+        );
+        assert_eq!(
+            menu_action(1024),
+            MenuAction {
+                kind: DISPLAY_MODE,
+                value: 1024
+            }
+        );
+    }
+
+    #[test]
+    fn validates_complete_monitor_snapshots_before_replacing_them() {
+        let line = br#"{"command":"displayMenuSnapshot","data":"1000,1,1,E698BEE7A4BAE599A82631;1001,2,0,313932307831303830","protocolVersion":1}"#;
+        let items = parse_display_items(display_menu_payload(line).unwrap()).unwrap();
+        assert_eq!(
+            items[0],
+            DisplayItem {
+                token: 1000,
+                desktop: false,
+                current: true,
+                title: "显示器&1".to_owned()
+            }
+        );
+        assert_eq!(
+            items[1],
+            DisplayItem {
+                token: 1001,
+                desktop: true,
+                current: false,
+                title: "1920x1080".to_owned()
+            }
+        );
+        assert_eq!(parse_display_items(b""), Some(Vec::new()));
+        for malformed in [
+            &b"999,1,1,41"[..],
+            b"1000,1,2,41",
+            b"1000,1,1,4",
+            b"1000,1,1,00",
+            b"1000,2,0,ff",
+            b"1000,1,1,41;1000,2,1,42",
+        ] {
+            assert_eq!(parse_display_items(malformed), None);
+        }
+        assert!(display_menu_payload(
+            br#"{"command":"displayMenuSnapshot","data":"","protocolVersion":2}"#
+        )
+        .is_none());
     }
 
     #[test]

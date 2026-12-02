@@ -865,7 +865,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             token.ThrowIfCancellationRequested();
             if (_closed || SelectedHost?.Id != host.Id) return;
             var launchProfile = profile with { ContentAdaptive = false };
-            var liveSettings = inventory.SupportsVirtualDesktopResize ? new LiveDisplaySession(endpoint, sessionId, token) : null;
+            var liveSettings = inventory.SupportsLiveSessionDisplays ? new LiveDisplaySession(endpoint, sessionId, token) : null;
             _launchingQt = true;
             try {
                 launched = await _qtMoonlight.LaunchStreamAsync(endpoint, appName, launchProfile, token,
@@ -885,7 +885,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             }
             _activePrivacy = privacy;
             _activeStream = launched; _activeHost = host; _activeApp = appName;
-            if (display?.IsVirtual == true) _liveDesktop = liveSettings;
+            if (display?.IsVirtual == true && inventory.SupportsVirtualDesktopResize) _liveDesktop = liveSettings;
             ToggleVirtualGamepadButton.IsEnabled = _activeEngineChannel?.IsConnected == true;
             UpdateVirtualGamepadOverlay();
             CancelPreparationButton.Visibility = Visibility.Collapsed;
@@ -992,6 +992,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
     {
         VideoThroughputHistory? legacyThroughput = null;
         var nextDiagnosticLog = DateTimeOffset.MinValue;
+        var liveDisplay = liveSettings is null ? null : new LiveDisplayCoordinator(_companion, liveSettings.Endpoint, liveSettings.Id);
         try
         {
             if (!profile.AutoBitrate)
@@ -1000,8 +1001,12 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             await foreach (var sample in channel.ReadTelemetryAsync(token))
             {
                 _lastEngineTelemetry = sample;
-                if (sample.DisplayModeRequest != 0 && liveSettings != null)
-                    await ApplyStreamModeAsync(channel, liveSettings, sample.DisplayModeRequest);
+                if (liveDisplay != null && _activeEngineChannel == channel && !_closed)
+                {
+                    var status = await liveDisplay.HandleTelemetryAsync(channel, sample, token);
+                    if (status != null && _activeEngineChannel == channel && !_closed && !token.IsCancellationRequested)
+                        ScreenStatusText.Text = status;
+                }
                 if (sample.HistoricalReceivedKbps is not int historicalKbps)
                 {
                     legacyThroughput ??= new VideoThroughputHistory();
@@ -1034,26 +1039,6 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
         catch (OperationCanceledException) { }
         catch (Exception error) { await ClientLog.WriteAsync("Engine telemetry stopped: " + error); }
-    }
-
-    private async Task ApplyStreamModeAsync(PiuLinkEngineChannel channel, LiveDisplaySession session, int selection)
-    {
-        if (_activeEngineChannel != channel || _closed) return;
-        int? appliedFps = null;
-        string status;
-        try
-        {
-            var mode = await _companion.RequestLiveStreamModeAsync(session.Endpoint, session.Id, selection, session.Token);
-            status = $"主机已确认 {mode.Width} × {mode.Height} · {mode.Fps} FPS。";
-            appliedFps = mode.Fps;
-        }
-        catch (Exception error) when (!session.Token.IsCancellationRequested)
-        {
-            status = error.Message;
-        }
-        if (_activeEngineChannel != channel || _closed || session.Token.IsCancellationRequested) return;
-        ScreenStatusText.Text = status;
-        await channel.SendAsync(PiuLinkEngineCommand.ReportDisplayModeResult(appliedFps), session.Token);
     }
 
     private static string AdaptiveLabel(PiuLinkEngineTelemetry sample) => sample.ContentAdaptiveState switch

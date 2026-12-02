@@ -68,7 +68,7 @@ index 7b493781..39cb59df 100644
          Q_UNREACHABLE();
      }
 diff --git a/app/streaming/piulinkbridge.cpp b/app/streaming/piulinkbridge.cpp
-index 67a56a19..d8da743d 100644
+index 67a56a19..2da1ae40 100644
 --- a/app/streaming/piulinkbridge.cpp
 +++ b/app/streaming/piulinkbridge.cpp
 @@ -5,6 +5,7 @@
@@ -94,7 +94,12 @@ index 67a56a19..d8da743d 100644
  SRWLOCK statsLock = SRWLOCK_INIT;
  BridgeStats latestStats;
  int ceilingKbps = 0;
-@@ -81,7 +90,7 @@ void handleCommand(const std::string& line) {
+@@ -77,11 +86,12 @@ const char* codecName(int format) {
+ 
+ 
+ void handleCommand(const std::string& line) {
++    if (pl_client_stream_display_menu_update(reinterpret_cast<const uint8_t*>(line.data()), line.size())) return;
+     int value = 0;
      const int kind = pl_client_bridge_command(
          reinterpret_cast<const unsigned char*>(line.data()), line.size(), ceilingKbps, &value);
      if (kind == 1) {
@@ -103,7 +108,7 @@ index 67a56a19..d8da743d 100644
          autoTargetKbps = value;
          bitrateRequested = true;
          lastBitrateAttempt = GetTickCount();
-@@ -93,6 +102,16 @@ void handleCommand(const std::string& line) {
+@@ -93,6 +103,16 @@ void handleCommand(const std::string& line) {
          lastAdaptiveAttempt = GetTickCount();
          LiSendPiuLinkControl(3, value);
      }
@@ -120,7 +125,7 @@ index 67a56a19..d8da743d 100644
      else {
          int gamepad[7];
          if (pl_client_bridge_virtual_gamepad(
-@@ -107,6 +126,32 @@ void handleCommand(const std::string& line) {
+@@ -107,6 +127,32 @@ void handleCommand(const std::string& line) {
      }
  }
  
@@ -153,7 +158,7 @@ index 67a56a19..d8da743d 100644
  void sendTelemetry(DWORD elapsedMs, PlClientThroughputHistory* throughputHistory) {
      BridgeStats stats;
      AcquireSRWLockShared(&statsLock);
-@@ -124,10 +169,24 @@ void sendTelemetry(DWORD elapsedMs, PlClientThroughputHistory* throughputHistory
+@@ -124,10 +170,24 @@ void sendTelemetry(DWORD elapsedMs, PlClientThroughputHistory* throughputHistory
          statsCurrent ? stats.networkDroppedPercent : 0;
      const auto lowerQuartileKbps = pl_client_throughput_observe(
          throughputHistory, sampleTime, static_cast<uint32_t>((std::max)(0, receivedKbps)));
@@ -180,7 +185,7 @@ index 67a56a19..d8da743d 100644
          if (!autoBitrateQuerySent) {
              // Query the negotiated encoder rate before changing it. The RTSP
              // budget also includes FEC and audio and must not be sent as a
-@@ -175,7 +234,7 @@ void sendTelemetry(DWORD elapsedMs, PlClientThroughputHistory* throughputHistory
+@@ -175,7 +235,7 @@ void sendTelemetry(DWORD elapsedMs, PlClientThroughputHistory* throughputHistory
              }
          }
      }
@@ -189,7 +194,7 @@ index 67a56a19..d8da743d 100644
          lastBitrateAttempt = now;
          LiSendPiuLinkControl(1, autoTargetKbps);
      }
-@@ -184,7 +243,7 @@ void sendTelemetry(DWORD elapsedMs, PlClientThroughputHistory* throughputHistory
+@@ -184,7 +244,7 @@ void sendTelemetry(DWORD elapsedMs, PlClientThroughputHistory* throughputHistory
          LiSendPiuLinkControl(3, adaptiveRequested ? 1 : 0);
      }
      const bool adaptiveConfirmed = adaptiveAck == (adaptiveRequested ? 2 : 1);
@@ -198,13 +203,13 @@ index 67a56a19..d8da743d 100644
          (bitrateAck > 0 ? bitrateAck : autoTargetKbps);
      latestReceivedKbps.store(receivedKbps);
      historicalReceivedKbps.store(lowerQuartileKbps);
-@@ -203,11 +262,12 @@ void sendTelemetry(DWORD elapsedMs, PlClientThroughputHistory* throughputHistory
+@@ -203,11 +263,12 @@ void sendTelemetry(DWORD elapsedMs, PlClientThroughputHistory* throughputHistory
          "\"contentAdaptiveConfirmed\":%s,\"contentAdaptiveState\":\"%s\","
          "\"framesPerSecond\":%.3f,\"networkDroppedPercent\":%.3f,"
          "\"jitterDroppedPercent\":%.3f,\"roundTripTimeMs\":%d,"
 -        "\"roundTripVarianceMs\":%d,\"decodeTimeMs\":%.3f,\"renderTimeMs\":%.3f}\n",
 +        "\"roundTripVarianceMs\":%d,\"decodeTimeMs\":%.3f,\"renderTimeMs\":%.3f,"
-+        "\"displayModeRequest\":%d,\"autoBitrateActive\":%s}\n",
++        "\"displayModeRequest\":%d,\"displayMenuSupported\":true,\"autoBitrateActive\":%s}\n",
          ++sequence, stats.codec, ceilingKbps, autoTargetKbps, engineTarget, receivedMbps, lowerQuartileKbps,
          adaptiveRequested ? "true" : "false", adaptiveConfirmed ? "true" : "false", adaptiveState,
          statsCurrent ? stats.fps : 0, lossPercent, statsCurrent ? stats.jitterDroppedPercent : 0, stats.rtt,
@@ -213,7 +218,7 @@ index 67a56a19..d8da743d 100644
      if (pipeHandle != INVALID_HANDLE_VALUE && length > 0 && length < static_cast<int>(sizeof(json))) {
          DWORD written;
          WriteFile(pipeHandle, json, static_cast<DWORD>(length), &written, nullptr);
-@@ -230,6 +290,7 @@ DWORD WINAPI workerProc(void*) {
+@@ -230,6 +291,7 @@ DWORD WINAPI workerProc(void*) {
      }
      if (pipeHandle == INVALID_HANDLE_VALUE && !autoBitrateState) return 0;
  
@@ -221,7 +226,7 @@ index 67a56a19..d8da743d 100644
      std::string input;
      DWORD lastTelemetry = GetTickCount();
      while (!stopping) {
-@@ -256,6 +317,7 @@ DWORD WINAPI workerProc(void*) {
+@@ -256,6 +318,7 @@ DWORD WINAPI workerProc(void*) {
              }
              if (input.size() > 65536) input.clear();
          }
@@ -229,7 +234,7 @@ index 67a56a19..d8da743d 100644
          DWORD now = GetTickCount();
          DWORD elapsed = now - lastTelemetry;
          if (elapsed >= 1000) {
-@@ -268,6 +330,7 @@ DWORD WINAPI workerProc(void*) {
+@@ -268,6 +331,7 @@ DWORD WINAPI workerProc(void*) {
          CloseHandle(pipeHandle);
          pipeHandle = INVALID_HANDLE_VALUE;
      }
@@ -237,7 +242,7 @@ index 67a56a19..d8da743d 100644
      return 0;
  }
  }
-@@ -287,6 +350,13 @@ void PiuLinkBridgeStart(int initialBitrateKbps, int configuredCapKbps, int fps,
+@@ -287,6 +351,13 @@ void PiuLinkBridgeStart(int initialBitrateKbps, int configuredCapKbps, int fps,
      autoBitrateUnavailable = false;
      lastConfirmedKbps = 0;
      consumedStatsTime = 0;
@@ -251,7 +256,7 @@ index 67a56a19..d8da743d 100644
      AcquireSRWLockExclusive(&statsLock);
      latestStats = {};
      ReleaseSRWLockExclusive(&statsLock);
-@@ -359,6 +429,18 @@ void PiuLinkBridgePublishVideoStats(const VIDEO_STATS& stats, int videoFormat) {
+@@ -359,6 +430,18 @@ void PiuLinkBridgePublishVideoStats(const VIDEO_STATS& stats, int videoFormat) {
      ReleaseSRWLockExclusive(&statsLock);
  }
  

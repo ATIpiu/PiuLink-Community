@@ -81,6 +81,27 @@ internal static partial class DisplayTopologyService
     private static string OutputKey(string path) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path.ToUpperInvariant())));
 
+    internal static Dictionary<string, string> ActiveSessionOutputKeys(
+        IEnumerable<(string DeviceId, string WindowsSource)> devices)
+    {
+        var active = ReadActive().Paths.Select(path => (
+            Source: GetSourceName(path), DevicePath: GetTargetName(path).DevicePath)).ToArray();
+        var pairs = new List<(string DeviceId, string Key)>();
+        foreach (var (deviceId, windowsSource) in devices)
+        {
+            if (string.IsNullOrWhiteSpace(windowsSource)) continue;
+            var matches = active.Where(path => !string.IsNullOrWhiteSpace(path.DevicePath) &&
+                    DisplayNamesEqual(path.Source, windowsSource))
+                .Select(path => path.DevicePath).Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+            if (matches is [var match]) pairs.Add((deviceId, OutputKey(match)));
+        }
+        return pairs.GroupBy(item => item.Key)
+            .Where(group => group.Count() == 1).Select(group => group.Single())
+            .GroupBy(item => item.DeviceId, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() == 1).Select(group => group.Single())
+            .ToDictionary(item => item.DeviceId, item => item.Key, StringComparer.OrdinalIgnoreCase);
+    }
+
     internal static string? CaptureOutputKey(string? source, string? name)
     {
         var active = ReadActive().Paths;

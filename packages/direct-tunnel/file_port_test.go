@@ -45,8 +45,16 @@ type connectedFixtureUDP struct {
 func (c connectedFixtureUDP) Write(p []byte) (int, error) { return c.WriteToUDP(p, c.peer) }
 
 func TestReverseFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
-	for _, sourceSupports := range []bool{true, false} {
-		t.Run(fmt.Sprintf("source_supports=%t", sourceSupports), func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		supports  bool
+		localPort uint16
+	}{
+		{"Android", true, 0},
+		{"WindowsDesktop", true, DesktopFileReceivePort},
+		{"legacySource", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
 			local := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
@@ -99,7 +107,7 @@ func TestReverseFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
 				hostResult <- result{session, err}
 			}()
 			source, err := startWithRendezvous(ctx, Config{Lease: lease, ClientID: "source", Role: RoleSource,
-				ReverseFileTransfer: sourceSupports, EphemeralFilePort: true,
+				ReverseFileTransfer: tc.supports, EphemeralFilePort: true, ReverseFileTargetPort: tc.localPort,
 				TCPPorts: []uint16{FileTransferPort}, UDPPorts: []uint16{udpPort}}, discover)
 			host := <-hostResult
 			if host.session != nil {
@@ -112,13 +120,21 @@ func TestReverseFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
 				t.Fatalf("start source: %v, host: %v", err, host.err)
 			}
 			port := host.session.FileTransferLocalPort()
-			if (port != 0) != sourceSupports {
+			if (port != 0) != tc.supports || source.SupportsReverseFileTransfer() != tc.supports {
 				t.Fatalf("negotiated reverse port = %d", port)
 			}
-			if !sourceSupports {
+			if uploadPort := source.FileTransferLocalPort(); uploadPort < 1 || uploadPort == int(FileTransferPort) ||
+				uploadPort == int(tc.localPort) {
+				t.Fatalf("invalid local upload port %d", uploadPort)
+			}
+			if !tc.supports {
 				return
 			}
-			receiver, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(FileTransferPort)})
+			receivePort := tc.localPort
+			if receivePort == 0 {
+				receivePort = FileTransferPort
+			}
+			receiver, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(receivePort)})
 			if err != nil {
 				t.Skipf("receiver port is already occupied; run in a separate network namespace: %v", err)
 			}
@@ -149,23 +165,27 @@ func TestReverseFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
 				}
 			}
 			verify(outgoing, incoming, "file sent from Windows")
-			verify(incoming, outgoing, "saved ACK from Android receiver")
+			verify(incoming, outgoing, "saved ACK from receiver")
 
-			probe, err := host.session.connection.OpenStreamSync(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer probe.Close()
-			_ = probe.SetDeadline(deadline)
-			header := []byte{'P', 'T', 1, 0, 0}
-			binary.BigEndian.PutUint16(header[3:5], 48011)
-			if _, err := probe.Write(header); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := probe.Read(make([]byte, 1)); err == nil {
-				t.Fatal("source accepted a reverse request for a non-file port")
-			} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-				t.Fatal("source did not actively reject the non-file port")
+			for _, requested := range []uint16{48011, DesktopFileReceivePort} {
+				probe, err := host.session.connection.OpenStreamSync(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = probe.SetDeadline(deadline)
+				header := []byte{'P', 'T', 1, 0, 0}
+				binary.BigEndian.PutUint16(header[3:5], requested)
+				if _, err := probe.Write(header); err != nil {
+					_ = probe.Close()
+					t.Fatal(err)
+				}
+				_, err = probe.Read(make([]byte, 1))
+				_ = probe.Close()
+				if err == nil {
+					t.Fatalf("source accepted a reverse request for %d", requested)
+				} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+					t.Fatalf("source did not actively reject the non-file port %d", requested)
+				}
 			}
 		})
 	}

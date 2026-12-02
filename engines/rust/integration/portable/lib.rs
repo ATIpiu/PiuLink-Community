@@ -97,6 +97,13 @@ mod client_soundio;
 mod client_termination;
 #[cfg(target_os = "windows")]
 mod client_stream_bar;
+#[cfg(target_os = "windows")]
+#[path = "../wire/pair_client.rs"]
+mod client_pair;
+#[cfg(any(target_os = "windows", test))]
+mod client_headless_launch;
+#[cfg(target_os = "windows")]
+mod client_key_mapping_window;
 #[cfg(any(target_os = "windows", test))]
 mod windows_bridge_policy;
 #[cfg(any(target_os = "windows", test))]

@@ -28,12 +28,13 @@ type inputConfig struct {
 }
 
 type event struct {
-	Type             string        `json:"type"`
-	Reason           string        `json:"reason,omitempty"`
-	Message          string        `json:"message,omitempty"`
-	Peer             string        `json:"peer,omitempty"`
-	FileTransferPort int           `json:"fileTransferPort,omitempty"`
-	Stats            *tunnel.Stats `json:"stats,omitempty"`
+	Type                string        `json:"type"`
+	Reason              string        `json:"reason,omitempty"`
+	Message             string        `json:"message,omitempty"`
+	Peer                string        `json:"peer,omitempty"`
+	FileTransferPort    int           `json:"fileTransferPort,omitempty"`
+	ReverseFileTransfer bool          `json:"reverseFileTransfer,omitempty"`
+	Stats               *tunnel.Stats `json:"stats,omitempty"`
 }
 
 func main() {
@@ -86,6 +87,14 @@ func run() error {
 	if err := decoder.Decode(&input); err != nil {
 		return fmt.Errorf("read tunnel configuration from stdin: %w", err)
 	}
+	desktopFiles := len(os.Args) == 2 && os.Args[1] == "--windows-file-transfer"
+	if desktopFiles && input.Role != tunnel.RoleSource {
+		return errors.New("Windows file transfer mode requires the source role")
+	}
+	var receiverPort uint16
+	if desktopFiles {
+		receiverPort = tunnel.DesktopFileReceivePort
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	// The parent owns stdin. Closing it also tears down pending ICE checks.
@@ -94,7 +103,9 @@ func run() error {
 		Lease: input.Lease, ClientID: input.ClientID, Role: input.Role,
 		ListenHost: input.ListenHost, ForwardHost: input.ForwardHost,
 		TCPPorts: input.TCPPorts, UDPPorts: input.UDPPorts,
-		ReverseFileTransfer: input.ReverseFileTransfer,
+		EphemeralFilePort:     desktopFiles,
+		ReverseFileTransfer:   input.ReverseFileTransfer || desktopFiles,
+		ReverseFileTargetPort: receiverPort,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -103,7 +114,8 @@ func run() error {
 		return err
 	}
 	defer session.Close()
-	writeEvent(event{Type: "ready", Peer: session.PeerAddress(), FileTransferPort: session.FileTransferLocalPort()})
+	writeEvent(event{Type: "ready", Peer: session.PeerAddress(), FileTransferPort: session.FileTransferLocalPort(),
+		ReverseFileTransfer: session.SupportsReverseFileTransfer()})
 
 	wait := make(chan error, 1)
 	go func() { wait <- session.Wait() }()

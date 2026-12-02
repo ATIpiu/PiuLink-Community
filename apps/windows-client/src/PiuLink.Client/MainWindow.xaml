@@ -579,6 +579,7 @@
                   <Button x:Name="RefreshHostButton" Content="刷新" Click="RefreshHost_Click" Margin="0,0,8,0" />
                   <Button x:Name="PairHostButton" Content="配对" Click="PairHost_Click" Margin="0,0,8,0" />
                   <Button x:Name="WakeHostButton" Content="唤醒" Click="WakeHost_Click" Margin="0,0,8,0" IsEnabled="False" />
+                  <Button Content="文件传输" Click="OpenFileTransfer_Click" Margin="0,0,8,0" />
                   <ToggleButton x:Name="MoreHostActions" Content="更多操作" Style="{StaticResource DisclosureButton}" />
                 </WrapPanel>
                 <WrapPanel Grid.Row="2" Margin="0,8,0,0">

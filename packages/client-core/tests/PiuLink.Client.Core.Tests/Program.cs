@@ -43,6 +43,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Windows device identity produces verifiable signatures without exporting its key", DeviceKeyTests.Run),
     ("Matches Host companion contract and preserves desktop preferences", CompanionTests.Run),
     ("Changes a live stream only after the Host confirms the requested mode", CompanionTests.VerifyLiveStreamModes),
+    ("Switches and resizes live displays by their confirmed session identity", CompanionTests.VerifyLiveDisplays),
     ("Times out on incomplete serverinfo without treating caller cancellation as timeout", CompanionTests.IncompleteServerInfo),
     ("Clipboard keeps newer copies and does not echo remotely applied text", StreamClipboardTests.Run),
     ("LAN discovery retains a valid Host alongside a malformed response", CompanionTests.DiscoverMixedResponses),
@@ -520,6 +521,15 @@ static async Task PersistHosts()
         var actual = await repository.LoadAsync();
         Equal(1, actual.Count);
         Equal(expected, actual[0]);
+        var additional = Enumerable.Range(1, 6)
+            .Select(i => new HostProfile(Guid.NewGuid(), $"PC {i}", $"desk-{i}.local", DateTimeOffset.UtcNow))
+            .ToArray();
+        await Task.WhenAll(additional.Select(host =>
+            new JsonHostRepository(repository.FilePath).MutateAsync(current => [.. current, host])));
+        var updated = await repository.LoadAsync();
+        Equal(1 + additional.Length, updated.Count);
+        True(updated.Any(host => host.Id == expected.Id));
+        True(additional.All(added => updated.Any(host => host.Id == added.Id)));
     }
     finally
     {

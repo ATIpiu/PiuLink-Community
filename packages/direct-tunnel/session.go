@@ -52,6 +52,9 @@ type Session struct {
 // FileTransferLocalPort is the source-side listener for the remote file receiver.
 func (s *Session) FileTransferLocalPort() int { return s.fileTransferPort }
 
+// SupportsReverseFileTransfer reports the authenticated peer's agreement to forward file pushes.
+func (s *Session) SupportsReverseFileTransfer() bool { return s.reverseFileTransfer }
+
 type authMessage struct {
 	Version      int    `json:"version"`
 	Type         string `json:"type"`

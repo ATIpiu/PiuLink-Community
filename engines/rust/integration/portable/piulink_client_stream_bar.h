@@ -51,6 +51,7 @@ bool pl_client_stream_bar_draw(uint32_t* pixels, size_t pixel_count, bool chines
 PlStreamMenuAction pl_client_stream_menu_show(void* window, const PlStreamMenuState* state,
                                               PlStreamMenuTick tick, void* context);
 void pl_client_stream_display_reset(void);
+bool pl_client_stream_display_menu_update(const uint8_t* data, size_t len);
 void pl_client_stream_display_queue(int32_t value);
 int32_t pl_client_stream_display_take(void);
 bool pl_client_stream_display_finish(bool applied);

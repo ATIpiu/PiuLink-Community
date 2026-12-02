@@ -1,0 +1,486 @@
+diff --git a/app/app.pro b/app/app.pro
+index 7912b44b..c8812bb8 100644
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -36,6 +36,9 @@ DEFINES += QT_DEPRECATED_WARNINGS
+ DEFINES += QT_DISABLE_DEPRECATED_BEFORE=0x060000    # disables all the APIs deprecated before Qt 6.0.0
+ 
+ win32 {
++    SOURCES += cli/piulinkheadless.cpp
++    HEADERS += cli/piulinkheadless.h
++
+     contains(QT_ARCH, i386) {
+         LIBS += -L$$PWD/../libs/windows/lib/x86
+         INCLUDEPATH += $$PWD/../libs/windows/include/x86
+diff --git a/app/cli/piulinkheadless.cpp b/app/cli/piulinkheadless.cpp
+new file mode 100644
+index 00000000..6fafafa6
+--- /dev/null
++++ b/app/cli/piulinkheadless.cpp
+@@ -0,0 +1,289 @@
++#include "piulinkheadless.h"
++
++#include "backend/computermanager.h"
++#include "backend/computerseeker.h"
++#include "backend/nvhttp.h"
++#include "cli/listapps.h"
++#include "cli/pair.h"
++#include "piulink_client_headless_launch.h"
++#include "piulinkstartuptiming.h"
++#include "streaming/session.h"
++
++#include <QGuiApplication>
++#include <QThreadPool>
++#include <QTimer>
++#include <algorithm>
++#include <cstdio>
++#include <memory>
++
++namespace {
++
++class HeadlessPlayer final : public QObject
++{
++public:
++    HeadlessPlayer(ComputerManager& computers, QString host, QString appName,
++                   StreamingPreferences* preferences, int command, QObject* parent)
++        : QObject(parent),
++          m_Seeker(&computers, host),
++          m_Host(std::move(host)),
++          m_AppName(std::move(appName)),
++          m_Preferences(preferences),
++          m_Command(command),
++          m_State(pl_client_headless_new(command), pl_client_headless_free)
++    {
++        connect(&m_Seeker, &ComputerSeeker::computerFound, this, [this](NvComputer* computer) {
++            m_Computer = computer;
++            // Leave the ComputerManager callback before making new requests.
++            QTimer::singleShot(0, this, [this] { useHost(); });
++        });
++        connect(&m_Seeker, &ComputerSeeker::errorTimeout, this, [this] {
++            requestFailed(tr("Failed to connect to %1").arg(m_Host));
++        });
++    }
++
++    void start()
++    {
++        if (m_Command == PL_HEADLESS_STREAM) {
++            PiuLinkStartupTimingEnable();
++        }
++        m_Seeker.start(30000);
++    }
++
++private:
++    void useHost()
++    {
++        PiuLinkStartupTimingMark("computer_found");
++        QString unpairedError;
++        {
++            QReadLocker locker(&m_Computer->lock);
++            if (m_Computer->pairState != NvComputer::PS_PAIRED) {
++                unpairedError = tr("Computer %1 has not been paired.").arg(m_Computer->name);
++            }
++        }
++        if (!unpairedError.isEmpty()) {
++            requestFailed(unpairedError);
++            return;
++        }
++        dispatch(PL_HEADLESS_HOST_PAIRED);
++    }
++
++    void readApps()
++    {
++        PiuLinkStartupTimingMark("app_list_wait_begin");
++        QVector<NvApp> apps;
++        try {
++            // Fetch over the existing authenticated, certificate-pinned connection.
++            NvHTTP http(m_Computer);
++            apps = http.getAppList();
++        } catch (const GfeHttpResponseException& error) {
++            requestFailed(error.toQString());
++            return;
++        } catch (const QtNetworkReplyException& error) {
++            requestFailed(error.toQString());
++            return;
++        }
++
++        auto app = std::find_if(apps.cbegin(), apps.cend(), [this](const NvApp& candidate) {
++            return candidate.name.compare(m_AppName, Qt::CaseInsensitive) == 0;
++        });
++        if (app == apps.cend()) {
++            requestFailed(tr("Failed to find application %1").arg(m_AppName));
++            return;
++        }
++        m_App = *app;
++        PiuLinkStartupTimingMark("app_selected");
++
++        int currentGame;
++        {
++            QReadLocker locker(&m_Computer->lock);
++            currentGame = m_Computer->currentGameId;
++        }
++        if (currentGame == 0 || currentGame == m_App.id) {
++            dispatch(PL_HEADLESS_REQUEST_READY);
++            return;
++        }
++
++        m_ConflictGame = currentGame;
++        for (const NvApp& candidate : apps) {
++            if (candidate.id == m_ConflictGame) {
++                m_ConflictName = candidate.name;
++                break;
++            }
++        }
++        dispatch(PL_HEADLESS_APP_CONFLICT);
++    }
++
++    void confirmAppChange()
++    {
++        const QString question = QCoreApplication::translate(
++            "CliStartStreamSegue",
++            "Are you sure you want to quit %1? Any unsaved progress will be lost.")
++            .arg(m_ConflictName.isEmpty() ? tr("the running application") : m_ConflictName);
++        const bool approved = pl_client_headless_confirm(question.utf16());
++        dispatch(approved ? PL_HEADLESS_CHANGE_APPROVED : PL_HEADLESS_CHANGE_DECLINED);
++    }
++
++    void stopApp()
++    {
++        try {
++            NvHTTP http(m_Computer);
++            const int currentGame = NvHTTP::getCurrentGame(http.getServerInfo(NvHTTP::NVLL_ERROR));
++            if (currentGame != 0 && m_Command == PL_HEADLESS_STREAM && currentGame != m_ConflictGame) {
++                requestFailed(tr("The running application changed before it could be stopped. Connect again."));
++                return;
++            }
++            if (currentGame != 0) {
++                // quitApp verifies that the Host actually reached idle.
++                http.quitApp();
++            }
++        } catch (const GfeHttpResponseException& error) {
++            requestFailed(error.getStatusCode() == 599
++                ? tr("You must quit the game on the host PC manually or use the device that originally started the game.")
++                : error.toQString());
++            return;
++        } catch (const QtNetworkReplyException& error) {
++            requestFailed(error.toQString());
++            return;
++        }
++
++        {
++            QWriteLocker locker(&m_Computer->lock);
++            m_Computer->currentGameId = 0;
++        }
++        dispatch(PL_HEADLESS_QUIT_CONFIRMED);
++    }
++
++    void startStream()
++    {
++        auto* session = new Session(m_Computer, m_App, m_Preferences);
++        session->setParent(this);
++        connect(session, &Session::stageFailed, this,
++                [this](const QString& stage, int error, const QString& ports) {
++            qCritical().noquote() << tr("Starting %1 failed: Error %2").arg(stage).arg(error);
++            if (!ports.isEmpty()) qCritical().noquote() << tr("Check your firewall and port forwarding rules for port(s): %1").arg(ports);
++            dispatch(PL_HEADLESS_STREAM_FAILED);
++        });
++        connect(session, &Session::displayLaunchError, this, [this](const QString& message) {
++            qCritical().noquote() << message;
++            dispatch(PL_HEADLESS_STREAM_FAILED);
++        });
++        connect(session, &Session::displayLaunchWarning, this, [](const QString& message) {
++            qWarning().noquote() << message;
++        });
++        connect(session, &Session::connectionStarted, this, [this] {
++            dispatch(PL_HEADLESS_STREAM_CONNECTED);
++        });
++        connect(session, &Session::sessionFinished, this, [](int portTestResult) {
++            if (portTestResult != 0 && portTestResult != -1) {
++                qWarning().noquote() << tr("The local network blocked some streaming ports.");
++            }
++        });
++        connect(session, &Session::readyForDeletion, this, [this] {
++            dispatch(PL_HEADLESS_STREAM_RELEASED);
++        });
++
++        // SDL creates and owns the only streaming window.
++        session->exec(nullptr);
++    }
++
++    void requestFailed(const QString& message)
++    {
++        qCritical().noquote() << message;
++        dispatch(PL_HEADLESS_REQUEST_FAILED);
++    }
++
++    void dispatch(int event)
++    {
++        switch (pl_client_headless_event(m_State.get(), event)) {
++        case PL_HEADLESS_READ_APPS:
++            readApps();
++            break;
++        case PL_HEADLESS_ASK_BEFORE_QUIT:
++            confirmAppChange();
++            break;
++        case PL_HEADLESS_STOP_APP:
++            stopApp();
++            break;
++        case PL_HEADLESS_START_STREAM:
++            startStream();
++            break;
++        case PL_HEADLESS_EXIT_SUCCESS:
++            QCoreApplication::exit(0);
++            break;
++        case PL_HEADLESS_EXIT_FAILURE:
++            QCoreApplication::exit(1);
++            break;
++        case PL_HEADLESS_EXIT_CANCELED:
++            QCoreApplication::exit(2);
++            break;
++        }
++    }
++
++    ComputerSeeker m_Seeker;
++    QString m_Host;
++    QString m_AppName;
++    StreamingPreferences* m_Preferences;
++    int m_Command;
++    std::unique_ptr<PlHeadlessLaunch, decltype(&pl_client_headless_free)> m_State;
++    NvComputer* m_Computer = nullptr;
++    NvApp m_App;
++    int m_ConflictGame = 0;
++    QString m_ConflictName;
++};
++
++}
++
++int runHeadlessClient(QGuiApplication& app, GlobalCommandLineParser::ParseResult command)
++{
++    const auto arguments = app.arguments();
++    auto* preferences = StreamingPreferences::get();
++    ComputerManager computers(preferences);
++    QObject commandLifetime;
++    app.setQuitOnLastWindowClosed(false);
++
++    switch (command) {
++    case GlobalCommandLineParser::StreamRequested: {
++        StreamCommandLineParser parser;
++        parser.parse(arguments, preferences);
++        auto* player = new HeadlessPlayer(computers, parser.getHost(), parser.getAppName(),
++                                          preferences, PL_HEADLESS_STREAM, &commandLifetime);
++        qInfo("PIULINK_HEADLESS command=stream");
++        QTimer::singleShot(0, player, [player] { player->start(); });
++        break;
++    }
++    case GlobalCommandLineParser::QuitRequested: {
++        QuitCommandLineParser parser;
++        parser.parse(arguments);
++        auto* player = new HeadlessPlayer(computers, parser.getHost(), {},
++                                          preferences, PL_HEADLESS_QUIT, &commandLifetime);
++        qInfo("PIULINK_HEADLESS command=quit");
++        QTimer::singleShot(0, player, [player] { player->start(); });
++        break;
++    }
++    case GlobalCommandLineParser::PairRequested: {
++        PairCommandLineParser parser;
++        parser.parse(arguments);
++        auto* launcher = new CliPair::Launcher(parser.getHost(), parser.getPredefinedPin(), &commandLifetime);
++        QTimer::singleShot(0, launcher, [&computers, launcher] { launcher->execute(&computers); });
++        break;
++    }
++    case GlobalCommandLineParser::ListRequested: {
++        ListCommandLineParser parser;
++        parser.parse(arguments);
++        auto* launcher = new CliListApps::Launcher(parser.getHost(), parser, &commandLifetime);
++        QTimer::singleShot(0, launcher, [&computers, launcher] { launcher->execute(&computers); });
++        break;
++    }
++    default:
++        return 1;
++    }
++
++    const int exitCode = app.exec();
++    // These tasks retain references to the paired host and must finish before
++    // the command lifetime and ComputerManager go away.
++    QThreadPool::globalInstance()->waitForDone();
++    fflush(stderr);
++    fflush(stdout);
++    return exitCode;
++}
++
+diff --git a/app/cli/piulinkheadless.h b/app/cli/piulinkheadless.h
+new file mode 100644
+index 00000000..e0d976e9
+--- /dev/null
++++ b/app/cli/piulinkheadless.h
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include "cli/commandlineparser.h"
++
++class QGuiApplication;
++
++int runHeadlessClient(QGuiApplication& app, GlobalCommandLineParser::ParseResult command);
++
+diff --git a/app/main.cpp b/app/main.cpp
+index 503bf0f0..e7f22cba 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -38,6 +38,10 @@
+ #include "cli/startstream.h"
+ #include "cli/pair.h"
+ #include "cli/commandlineparser.h"
++#ifdef Q_OS_WIN32
++#include "cli/piulinkheadless.h"
++#include "piulink_client_headless_launch.h"
++#endif
+ #include "path.h"
+ #include "utils.h"
+ #include "gui/computermodel.h"
+@@ -726,6 +730,17 @@ int main(int argc, char *argv[])
+     qputenv("SDL_VIDEO_WAYLAND_WMCLASS", "com.moonlight_stream.Moonlight");
+     qputenv("SDL_VIDEO_X11_WMCLASS", "com.moonlight_stream.Moonlight");
+ 
++#ifdef Q_OS_WIN32
++    static_assert(int(GlobalCommandLineParser::StreamRequested) == PL_HEADLESS_STREAM, "stream command ABI");
++    static_assert(int(GlobalCommandLineParser::QuitRequested) == PL_HEADLESS_QUIT, "quit command ABI");
++    static_assert(int(GlobalCommandLineParser::PairRequested) == PL_HEADLESS_PAIR, "pair command ABI");
++    static_assert(int(GlobalCommandLineParser::ListRequested) == PL_HEADLESS_LIST, "list command ABI");
++    if (pl_client_headless_route(int(commandLineParserResult), qEnvironmentVariableIsSet("PIULINK_QT_HEADLESS"))) {
++        IdentityManager::get();
++        return runHeadlessClient(app, commandLineParserResult);
++    }
++#endif
++
+     // Register our C++ types for QML
+     qmlRegisterType<ComputerModel>("ComputerModel", 1, 0, "ComputerModel");
+     qmlRegisterType<AppModel>("AppModel", 1, 0, "AppModel");
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+index 1388d179..d4ba087c 100644
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -19,6 +19,7 @@
+ #ifdef Q_OS_WIN32
+ #include "piulink_client_auto_bitrate.h"
+ #include "piulink_client_stream_bar.h"
++#include "piulink_client_headless_launch.h"
+ #include <QLocale>
+ // Scaling the icon down on Win32 looks dreadful, so render at lower res
+ #define ICON_SIZE 32
+@@ -57,6 +58,9 @@
+ #include <QCursor>
+ #include <QWindow>
+ #include <QScreen>
++#ifdef Q_OS_WIN32
++#include <QStyleHints>
++#endif
+ 
+ #include "piulink_client_termination.h"
+ #include "../piulinkstartuptiming.h"
+@@ -612,6 +616,7 @@ bool Session::initialize()
+         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                      "SDL_InitSubSystem(SDL_INIT_VIDEO) failed: %s",
+                      SDL_GetError());
++        emit displayLaunchError(tr("Unable to initialize the streaming display."));
+         return false;
+     }
+ 
+@@ -909,6 +914,9 @@ void Session::emitLaunchWarning(QString text)
+ {
+     // Emit the warning to the UI
+     emit displayLaunchWarning(text);
++    if (m_QtWindow == nullptr) {
++        return;
++    }
+ 
+     // Wait a little bit so the user can actually read what we just said.
+     // This wait is a little longer than the actual toast timeout (3 seconds)
+@@ -1266,7 +1274,6 @@ void Session::getWindowDimensions(int& x, int& y,
+     // Create our window on the same display that Qt's UI
+     // was being displayed on.
+     else {
+-        Q_ASSERT(m_QtWindow != nullptr);
+         if (m_QtWindow != nullptr) {
+             QScreen* screen = m_QtWindow->screen();
+             if (screen != nullptr) {
+@@ -1300,6 +1307,20 @@ void Session::getWindowDimensions(int& x, int& y,
+                             "Qt window is not associated with a QScreen!");
+             }
+         }
++#ifdef Q_OS_WIN32
++        else {
++            int x, y;
++            if (pl_client_headless_monitor_origin(&x, &y)) {
++                for (int i = 0; i < SDL_GetNumVideoDisplays(); ++i) {
++                    SDL_Rect bounds;
++                    if (SDL_GetDisplayBounds(i, &bounds) == 0 && bounds.x == x && bounds.y == y) {
++                        displayIndex = i;
++                        break;
++                    }
++                }
++            }
++        }
++#endif
+     }
+ 
+     SDL_Rect usableBounds;
+@@ -1994,6 +2015,7 @@ void Session::execInternal()
+             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                          "SDL_CreateWindow() failed: %s",
+                          SDL_GetError());
++            emit displayLaunchError(tr("Unable to open the streaming window."));
+ 
+             delete m_InputHandler;
+             m_InputHandler = nullptr;
+@@ -2005,33 +2027,33 @@ void Session::execInternal()
+ 
+     // HACK: Remove once proper Dark Mode support lands in SDL
+ #ifdef Q_OS_WIN32
++    BOOL darkModeEnabled = FALSE;
+     if (m_QtWindow != nullptr) {
+-        BOOL darkModeEnabled;
+-
+-        // Query whether dark mode is enabled for our Qt window (which tracks the OS dark mode state)
++        // The Qt window already tracks the OS appearance.
+         if (FAILED(DwmGetWindowAttribute((HWND)m_QtWindow->winId(), DWMWA_USE_IMMERSIVE_DARK_MODE, &darkModeEnabled, sizeof(darkModeEnabled))) &&
+             FAILED(DwmGetWindowAttribute((HWND)m_QtWindow->winId(), DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &darkModeEnabled, sizeof(darkModeEnabled)))) {
+             darkModeEnabled = FALSE;
+         }
++    }
++#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
++    else {
++        darkModeEnabled = QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
++    }
++#endif
+ 
+-        SDL_SysWMinfo info;
+-        SDL_VERSION(&info.version);
+-
+-        if (SDL_GetWindowWMInfo(m_Window, &info) && info.subsystem == SDL_SYSWM_WINDOWS) {
+-            // If dark mode is enabled, propagate that to our SDL window
+-            if (darkModeEnabled) {
+-                if (FAILED(DwmSetWindowAttribute(info.info.win.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkModeEnabled, sizeof(darkModeEnabled)))) {
+-                    DwmSetWindowAttribute(info.info.win.window, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &darkModeEnabled, sizeof(darkModeEnabled));
+-                }
++    SDL_SysWMinfo info;
++    SDL_VERSION(&info.version);
+ 
+-                // Toggle non-client rendering off and back on to ensure dark mode takes effect on Windows 10.
+-                // DWM doesn't seem to correctly invalidate the non-client area after enabling dark mode.
+-                DWMNCRENDERINGPOLICY ncPolicy = DWMNCRP_DISABLED;
+-                DwmSetWindowAttribute(info.info.win.window, DWMWA_NCRENDERING_POLICY, &ncPolicy, sizeof(ncPolicy));
+-                ncPolicy = DWMNCRP_ENABLED;
+-                DwmSetWindowAttribute(info.info.win.window, DWMWA_NCRENDERING_POLICY, &ncPolicy, sizeof(ncPolicy));
+-            }
++    if (darkModeEnabled && SDL_GetWindowWMInfo(m_Window, &info) && info.subsystem == SDL_SYSWM_WINDOWS) {
++        if (FAILED(DwmSetWindowAttribute(info.info.win.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkModeEnabled, sizeof(darkModeEnabled)))) {
++            DwmSetWindowAttribute(info.info.win.window, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &darkModeEnabled, sizeof(darkModeEnabled));
+         }
++
++        // Toggle non-client rendering to invalidate the title bar on Windows 10.
++        DWMNCRENDERINGPOLICY ncPolicy = DWMNCRP_DISABLED;
++        DwmSetWindowAttribute(info.info.win.window, DWMWA_NCRENDERING_POLICY, &ncPolicy, sizeof(ncPolicy));
++        ncPolicy = DWMNCRP_ENABLED;
++        DwmSetWindowAttribute(info.info.win.window, DWMWA_NCRENDERING_POLICY, &ncPolicy, sizeof(ncPolicy));
+     }
+ #endif
+ 

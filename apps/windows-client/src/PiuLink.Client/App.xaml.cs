@@ -7,6 +7,25 @@ public partial class App : System.Windows.Application
     {
         base.OnStartup(e);
         ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown;
+        if (e.Args is ["--transfer-profile", var profileId] && Guid.TryParse(profileId, out var requestedProfile))
+        {
+            try
+            {
+                var saved = await new PiuLink.Client.Core.Storage.JsonHostRepository().LoadAsync();
+                var selected = saved.SingleOrDefault(entry => entry.Id == requestedProfile)
+                    ?? throw new InvalidOperationException("该设备已从列表移除。");
+                var transfer = new FileTransferWindow(selected);
+                MainWindow = transfer;
+                ShutdownMode = System.Windows.ShutdownMode.OnMainWindowClose;
+                transfer.Show();
+            }
+            catch (Exception error)
+            {
+                System.Windows.MessageBox.Show(error.Message, "PiuLink 文件传输");
+                Shutdown(1);
+            }
+            return;
+        }
         var host = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "PiuLink Host", "PiuLink.Host.exe"));
         if (System.IO.File.Exists(host) &&
             Version.TryParse(System.Diagnostics.FileVersionInfo.GetVersionInfo(host).FileVersion, out var version) &&

@@ -5,6 +5,7 @@ namespace PiuLink.Client.Core.Streaming;
 
 public sealed class PiuLinkEngineChannel : IAsyncDisposable
 {
+    private const int PipeBufferSize = 64 * 1024;
     private readonly NamedPipeServerStream _pipe;
     private StreamReader? _reader;
     private StreamWriter? _writer;
@@ -22,7 +23,8 @@ public sealed class PiuLinkEngineChannel : IAsyncDisposable
 
         _pipe = new NamedPipeServerStream(
             PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly,
+            inBufferSize: PipeBufferSize, outBufferSize: PipeBufferSize);
     }
 
     public string PipeName { get; }
@@ -73,7 +75,7 @@ public sealed class PiuLinkEngineChannel : IAsyncDisposable
         {
             var line = await _reader!.ReadLineAsync(cancellationToken).ConfigureAwait(false);
             if (line is null) yield break;
-            if (line.Length > 64 * 1024) throw new InvalidDataException("Engine telemetry line exceeded 64 KiB.");
+            if (line.Length > PipeBufferSize) throw new InvalidDataException("Engine telemetry line exceeded 64 KiB.");
             yield return PiuLinkEngineProtocol.ParseTelemetry(line);
         }
     }

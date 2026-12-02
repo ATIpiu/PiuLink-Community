@@ -1,65 +1,70 @@
 use std::slice;
 
-/// Parses the deliberately small command shape accepted by the Windows Qt
-/// streaming bridge and applies the same bounds as the bridge protocol.
-/// Returns 1 for bitrate, 2 for content-adaptive, 3 for display result, or 0 for invalid input.
-fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
+struct BridgeFields<'a> {
+    command: &'a [u8],
+    value: Option<i64>,
+    data: Option<&'a [u8]>,
+    has_version: bool,
+}
+
+fn parse_fields(line: &[u8]) -> Option<BridgeFields<'_>> {
     let mut p = Parser { s: line, i: 0 };
     p.ws();
     if !p.take(b'{') {
-        return (0, 0);
+        return None;
     }
-    let mut command: Option<&[u8]> = None;
-    let mut value: Option<i64> = None;
-    let mut has_protocol_version = false;
+    let (mut command, mut value, mut data, mut has_version) = (None, None, None, false);
     loop {
         p.ws();
         if p.take(b'}') {
             break;
         }
-        let Some(key) = p.string() else { return (0, 0) };
+        let key = p.string()?;
         p.ws();
         if !p.take(b':') {
-            return (0, 0);
+            return None;
         }
         p.ws();
-        if key == b"command" {
-            if command.is_some() {
-                return (0, 0);
-            }
-            let Some(v) = p.string() else { return (0, 0) };
-            command = Some(v);
-        } else if key == b"value" {
-            if value.is_some() {
-                return (0, 0);
-            }
-            let Some(v) = p.integer() else { return (0, 0) };
-            value = Some(v);
-        } else if key == b"protocolVersion" {
-            if has_protocol_version || p.integer() != Some(1) {
-                return (0, 0);
-            }
-            has_protocol_version = true;
-        } else {
-            return (0, 0);
+        match key {
+            b"command" if command.is_none() => command = Some(p.string()?),
+            b"value" if value.is_none() => value = Some(p.integer()?),
+            b"data" if data.is_none() => data = Some(p.string()?),
+            b"protocolVersion" if !has_version && p.integer() == Some(1) => has_version = true,
+            _ => return None,
         }
         p.ws();
         if p.take(b'}') {
             break;
         }
         if !p.take(b',') {
-            return (0, 0);
+            return None;
         }
         p.ws();
         if p.s.get(p.i) == Some(&b'}') {
-            return (0, 0);
+            return None;
         }
     }
     p.ws();
     if p.i != line.len() {
-        return (0, 0);
+        return None;
     }
-    let (Some(command), Some(value)) = (command, value) else {
+    Some(BridgeFields {
+        command: command?,
+        value,
+        data,
+        has_version,
+    })
+}
+
+/// Returns 1 for bitrate, 2 for content-adaptive, 3 for display result, or 0 for invalid input.
+fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
+    let Some(BridgeFields {
+        command,
+        value: Some(value),
+        data: None,
+        has_version,
+    }) = parse_fields(line)
+    else {
         return (0, 0);
     };
     match command {
@@ -67,11 +72,27 @@ fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
             (1, (value as i32).min(ceiling_kbps))
         }
         b"setContentAdaptive" if value == 0 || value == 1 => (2, value as i32),
-        b"displayModeResult" if has_protocol_version && (value == 0 || (15..=240).contains(&value)) => {
+        b"displayModeResult"
+            if has_version && (matches!(value, -1 | 0) || (15..=240).contains(&value)) =>
+        {
             (3, value as i32)
         }
         _ => (0, 0),
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn display_menu_payload(line: &[u8]) -> Option<&[u8]> {
+    let BridgeFields {
+        command,
+        value: None,
+        data: Some(data),
+        has_version: true,
+    } = parse_fields(line)?
+    else {
+        return None;
+    };
+    (command == b"displayMenuSnapshot" && data.len() <= 55_000).then_some(data)
 }
 
 const GAMEPAD_MARKER: &[u8] = b"\"command\":\"setVirtualGamepad\"";

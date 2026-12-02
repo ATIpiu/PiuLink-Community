@@ -1,6 +1,7 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:firewall="http://wixtoolset.org/schemas/v4/wxs/firewall">
   <Package Id="ATIPiuLabs.PiuLink.Client" Name="PiuLink Client" Manufacturer="ATIPiu Labs"
-           Version="$(var.ClientVersion)" Scope="perMachine">
+           Version="$(var.ClientVersion)" Scope="perMachine" Codepage="65001">
     <MajorUpgrade DowngradeErrorMessage="A newer version of PiuLink Client is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="INSTALLFOLDER" Secure="yes">
@@ -15,6 +16,12 @@
             <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client" Name="InstallLocation"
                            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
           </Component>
+          <Component Id="ClientFileTransferFirewall" Guid="8F51AF32-DB89-45BE-983F-B842C2860558">
+            <firewall:FirewallException Id="ClientFileTransferTcp" Name="PiuLink Client file transfer"
+                Program="[INSTALLFOLDER]PiuLink.Client.exe" Port="48012-48013" Protocol="tcp" Profile="all" Scope="any" />
+            <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client"
+                           Name="FileTransferFirewall" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
           <Files Include="$(var.PublishDir)\**" />
         </Directory>
       </Directory>
@@ -24,6 +31,7 @@
       <Directory Id="ClientMenuFolder" Name="PiuLink">
         <Component Id="ClientMenuShortcut" Guid="78609B5B-39AD-4913-B20D-13DC53B00D66">
           <Shortcut Id="ClientShortcut" Name="PiuLink" Target="[INSTALLFOLDER]PiuLink.Client.exe" WorkingDirectory="INSTALLFOLDER" />
+          <Shortcut Id="RustClientShortcut" Name="PiuLink（Rust 控制端）" Target="[INSTALLFOLDER]PiuLink.Client.Rust.exe" WorkingDirectory="INSTALLFOLDER" />
           <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="PiuLink" Target="[INSTALLFOLDER]PiuLink.Client.exe" WorkingDirectory="INSTALLFOLDER" />
           <RemoveFolder Id="RemoveClientMenu" On="uninstall" />
           <RegistryValue Root="HKCU" Key="Software\ATIPiu Labs\PiuLink Client" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />

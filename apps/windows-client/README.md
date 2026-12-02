@@ -7,6 +7,13 @@ display selection, codec/bitrate controls, clean disconnect, and abnormal-sessio
 The MSI and portable distributions include `piulink.exe` for discovery, pairing, streaming,
 and automation. See the [Windows CLI guide](../../docs/CLI.md) for usage and examples.
 
+Open `PiuLink.Client.Rust.exe` to use the Rust control window. It uses the same saved device list
+and paired identity as the regular client. You can discover, save, pair and wake devices, read
+remote apps and displays, save per-device stream settings, start a private or normal stream,
+and open file transfer and keyboard mappings. The window prompts for the Host fingerprint and
+supports both a password and one-time approval where required. **完整设置** opens the existing desktop shell for advanced
+features such as diagnostics and update management.
+
 Open **设置 → 窗口模式** to start streaming in a movable window, full screen, or borderless full
 screen. During playback, open **串流控制** at the top of the video or press `Ctrl+Alt+Shift+O`.
 The menu controls full screen, minimize, stream audio mute, performance statistics, and the local
@@ -19,6 +26,15 @@ returned width, height, and FPS before reporting success. Bitrate choices respec
 negotiated ceiling. A session started with automatic bitrate can use a fixed rate temporarily and
 return to automatic. These changes apply to the current session.
 
+For Hosts that support live display management, **切换显示器** enumerates active capture targets
+and **桌面分辨率** changes the captured screen and encoded video together. The menu updates from
+the Host's confirmed state. On Hosts that expose stable output IDs, identical monitor names can
+still be selected individually. The session needs the usual paired access and an active capture.
+
+Open **文件传输** on a saved, paired device to send files and receive files from the Host. Transfers
+use mutual TLS with the existing Host pin and a separate receiver port when the new endpoint
+negotiates one. A received file is acknowledged after it is saved.
+
 **键盘与鼠标 → 共享文本剪贴板** enables normal copy and paste of newly copied Unicode text
 between the Windows client and an updated Windows Host. The choice is saved per Host for the next
 connection. Existing contents are left in place at connection time. The text channel closes with
@@ -26,19 +42,20 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
 
 ## Architecture
 
-- `PiuLink.Client` (WPF) owns profiles, display preparation, pairing UX and session lifecycle.
-- The bundled `PiuLink-Moonlight.exe` is the Qt Moonlight engine for manual PIN pairing and
-  authenticated application-list retrieval. WPF displays the PIN and launches the headless Qt
-  command; the Host-side PIN confirmation remains manual. Qt therefore retains the client
-  identity and pairing certificate it uses for these operations.
+- `PiuLink.Client.Rust.exe` owns the Win32 control window, action state and child cancellation.
+  It uses the bundled `piulink.exe` command adapter for saved profiles, discovery, authorization,
+  and launch preparation. The WPF desktop shell provides compatible settings and file-transfer UI.
+- The bundled `PiuLink-Stream.exe` uses the same Rust GameStream PIN state machine as Android,
+  with Qt handling the HTTP and certificate storage adapters. The Host-side PIN confirmation
+  remains manual. Existing pairings continue to use their saved certificate pins.
 - `GameStreamHttpClient` follows the same split as the Android client: it owns the persistent client
   certificate, pins the Host certificate, executes the five-stage GameStream pairing exchange, reads
   `serverinfo`/`applist`, and performs authenticated `launch`/`resume` negotiation.
-- Pairing and streaming use the same Qt Moonlight identity. WPF prepares the Host display and starts
-  the Qt engine's native stream window, so a successful Qt PIN pairing is immediately usable for
-  application launch. The Windows Client package uses this Qt engine for pairing, application
-  discovery and streaming. `PiuLink.Native.dll` can be built separately for the embedded-stream
-  E2E harness.
+- Pairing and streaming use the same Qt Moonlight identity. The client prepares the Host display and starts
+  the SDL stream window, so a successful PIN pairing is immediately usable for application launch.
+  The packaged player builds without Qt Quick/QML libraries or modules. Rust dispatches launch,
+  confirmation, exit and the native keyboard mapping editor through Qt Core/Gui/Network, SDL and
+  FFmpeg adapters. The optional upstream build configuration still supports the QML window.
 - The Windows Qt engine uses the Rust core for connection startup and rollback, RTSP handshake scheduling, request construction, DESCRIBE and SETUP response metadata, SDP offer generation, video profile selection, RTSP TCP and ENet exchanges, RTSP record encryption and parsing, Opus channel negotiation,
   video packet assembly, audio/video repair, the receive-side audio jitter queue and packet
   recovery, decoder frame tracking and recovery, decoded-frame scheduling, audio device recovery

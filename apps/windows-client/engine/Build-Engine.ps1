@@ -44,7 +44,7 @@ $portable = Join-Path $repoRoot 'engines/rust/integration/portable'
 if ($LASTEXITCODE) { throw 'Rust client core preparation failed.' }
 & $Python (Join-Path $repoRoot 'packages/client-core/key-mapping/prepare-qt.py') $sourceRoot --windows-keypad
 if ($LASTEXITCODE) { throw 'Qt keyboard mapping preparation failed.' }
-$nativeCommand = "set `"QMAKEFEATURES=$portable`" && set `"PIULINK_CORE_STAGE=$buildRoot/piulink-core`" && call `"$vcvars`" amd64 && cd /d `"$buildRoot`" && `"$qmake`" -r `"$qmakeProject`" && `"$jom`" -j8 release"
+$nativeCommand = "set `"QMAKEFEATURES=$portable`" && set `"PIULINK_CORE_STAGE=$buildRoot/piulink-core`" && call `"$vcvars`" amd64 && cd /d `"$buildRoot`" && `"$qmake`" -r `"$qmakeProject`" CONFIG+=piulink_headless && `"$jom`" -j8 release"
 & cmd.exe /d /s /c $nativeCommand
 if ($LASTEXITCODE -ne 0) { throw "PiuLink Moonlight native build failed with exit code $LASTEXITCODE." }
 
@@ -52,6 +52,8 @@ $builtExe = Join-Path $buildRoot 'app\release\Moonlight.exe'
 if (-not (Test-Path -LiteralPath $builtExe)) { throw "Native build did not produce $builtExe" }
 $exports = & cmd.exe /d /s /c "call `"$vcvars`" amd64 >nul && dumpbin /nologo /exports `"$builtExe`""
 if ($LASTEXITCODE) { throw 'Cannot inspect the built streaming engine.' }
+$imports = & cmd.exe /d /s /c "call `"$vcvars`" amd64 >nul && dumpbin /nologo /dependents `"$builtExe`""
+if ($LASTEXITCODE -or ($imports -match 'Qt\d+(Quick|Qml)')) { throw 'The packaged player unexpectedly requires Qt Quick or QML.' }
 $exportNames = foreach ($line in $exports) {
     if ($line -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') {
         $Matches[1]
@@ -64,7 +66,8 @@ foreach ($symbol in 'pl_client_loss_feedback', 'pl_client_request_idr', 'pl_clie
     if ($exportNames -cnotcontains $symbol) { throw "Missing Rust export $symbol in $builtExe" }
 }
 $antiHookingDll = Join-Path $buildRoot 'AntiHooking\release\AntiHooking.dll'
-foreach ($symbol in 'pl_client_stream_menu_show', 'pl_client_stream_bar_draw') {
+foreach ($symbol in 'pl_client_stream_menu_show', 'pl_client_stream_bar_draw', 'pl_client_pair',
+                    'pl_client_headless_route', 'pl_client_headless_event') {
     if ($exportNames -cnotcontains $symbol) { throw "Missing Rust export $symbol in $builtExe" }
 }
 if (-not (Test-Path -LiteralPath $antiHookingDll)) { throw "Native build did not produce $antiHookingDll" }
@@ -84,7 +87,7 @@ Copy-Item -LiteralPath $builtExe -Destination (Join-Path $deployRoot 'PiuLink-St
 Copy-Item -LiteralPath $antiHookingDll -Destination $deployRoot
 Copy-Item -Path (Join-Path $sourceRoot 'libs\windows\lib\x64\*.dll') -Destination $deployRoot
 Copy-Item -LiteralPath (Join-Path $sourceRoot 'app\SDL_GameControllerDB\gamecontrollerdb.txt') -Destination $deployRoot
-& $deployQt --dir $deployRoot --release --qmldir (Join-Path $sourceRoot 'app') `
+& $deployQt --dir $deployRoot --release `
     --no-opengl-sw --no-sql --no-system-d3d-compiler --no-system-dxc-compiler `
     --skip-plugin-types qmltooling,generic --no-ffmpeg $builtExe
 if ($LASTEXITCODE -ne 0) { throw "Qt runtime deployment failed with exit code $LASTEXITCODE." }

@@ -11,6 +11,9 @@
     <PublishDirectory>$(MSBuildThisFileDirectory)..\..\..\..\artifacts\windows-client-msi\payload</PublishDirectory>
     <DefineConstants>PublishDir=$(PublishDirectory);ClientVersion=$(ClientVersion)</DefineConstants>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WixToolset.Firewall.wixext" Version="6.0.0" />
+  </ItemGroup>
   <Target Name="PublishClient" BeforeTargets="BeforeBuild">
     <Error Condition="'$(ClientVersion)' == ''" Text="The Windows client project is missing its Version." />
     <Exec Command="pwsh.exe -NoProfile -File &quot;$(MSBuildThisFileDirectory)..\Build-Client.ps1&quot; -OutputDirectory &quot;$(PublishDirectory)&quot; -SkipArchive" />

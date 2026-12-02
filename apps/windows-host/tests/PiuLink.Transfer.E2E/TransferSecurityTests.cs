@@ -61,6 +61,18 @@ internal static class TransferSecurityTests
             Check(store.Peers().Single(p => p.CertificateFingerprint == hostId).Addresses!.Contains(oldAddress), "Proven legacy address lost");
             Check(second is not null && first != second && !store.Validate(device, first!, hostId) &&
                 store.Validate(device, second, hostId) && store.Peers().Count == 2, "Device ID collision");
+            Check(refreshed.ReceiverPort is null && store.Peers().Single(p => p.CertificateFingerprint == hostId).ReceiverPort is null,
+                "Android receiver port remains the default when omitted");
+            Check(store.Bind(request with { ReceiverPort = 48013 }, Trusted) == first &&
+                store.Bind(request, Trusted) == first &&
+                store.Peers().Single(p => p.CertificateFingerprint == phoneId).ReceiverPort == 48013,
+                "Desktop receiver port survives an ordinary upload authorization refresh");
+            try
+            {
+                store.Bind(request with { ReceiverPort = 22 }, Trusted);
+                throw new InvalidOperationException("Unexpected receiver port was accepted");
+            }
+            catch (ArgumentException) { }
             var peer = store.Peers().Single(p => p.CertificateFingerprint == phoneId);
             await TransferAsync(host, phone, peer, store, reverse: false);
             await TransferAsync(host, phone, peer, store, reverse: true);

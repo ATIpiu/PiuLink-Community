@@ -72,6 +72,23 @@ if ($LASTEXITCODE -ne 0) {
     throw "PiuLink Client CLI publish failed with exit code $LASTEXITCODE."
 }
 
+$rustTarget = switch ($Runtime) {
+    'win-x64' { 'x86_64-pc-windows-msvc' }
+    'win-arm64' { 'aarch64-pc-windows-msvc' }
+    'win-x86' { 'i686-pc-windows-msvc' }
+    default { throw "The Rust Client shell does not support runtime $Runtime." }
+}
+$cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+if (!$cargo) { $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
+$rustStage = Join-Path $repoRoot 'artifacts\windows-rust-shell-target'
+$rustManifest = Join-Path $clientRoot 'rust-client\Cargo.toml'
+& $cargo --config "target.$rustTarget.rustflags=['-C','target-feature=+crt-static']" `
+    build --release --locked --manifest-path $rustManifest --target $rustTarget --target-dir $rustStage
+if ($LASTEXITCODE) { throw "PiuLink Rust Client build failed with exit code $LASTEXITCODE." }
+Copy-Item -LiteralPath (Join-Path $rustStage "$rustTarget\release\piulink-windows-client.exe") `
+    -Destination (Join-Path $resolvedOutput 'PiuLink.Client.Rust.exe')
+& (Join-Path $clientRoot 'file-transfer\Build-FileTransfer.ps1') -OutputDirectory $resolvedOutput -Runtime $Runtime
+
 # The self-contained runtime publishes its optional crash-dump helper by default.
 # PiuLink Client does not invoke it.
 $createDumpPath = Join-Path $resolvedOutput 'createdump.exe'

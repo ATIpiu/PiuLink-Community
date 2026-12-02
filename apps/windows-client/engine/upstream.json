@@ -38,7 +38,10 @@
     "patches/0027-rust-decoder-fallback.patch",
     "patches/0028-rust-decoder-capabilities.patch",
     "patches/0029-windows-local-cursor.patch",
-    "patches/0031-rust-stream-controls.patch"
+    "patches/0031-rust-stream-controls.patch",
+    "patches/0032-rust-headless-player.patch",
+    "patches/0033-rust-windows-pairing.patch",
+    "patches/0034-headless-windows-engine-build.patch"
   ],
   "dependencyPatches": [
     {

@@ -1,0 +1,196 @@
+diff --git a/app/app.pro b/app/app.pro
+index c8812bb8..da2b91d3 100644
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -1,4 +1,10 @@
+ QT += core quick network quickcontrols2 svg
++win32:piulink_headless {
++    DEFINES += PIULINK_HEADLESS_ENGINE
++    QT -= quick quickcontrols2
++    QT += gui
++    RESOURCES -= key-mapping/editor.qrc
++}
+ CONFIG += c++11
+ 
+ unix:!macx {
+@@ -14,7 +20,7 @@ include(../globaldefs.pri)
+ # Since this binds the app against the Qt runtime version, we will only
+ # do this for Windows and Mac (when disable-prebuilts is not defined),
+ # since they always ship with the matching build of the Qt runtime.
+-!disable-prebuilts {
++!piulink_headless:!disable-prebuilts {
+     win32|macx {
+         CONFIG(release, debug|release) {
+             CONFIG += qtquickcompiler
+@@ -248,6 +254,15 @@ HEADERS += \
+     streaming/video/overlaymanager.h \
+     backend/systemproperties.h
+ 
++win32:piulink_headless {
++    SOURCES -= cli/quitstream.cpp cli/startstream.cpp \
++        gui/computermodel.cpp gui/appmodel.cpp gui/sdlgamepadkeynavigation.cpp \
++        backend/autoupdatechecker.cpp backend/systemproperties.cpp
++    HEADERS -= cli/quitstream.h cli/startstream.h \
++        gui/computermodel.h gui/appmodel.h gui/sdlgamepadkeynavigation.h \
++        backend/autoupdatechecker.h backend/systemproperties.h
++}
++
+ # Platform-specific renderers and decoders
+ ffmpeg {
+     message(FFmpeg decoder selected)
+@@ -447,9 +462,8 @@ wayland {
+     HEADERS += streaming/video/ffmpeg-renderers/pacer/waylandvsyncsource.h
+ }
+ 
+-RESOURCES += \
+-    resources.qrc \
+-    qml.qrc
++RESOURCES += resources.qrc
++!piulink_headless:RESOURCES += qml.qrc
+ 
+ TRANSLATIONS += \
+     languages/qml_zh_CN.ts \
+diff --git a/app/main.cpp b/app/main.cpp
+index e7f22cba..0b616373 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -1,8 +1,13 @@
+ #include <QGuiApplication>
++#if !defined(PIULINK_HEADLESS_ENGINE)
+ #include <QQmlApplicationEngine>
+ #include <QQmlContext>
+-#include <QIcon>
+ #include <QQuickStyle>
++#endif
++#include <QIcon>
++#include <QDir>
++#include <QSettings>
++#include <QThreadPool>
+ #include <QMutex>
+ #include <QtDebug>
+ #include <QNetworkProxyFactory>
+@@ -33,25 +38,31 @@
+ #include <openssl/ssl.h>
+ #endif
+ 
++#if !defined(PIULINK_HEADLESS_ENGINE)
+ #include "cli/listapps.h"
+ #include "cli/quitstream.h"
+ #include "cli/startstream.h"
+ #include "cli/pair.h"
++#endif
+ #include "cli/commandlineparser.h"
+ #ifdef Q_OS_WIN32
+ #include "cli/piulinkheadless.h"
+ #include "piulink_client_headless_launch.h"
+ #endif
++#include "backend/identitymanager.h"
++#include "backend/nvapp.h"
+ #include "path.h"
+ #include "utils.h"
++#if !defined(PIULINK_HEADLESS_ENGINE)
+ #include "gui/computermodel.h"
+ #include "gui/appmodel.h"
+ #include "backend/autoupdatechecker.h"
+ #include "backend/computermanager.h"
+ #include "backend/systemproperties.h"
+ #include "streaming/session.h"
+-#include "settings/streamingpreferences.h"
+ #include "gui/sdlgamepadkeynavigation.h"
++#endif
++#include "settings/streamingpreferences.h"
+ #include "piulinkstartuptiming.h"
+ 
+ #if defined(Q_OS_WIN32)
+@@ -373,10 +384,12 @@ int main(int argc, char *argv[])
+         Path::initialize(false);
+     }
+ 
++#if !defined(PIULINK_HEADLESS_ENGINE)
+     // Override the default QML cache directory with the one we chose
+     if (qEnvironmentVariableIsEmpty("QML_DISK_CACHE_PATH")) {
+         qputenv("QML_DISK_CACHE_PATH", Path::getQmlCacheDir().toUtf8());
+     }
++#endif
+ 
+ #ifdef Q_OS_WIN32
+     // Grab the original std handles before we potentially redirect them later
+@@ -735,12 +748,21 @@ int main(int argc, char *argv[])
+     static_assert(int(GlobalCommandLineParser::QuitRequested) == PL_HEADLESS_QUIT, "quit command ABI");
+     static_assert(int(GlobalCommandLineParser::PairRequested) == PL_HEADLESS_PAIR, "pair command ABI");
+     static_assert(int(GlobalCommandLineParser::ListRequested) == PL_HEADLESS_LIST, "list command ABI");
+-    if (pl_client_headless_route(int(commandLineParserResult), qEnvironmentVariableIsSet("PIULINK_QT_HEADLESS"))) {
++#if defined(PIULINK_HEADLESS_ENGINE)
++    constexpr bool packagedCaller = true;
++#else
++    const bool packagedCaller = qEnvironmentVariableIsSet("PIULINK_QT_HEADLESS");
++#endif
++    if (pl_client_headless_route(int(commandLineParserResult), packagedCaller)) {
+         IdentityManager::get();
+         return runHeadlessClient(app, commandLineParserResult);
+     }
+ #endif
+ 
++#if defined(PIULINK_HEADLESS_ENGINE)
++    qCritical("Open PiuLink to use the Windows client, or pass a player command.");
++    return 1;
++#else
+     // Register our C++ types for QML
+     qmlRegisterType<ComputerModel>("ComputerModel", 1, 0, "ComputerModel");
+     qmlRegisterType<AppModel>("AppModel", 1, 0, "AppModel");
+@@ -860,4 +882,5 @@ int main(int argc, char *argv[])
+ #endif
+ 
+     return err;
++#endif
+ }
+diff --git a/app/settings/streamingpreferences.cpp b/app/settings/streamingpreferences.cpp
+index 1d5d7007..0fcb37fd 100644
+--- a/app/settings/streamingpreferences.cpp
++++ b/app/settings/streamingpreferences.cpp
+@@ -3,6 +3,9 @@
+ 
+ #include <QSettings>
+ #include <QTranslator>
++#if !defined(PIULINK_HEADLESS_ENGINE)
++#include <QQmlEngine>
++#endif
+ #include <QCoreApplication>
+ #include <QLocale>
+ #include <QReadWriteLock>
+@@ -220,20 +223,16 @@ bool StreamingPreferences::retranslate()
+         delete newTranslator;
+     }
+ 
++#if !defined(PIULINK_HEADLESS_ENGINE)
+     if (m_QmlEngine != nullptr) {
+ #if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
+-        // This is a dynamic retranslation from the settings page.
+-        // We have to kick the QML engine into reloading our text.
+         m_QmlEngine->retranslate();
+ #else
+         // Unreachable below Qt 5.10 due to the check above
+         Q_ASSERT(false);
+ #endif
+     }
+-    else {
+-        // This is a translation from a non-QML context, which means
+-        // it is probably app startup. There's nothing to refresh.
+-    }
++#endif
+ 
+     return true;
+ }
+diff --git a/app/settings/streamingpreferences.h b/app/settings/streamingpreferences.h
+index 0effef49..8a78368d 100644
+--- a/app/settings/streamingpreferences.h
++++ b/app/settings/streamingpreferences.h
+@@ -2,7 +2,7 @@
+ 
+ #include <QObject>
+ #include <QRect>
+-#include <QQmlEngine>
++class QQmlEngine;
+ 
+ class StreamingPreferences : public QObject
+ {

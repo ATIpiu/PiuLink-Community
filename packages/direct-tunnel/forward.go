@@ -54,11 +54,18 @@ func (s *Session) startSourceTCP(ctx context.Context) error {
 		}
 		listenAddress := net.JoinHostPort(s.cfg.ListenHost, fmt.Sprint(localPort))
 		listener, err := net.Listen("tcp", listenAddress)
-		if err == nil && localPort == 0 && listener.Addr().(*net.TCPAddr).Port == int(FileTransferPort) {
-			// The incoming service may start later. Hold its port until the
-			// replacement listener has been allocated so it cannot be picked twice.
-			reserved := listener
+		var reservations []net.Listener
+		for err == nil && localPort == 0 {
+			allocated := listener.Addr().(*net.TCPAddr).Port
+			if allocated != int(FileTransferPort) && allocated != int(s.cfg.ReverseFileTargetPort) {
+				break
+			}
+			// The incoming service can start later. Hold any reserved port
+			// until a replacement listener has been allocated.
+			reservations = append(reservations, listener)
 			listener, err = net.Listen("tcp", listenAddress)
+		}
+		for _, reserved := range reservations {
 			_ = reserved.Close()
 		}
 		if err != nil {
@@ -136,6 +143,9 @@ func (s *Session) forwardRemoteTCP(stream *quic.Stream, allowed map[uint16]struc
 		stream.CancelRead(streamError)
 		stream.CancelWrite(streamError)
 		return
+	}
+	if s.cfg.Role == RoleSource && port == FileTransferPort && s.cfg.ReverseFileTargetPort != 0 {
+		port = s.cfg.ReverseFileTargetPort
 	}
 	target, err := net.Dial("tcp", net.JoinHostPort(s.cfg.ForwardHost, fmt.Sprint(port)))
 	if err != nil {

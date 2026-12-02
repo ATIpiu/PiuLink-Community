@@ -7,14 +7,19 @@ public sealed class StreamClipboardSync(uint localSequence)
     private uint? remoteSequence;
 
     // One exchange runs at a time on the caller's clipboard thread.
-    public async Task PollAsync(uint currentLocalSequence, Func<uint, string?, Snapshot?> localClipboard,
+    public Task PollAsync(uint currentLocalSequence, Func<uint, string?, Snapshot?> localClipboard,
+        Func<uint?, string?, CancellationToken, Task<Snapshot?>> remoteClipboard, CancellationToken token) =>
+        PollAsync(currentLocalSequence, (sequence, text, _) => Task.FromResult(localClipboard(sequence, text)),
+            remoteClipboard, token);
+
+    public async Task PollAsync(uint currentLocalSequence, Func<uint, string?, CancellationToken, Task<Snapshot?>> localClipboard,
         Func<uint?, string?, CancellationToken, Task<Snapshot?>> remoteClipboard, CancellationToken token)
     {
         Snapshot? pending = null;
         bool localNonTextCopy = false;
         if (remoteSequence.HasValue && currentLocalSequence != localSequence)
         {
-            pending = localClipboard(localSequence, null);
+            pending = await localClipboard(localSequence, null, token);
             if (pending is null) return;
             if (pending.Text is null && pending.Sequence != localSequence)
             {
@@ -35,7 +40,7 @@ public sealed class StreamClipboardSync(uint localSequence)
         }
         else if (!localNonTextCopy && remoteSequence.HasValue && reply.Sequence != remoteSequence && reply.Text is { } text)
         {
-            var applied = localClipboard(localSequence, text);
+            var applied = await localClipboard(localSequence, text, token);
             if (applied is null) return;
             if (applied.Applied) localSequence = applied.Sequence;
         }
