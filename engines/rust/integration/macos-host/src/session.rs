@@ -5,7 +5,7 @@ use crate::{
     codec_support::CodecSupport,
     control::Control,
     device_access::Channel,
-    display_modes::{self, PhysicalChange},
+    display_modes::{self, DesktopChange},
     enrollment::Query,
     listener::HostAddress,
     media_udp::{Endpoint, MediaUdp},
@@ -42,7 +42,7 @@ const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const DISPLAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(4);
-const PHYSICAL_MODE_TIMEOUT: Duration = Duration::from_millis(1800);
+const DESKTOP_MODE_TIMEOUT: Duration = Duration::from_millis(1800);
 const MAX_RTSP_PAYLOAD: u32 = 65_536;
 pub(crate) const HEADLESS_DISPLAY: u32 = 314159265;
 
@@ -133,8 +133,8 @@ impl CaptureState {
 enum CaptureChange {
     Display(u32),
     StreamMode(SessionDisplay),
-    PhysicalMode {
-        change: PhysicalChange,
+    DesktopMode {
+        change: DesktopChange,
         width: u32,
         height: u32,
     },
@@ -146,7 +146,7 @@ pub(crate) enum DisplaySwitchError {
     OutputUnavailable,
     Busy,
     InvalidMode,
-    PhysicalMode(display_modes::Error),
+    DesktopMode(display_modes::Error),
 }
 
 impl DisplaySwitchError {
@@ -156,10 +156,10 @@ impl DisplaySwitchError {
             Self::OutputUnavailable => "output_unavailable",
             Self::Busy => "display_switching",
             Self::InvalidMode => "unsupported_stream_mode",
-            Self::PhysicalMode(display_modes::Error::OutputsChanged) => "outputs_changed",
-            Self::PhysicalMode(display_modes::Error::OutputProtected) => "output_protected",
-            Self::PhysicalMode(display_modes::Error::Unavailable) => "display_mode_unavailable",
-            Self::PhysicalMode(display_modes::Error::RestorePending) => "output_restore_pending",
+            Self::DesktopMode(display_modes::Error::OutputsChanged) => "outputs_changed",
+            Self::DesktopMode(display_modes::Error::OutputProtected) => "output_protected",
+            Self::DesktopMode(display_modes::Error::Unavailable) => "display_mode_unavailable",
+            Self::DesktopMode(display_modes::Error::RestorePending) => "output_restore_pending",
         }
     }
 }
@@ -194,7 +194,7 @@ impl Drop for SwitchReservation {
 #[derive(Debug)]
 struct SwitchRequest {
     target: SessionDisplay,
-    physical: Option<PhysicalChange>,
+    desktop: Option<DesktopChange>,
     deadline: Instant,
     reply: mpsc::SyncSender<DisplayResult>,
     reservation: SwitchReservation,
@@ -226,7 +226,7 @@ impl Active {
             return None;
         }
         let current = capture.output;
-        let (target, physical) = match change {
+        let (target, desktop) = match change {
             None => return Some(Ok(DisplayUpdate::Immediate(current))),
             Some(CaptureChange::Display(display)) => (SessionDisplay { display, ..current }, None),
             Some(CaptureChange::StreamMode(target)) => {
@@ -238,7 +238,7 @@ impl Active {
                 }
                 (target, None)
             }
-            Some(CaptureChange::PhysicalMode {
+            Some(CaptureChange::DesktopMode {
                 change,
                 width,
                 height,
@@ -263,7 +263,7 @@ impl Active {
         if !display_active(target.display) {
             return Some(Err(DisplaySwitchError::OutputsChanged));
         }
-        if target == current && physical.is_none() {
+        if target == current && desktop.is_none() {
             return Some(Ok(DisplayUpdate::Immediate(current)));
         }
         if self
@@ -276,14 +276,14 @@ impl Active {
         let (send, reply) = mpsc::sync_channel(1);
         let timeout = DISPLAY_SWITCH_TIMEOUT
             + Duration::from_millis(500)
-            + if physical.is_some() {
-                PHYSICAL_MODE_TIMEOUT + Duration::from_millis(600)
+            + if desktop.is_some() {
+                DESKTOP_MODE_TIMEOUT + Duration::from_millis(600)
             } else {
                 Duration::ZERO
             };
         let request = SwitchRequest {
             target,
-            physical,
+            desktop,
             deadline: Instant::now() + DISPLAY_SWITCH_TIMEOUT,
             reply: send,
             reservation: SwitchReservation(self.switching.clone()),
@@ -478,12 +478,12 @@ impl Sessions {
         )
     }
 
-    pub(crate) fn physical_mode(
+    pub(crate) fn desktop_mode(
         &self,
         owner: &[u8],
         channel: Channel,
         request: Uuid,
-        change: PhysicalChange,
+        change: DesktopChange,
         width: u32,
         height: u32,
     ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
@@ -491,7 +491,7 @@ impl Sessions {
             owner,
             channel,
             request,
-            Some(CaptureChange::PhysicalMode {
+            Some(CaptureChange::DesktopMode {
                 change,
                 width,
                 height,
@@ -1124,7 +1124,7 @@ impl Session {
         let epoch = Instant::now();
         let mut first_frame = true;
         let mut candidate = None;
-        let mut physical_modes = None;
+        let mut desktop_modes = display_modes::Leases::default();
         let mut incumbent_lost = false;
         while !self.stop.load(Ordering::Acquire) {
             if candidate.is_none() {
@@ -1133,7 +1133,7 @@ impl Session {
                         request,
                         offer.codec,
                         display_active,
-                        &mut physical_modes,
+                        &mut desktop_modes,
                     );
                 }
             }
@@ -1153,9 +1153,8 @@ impl Session {
                     )
                 });
                 if result.is_err() {
-                    if let Some(change) = staged.request.physical {
-                        if let Err(failure) =
-                            Self::restore_physical_mode(&mut physical_modes, change)
+                    if let Some(change) = staged.request.desktop {
+                        if let Err(failure) = Self::restore_desktop_mode(&mut desktop_modes, change)
                         {
                             result = Err(failure);
                         }
@@ -1206,7 +1205,7 @@ impl Session {
                 Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected)
                     if candidate
                         .as_ref()
-                        .is_some_and(|next| next.request.physical.is_some()) =>
+                        .is_some_and(|next| next.request.desktop.is_some()) =>
                 {
                     // Reconfiguring a display can end its old ScreenCaptureKit source.
                     incumbent_lost = true;
@@ -1224,7 +1223,7 @@ impl Session {
         request: SwitchRequest,
         codec: Codec,
         display_active: &impl Fn(u32) -> bool,
-        physical_modes: &mut Option<display_modes::Lease>,
+        desktop_modes: &mut display_modes::Leases,
     ) -> Option<CaptureSwitch> {
         if self.stop.load(Ordering::Acquire) || Instant::now() >= request.deadline {
             request.finish(Err(DisplaySwitchError::OutputUnavailable));
@@ -1234,8 +1233,11 @@ impl Session {
             request.finish(Err(DisplaySwitchError::OutputsChanged));
             return None;
         }
-        if let Some(change) = request.physical {
-            let changed = self.apply_physical_mode(physical_modes, change, request.deadline);
+        if let Some(change) = request.desktop {
+            let deadline = request.deadline.min(Instant::now() + DESKTOP_MODE_TIMEOUT);
+            let changed = desktop_modes
+                .apply(&self.capture, change, deadline, &self.stop)
+                .map_err(DisplaySwitchError::DesktopMode);
             if let Err(error) = changed {
                 request.finish(Err(error));
                 return None;
@@ -1246,8 +1248,8 @@ impl Session {
             Err((request, error)) => {
                 eprintln!("Display switch capture failed: {error}");
                 let failure = request
-                    .physical
-                    .and_then(|change| Self::restore_physical_mode(physical_modes, change).err())
+                    .desktop
+                    .and_then(|change| Self::restore_desktop_mode(desktop_modes, change).err())
                     .unwrap_or(DisplaySwitchError::OutputUnavailable);
                 request.finish(Err(failure));
                 None
@@ -1255,44 +1257,13 @@ impl Session {
         }
     }
 
-    fn apply_physical_mode(
-        &self,
-        physical_modes: &mut Option<display_modes::Lease>,
-        change: PhysicalChange,
-        deadline: Instant,
+    fn restore_desktop_mode(
+        desktop_modes: &mut display_modes::Leases,
+        change: DesktopChange,
     ) -> Result<(), DisplaySwitchError> {
-        if physical_modes.is_none() {
-            *physical_modes = Some(
-                display_modes::Lease::open(&self.capture)
-                    .map_err(DisplaySwitchError::PhysicalMode)?,
-            );
-        }
-        let deadline = deadline.min(Instant::now() + PHYSICAL_MODE_TIMEOUT);
-        let result = physical_modes
-            .as_mut()
-            .unwrap()
-            .apply(change, deadline, Some(&self.stop));
-        if result == Err(display_modes::Error::RestorePending) {
-            physical_modes.take();
-        }
-        result.map_err(DisplaySwitchError::PhysicalMode)
-    }
-
-    fn restore_physical_mode(
-        physical_modes: &mut Option<display_modes::Lease>,
-        change: PhysicalChange,
-    ) -> Result<(), DisplaySwitchError> {
-        let deadline = Instant::now() + PHYSICAL_MODE_TIMEOUT;
-        if physical_modes
-            .as_mut()
-            .is_some_and(|lease| lease.apply(change.reversed(), deadline, None).is_ok())
-        {
-            return Ok(());
-        }
-        physical_modes.take();
-        Err(DisplaySwitchError::PhysicalMode(
-            display_modes::Error::RestorePending,
-        ))
+        desktop_modes
+            .restore(change, Instant::now() + DESKTOP_MODE_TIMEOUT)
+            .map_err(DisplaySwitchError::DesktopMode)
     }
 
     fn publish_capture(
@@ -1761,7 +1732,7 @@ pub(crate) mod tests {
             (
                 SwitchRequest {
                     target: mode.session_display(20),
-                    physical: None,
+                    desktop: None,
                     deadline: Instant::now() + Duration::from_secs(1),
                     reply,
                     reservation: SwitchReservation(busy.clone()),

@@ -52,6 +52,11 @@ pub(crate) enum SessionAction {
         width: u32,
         height: u32,
     },
+    VirtualMode {
+        key: [u8; 32],
+        width: u32,
+        height: u32,
+    },
     Unsupported(&'static str),
 }
 
@@ -109,14 +114,15 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
                 expected_count: command.expected_count.unwrap() as usize,
             }
         }
-        "resize-display-stream"
+        "resize-display-stream" | "resize-stream"
             if output_key.is_some() && dimensions.is_some_and(|(w, h)| w > 0 && h > 0) =>
         {
             let (width, height) = dimensions.unwrap();
-            SessionAction::PhysicalMode {
-                key: output_key.unwrap(),
-                width: width as u32,
-                height: height as u32,
+            let (key, width, height) = (output_key.unwrap(), width as u32, height as u32);
+            if action == "resize-stream" {
+                SessionAction::VirtualMode { key, width, height }
+            } else {
+                SessionAction::PhysicalMode { key, width, height }
             }
         }
         "resize" | "resize-stream" | "resize-display-stream"
@@ -575,6 +581,14 @@ mod tests {
             (
                 json!({"action":"resize-stream","key":"macos:2","width":1920,"height":1080}),
                 SessionAction::Unsupported("display_mode_unavailable"),
+            ),
+            (
+                json!({"action":"resize-stream","key":"AB".repeat(32),"width":1600,"height":900}),
+                SessionAction::VirtualMode {
+                    key: [0xab; 32],
+                    width: 1600,
+                    height: 900,
+                },
             ),
             (
                 json!({"action":"stream-mode","key":"AB".repeat(32),"width":1920,"height":1080,"fps":60}),

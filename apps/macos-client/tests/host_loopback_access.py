@@ -168,7 +168,7 @@ class ProtectedAccess:
                 changed.get("encodedVideo") != dict(target, fps=30)):
             raise RuntimeError(f"The fixture did not acknowledge the physical and encoded modes: {changed}")
 
-    def verify_virtual_displays(self, lease):
+    def verify_virtual_displays(self, lease, mode_root=None):
         session = str(uuid.UUID(lease))
 
         def command(action, expected_status=200, **arguments):
@@ -201,14 +201,54 @@ class ProtectedAccess:
             raise RuntimeError("The newly created virtual output did not become the capture source.")
         if command("disable", 409, key=key) != {"error": "output_protected"}:
             raise RuntimeError("The Host removed its active capture output.")
+        if mode_root is not None:
+            self._verify_virtual_display_mode(command, key, captured, mode_root)
         restored = command("capture", key=primary["key"])
         if not any(row["key"] == primary["key"] and row["capture"] for row in restored["outputs"]):
             raise RuntimeError("The original physical capture could not be restored.")
         removed = command("disable", key=key)
         if removed.get("virtualCount") != 1 or {row["key"] for row in removed["outputs"]} != initial_keys:
             raise RuntimeError(f"Removal did not preserve the original catalogue: {removed}")
-        if command("create", expectedCount=1).get("virtualCount") != 2:
+        if mode_root is not None:
+            (mode_root / "force-single-mode").touch()
+        recreated = command("create", expectedCount=1)
+        if recreated.get("virtualCount") != 2:
             raise RuntimeError("The Host could not recreate the session's virtual output.")
+        if mode_root is not None:
+            added = next((row for row in recreated["outputs"] if row["key"] not in initial_keys), None)
+            if added is None or command("capture", key=added["key"]).get("virtualDesktop") is not None:
+                raise RuntimeError("A single-mode fallback advertised a virtual resize capability.")
+
+    @staticmethod
+    def _verify_virtual_display_mode(command, key, captured, mode_root):
+        desktop = captured.get("virtualDesktop") or {}
+        original = desktop.get("current") or {}
+        encoded = captured.get("encodedVideo") or {}
+        target = {"width": 1920, "height": 1080, "fps": original.get("fps")}
+        bad_mode = {"width": 1440, "height": 810, "fps": original.get("fps")}
+        if (desktop.get("key") != key or desktop.get("resizeStreamAllowed") is not True or
+                captured.get("captureDesktop") is not None or original == target or
+                target not in desktop.get("modes", []) or bad_mode not in desktop["modes"]):
+            raise RuntimeError(f"The fixture did not advertise eligible virtual modes: {captured}")
+        if command("resize-stream", 409, key=key, width=1910, height=1080) != {"error": "display_mode_unavailable"}:
+            raise RuntimeError("The fixture accepted a virtual mode it had not advertised.")
+        if command("resize-stream", 409, key=key, width=1440, height=810) != {"error": "display_mode_unavailable"}:
+            raise RuntimeError("The fixture did not reject the intentional virtual encoder startup failure.")
+        rolled_back = command("list")
+        if (rolled_back.get("virtualDesktop") or {}).get("current") != original or rolled_back.get("encodedVideo") != encoded:
+            raise RuntimeError(f"The fixture did not roll back the virtual selection: {rolled_back}")
+        changed = command("resize-stream", key=key, width=target["width"], height=target["height"])
+        if ((changed.get("virtualDesktop") or {}).get("current") != target or
+                changed.get("encodedVideo") != dict(target, fps=encoded.get("fps")) or
+                not any(row["key"] == key and row["capture"] for row in changed["outputs"])):
+            raise RuntimeError(f"Virtual resize failed to acknowledge the desktop, encoder and capture identity: {changed}")
+        (mode_root / "fail-mode-command").touch()
+        failed = command("resize-stream", 409, key=key, width=original["width"], height=original["height"])
+        if failed != {"error": "output_restore_pending"}:
+            raise RuntimeError(f"The fixture did not report the virtual mode helper failing: {failed}")
+        physical_state = mode_root.parent / "fixture-display-mode"
+        if physical_state.exists() and physical_state.read_text(encoding="utf-8") != "2":
+            raise RuntimeError("A failed virtual mode worker released the active physical mode configuration.")
 
     def verify_consumed(self, lease):
         """Check that a prepared ID cannot launch again after its stream ends."""

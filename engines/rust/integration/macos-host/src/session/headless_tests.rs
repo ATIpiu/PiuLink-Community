@@ -217,7 +217,7 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
             let (reply, result) = mpsc::sync_channel(1);
             switches.send(SwitchRequest {
                 target,
-                physical: None,
+                desktop: None,
                 deadline: Instant::now() + DISPLAY_SWITCH_TIMEOUT,
                 reply,
                 reservation: SwitchReservation(Arc::new(AtomicBool::new(true))),

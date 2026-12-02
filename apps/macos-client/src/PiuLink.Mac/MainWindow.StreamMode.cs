@@ -108,12 +108,15 @@ public sealed partial class MainWindow
             var detail = new TextBlock { TextWrapping = TextWrapping.Wrap, Classes = { "hint" } };
             var apply = new Button { Content = "应用到当前串流", Classes = { "connect" } };
             var desktop = new ComboBox { MinWidth = 148, DisplayMemberBinding = new Binding(nameof(HostDisplayMode.Resolution)) };
+            var desktopTitle = new TextBlock();
+            Avalonia.Automation.AutomationProperties.SetLabeledBy(desktop, desktopTitle);
             var desktopDetail = new TextBlock { TextWrapping = TextWrapping.Wrap, Classes = { "hint" } };
-            var resizeDesktop = new Button { Content = "应用到物理屏幕" };
+            var resizeDesktop = new Button();
             var encodedControls = new StackPanel { Spacing = 8,
                 Children = { Flow(Label("编码分辨率", size), Label("帧率", fps)), apply } };
             var desktopControls = new StackPanel { Spacing = 8,
-                Children = { desktopDetail, Flow(Label("物理屏幕分辨率", desktop), resizeDesktop) } };
+                Children = { desktopDetail,
+                    Flow(new StackPanel { Spacing = 6, Children = { desktopTitle, desktop } }, resizeDesktop) } };
             var outputs = new ComboBox { MinWidth = 220, PlaceholderText = "选择屏幕",
                 DisplayMemberBinding = new Binding(nameof(SessionOutputChoice.Label)) };
             var outputDetail = new TextBlock { TextWrapping = TextWrapping.Wrap, Classes = { "hint" } };
@@ -139,7 +142,7 @@ public sealed partial class MainWindow
             HostDisplayMode? SelectedMode() => size.SelectedItem is HostResolution resolution && fps.SelectedItem is int rate
                 ? new HostDisplayMode(resolution.Width, resolution.Height, rate) : null;
 
-            static string PhysicalModeLabel(HostDisplayMode mode) =>
+            static string DesktopModeLabel(HostDisplayMode mode) =>
                 $"{mode.Width} × {mode.Height} · " + (mode.Fps == 0 ? "系统刷新率" : $"{mode.Fps} Hz");
 
             HostCompanionClient.LiveSessionOutput? SelectedOutput() => (outputs.SelectedItem as SessionOutputChoice)?.Output;
@@ -147,7 +150,8 @@ public sealed partial class MainWindow
             void UpdateControls()
             {
                 encodedControls.IsVisible = hardwareReady && current?.Stream is not null;
-                desktopControls.IsVisible = hardwareReady && current?.Physical is { } screen && screen.Modes.Any(mode => mode != screen.Current);
+                desktopControls.IsVisible = hardwareReady && (current?.Virtual ?? current?.Physical) is { } screen &&
+                    screen.Modes.Any(mode => mode != screen.Current);
                 size.IsEnabled = fps.IsEnabled = encodedControls.IsVisible && !pending;
                 desktop.IsEnabled = desktopControls.IsVisible && !pending;
                 refresh.IsEnabled = !pending;
@@ -193,18 +197,22 @@ public sealed partial class MainWindow
             {
                 current = snapshot;
                 ShowOutputs(snapshot);
-                if (snapshot?.Physical is { } screen)
+                string desktopName = snapshot?.Virtual is null ? "物理屏幕" : "虚拟屏幕";
+                var screen = snapshot?.Virtual ?? snapshot?.Physical;
+                if (screen is not null)
                 {
                     desktop.ItemsSource = screen.Modes.Where(mode => mode != screen.Current)
                         .OrderBy(mode => mode.Width).ThenBy(mode => mode.Height).ToArray();
                     desktop.SelectedIndex = -1;
-                    desktopDetail.Text = $"当前物理屏幕 · {PhysicalModeLabel(screen.Current)}";
-                    desktopDetail.IsVisible = snapshot.Stream is not null;
+                    desktopTitle.Text = $"{desktopName}分辨率";
+                    resizeDesktop.Content = $"应用到{desktopName}";
+                    desktopDetail.Text = $"当前{desktopName} · {DesktopModeLabel(screen.Current)}";
+                    desktopDetail.IsVisible = snapshot?.Stream is not null;
                 }
                 if (snapshot?.Stream is not { Mode: { } mode })
                 {
-                    detail.Text = snapshot?.Physical is { } physical
-                        ? prefix + $"物理屏幕 {PhysicalModeLabel(physical.Current)}"
+                    detail.Text = screen is not null
+                        ? prefix + $"{desktopName} {DesktopModeLabel(screen.Current)}"
                         : snapshot?.Outputs.Count > 0
                             ? prefix + "会话屏幕"
                             : "主机暂未提供可调整的当前会话画面模式。";
@@ -264,7 +272,11 @@ public sealed partial class MainWindow
             };
             resizeDesktop.Click += async (_, _) =>
             {
-                if (hardwareReady && desktop.SelectedItem is HostDisplayMode selected && current is { Physical: not null } previous)
+                if (!hardwareReady || desktop.SelectedItem is not HostDisplayMode selected || current is not { } previous) return;
+                if (previous.Virtual is not null)
+                    await RefreshAsync(async token => await companion.ChangeLiveVirtualDisplayModeAsync(control, lease, previous,
+                        selected, token), "主机正在调整虚拟屏幕与串流画面…");
+                else if (previous.Physical is not null)
                     await RefreshAsync(async token => await companion.ChangeLivePhysicalDisplayAsync(control, lease, previous,
                         selected, token), "主机正在调整物理屏幕与串流画面…");
             };

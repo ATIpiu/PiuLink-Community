@@ -326,6 +326,91 @@ internal static class CompanionTests
         }
     }
 
+    public static async Task VerifyLiveVirtualDisplayMode()
+    {
+        string session = Guid.NewGuid().ToString("D"), key = new('A', 64), other = new('B', 64);
+        var initial = new HostDisplayMode(1280, 720, 60);
+        var requested = new HostDisplayMode(1920, 1080, 60);
+        var encoded = initial with { Fps = 30 };
+        var resized = requested with { Fps = 30 };
+        var replies = new Queue<(bool Resize, string Body)>();
+        using var companion = new HostCompanionClient();
+        using var control = new GameStreamSessionControl(HostEndpoint.Parse("paired.example"), "pinned-host", 47984,
+            new HttpClient(new Handler(async request =>
+            {
+                var reply = replies.Dequeue();
+                Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://paired.example:48011/v1/displays/session",
+                    "virtual resize uses the paired display companion");
+                using var input = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                var command = input.RootElement;
+                Check(command.GetProperty("sessionId").GetString() == session, "virtual resize uses the active lease");
+                if (reply.Resize)
+                    Check(command.EnumerateObject().Count() == 5 && command.GetProperty("action").GetString() == "resize-stream" &&
+                        command.GetProperty("key").GetString() == key && command.GetProperty("width").GetInt32() == requested.Width &&
+                        command.GetProperty("height").GetInt32() == requested.Height,
+                        "virtual resize sends desktop and encoder dimensions with refresh unchanged");
+                else
+                    Check(command.EnumerateObject().Count() == 2 && command.GetProperty("action").GetString() == "list",
+                        "virtual resize discovery is only a read");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(reply.Body) };
+            })));
+
+        object Mode(HostDisplayMode mode) => new { width = mode.Width, height = mode.Height, fps = mode.Fps };
+        string State(HostDisplayMode desktop, HostDisplayMode video, bool? allowed = true, bool alias = false,
+            string? virtualKey = null, bool virtualCapture = true)
+        {
+            var modes = new[] { Mode(initial), Mode(requested), Mode(requested with { Fps = 120 }) };
+            var setting = new Dictionary<string, object> { ["key"] = virtualKey ?? key, ["current"] = Mode(desktop), ["modes"] = modes };
+            if (allowed.HasValue) setting["resizeStreamAllowed"] = allowed.Value;
+            return JsonSerializer.Serialize(new
+            {
+                outputs = new[] { new { key, active = true, capture = true, @virtual = virtualCapture } },
+                virtualDesktop = setting,
+                captureDesktop = alias ? new { key, current = Mode(desktop), modes } : null,
+                encodedVideo = Mode(video)
+            });
+        }
+
+        async Task<HostCompanionClient.LiveSessionModes> Read(string body)
+        {
+            replies.Enqueue((false, body));
+            return await companion.ReadLiveSessionModesAsync(control, session, default) ?? throw new Exception("Missing mode state.");
+        }
+
+        foreach (string body in new[] { State(initial, encoded, allowed: null), State(initial, encoded, allowed: false, alias: true),
+            State(initial, encoded, virtualKey: other), State(initial, encoded, virtualCapture: false) })
+        {
+            var unsupported = await Read(body);
+            Check(unsupported.Virtual is null && unsupported.Stream?.Mode == encoded, "noncombined or wrong-output evidence blocks virtual resizing");
+        }
+
+        var windows = await Read(State(initial, encoded, allowed: null, alias: true));
+        Check(windows.Virtual?.Current == initial && windows.Physical is null, "Windows live resize alias enables its captured virtual desktop");
+        var mac = await Read(State(initial, encoded));
+        Check(mac.Virtual?.Modes.SequenceEqual(new[] { initial, requested }) == true && mac.Physical is null,
+            "explicit capability works on Mac and offers only the same refresh");
+        try
+        {
+            await companion.ChangeLiveVirtualDisplayModeAsync(control, session, mac, requested with { Fps = 120 }, default);
+            throw new Exception("An unadvertised refresh was accepted.");
+        }
+        catch (ArgumentException) { }
+
+        foreach (string body in new[] { State(initial, resized), State(requested, encoded), State(requested, resized with { Fps = 60 }),
+            State(requested, resized, virtualKey: other), State(requested, resized, allowed: null) })
+        {
+            replies.Enqueue((true, body));
+            try { await companion.ChangeLiveVirtualDisplayModeAsync(control, session, mac, requested, default); }
+            catch (IOException) { continue; }
+            throw new Exception("Unexpected virtual resize acknowledgement.");
+        }
+
+        replies.Enqueue((true, State(requested, resized)));
+        var result = await companion.ChangeLiveVirtualDisplayModeAsync(control, session, mac, requested, default);
+        Check(result.Virtual?.Current == requested && result.Stream?.Mode == resized,
+            "virtual resize succeeds after exact desktop and encoded geometry return");
+    }
+
     public static async Task VerifyLiveVirtualDisplays()
     {
         string session = Guid.NewGuid().ToString("D"), physical = new('A', 64), created = new('B', 64), existing = new('C', 64);

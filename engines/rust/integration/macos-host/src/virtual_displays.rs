@@ -44,6 +44,7 @@ struct Owned {
     display: Display,
     helper: Helper,
     session: Option<Arc<AtomicBool>>,
+    multi_mode: bool,
 }
 
 impl VirtualDisplays {
@@ -96,6 +97,37 @@ impl VirtualDisplays {
             })
             .map(|entry| entry.display.id)
             .collect()
+    }
+
+    pub(crate) fn session_supports_resize(&mut self, id: u32, session: &Arc<AtomicBool>) -> bool {
+        self.reap();
+        self.displays.iter().any(|entry| {
+            entry.display.id == id
+                && entry.multi_mode
+                && entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, session))
+        })
+    }
+
+    pub(crate) fn record_session_size(
+        &mut self,
+        id: u32,
+        session: &Arc<AtomicBool>,
+        width: u32,
+        height: u32,
+    ) {
+        if let Some(entry) = self.displays.iter_mut().find(|entry| {
+            entry.display.id == id
+                && entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, session))
+        }) {
+            entry.display.width = width;
+            entry.display.height = height;
+        }
     }
 
     pub(crate) fn creation_capability(
@@ -153,8 +185,16 @@ impl VirtualDisplays {
             return Err("virtual_displays_unavailable");
         }
         let helper = self.helper.as_ref().expect("Available helper");
-        let (id, process) =
-            create(helper, width, height, fps).map_err(|_| "virtual_display_failed")?;
+        let multi = session
+            .is_some()
+            .then(|| create(helper, "--create-multi", width, height, fps).ok())
+            .flatten();
+        let multi_mode = multi.is_some();
+        let (id, process) = match multi {
+            Some(ready) => ready,
+            None => create(helper, "--create", width, height, fps)
+                .map_err(|_| "virtual_display_failed")?,
+        };
         if existing.iter().any(|display| display.id == id) {
             return Err("virtual_display_failed");
         }
@@ -167,6 +207,7 @@ impl VirtualDisplays {
             },
             helper: process,
             session,
+            multi_mode,
         });
         Ok(id)
     }
@@ -285,11 +326,17 @@ fn check(path: &Path) -> io::Result<bool> {
     Ok(capability.available)
 }
 
-fn create(path: &Path, width: u32, height: u32, fps: u32) -> io::Result<(u32, Helper)> {
+fn create(
+    path: &Path,
+    action: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> io::Result<(u32, Helper)> {
     let mut helper = Helper::launch(
         path,
         &[
-            "--create",
+            action,
             &width.to_string(),
             &height.to_string(),
             &fps.to_string(),
@@ -419,6 +466,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn verified_multi_mode_is_bound_to_its_session_with_single_mode_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let mut displays = fixture(root.path(), true);
+        let helper = root.path().join("PiuLinkVirtualDisplay");
+        let original = fs::read_to_string(&helper).unwrap();
+        let script = original.replace(
+            "--create)",
+            "--create-multi) [ \"$2\" = 1280 ] || exit 1; printf 'READY %s\\n' \"$2\"; IFS= read -r ignored;;\n--create)",
+        );
+        fs::write(&helper, script).unwrap();
+        let session = Arc::new(AtomicBool::new(false));
+        let other = Arc::new(AtomicBool::new(false));
+        displays.create(1024, 768, 60).unwrap();
+        let multi = displays
+            .create_session(1280, 720, 60, session.clone())
+            .unwrap();
+        let fallback = displays
+            .create_session(1360, 720, 60, session.clone())
+            .unwrap();
+        assert!(displays.session_supports_resize(multi, &session));
+        assert!(!displays.session_supports_resize(multi, &other));
+        assert!(!displays.session_supports_resize(fallback, &session));
+        assert!(!displays.session_supports_resize(1024, &session));
+        assert_eq!(displays.session_ids(&session), [multi, fallback]);
+    }
+
+    #[test]
     fn duplicate_or_invalid_helper_output_cannot_register_a_display() {
         let root = tempfile::tempdir().unwrap();
         let mut displays = fixture(root.path(), true);
@@ -441,7 +515,7 @@ pub(crate) mod tests {
                 format!("#!/bin/sh\nprintf '{response}'\nIFS= read -r ignored\n"),
             )
             .unwrap();
-            assert!(create(&helper, 1280, 720, 60).is_err());
+            assert!(create(&helper, "--create", 1280, 720, 60).is_err());
         }
     }
 }

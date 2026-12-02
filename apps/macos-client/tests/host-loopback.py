@@ -143,6 +143,8 @@ def main():
                         help="change a synthetic physical output and verify restoration on disconnect")
     parser.add_argument("--verify-virtual-displays", action="store_true",
                         help="create, capture and remove synthetic virtual outputs, including disconnect cleanup")
+    parser.add_argument("--verify-virtual-display-mode", action="store_true",
+                        help="verify combined virtual desktop and encoder resize, rollback, and single-mode fallback")
     args = parser.parse_args()
     helpers = args.bundle.resolve() / "Contents/Helpers"
     host = helpers / "PiuLinkHost.app/Contents/MacOS"
@@ -155,6 +157,8 @@ def main():
         parser.error("Physical mode verification requires --headless and --verify-protected-access.")
     if args.verify_virtual_displays and not args.verify_protected_access:
         parser.error("Virtual display verification requires --headless and --verify-protected-access.")
+    if args.verify_virtual_display_mode and not args.verify_virtual_displays:
+        parser.error("Virtual mode verification requires --verify-virtual-displays.")
     address, family = ("::1", socket.AF_INET6) if args.ipv6 else ("127.0.0.1", socket.AF_INET)
     port = args.port if args.port is not None else available_loopback_port(address, family) if args.headless else 47989
     if not 1024 <= port <= 65500:
@@ -329,7 +333,7 @@ def main():
                     if mode_state.read_text(encoding="utf-8") != "2":
                         raise RuntimeError("The fixture did not apply the acknowledged physical mode.")
                 if args.verify_virtual_displays:
-                    protected_access.verify_virtual_displays(lease)
+                    protected_access.verify_virtual_displays(lease, virtual_root if args.verify_virtual_display_mode else None)
                     if len(set(virtual_root.glob("virtual-*.json")) - owner_files) != 1:
                         raise RuntimeError("The fixture should retain one temporary output before disconnect.")
                 stopped = session_reply("disconnect-session", active["id"])
@@ -352,6 +356,8 @@ def main():
                     else:
                         raise RuntimeError("Disconnect did not remove only the session's virtual output.")
                     print("Authenticated virtual display creation, capture, removal and disconnect cleanup passed", flush=True)
+                    if args.verify_virtual_display_mode:
+                        print("Virtual desktop and encoder resized together, with rollback and single-mode fallback", flush=True)
                 if protected_access is not None:
                     protected_access.verify_consumed(lease)
                     print("Host rejected replay of the lease consumed by the protected stream", flush=True)

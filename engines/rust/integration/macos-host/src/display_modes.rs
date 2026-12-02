@@ -16,6 +16,12 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(600);
 const READ_INTERVAL: Duration = Duration::from_millis(25);
 const RESPONSE_LIMIT: usize = 64 * 1024;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DisplayKind {
+    Physical,
+    Virtual,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NativeMode {
@@ -99,7 +105,12 @@ impl Inventory {
             })
     }
 
-    pub(crate) fn select(&self, width: u32, height: u32) -> Option<PhysicalChange> {
+    pub(crate) fn select(
+        &self,
+        width: u32,
+        height: u32,
+        kind: DisplayKind,
+    ) -> Option<DesktopChange> {
         let target = self
             .available_modes()
             .filter(|mode| mode.width == width && mode.height == height)
@@ -119,8 +130,9 @@ impl Inventory {
         {
             return None;
         }
-        Some(PhysicalChange {
+        Some(DesktopChange {
             display: self.display_id,
+            kind,
             previous: self.current,
             target,
         })
@@ -143,13 +155,14 @@ impl Inventory {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PhysicalChange {
+pub(crate) struct DesktopChange {
     pub display: u32,
+    kind: DisplayKind,
     previous: NativeMode,
     target: NativeMode,
 }
 
-impl PhysicalChange {
+impl DesktopChange {
     pub(crate) fn changes_display(self) -> bool {
         self.previous != self.target
     }
@@ -157,6 +170,7 @@ impl PhysicalChange {
     pub(crate) fn reversed(self) -> Self {
         Self {
             display: self.display,
+            kind: self.kind,
             previous: self.target,
             target: self.previous,
         }
@@ -185,18 +199,67 @@ enum Reply {
     },
 }
 
-pub(crate) struct Lease(Helper);
+#[derive(Default)]
+pub(crate) struct Leases {
+    physical: Option<Lease>,
+    virtual_output: Option<Lease>,
+}
+
+impl Leases {
+    fn for_kind(&mut self, kind: DisplayKind) -> &mut Option<Lease> {
+        match kind {
+            DisplayKind::Physical => &mut self.physical,
+            DisplayKind::Virtual => &mut self.virtual_output,
+        }
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        path: &Path,
+        change: DesktopChange,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<(), Error> {
+        let lease = self.for_kind(change.kind);
+        if lease.is_none() {
+            *lease = Some(Lease::open(path)?);
+        }
+        let result = lease.as_mut().unwrap().apply(change, deadline, Some(stop));
+        if result == Err(Error::RestorePending) {
+            lease.take();
+        }
+        result
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        change: DesktopChange,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        let lease = self.for_kind(change.kind);
+        if lease
+            .as_mut()
+            .is_some_and(|lease| lease.apply(change.reversed(), deadline, None).is_ok())
+        {
+            return Ok(());
+        }
+        lease.take();
+        Err(Error::RestorePending)
+    }
+}
+
+struct Lease(Helper);
 
 impl Lease {
-    pub(crate) fn open(path: &Path) -> Result<Self, Error> {
+    fn open(path: &Path) -> Result<Self, Error> {
         Helper::start(path, &["--display-mode-command"], true)
             .map(Self)
             .map_err(|_| Error::Unavailable)
     }
 
-    pub(crate) fn apply(
+    fn apply(
         &mut self,
-        change: PhysicalChange,
+        change: DesktopChange,
         deadline: Instant,
         stop: Option<&AtomicBool>,
     ) -> Result<(), Error> {
@@ -327,6 +390,7 @@ impl Drop for Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
 
     fn mode(id: i32, width: u32, height: u32, scale: u32, refresh_rate: Option<f64>) -> NativeMode {
         NativeMode {
@@ -354,8 +418,16 @@ mod tests {
                 mode(5, 1920, 1080, 2, None),
             ],
         };
-        assert_eq!(inventory.select(1600, 900).unwrap().target, desired);
-        assert!(inventory.select(1920, 1080).is_none());
+        assert_eq!(
+            inventory
+                .select(1600, 900, DisplayKind::Physical)
+                .unwrap()
+                .target,
+            desired
+        );
+        assert!(inventory
+            .select(1920, 1080, DisplayKind::Physical)
+            .is_none());
         let desktop = inventory.describe("test".into()).unwrap();
         assert_eq!(
             desktop.current,
@@ -387,7 +459,67 @@ mod tests {
         };
         let desktop = inventory.describe("test".into()).unwrap();
         assert!(desktop.modes.iter().all(|mode| mode.fps == 0));
-        assert_eq!(inventory.select(1600, 900).unwrap().target, desired);
-        assert!(inventory.select(1920, 1080).is_none());
+        assert_eq!(
+            inventory
+                .select(1600, 900, DisplayKind::Physical)
+                .unwrap()
+                .target,
+            desired
+        );
+        assert!(inventory
+            .select(1920, 1080, DisplayKind::Physical)
+            .is_none());
+    }
+
+    #[test]
+    fn virtual_helper_restore_failure_leaves_the_physical_helper_running() {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        let ready = serde_json::json!({
+            "status": "ready", "displayId": 7,
+            "previous": {"id":1,"width":1280,"height":720,"pixelWidth":1280,"pixelHeight":720,"refreshRate":60},
+            "current": {"id":2,"width":1600,"height":900,"pixelWidth":1600,"pixelHeight":900,"refreshRate":60},
+        });
+        fs::write(
+            &helper,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"displayId":7,'*) printf '%s\n' '{ready}';;
+    *) printf '%s\n' '{{"status":"error","error":"output_restore_pending"}}'; exit 0;;
+  esac
+done
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let original = mode(1, 1280, 720, 1, Some(60.0));
+        let target = mode(2, 1600, 900, 1, Some(60.0));
+        let physical = DesktopChange {
+            display: 7,
+            kind: DisplayKind::Physical,
+            previous: original,
+            target,
+        };
+        let virtual_output = DesktopChange {
+            display: 8,
+            kind: DisplayKind::Virtual,
+            ..physical
+        };
+        let mut leases = Leases::default();
+        let stop = AtomicBool::new(false);
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        leases.apply(&helper, physical, deadline(), &stop).unwrap();
+        let physical_pid = leases.physical.as_ref().unwrap().0.child.id();
+        assert_eq!(
+            leases.apply(&helper, virtual_output, deadline(), &stop),
+            Err(Error::RestorePending)
+        );
+        assert!(leases.virtual_output.is_none());
+        let physical_lease = leases.physical.as_mut().unwrap();
+        assert_eq!(physical_lease.0.child.id(), physical_pid);
+        assert!(physical_lease.0.child.try_wait().unwrap().is_none());
     }
 }

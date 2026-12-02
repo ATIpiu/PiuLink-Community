@@ -28,14 +28,15 @@ private struct FixtureDisplayMode: Encodable {
     let height: Int
     let pixelWidth: Int
     let pixelHeight: Int
-    let refreshRate = 60.0
+    let refreshRate: Int
 
-    init(_ id: Int32, _ width: Int, _ height: Int) {
+    init(_ id: Int32, _ width: Int, _ height: Int, refreshRate: Int = 60) {
         self.id = id
         self.width = width
         self.height = height
         pixelWidth = width
         pixelHeight = height
+        self.refreshRate = refreshRate
     }
 }
 
@@ -46,15 +47,33 @@ private enum FixtureDisplayModes {
         let modeId: Int32
     }
 
-    static let modes = [FixtureDisplayMode(1, 1920, 1080), FixtureDisplayMode(2, 1600, 900),
-                        FixtureDisplayMode(3, 1440, 900)]
+    private struct Catalog {
+        let state: URL
+        let modes: [FixtureDisplayMode]
 
-    static func run(_ args: [String], state: URL) throws {
-        func current() -> FixtureDisplayMode {
+        var current: FixtureDisplayMode {
             let saved = try? String(contentsOf: state, encoding: .utf8)
             return modes.first { String($0.id) == saved } ?? modes[0]
         }
+    }
 
+    private static func catalog(_ id: UInt32) -> Catalog? {
+        let environment = ProcessInfo.processInfo.environment
+        if id == displayID, let path = environment["PIULINK_TEST_PHYSICAL_MODE_STATE"] {
+            return Catalog(state: URL(fileURLWithPath: path), modes: [FixtureDisplayMode(1, 1920, 1080),
+                FixtureDisplayMode(2, 1600, 900), FixtureDisplayMode(3, 1440, 900)])
+        }
+        guard let root = environment["PIULINK_TEST_VIRTUAL_DISPLAY_ROOT"],
+              let row = fixtureVirtualDisplays().first(where: { $0["id"] as? UInt32 == id }),
+              let width = row["width"] as? Int, let height = row["height"] as? Int,
+              let fps = row["fps"] as? Int, let state = row["modeState"] as? String else { return nil }
+        let modes = [FixtureDisplayMode(1, width, height, refreshRate: fps),
+                     FixtureDisplayMode(2, 1920, 1080, refreshRate: fps),
+                     FixtureDisplayMode(3, 1440, 810, refreshRate: fps)]
+        return Catalog(state: URL(fileURLWithPath: root).appendingPathComponent(state), modes: modes)
+    }
+
+    static func run(_ args: [String]) throws {
         func reply(_ body: [String: Any]) throws {
             var bytes = try JSONSerialization.data(withJSONObject: body)
             bytes.append(10)
@@ -65,23 +84,34 @@ private enum FixtureDisplayModes {
             try JSONSerialization.jsonObject(with: JSONEncoder().encode(mode))
         }
 
-        if args == ["--display-modes", String(displayID)] {
-            try reply(["displayId": displayID, "current": json(current()), "modes": modes.map(json)])
+        if args.count == 2, args[0] == "--display-modes", let id = UInt32(args[1]), let output = catalog(id) {
+            try reply(["displayId": id, "current": json(output.current), "modes": output.modes.map(json)])
             return
         }
         guard args == ["--display-mode-command"] else { throw FixtureError("Invalid mode command") }
-        let original = current()
-        defer { try? String(original.id).write(to: state, atomically: true, encoding: .utf8) }
+        var originals: [UInt32: (URL, Int32)] = [:]
+        defer {
+            for (id, (state, mode)) in originals where catalog(id)?.state == state {
+                try? String(mode).write(to: state, atomically: true, encoding: .utf8)
+            }
+        }
         while let line = readLine() {
-            let previous = current()
             guard let command = try? JSONDecoder().decode(Command.self, from: Data(line.utf8)),
-                  command.displayId == displayID, command.expectedCurrentId == previous.id,
-                  let next = modes.first(where: { $0.id == command.modeId }) else {
+                  let output = catalog(command.displayId), command.expectedCurrentId == output.current.id,
+                  let next = output.modes.first(where: { $0.id == command.modeId }) else {
                 try reply(["status": "error", "error": "invalid_mode"])
                 continue
             }
-            try String(next.id).write(to: state, atomically: true, encoding: .utf8)
-            try reply(["status": "ready", "displayId": displayID, "previous": json(previous), "current": json(next)])
+            let previous = output.current
+            if originals[command.displayId]?.0 != output.state {
+                originals[command.displayId] = (output.state, previous.id)
+            }
+            if command.displayId != displayID, let root = ProcessInfo.processInfo.environment["PIULINK_TEST_VIRTUAL_DISPLAY_ROOT"],
+               FileManager.default.fileExists(atPath: URL(fileURLWithPath: root).appendingPathComponent("fail-mode-command").path) {
+                throw FixtureError("Intentional virtual mode helper failure")
+            }
+            try String(next.id).write(to: output.state, atomically: true, encoding: .utf8)
+            try reply(["status": "ready", "displayId": command.displayId, "previous": json(previous), "current": json(next)])
         }
     }
 }
@@ -126,6 +156,7 @@ private enum Codec: String, CaseIterable {
 
 private struct Options {
     var codec = Codec.h264
+    var display = displayID
     var width = 1280
     var height = 720
     var fps = 30
@@ -150,6 +181,7 @@ private struct Options {
                 case "--display-id":
                     guard value == displayID || fixtureVirtualDisplays().contains(where: { $0["id"] as? Int == value })
                     else { throw FixtureError("Invalid fixture display ID") }
+                    display = value
                 case "--width": width = value
                 case "--height": height = value
                 case "--fps": fps = value
@@ -322,9 +354,8 @@ private enum HeadlessCapture {
     }
 
     static func run(_ args: [String]) throws {
-        if let command = args.first, command == "--display-modes" || command == "--display-mode-command",
-           let state = ProcessInfo.processInfo.environment["PIULINK_TEST_PHYSICAL_MODE_STATE"] {
-            try FixtureDisplayModes.run(args, state: URL(fileURLWithPath: state))
+        if let command = args.first, command == "--display-modes" || command == "--display-mode-command" {
+            try FixtureDisplayModes.run(args)
             return
         }
         if args == ["--list-displays"] {
@@ -349,6 +380,9 @@ private enum HeadlessCapture {
         if ProcessInfo.processInfo.environment["PIULINK_TEST_PHYSICAL_MODE_STATE"] != nil,
            options.width == 1440, options.height == 900 {
             throw FixtureError("Intentional encoder startup failure")
+        }
+        if options.display != displayID, options.width == 1440, options.height == 810 {
+            throw FixtureError("Intentional virtual encoder startup failure")
         }
         let idr = DispatchSemaphore(value: 0)
         _ = signal(SIGPIPE, SIG_IGN)

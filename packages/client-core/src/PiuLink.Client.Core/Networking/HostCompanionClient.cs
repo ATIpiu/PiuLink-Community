@@ -181,11 +181,14 @@ public sealed class HostCompanionClient : IDisposable
     }
 
     public sealed record LiveStreamMode(string Key, HostDisplayMode Mode);
-    public sealed record LivePhysicalDisplay(string Key, HostDisplayMode Current, IReadOnlyList<HostDisplayMode> Modes);
+    public record LiveDesktopDisplay(string Key, HostDisplayMode Current, IReadOnlyList<HostDisplayMode> Modes);
+    public sealed record LivePhysicalDisplay(string Key, HostDisplayMode Current, IReadOnlyList<HostDisplayMode> Modes)
+        : LiveDesktopDisplay(Key, Current, Modes);
     public sealed record LiveSessionOutput(string Key, string Name, bool Active, bool Virtual, bool Capture,
         bool CaptureAllowed, bool RemoveAllowed);
     public sealed record LiveSessionModes(LiveStreamMode? Stream, LivePhysicalDisplay? Physical)
     {
+        public LiveDesktopDisplay? Virtual { get; init; }
         public IReadOnlyList<LiveSessionOutput> Outputs { get; init; } = [];
         public string? CaptureKey { get; init; }
         public int? VirtualCount { get; init; }
@@ -266,21 +269,31 @@ public sealed class HostCompanionClient : IDisposable
         return actual;
     }
 
-    public async Task<LiveSessionModes> ChangeLivePhysicalDisplayAsync(Streaming.GameStreamSessionControl control,
-        string sessionId, LiveSessionModes current, HostDisplayMode requested, CancellationToken token)
+    public Task<LiveSessionModes> ChangeLivePhysicalDisplayAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, LiveSessionModes current, HostDisplayMode requested, CancellationToken token) =>
+        ChangeLiveDesktopDisplayAsync(control, sessionId, current, requested, virtualDisplay: false, token);
+
+    public Task<LiveSessionModes> ChangeLiveVirtualDisplayModeAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, LiveSessionModes current, HostDisplayMode requested, CancellationToken token) =>
+        ChangeLiveDesktopDisplayAsync(control, sessionId, current, requested, virtualDisplay: true, token);
+
+    private static async Task<LiveSessionModes> ChangeLiveDesktopDisplayAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, LiveSessionModes current, HostDisplayMode requested, bool virtualDisplay, CancellationToken token)
     {
         ValidateSessionId(sessionId);
-        if (current.Physical is not { } capture || !IsOutputKey(capture.Key) ||
+        var capture = virtualDisplay ? current.Virtual : current.Physical;
+        if (capture is null || !IsOutputKey(capture.Key) ||
             requested is null || requested == capture.Current || !IsModeSize(requested.Width, requested.Height) ||
-            !IsPhysicalRefreshRate(requested.Fps) ||
+            !IsDesktopRefreshRate(requested.Fps) ||
             requested.Fps != capture.Current.Fps || !capture.Modes.Contains(requested))
-            throw new ArgumentException("The mode is not advertised for this captured physical display.", nameof(requested));
+            throw new ArgumentException("The mode is not advertised for this captured display.", nameof(requested));
+        string displayName = virtualDisplay ? "虚拟屏幕" : "物理屏幕";
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(15));
         using var response = await SendSessionDisplayAsync(control, new
         {
             sessionId,
-            action = "resize-display-stream",
+            action = virtualDisplay ? "resize-stream" : "resize-display-stream",
             key = capture.Key,
             width = requested.Width,
             height = requested.Height
@@ -289,20 +302,21 @@ public sealed class HostCompanionClient : IDisposable
         {
             string message = await ReadSessionErrorAsync(response, deadline.Token).ConfigureAwait(false) switch
             {
-                "display_mode_unavailable" => "Host 未能应用所选物理屏幕分辨率。",
+                "display_mode_unavailable" => $"Host 未能应用所选{displayName}分辨率。",
                 "outputs_changed" or "display_switching" => "Host 正在切换或已更换屏幕。请刷新后重试。",
-                "output_protected" => "Host 当前无法更改正在分享的物理屏幕。",
+                "output_protected" => $"Host 当前无法更改正在分享的{displayName}。",
                 "output_restore_pending" => "Host 正在恢复屏幕设置。恢复后请读取当前画面。",
-                _ => "Host 暂时无法切换物理屏幕分辨率。"
+                _ => $"Host 暂时无法切换{displayName}分辨率。"
             };
             throw new HttpRequestException(message, null, response.StatusCode);
         }
         CheckResponse(response);
         var actual = ParseLiveSessionModes(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false));
-        if (actual?.Physical is not { } desktop || !string.Equals(capture.Key, desktop.Key, StringComparison.OrdinalIgnoreCase) ||
+        var desktop = virtualDisplay ? actual?.Virtual : actual?.Physical;
+        if (actual is null || desktop is null || !string.Equals(capture.Key, desktop.Key, StringComparison.OrdinalIgnoreCase) ||
             desktop.Current != requested || actual.EncodedSize != new HostResolution(requested.Width, requested.Height) ||
             (current.Stream is { } prior && actual.Stream?.Mode.Fps != prior.Mode.Fps))
-            throw new IOException("Host 回读的物理屏幕或串流画面与所选分辨率不一致。");
+            throw new IOException($"Host 回读的{displayName}或串流画面与所选分辨率不一致。");
         return actual;
     }
 
@@ -442,9 +456,13 @@ public sealed class HostCompanionClient : IDisposable
                 id.ValueKind != JsonValueKind.String || !IsOutputKey(id.GetString()))
                 return null;
             string key = id.GetString()!;
-            var physical = ReadPhysicalMode(root, active, key);
+            var captureDesktop = ReadDesktopMode(root, "captureDesktop", key);
+            var desktopKind = active.TryGetProperty("virtual", out var isVirtual) ? isVirtual.ValueKind : JsonValueKind.Undefined;
+            var physical = desktopKind == JsonValueKind.False && captureDesktop is not null
+                ? new LivePhysicalDisplay(key, captureDesktop.Current, captureDesktop.Modes) : null;
             var snapshot = new LiveSessionModes(null, physical)
             {
+                Virtual = desktopKind == JsonValueKind.True ? ReadVirtualDesktopMode(root, key, captureDesktop) : null,
                 CaptureKey = key,
                 Outputs = sessionOutputs.AsReadOnly(),
                 VirtualCount = root.TryGetProperty("virtualCount", out var count) && count.ValueKind == JsonValueKind.Number &&
@@ -476,27 +494,35 @@ public sealed class HostCompanionClient : IDisposable
     private static bool IsSet(JsonElement value, string property) =>
         value.TryGetProperty(property, out var flag) && flag.ValueKind == JsonValueKind.True;
 
-    private static LivePhysicalDisplay? ReadPhysicalMode(JsonElement root, JsonElement capture, string key)
+    private static LiveDesktopDisplay? ReadVirtualDesktopMode(JsonElement root, string key, LiveDesktopDisplay? captureDesktop)
     {
-        if (!capture.TryGetProperty("virtual", out var isVirtual) || isVirtual.ValueKind != JsonValueKind.False ||
-            !root.TryGetProperty("captureDesktop", out var desktop) || desktop.ValueKind != JsonValueKind.Object ||
+        if (ReadDesktopMode(root, "virtualDesktop", key) is not { } desktop) return null;
+        if (root.GetProperty("virtualDesktop").TryGetProperty("resizeStreamAllowed", out var allowed))
+            return allowed.ValueKind == JsonValueKind.True ? desktop : null;
+        // Windows includes captureDesktop only when its encoder supports desktop and stream resize together.
+        return captureDesktop?.Current == desktop.Current ? desktop : null;
+    }
+
+    private static LiveDesktopDisplay? ReadDesktopMode(JsonElement root, string property, string key)
+    {
+        if (!root.TryGetProperty(property, out var desktop) || desktop.ValueKind != JsonValueKind.Object ||
             !UniqueProperties(desktop) || !desktop.TryGetProperty("key", out var desktopKey) ||
             desktopKey.ValueKind != JsonValueKind.String ||
             !string.Equals(desktopKey.GetString(), key, StringComparison.OrdinalIgnoreCase) ||
-            !desktop.TryGetProperty("current", out var current) || ReadPhysicalMode(current) is not { } currentMode ||
+            !desktop.TryGetProperty("current", out var current) || ReadDesktopMode(current) is not { } currentMode ||
             !desktop.TryGetProperty("modes", out var modes) || modes.ValueKind != JsonValueKind.Array)
             return null;
-        var allowed = modes.EnumerateArray().Select(ReadPhysicalMode).OfType<HostDisplayMode>()
+        var allowed = modes.EnumerateArray().Select(ReadDesktopMode).OfType<HostDisplayMode>()
             .Where(mode => mode.Fps == currentMode.Fps && IsModeSize(mode.Width, mode.Height)).Distinct().ToArray();
         return new(key, currentMode, allowed);
     }
 
-    private static HostDisplayMode? ReadPhysicalMode(JsonElement value)
+    private static HostDisplayMode? ReadDesktopMode(JsonElement value)
     {
         if (value.ValueKind != JsonValueKind.Object || !UniqueProperties(value) ||
             ReadModeResolution(value) is not { Width: >= 100 and <= 99999, Height: >= 100 and <= 99999 } size ||
             !value.TryGetProperty("fps", out var fps) || fps.ValueKind != JsonValueKind.Number ||
-            !fps.TryGetInt32(out int rate) || !IsPhysicalRefreshRate(rate))
+            !fps.TryGetInt32(out int rate) || !IsDesktopRefreshRate(rate))
             return null;
         return new(size.Width, size.Height, rate);
     }
@@ -520,7 +546,7 @@ public sealed class HostCompanionClient : IDisposable
     private static bool IsStreamMode(HostDisplayMode mode) =>
         IsModeSize(mode.Width, mode.Height) && mode.Fps is >= 15 and <= 240;
 
-    private static bool IsPhysicalRefreshRate(int rate) => rate is >= 0 and <= 480;
+    private static bool IsDesktopRefreshRate(int rate) => rate is >= 0 and <= 480;
 
     private static void ValidateSessionId(string sessionId)
     {
