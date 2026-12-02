@@ -103,18 +103,18 @@ fn contains(data: &[u8], term: &[u8]) -> bool {
     data.windows(term.len()).any(|w| w == term)
 }
 fn video_format(sdp: &[u8], client: u32, host: u32) -> i32 {
-    if client & 0xf000 != 0 && contains(sdp, b"AV1/90000") {
-        if client & 0x2000 != 0 && host & 0x20000 != 0 {
-            0x2000
-        } else {
-            0x1000
-        }
-    } else if client & 0xf00 != 0 && contains(sdp, b"sprop-parameter-sets=AAAAAU") {
-        if client & 0x200 != 0 && host & 0x200 != 0 {
-            0x200
-        } else {
-            0x100
-        }
+    let av1 = client & 0xf000 != 0 && contains(sdp, b"AV1/90000");
+    let hevc = client & 0xf00 != 0 && contains(sdp, b"sprop-parameter-sets=AAAAAU");
+    // A client Main10 bit represents an HDR request. A common HDR profile
+    // takes precedence over an 8-bit profile in another codec.
+    if av1 && client & 0x2000 != 0 && host & 0x20000 != 0 {
+        0x2000
+    } else if hevc && client & 0x200 != 0 && host & 0x200 != 0 {
+        0x200
+    } else if av1 {
+        0x1000
+    } else if hevc {
+        0x100
     } else {
         1
     }
@@ -242,6 +242,19 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn prefers_common_hdr_over_sdr_in_another_codec() {
+        let both = b"a=rtpmap:98 AV1/90000\r\nsprop-parameter-sets=AAAAAU\r\n";
+        assert_eq!(video_format(both, 0x1301, 0x10301), 0x200);
+        assert_eq!(video_format(both, 0x3301, 0x30301), 0x2000);
+        assert_eq!(video_format(both, 0x3101, 0x10301), 0x1000);
+        assert_eq!(video_format(both, 0x1101, 0x30301), 0x1000);
+        assert_eq!(
+            video_format(b"a=rtpmap:98 AV1/90000\r\n", 0x1301, 0x10301),
+            0x1000
+        );
+    }
+
     #[test]
     fn codec_and_opus() {
         let sdp=b"AV1/90000 sprop-parameter-sets=AAAAAU\r\na=fmtp:97 surround-params=642012345\r\na=fmtp:97 surround-params=660012345";
