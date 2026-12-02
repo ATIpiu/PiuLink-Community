@@ -20,7 +20,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(25);
@@ -30,6 +29,7 @@ const DIRECT_WORKERS: usize = 3;
 const SEARCH_LIMIT: Duration = Duration::from_secs(40);
 const NO_ROUTE: &str = "没有找到可用的已配对线路。请在连接线路中选择或检查地址。";
 const NO_WORKER: &str = "无法启动线路检测，请重试。";
+const NO_ORIGINAL_PAIR: &str = "此设备缺少可用的原配对证书，请先通过当前线路完成配对。";
 
 pub(crate) struct StreamRoute {
     pub address: String,
@@ -80,16 +80,10 @@ pub(crate) fn resolve_for_stream(
     let active = history.row(&history.active)?;
     let id = guid(&active.id).ok_or(INVALID)?;
     let metadata = profile.target_metadata()?;
-    let known_host = match history.expected_host() {
-        Some(host) => Some(host),
-        None => match &metadata.invite_link {
-            Some(link) => Some(crate::devices::Invite::parse(link)?.host_id),
-            None => remembered_paired_host(&Endpoint::parse(&metadata.raw_address)?)?,
-        },
-    };
+    let known_host = original_host(&history, &metadata)?;
 
     let paired = match known_host {
-        Some(id) => match paired_host_fingerprint(&id.to_string()) {
+        Some(id) => match original_pin(id) {
             Ok(pin) => Some((id, pin)),
             Err(error) if history.expected_host().is_some() => return Err(error),
             Err(_) => None,
@@ -104,6 +98,95 @@ pub(crate) fn resolve_for_stream(
 
     let primary = Candidate { id, metadata };
     let alternatives = plan(&history, host_id);
+    select_paired_stream(
+        &repository,
+        profile,
+        &history,
+        primary,
+        alternatives,
+        (host_id, fingerprint),
+        cancelled,
+    )
+}
+
+pub(crate) fn resolve_explicit_for_stream(
+    target: &str,
+    route_id: Uuid,
+    cancelled: &AtomicBool,
+) -> Result<StreamRoute, String> {
+    check_cancelled(cancelled)?;
+    let repository = Repository::local()?;
+    let profiles = repository.load()?;
+    let profile = repository::find(&profiles, target)?.ok_or(MISSING)?;
+    let history = History::load(profile)?;
+    let (candidate, original) = prepare_explicit(
+        &history,
+        &profile.target_metadata()?,
+        route_id,
+        original_pin,
+    )?;
+    select_paired_stream(
+        &repository,
+        profile,
+        &history,
+        candidate,
+        Alternatives::empty(),
+        original,
+        cancelled,
+    )
+}
+
+type PairedIdentity = (Uuid, [u8; 32]);
+
+fn prepare_explicit(
+    history: &History,
+    active: &TargetMetadata,
+    route_id: Uuid,
+    read_pin: impl FnOnce(Uuid) -> Result<[u8; 32], String>,
+) -> Result<(Candidate, PairedIdentity), String> {
+    let selected = history.row(&route_id.to_string())?;
+    let host_id = original_host(history, active)?.ok_or(NO_ORIGINAL_PAIR)?;
+    if selected
+        .destination
+        .invitation_host()?
+        .is_some_and(|claimed| claimed != host_id)
+    {
+        return Err(WRONG_HOST.into());
+    }
+    let pin = read_pin(host_id).map_err(|_| NO_ORIGINAL_PAIR)?;
+    Ok((
+        Candidate {
+            id: route_id,
+            metadata: selected.destination.metadata(),
+        },
+        (host_id, pin),
+    ))
+}
+
+fn original_host(history: &History, active: &TargetMetadata) -> Result<Option<Uuid>, String> {
+    if let Some(host) = history.expected_host() {
+        return Ok(Some(host));
+    }
+    match &active.invite_link {
+        Some(link) => Ok(Some(crate::devices::Invite::parse(link)?.host_id)),
+        None => remembered_paired_host(&Endpoint::parse(&active.raw_address)?),
+    }
+}
+
+fn original_pin(host: Uuid) -> Result<[u8; 32], String> {
+    paired_host_fingerprint(&host.to_string())
+}
+
+fn select_paired_stream(
+    repository: &Repository,
+    profile: &repository::Profile,
+    history: &History,
+    primary: Candidate,
+    alternatives: Alternatives,
+    original: PairedIdentity,
+    cancelled: &AtomicBool,
+) -> Result<StreamRoute, String> {
+    let (host_id, fingerprint) = original;
     let selected = first_verified(
         primary,
         alternatives,
@@ -119,11 +202,15 @@ pub(crate) fn resolve_for_stream(
         .find(|candidate| candidate.id() == profile.id())
         .ok_or(MISSING)?;
     validate_selection(
-        &history,
+        history,
         &History::load(current)?,
         selected.route_id.ok_or(INVALID)?,
         host_id,
     )?;
+    if original_pin(host_id)? != fingerprint {
+        return Err(WRONG_HOST.into());
+    }
+    check_cancelled(cancelled)?;
     Ok(selected)
 }
 
@@ -178,12 +265,7 @@ fn plan_with(
     if history.is_fixed() {
         return Alternatives::empty();
     }
-    let latest = |route: &super::StoredRoute| {
-        route
-            .last_used
-            .as_deref()
-            .and_then(|date| OffsetDateTime::parse(date, &Rfc3339).ok())
-    };
+    let latest = |route: &super::StoredRoute| route.verified_last_used();
     let mut addresses = HashSet::new();
     if let Ok(active) = history.row(&history.active) {
         if let Destination::Direct { address } = &active.destination {
@@ -434,6 +516,7 @@ mod tests {
             id: Uuid::from_u128(number).to_string(),
             label: String::new(),
             last_used: used.map(str::to_owned),
+            confirmed_used: used.map(|_| true),
             destination,
         }
     }
@@ -605,6 +688,54 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(result.err().as_deref(), Some(WRONG_HOST));
+    }
+
+    #[test]
+    fn explicit_route_requires_the_original_pin_and_does_not_change_fixed_or_active() {
+        let host = Uuid::from_u128(42);
+        let other = Uuid::from_u128(43);
+        let preferred = Uuid::from_u128(1);
+        let chosen = Uuid::from_u128(2);
+        let wrong = Uuid::from_u128(3);
+        let active = direct("localhost").metadata();
+        let mut history = History {
+            active: preferred.to_string(),
+            host_id: Some(host.to_string()),
+            fixed: Some(true),
+            routes: vec![
+                stored(1, direct("localhost"), Some(OLD)),
+                stored(2, direct("one-time.local"), Some(NEW)),
+                stored(3, invitation(other, "e"), None),
+            ],
+        };
+        let before = serde_json::to_value(&history).unwrap();
+        let (candidate, original) = prepare_explicit(&history, &active, chosen, |id| {
+            assert_eq!(id, host);
+            Ok([17; 32])
+        })
+        .ok()
+        .unwrap();
+        assert_eq!(candidate.id, chosen);
+        assert_eq!(candidate.metadata.raw_address, "one-time.local");
+        assert_eq!(original, (host, [17; 32]));
+        let accepted = first_verified(
+            candidate,
+            Alternatives::empty(),
+            Duration::ZERO,
+            Duration::from_secs(1),
+            &AtomicBool::new(false),
+            |verified, _| Ok(verified.id),
+        );
+        assert_eq!(accepted.unwrap(), chosen);
+        assert_eq!(serde_json::to_value(&history).unwrap(), before);
+
+        let rejected = prepare_explicit(&history, &active, wrong, |_| panic!("wrong Host"));
+        assert_eq!(rejected.err().as_deref(), Some(WRONG_HOST));
+        let rejected = prepare_explicit(&history, &active, chosen, |_| Err("missing pin".into()));
+        assert_eq!(rejected.err().as_deref(), Some(NO_ORIGINAL_PAIR));
+        history.host_id = None;
+        let rejected = prepare_explicit(&history, &active, chosen, |_| panic!("unpaired"));
+        assert_eq!(rejected.err().as_deref(), Some(NO_ORIGINAL_PAIR));
     }
 
     #[test]

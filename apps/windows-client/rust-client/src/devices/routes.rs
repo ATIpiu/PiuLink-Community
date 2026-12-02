@@ -9,6 +9,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Reverse,
     collections::HashSet,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
@@ -18,7 +19,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 mod automatic;
-pub(crate) use automatic::{resolve_for_stream, StreamRoute};
+pub(crate) use automatic::{resolve_explicit_for_stream, resolve_for_stream, StreamRoute};
 
 pub(super) const WRONG_HOST: &str = "这条连接方式指向另一台电脑，原设备的配对和设置已保留。";
 const INVALID: &str = "已保存的连接方式无效。";
@@ -41,6 +42,13 @@ pub(crate) struct RouteInfo {
     pub last_used: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HistoryEntry {
+    pub profile_id: Uuid,
+    pub device_name: String,
+    pub route: RouteInfo,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct History {
@@ -57,6 +65,8 @@ struct StoredRoute {
     id: String,
     label: String,
     last_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_used: Option<bool>,
     destination: Destination,
 }
 
@@ -166,8 +176,27 @@ impl History {
     pub(super) fn load(profile: &Profile) -> Result<Self, String> {
         let stored = profile.value("connectionRoutes");
         if !stored.is_null() {
-            let history = Self::deserialize(stored).map_err(|_| INVALID.to_owned())?;
+            let mut history = Self::deserialize(stored).map_err(|_| INVALID.to_owned())?;
             history.validate()?;
+            let primary_id = profile.id().ok_or(INVALID)?.to_string();
+            let last_connected = profile.string("lastConnectedAt");
+            let native_activity = profile.value("recentApps").is_array();
+            for route in &mut history.routes {
+                if let Some(used) = route.last_used.as_deref() {
+                    if route.confirmed_used.is_none() {
+                        // Only the original route could inherit the old WPF launch timestamp.
+                        // Native first-frame activity uses the separate typed recentApps field.
+                        let matches_last_connection = last_connected == Some(used);
+                        let native_first_frame = native_activity && matches_last_connection;
+                        let legacy_manual_selection = !native_activity && !matches_last_connection;
+                        let confirmed = route.id != primary_id
+                            || last_connected.is_none()
+                            || native_first_frame
+                            || legacy_manual_selection;
+                        route.confirmed_used = Some(confirmed);
+                    }
+                }
+            }
             return Ok(history);
         }
         let id = profile.id().ok_or(INVALID)?.to_string();
@@ -189,10 +218,8 @@ impl History {
             routes: vec![StoredRoute {
                 id,
                 label: String::new(),
-                last_used: profile
-                    .string("lastConnectedAt")
-                    .and_then(date)
-                    .map(str::to_owned),
+                last_used: None,
+                confirmed_used: None,
                 destination,
             }],
         })
@@ -256,29 +283,7 @@ impl History {
         let mut rows = self
             .routes
             .iter()
-            .map(|route| {
-                let (kind, address, default) = match &route.destination {
-                    Destination::Direct { address } => (
-                        RouteKind::Direct,
-                        Some(Endpoint::parse(address)?.moonlight_target()),
-                        "直接连接",
-                    ),
-                    Destination::Invite { .. } => (RouteKind::Invite, None, "PiuLink 邀请"),
-                };
-                let label = if route.label.is_empty() {
-                    default
-                } else {
-                    &route.label
-                };
-                Ok(RouteInfo {
-                    id: guid(&route.id).ok_or(INVALID)?,
-                    label: label.to_owned(),
-                    kind,
-                    address,
-                    active: route.id == self.active,
-                    last_used: route.last_used.clone(),
-                })
-            })
+            .map(|route| route.info(&self.active))
             .collect::<Result<Vec<_>, String>>()?;
         rows.sort_by_cached_key(|route| {
             let time = route
@@ -289,6 +294,84 @@ impl History {
         });
         Ok(rows)
     }
+}
+
+impl StoredRoute {
+    fn verified_last_used(&self) -> Option<OffsetDateTime> {
+        if self.confirmed_used != Some(true) {
+            return None;
+        }
+        OffsetDateTime::parse(self.last_used.as_deref()?, &Rfc3339).ok()
+    }
+
+    fn info(&self, active: &str) -> Result<RouteInfo, String> {
+        let (kind, address, default) = match &self.destination {
+            Destination::Direct { address } => (
+                RouteKind::Direct,
+                Some(Endpoint::parse(address)?.moonlight_target()),
+                "直接连接",
+            ),
+            Destination::Invite { .. } => (RouteKind::Invite, None, "PiuLink 邀请"),
+        };
+        let label = if self.label.is_empty() {
+            default
+        } else {
+            &self.label
+        };
+        Ok(RouteInfo {
+            id: guid(&self.id).ok_or(INVALID)?,
+            label: label.to_owned(),
+            kind,
+            address,
+            active: self.id == active,
+            last_used: self.verified_last_used().and(self.last_used.clone()),
+        })
+    }
+}
+
+pub(crate) fn connection_history(profile: Option<Uuid>) -> Result<Vec<HistoryEntry>, String> {
+    history_entries(&Repository::local()?.load()?, profile)
+}
+
+fn history_entries(
+    profiles: &[Profile],
+    filter: Option<Uuid>,
+) -> Result<Vec<HistoryEntry>, String> {
+    let mut entries = Vec::new();
+    for profile in profiles {
+        let profile_id = profile.id().ok_or(INVALID)?;
+        if filter.is_some_and(|id| id != profile_id) {
+            continue;
+        }
+        let history = History::load(profile)?;
+        let Some(host_id) = history.expected_host() else {
+            continue;
+        };
+        let device_name = profile.string("name").ok_or(INVALID)?;
+        for stored in &history.routes {
+            let Some(used) = stored.verified_last_used() else {
+                continue;
+            };
+            if matches!(stored.destination, Destination::Invite { .. })
+                && stored.destination.invitation_host().ok().flatten() != Some(host_id)
+            {
+                continue;
+            }
+            entries.push((
+                device_name.to_lowercase(),
+                Reverse(used),
+                HistoryEntry {
+                    profile_id,
+                    device_name: device_name.to_owned(),
+                    route: stored.info(&history.active)?,
+                },
+            ));
+        }
+    }
+    entries.sort_by(|(name_a, time_a, a), (name_b, time_b, b)| {
+        (name_a, a.profile_id, time_a, a.route.id).cmp(&(name_b, b.profile_id, time_b, b.route.id))
+    });
+    Ok(entries.into_iter().map(|(_, _, entry)| entry).collect())
 }
 
 pub(crate) fn list(profile_id: &str) -> Result<(Vec<RouteInfo>, bool), String> {
@@ -339,6 +422,7 @@ pub(crate) fn add(
             id: Uuid::new_v4().to_string(),
             label: label.to_owned(),
             last_used: None,
+            confirmed_used: None,
             destination,
         });
         Ok(())
@@ -445,6 +529,7 @@ fn activate_with(
         }
         let row = current.row_mut(&id)?;
         row.last_used = Some(when);
+        row.confirmed_used = Some(true);
         if let Destination::Invite { cached_address, .. } = &mut row.destination {
             cached_address.clone_from(&address);
         }
@@ -492,6 +577,7 @@ pub(super) fn record_address_edit(profile: &mut Profile, address: &str) -> Resul
                 id: id.clone(),
                 label: String::new(),
                 last_used: None,
+                confirmed_used: None,
                 destination,
             });
             id
@@ -533,14 +619,10 @@ pub(super) fn record_used(
     {
         return Err(WRONG_HOST.into());
     }
-    if route
-        .last_used
-        .as_deref()
-        .and_then(|prior| OffsetDateTime::parse(prior, &Rfc3339).ok())
-        .is_none_or(|prior| used > prior)
-    {
+    if route.verified_last_used().is_none_or(|prior| used > prior) {
         route.last_used = Some(stamp.to_owned());
     }
+    route.confirmed_used = Some(true);
     history.fixed = Some(history.is_fixed());
     history.host_id = Some(host_id.to_string());
     profile.save_history(&history)
@@ -658,6 +740,7 @@ mod tests {
                 id: route_id.to_string(),
                 label: "异地".into(),
                 last_used: None,
+                confirmed_used: None,
                 destination: Destination::from_input("desk.ts.net:48200").unwrap(),
             });
             profile.save_history(&history).unwrap();
@@ -740,6 +823,121 @@ mod tests {
         assert!(!formatted.contains(&token));
         assert!(!formatted.contains(&link));
         assert!(validate_label(&link).is_err());
+    }
+
+    #[test]
+    fn history_filters_by_verified_use_and_sorts_each_device_by_actual_time() {
+        let alpha = Uuid::from_u128(10);
+        let zoom = Uuid::from_u128(20);
+        let never = Uuid::from_u128(31);
+        let host = Uuid::from_u128(40);
+        let other = Uuid::from_u128(41);
+        let invite_route = Uuid::from_u128(11);
+        let direct_route = Uuid::from_u128(12);
+        let room = "a".repeat(64);
+        let secret = "B".repeat(64);
+        let key = "C".repeat(64);
+        let invite = format!("https://router.test/piulink/join#{room}.{host}.{key}.{secret}.");
+        let wrong = format!("https://router.test/piulink/join#{room}.{other}");
+        let alpha_profile = Profile::deserialize(json!({
+            "id": alpha.to_string(),
+            "name": "alpha",
+            "address": "primary.local",
+            "lastConnectedAt": "2026-11-01T23:00:00Z",
+            "connectionRoutes": {
+                "active": alpha.to_string(),
+                "hostId": host.to_string(),
+                "fixed": true,
+                "routes": [
+                    {
+                        "id": alpha.to_string(),
+                        "label": "Old launch",
+                        "lastUsed": "2026-11-01T23:00:00Z",
+                        "destination": {"kind": "direct", "address": "primary.local"}
+                    },
+                    {
+                        "id": invite_route.to_string(),
+                        "label": "Remote",
+                        "lastUsed": "2026-11-01T17:00:00-08:00",
+                        "confirmedUsed": true,
+                        "destination": {"kind": "invite", "link": invite}
+                    },
+                    {
+                        "id": direct_route.to_string(),
+                        "label": "",
+                        "lastUsed": "2026-11-02T08:30:00+08:00",
+                        "destination": {"kind": "direct", "address": "secondary.local"}
+                    },
+                    {
+                        "id": Uuid::from_u128(13).to_string(),
+                        "label": "Unverified",
+                        "lastUsed": "2026-11-03T08:30:00+08:00",
+                        "confirmedUsed": false,
+                        "destination": {"kind": "direct", "address": "unverified.local"}
+                    },
+                    {
+                        "id": Uuid::from_u128(14).to_string(),
+                        "label": "Wrong host",
+                        "lastUsed": "2026-11-04T08:30:00+08:00",
+                        "confirmedUsed": true,
+                        "destination": {"kind": "invite", "link": wrong}
+                    },
+                    {
+                        "id": Uuid::from_u128(15).to_string(),
+                        "label": "Never used",
+                        "destination": {"kind": "direct", "address": "never-used.local"}
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let zoom_profile = Profile::deserialize(json!({
+            "id": zoom.to_string(),
+            "name": "Zoom",
+            "address": "test.local",
+            "lastConnectedAt": "2026-12-01T00:00:00Z",
+            "recentApps": [{"id": 1, "name": "Desktop"}],
+            "connectionRoutes": {
+                "active": zoom.to_string(),
+                "hostId": host.to_string(),
+                "routes": [{
+                    "id": zoom.to_string(),
+                    "label": "",
+                    "lastUsed": "2026-12-01T00:00:00Z",
+                    "destination": {"kind": "direct", "address": "test.local"}
+                }]
+            }
+        }))
+        .unwrap();
+        let legacy_only = Profile::deserialize(json!({
+            "id": never.to_string(),
+            "name": "No paired history",
+            "address": "local.test",
+            "lastConnectedAt": "2026-12-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(History::load(&legacy_only).unwrap().routes[0]
+            .last_used
+            .is_none());
+        let profiles = [zoom_profile, legacy_only, alpha_profile];
+        let all = history_entries(&profiles, None).unwrap();
+        let rows = all
+            .iter()
+            .map(|entry| (entry.profile_id, entry.route.id))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [(alpha, invite_route), (alpha, direct_route), (zoom, zoom)]
+        );
+        assert_eq!(all[0].device_name, "alpha");
+        assert_eq!(all[0].route.kind, RouteKind::Invite);
+        assert!(all[0].route.address.is_none());
+        let projection = format!("{all:?}");
+        assert!(!projection.contains(&room));
+        assert!(!projection.contains(&secret));
+        assert!(!projection.contains("router.test"));
+        assert_eq!(history_entries(&profiles, Some(alpha)).unwrap(), all[..2]);
+        assert!(history_entries(&profiles, Some(never)).unwrap().is_empty());
     }
 
     #[test]
