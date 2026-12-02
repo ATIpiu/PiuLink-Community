@@ -8,13 +8,11 @@ import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.view.Gravity;
-import android.view.Window;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 
@@ -33,12 +31,10 @@ public final class SessionDisplayControls {
     private final Activity activity;
     private final String host, session;
     private final LinearLayout panel, content;
-    private final ScrollView scroll;
     private final TextView status;
     private final LinearLayout targets, displayPage;
     private final CaptureOptions captureOptions;
     private final MonitorSelection.StreamMode streamMode;
-    private final AlertDialog dialog;
     private final Button refreshButton;
     private AlertDialog picker;
     private boolean closed;
@@ -59,13 +55,9 @@ public final class SessionDisplayControls {
     }
 
     static SessionDisplayControls open(Activity activity, String host, String session,
-            DisplayInventoryClient.Inventory initial, MonitorSelection.StreamMode streamMode,
-            CaptureOptions captureOptions, LinearLayout parent) {
+            MonitorSelection.StreamMode streamMode, CaptureOptions captureOptions, LinearLayout parent) {
         SessionDisplayControls controls = new SessionDisplayControls(activity, host, session, streamMode, captureOptions, parent);
-        if (controls.dialog != null) controls.dialog.show();
-        if (initial != null) controls.renderTargets(initial);
-        controls.request("list", null, -1, activity.getString(R.string.monitor_loading));
-        if (initial == null) controls.loadTargets();
+        controls.refresh();
         return controls;
     }
 
@@ -79,21 +71,20 @@ public final class SessionDisplayControls {
         panel = new LinearLayout(activity) {
             @Override protected void onVisibilityChanged(View changedView, int visibility) {
                 super.onVisibilityChanged(changedView, visibility);
-                if (parent != null) updateInlineVisibility(visibility == View.VISIBLE);
+                updateInlineVisibility(visibility == View.VISIBLE);
             }
 
             @Override protected void onAttachedToWindow() {
                 super.onAttachedToWindow();
-                if (parent != null) updateInlineVisibility(true);
+                updateInlineVisibility(true);
             }
 
             @Override protected void onDetachedFromWindow() {
                 super.onDetachedFromWindow();
-                if (parent != null) dispose();
+                dispose();
             }
         };
         panel.setOrientation(LinearLayout.VERTICAL);
-        if (parent == null) panel.setPadding(dp(20), dp(6), dp(20), dp(6));
         status = new TextView(activity);
         status.setTextColor(activity.getColor(R.color.home_muted));
         status.setTextSize(14);
@@ -109,69 +100,17 @@ public final class SessionDisplayControls {
         content.setOrientation(LinearLayout.VERTICAL);
         panel.addView(content);
         panel.addView(displayPage);
-        if (parent != null) {
-            scroll = null;
-            dialog = null;
-            heading(displayPage, activity.getString(R.string.session_displays));
-            displayPage.addView(targets);
-            refreshButton = choice(activity.getString(R.string.monitor_refresh), false);
-            refreshButton.setOnClickListener(v -> refresh());
-            displayPage.addView(refreshButton, new LinearLayout.LayoutParams(-1, -2));
-            parent.addView(panel, new LinearLayout.LayoutParams(-1, -2));
-            return;
-        }
+        heading(displayPage, activity.getString(R.string.session_displays));
         displayPage.addView(targets);
-        displayPage.setVisibility(View.GONE);
-        scroll = new ScrollView(activity);
-        scroll.addView(panel);
-        TextView title = new TextView(activity);
-        title.setText(R.string.monitor_select_title);
-        title.setTextSize(22);
-        title.setTextColor(activity.getColor(R.color.home_ink));
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        title.setPadding(dp(20), dp(18), dp(20), dp(8));
-        if (android.os.Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
-        LinearLayout header = new LinearLayout(activity);
-        header.setOrientation(LinearLayout.VERTICAL);
-        header.addView(title);
-        LinearLayout tabs = new LinearLayout(activity);
-        tabs.setPadding(dp(16), 0, dp(16), dp(8));
-        header.addView(tabs);
-        Button picture = choice(activity.getString(R.string.session_picture), true);
-        Button displays = choice(activity.getString(R.string.session_displays), false);
-        tabs.addView(picture, equalCell());
-        tabs.addView(displays, equalCell());
-        View.OnClickListener switchPage = tab -> {
-            boolean showPicture = tab == picture;
-            setChosen(picture, showPicture);
-            setChosen(displays, !showPicture);
-            content.setVisibility(showPicture ? View.VISIBLE : View.GONE);
-            displayPage.setVisibility(showPicture ? View.GONE : View.VISIBLE);
-            scroll.scrollTo(0, 0);
-        };
-        picture.setOnClickListener(switchPage);
-        displays.setOnClickListener(switchPage);
-        dialog = new TouchDialog(activity)
-                .setTitle(R.string.monitor_select_title).setCustomTitle(header).setView(scroll)
-                .setNeutralButton(R.string.monitor_refresh, null).setNegativeButton(R.string.screen_close_panel, null).create();
-        refreshButton = null;
-        dialog.setOnShowListener(d -> {
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> refresh());
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setAllCaps(false);
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(activity.getColorStateList(R.color.display_action_text));
-            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setAllCaps(false);
-            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(activity.getColor(R.color.home_ink));
-            TouchDialog.positionOnStreamLeft(dialog, activity);
-            Window window = dialog.getWindow();
-            if (window != null) window.setBackgroundDrawableResource(R.drawable.bg_display_window);
-        });
-        dialog.setOnDismissListener(d -> close());
+        refreshButton = choice(activity.getString(R.string.monitor_refresh), false);
+        refreshButton.setOnClickListener(v -> refresh());
+        displayPage.addView(refreshButton, new LinearLayout.LayoutParams(-1, -2));
+        parent.addView(panel, new LinearLayout.LayoutParams(-1, -2));
     }
 
     void close() {
         dispose();
-        if (dialog == null && panel.getParent() instanceof ViewGroup)
-            ((ViewGroup) panel.getParent()).removeView(panel);
+        if (panel.getParent() instanceof ViewGroup) ((ViewGroup) panel.getParent()).removeView(panel);
     }
 
     private void dispose() {
@@ -179,7 +118,7 @@ public final class SessionDisplayControls {
         closed = true;
         panel.removeCallbacks(poll);
         panel.removeCallbacks(resume);
-        if (dialog == null && picker != null) picker.dismiss();
+        if (picker != null) picker.dismiss();
         requests.shutdown();
     }
 
@@ -203,12 +142,38 @@ public final class SessionDisplayControls {
 
     private void runTarget(Runnable select) {
         if (!visible() || requesting || (picker != null && picker.isShowing())) return;
-        if (dialog != null) dialog.dismiss();
         select.run();
     }
 
     void trackConfirmation(AlertDialog confirmation) {
-        if (dialog == null) picker = confirmation;
+        picker = confirmation;
+    }
+
+    void revealMonitors() {
+        if (displayPage.isLaidOut() && !displayPage.isLayoutRequested()) {
+            scrollToMonitors();
+        } else {
+            displayPage.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override public void onLayoutChange(View view, int left, int top, int right, int bottom,
+                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                    view.removeOnLayoutChangeListener(this);
+                    view.post(SessionDisplayControls.this::scrollToMonitors);
+                }
+            });
+        }
+    }
+
+    private void scrollToMonitors() {
+        if (!visible()) return;
+        if (!displayPage.isInTouchMode()) {
+            java.util.ArrayList<View> actions = targets.getFocusables(View.FOCUS_FORWARD);
+            if (!actions.isEmpty()) actions.get(0).requestFocus();
+            else if (refreshButton.isEnabled()) refreshButton.requestFocus();
+        }
+        // Include the heading and first available row in the parent sidebar's scroll target.
+        View heading = displayPage.getChildAt(0);
+        displayPage.requestRectangleOnScreen(new android.graphics.Rect(0, 0, displayPage.getWidth(),
+                Math.min(displayPage.getHeight(), heading.getHeight() + dp(64))), false);
     }
 
     private int dp(int value) { return Math.round(value * activity.getResources().getDisplayMetrics().density); }
@@ -483,7 +448,7 @@ public final class SessionDisplayControls {
     }
 
     private boolean visible() {
-        return isOpen() && panel.isShown() && (dialog == null || dialog.isShowing());
+        return isOpen() && panel.isShown();
     }
 
     void render(JSONObject state) {
@@ -498,7 +463,6 @@ public final class SessionDisplayControls {
             DisplayInventoryClient.invalidate(host);
             loadTargets();
         }
-        int scrollY = scroll == null ? 0 : scroll.getScrollY();
         requesting = false;
         setNavigationEnabled(true);
         status.setVisibility(View.GONE);
@@ -527,7 +491,6 @@ public final class SessionDisplayControls {
             }
         }
         if (captured && content.getChildCount() == 0) label(activity.getString(R.string.screen_video_resize_update));
-        if (scrollY > 0) scroll.post(() -> scroll.scrollTo(0, scrollY));
     }
 
     private void addResolutionPicker(String key, JSONObject desktop, JSONObject video, String action) {
@@ -670,8 +633,7 @@ public final class SessionDisplayControls {
         if (!activity.getString(message).contentEquals(status.getText())) status.setText(message);
         status.setVisibility(View.VISIBLE);
         setNavigationEnabled(true);
-        if (!automatic && scroll != null) scroll.smoothScrollTo(0, 0);
-        else if (!automatic && visible()) status.post(() -> {
+        if (!automatic && visible()) status.post(() -> {
             if (visible() && status.isShown()) status.requestRectangleOnScreen(
                     new android.graphics.Rect(0, 0, status.getWidth(), status.getHeight()), false);
         });
@@ -680,8 +642,7 @@ public final class SessionDisplayControls {
 
     private void setNavigationEnabled(boolean enabled) {
         for (int i = 0; i < targets.getChildCount(); i++) targets.getChildAt(i).setEnabled(enabled);
-        if (refreshButton != null) refreshButton.setEnabled(enabled);
-        else dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(enabled);
+        refreshButton.setEnabled(enabled);
     }
 
     private void heading(LinearLayout parent, String text) {

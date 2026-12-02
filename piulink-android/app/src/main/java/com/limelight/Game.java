@@ -1756,7 +1756,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         break;
 
                     case KeyEvent.KEYCODE_M:
-                        runOnUiThread(() -> openCapturePicker(true, 0, 0));
+                        runOnUiThread(() -> quickSwitchCapture(0, 0));
                         break;
 
                     // Toggle cursor visibility
@@ -3124,7 +3124,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         LinearLayout screen = streamMenuPage(StreamMenuTab.SCREEN);
         streamDisplayContent = findViewById(R.id.streamMenuDisplayContent);
         TextView display = addStreamMenuButton(screen, R.drawable.ic_computer, R.string.quick_switch_screen,
-                view -> openCapturePicker(false, 0, 0));
+                view -> revealStreamMonitors());
         if (UiHelper.isTouchscreenClient(this)) installDisplaySwipe(display);
         if (usesBottomShortcuts()) {
             addStreamMenuButton(screen, R.drawable.ic_computer, R.string.save_desktop_cover, view -> {
@@ -3363,8 +3363,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         v.getParent().requestDisallowInterceptTouchEvent(false);
                         float dx = event.getRawX() - startX, dy = event.getRawY() - startY;
                         if (Math.max(Math.abs(dx), Math.abs(dy)) >= dpToPixels(24) && v.hasWindowFocus()) {
-                            if (Math.abs(dx) >= Math.abs(dy)) openCapturePicker(true, dx < 0 ? -1 : 1, 0);
-                            else openCapturePicker(true, 0, dy < 0 ? -1 : 1);
+                            if (Math.abs(dx) >= Math.abs(dy)) quickSwitchCapture(dx < 0 ? -1 : 1, 0);
+                            else quickSwitchCapture(0, dy < 0 ? -1 : 1);
                         } else if (!moved) v.performClick();
                         return true;
                     case MotionEvent.ACTION_CANCEL:
@@ -3501,7 +3501,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void attachStreamDisplayControls() {
         if (!streamMenuOpen || selectedStreamTab != StreamMenuTab.SCREEN || streamDisplayAttachment != null) return;
-        streamDisplayAttachment = showCaptureControls(streamDisplayContent, false, 0, 0);
+        streamDisplayAttachment = showCaptureControls(streamDisplayContent, 0, 0);
     }
 
     private void detachStreamDisplayControls() {
@@ -3510,12 +3510,18 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamDisplayAttachment = null;
     }
 
-    private void openCapturePicker(boolean quick, int dx, int dy) {
-        showCaptureControls(null, quick, dx, dy);
+    private void revealStreamMonitors() {
+        if (!connected || leavingStream || isHidingOverlays || isFinishing() || isDestroyed()) return;
+        selectStreamMenuTab(StreamMenuTab.SCREEN, false);
+        setStreamMenuOpen(true, true);
+        if (streamDisplayAttachment != null) streamDisplayAttachment.revealMonitors();
     }
 
-    private MonitorSelection.StreamDisplayAttachment showCaptureControls(LinearLayout inline,
-            boolean quick, int dx, int dy) {
+    private void quickSwitchCapture(int dx, int dy) {
+        showCaptureControls(null, dx, dy);
+    }
+
+    private MonitorSelection.StreamDisplayAttachment showCaptureControls(LinearLayout inline, int dx, int dy) {
         if (!connected || leavingStream || isHidingOverlays || isFinishing() || isDestroyed()) return null;
         if (inline == null) {
             setStreamMenuOpen(false, false);
@@ -3549,8 +3555,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return MonitorSelection.attachStreamDisplays(this, profile, address, session,
                     this::onLiveCaptureChanged, mode, stop, ready, inline);
         }
-        MonitorSelection.openStreamDisplays(this, profile, address, session, quick, dx, dy,
-                this::onLiveCaptureChanged, mode, stop, ready);
+        MonitorSelection.quickSwitchStreamDisplay(this, profile, address, session, dx, dy,
+                this::onLiveCaptureChanged, mode, stop, ready, this::revealStreamMonitors);
         return null;
     }
 

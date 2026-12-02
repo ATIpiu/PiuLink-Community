@@ -272,7 +272,7 @@ public final class MonitorSelection {
     }
     private static void chooseRequest(Activity activity, String hostId, String hostAddress,
                                       boolean beforeConnection, Selected selected) {
-        loadChoices(activity, hostId, hostAddress, beforeConnection, selected, false, null);
+        loadChoices(activity, hostId, hostAddress, beforeConnection, selected, false, null, null);
     }
 
     public interface StreamMode {
@@ -288,6 +288,7 @@ public final class MonitorSelection {
     }
 
     public interface StreamDisplayAttachment extends AutoCloseable {
+        void revealMonitors();
         @Override void close();
     }
 
@@ -296,25 +297,24 @@ public final class MonitorSelection {
             StreamDisplaySelected onReady, LinearLayout panel) {
         GuardedSelection selection = streamSelection(activity, host, address, session, captureChanged,
                 streamMode, callback, onReady, false);
-        SessionDisplayControls controls = showSessionPanel(activity, host, address, selection, null, panel);
-        return controls::close;
+        SessionDisplayControls controls = showSessionPanel(activity, host, address, selection, panel);
+        return new StreamDisplayAttachment() {
+            @Override public void revealMonitors() { controls.revealMonitors(); }
+            @Override public void close() { controls.close(); }
+        };
     }
 
     private static final java.util.Set<Activity> liveChanges = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
 
-    public static void openStreamDisplays(Activity activity, String host, String address, String session,
-            boolean quick, int dx, int dy, CaptureChanged captureChanged,
-            StreamMode streamMode, StreamSwitch callback, StreamDisplaySelected onReady) {
+    public static void quickSwitchStreamDisplay(Activity activity, String host, String address, String session,
+            int dx, int dy, CaptureChanged captureChanged, StreamMode streamMode, StreamSwitch callback,
+            StreamDisplaySelected onReady, Runnable revealMonitors) {
         if (liveChanges.contains(activity)) return;
         GuardedSelection selection = streamSelection(activity, host, address, session, captureChanged,
                 streamMode, callback, onReady, true);
-        if (!quick) {
-            showSessionPanel(activity, host, address, selection, null, null);
-            return;
-        }
         DesktopLayout.Direction direction = dx < 0 ? DesktopLayout.Direction.LEFT : dx > 0 ? DesktopLayout.Direction.RIGHT :
                 dy < 0 ? DesktopLayout.Direction.UP : dy > 0 ? DesktopLayout.Direction.DOWN : null;
-        loadChoices(activity, host, address, false, selection, true, direction);
+        loadChoices(activity, host, address, false, selection, true, direction, revealMonitors);
     }
 
     private static GuardedSelection streamSelection(Activity activity, String host, String address, String session,
@@ -335,7 +335,7 @@ public final class MonitorSelection {
     }
 
     private static void loadChoices(Activity activity, String hostId, String hostAddress, boolean beforeConnection,
-            Selected selected, boolean quick, DesktopLayout.Direction direction) {
+            Selected selected, boolean quick, DesktopLayout.Direction direction, Runnable revealMonitors) {
         ReminderNotifications.Progress loading = quick ? null : ReminderNotifications.progress(activity,
                 R.string.screen_connecting, activity.getText(R.string.monitor_select_title),
                 activity.getText(R.string.monitor_loading), () -> {
@@ -357,12 +357,11 @@ public final class MonitorSelection {
             activity.runOnUiThread(() -> {
                 if (loading != null) loading.dismiss();
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) return;
-                if (quick && (result == null || result.displays.isEmpty())) {
-                    showSessionPanel(activity, hostId, hostAddress, (GuardedSelection)selected, null, null);
+                if (quick) {
+                    if (result == null || result.displays.isEmpty()) revealMonitors.run();
+                    else switchQuickDisplay(activity, hostId, (GuardedSelection)selected, result, direction, revealMonitors);
                 } else if (result == null || result.displays.isEmpty()) {
                     showUnavailable(activity, hostId, hostAddress, beforeConnection, selected);
-                } else if (quick) {
-                    showQuickScreens(activity, hostId, hostAddress, selected, result, direction);
                 } else {
                         showDisplays(activity, hostId, hostAddress, beforeConnection, selected, result.exclusive,
                                 result.displays, result.virtualResolutions,
@@ -372,11 +371,10 @@ public final class MonitorSelection {
         }, "PiuLink display inventory").start();
     }
 
-    private static void showQuickScreens(Activity activity, String host, String address, Selected selected,
-            DisplayInventoryClient.Inventory inventory, DesktopLayout.Direction direction) {
-        GuardedSelection selection = (GuardedSelection)selected;
+    private static void switchQuickDisplay(Activity activity, String host, GuardedSelection selection,
+            DisplayInventoryClient.Inventory inventory, DesktopLayout.Direction direction, Runnable revealMonitors) {
         if (!inventory.supportsSessionDisplays || inventory.exclusive || isSuperScreenProfile(host)) {
-            showSessionPanel(activity, host, address, selection, inventory, null);
+            revealMonitors.run();
             return;
         }
         List<DisplayInventoryClient.Display> screens = new ArrayList<>();
@@ -394,7 +392,7 @@ public final class MonitorSelection {
             switchTo(activity, host, selection, screens.get(other), null);
             return;
         }
-        showSessionPanel(activity, host, address, selection, inventory, null);
+        revealMonitors.run();
     }
 
     private static int currentScreen(Activity activity, String host, List<DisplayInventoryClient.Display> screens) {
@@ -441,7 +439,7 @@ public final class MonitorSelection {
     }
 
     private static SessionDisplayControls showSessionPanel(Activity activity, String host, String address,
-            GuardedSelection selection, DisplayInventoryClient.Inventory initial, LinearLayout parent) {
+            GuardedSelection selection, LinearLayout parent) {
         StreamMode streamMode = new StreamMode() {
             @Override public boolean supports(int width, int height, int fps) {
                 return selection.streamMode.supports(width, height, fps);
@@ -460,7 +458,7 @@ public final class MonitorSelection {
                 }
             }
         };
-        return SessionDisplayControls.open(activity, address, selection.session, initial, streamMode, (panel, inventory) -> {
+        return SessionDisplayControls.open(activity, address, selection.session, streamMode, (panel, inventory) -> {
             int currentIndex = currentScreen(activity, host, inventory.displays);
             DisplayInventoryClient.Display current = currentIndex < 0 ? null : inventory.displays.get(currentIndex);
             String physicalProfile = baseDisplayProfile(host);
