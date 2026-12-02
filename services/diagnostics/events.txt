@@ -8,6 +8,7 @@ connect.host
 connect.pair
 connect.signal
 connect.p2p
+connect.probe
 connect.rtsp
 connect.control
 connect.video

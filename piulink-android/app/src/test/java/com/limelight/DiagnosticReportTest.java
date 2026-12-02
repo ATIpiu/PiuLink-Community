@@ -23,6 +23,36 @@ public class DiagnosticReportTest {
                 .put("event", code).put("message", "private detail").toString();
     }
 
+    @Test public void stallReportKeepsOnlyTheTwoBooleanFlags() throws Exception {
+        File file = logs.newFile("piulink-android-20261126-00.jsonl");
+        List<String> lines = new ArrayList<>();
+        for (int flags = 1; flags <= 3; flags++) {
+            lines.add(new JSONObject(line("stream.android.video_stalled", flags))
+                    .put("fields", new JSONObject()
+                            .put("receive_stalled", (flags & 1) != 0)
+                            .put("render_stalled", (flags & 2) != 0)
+                            .put("private_field", "private data")).toString());
+        }
+        lines.add(new JSONObject(line("stream.android.video_stalled", 4))
+                .put("fields", new JSONObject().put("receive_stalled", "true")
+                        .put("render_stalled", true)).toString());
+        Files.write(file.toPath(), lines, StandardCharsets.UTF_8);
+        JSONArray rows = new JSONArray();
+        DiagnosticReport.recentEvents(new File[]{file}, rows);
+        assertEquals(4, rows.length());
+        for (int i = 0; i < 3; i++) assertEquals(i + 1, rows.getJSONObject(i).getInt("value"));
+        assertFalse(rows.getJSONObject(3).has("value"));
+        assertFalse(rows.toString().contains("private"));
+    }
+
+    @Test public void connectionReasonsPreserveTypedCausesWithoutMessages() {
+        assertEquals("timeout", DiagnosticReport.connectionReason(new java.io.IOException(
+                new java.net.SocketTimeoutException("private details"))));
+        assertEquals("dns", DiagnosticReport.connectionReason(new java.net.UnknownHostException("private name")));
+        assertEquals("tls", DiagnosticReport.connectionReason(new javax.net.ssl.SSLHandshakeException("private details")));
+        assertEquals("unknown", DiagnosticReport.connectionReason(new java.io.IOException("unreachable")));
+    }
+
     @Test public void pollingBurstAfterRestartPreservesLastStallAndStart() throws Exception {
         File previous = logs.newFile("piulink-android-20261126-00.jsonl");
         Files.write(previous.toPath(), java.util.Arrays.asList(line("stream.android.video_stalled", 0),

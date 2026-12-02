@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"time"
 
 	"github.com/atipiu/piulink/packages/tunnel"
 	"github.com/atipiu/piulink/packages/tunnel/updates"
+	"github.com/pion/ice/v4"
 )
 
 type inputConfig struct {
@@ -26,6 +28,7 @@ type inputConfig struct {
 
 type event struct {
 	Type    string        `json:"type"`
+	Reason  string        `json:"reason,omitempty"`
 	Message string        `json:"message,omitempty"`
 	Peer    string        `json:"peer,omitempty"`
 	Stats   *tunnel.Stats `json:"stats,omitempty"`
@@ -33,9 +36,20 @@ type event struct {
 
 func main() {
 	if err := run(); err != nil {
-		writeEvent(event{Type: "error", Message: err.Error()})
+		writeEvent(event{Type: "error", Reason: failureReason(err), Message: err.Error()})
 		os.Exit(1)
 	}
+}
+
+func failureReason(err error) string {
+	var networkError net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkError) && networkError.Timeout()) {
+		return "timeout"
+	}
+	if errors.Is(err, ice.ErrNoCandidatePairs) || errors.Is(err, ice.ErrCanceledByCaller) {
+		return "unreachable"
+	}
+	return "unknown"
 }
 
 func run() error {
@@ -80,6 +94,9 @@ func run() error {
 		TCPPorts: input.TCPPorts, UDPPorts: input.UDPPorts,
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return err
 	}
 	defer session.Close()

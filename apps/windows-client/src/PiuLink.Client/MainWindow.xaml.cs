@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Controls;
@@ -380,7 +381,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         finally { SaveHostButton.IsEnabled = CancelAddHostButton.IsEnabled = true; }
     }
 
-    private async Task<HostProfile?> SaveAddressAsync(string input, string name, bool allowExisting)
+    private async Task<HostProfile?> SaveAddressAsync(string input, string name, bool allowExisting, ConnectionProgress? attempt = null)
     {
         await _hostMutation.WaitAsync();
         try
@@ -388,10 +389,20 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             if (_closed) return null;
             if (!_hostsLoaded)
                 throw new InvalidOperationException("主机列表尚未成功读取，暂时不能保存，以免覆盖原记录。请修复读取错误后重新打开客户端。");
-            var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
+            var progress = attempt ?? new ConnectionProgress();
             HostEndpoint endpoint;
-            try { endpoint = await RemoteComputer.ResolveAsync(input, progress: _homeConnecting ? HomeConnectionProgress() : null); }
-            catch (Exception error) { PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("resolve", error); throw; }
+            PiuLink.Rendezvous.HostInvite? invite;
+            try
+            {
+                invite = PiuLink.Rendezvous.HostInvite.Parse(input);
+                endpoint = await RemoteComputer.ResolveAsync(input, progress: progress);
+            }
+            catch (Exception error) when (attempt == null)
+            {
+                progress.Failed(error);
+                throw;
+            }
+            progress.Stage = "host";
             var address = endpoint.MoonlightTarget;
             var existing = Hosts.FirstOrDefault(h => string.Equals(h.InviteLink, invite?.Link, StringComparison.Ordinal) && invite != null)
                 ?? Hosts.FirstOrDefault(h => string.Equals(h.Address, address, StringComparison.OrdinalIgnoreCase) && (invite == null || h.InviteLink == null));
@@ -501,18 +512,23 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         _appsListHost = null;
         Applications.Clear();
 
+        var attempt = new ConnectionProgress();
         try
         {
-            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, cancellationToken);
+            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, cancellationToken, attempt);
             cancellationToken.ThrowIfCancellationRequested();
+            attempt.Stage = "host";
             SelectedHostAddress.Text = endpoint.MoonlightTarget;
             await ClientLog.WriteAsync($"Refreshing host {host.Name} at {endpoint.MoonlightTarget}");
             ReachabilityText.Text = "正在联系对方…";
             ReachabilityDot.Fill = (Brush)FindResource("SubtleBrush");
+            var probeTimer = Stopwatch.StartNew();
             var probe = await _probeService.ProbeAsync(endpoint, TimeSpan.FromSeconds(3), cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             if (!probe.IsReachable)
             {
+                PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("probe", probe.Error,
+                    port: endpoint.Port, elapsed: probeTimer.Elapsed);
                 await ClientLog.WriteAsync($"Host probe failed for {host.Name}: {probe.Detail}");
                 ReachabilityDot.Fill = (Brush)FindResource("ErrorBrush");
                 ReachabilityText.Text = "无法连接";
@@ -600,7 +616,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
         catch (Exception exception)
         {
-            PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", exception);
+            attempt.Failed(exception);
             await ClientLog.WriteAsync($"Host refresh failed for {host.Name}: {exception}");
             if (cancellationToken.IsCancellationRequested || _closed) return;
             ReachabilityDot.Fill = (Brush)FindResource("ErrorBrush");
@@ -629,9 +645,11 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         if (!_pairingHosts.Add(host.Id)) return;
         PairHostButton.IsEnabled = false;
 
+        var attempt = new ConnectionProgress();
         try
         {
-            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address);
+            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, progress: attempt);
+            attempt.Stage = "auth";
             var grant = await RequestDesktopGrantAsync(host, endpoint, CancellationToken.None);
             if (grant != null)
             {
@@ -639,6 +657,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 await RefreshSelectedHostAsync();
                 return;
             }
+            attempt.Stage = "pair";
             var pin = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4", System.Globalization.CultureInfo.InvariantCulture);
             PairingPinText.Text = pin;
             PairingPanel.Visibility = Visibility.Visible;
@@ -656,7 +675,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
         catch (Exception exception)
         {
-            PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("pair", exception);
+            attempt.Failed(exception);
             await ClientLog.WriteAsync($"Pairing failed for {host.Name}: {exception}");
             if (!_closed && SelectedHost?.Id == host.Id)
             {
@@ -792,6 +811,9 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         IStreamSession? launched = null;
         GameStreamSessionControl? gameStreamControl = null;
         bool scheduleReconnect = false;
+        var attempt = new ConnectionProgress(new Progress<InviteConnectionStage>(stage => {
+            if (!_closed && !token.IsCancellationRequested) ScreenStatusText.Text = DescribeInviteStage(stage);
+        }));
         try
         {
             var profile = ReadProfile();
@@ -807,12 +829,11 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
                 await ClientLog.WriteAsync("Diagnostic low-latency profile active: 1920x1080@60, H.264, 20000 Kbps.");
             }
 
-            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token,
-                new Progress<InviteConnectionStage>(stage => {
-                    if (!_closed && !token.IsCancellationRequested) ScreenStatusText.Text = DescribeInviteStage(stage);
-                }));
+            var endpoint = await RemoteComputer.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token, attempt);
+            attempt.Stage = "auth";
             ScreenStatusText.Text = "正在核对主机授权…";
             var accessPermit = await RequestDesktopGrantAsync(host, endpoint, token);
+            attempt.Stage = "stream";
             await ClientLog.WriteAsync($"Stream preparation started for {host.Name}, app {appName}");
             var selectedDisplayId = HostDisplayCombo.SelectedItem is ComboBoxItem choice ? choice.Tag as string : host.DisplayId;
             _drafts[host.Id] = (profile, selectedDisplayId);
@@ -917,7 +938,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
         catch (Exception exception)
         {
-            PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("stream", exception);
+            attempt.Failed(exception);
             await ClientLog.WriteAsync($"Stream failed for {host.Name}, app {appName}: {exception}");
             if (!_closed && SelectedHost?.Id == host.Id) ScreenStatusText.Text = "连接失败：" + exception.Message;
         }
@@ -1418,6 +1439,7 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         RemoteButton.IsEnabled = false;
         HomeApps.Visibility = Visibility.Collapsed;
         HomeFeedback.Text = "正在联系对方…";
+        var attempt = new ConnectionProgress(HomeConnectionProgress());
         try
         {
             if (target == null && OpenPresentation(input))
@@ -1428,15 +1450,17 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             }
             target ??= Hosts.FirstOrDefault(h => string.Equals(h.Address, input, StringComparison.OrdinalIgnoreCase) ||
                                                   string.Equals(h.InviteLink, input, StringComparison.Ordinal));
-            target ??= await SaveAddressAsync(input, "", allowExisting: true);
+            target ??= await SaveAddressAsync(input, "", allowExisting: true, attempt: attempt);
             if (_closed || target == null) return;
             if (SelectedHost?.Id == target.Id) await RefreshSelectedHostAsync();
             else { HostsList.SelectedItem = target; await _selectionRefresh; }
             if (_closed || SelectedHost?.Id != target.Id) return;
             if (Applications.Count == 0 && _appsListHost == target.Id && _needsPairing != target.Id)
             {
+                attempt.Stage = "resolve";
                 var endpoint = await RemoteComputer.ResolveAsync(target.InviteLink ?? target.Address, target.Address,
-                    progress: HomeConnectionProgress());
+                    progress: attempt);
+                attempt.Stage = "auth";
                 var grant = await RequestDesktopGrantAsync(target, endpoint, CancellationToken.None);
                 if (grant != null)
                 {
@@ -1463,8 +1487,8 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         }
         catch (Exception error)
         {
-            PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", error);
-            if (!_closed) HomeFeedback.Text = error is IOException or TimeoutException or System.Security.Authentication.AuthenticationException || error.Message == RemoteComputer.SelfMessage
+            attempt.Failed(error);
+            if (!_closed) HomeFeedback.Text = error is IOException or HttpRequestException or TimeoutException or System.Security.Authentication.AuthenticationException || error.Message == RemoteComputer.SelfMessage
                 ? error.Message : "连接未完成。请核对邀请链接或电脑地址，并确认对方已打开远控。";
             if (!_closed && error is PublicConnectionException &&
                 PiuLink.Desktop.DesktopDialog.Show(this, error.Message + "\n\n打开诊断日志并选择是否上传？", "跨网连接失败",
@@ -1473,6 +1497,26 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
             await ClientLog.WriteAsync("Connection from home failed: " + error.GetType().Name);
         }
         finally { _homeConnecting = false; RemoteButton.IsEnabled = true; }
+    }
+
+    private sealed class ConnectionProgress(IProgress<InviteConnectionStage>? display = null) : IProgress<InviteConnectionStage>
+    {
+        public string Stage { get; set; } = "resolve";
+
+        public void Report(InviteConnectionStage stage)
+        {
+            Stage = stage switch
+            {
+                InviteConnectionStage.PublishedAddresses or InviteConnectionStage.HostIdentity or InviteConnectionStage.RegisterPunch => "signal",
+                InviteConnectionStage.NegotiateTunnel or InviteConnectionStage.VerifyTunnel => "p2p",
+                _ => "resolve"
+            };
+            display?.Report(stage);
+        }
+
+        public void Failed(Exception error) =>
+            PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure(Stage, error,
+                reason: (error as PublicConnectionException)?.DiagnosticReason);
     }
 
     private IProgress<InviteConnectionStage> HomeConnectionProgress() => new Progress<InviteConnectionStage>(stage => {

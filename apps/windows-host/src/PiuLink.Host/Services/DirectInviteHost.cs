@@ -15,6 +15,7 @@ internal static class DirectInviteHost
 {
     private sealed record Offer(string Id, long Time, string Cert, string Wrapped, string Signature);
     private sealed record Pending(Offer Offer, string Ticket);
+    private sealed record SidecarEvent(string Type, string? Reason);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public static async Task RunAsync(string owner, HostInvite invite, Func<string, CancellationToken, Task<bool>> approve,
@@ -100,8 +101,13 @@ internal static class DirectInviteHost
                 await process.StandardInput.FlushAsync();
                 while (await process.StandardOutput.ReadLineAsync(token) is { } line)
                 {
-                    // Sidecar events expose only route status, traffic counters and sanitized errors.
                     await log("P2P " + line);
+                    SidecarEvent? output;
+                    try { output = JsonSerializer.Deserialize<SidecarEvent>(line, Json); }
+                    catch (JsonException) { continue; }
+                    // Older sidecars omit the controlled reason, but still emit type=error.
+                    if (output?.Type == "error")
+                        PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("p2p", reason: output.Reason);
                 }
             }
             finally

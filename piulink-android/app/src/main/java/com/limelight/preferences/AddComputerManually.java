@@ -189,8 +189,10 @@ public class AddComputerManually extends ThemedActivity {
             Thread request = Thread.currentThread();
             java.util.concurrent.atomic.AtomicReference<String> connectedId = new java.util.concurrent.atomic.AtomicReference<>(expectedHostId);
             int result;
+            boolean invite = "https".equals(address.getScheme());
+            ConnectionAttempt attempt = new ConnectionAttempt(invite ? punch ? "p2p" : "signal" : "host");
             try {
-                result = addPc(binder, address, punch, expectedHostId, askOwner ? null : supplied, askOwner, pin, connectedId, cancellation);
+                result = addPc(binder, address, punch, expectedHostId, askOwner ? null : supplied, askOwner, pin, connectedId, cancellation, attempt);
             } catch (com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost first) {
                 runOnUiThread(() -> {
                     if (addThread != request || !visible || isFinishing()) return;
@@ -209,16 +211,15 @@ public class AddComputerManually extends ThemedActivity {
             } catch (InterruptedException cancelled) {
                 return;
             } catch (IllegalArgumentException invalid) {
+                attempt.reason = "invalid";
                 result = R.string.addpc_invalid_address;
             } catch (RuntimeException unavailable) {
+                attempt.reason = com.limelight.DiagnosticReport.connectionReason(unavailable);
                 result = R.string.addpc_fail;
             }
-            if (result != R.string.addpc_success && !showsPasswordPrompt(result) && !request.isInterrupted()) {
-                boolean invite = "https".equals(address.getScheme());
-                String stage = result == R.string.invite_no_route || punch ? "p2p" : invite ? "signal" : "host";
-                String reason = result == R.string.invite_offline ? "offline" :
-                        result == R.string.addpc_invalid_address ? "invalid" : "unreachable";
-                com.limelight.DiagnosticReport.connection(this, stage, reason, 0);
+            if (result != R.string.addpc_success && !showsPasswordPrompt(result) &&
+                    !request.isInterrupted() && !cancellation.isCanceled()) {
+                com.limelight.DiagnosticReport.connection(this, attempt.stage, attempt.reason, 0);
             }
             final int message = result;
             runOnUiThread(() -> {
@@ -267,32 +268,68 @@ public class AddComputerManually extends ThemedActivity {
         addThread.start();
     }
 
-    private int addPc(ComputerManagerService.ComputerManagerBinder binder, URI address, boolean punch, String expectedHostId, String password, boolean askOwner, String pin, java.util.concurrent.atomic.AtomicReference<String> connectedId, android.os.CancellationSignal cancellation) throws InterruptedException, com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost {
+    private static final class ConnectionAttempt {
+        String stage;
+        String reason = "unknown";
+
+        ConnectionAttempt(String stage) { this.stage = stage; }
+
+        void progress(int label) {
+            if (label == R.string.connection_lookup_invite || label == R.string.connection_verify_invite_identity ||
+                    label == R.string.connection_register_punch) stage = "signal";
+            else if (label == R.string.connection_probe_punch || label == R.string.connection_verify_tunnel) stage = "p2p";
+            else if (label == R.string.connection_probe_lan || label == R.string.connection_verifying_saved_host) stage = "host";
+            else if (label == R.string.invite_authorizing) stage = "auth";
+            else if (label == R.string.invite_preparing) stage = "stream";
+        }
+    }
+
+    private int addPc(ComputerManagerService.ComputerManagerBinder binder, URI address, boolean punch, String expectedHostId, String password, boolean askOwner, String pin, java.util.concurrent.atomic.AtomicReference<String> connectedId, android.os.CancellationSignal cancellation, ConnectionAttempt attempt) throws InterruptedException, com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost {
         if ("https".equals(address.getScheme())) {
             try {
                 Thread request = Thread.currentThread();
                 if (!binder.addInvite(address.toString(), punch, expectedHostId, password, askOwner,
-                        stage -> runOnUiThread(() -> {
-                            if (addThread == request && visible && !isFinishing() && progress != null)
-                                progress.setMessage(getString(stage));
-                        }), cancellation)) return R.string.invite_no_route;
+                        stage -> {
+                            attempt.progress(stage);
+                            runOnUiThread(() -> {
+                                if (addThread == request && visible && !isFinishing() && progress != null)
+                                    progress.setMessage(getString(stage));
+                            });
+                        }, cancellation)) {
+                    attempt.reason = "unreachable";
+                    return R.string.invite_no_route;
+                }
                 connectedId.set(com.limelight.computers.HostInvite.deviceId(address.toString()));
                 return R.string.addpc_success;
             }
             catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired access) {
+                attempt.stage = "auth";
+                attempt.reason = "rejected";
                 return accessMessage(access.status);
             }
             catch (com.limelight.computers.DirectInviteTunnel.PublicDirectDisabled closed) {
+                attempt.stage = "p2p";
+                attempt.reason = "rejected";
                 return R.string.invite_public_entry_closed;
             }
             catch (com.limelight.computers.DirectInviteTunnel.PunchUnsuccessful failure) {
+                attempt.stage = "p2p";
+                attempt.reason = com.limelight.DiagnosticReport.connectionReason(failure);
                 return failure.publicEntryReportedEnabled ? R.string.invite_punch_failed_entry_open : R.string.invite_punch_failed_entry_unknown;
             }
             catch (com.limelight.computers.DirectInviteTunnel.TunnelHostUnreachable failure) {
+                attempt.stage = "p2p";
+                attempt.reason = "unreachable";
                 return R.string.invite_tunnel_host_unreachable;
             }
-            catch (java.io.FileNotFoundException offline) { return R.string.invite_offline; }
-            catch (java.io.IOException unavailable) { return R.string.invite_unavailable; }
+            catch (java.io.FileNotFoundException offline) {
+                attempt.reason = "offline";
+                return R.string.invite_offline;
+            }
+            catch (java.io.IOException unavailable) {
+                attempt.reason = com.limelight.DiagnosticReport.connectionReason(unavailable);
+                return R.string.invite_unavailable;
+            }
         }
         String host = address.getHost();
         if (host.startsWith("[") && host.endsWith("]")) host = host.substring(1, host.length() - 1);
@@ -303,8 +340,15 @@ public class AddComputerManually extends ThemedActivity {
             connectedId.set(binder.addDirect(details.manualAddress, expectedHostId, pin, password, askOwner, cancellation));
             if (connectedId.get() != null) return R.string.addpc_success;
         } catch (com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost first) { throw first; }
-        catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) { return accessMessage(auth.status); }
-        catch (java.io.IOException error) { return R.string.direct_host_unavailable; }
+        catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) {
+            attempt.stage = "auth";
+            attempt.reason = "rejected";
+            return accessMessage(auth.status);
+        }
+        catch (java.io.IOException error) {
+            attempt.reason = com.limelight.DiagnosticReport.connectionReason(error);
+            return R.string.direct_host_unavailable;
+        }
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         boolean vpn = NetHelper.isActiveNetworkVpn(this);
         if (!vpn && isWrongSubnetSiteLocalAddress(host)) return R.string.addpc_wrong_sitelocal;

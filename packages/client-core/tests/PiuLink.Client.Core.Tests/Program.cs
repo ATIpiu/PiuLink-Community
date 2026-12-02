@@ -39,6 +39,7 @@ if (args is ["--game-stream-shutdown"])
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Transient invitation lookup falls back to P2P and respects caller cancellation", TestInviteDirectoryFallback),
     ("Windows device identity produces verifiable signatures without exporting its key", DeviceKeyTests.Run),
     ("Matches Host companion contract and preserves desktop preferences", CompanionTests.Run),
     ("Times out on incomplete serverinfo without treating caller cancellation as timeout", CompanionTests.IncompleteServerInfo),
@@ -349,6 +350,44 @@ static async Task TestHostInvitation()
     True(!PiuLink.Rendezvous.HostInvite.IsCandidate(System.Net.IPAddress.Parse("::ffff:127.0.0.1")));
     True(!PiuLink.Rendezvous.HostInvite.IsCandidate(System.Net.IPAddress.Parse("169.254.1.1")));
     Equal("[fd00::20]:48000", (await HostEndpoint.ResolveAsync("[fd00::20]:48000")).MoonlightTarget);
+}
+
+static async Task TestInviteDirectoryFallback()
+{
+    var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+    listener.Start();
+    try
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var refusedHandshake = Task.Run(async () =>
+        {
+            using var connection = await listener.AcceptTcpClientAsync(timeout.Token);
+            // An interrupted directory connection must still reach the independent P2P path.
+        });
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var invite = new PiuLink.Rendezvous.HostInvite(new string('0', 64), Guid.Empty, $"https://127.0.0.1:{port}/piulink/");
+        int calls = 0;
+        Task<string> Punch(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            calls++;
+            return Task.FromResult("127.0.0.2");
+        }
+
+        Equal("127.0.0.2", await invite.ResolveAsync(null, timeout.Token, Punch));
+        await refusedHandshake;
+        Equal(1, calls);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        try
+        {
+            await invite.ResolveAsync(null, cancelled.Token, Punch);
+            throw new InvalidOperationException("The canceled lookup should have stopped.");
+        }
+        catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { }
+        Equal(1, calls);
+    }
+    finally { listener.Stop(); }
 }
 
 static Task RecognizeTailscaleIpv4()

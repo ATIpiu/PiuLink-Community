@@ -27,7 +27,8 @@ internal static class DiagnosticUpload
         return reader.ReadToEnd().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
     });
     private static readonly string Version = typeof(DiagnosticUpload).Assembly.GetName().Version!.ToString(3);
-    private sealed record Event(long Time, string Code, string? Symbol = null, int? Value = null, string? Build = null, string? Reason = null);
+    private sealed record Event(long Time, string Code, string? Symbol = null, int? Value = null, string? Build = null, string? Reason = null,
+        int? Port = null, int? ElapsedMs = null, int? Status = null);
     private static string directory = "", platform = "";
     private const string CrashName = "diagnostic-crash.json";
 
@@ -67,13 +68,21 @@ internal static class DiagnosticUpload
 
     private const string Connections = "diagnostic-connections.json";
 
-    public static void ConnectionFailure(string stage, Exception? error = null, int? value = null)
+    public static void ConnectionFailure(string stage, Exception? error = null, int? value = null, string? reason = null,
+        int? port = null, TimeSpan? elapsed = null)
     {
         string code = "connect." + stage;
         if (directory.Length == 0 || !Codes.Value.Contains(code)) return;
-        string reason = "unknown";
+        reason = IsConnectionReason(reason) ? reason : null;
+        int? status = null;
+        bool transportFailure = false;
         for (var cause = error; cause != null; cause = cause.InnerException) {
-            reason = cause switch {
+            if (cause is HttpRequestException http) {
+                transportFailure = true;
+                if (http.StatusCode is { } codeValue && (int)codeValue is >= 100 and <= 599)
+                    status ??= (int)codeValue;
+            }
+            reason ??= cause switch {
                 TimeoutException or OperationCanceledException => "timeout",
                 System.Security.Authentication.AuthenticationException => "tls",
                 System.Net.Sockets.SocketException socket => socket.SocketErrorCode switch {
@@ -81,12 +90,19 @@ internal static class DiagnosticUpload
                     System.Net.Sockets.SocketError.HostNotFound => "dns",
                     System.Net.Sockets.SocketError.ConnectionRefused => "refused",
                     _ => "unreachable" },
+                FormatException or ArgumentException => "invalid",
+                InvalidDataException or JsonException => "protocol",
                 HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound } => "offline",
+                HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden } => "rejected",
+                HttpRequestException { StatusCode: System.Net.HttpStatusCode.RequestTimeout or System.Net.HttpStatusCode.GatewayTimeout } => "timeout",
+                HttpRequestException { StatusCode: not null } => "protocol",
                 HttpRequestException { HttpRequestError: HttpRequestError.NameResolutionError } => "dns",
                 HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } => "tls",
-                HttpRequestException => "unreachable",
-                _ => reason };
+                _ => null };
         }
+        reason ??= transportFailure ? "unreachable" : "unknown";
+        int? elapsedMs = elapsed.HasValue ? (int)Math.Clamp(elapsed.Value.TotalMilliseconds, 0, 86400000) : null;
+        port = port is > 0 and <= 65535 ? port : null;
         try {
             lock (Json) {
                 Directory.CreateDirectory(directory);
@@ -94,14 +110,19 @@ internal static class DiagnosticUpload
                 var rows = SavedConnections(file);
                 long time = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 var last = rows.LastOrDefault();
-                if (last?.Code == code && last.Reason == reason && last.Value == value && time - last.Time < 60) return;
-                rows.Add(new(time, code, Value: value, Reason: reason));
+                if (last?.Code == code && last.Reason == reason && last.Value == value && last.Port == port &&
+                    last.Status == status && time - last.Time is >= 0 and < 60) return;
+                rows.Add(new(time, code, Value: value, Reason: reason, Port: port, ElapsedMs: elapsedMs, Status: status));
                 var pending = file + "." + Environment.ProcessId + ".tmp";
                 File.WriteAllText(pending, JsonSerializer.Serialize(rows.TakeLast(8), Json));
                 File.Move(pending, file, true);
             }
         } catch { /* A diagnostic failure must not interrupt a connection attempt. */ }
     }
+
+    private static bool IsConnectionReason(string? reason) =>
+        reason is "timeout" or "tls" or "dns" or "refused" or "offline" or "unreachable"
+            or "unknown" or "invalid" or "protocol" or "rejected";
 
     private static List<Event> SavedConnections(string file)
     {
@@ -110,8 +131,11 @@ internal static class DiagnosticUpload
         try {
             var stored = JsonSerializer.Deserialize<List<Event>>(File.ReadAllText(file), Json) ?? [];
             return stored.Where(e => e.Code.StartsWith("connect.", StringComparison.Ordinal) && Codes.Value.Contains(e.Code)
-                && e.Reason is "timeout" or "tls" or "dns" or "refused" or "offline" or "unreachable" or "unknown")
-                .TakeLast(8).Select(e => new Event(e.Time, e.Code, Value:e.Value, Reason:e.Reason)).ToList();
+                && IsConnectionReason(e.Reason))
+                .TakeLast(8).Select(e => new Event(e.Time, e.Code, Value: e.Value, Reason: e.Reason,
+                    Port: e.Port is > 0 and <= 65535 ? e.Port : null,
+                    ElapsedMs: e.ElapsedMs is >= 0 and <= 86400000 ? e.ElapsedMs : null,
+                    Status: e.Status is >= 100 and <= 599 ? e.Status : null)).ToList();
         } catch (JsonException) { return []; }
     }
 

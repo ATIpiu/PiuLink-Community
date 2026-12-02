@@ -135,12 +135,24 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
                 }
             }
         }
-        using var request = Post("resolve", Room);
-        using var response = await DirectoryClient.SendAsync(request, token).ConfigureAwait(false);
-        if (response.StatusCode == HttpStatusCode.NotFound)
-            throw new InvalidOperationException("邀请已关闭或 Host 离线。请在 Host 上检查邀请状态。");
-        response.EnsureSuccessStatusCode();
-        var info = await response.Content.ReadFromJsonAsync<Presence>(cancellationToken:token).ConfigureAwait(false);
+        Presence? info;
+        try
+        {
+            using var request = Post("resolve", Room);
+            using var response = await DirectoryClient.SendAsync(request, token).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                throw new HttpRequestException("邀请已关闭或 Host 离线。请在 Host 上检查邀请状态。", null, response.StatusCode);
+            response.EnsureSuccessStatusCode();
+            info = await response.Content.ReadFromJsonAsync<Presence>(cancellationToken: token).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (punch != null && !token.IsCancellationRequested &&
+            failure is OperationCanceledException or
+                HttpRequestException { StatusCode: null or HttpStatusCode.RequestTimeout or HttpStatusCode.BadGateway
+                    or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout })
+        {
+            // The address directory and the authenticated punch exchange use separate requests.
+            return await punch(token).ConfigureAwait(false);
+        }
         if (info?.HostId != HostId || info.Addresses is not { Length: > 0 and <= 13 })
             throw new InvalidDataException("邀请与服务返回的 Host 信息不符。");
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);

@@ -102,7 +102,18 @@ public final class DiagnosticReport {
                             milestones.remove(code);
                             milestones.put(code, recent.size());
                         }
-                        recent.add(entry(iso.parse(local.getString("ts")).getTime() / 1000, code));
+                        JSONObject event = entry(iso.parse(local.getString("ts")).getTime() / 1000, code);
+                        if (code.equals("stream.android.video_stalled")) {
+                            JSONObject fields = local.optJSONObject("fields");
+                            if (fields != null && fields.opt("receive_stalled") instanceof Boolean &&
+                                    fields.opt("render_stalled") instanceof Boolean) {
+                                // Bit 0 is receive/decode input; bit 1 is rendering.
+                                int stall = (fields.optBoolean("receive_stalled") ? 1 : 0) |
+                                        (fields.optBoolean("render_stalled") ? 2 : 0);
+                                if (stall != 0) event.put("value", stall);
+                            }
+                        }
+                        recent.add(event);
                     } catch (Exception ignored) { /* A partial line may be visible during rotation. */ }
                 }
             } catch (java.io.FileNotFoundException ignored) { }
@@ -111,6 +122,19 @@ public final class DiagnosticReport {
         while (selected.size() > 14) selected.pollFirst();
         for (int i = recent.size() - 1; i >= 0 && selected.size() < 20; i--) selected.add(i);
         for (int index : selected) rows.put(recent.get(index));
+    }
+
+    public static String connectionReason(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.net.SocketTimeoutException) return "timeout";
+            if (cause instanceof java.net.UnknownHostException) return "dns";
+            if (cause instanceof javax.net.ssl.SSLException) return "tls";
+            if (cause instanceof java.net.ConnectException) return "unreachable";
+            if (cause instanceof java.net.NoRouteToHostException) return "unreachable";
+            if (cause instanceof java.io.FileNotFoundException) return "offline";
+            if (cause instanceof java.net.ProtocolException || cause instanceof org.json.JSONException) return "protocol";
+        }
+        return "unknown";
     }
 
     // Keep the last eight failures separately so routine polling cannot bury a failed attempt.

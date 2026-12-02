@@ -21,5 +21,8 @@ public sealed record HostProbeResult(
     public static HostProbeResult Reachable(TimeSpan latency) =>
         new(true, latency, $"Sunshine control port responded in {Math.Max(1, latency.TotalMilliseconds):0} ms.");
 
-    public static HostProbeResult Unreachable(string detail) => new(false, null, detail);
+    public Exception? Error { get; init; }
+
+    public static HostProbeResult Unreachable(string detail, Exception? error = null) =>
+        new(false, null, detail) { Error = error };
 }

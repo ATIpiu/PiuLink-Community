@@ -22,13 +22,13 @@ public sealed class HostProbeService
             stopwatch.Stop();
             return HostProbeResult.Reachable(stopwatch.Elapsed);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
-            return HostProbeResult.Unreachable($"Timed out connecting to {endpoint.Host}:{endpoint.Port}.");
+            return HostProbeResult.Unreachable($"Timed out connecting to {endpoint.Host}:{endpoint.Port}.", exception);
         }
         catch (SocketException exception)
         {
-            return HostProbeResult.Unreachable($"Could not reach {endpoint.Host}:{endpoint.Port}: {exception.SocketErrorCode}.");
+            return HostProbeResult.Unreachable($"Could not reach {endpoint.Host}:{endpoint.Port}: {exception.SocketErrorCode}.", exception);
         }
     }
 }

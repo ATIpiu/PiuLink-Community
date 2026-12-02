@@ -10,7 +10,10 @@ using PiuLink.Rendezvous;
 
 namespace PiuLink.Client.Core.Networking;
 
-public sealed class PublicConnectionException(string message, Exception? inner = null) : IOException(message, inner);
+public sealed class PublicConnectionException(string message, Exception? inner = null, string? diagnosticReason = null) : IOException(message, inner)
+{
+    public string? DiagnosticReason { get; } = diagnosticReason;
+}
 
 internal static class DirectInviteClient
 {
@@ -30,9 +33,11 @@ internal static class DirectInviteClient
         }
         using var reply = response;
         if (response.StatusCode == HttpStatusCode.NotFound)
-            throw new PublicConnectionException("邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态。");
+            throw new PublicConnectionException("邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态。",
+                new HttpRequestException(null, null, response.StatusCode));
         if (!response.IsSuccessStatusCode)
-            throw new PublicConnectionException("邀请服务暂时无法处理这次跨网连接。请稍后再试。");
+            throw new PublicConnectionException("邀请服务暂时无法处理这次跨网连接。请稍后再试。",
+                new HttpRequestException(null, null, response.StatusCode));
         using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
         return json.RootElement.Clone();
     }
@@ -73,7 +78,7 @@ internal static class DirectInviteClient
             var publicDirect = invite.HostKey is not null && peerInfo.TryGetProperty("publicDirect", out var status) &&
                 status.ValueKind == JsonValueKind.String ? status.GetString() : null;
             if (publicDirect == "disabled")
-                throw new PublicConnectionException("主机的公网入口未开启。请在对方电脑上开启「允许公网直连」，也可以连接到同一局域网后重试。");
+                throw new PublicConnectionException("主机的公网入口未开启。请在对方电脑上开启「允许公网直连」，也可以连接到同一局域网后重试。", diagnosticReason: "rejected");
             using var rsa = peer.GetRSAPublicKey() ?? throw new IOException("Host 邀请证书无效。");
             using var signing = identity.GetRSAPrivateKey() ?? throw new IOException("客户端身份缺少签名密钥。");
             var secret = RandomNumberGenerator.GetBytes(32);
@@ -136,7 +141,9 @@ internal static class DirectInviteClient
                 ?? throw new IOException("P2P 传输服务已退出。");
             using var ready = JsonDocument.Parse(line);
             if (ready.RootElement.GetProperty("type").GetString() != "ready")
-                throw PunchFailure(publicEntryReportedEnabled);
+                throw PunchFailure(publicEntryReportedEnabled, diagnosticReason:
+                    ready.RootElement.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String
+                        ? reason.GetString() : null);
             try
             {
                 progress?.Report(InviteConnectionStage.VerifyTunnel);
@@ -158,10 +165,11 @@ internal static class DirectInviteClient
         catch { Close(process); throw; }
     }
 
-    private static PublicConnectionException PunchFailure(bool publicEntryReportedEnabled, Exception? inner = null) =>
+    private static PublicConnectionException PunchFailure(bool publicEntryReportedEnabled, Exception? inner = null,
+        string? diagnosticReason = null) =>
         new(publicEntryReportedEnabled
             ? "主机报告公网入口已开启，但本次 P2P 打洞未成功。请尝试切换网络，并检查当前网络是否允许 UDP。"
-            : "本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请先在被控电脑检查「允许公网直连」，如果已开启，可以切换网络重试。", inner);
+            : "本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请先在被控电脑检查「允许公网直连」，如果已开启，可以切换网络重试。", inner, diagnosticReason);
 
     private static async Task WatchAsync(Guid id, PathSession session)
     {
