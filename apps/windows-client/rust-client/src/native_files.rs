@@ -30,6 +30,7 @@ const TRANSFER_MODE: &str = "tls-v2";
 const MAX_RECEIVERS: usize = 4;
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(25);
 const TRANSFER_IDLE: Duration = Duration::from_secs(120);
 const TRANSFER_LIMIT: Duration = Duration::from_secs(3600);
 
@@ -126,8 +127,12 @@ impl Authorization {
 }
 
 impl FileSession {
-    pub(crate) fn open(endpoint: &str, tunnel: Option<FileRoute>) -> Result<Self, String> {
-        let host = PairedHost::discover(endpoint)?;
+    pub(crate) fn open(
+        endpoint: &str,
+        tunnel: Option<FileRoute>,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, String> {
+        let host = PairedHost::discover_cancellable(endpoint, Some(cancelled))?;
         Self::from_paired(host, tunnel)
     }
 
@@ -162,7 +167,13 @@ impl FileSession {
         })
     }
 
-    fn bind(&self, receiver_port: Option<u16>) -> Result<Authorization, String> {
+    fn bind(
+        &self,
+        companion_port: u16,
+        receiver_port: Option<u16>,
+        cancelled: &AtomicBool,
+    ) -> Result<Authorization, String> {
+        check_cancelled(cancelled)?;
         let machine_name = env::var("COMPUTERNAME").unwrap_or_else(|_| "PiuLink Windows".into());
         let payload = serde_json::to_vec(&BindRequest {
             device_id: &self.device_id,
@@ -172,14 +183,18 @@ impl FileSession {
             receiver_port,
         })
         .map_err(|error| error.to_string())?;
-        let response = self.host.request(
-            COMPANION_PORT,
+        let response = self.host.request_cancellable(
+            companion_port,
             "POST",
             "/v1/transfer/pair",
             &[("Content-Type", "application/json")],
             &payload,
             8192,
-        )?;
+            Instant::now() + AUTHORIZATION_TIMEOUT,
+            Some(cancelled),
+        );
+        check_cancelled(cancelled)?;
+        let response = response?;
         let body = Zeroizing::new(response.body);
         match response.status {
             200..=299 => Authorization::from_reply(&body),
@@ -192,6 +207,16 @@ impl FileSession {
         &self,
         paths: &[PathBuf],
         cancelled: &AtomicBool,
+        progress: impl FnMut(FileSendProgress),
+    ) -> Result<(), String> {
+        self.send_via(COMPANION_PORT, paths, cancelled, progress)
+    }
+
+    fn send_via(
+        &self,
+        companion_port: u16,
+        paths: &[PathBuf],
+        cancelled: &AtomicBool,
         mut progress: impl FnMut(FileSendProgress),
     ) -> Result<(), String> {
         if paths.is_empty() {
@@ -199,7 +224,7 @@ impl FileSession {
         }
         let _preparing = self.prepare.lock().map_err(|_| "文件传输会话已关闭。")?;
         check_cancelled(cancelled)?;
-        let peer = self.bind(None)?;
+        let peer = self.bind(companion_port, None, cancelled)?;
         let port = match self.tunnel {
             Some(route) if peer.port == STANDARD_PORT => route.port,
             Some(_) => return Err("主机的文件传输端口与当前邀请通道不兼容。".into()),
@@ -214,10 +239,15 @@ impl FileSession {
             let (mut input, size) = open_selected_file(path)
                 .map_err(|error| format!("无法读取 {name}（{error}）。"))?;
             let header = encode_header(&self.device_id, &peer.token, name, size)?;
-            let tls = self.host.open_tls(port)?;
-            configure_socket(&tls.sock).map_err(|error| error.to_string())?;
+            let tls =
+                self.host
+                    .connect_tls(port, Instant::now() + HANDSHAKE_TIMEOUT, Some(cancelled));
+            check_cancelled(cancelled)?;
+            let tls = tls?;
+            let socket = tls.sock.into_inner();
+            configure_socket(&socket).map_err(|error| error.to_string())?;
             let timing = TransferTiming::new(cancelled, TRANSFER_IDLE, None);
-            let tls = StreamOwned::new(tls.conn, timing.wrap(tls.sock));
+            let tls = StreamOwned::new(tls.conn, timing.wrap(socket));
             send_file(
                 tls,
                 &mut input,
@@ -242,6 +272,7 @@ impl FileSession {
     pub(crate) fn start_receiver(
         &self,
         inbox: &Path,
+        cancelled: &AtomicBool,
         saved: impl Fn(PathBuf) + Send + Sync + 'static,
     ) -> Result<FileReceiver, String> {
         if self.tunnel.is_some_and(|tunnel| !tunnel.can_receive) {
@@ -250,6 +281,7 @@ impl FileSession {
             );
         }
         let _preparing = self.prepare.lock().map_err(|_| "文件传输会话已关闭。")?;
+        check_cancelled(cancelled)?;
         fs::create_dir_all(inbox).map_err(|error| format!("无法创建接收文件夹（{error}）。"))?;
         let inbox =
             fs::canonicalize(inbox).map_err(|error| format!("无法打开接收文件夹（{error}）。"))?;
@@ -260,7 +292,7 @@ impl FileSession {
             .local_addr()
             .map_err(|error| error.to_string())?
             .port();
-        let peer = self.bind(Some(port))?;
+        let peer = self.bind(COMPANION_PORT, Some(port), cancelled)?;
         if self.tunnel.is_none() && peer.receiver_port.unwrap_or(STANDARD_PORT) != port {
             return Err(
                 "标准接收端口正在使用，请更新对方的 PiuLink Host 以启用 Windows 文件接收。".into(),
@@ -669,10 +701,173 @@ impl<S: Write> Write for TransferIo<'_, '_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{BufRead, BufReader, Cursor};
 
     const DEVICE: &str = "windows-test";
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    const FIXTURE_HOST: &str = "a3bb47a2-464f-42fe-9dba-f48db4cf151b";
+
+    fn accept_tls_fixture(
+        listener: &TcpListener,
+        config: Arc<ServerConfig>,
+    ) -> StreamOwned<ServerConnection, TcpStream> {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("bind fixture accept: {error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        StreamOwned::new(ServerConnection::new(config).unwrap(), socket)
+    }
+
+    fn read_bind_request(
+        listener: &TcpListener,
+        config: Arc<ServerConfig>,
+    ) -> (StreamOwned<ServerConnection, TcpStream>, serde_json::Value) {
+        let mut reader = BufReader::new(accept_tls_fixture(listener, config));
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "POST /v1/transfer/pair HTTP/1.1\r\n");
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':') {
+                if key.eq_ignore_ascii_case("Content-Length") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+        }
+        let mut request = vec![0; length.unwrap()];
+        reader.read_exact(&mut request).unwrap();
+        (
+            reader.into_inner(),
+            serde_json::from_slice(&request).unwrap(),
+        )
+    }
+
+    #[test]
+    fn file_session_binds_with_paired_tls_and_receives_an_on_disk_save_ack() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch =
+            Scratch(env::temp_dir().join(format!("piulink-files-paired-{}", uuid::Uuid::new_v4())));
+        let inbox = scratch.0.join("inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        let name = "验证 文件.bin";
+        let input = scratch.0.join(name);
+        let bytes = (0..170_119)
+            .map(|i| ((i * 313 + 11) % 251) as u8)
+            .collect::<Vec<_>>();
+        fs::write(&input, &bytes).unwrap();
+
+        let authorization = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let receiver = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let auth_addr = authorization.local_addr().unwrap();
+        let receiver_port = receiver.local_addr().unwrap().port();
+        let (peer, server) = crate::native_session::paired_fixture(auth_addr, FIXTURE_HOST);
+        let client = FileSession::from_paired(peer, None).unwrap();
+        let expected_id = client.device_id.clone();
+        let destination = inbox.clone();
+        let fixture = thread::spawn(move || {
+            let (mut bind, request) = read_bind_request(&authorization, server.clone());
+            assert_eq!(request["deviceId"], &*expected_id);
+            assert_eq!(request["refreshOnly"], true);
+            assert_eq!(request["transport"], "tls-v2");
+            assert!(request.get("receiverPort").is_none());
+            let reply =
+                serde_json::json!({"token":TOKEN,"port":receiver_port,"transport":"tls-v2"})
+                    .to_string();
+            write!(
+                bind,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            bind.flush().unwrap();
+            drop(bind);
+            let file_stream = accept_tls_fixture(&receiver, server);
+            configure_socket(&file_stream.sock).unwrap();
+            let stopped = AtomicBool::new(false);
+            let timing = TransferTiming::new(
+                &stopped,
+                Duration::from_secs(4),
+                Some(Duration::from_secs(8)),
+            );
+            let mut stream = StreamOwned::new(file_stream.conn, timing.wrap(file_stream.sock));
+            receive_file(
+                &mut stream,
+                &destination,
+                &expected_id,
+                TOKEN,
+                &timing,
+                |path| {
+                    assert_eq!(path, destination.join(name));
+                },
+            )
+            .unwrap();
+        });
+        let live = AtomicBool::new(false);
+        let mut final_event = None;
+        client
+            .send_via(auth_addr.port(), &[input], &live, |event| {
+                final_event = Some(event)
+            })
+            .unwrap();
+        fixture.join().unwrap();
+        let result = final_event.unwrap();
+        assert!(result.saved);
+        assert_eq!(result.bytes_sent, bytes.len() as u64);
+        assert_eq!(fs::read(inbox.join(name)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn file_session_waiting_for_host_authorization_can_be_cancelled() {
+        let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = endpoint.local_addr().unwrap();
+        let (peer, tls) = crate::native_session::paired_fixture(address, FIXTURE_HOST);
+        let session = FileSession::from_paired(peer, None).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let running = Arc::clone(&cancel);
+        let (done, ended) = std::sync::mpsc::channel();
+        let sender = thread::spawn(move || {
+            let result = session.send_via(
+                address.port(),
+                &[PathBuf::from("unused-fixture.bin")],
+                &running,
+                |_| panic!("cancelled before opening a file"),
+            );
+            done.send(result).unwrap();
+        });
+        let (held, _) = read_bind_request(&endpoint, tls);
+        cancel.store(true, Ordering::Release);
+        // Keep the Host connection open so a quick return proves cancellation, not EOF.
+        let result = ended.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        sender.join().unwrap();
+        assert_eq!(result.unwrap(), Err("文件传输已取消。".into()));
+    }
 
     #[derive(Default)]
     struct MemoryConnection {

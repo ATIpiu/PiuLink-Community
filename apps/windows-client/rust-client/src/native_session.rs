@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::{
     collections::HashSet,
     io,
-    net::{SocketAddr, TcpStream},
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -189,21 +189,6 @@ impl PairedHost {
             connection.complete_io(&mut socket).map_err(tls_error)?;
         }
         Ok(rustls::StreamOwned::new(connection, socket))
-    }
-
-    pub(crate) fn open_tls(
-        &self,
-        port: u16,
-    ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
-        let stream = self.connect_tls(port, Instant::now() + TLS_TIMEOUT, None)?;
-        let socket = stream.sock.into_inner();
-        socket
-            .set_read_timeout(Some(HTTP_TIMEOUT))
-            .map_err(wire::io_error)?;
-        socket
-            .set_write_timeout(Some(HTTP_TIMEOUT))
-            .map_err(wire::io_error)?;
-        Ok(rustls::StreamOwned::new(stream.conn, socket))
     }
 
     pub(crate) fn request(

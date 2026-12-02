@@ -153,7 +153,7 @@ impl Window {
                 let tunnel = route.as_ref().and_then(invite::Route::file_route);
                 let session = match resolved.paired_peer {
                     Some(host) => FileSession::from_paired(host, tunnel),
-                    None => FileSession::open(&resolved.address, tunnel),
+                    None => FileSession::open(&resolved.address, tunnel, &cancel),
                 }?;
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(FileOutcome::Cancelled);
@@ -178,7 +178,7 @@ impl Window {
                     Ok(FileOutcome::Sent)
                 } else {
                     let receiver_sender = post.clone();
-                    let receiver = session.start_receiver(&inbox()?, move |path| {
+                    let receiver = session.start_receiver(&inbox()?, &cancel, move |path| {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         receiver_sender(WorkerMessage::FileStatus(format!("已接收 {name}")));
                     })?;
