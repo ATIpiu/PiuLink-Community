@@ -37,6 +37,10 @@ pub(crate) const SESSION_BODY_LIMIT: usize = 1024;
 pub(crate) enum SessionAction {
     List,
     Capture(CaptureTarget),
+    Create {
+        expected_count: usize,
+    },
+    Disable([u8; 32]),
     StreamMode {
         key: [u8; 32],
         width: u32,
@@ -96,11 +100,14 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
                 .or_else(|| output_key.map(CaptureTarget::Output))
                 .ok_or(INVALID)?,
         ),
+        "disable" if output_key.is_some() => SessionAction::Disable(output_key.unwrap()),
         "enable" | "disable" if has_output => SessionAction::Unsupported("output_protected"),
         "create"
             if key.is_none() && command.expected_count.is_some_and(|n| (0..16).contains(&n)) =>
         {
-            SessionAction::Unsupported("output_unavailable")
+            SessionAction::Create {
+                expected_count: command.expected_count.unwrap() as usize,
+            }
         }
         "resize-display-stream"
             if output_key.is_some() && dimensions.is_some_and(|(w, h)| w > 0 && h > 0) =>
@@ -326,6 +333,13 @@ impl Inventory {
             .any(|display| display.id == id && !display.virtual_display)
     }
 
+    pub fn virtual_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0
+            .iter()
+            .filter(|display| display.virtual_display)
+            .map(|display| display.id)
+    }
+
     pub fn capture_target(&self, host_id: &str, target: CaptureTarget) -> Option<u32> {
         self.0
             .iter()
@@ -540,7 +554,7 @@ mod tests {
             ),
             (
                 json!({"action":"disable","key":"e".repeat(64)}),
-                SessionAction::Unsupported("output_protected"),
+                SessionAction::Disable([0xee; 32]),
             ),
             (
                 json!({"action":"enable","key":"macos:2"}),
@@ -552,7 +566,7 @@ mod tests {
             ),
             (
                 json!({"action":"create","expectedCount":0}),
-                SessionAction::Unsupported("output_unavailable"),
+                SessionAction::Create { expected_count: 0 },
             ),
             (
                 json!({"action":"resize","key":"a".repeat(64),"width":1,"height":1}),

@@ -326,6 +326,115 @@ internal static class CompanionTests
         }
     }
 
+    public static async Task VerifyLiveVirtualDisplays()
+    {
+        string session = Guid.NewGuid().ToString("D"), physical = new('A', 64), created = new('B', 64), existing = new('C', 64);
+        var endpoint = HostEndpoint.Parse("paired.example");
+        var replies = new Queue<(string Action, string? Key, int? Count, HttpStatusCode Status, string Body)>();
+        using var companion = new HostCompanionClient();
+        using var control = new GameStreamSessionControl(endpoint, "pinned-host", 47984, new HttpClient(new Handler(async request =>
+        {
+            var reply = replies.Dequeue();
+            Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://paired.example:48011/v1/displays/session",
+                "virtual screens use the paired display companion route");
+            using var input = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var wire = input.RootElement;
+            Check(wire.GetProperty("sessionId").GetString() == session && wire.GetProperty("action").GetString() == reply.Action,
+                "virtual display command uses the exact active session");
+            if (reply.Count is { } expected)
+                Check(wire.EnumerateObject().Count() == 3 && wire.GetProperty("expectedCount").GetInt32() == expected,
+                    "create uses only the authoritative count");
+            else if (reply.Key is { } key)
+                Check(wire.EnumerateObject().Count() == 3 && wire.GetProperty("key").GetString() == key,
+                    "capture and remove use only the advertised key");
+            else
+                Check(wire.EnumerateObject().Count() == 2, "list is read-only");
+            return new HttpResponseMessage(reply.Status) { Content = new StringContent(reply.Body) };
+        })));
+
+        string State(string selected, bool added, string status, int? count, bool mac = true, int encodedWidth = 1280)
+        {
+            var keys = added ? new[] { physical, existing, created } : [physical, existing];
+            var rows = keys.Select(key =>
+            {
+                var row = new Dictionary<string, object> {
+                    ["key"] = key, ["name"] = key == physical ? "Main" : "Virtual",
+                    ["active"] = true, ["virtual"] = key != physical, ["capture"] = key == selected
+                };
+                if (mac)
+                {
+                    row["captureAllowed"] = true;
+                    row["removeAllowed"] = key == created; // Malformed claim on a captured output is still ignored by mutation validation.
+                }
+                return row;
+            });
+            return JsonSerializer.Serialize(new { outputs = rows, createStatus = status, virtualCount = count,
+                encodedVideo = new { width = encodedWidth, height = 720, fps = 60 } });
+        }
+
+        async Task<HostCompanionClient.LiveSessionModes> Read(string body)
+        {
+            replies.Enqueue(("list", null, null, HttpStatusCode.OK, body));
+            return await companion.ReadLiveSessionModesAsync(control, session, default) ?? throw new Exception("Missing screen state.");
+        }
+
+        static async Task Reject(Func<Task> action)
+        {
+            try { await action(); }
+            catch (ArgumentException) { return; }
+            throw new Exception("The command was accepted without capability.");
+        }
+
+        var windows = await Read(State(physical, false, "available", 6, mac: false));
+        Check(windows.CanCreateVirtualDisplay && windows.Outputs.All(row => !row.CaptureAllowed && !row.RemoveAllowed),
+            "Windows creation uses its reported count and hashed legacy rows offer no Mac commands");
+        await Reject(() => companion.CaptureLiveSessionOutputAsync(control, session, windows, existing, default));
+        var unavailable = await Read(State(physical, false, "limit_reached", null));
+        await Reject(() => companion.CreateLiveVirtualDisplayAsync(control, session, unavailable, default));
+        var start = await Read(State(physical, false, "available", 1));
+        await Reject(() => companion.RemoveLiveVirtualDisplayAsync(control, session, start, existing, default));
+
+        replies.Enqueue(("create", null, 1, HttpStatusCode.OK, State(physical, false, "available", 2)));
+        try
+        {
+            await companion.CreateLiveVirtualDisplayAsync(control, session, start, default);
+            throw new Exception("Creation advanced without a new display.");
+        }
+        catch (IOException) { }
+
+        replies.Enqueue(("create", null, 1, HttpStatusCode.OK, State(physical, true, "limit_reached", null)));
+        var added = await companion.CreateLiveVirtualDisplayAsync(control, session, start, default);
+        Check(!added.CanCreateVirtualDisplay && added.Outputs.Any(row => row.Key == created && row.RemoveAllowed),
+            "new output is confirmed and a capacity limit can omit the count");
+
+        replies.Enqueue(("capture", created, null, HttpStatusCode.OK,
+            State(created, true, "physical_capture_required", null, encodedWidth: 1920)));
+        try
+        {
+            await companion.CaptureLiveSessionOutputAsync(control, session, added, created, default);
+            throw new Exception("Capture switching unexpectedly changed encoder geometry.");
+        }
+        catch (IOException) { }
+
+        replies.Enqueue(("capture", created, null, HttpStatusCode.OK, State(created, true, "physical_capture_required", null)));
+        var capturing = await companion.CaptureLiveSessionOutputAsync(control, session, added, created, default);
+        await Reject(() => companion.RemoveLiveVirtualDisplayAsync(control, session, capturing, created, default));
+
+        replies.Enqueue(("capture", physical, null, HttpStatusCode.OK, State(physical, true, "limit_reached", null)));
+        var switchedBack = await companion.CaptureLiveSessionOutputAsync(control, session, capturing, physical, default);
+        replies.Enqueue(("disable", created, null, HttpStatusCode.Conflict, """{"error":"outputs_changed"}"""));
+        try
+        {
+            await companion.RemoveLiveVirtualDisplayAsync(control, session, switchedBack, created, default);
+            throw new Exception("Stale screen state was accepted.");
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Conflict) { }
+        replies.Enqueue(("disable", created, null, HttpStatusCode.OK, State(physical, false, "available", 1)));
+        var removed = await companion.RemoveLiveVirtualDisplayAsync(control, session, switchedBack, created, default);
+        Check(removed.Outputs.All(row => row.Key != created) && removed.CaptureKey == physical && removed.CanCreateVirtualDisplay,
+            "removal is confirmed and preserves the active capture");
+    }
+
     public static async Task RetryMacRouteRefresh()
     {
         var uri = new Uri("http://127.0.0.1:47989/serverinfo");

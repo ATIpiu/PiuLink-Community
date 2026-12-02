@@ -168,6 +168,48 @@ class ProtectedAccess:
                 changed.get("encodedVideo") != dict(target, fps=30)):
             raise RuntimeError(f"The fixture did not acknowledge the physical and encoded modes: {changed}")
 
+    def verify_virtual_displays(self, lease):
+        session = str(uuid.UUID(lease))
+
+        def command(action, expected_status=200, **arguments):
+            status, body = self._post("/v1/displays/session", {"sessionId": session, "action": action, **arguments})
+            if status != expected_status:
+                raise RuntimeError(f"Virtual display {action} returned {status}: {body}")
+            return body
+
+        initial = command("list")
+        initial_keys = {row["key"] for row in initial["outputs"]}
+        primary = next((row for row in initial["outputs"] if row["capture"] and not row["virtual"]), None)
+        owner = [row for row in initial["outputs"] if row["virtual"]]
+        if (initial.get("createStatus") != "available" or initial.get("virtualCount") != 1 or
+                primary is None or len(owner) != 1 or owner[0].get("removeAllowed") is True):
+            raise RuntimeError(f"Unexpected initial virtual display catalogue: {initial}")
+        if command("create", 409, expectedCount=2) != {"error": "outputs_changed"}:
+            raise RuntimeError("A stale output count was accepted.")
+        if command("create", 403, expectedCount=1, sessionId=str(uuid.uuid4())) != {"error": "session_required"}:
+            raise RuntimeError("An unrelated lease was allowed to create a virtual display.")
+        created = command("create", expectedCount=1)
+        created_outputs = [row for row in created["outputs"] if row["key"] not in initial_keys]
+        if (created.get("virtualCount") != 2 or len(created_outputs) != 1 or
+                not all(created_outputs[0].get(field) is True for field in ("virtual", "captureAllowed", "removeAllowed"))):
+            raise RuntimeError(f"The session's new virtual display was not advertised: {created}")
+        key = created_outputs[0]["key"]
+        if command("disable", 409, key=owner[0]["key"]) != {"error": "output_protected"}:
+            raise RuntimeError("A session could remove the local owner's virtual display.")
+        captured = command("capture", key=key)
+        if not any(row["key"] == key and row["capture"] for row in captured["outputs"]):
+            raise RuntimeError("The newly created virtual output did not become the capture source.")
+        if command("disable", 409, key=key) != {"error": "output_protected"}:
+            raise RuntimeError("The Host removed its active capture output.")
+        restored = command("capture", key=primary["key"])
+        if not any(row["key"] == primary["key"] and row["capture"] for row in restored["outputs"]):
+            raise RuntimeError("The original physical capture could not be restored.")
+        removed = command("disable", key=key)
+        if removed.get("virtualCount") != 1 or {row["key"] for row in removed["outputs"]} != initial_keys:
+            raise RuntimeError(f"Removal did not preserve the original catalogue: {removed}")
+        if command("create", expectedCount=1).get("virtualCount") != 2:
+            raise RuntimeError("The Host could not recreate the session's virtual output.")
+
     def verify_consumed(self, lease):
         """Check that a prepared ID cannot launch again after its stream ends."""
         if self._local("Session", "session").get("session") is not None:

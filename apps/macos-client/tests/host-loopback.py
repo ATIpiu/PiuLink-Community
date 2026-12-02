@@ -12,6 +12,7 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -140,6 +141,8 @@ def main():
                         help="use temporary protected approvals and reject a replayed streaming lease")
     parser.add_argument("--verify-physical-display-mode", action="store_true",
                         help="change a synthetic physical output and verify restoration on disconnect")
+    parser.add_argument("--verify-virtual-displays", action="store_true",
+                        help="create, capture and remove synthetic virtual outputs, including disconnect cleanup")
     args = parser.parse_args()
     helpers = args.bundle.resolve() / "Contents/Helpers"
     host = helpers / "PiuLinkHost.app/Contents/MacOS"
@@ -150,6 +153,8 @@ def main():
         parser.error("Protected-access verification requires --headless and a temporary profile.")
     if args.verify_physical_display_mode and not args.verify_protected_access:
         parser.error("Physical mode verification requires --headless and --verify-protected-access.")
+    if args.verify_virtual_displays and not args.verify_protected_access:
+        parser.error("Virtual display verification requires --headless and --verify-protected-access.")
     address, family = ("::1", socket.AF_INET6) if args.ipv6 else ("127.0.0.1", socket.AF_INET)
     port = args.port if args.port is not None else available_loopback_port(address, family) if args.headless else 47989
     if not 1024 <= port <= 65500:
@@ -170,6 +175,14 @@ def main():
         if args.verify_physical_display_mode:
             mode_state.write_text("1", encoding="utf-8")
             env["PIULINK_TEST_PHYSICAL_MODE_STATE"] = str(mode_state)
+        virtual_root = home / "fixture-virtual-displays"
+        env.pop("PIULINK_TEST_VIRTUAL_DISPLAY_ROOT", None)
+        if args.verify_virtual_displays:
+            virtual_root.mkdir(mode=0o700)
+            virtual_helper = home / "PiuLinkVirtualDisplay"
+            shutil.copyfile(Path(__file__).with_name("HeadlessVirtualDisplay.py"), virtual_helper)
+            virtual_helper.chmod(0o700)
+            env["PIULINK_TEST_VIRTUAL_DISPLAY_ROOT"] = str(virtual_root)
         capture = host / "PiuLinkCapture"
         if args.headless:
             capture = home / "PiuLinkHeadlessCapture"
@@ -204,11 +217,20 @@ def main():
 
         display = ["--display-id", str(args.display_id)] if args.display_id is not None else []
         test_mode = ["--headless-capture"] if args.headless else []
+        if args.verify_virtual_displays:
+            test_mode.extend(("--virtual-displays", "true"))
         server = launch(host / "PiuLinkHost", "--profile", home / "host", "--capture", capture,
                         "--bind", address, "--port", str(port),
                         "--name", f"PiuLink Loopback {secrets.token_hex(4)}", *display, *test_mode)
         try:
             server.expect(r"^Host ready: ", 30)
+            if args.verify_virtual_displays:
+                request = str(uuid.uuid4())
+                server.send(f"virtual-create {request} 1920 1080 60")
+                created = json.loads(server.expect(rf"^Virtual displays reply {request} (.+)$", 8)[1])
+                owner_files = set(virtual_root.glob("virtual-*.json"))
+                if created.get("ok") is not True or len(owner_files) != 1:
+                    raise RuntimeError(f"The local owner could not create a synthetic display: {created}")
             pin = f"{secrets.randbelow(10000):04d}"
             pairing = launch(client, "pair", "--pin", "stdin", endpoint, qt_command=True)
             pairing.send(pin)
@@ -306,6 +328,10 @@ def main():
                     protected_access.verify_physical_display_mode(lease)
                     if mode_state.read_text(encoding="utf-8") != "2":
                         raise RuntimeError("The fixture did not apply the acknowledged physical mode.")
+                if args.verify_virtual_displays:
+                    protected_access.verify_virtual_displays(lease)
+                    if len(set(virtual_root.glob("virtual-*.json")) - owner_files) != 1:
+                        raise RuntimeError("The fixture should retain one temporary output before disconnect.")
                 stopped = session_reply("disconnect-session", active["id"])
                 if not stopped.get("ok") or stopped.get("session") is not None:
                     raise RuntimeError(f"Host did not disconnect the selected session: {stopped}")
@@ -318,6 +344,14 @@ def main():
                     else:
                         raise RuntimeError("The fixture did not restore the original physical mode.")
                     print("Authenticated physical display mode and encoder changed; disconnect restored the fixture", flush=True)
+                if args.verify_virtual_displays:
+                    for _ in range(40):
+                        if set(virtual_root.glob("virtual-*.json")) == owner_files:
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise RuntimeError("Disconnect did not remove only the session's virtual output.")
+                    print("Authenticated virtual display creation, capture, removal and disconnect cleanup passed", flush=True)
                 if protected_access is not None:
                     protected_access.verify_consumed(lease)
                     print("Host rejected replay of the lease consumed by the protected stream", flush=True)

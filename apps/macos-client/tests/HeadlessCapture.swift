@@ -11,6 +11,17 @@ private let maxSeconds = 120
 private let maxAccessUnit = 8 * 1024 * 1024
 private let startCode: [UInt8] = [0, 0, 0, 1]
 
+private func fixtureVirtualDisplays() -> [[String: Any]] {
+    guard let root = ProcessInfo.processInfo.environment["PIULINK_TEST_VIRTUAL_DISPLAY_ROOT"],
+          let paths = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: root),
+                                                                   includingPropertiesForKeys: nil) else { return [] }
+    return paths.sorted { $0.lastPathComponent < $1.lastPathComponent }.compactMap { file in
+        guard file.lastPathComponent.hasPrefix("virtual-"), file.pathExtension == "json",
+              let data = try? Data(contentsOf: file) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+}
+
 private struct FixtureDisplayMode: Encodable {
     let id: Int32
     let width: Int
@@ -137,7 +148,8 @@ private struct Options {
                 }
                 switch flag {
                 case "--display-id":
-                    guard value == displayID else { throw FixtureError("Invalid fixture display ID") }
+                    guard value == displayID || fixtureVirtualDisplays().contains(where: { $0["id"] as? Int == value })
+                    else { throw FixtureError("Invalid fixture display ID") }
                 case "--width": width = value
                 case "--height": height = value
                 case "--fps": fps = value
@@ -316,7 +328,9 @@ private enum HeadlessCapture {
             return
         }
         if args == ["--list-displays"] {
-            print("[{\"id\":\(displayID),\"width\":1920,\"height\":1080,\"main\":true,\"x\":0,\"y\":0}]")
+            let primary: [String: Any] = ["id": displayID, "width": 1920, "height": 1080, "main": true, "x": 0, "y": 0]
+            let bytes = try JSONSerialization.data(withJSONObject: [primary] + fixtureVirtualDisplays())
+            print(String(decoding: bytes, as: UTF8.self))
             return
         }
         if args == ["--encoder-capabilities"] {

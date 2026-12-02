@@ -65,6 +65,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Clipboard discovery carries no text and exchange uses its exact prepared session", CompanionTests.VerifyClipboardSession),
     ("Live stream mode uses paired HTTPS, the prepared session, and exact output acknowledgement", CompanionTests.VerifyLiveStreamMode),
     ("Physical mode uses advertised same-refresh choices and confirms both desktop and encoder", CompanionTests.VerifyLivePhysicalDisplay),
+    ("Virtual screens use session-scoped create, advertised capture, and owned removal", CompanionTests.VerifyLiveVirtualDisplays),
     ("File registration uses the Windows TLS v2 companion contract", CompanionTests.VerifyFileTransferRegistration),
     ("Invite uploads require the exact active sidecar and its isolated listener", PairedFileSenderTests.VerifyInviteFileRoute),
     ("Wake address is read through the paired HTTPS identity", CompanionTests.VerifyPairedWakeAddress),

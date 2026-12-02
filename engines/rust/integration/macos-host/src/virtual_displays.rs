@@ -6,6 +6,7 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
+    sync::{atomic::AtomicBool, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -36,7 +37,13 @@ type CommandResult<T> = Result<T, &'static str>;
 pub(crate) struct VirtualDisplays {
     helper: Option<PathBuf>,
     capability: Option<(Instant, bool)>,
-    displays: Vec<(Display, Helper)>,
+    displays: Vec<Owned>,
+}
+
+struct Owned {
+    display: Display,
+    helper: Helper,
+    session: Option<Arc<AtomicBool>>,
 }
 
 impl VirtualDisplays {
@@ -63,18 +70,79 @@ impl VirtualDisplays {
     }
 
     pub(crate) fn displays(&mut self) -> Vec<Display> {
+        self.reap();
+        self.displays.iter().map(|entry| entry.display).collect()
+    }
+
+    fn reap(&mut self) {
         self.displays
-            .retain_mut(|(_, process)| matches!(process.child.try_wait(), Ok(None)));
-        self.displays.iter().map(|(display, _)| *display).collect()
+            .retain_mut(|entry| matches!(entry.helper.child.try_wait(), Ok(None)));
+    }
+
+    pub(crate) fn contains(&mut self, id: u32) -> bool {
+        self.reap();
+        self.displays.iter().any(|entry| entry.display.id == id)
+    }
+
+    pub(crate) fn session_ids(&mut self, session: &Arc<AtomicBool>) -> Vec<u32> {
+        self.reap();
+        self.displays
+            .iter()
+            .filter(|entry| {
+                entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, session))
+            })
+            .map(|entry| entry.display.id)
+            .collect()
+    }
+
+    pub(crate) fn creation_capability(
+        &mut self,
+        physical_capture: bool,
+    ) -> (Option<usize>, &'static str) {
+        self.reap();
+        if self.helper.is_none() {
+            (None, "unsupported")
+        } else if !self.available() {
+            (None, "driver_unavailable")
+        } else if !physical_capture {
+            (None, "physical_capture_required")
+        } else if self.displays.len() >= CAPACITY {
+            (None, "limit_reached")
+        } else {
+            (Some(self.displays.len()), "available")
+        }
     }
 
     pub(crate) fn create(&mut self, width: u32, height: u32, fps: u32) -> CommandResult<()> {
-        if !(320..=3840).contains(&width)
-            || !(240..=2160).contains(&height)
-            || width % 2 != 0
-            || height % 2 != 0
-            || !(24..=120).contains(&fps)
-        {
+        self.create_owned(width, height, fps, None).map(|_| ())
+    }
+
+    pub(crate) fn create_session(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        session: Arc<AtomicBool>,
+    ) -> CommandResult<u32> {
+        let (width, height) = if supported_dimensions(width, height) {
+            (width, height)
+        } else {
+            (1920, 1080)
+        };
+        self.create_owned(width, height, fps.clamp(24, 120), Some(session))
+    }
+
+    fn create_owned(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        session: Option<Arc<AtomicBool>>,
+    ) -> CommandResult<u32> {
+        if !supported_dimensions(width, height) || !(24..=120).contains(&fps) {
             return Err("invalid_display_mode");
         }
         let existing = self.displays();
@@ -90,32 +158,49 @@ impl VirtualDisplays {
         if existing.iter().any(|display| display.id == id) {
             return Err("virtual_display_failed");
         }
-        self.displays.push((
-            Display {
+        self.displays.push(Owned {
+            display: Display {
                 id,
                 width,
                 height,
                 fps,
             },
-            process,
-        ));
-        Ok(())
+            helper: process,
+            session,
+        });
+        Ok(id)
     }
 
     pub(crate) fn remove(&mut self, id: u32) -> CommandResult<()> {
-        self.displays();
+        self.reap();
         let index = self
             .displays
             .iter()
-            .position(|(display, _)| display.id == id)
+            .position(|entry| entry.display.id == id)
             .ok_or("virtual_display_not_found")?;
         self.displays.remove(index);
         Ok(())
     }
 
+    pub(crate) fn clear_session(&mut self, session: &Arc<AtomicBool>) {
+        self.displays.retain(|entry| {
+            entry
+                .session
+                .as_ref()
+                .is_none_or(|owner| !Arc::ptr_eq(owner, session))
+        });
+    }
+
     pub(crate) fn clear(&mut self) {
         self.displays.clear();
     }
+}
+
+fn supported_dimensions(width: u32, height: u32) -> bool {
+    (320..=3840).contains(&width)
+        && width % 2 == 0
+        && (240..=2160).contains(&height)
+        && height % 2 == 0
 }
 
 struct Helper {
@@ -300,6 +385,37 @@ pub(crate) mod tests {
         for width in [1360, 1440, 1920] {
             assert!(root.path().join(format!("released-{width}")).is_file());
         }
+    }
+
+    #[test]
+    fn session_release_preserves_local_outputs_and_another_instances_ownership() {
+        let root = tempfile::tempdir().unwrap();
+        let mut displays = fixture(root.path(), true);
+        let session = Arc::new(AtomicBool::new(false));
+        let next_session = Arc::new(AtomicBool::new(false));
+        displays.create(1280, 720, 60).unwrap();
+        assert_eq!(displays.creation_capability(true), (Some(1), "available"));
+        assert_eq!(
+            displays.creation_capability(false),
+            (None, "physical_capture_required")
+        );
+        let remote = displays
+            .create_session(1360, 720, 60, session.clone())
+            .unwrap();
+        let next = displays
+            .create_session(1440, 720, 60, next_session.clone())
+            .unwrap();
+        assert_eq!(displays.session_ids(&session), [remote]);
+        assert_eq!(displays.session_ids(&next_session), [next]);
+        assert!(displays
+            .session_ids(&Arc::new(AtomicBool::new(false)))
+            .is_empty());
+        displays.clear_session(&session);
+        assert!(!displays.contains(remote));
+        assert!(displays.contains(next) && displays.contains(1280));
+        assert!(root.path().join(format!("released-{remote}")).is_file());
+        assert!(!root.path().join(format!("released-{next}")).exists());
+        assert!(!root.path().join("released-1280").exists());
     }
 
     #[test]

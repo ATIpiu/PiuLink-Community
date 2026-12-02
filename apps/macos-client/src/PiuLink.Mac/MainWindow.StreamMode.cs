@@ -31,7 +31,9 @@ public sealed partial class MainWindow
         private readonly GameStreamSessionControl control;
         private readonly string lease;
         private readonly CancellationTokenSource session;
+        private Action? refreshControls;
         private Window? window;
+        private bool hardwareReady;
         private bool disposed;
 
         public LiveModeSession(MainWindow owner, HostCompanionClient companion, GameStreamSessionControl control,
@@ -44,6 +46,7 @@ public sealed partial class MainWindow
             session = CancellationTokenSource.CreateLinkedTokenSource(owner.lifetime.Token);
             owner.activeLiveMode = this;
             _ = ObserveAsync(output, session.Token);
+            _ = ObserveSessionOutputsAsync(session.Token);
         }
 
         private async Task ObserveAsync(StreamReader output, CancellationToken token)
@@ -58,11 +61,42 @@ public sealed partial class MainWindow
                     Dispatcher.UIThread.Post(() =>
                     {
                         if (!token.IsCancellationRequested && owner.activeLiveMode == this)
+                        {
+                            hardwareReady = true;
                             owner.liveStreamModeButton.IsVisible = true;
+                            refreshControls?.Invoke();
+                        }
                     });
                 }
             }
             catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { }
+        }
+
+        private static bool HasSessionOutputs(HostCompanionClient.LiveSessionModes snapshot) =>
+            snapshot.CanCreateVirtualDisplay || snapshot.Outputs.Any(row =>
+                row.Virtual || (row.Active && !row.Capture && row.CaptureAllowed));
+
+        private async Task ObserveSessionOutputsAsync(CancellationToken token)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(25));
+            try
+            {
+                while (!hardwareReady)
+                {
+                    await Task.Delay(1200, deadline.Token);
+                    if (hardwareReady) return;
+                    HostCompanionClient.LiveSessionModes? snapshot;
+                    try { snapshot = await companion.ReadLiveSessionModesAsync(control, lease, deadline.Token); }
+                    catch (Exception error) when (!deadline.IsCancellationRequested && MacStreamClipboard.IsUnavailable(error))
+                    { continue; }
+                    if (deadline.IsCancellationRequested || owner.activeLiveMode != this) return;
+                    if (snapshot is null) continue;
+                    if (HasSessionOutputs(snapshot)) owner.liveStreamModeButton.IsVisible = true;
+                    return;
+                }
+            }
+            catch (Exception error) when (error is ObjectDisposedException || MacStreamClipboard.IsUnavailable(error)) { }
         }
 
         public async Task OpenAsync()
@@ -80,6 +114,14 @@ public sealed partial class MainWindow
                 Children = { Flow(Label("编码分辨率", size), Label("帧率", fps)), apply } };
             var desktopControls = new StackPanel { Spacing = 8,
                 Children = { desktopDetail, Flow(Label("物理屏幕分辨率", desktop), resizeDesktop) } };
+            var outputs = new ComboBox { MinWidth = 220, PlaceholderText = "选择屏幕",
+                DisplayMemberBinding = new Binding(nameof(SessionOutputChoice.Label)) };
+            var outputDetail = new TextBlock { TextWrapping = TextWrapping.Wrap, Classes = { "hint" } };
+            var create = new Button { Content = "创建虚拟屏幕" };
+            var capture = new Button { Content = "切换串流到此屏幕" };
+            var remove = new Button { Content = "移除虚拟屏幕" };
+            var outputControls = new StackPanel { Spacing = 8,
+                Children = { outputDetail, outputs, Flow(create, capture, remove) } };
             var refresh = new Button { Content = "读取当前画面" };
             var close = new Button { Content = "关闭" };
             var dialog = new Window {
@@ -87,7 +129,7 @@ public sealed partial class MainWindow
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 Content = new StackPanel {
                     Margin = new Thickness(22), Spacing = 14,
-                    Children = { detail, encodedControls, desktopControls, Flow(refresh, close) }
+                    Children = { detail, encodedControls, desktopControls, outputControls, Flow(refresh, close) }
                 }
             };
             window = dialog;
@@ -100,21 +142,57 @@ public sealed partial class MainWindow
             static string PhysicalModeLabel(HostDisplayMode mode) =>
                 $"{mode.Width} × {mode.Height} · " + (mode.Fps == 0 ? "系统刷新率" : $"{mode.Fps} Hz");
 
+            HostCompanionClient.LiveSessionOutput? SelectedOutput() => (outputs.SelectedItem as SessionOutputChoice)?.Output;
+
             void UpdateControls()
             {
-                encodedControls.IsVisible = current?.Stream is not null;
-                desktopControls.IsVisible = current?.Physical is { } screen && screen.Modes.Any(mode => mode != screen.Current);
-                size.IsEnabled = fps.IsEnabled = current?.Stream is not null && !pending;
+                encodedControls.IsVisible = hardwareReady && current?.Stream is not null;
+                desktopControls.IsVisible = hardwareReady && current?.Physical is { } screen && screen.Modes.Any(mode => mode != screen.Current);
+                size.IsEnabled = fps.IsEnabled = encodedControls.IsVisible && !pending;
                 desktop.IsEnabled = desktopControls.IsVisible && !pending;
                 refresh.IsEnabled = !pending;
-                apply.IsEnabled = current?.Stream is { } stream && !pending && SelectedMode() is { } selected &&
+                apply.IsEnabled = encodedControls.IsVisible && current?.Stream is { } stream && !pending && SelectedMode() is { } selected &&
                     selected != stream.Mode;
                 resizeDesktop.IsEnabled = desktopControls.IsVisible && !pending && desktop.SelectedItem is HostDisplayMode;
+                var selectedOutput = SelectedOutput();
+                create.IsVisible = current?.CanCreateVirtualDisplay == true;
+                capture.IsVisible = selectedOutput is { Active: true, Capture: false, CaptureAllowed: true };
+                remove.IsVisible = selectedOutput is { Virtual: true, Capture: false, RemoveAllowed: true };
+                outputs.IsEnabled = create.IsEnabled = capture.IsEnabled = remove.IsEnabled = !pending;
+                outputControls.IsVisible = current is { } snapshot && (HasSessionOutputs(snapshot) || snapshot.CreateStatus is
+                        "driver_required" or "enable_driver" or "driver_unavailable" or "physical_capture_required" or "limit_reached");
+            }
+
+            void ShowOutputs(HostCompanionClient.LiveSessionModes? snapshot)
+            {
+                string? selectedKey = SelectedOutput()?.Key;
+                var choices = snapshot?.Outputs
+                    .Where(row => row.Active || row.Virtual)
+                    .OrderByDescending(row => row.Capture)
+                    .Select(row => new SessionOutputChoice(row)).ToArray() ?? [];
+                outputs.ItemsSource = choices;
+                outputs.SelectedItem = choices.FirstOrDefault(choice =>
+                    string.Equals(choice.Output.Key, selectedKey, StringComparison.OrdinalIgnoreCase))
+                    ?? choices.FirstOrDefault(choice => choice.Output.Capture);
+                outputs.IsVisible = choices.Length > 0;
+                string status = snapshot?.CreateStatus switch
+                {
+                    "driver_required" => "Host 需要安装虚拟屏幕驱动。",
+                    "enable_driver" => "请在 Host 上启用虚拟屏幕驱动。",
+                    "driver_unavailable" => "Host 的虚拟屏幕功能暂不可用。",
+                    "physical_capture_required" => "请先切回物理屏幕，再创建虚拟屏幕。",
+                    "limit_reached" => "Host 已达到虚拟屏幕数量上限。",
+                    _ => ""
+                };
+                outputDetail.Text = choices.FirstOrDefault(choice => choice.Output.Capture) is { } active
+                    ? $"当前串流屏幕 · {active.Output.Name}" + (status.Length == 0 ? "" : "\n" + status)
+                    : status;
             }
 
             void ShowModes(HostCompanionClient.LiveSessionModes? snapshot, string prefix)
             {
                 current = snapshot;
+                ShowOutputs(snapshot);
                 if (snapshot?.Physical is { } screen)
                 {
                     desktop.ItemsSource = screen.Modes.Where(mode => mode != screen.Current)
@@ -127,7 +205,9 @@ public sealed partial class MainWindow
                 {
                     detail.Text = snapshot?.Physical is { } physical
                         ? prefix + $"物理屏幕 {PhysicalModeLabel(physical.Current)}"
-                        : "主机暂未提供可调整的当前会话画面模式。";
+                        : snapshot?.Outputs.Count > 0
+                            ? prefix + "会话屏幕"
+                            : "主机暂未提供可调整的当前会话画面模式。";
                     return;
                 }
                 var resolution = new HostResolution(mode.Width, mode.Height);
@@ -140,33 +220,29 @@ public sealed partial class MainWindow
                 detail.Text = $"{prefix}{mode.Width} × {mode.Height} · {mode.Fps} fps";
             }
 
-            async Task RefreshAsync(HostDisplayMode? requested = null, bool changeDesktop = false)
+            async Task RefreshAsync(Func<CancellationToken, Task<HostCompanionClient.LiveSessionModes?>>? change = null,
+                string working = "正在读取串流画面…", string confirmed = "已应用 · ")
             {
                 if (pending || lifetime.IsCancellationRequested) return;
                 pending = true;
                 UpdateControls();
-                detail.Text = requested is null ? "正在读取串流画面…"
-                    : changeDesktop ? "主机正在调整物理屏幕与串流画面…" : "主机正在调整编码画面…";
+                detail.Text = working;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-                deadline.CancelAfter(TimeSpan.FromSeconds(12));
+                deadline.CancelAfter(TimeSpan.FromSeconds(15));
                 try
                 {
-                    var snapshot = requested is null
+                    var snapshot = change is null
                         ? await companion.ReadLiveSessionModesAsync(control, lease, deadline.Token)
-                        : changeDesktop && current is { Physical: not null } previous
-                            ? await companion.ChangeLivePhysicalDisplayAsync(control, lease, previous, requested, deadline.Token)
-                            : current?.Stream is { } stream && !changeDesktop
-                                ? await companion.ChangeLiveSessionStreamModeAsync(control, lease, stream.Key, requested, deadline.Token)
-                                : null;
+                        : await change(deadline.Token);
                     if (!lifetime.IsCancellationRequested)
-                        ShowModes(snapshot, requested is null ? "当前画面 · " : "已应用 · ");
+                        ShowModes(snapshot, change is null ? "当前画面 · " : confirmed);
                 }
                 catch (Exception error) when (MacStreamClipboard.IsUnavailable(error))
                 {
                     current = null;
                     if (!lifetime.IsCancellationRequested)
                         detail.Text = error is OperationCanceledException ? "等待主机响应超时。请读取当前画面。"
-                            : "未确认画面模式。请读取当前画面后重试。\n" + error.Message;
+                            : "未确认串流屏幕状态。请读取当前画面后重试。\n" + error.Message;
                 }
                 finally
                 {
@@ -178,18 +254,51 @@ public sealed partial class MainWindow
             size.SelectionChanged += (_, _) => UpdateControls();
             fps.SelectionChanged += (_, _) => UpdateControls();
             desktop.SelectionChanged += (_, _) => UpdateControls();
+            outputs.SelectionChanged += (_, _) => UpdateControls();
             refresh.Click += async (_, _) => await RefreshAsync();
-            apply.Click += async (_, _) => await RefreshAsync(SelectedMode());
+            apply.Click += async (_, _) =>
+            {
+                if (hardwareReady && SelectedMode() is { } selected && current?.Stream is { } stream)
+                    await RefreshAsync(async token => await companion.ChangeLiveSessionStreamModeAsync(control, lease, stream.Key,
+                        selected, token), "主机正在调整编码画面…");
+            };
             resizeDesktop.Click += async (_, _) =>
             {
-                if (desktop.SelectedItem is HostDisplayMode selected) await RefreshAsync(selected, changeDesktop: true);
+                if (hardwareReady && desktop.SelectedItem is HostDisplayMode selected && current is { Physical: not null } previous)
+                    await RefreshAsync(async token => await companion.ChangeLivePhysicalDisplayAsync(control, lease, previous,
+                        selected, token), "主机正在调整物理屏幕与串流画面…");
+            };
+            create.Click += async (_, _) =>
+            {
+                if (current is { CanCreateVirtualDisplay: true } previous)
+                    await RefreshAsync(async token => await companion.CreateLiveVirtualDisplayAsync(control, lease, previous, token),
+                        "Host 正在创建虚拟屏幕…", "已创建虚拟屏幕 · ");
+            };
+            capture.Click += async (_, _) =>
+            {
+                if (current is { } previous && SelectedOutput() is { Active: true, Capture: false, CaptureAllowed: true } selected)
+                    await RefreshAsync(async token => await companion.CaptureLiveSessionOutputAsync(control, lease, previous,
+                        selected.Key, token), "Host 正在切换串流屏幕…", "已切换串流屏幕 · ");
+            };
+            remove.Click += async (_, _) =>
+            {
+                if (current is { } previous && SelectedOutput() is { Virtual: true, Capture: false, RemoveAllowed: true } selected)
+                    await RefreshAsync(async token => await companion.RemoveLiveVirtualDisplayAsync(control, lease, previous,
+                        selected.Key, token), "Host 正在移除虚拟屏幕…", "已移除虚拟屏幕 · ");
             };
             close.Click += (_, _) => dialog.Close();
             dialog.Closing += (_, _) => lifetime.Cancel();
             dialog.Opened += async (_, _) => await RefreshAsync();
+            refreshControls = UpdateControls;
             UpdateControls();
             try { await dialog.ShowDialog(owner); }
-            finally { window = null; }
+            finally { refreshControls = null; window = null; }
+        }
+
+        private sealed record SessionOutputChoice(HostCompanionClient.LiveSessionOutput Output)
+        {
+            public string Label => $"{Output.Name} · {(Output.Virtual ? "虚拟屏幕" : "物理屏幕")}" +
+                (Output.Capture ? " · 串流中" : Output.Active ? "" : " · 未启用");
         }
 
         public void Dispose()

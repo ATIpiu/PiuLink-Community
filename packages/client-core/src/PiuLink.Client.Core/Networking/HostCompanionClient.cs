@@ -182,8 +182,16 @@ public sealed class HostCompanionClient : IDisposable
 
     public sealed record LiveStreamMode(string Key, HostDisplayMode Mode);
     public sealed record LivePhysicalDisplay(string Key, HostDisplayMode Current, IReadOnlyList<HostDisplayMode> Modes);
+    public sealed record LiveSessionOutput(string Key, string Name, bool Active, bool Virtual, bool Capture,
+        bool CaptureAllowed, bool RemoveAllowed);
     public sealed record LiveSessionModes(LiveStreamMode? Stream, LivePhysicalDisplay? Physical)
     {
+        public IReadOnlyList<LiveSessionOutput> Outputs { get; init; } = [];
+        public string? CaptureKey { get; init; }
+        public int? VirtualCount { get; init; }
+        public string? CreateStatus { get; init; }
+        public bool CanCreateVirtualDisplay => CreateStatus == "available" && VirtualCount is >= 0 and < 16 &&
+            Outputs.Any(output => output.Active && output.Capture && !output.Virtual);
         internal HostResolution? EncodedSize { get; init; }
     }
 
@@ -298,6 +306,77 @@ public sealed class HostCompanionClient : IDisposable
         return actual;
     }
 
+    public async Task<LiveSessionModes> CreateLiveVirtualDisplayAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, LiveSessionModes current, CancellationToken token)
+    {
+        if (!current.CanCreateVirtualDisplay)
+            throw new ArgumentException("Virtual display creation is not advertised.", nameof(current));
+        var actual = await ChangeSessionOutputAsync(control, sessionId,
+            new { sessionId, action = "create", expectedCount = current.VirtualCount!.Value }, token).ConfigureAwait(false);
+        var previous = current.Outputs.Where(output => output.Virtual).Select(output => output.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var latest = actual.Outputs.Where(output => output.Virtual).Select(output => output.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (!string.Equals(actual.CaptureKey, current.CaptureKey, StringComparison.OrdinalIgnoreCase) ||
+            !previous.IsProperSubsetOf(latest) ||
+            (actual.VirtualCount is { } count && count != current.VirtualCount + 1))
+            throw new IOException("Host 尚未确认创建了新的虚拟屏幕。");
+        return actual;
+    }
+
+    public async Task<LiveSessionModes> CaptureLiveSessionOutputAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, LiveSessionModes current, string key, CancellationToken token)
+    {
+        if (!IsOutputKey(key) || !current.Outputs.Any(output => output.Active && !output.Capture && output.CaptureAllowed &&
+            string.Equals(output.Key, key, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Capture switching is not advertised for this output.", nameof(key));
+        var actual = await ChangeSessionOutputAsync(control, sessionId,
+            new { sessionId, action = "capture", key }, token).ConfigureAwait(false);
+        if (!string.Equals(actual.CaptureKey, key, StringComparison.OrdinalIgnoreCase) ||
+            (current.EncodedSize is { } size && actual.EncodedSize != size) ||
+            (current.Stream is { } stream && actual.Stream?.Mode.Fps != stream.Mode.Fps))
+            throw new IOException("Host 尚未确认已切换到所选屏幕。");
+        return actual;
+    }
+
+    public async Task<LiveSessionModes> RemoveLiveVirtualDisplayAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, LiveSessionModes current, string key, CancellationToken token)
+    {
+        if (!IsOutputKey(key) || !current.Outputs.Any(output => output.Virtual && !output.Capture && output.RemoveAllowed &&
+            string.Equals(output.Key, key, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Removal is not advertised for this virtual output.", nameof(key));
+        var actual = await ChangeSessionOutputAsync(control, sessionId,
+            new { sessionId, action = "disable", key }, token).ConfigureAwait(false);
+        if (actual.Outputs.Any(output => string.Equals(output.Key, key, StringComparison.OrdinalIgnoreCase)) ||
+            !string.Equals(actual.CaptureKey, current.CaptureKey, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Host 尚未确认已移除所选虚拟屏幕。");
+        return actual;
+    }
+
+    private static async Task<LiveSessionModes> ChangeSessionOutputAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, object payload, CancellationToken token)
+    {
+        ValidateSessionId(sessionId);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        using var response = await SendSessionDisplayAsync(control, payload, deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            string message = await ReadSessionErrorAsync(response, deadline.Token).ConfigureAwait(false) switch
+            {
+                "outputs_changed" or "display_switching" => "Host 的屏幕状态已变更。请读取当前画面后重试。",
+                "output_protected" => "Host 当前无法更改所选屏幕。",
+                "creation_unconfirmed" => "Host 尚未确认创建了新的虚拟屏幕。",
+                "output_restore_pending" => "Host 正在恢复屏幕设置。恢复后请读取当前画面。",
+                _ => "Host 暂时无法更改串流屏幕。"
+            };
+            throw new HttpRequestException(message, null, response.StatusCode);
+        }
+        CheckResponse(response);
+        return ParseLiveSessionModes(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false))
+            ?? throw new IOException("Host 尚未确认当前捕获的屏幕。");
+    }
+
     private static async Task<HttpResponseMessage> SendSessionDisplayAsync(Streaming.GameStreamSessionControl control,
         object payload, CancellationToken token)
     {
@@ -335,6 +414,7 @@ public sealed class HostCompanionClient : IDisposable
                 throw invalid();
             JsonElement? capture = null;
             var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var sessionOutputs = new List<LiveSessionOutput>();
             foreach (var output in outputs.EnumerateArray())
             {
                 if (output.ValueKind != JsonValueKind.Object || !UniqueProperties(output) || !output.TryGetProperty("capture", out var captured) ||
@@ -343,6 +423,16 @@ public sealed class HostCompanionClient : IDisposable
                 if (output.TryGetProperty("key", out var value) && value.ValueKind == JsonValueKind.String &&
                     !keys.Add(value.GetString()!))
                     throw invalid();
+                if (value.ValueKind == JsonValueKind.String && IsOutputKey(value.GetString()) &&
+                    output.TryGetProperty("active", out var rowActive) && rowActive.ValueKind is JsonValueKind.True or JsonValueKind.False &&
+                    output.TryGetProperty("virtual", out var rowVirtual) && rowVirtual.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    string? name = output.TryGetProperty("name", out var rowName) && rowName.ValueKind == JsonValueKind.String
+                        ? rowName.GetString() : null;
+                    sessionOutputs.Add(new(value.GetString()!, name is { Length: > 0 and <= 160 } && !name.Any(char.IsControl)
+                        ? name : "屏幕", rowActive.GetBoolean(), rowVirtual.GetBoolean(), captured.GetBoolean(),
+                        IsSet(output, "captureAllowed"), IsSet(output, "removeAllowed")));
+                }
                 if (!captured.GetBoolean()) continue;
                 if (capture.HasValue) throw invalid();
                 capture = output;
@@ -353,8 +443,17 @@ public sealed class HostCompanionClient : IDisposable
                 return null;
             string key = id.GetString()!;
             var physical = ReadPhysicalMode(root, active, key);
+            var snapshot = new LiveSessionModes(null, physical)
+            {
+                CaptureKey = key,
+                Outputs = sessionOutputs.AsReadOnly(),
+                VirtualCount = root.TryGetProperty("virtualCount", out var count) && count.ValueKind == JsonValueKind.Number &&
+                    count.TryGetInt32(out int number) && number is >= 0 and <= 16 ? number : null,
+                CreateStatus = root.TryGetProperty("createStatus", out var status) && status.ValueKind == JsonValueKind.String
+                    ? status.GetString() : null
+            };
             if (!root.TryGetProperty("encodedVideo", out var video) || video.ValueKind == JsonValueKind.Null)
-                return new(null, physical);
+                return snapshot;
             if (video.ValueKind != JsonValueKind.Object || !UniqueProperties(video)) throw invalid();
             int frames = 0;
             if (video.TryGetProperty("fps", out var fps) && fps.ValueKind != JsonValueKind.Null &&
@@ -362,17 +461,20 @@ public sealed class HostCompanionClient : IDisposable
             var resolution = ReadModeResolution(video);
             if (resolution is not null && !IsModeSize(resolution.Width, resolution.Height)) resolution = null;
             // Older Windows Hosts can confirm the encoded size without reporting the frame rate.
-            if (frames == 0) return new(null, physical) { EncodedSize = resolution };
+            if (frames == 0) return snapshot with { EncodedSize = resolution };
             if (resolution is null) throw invalid();
             var mode = new HostDisplayMode(resolution.Width, resolution.Height, frames);
             if (!IsStreamMode(mode)) throw invalid();
-            return new(new(key, mode), physical) { EncodedSize = resolution };
+            return snapshot with { Stream = new(key, mode), EncodedSize = resolution };
         }
         catch (JsonException error)
         {
             throw new IOException("Host 返回的当前串流模式无效。", error);
         }
     }
+
+    private static bool IsSet(JsonElement value, string property) =>
+        value.TryGetProperty(property, out var flag) && flag.ValueKind == JsonValueKind.True;
 
     private static LivePhysicalDisplay? ReadPhysicalMode(JsonElement root, JsonElement capture, string key)
     {

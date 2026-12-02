@@ -171,8 +171,7 @@ impl Options {
                 display.is_none_or(|id| id == crate::session::HEADLESS_DISPLAY)
                     && !clipboard
                     && file_inbox.is_none()
-                    && microphone_device.is_none()
-                    && !virtual_displays,
+                    && microphone_device.is_none(),
                 "Headless capture requires the fixture display and disabled desktop integrations"
             );
             ensure_private_fixture_profile(&profile)?;
@@ -289,7 +288,10 @@ pub(crate) fn run() -> Result<()> {
             }
         }
     });
-    let virtual_displays = VirtualDisplays::new(&options.capture, options.virtual_displays);
+    let virtual_displays = Arc::new(Mutex::new(VirtualDisplays::new(
+        &options.capture,
+        options.virtual_displays,
+    )));
     let host = Arc::new(Host {
         enrollment_tls: enrollment_transport::tls(&identity)?,
         identity,
@@ -297,14 +299,15 @@ pub(crate) fn run() -> Result<()> {
         enrollment: Enrollment::default(),
         authority,
         access: Mutex::new(AccessState::default()),
-        sessions: if options.headless_capture {
+        sessions: (if options.headless_capture {
             Sessions::headless(options.capture, options.port, codecs)
         } else {
             Sessions::new(options.capture, options.port, codecs, options.display)
-        },
+        })
+        .with_virtual_displays(virtual_displays.clone()),
         clipboard,
         microphone,
-        virtual_displays: Mutex::new(virtual_displays),
+        virtual_displays,
         files,
         name: options.name,
         bind: options.bind,
@@ -563,7 +566,7 @@ struct Host {
     sessions: Sessions,
     clipboard: Option<PathBuf>,
     microphone: Option<RemoteMicrophone>,
-    virtual_displays: Mutex<VirtualDisplays>,
+    virtual_displays: Arc<Mutex<VirtualDisplays>>,
     files: Option<FileTransfers>,
     name: String,
     bind: HostAddress,
@@ -1159,11 +1162,13 @@ impl Host {
         let result = match (command, args, extra) {
             ("virtual-list", [None, None, None], None) => Ok(()),
             ("virtual-create", args, None) => match args.map(number) {
-                [Some(width), Some(height), Some(fps)] => self
-                    .virtual_displays
-                    .lock()
-                    .unwrap()
-                    .create(width, height, fps),
+                [Some(width), Some(height), Some(fps)] => {
+                    let _access = self.access.lock().unwrap();
+                    self.virtual_displays
+                        .lock()
+                        .unwrap()
+                        .create(width, height, fps)
+                }
                 _ => Err("invalid_request"),
             },
             ("virtual-remove", [Some(id), None, None], None) => {
@@ -2374,7 +2379,7 @@ impl Host {
         body: &[u8],
         channel: Channel,
         certificate: &[u8],
-        access: MutexGuard<'_, AccessState>,
+        mut access: MutexGuard<'_, AccessState>,
     ) -> Result<(u16, Value)> {
         let error = |status, code| (status, json!({"error": code}));
         let (id, action) = match displays::session_request(body) {
@@ -2412,21 +2417,21 @@ impl Host {
             Ok(inventory) => inventory,
             Err(_) => return Ok(error(503, "output_unavailable")),
         };
-        let read_desktop = |display| {
+        let read_desktop = |inventory: &Inventory, display| {
             inventory
                 .is_physical(display)
                 .then(|| display_modes::Inventory::read(self.sessions.capture_path(), display))
                 .flatten()
         };
-        let describe = |state: SessionDisplay| {
-            read_desktop(state.display).and_then(|modes| {
+        let describe = |inventory: &Inventory, state: SessionDisplay| {
+            read_desktop(inventory, state.display).and_then(|modes| {
                 modes.describe(hex::encode(displays::output_key(
                     &self.identity.id,
                     state.display,
                 )))
             })
         };
-        let render = |state: SessionDisplay, desktop| {
+        let render = |inventory: &Inventory, state: SessionDisplay, desktop| {
             let mut response = inventory.session_response(
                 &self.identity.id,
                 state.display,
@@ -2435,11 +2440,23 @@ impl Host {
                 state.fps,
             );
             response["captureDesktop"] = json!(desktop);
+            self.add_virtual_session_fields(&mut response, inventory, state, &session);
             (200, response)
         };
         let physical_change = matches!(action, SessionAction::PhysicalMode { .. });
         let (target, changing_mode, update) = match action {
-            SessionAction::List => return Ok(render(current, describe(current))),
+            SessionAction::List => {
+                return Ok(render(&inventory, current, describe(&inventory, current)))
+            }
+            SessionAction::Create { .. } | SessionAction::Disable(_) => {
+                access.expire();
+                let result = self
+                    .change_virtual_session_display(action, &inventory, current, &session, &access);
+                return Ok(match result {
+                    Ok(after) => render(&after, current, describe(&after, current)),
+                    Err((status, code)) => error(status, code),
+                });
+            }
             SessionAction::Capture(target) => {
                 let Some(display) = inventory.capture_target(&self.identity.id, target) else {
                     return Ok(error(409, "outputs_changed"));
@@ -2473,7 +2490,7 @@ impl Host {
                 if !inventory.contains(current.display) {
                     return Ok(error(409, "outputs_changed"));
                 }
-                let Some(modes) = read_desktop(current.display) else {
+                let Some(modes) = read_desktop(&inventory, current.display) else {
                     return Ok(error(409, "output_protected"));
                 };
                 let Some(change) = modes.select(width, height) else {
@@ -2533,7 +2550,7 @@ impl Host {
             (_, Ok(current))
                 if current.display == target.display && (!changing_mode || current == target) =>
             {
-                let desktop = describe(current);
+                let desktop = describe(&inventory, current);
                 if physical_change
                     && !desktop.as_ref().is_some_and(|desktop| {
                         desktop.current.width == target.width
@@ -2542,10 +2559,129 @@ impl Host {
                 {
                     return Ok(error(409, "outputs_changed"));
                 }
-                Ok(render(current, desktop))
+                Ok(render(&inventory, current, desktop))
             }
             _ => Ok(error(409, "outputs_changed")),
         }
+    }
+
+    fn add_virtual_session_fields(
+        &self,
+        response: &mut Value,
+        inventory: &Inventory,
+        current: SessionDisplay,
+        session: &Arc<AtomicBool>,
+    ) {
+        let mut virtuals = self.virtual_displays.lock().unwrap();
+        let (count, status) = virtuals.creation_capability(inventory.is_physical(current.display));
+        let removable = virtuals
+            .session_ids(session)
+            .into_iter()
+            .filter(|id| *id != current.display)
+            .map(|id| hex::encode(displays::output_key(&self.identity.id, id)))
+            .collect::<Vec<_>>();
+        response["virtualCount"] = json!(count);
+        response["createStatus"] = json!(status);
+        if let Some(outputs) = response["outputs"].as_array_mut() {
+            for output in outputs {
+                let can_remove = output["key"]
+                    .as_str()
+                    .is_some_and(|key| removable.iter().any(|id| id == key));
+                output["captureAllowed"] = json!(true);
+                output["removeAllowed"] = json!(can_remove);
+            }
+        }
+    }
+
+    fn change_virtual_session_display(
+        &self,
+        action: SessionAction,
+        before: &Inventory,
+        current: SessionDisplay,
+        session: &Arc<AtomicBool>,
+        access: &AccessState,
+    ) -> std::result::Result<Inventory, (u16, &'static str)> {
+        const STALE: (u16, &str) = (409, "outputs_changed");
+        const PROTECTED: (u16, &str) = (409, "output_protected");
+        const INACTIVE: (u16, &str) = (403, "session_required");
+        if session.load(Ordering::Acquire) {
+            return Err(INACTIVE);
+        }
+        if !before.contains(current.display) || self.sessions.display_change_in_progress() {
+            return Err(STALE);
+        }
+        let before_virtual: Vec<_> = before.virtual_ids().collect();
+        let (added, removed) = match action {
+            SessionAction::Create { expected_count } => {
+                let mut virtuals = self.virtual_displays.lock().unwrap();
+                let (count, status) =
+                    virtuals.creation_capability(before.is_physical(current.display));
+                if count != Some(expected_count) || before_virtual.len() != expected_count {
+                    return Err(if status == "unsupported" {
+                        (409, "output_unavailable")
+                    } else {
+                        STALE
+                    });
+                }
+                let id = virtuals
+                    .create_session(current.width, current.height, current.fps, session.clone())
+                    .map_err(|_| (409, "creation_unconfirmed"))?;
+                if before.contains(id) {
+                    let _ = virtuals.remove(id);
+                    return Err((409, "creation_unconfirmed"));
+                }
+                (Some(id), None)
+            }
+            SessionAction::Disable(key) => {
+                let id = before
+                    .capture_target(&self.identity.id, displays::CaptureTarget::Output(key))
+                    .ok_or(STALE)?;
+                if self.sessions.display_in_use(id)
+                    || access
+                        .pending_display
+                        .as_ref()
+                        .is_some_and(|lease| lease.display == id)
+                {
+                    return Err(PROTECTED);
+                }
+                let mut virtuals = self.virtual_displays.lock().unwrap();
+                if !virtuals.session_ids(session).contains(&id) {
+                    return Err(PROTECTED);
+                }
+                virtuals.remove(id).map_err(|_| STALE)?;
+                (None, Some(id))
+            }
+            _ => unreachable!("validated virtual display action"),
+        };
+        let until = Instant::now() + Duration::from_millis(1500);
+        while !session.load(Ordering::Acquire) && Instant::now() < until {
+            if let Ok(after) = self.capture_inventory() {
+                let virtual_ids: Vec<_> = after.virtual_ids().collect();
+                if after.contains(current.display)
+                    && added.is_none_or(|id| virtual_ids.contains(&id))
+                    && removed.is_none_or(|id| !after.contains(id))
+                    && before_virtual
+                        .iter()
+                        .all(|&id| removed == Some(id) || virtual_ids.contains(&id))
+                {
+                    if session.load(Ordering::Acquire) {
+                        break;
+                    }
+                    return Ok(after);
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(id) = added {
+            let _ = self.virtual_displays.lock().unwrap().remove(id);
+        }
+        Err(if session.load(Ordering::Acquire) {
+            INACTIVE
+        } else if added.is_some() {
+            (409, "creation_unconfirmed")
+        } else {
+            STALE
+        })
     }
 
     fn file_pair(
@@ -3771,7 +3907,7 @@ mod tests {
             sessions: Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None),
             clipboard: None,
             microphone: None,
-            virtual_displays: Mutex::new(VirtualDisplays::new(Path::new(""), false)),
+            virtual_displays: Arc::new(Mutex::new(VirtualDisplays::new(Path::new(""), false))),
             files: Some({
                 let files =
                     FileTransfers::open(profile, DEFAULT_GAMESTREAM_PORT, profile.join("inbox"))
@@ -4122,8 +4258,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("profile");
         let mut host = fixture_host(prepare_profile(&profile).unwrap(), &profile);
-        host.virtual_displays =
-            Mutex::new(crate::virtual_displays::tests::fixture(root.path(), true));
+        host.virtual_displays = Arc::new(Mutex::new(crate::virtual_displays::tests::fixture(
+            root.path(),
+            true,
+        )));
         let list = || host.virtual_display_command("virtual-list", std::iter::empty());
         assert_eq!(list(), json!({"ok":true,"available":true,"displays":[]}));
         let created =

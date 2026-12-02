@@ -11,6 +11,7 @@ use crate::{
     media_udp::{Endpoint, MediaUdp},
     network, rtsp_record,
     rtsp_setup_target::SetupChannel,
+    virtual_displays::VirtualDisplays,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use piulink_macos_capture::{
@@ -53,6 +54,7 @@ pub(crate) struct Sessions {
     headless: bool,
     media: MediaUdp,
     registry: Mutex<Registry>,
+    virtual_displays: Option<Arc<Mutex<VirtualDisplays>>>,
 }
 
 #[derive(Default)]
@@ -324,6 +326,7 @@ impl Sessions {
             headless: false,
             media: MediaUdp::default(),
             registry: Mutex::default(),
+            virtual_displays: None,
         }
     }
 
@@ -338,6 +341,15 @@ impl Sessions {
         &self.capture
     }
 
+    pub(crate) fn with_virtual_displays(mut self, manager: Arc<Mutex<VirtualDisplays>>) -> Self {
+        self.virtual_displays = Some(manager);
+        self
+    }
+
+    fn display_available(&self, id: u32) -> bool {
+        display_available(id, self.headless, self.virtual_displays.as_deref())
+    }
+
     pub(crate) fn configured_display(&self) -> Option<u32> {
         self.display
     }
@@ -350,6 +362,14 @@ impl Sessions {
             active.switching.load(Ordering::Acquire)
                 || active.capture_state.lock().unwrap().output.display == id
         })
+    }
+
+    pub(crate) fn display_change_in_progress(&self) -> bool {
+        let registry = self.registry.lock().unwrap();
+        registry
+            .active
+            .as_ref()
+            .is_some_and(|active| active.switching.load(Ordering::Acquire))
     }
 
     pub(crate) fn codecs(&self) -> CodecSupport {
@@ -495,7 +515,7 @@ impl Sessions {
         active
             .preparation
             .filter(|prepared| prepared.request == request && prepared.channel == channel)?;
-        active.capture_update(change, |id| display_active(id, self.headless))
+        active.capture_update(change, |id| self.display_available(id))
     }
 
     pub(crate) fn switch_local_display(
@@ -510,7 +530,7 @@ impl Sessions {
             .as_ref()
             .filter(|active| active.id == id)?
             .capture_update(Some(CaptureChange::Display(target)), |id| {
-                display_active(id, self.headless)
+                self.display_available(id)
             })
     }
 
@@ -546,7 +566,7 @@ impl Sessions {
             .or(self.display)
             .unwrap_or_else(Input::main_display);
         ensure!(
-            display_active(display, self.headless),
+            self.display_available(display),
             "Selected display is unavailable"
         );
         let mode = Mode::parse(query.get("mode").context("missing video mode")?)?;
@@ -674,10 +694,15 @@ impl Sessions {
             capture: self.capture.clone(),
             headless: self.headless,
         };
+        let virtual_displays = self.virtual_displays.clone();
         let worker = thread::Builder::new()
             .name("piulink-session".into())
             .spawn(move || {
-                if let Err(error) = session.run() {
+                let _virtual_scope = VirtualDisplayScope {
+                    manager: virtual_displays.as_deref(),
+                    session: session.stop.clone(),
+                };
+                if let Err(error) = session.run(virtual_displays.as_deref()) {
                     eprintln!("Streaming ended: {error:#}");
                 }
             })?;
@@ -762,6 +787,29 @@ fn display_active(display: u32, headless: bool) -> bool {
         display == HEADLESS_DISPLAY
     } else {
         Input::display_active(display)
+    }
+}
+
+fn display_available(
+    display: u32,
+    headless: bool,
+    manager: Option<&Mutex<VirtualDisplays>>,
+) -> bool {
+    display_active(display, headless)
+        || (headless && manager.is_some_and(|manager| manager.lock().unwrap().contains(display)))
+}
+
+struct VirtualDisplayScope<'a> {
+    manager: Option<&'a Mutex<VirtualDisplays>>,
+    session: Arc<AtomicBool>,
+}
+
+impl Drop for VirtualDisplayScope<'_> {
+    fn drop(&mut self) {
+        self.session.store(true, Ordering::Release);
+        if let Some(manager) = self.manager {
+            manager.lock().unwrap().clear_session(&self.session);
+        }
     }
 }
 
@@ -884,9 +932,9 @@ struct Session {
 }
 
 impl Session {
-    fn run(self) -> Result<()> {
+    fn run(self, virtual_displays: Option<&Mutex<VirtualDisplays>>) -> Result<()> {
         let headless = self.headless;
-        self.run_with_display_probe(|id| display_active(id, headless))
+        self.run_with_display_probe(|id| display_available(id, headless, virtual_displays))
     }
 
     fn run_with_display_probe(mut self, display_active: impl Fn(u32) -> bool) -> Result<()> {
