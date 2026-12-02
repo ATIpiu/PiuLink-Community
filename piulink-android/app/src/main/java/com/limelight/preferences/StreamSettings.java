@@ -1,5 +1,6 @@
 package com.limelight.preferences;
 
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -40,6 +41,7 @@ import com.limelight.PcView;
 import com.limelight.R;
 import com.limelight.KeyInterceptorService;
 import com.limelight.binding.video.MediaCodecHelper;
+import com.limelight.computers.P2pKeepAliveService;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.UiHelper;
 
@@ -470,6 +472,16 @@ public class StreamSettings extends ThemedActivity {
                 return true;
             });
             PreferenceScreen screen = getPreferenceScreen();
+
+            findPreference("p2p_background_keepalive").setOnPreferenceClickListener(preference -> {
+                try {
+                    startActivity(P2pKeepAliveService.batterySettingsIntent(preference.getContext()));
+                } catch (ActivityNotFoundException unavailable) {
+                    Toast.makeText(preference.getContext(), R.string.p2p_keepalive_battery_settings_unavailable,
+                            Toast.LENGTH_LONG).show();
+                }
+                return true;
+            });
 
             Preference reminders = findPreference("manage_reminders");
             if (reminders != null) {

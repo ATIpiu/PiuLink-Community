@@ -115,6 +115,10 @@ public class AddComputerManually extends ThemedActivity {
     static URI parseRawUserInputToUri(String raw) {
         // Chinese keyboards may insert an ideographic stop or full-width port separator.
         String value = raw.trim().replace('。', '.').replace('．', '.').replace('｡', '.').replace('：', ':');
+        if (value.regionMatches(true, 0, "http://", 0, 7)) {
+            value = value.substring(7);
+            if (value.endsWith("/")) value = value.substring(0, value.length() - 1);
+        }
         if (value.isEmpty() || value.contains("/") || value.contains("?") || value.contains("#") || value.contains("@")) return null;
         // A bare IPv6 literal has no port. A custom port requires brackets.
         if (!value.startsWith("[") && value.indexOf(':') != value.lastIndexOf(':')) value = "[" + value + "]";
@@ -507,7 +511,7 @@ public class AddComputerManually extends ThemedActivity {
         if (autoAddHost != null && !autoAddHost.isEmpty()) {
             hostText.setText(autoAddHost);
         }
-        hostText.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        hostText.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         hostText.setOnEditorActionListener(new TextView.OnEditorActionListener() {
             @Override
             public boolean onEditorAction(TextView textView, int actionId, KeyEvent keyEvent) {
@@ -543,9 +547,7 @@ public class AddComputerManually extends ThemedActivity {
             public void onTextChanged(CharSequence s, int start, int before, int count) {
                 confirmedPin = null;
                 showAddressError(0);
-                connectionPassword.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
-                togglePassword.setText(R.string.access_show);
-                connectionPassword.setText("");
+                requestOwnerButton.setVisibility(View.GONE);
                 showPasswordHelp(0);
                 updateInviteAction(punch);
             }

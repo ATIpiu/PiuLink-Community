@@ -38,6 +38,13 @@ final class LogPages {
         }
     }
 
+    void restorePosition(int savedFileIndex, long savedPageIndex) {
+        if (savedFileIndex >= 0 && savedFileIndex < files.length) {
+            fileIndex = savedFileIndex;
+            pageIndex = Math.max(0, Math.min(savedPageIndex, lastPage()));
+        }
+    }
+
     String read() throws IOException {
         if (fileIndex < 0) return "";
         try (RandomAccessFile input = new RandomAccessFile(files[fileIndex], "r")) {

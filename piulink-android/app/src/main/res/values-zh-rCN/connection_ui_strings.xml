@@ -32,6 +32,7 @@
     <string name="share_source_read">无法读取 %1$s</string>
     <string name="share_canceled_msg">传输已取消</string>
     <string name="share_load_failure">无法读取电脑连接：%1$s</string>
+    <string name="share_send_to_piulink">发送到 PiuLink</string>
     <string name="empty_no_computer">还没找到电脑</string>
     <string name="empty_discover_or_invite">先在 Windows 电脑上打开 PiuLink。同一局域网选在线电脑，或输入电脑首页的本机 IP；异地连接请电脑主人分享邀请。</string>
     <string name="empty_add_invite_or_address">输入邀请链接或地址</string>

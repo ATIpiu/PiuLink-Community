@@ -2,6 +2,7 @@ package com.limelight.piulink;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.LocaleList;
 import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.LayoutInflater;
@@ -18,7 +19,9 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import okhttp3.Call;
@@ -52,10 +55,16 @@ public final class Announcements extends LinearLayout {
         refresh();
     }
 
+    private Locale currentLocale() {
+        LocaleList locales = getResources().getConfiguration().getLocales();
+        return locales.isEmpty() ? Locale.getDefault() : locales.get(0);
+    }
+
     public void refresh() {
         long now = SystemClock.elapsedRealtime();
         if (!isAttachedToWindow() || now - lastAttempt < 60_000) return;
         lastAttempt = now;
+        final Locale locale = currentLocale();
         HTTP.newCall(FEED).enqueue(new Callback() {
             @Override public void onFailure(Call call, IOException error) { }
 
@@ -63,7 +72,7 @@ public final class Announcements extends LinearLayout {
                 try (Response closed = response) {
                     ResponseBody body = closed.body();
                     if (!closed.isSuccessful() || body == null || body.source().request(BYTE_LIMIT + 1)) return;
-                    List<Item> items = readItems(new JSONObject(body.source().readUtf8()));
+                    List<Item> items = readItems(new JSONObject(body.source().readUtf8()), locale);
                     if (items != null) post(() -> { if (isAttachedToWindow()) showItems(items); });
                 } catch (IOException | JSONException ignored) {
                 }
@@ -71,19 +80,94 @@ public final class Announcements extends LinearLayout {
         });
     }
 
-    private static List<Item> readItems(JSONObject root) {
+    static List<Item> readItems(JSONObject root, Locale locale) {
         JSONArray entries = root.optJSONArray("items");
         if (!(root.opt("version") instanceof Number) || root.optInt("version") != 1 || entries == null) return null;
+        Locale effective = locale == null ? Locale.getDefault() : locale;
         List<Item> items = new ArrayList<>();
         for (int index = 0; index < Math.min(entries.length(), 3); index++) {
             JSONObject entry = entries.optJSONObject(index);
-            if (entry == null || !(entry.opt("title") instanceof String) || !(entry.opt("body") instanceof String)) continue;
-            String title = entry.optString("title");
-            String body = entry.optString("body");
-            if (!title.trim().isEmpty() && !body.trim().isEmpty() && title.length() <= 100 && body.length() <= 600)
-                items.add(new Item(title, body));
+            if (entry == null) continue;
+            Item item = resolveItem(entry, effective);
+            if (item != null) items.add(item);
         }
         return items;
+    }
+
+    private static Item resolveItem(JSONObject entry, Locale locale) {
+        JSONObject localizedMap = entry.optJSONObject("locales");
+        JSONObject localized = findLocalizedObject(localizedMap, locale);
+        if (localized == null && !supportsHanScript(locale) && localizedMap != null) {
+            localized = findByKeyIgnoreCase(localizedMap, "en");
+        }
+        if (localized != null && localized.opt("title") instanceof String && localized.opt("body") instanceof String) {
+            return validItem(localized.optString("title"), localized.optString("body"));
+        }
+
+        String itemLang = entry.optString("lang", "").trim();
+        if (!itemLang.isEmpty() && !matchesLocaleTag(itemLang, locale)) return null;
+
+        if (!(entry.opt("title") instanceof String) || !(entry.opt("body") instanceof String)) return null;
+        String title = entry.optString("title");
+        String body = entry.optString("body");
+        if (itemLang.isEmpty() && !supportsHanScript(locale) && (containsHan(title) || containsHan(body))) {
+            return null;
+        }
+        return validItem(title, body);
+    }
+
+    private static Item validItem(String title, String body) {
+        if (title.trim().isEmpty() || body.trim().isEmpty() || title.length() > 100 || body.length() > 600) return null;
+        return new Item(title, body);
+    }
+
+    private static JSONObject findLocalizedObject(JSONObject map, Locale locale) {
+        if (map == null || locale == null) return null;
+        String[] candidates = new String[]{
+                locale.toLanguageTag(),
+                locale.getCountry().isEmpty() ? "" : locale.getLanguage() + "-" + locale.getCountry(),
+                locale.getLanguage()
+        };
+        for (String candidate : candidates) {
+            JSONObject matched = findByKeyIgnoreCase(map, candidate);
+            if (matched != null) return matched;
+        }
+        return null;
+    }
+
+    private static JSONObject findByKeyIgnoreCase(JSONObject map, String candidate) {
+        if (map == null || candidate == null || candidate.isEmpty()) return null;
+        String normalized = candidate.replace('_', '-');
+        Iterator<String> keys = map.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (key.replace('_', '-').equalsIgnoreCase(normalized)) {
+                return map.optJSONObject(key);
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesLocaleTag(String tag, Locale locale) {
+        String normalized = tag.replace('_', '-');
+        return normalized.equalsIgnoreCase(locale.getLanguage())
+                || normalized.equalsIgnoreCase(locale.toLanguageTag())
+                || (!locale.getCountry().isEmpty()
+                    && normalized.equalsIgnoreCase(locale.getLanguage() + "-" + locale.getCountry()));
+    }
+
+    private static boolean supportsHanScript(Locale locale) {
+        String language = locale == null ? "" : locale.getLanguage();
+        return "zh".equalsIgnoreCase(language) || "ja".equalsIgnoreCase(language) || "ko".equalsIgnoreCase(language);
+    }
+
+    private static boolean containsHan(String text) {
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            if (Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN) return true;
+            i += Character.charCount(cp);
+        }
+        return false;
     }
 
     private void showItems(List<Item> items) {
@@ -118,7 +202,7 @@ public final class Announcements extends LinearLayout {
         setVisibility(View.VISIBLE);
     }
 
-    private static final class Item {
+    static final class Item {
         final String title;
         final String body;
         final String key;
