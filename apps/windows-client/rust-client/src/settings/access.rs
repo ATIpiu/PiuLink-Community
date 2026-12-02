@@ -1,6 +1,7 @@
 use super::system::{same_path, wide};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{File, OpenOptions},
     io::{Read, Write},
     os::windows::{
@@ -29,6 +30,8 @@ use zeroize::Zeroizing;
 
 const PIPE: &str = r"\\.\pipe\ATIPiuLabs.PiuLink.Host.LocalAccess.v1";
 const LIMIT: usize = 4096;
+const DEVICE_LIMIT: usize = 96 * 1024;
+const MAX_DEVICES: usize = 128;
 
 #[derive(Clone)]
 pub(super) struct Target(PathBuf);
@@ -50,6 +53,7 @@ impl Target {
         }
         let budget = match &command {
             Command::Status | Command::Language => Duration::from_secs(3),
+            Command::ChangeDevice { .. } => Duration::from_secs(105),
             _ => Duration::from_secs(12),
         };
         let deadline = Instant::now() + budget;
@@ -63,7 +67,7 @@ impl Target {
         let mut length = [0u8; 4];
         read(&mut pipe, &mut length, deadline, stop)?;
         let length = u32::from_le_bytes(length) as usize;
-        if !(1..=LIMIT).contains(&length) {
+        if !(1..=command.reply_limit()).contains(&length) {
             return Err("本机接收服务返回了无效的消息长度。".into());
         }
         let mut response = Zeroizing::new(vec![0; length]);
@@ -83,6 +87,60 @@ pub(super) enum Command {
     Approve(uuid::Uuid),
     Language,
     SetLanguage(String),
+    Devices,
+    ChangeDevice {
+        fingerprint: String,
+        action: DeviceAction,
+    },
+}
+
+impl Command {
+    fn reply_limit(&self) -> usize {
+        match self {
+            Self::Devices | Self::ChangeDevice { .. } => DEVICE_LIMIT,
+            _ => LIMIT,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DeviceAction {
+    Trust,
+    RevokeTrust,
+    Remove,
+}
+
+impl DeviceAction {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Trust => "trustDevice",
+            Self::RevokeTrust => "revokeDeviceTrust",
+            Self::Remove => "removeDevice",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum DeviceOutcome {
+    Changed,
+    Declined,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AuthorizedDevice {
+    pub fingerprint: String,
+    pub name: String,
+    pub trusted: bool,
+    pub last_connected: String,
+}
+
+fn fingerprint_valid(fingerprint: &str) -> bool {
+    fingerprint.len() == 64
+        && fingerprint
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'F'))
 }
 
 #[derive(Default)]
@@ -93,6 +151,8 @@ pub(super) struct State {
     pub approval: Option<Approval>,
     pub invitation_presentations: u64,
     pub languages: Option<Languages>,
+    pub devices: Option<Vec<AuthorizedDevice>>,
+    pub device_outcome: Option<DeviceOutcome>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +196,9 @@ struct WireState {
     #[serde(default, rename = "invitationPresentations")]
     invitation_presentations: u64,
     languages: Option<Languages>,
+    devices: Option<Vec<AuthorizedDevice>>,
+    #[serde(rename = "deviceOutcome")]
+    device_outcome: Option<DeviceOutcome>,
 }
 
 fn decode(response: &[u8]) -> Result<State, String> {
@@ -172,6 +235,27 @@ fn decode(response: &[u8]) -> Result<State, String> {
                 .iter()
                 .any(|item| item.code.eq_ignore_ascii_case(&list.selected))
     });
+    if let Some(devices) = &state.devices {
+        let mut fingerprints = HashSet::new();
+        if devices.len() > MAX_DEVICES
+            || devices.iter().any(|device| {
+                !fingerprint_valid(&device.fingerprint)
+                    || !fingerprints.insert(device.fingerprint.as_str())
+                    || device.name.trim().is_empty()
+                    || device.name.encode_utf16().count() > 80
+                    || time::OffsetDateTime::parse(
+                        &device.last_connected,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .is_err()
+            })
+        {
+            return Err("本机接收组件返回的授权设备清单无效。".into());
+        }
+    }
+    if state.device_outcome.is_some() && state.devices.is_none() {
+        return Err("本机接收组件没有返回授权设备清单。".into());
+    }
     Ok(State {
         ready: state.ready,
         enabled: state.enabled,
@@ -179,6 +263,8 @@ fn decode(response: &[u8]) -> Result<State, String> {
         approval,
         invitation_presentations: state.invitation_presentations,
         languages,
+        devices: state.devices,
+        device_outcome: state.device_outcome,
     })
 }
 
@@ -194,6 +280,8 @@ struct WireRequest<'a> {
     approval: Option<String>,
     #[serde(rename = "languageCode", skip_serializing_if = "Option::is_none")]
     language_code: Option<&'a str>,
+    #[serde(rename = "deviceFingerprint", skip_serializing_if = "Option::is_none")]
+    device_fingerprint: Option<&'a str>,
 }
 
 fn language_code(code: &str) -> bool {
@@ -211,10 +299,22 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         name: None,
         approval: None,
         language_code: None,
+        device_fingerprint: None,
     };
     request.command = match command {
         Command::Status => "status",
         Command::Language => "language",
+        Command::Devices => "devices",
+        Command::ChangeDevice {
+            fingerprint,
+            action,
+        } => {
+            if !fingerprint_valid(fingerprint) {
+                return Err("请选择有效的设备标识。".into());
+            }
+            request.device_fingerprint = Some(fingerprint);
+            action.command()
+        }
         Command::SetLanguage(code) if language_code(code) => {
             request.language_code = Some(code);
             "setLanguage"
@@ -432,6 +532,64 @@ mod tests {
         )
         .is_err());
         assert!(decode(br#"{"version":2,"state":{"ready":true,"enabled":false}}"#).is_err());
+    }
+
+    #[test]
+    fn authorized_device_commands_use_only_the_confirmable_fingerprint() {
+        let fingerprint = "AB".repeat(32);
+        for (action, command) in [
+            (DeviceAction::Trust, "trustDevice"),
+            (DeviceAction::RevokeTrust, "revokeDeviceTrust"),
+            (DeviceAction::Remove, "removeDevice"),
+        ] {
+            let request = Command::ChangeDevice {
+                fingerprint: fingerprint.clone(),
+                action,
+            };
+            let value: serde_json::Value =
+                serde_json::from_slice(&encode(&request).unwrap()).unwrap();
+            assert_eq!(value["command"], command);
+            assert_eq!(value["deviceFingerprint"], fingerprint);
+            assert_eq!(value.as_object().unwrap().len(), 3);
+            assert_eq!(request.reply_limit(), DEVICE_LIMIT);
+        }
+        assert!(encode(&Command::ChangeDevice {
+            fingerprint: "ab".repeat(32),
+            action: DeviceAction::Trust,
+        })
+        .is_err());
+        assert_eq!(Command::Status.reply_limit(), LIMIT);
+    }
+
+    #[test]
+    fn rejects_duplicate_or_incomplete_authorized_device_responses() {
+        let device = serde_json::json!({
+            "fingerprint": "F".repeat(64),
+            "name": "测试设备",
+            "trusted": false,
+            "lastConnected": "2026-12-03T11:15:00+08:00"
+        });
+        let response = |devices: serde_json::Value, outcome: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "state": {
+                    "ready": false,
+                    "enabled": false,
+                    "devices": devices,
+                    "deviceOutcome": outcome,
+                }
+            }))
+            .unwrap()
+        };
+
+        let bytes = response(serde_json::json!([device.clone()]), "declined");
+        let state = decode(&bytes).unwrap();
+        assert_eq!(state.device_outcome, Some(DeviceOutcome::Declined));
+        assert_eq!(state.devices.unwrap().len(), 1);
+        let bytes = response(serde_json::json!([device.clone(), device]), "changed");
+        assert!(decode(&bytes).is_err());
+        let bytes = response(serde_json::Value::Null, "changed");
+        assert!(decode(&bytes).is_err());
     }
 
     #[test]

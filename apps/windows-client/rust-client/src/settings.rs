@@ -1,5 +1,7 @@
 #[path = "settings/access.rs"]
 mod access;
+#[path = "settings/authorized_devices.rs"]
+mod authorized_devices;
 #[path = "settings/connection_history.rs"]
 mod connection_history;
 #[path = "settings/dialog_template.rs"]
@@ -84,6 +86,7 @@ const ACCESS_INFO: u16 = 547;
 const ACCESS_QR: u16 = 548;
 const ACCESS_BACK: u16 = 549;
 const ACCESS_QR_COPY: u16 = 550;
+const STATUS: u16 = 552;
 const ACCESS_TIMER: usize = 1;
 
 pub(crate) fn record_event(code: &str) {
@@ -251,6 +254,7 @@ enum Page {
     Diagnostics,
     Guide,
     Access,
+    AuthorizedDevices,
     InviteCode,
     Routes,
     Ssh,
@@ -313,6 +317,7 @@ enum Work {
     Logs(String),
     Uploaded(String),
     AccessUpdated(access::State, AccessReply),
+    AuthorizedDevices(Vec<access::AuthorizedDevice>, Option<access::DeviceOutcome>),
     Languages(Option<access::Languages>, bool),
     Routes(routes::Outcome),
     SshPublicKey(String),
@@ -352,6 +357,8 @@ struct Dialog {
     installation: Option<Installation>,
     local_access: Option<access::Target>,
     access_state: access::State,
+    authorized_devices: Vec<access::AuthorizedDevice>,
+    authorized_requested: bool,
     languages: Option<access::Languages>,
     invite_code: Option<qrcode::QrCode>,
     routes: Option<routes::Panel>,
@@ -400,6 +407,8 @@ impl Dialog {
             },
             local_access: access::Target::beside(executable),
             access_state: access::State::default(),
+            authorized_devices: Vec::new(),
+            authorized_requested: false,
             languages: None,
             invite_code: None,
             routes,
@@ -428,7 +437,7 @@ impl Dialog {
             "STATIC",
             "",
             0,
-            0,
+            STATUS,
             label(28, 522, 570, 46),
             None,
             Typography::Body,
@@ -621,6 +630,12 @@ impl Dialog {
         let frame = Bounds::new;
         let page = Some(Page::Access);
         self.button("刷新本机状态", ACCESS_REFRESH, frame(28, 70, 130, 33), page);
+        self.button(
+            "授权设备",
+            authorized_devices::OPEN,
+            frame(168, 70, 116, 33),
+            page,
+        );
         self.add(
             "STATIC",
             "正在读取本机接收状态…",
@@ -685,6 +700,7 @@ impl Dialog {
             qr,
             Typography::Body,
         );
+        self.initialize_authorized_devices();
         self.access_controls();
     }
 
@@ -692,6 +708,7 @@ impl Dialog {
         let button = |id| GetDlgItem(self.hwnd, i32::from(id));
         let state = &self.access_state;
         let idle = self.cancellation.is_none();
+        EnableWindow(button(authorized_devices::OPEN), i32::from(idle));
         let label = if state.link.is_some() {
             "复制邀请链接"
         } else if state.enabled {
@@ -901,6 +918,7 @@ impl Dialog {
                 Page::Diagnostics => "客户端诊断",
                 Page::Guide => "使用帮助",
                 Page::Access => "允许连接本机",
+                Page::AuthorizedDevices => "授权设备",
                 Page::InviteCode => "邀请二维码",
                 Page::Routes => "连接线路",
                 Page::Ssh => "SSH 与 SFTP",
@@ -997,6 +1015,9 @@ impl Dialog {
         if self.page == Page::Routes {
             self.route_buttons();
         }
+        if self.page == Page::AuthorizedDevices {
+            self.authorized_controls();
+        }
         if self.ssh.is_some() {
             self.ssh_buttons();
         }
@@ -1071,6 +1092,9 @@ impl Dialog {
             }
             Ok(Work::Uploaded(receipt)) => self.status(&format!("诊断已提交。报告编号 {receipt}")),
             Ok(Work::Routes(result)) => self.routes_complete(result),
+            Ok(Work::AuthorizedDevices(devices, outcome)) => {
+                self.authorized_complete(devices, outcome)
+            }
             Ok(Work::SshPublicKey(key)) => self.copy_ssh_key(&key),
             Ok(Work::Languages(list, saved)) => {
                 self.show_languages(list);
@@ -1114,6 +1138,9 @@ impl Dialog {
         if IsWindow(self.hwnd) != 0 && self.routes.as_ref().is_some_and(|panel| panel.closing) {
             DestroyWindow(self.hwnd);
         }
+        if self.authorized_requested && self.page == Page::Access && IsWindow(self.hwnd) != 0 {
+            self.open_authorized_devices();
+        }
     }
 
     unsafe fn show_result(&self, result: Result<(), String>, success: &str) {
@@ -1126,6 +1153,10 @@ impl Dialog {
     unsafe fn command(&mut self, id: u16) {
         if self.page == Page::Routes {
             self.route_command(id);
+            return;
+        }
+        if self.page == Page::AuthorizedDevices {
+            self.authorized_command(id);
             return;
         }
         if self.ssh.is_some() {
@@ -1141,6 +1172,7 @@ impl Dialog {
             }
             GUIDE_TAB => self.show(Page::Guide),
             ACCESS_REFRESH => self.refresh_access(false),
+            authorized_devices::OPEN => self.open_authorized_devices(),
             ACCESS_INVITE | ACCESS_QR_COPY => self.access_invite(),
             ACCESS_QR => self.show_invite_code(),
             ACCESS_BACK => self.close_invite_code(),
@@ -1209,6 +1241,11 @@ impl Dialog {
     }
 
     unsafe fn close(&mut self) {
+        if self.page == Page::AuthorizedDevices {
+            if let Some(cancel) = &self.cancellation {
+                cancel.store(true, Ordering::Release);
+            }
+        }
         if let (Some(panel), Some(cancel)) = (&mut self.routes, &self.cancellation) {
             cancel.store(true, Ordering::Relaxed);
             panel.closing = true;
@@ -1369,6 +1406,13 @@ unsafe extern "system" fn window_proc(
                 if wparam as u16 == routes::LIST && (wparam >> 16) as u32 == LBN_SELCHANGE =>
             {
                 dialog.route_selection_changed();
+                return 0;
+            }
+            WM_COMMAND
+                if wparam as u16 == authorized_devices::LIST
+                    && (wparam >> 16) as u32 == LBN_SELCHANGE =>
+            {
+                dialog.authorized_controls();
                 return 0;
             }
             WM_CLOSE => {
