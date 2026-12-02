@@ -268,7 +268,7 @@ fn sample_shared_frame(
     due: Instant,
     mut wait_until: impl FnMut(Instant) -> Result<Instant>,
     mut read: impl FnMut() -> Result<Option<()>>,
-) -> Result<()> {
+) -> Result<bool> {
     // Sample at the normal conversion lead time. If the output has not
     // published a fresh image or a slot was busy, check once more without
     // blocking on the keyed mutex. Keep time for conversion before encoding.
@@ -276,11 +276,14 @@ fn sample_shared_frame(
         let now = wait_until(due - Duration::from_millis(lead))?;
         // A late encoder still needs the latest desktop image. The read uses
         // a zero-timeout mutex, so only skip the retry when time runs out.
-        if read()?.is_some() || now >= due - Duration::from_micros(500) {
+        if read()?.is_some() {
+            return Ok(true);
+        }
+        if now >= due - Duration::from_micros(500) {
             break;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub fn stream(args: &[String]) -> Result<()> {
@@ -502,32 +505,39 @@ pub fn stream(args: &[String]) -> Result<()> {
         frame = frame.checked_add(1).context("frame sequence exhausted")?;
         // Acquire and convert while waiting for the next encode deadline. Sleeping
         // first adds the capture and GPU copy time to every frame interval.
-        due += period;
-        // A stationary desktop may stop delivering frames. Reuse the last
-        // converted surface at the negotiated deadline.
-        match &mut input {
-            Input::Local(capture) => {
-                if let Some(next) = capture.source.next_for_encode(due, &timer)? {
-                    let (texture, slice) = next.texture()?;
-                    converter.render(&texture, slice)?;
+        // As in Sunshine, send changed desktop images at the negotiated rate and
+        // repeat a stationary image after two ticks to keep the decoder active.
+        for _ in 0..2 {
+            due += period;
+            let fresh = match &mut input {
+                Input::Local(capture) => {
+                    if let Some(next) = capture.source.next_for_encode(due, &timer)? {
+                        let (texture, slice) = next.texture()?;
+                        converter.render(&texture, slice)?;
+                        true
+                    } else {
+                        false
+                    }
                 }
-            }
-            Input::Shared(reader) => {
-                sample_shared_frame(
+                Input::Shared(reader) => sample_shared_frame(
                     due,
                     |sample_at| {
                         timer.wait_until(sample_at)?;
                         Ok(Instant::now())
                     },
                     || reader.read(0, |slot| converter.render_shared(slot)),
-                )?;
+                )?,
+            };
+            let now = Instant::now();
+            let late = now >= due + period;
+            if late {
+                due = now;
+            }
+            timer.wait_until(due)?;
+            if fresh || late || pending_idr {
+                break;
             }
         }
-        let now = Instant::now();
-        if now >= due + period {
-            due = now;
-        }
-        timer.wait_until(due)?;
     }
 }
 
@@ -541,7 +551,7 @@ mod tests {
         let due = Instant::now() + Duration::from_millis(4);
         let mut waits = Vec::new();
         let mut reads = [None, Some(())].into_iter();
-        sample_shared_frame(
+        let fresh = sample_shared_frame(
             due,
             |at| {
                 waits.push(at);
@@ -550,6 +560,7 @@ mod tests {
             || Ok(reads.next().expect("unexpected attempt")),
         )
         .unwrap();
+        assert!(fresh);
         assert_eq!(
             waits,
             [due - Duration::from_millis(2), due - Duration::from_millis(1)]
@@ -592,11 +603,12 @@ mod tests {
     fn shared_sampling_reuses_the_previous_image_after_two_misses() {
         let due = Instant::now() + Duration::from_millis(4);
         let mut attempts = 0;
-        sample_shared_frame(due, Ok, || {
+        let fresh = sample_shared_frame(due, Ok, || {
             attempts += 1;
             Ok(None)
         })
         .unwrap();
+        assert!(!fresh);
         assert_eq!(attempts, 2);
     }
 
