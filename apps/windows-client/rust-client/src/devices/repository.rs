@@ -164,6 +164,36 @@ impl Profile {
             self.0.insert("macAddress".into(), Value::Null);
         }
     }
+
+    fn set_app_favorite(
+        &mut self,
+        host_id: &str,
+        app_id: u32,
+        favorite: bool,
+    ) -> Result<(), String> {
+        if app_id == 0 || host_id.trim().is_empty() || host_id.len() > 128 {
+            return Err("请选择有有效编号的远端应用。".into());
+        }
+        if self
+            .target_metadata()?
+            .expected_host
+            .is_some_and(|expected| host_id.parse::<Uuid>().ok() != Some(expected))
+        {
+            return Err(super::routes::WRONG_HOST.into());
+        }
+        let mut by_host = self.device()?.favorite_apps.unwrap_or_default();
+        let host_id = host_id.to_ascii_lowercase();
+        if favorite {
+            by_host.entry(host_id).or_default().insert(app_id);
+        } else if let Some(app_ids) = by_host.get_mut(&host_id) {
+            app_ids.remove(&app_id);
+            if app_ids.is_empty() {
+                by_host.remove(&host_id);
+            }
+        }
+        self.0.insert("favoriteApps".into(), json!(by_host));
+        Ok(())
+    }
 }
 
 pub(super) fn now() -> Result<String, String> {
@@ -244,6 +274,24 @@ impl Repository {
         change: impl FnOnce(&mut Vec<Profile>) -> Result<T, String>,
     ) -> Result<T, String> {
         self.mutate_with(cancelled, change)
+    }
+
+    pub(super) fn set_app_favorite(
+        &self,
+        profile_id: Uuid,
+        host_id: &str,
+        app_id: u32,
+        favorite: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<Device, String> {
+        self.mutate(cancelled, |profiles| {
+            let profile = profiles
+                .iter_mut()
+                .find(|record| record.id() == Some(profile_id))
+                .ok_or(MISSING)?;
+            profile.set_app_favorite(host_id, app_id, favorite)?;
+            profile.device()
+        })
     }
 
     pub(super) fn mutate_with<T, E: From<String>>(
@@ -430,6 +478,47 @@ mod tests {
         let reloaded = repository.load().unwrap();
         assert!(reloaded[0].device().unwrap().display_id.is_none());
         assert_eq!(reloaded[0].string("inviteLink"), Some("fixture-invite"));
+    }
+
+    #[test]
+    fn favorites_persist_by_profile_and_authenticated_host_without_overwriting_other_data() {
+        let directory = FixtureDirectory::new();
+        let repository = directory.repository();
+        let profile = Profile::new("Desk", "desk.local", None, None).unwrap();
+        let profile_id = profile.id().unwrap();
+        let other = Profile::new("Other", "other.local", None, None).unwrap();
+        let first_host = "a919bc28-81a2-4a98-924b-3ef422fb4fac";
+        let second_host = "94308de0-2e55-4bca-b9ea-040741cdcd4a";
+        fs::write(
+            &repository.0,
+            serde_json::to_vec(&[profile, other]).unwrap(),
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        for (host, app, favorite) in [
+            (first_host.to_ascii_uppercase(), 7, true),
+            (first_host.to_string(), 7, true),
+            (second_host.to_string(), 7, true),
+            (first_host.to_string(), 9, true),
+            (first_host.to_string(), 7, false),
+        ] {
+            repository
+                .set_app_favorite(profile_id, &host, app, favorite, &cancel)
+                .unwrap();
+        }
+        let profiles = repository.load().unwrap();
+        let saved = profiles[0].device().unwrap();
+        let favorites = saved.favorite_apps.unwrap();
+        assert_eq!(favorites[first_host], [9].into());
+        assert_eq!(favorites[second_host], [7].into());
+        assert!(profiles[1].device().unwrap().favorite_apps.is_none());
+        assert_eq!(saved.address, "desk.local");
+        let bytes = fs::read(&repository.0).unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(repository
+            .set_app_favorite(profile_id, first_host, 9, false, &cancelled)
+            .is_err());
+        assert_eq!(fs::read(&repository.0).unwrap(), bytes);
     }
 
     #[test]

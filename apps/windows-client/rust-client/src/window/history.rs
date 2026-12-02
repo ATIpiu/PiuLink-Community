@@ -1,5 +1,8 @@
 use super::*;
-use std::{cmp::Reverse, collections::HashSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashSet},
+};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 pub(super) const RECENT_DEVICE_COUNT: usize = 3;
@@ -9,6 +12,7 @@ pub(super) enum AppView {
     #[default]
     All,
     Recent,
+    Favorites,
 }
 
 pub(super) fn home_apps_y(has_recent_devices: bool) -> i32 {
@@ -82,20 +86,33 @@ fn application_rows(
     catalog: Option<&[Application]>,
     history: &[Application],
     view: AppView,
+    favorites: Option<&BTreeSet<u32>>,
+    search: &str,
 ) -> Vec<Application> {
+    let search = search.trim().to_lowercase();
+    let matches_query =
+        |app: &&Application| search.is_empty() || app.name.to_lowercase().contains(&search);
     let Some(catalog) = catalog else {
         return if view == AppView::Recent {
-            history.to_vec()
+            history.iter().filter(matches_query).cloned().collect()
         } else {
             Vec::new()
         };
     };
+    if view == AppView::Favorites {
+        return catalog
+            .iter()
+            .filter(|app| is_favorite(favorites, app))
+            .filter(matches_query)
+            .cloned()
+            .collect();
+    }
     let mut used = HashSet::new();
     let mut rows: Vec<_> = history
         .iter()
         .filter_map(|app| application_index(catalog, app))
         .filter(|index| used.insert(*index))
-        .map(|index| catalog[index].clone())
+        .map(|index| &catalog[index])
         .collect();
     if view == AppView::All {
         rows.extend(
@@ -103,10 +120,16 @@ fn application_rows(
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| !used.contains(index))
-                .map(|(_, app)| app.clone()),
+                .map(|(_, app)| app),
         );
     }
-    rows
+    rows.into_iter().filter(matches_query).cloned().collect()
+}
+
+fn is_favorite(favorites: Option<&BTreeSet<u32>>, app: &Application) -> bool {
+    favorites
+        .zip(app.id)
+        .is_some_and(|(favorite_ids, id)| favorite_ids.contains(&id))
 }
 
 impl Window {
@@ -175,13 +198,93 @@ impl Window {
         self.app_view = view;
         self.refresh_app_rows();
         self.layout();
+        if view == AppView::Favorites && self.apps.is_none() && self.selected().is_some() {
+            self.with_target(Action::Apps, "正在读取远程应用…");
+        }
+    }
+
+    unsafe fn current_favorites(&self) -> Option<&BTreeSet<u32>> {
+        self.selected()?
+            .favorite_apps
+            .as_ref()?
+            .get(self.app_catalog_host.as_ref()?)
+    }
+
+    pub(super) unsafe fn app_is_favorite(&self, app: &Application) -> bool {
+        is_favorite(self.current_favorites(), app)
+    }
+
+    pub(super) unsafe fn toggle_app_favorite(&mut self) {
+        let Some((profile, host_id, app)) = self.favorite_selection() else {
+            return;
+        };
+        let Some(app_id) = app.id else { return };
+        let favorite = !self.app_is_favorite(app);
+        self.start(
+            Action::SetAppFavorite {
+                profile,
+                host_id: host_id.to_owned(),
+                app_id,
+                favorite,
+            },
+            "正在保存应用收藏…",
+        );
+    }
+
+    unsafe fn favorite_selection(&self) -> Option<(Uuid, &str, &Application)> {
+        let profile = self.selected()?.id.as_deref()?.parse().ok()?;
+        let host_id = self.app_catalog_host.as_deref()?;
+        let index = selected(self.controls.apps, LB_GETCURSEL)?;
+        let app = self.app_rows.get(index)?;
+        app.id.map(|_| (profile, host_id, app))
+    }
+
+    pub(super) unsafe fn refresh_app_actions(&self) {
+        let current = self.favorite_selection();
+        let ready = !self.is_busy();
+        set_enabled(self.controls.start_app, ready && !self.app_rows.is_empty());
+        set_enabled(self.controls.app_favorite, ready && current.is_some());
+        let label = if current.is_some_and(|(_, _, app)| self.app_is_favorite(app)) {
+            "取消收藏"
+        } else {
+            "收藏应用"
+        };
+        if get_text(self.controls.app_favorite) != label {
+            set_text(self.controls.app_favorite, label);
+        }
+    }
+
+    pub(super) unsafe fn app_favorite_saved(&mut self, updated: Device) {
+        let Some(id) = updated.id.as_deref() else {
+            return;
+        };
+        let selected = self.selected().map(|device| device.target().to_owned());
+        let Some(saved) = self
+            .saved
+            .iter_mut()
+            .find(|device| device.id.as_deref() == Some(id))
+        else {
+            return;
+        };
+        saved.favorite_apps = updated.favorite_apps;
+        self.rebuild_device_list(selected.as_deref());
+        if selected.as_deref() == Some(id) {
+            self.refresh_app_rows();
+        }
+        self.layout();
     }
 
     pub(super) unsafe fn refresh_app_rows(&mut self) {
         let previous =
             selected(self.controls.apps, LB_GETCURSEL).and_then(|index| self.app_rows.get(index));
         let history = self.selected().map(saved_applications).unwrap_or_default();
-        let rows = application_rows(self.apps.as_deref(), &history, self.app_view);
+        let rows = application_rows(
+            self.apps.as_deref(),
+            &history,
+            self.app_view,
+            self.current_favorites(),
+            &get_text(self.controls.app_search),
+        );
         let selected = previous
             .and_then(|app| application_index(&rows, app))
             .unwrap_or(0);
@@ -193,12 +296,19 @@ impl Window {
         if !self.app_rows.is_empty() {
             SendMessageW(self.controls.apps, LB_SETCURSEL, selected, 0);
         }
+        self.refresh_app_actions();
     }
 
-    pub(super) fn empty_apps_hint(&self) -> &'static str {
+    pub(super) unsafe fn empty_apps_hint(&self) -> &'static str {
+        if (self.apps.is_some() || self.app_view == AppView::Recent)
+            && !get_text(self.controls.app_search).trim().is_empty()
+        {
+            return "没有符合搜索条件的应用";
+        }
         match (self.visible.is_empty(), self.app_view, self.apps.is_some()) {
             (true, _, _) => "添加设备后可读取主机发布的应用",
             (_, AppView::Recent, _) => "这台电脑暂无最近应用",
+            (_, AppView::Favorites, true) => "这台电脑暂无已收藏的远程应用",
             (_, AppView::All, true) => "这台电脑未发布远程应用",
             _ => "点击「读取应用」查看主机发布的应用",
         }
@@ -224,6 +334,32 @@ mod tests {
             id,
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn favorites_use_published_ids_and_search_composes_with_each_filter() {
+        let catalog = [
+            app(Some(3), "Same"),
+            app(Some(4), "Same"),
+            app(Some(5), "Éditeur 远程"),
+            app(None, "Same"),
+        ];
+        let history = [catalog[2].clone(), catalog[0].clone()];
+        let favorites = BTreeSet::from([4, 5, 77]);
+        let ids = |view, search| {
+            application_rows(Some(&catalog), &history, view, Some(&favorites), search)
+                .into_iter()
+                .map(|app| app.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(AppView::Favorites, ""), [Some(4), Some(5)]);
+        assert_eq!(ids(AppView::Favorites, "  sAmE "), [Some(4)]);
+        assert_eq!(ids(AppView::All, "SAME"), [Some(3), Some(4), None]);
+        assert_eq!(ids(AppView::Recent, "ÉDITEUR"), [Some(5)]);
+        assert_eq!(ids(AppView::Favorites, "远程"), [Some(5)]);
+        assert!(
+            application_rows(None, &history, AppView::Favorites, Some(&favorites), "").is_empty()
+        );
     }
 
     #[test]
@@ -287,32 +423,36 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            ids(application_rows(Some(&catalog), &history, AppView::Recent)),
+            ids(application_rows(
+                Some(&catalog),
+                &history,
+                AppView::Recent,
+                None,
+                ""
+            )),
             [4, 3, 5]
         );
         assert_eq!(
-            ids(application_rows(Some(&catalog), &history, AppView::All)),
+            ids(application_rows(
+                Some(&catalog),
+                &history,
+                AppView::All,
+                None,
+                ""
+            )),
             [4, 3, 5, 1, 2]
         );
-        assert!(application_rows(None, &history, AppView::All).is_empty());
+        assert!(application_rows(None, &history, AppView::All, None, "").is_empty());
         assert_eq!(
-            application_rows(None, &history, AppView::Recent).len(),
+            application_rows(None, &history, AppView::Recent, None, "").len(),
             history.len()
         );
     }
 
-    #[test]
-    fn activity_reorders_the_native_device_list_and_preserves_the_selected_draft() {
-        struct HiddenWindow(HWND);
-        impl Drop for HiddenWindow {
-            fn drop(&mut self) {
-                unsafe {
-                    DestroyWindow(self.0);
-                }
-            }
-        }
+    struct HiddenWindow(HWND);
 
-        unsafe {
+    impl HiddenWindow {
+        unsafe fn create() -> Self {
             let root = HiddenWindow(CreateWindowExW(
                 0,
                 wide("STATIC").as_ptr(),
@@ -328,6 +468,98 @@ mod tests {
                 null(),
             ));
             assert!(!root.0.is_null());
+            root
+        }
+    }
+
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    fn favorite_filter_and_search_respond_to_native_control_commands() {
+        unsafe {
+            let root = HiddenWindow::create();
+            let mut window = Window::new(
+                root.0,
+                std::env::current_exe().unwrap(),
+                Rc::new(RefCell::new(Brushes::new(style::Colors::load(false)))),
+                Appearance::load(),
+            );
+            let host_id = Uuid::from_u128(123).to_string();
+            let mut device = host("Desk", "2026-01-01T00:00:00Z", None);
+            device.id = Some(Uuid::from_u128(456).to_string());
+            device.favorite_apps = Some([(host_id.clone(), BTreeSet::from([2]))].into());
+            window.saved.push(device.clone());
+            window.rebuild_devices(device.id.as_deref());
+            let toolbar = [
+                window.controls.apps_all,
+                window.controls.apps_recent,
+                window.controls.apps_favorites,
+                window.controls.app_search_label,
+                window.controls.app_search,
+                window.controls.app_favorite,
+                window.controls.load_apps,
+                window.controls.start_app,
+            ];
+            let mut previous_right = i32::MIN;
+            for control in toolbar {
+                let mut rect = RECT::default();
+                assert_ne!(GetWindowRect(control, &mut rect), 0);
+                assert_ne!(GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+                assert!(
+                    rect.left >= previous_right,
+                    "library controls must not overlap"
+                );
+                previous_right = rect.right;
+            }
+            let items = vec![
+                app(Some(1), "Desktop"),
+                app(Some(2), "编辑器"),
+                app(Some(3), "Game"),
+            ];
+            window.complete(Ok(Reply::Apps {
+                host_id: host_id.clone(),
+                items: items.clone(),
+            }));
+            assert_eq!(window.app_rows.len(), 3);
+
+            set_text(window.controls.app_search, "编辑");
+            window.command(APPS_SEARCH, EN_CHANGE as u16);
+            assert_eq!(window.app_rows, [items[1].clone()]);
+            assert_eq!(get_text(window.controls.app_favorite), "取消收藏");
+            window.command(APPS_FAVORITES, BN_CLICKED as u16);
+            assert_eq!(window.app_rows, [items[1].clone()]);
+
+            device.favorite_apps.as_mut().unwrap().clear();
+            window.complete(Ok(Reply::AppFavoriteSaved {
+                device: device.clone(),
+                favorite: false,
+            }));
+            assert!(window.app_rows.is_empty());
+            assert_eq!(get_text(window.controls.app_favorite), "收藏应用");
+            assert_eq!(get_text(window.controls.status), "已取消收藏。");
+
+            device.favorite_apps = Some([(host_id, BTreeSet::from([2]))].into());
+            window.app_favorite_saved(device);
+            assert_eq!(window.app_rows, [items[1].clone()]);
+            window.complete(Ok(Reply::Apps {
+                host_id: Uuid::from_u128(789).to_string(),
+                items,
+            }));
+            assert!(
+                window.app_rows.is_empty(),
+                "identical app ID on another Host"
+            );
+        }
+    }
+
+    #[test]
+    fn activity_reorders_the_native_device_list_and_preserves_the_selected_draft() {
+        unsafe {
+            let root = HiddenWindow::create();
             let mut window = Window::new(
                 root.0,
                 std::env::current_exe().unwrap(),

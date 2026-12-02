@@ -329,13 +329,44 @@ fn verify_child() {
         panic!("paired read-only app inventory must never prompt");
     })
     .unwrap();
-    let Reply::Apps(apps) = reply else {
+    let Reply::Apps {
+        host_id,
+        items: apps,
+    } = reply
+    else {
         panic!("expected runtime application inventory");
     };
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].id, Some(22));
     assert_eq!(apps[0].name, "Backup");
+    assert_eq!(host_id, host.to_string());
     assert_eq!(fs::read(&data_file).unwrap(), snapshot);
+    for (favorite, app) in [(true, Some(22)), (false, None)] {
+        let reply = Backend::call(
+            Action::SetAppFavorite {
+                profile: profile.parse().unwrap(),
+                host_id: host_id.clone(),
+                app_id: 22,
+                favorite,
+            },
+            &cancel,
+            |_, _| panic!("editing local favorites must never prompt"),
+        )
+        .unwrap();
+        let Reply::AppFavoriteSaved {
+            device,
+            favorite: saved,
+        } = reply
+        else {
+            panic!("expected saved application favorite");
+        };
+        let store = device.favorite_apps.unwrap();
+        assert_eq!(
+            store.get(&host_id).and_then(|ids| ids.first().copied()),
+            app
+        );
+        assert_eq!(saved, favorite);
+    }
 
     set_fixed(&profile, true, &cancel).unwrap();
     let before_fixed = fs::read(&data_file).unwrap();
@@ -357,6 +388,6 @@ fn verify_child() {
     assert!(impostor.secure.accepts() > untrusted_before);
     assert!(wrong_host.secure.accepts() > other_before);
     println!(
-        "Socket route proof: live primary selected; stopped primary fails over to pinned backup; explicit route is exact; wrong certificate and UUID rejected in both modes; fixed mode preserved; runtime app inventory returned Backup (22)."
+        "Socket route proof: live primary selected; stopped primary fails over to pinned backup; explicit route is exact; wrong certificate and UUID rejected in both modes; fixed mode preserved; runtime app inventory returned Backup (22) and its favorite was saved and removed."
     );
 }

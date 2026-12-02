@@ -31,7 +31,7 @@ use windows_sys::Win32::{
         Threading::CreateMutexW,
     },
     UI::{
-        Controls::DRAWITEMSTRUCT,
+        Controls::{DRAWITEMSTRUCT, EM_SETLIMITTEXT},
         HiDpi::{
             GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -96,6 +96,9 @@ const APPS_ALL: u16 = 148;
 const APPS_RECENT: u16 = 149;
 const CONNECTION_HISTORY: u16 = 150;
 const CONNECTION_STATUS: u16 = 151;
+const APPS_FAVORITES: u16 = 152;
+const APPS_SEARCH: u16 = 153;
+const APP_FAVORITE: u16 = 154;
 const RESOLUTION_PRESETS: [(&str, &str); 4] = [
     ("720p", "1280x720"),
     ("1080p", "1920x1080"),
@@ -402,6 +405,7 @@ struct Window {
     visible: Vec<Device>,
     recent_targets: Vec<String>,
     apps: Option<Vec<Application>>,
+    app_catalog_host: Option<String>,
     app_rows: Vec<Application>,
     app_view: AppView,
     displays: Vec<Display>,
@@ -596,6 +600,7 @@ impl Window {
             visible: Vec::new(),
             recent_targets: Vec::new(),
             apps: None,
+            app_catalog_host: None,
             app_rows: Vec::new(),
             app_view: AppView::default(),
             displays: Vec::new(),
@@ -785,6 +790,7 @@ impl Window {
                 }
             }
             (DEVICES, LBN_DBLCLK) | (STREAM, BN_CLICKED) => self.enter_desktop(),
+            (APPLICATIONS, LBN_SELCHANGE) => self.refresh_app_actions(),
             (APPLICATIONS, LBN_DBLCLK) | (SELECTED_APP, BN_CLICKED) => self.start_stream(),
             (HOME, BN_CLICKED) => self.show_page(Page::Home, self.controls.home),
             (CONNECTION_HISTORY, BN_CLICKED) => self.queue_history(HistoryRequest::Global),
@@ -850,6 +856,12 @@ impl Window {
             }
             (APPS_ALL, BN_CLICKED) => self.set_app_view(AppView::All),
             (APPS_RECENT, BN_CLICKED) => self.set_app_view(AppView::Recent),
+            (APPS_FAVORITES, BN_CLICKED) => self.set_app_view(AppView::Favorites),
+            (APP_FAVORITE, BN_CLICKED) => self.toggle_app_favorite(),
+            (APPS_SEARCH, EN_CHANGE) => {
+                self.refresh_app_rows();
+                self.layout();
+            }
             (LOAD_APPS, BN_CLICKED) => self.with_target(Action::Apps, "正在读取远程应用…"),
             (LOAD_DISPLAYS, BN_CLICKED) => {
                 self.with_target(Action::Displays, "正在读取远端显示器…")
@@ -998,7 +1010,9 @@ impl Window {
     unsafe fn device_changed(&mut self) {
         let device = self.selected().cloned();
         self.apps = None;
+        self.app_catalog_host = None;
         self.app_rows.clear();
+        set_text(self.controls.app_search, "");
         self.displays.clear();
         self.display_choice = device.as_ref().and_then(|device| device.display_id.clone());
         self.refresh_app_rows();
@@ -1231,12 +1245,22 @@ impl Window {
                 self.with_target(Action::Apps, "配对成功，正在读取应用…");
                 return;
             }
-            Ok(Reply::Apps(apps)) => {
-                let count = apps.len();
-                self.apps = Some(apps);
+            Ok(Reply::Apps { host_id, items }) => {
+                let count = items.len();
+                self.app_catalog_host = Some(host_id);
+                self.apps = Some(items);
                 self.refresh_app_rows();
                 self.layout();
                 format!("主机发布了 {count} 个应用。")
+            }
+            Ok(Reply::AppFavoriteSaved { device, favorite }) => {
+                self.app_favorite_saved(device);
+                if favorite {
+                    "已收藏应用。"
+                } else {
+                    "已取消收藏。"
+                }
+                .into()
             }
             Ok(Reply::Displays(displays)) => {
                 self.update_displays(displays);
@@ -1362,6 +1386,10 @@ struct Controls {
     recent_devices: [HWND; RECENT_DEVICE_COUNT],
     apps_all: HWND,
     apps_recent: HWND,
+    apps_favorites: HWND,
+    app_search_label: HWND,
+    app_search: HWND,
+    app_favorite: HWND,
     load: HWND,
     discover: HWND,
     compatibility: HWND,
@@ -1470,7 +1498,15 @@ impl Controls {
             recent_devices_label: label(RECENT_DEVICES_LABEL, "最近设备"),
             recent_devices: std::array::from_fn(|i| button(RECENT_DEVICE_FIRST + i as u16, "")),
             apps_all: button(APPS_ALL, "全部"),
-            apps_recent: button(APPS_RECENT, "最近应用"),
+            apps_recent: button(APPS_RECENT, "最近"),
+            apps_favorites: button(APPS_FAVORITES, "收藏"),
+            app_search_label: text("搜索"),
+            app_search: {
+                let field = edit(APPS_SEARCH);
+                SendMessageW(field, EM_SETLIMITTEXT, 128, 0);
+                field
+            },
+            app_favorite: button(APP_FAVORITE, "收藏应用"),
             load: button(LOAD, "刷新"),
             discover: button(DISCOVER, "查找局域网设备"),
             compatibility: button(COMPATIBILITY, "整合端设置"),
@@ -1554,6 +1590,8 @@ impl Controls {
             self.device_ssh,
             self.apps_all,
             self.apps_recent,
+            self.apps_favorites,
+            self.app_search,
             self.start_app,
             self.discover,
             self.compatibility,
@@ -1629,6 +1667,8 @@ impl Controls {
                     self.selected_detail,
                     self.add_name,
                     self.add_address,
+                    self.app_search_label,
+                    self.app_search,
                     self.name_label,
                     self.address_label,
                     self.resolution,
@@ -1794,11 +1834,35 @@ impl Controls {
                 36,
             );
         }
-        show(self.apps_title, home, main + 19, apps_y + 12, 94, 31);
-        show(self.apps_all, home, main + 111, apps_y + 12, 54, 32);
-        show(self.apps_recent, home, main + 172, apps_y + 12, 82, 32);
-        show(self.load_apps, home, width - 213, apps_y + 12, 84, 32);
-        show(self.start_app, home, width - 119, apps_y + 12, 72, 32);
+        let toolbar_y = apps_y + 12;
+        let compact = body < 568;
+        let filter_x = main + if compact { 15 } else { 93 };
+        let search_x = filter_x + 142;
+        let search_width = (width - 313 - search_x).min(190);
+        let show_search = home && search_width >= 38;
+        show(
+            self.apps_title,
+            home && !compact,
+            main + 18,
+            toolbar_y,
+            72,
+            31,
+        );
+        show(self.apps_all, home, filter_x, toolbar_y, 40, 32);
+        show(self.apps_recent, home, filter_x + 46, toolbar_y, 40, 32);
+        show(self.apps_favorites, home, filter_x + 92, toolbar_y, 40, 32);
+        show(self.app_search_label, show_search, search_x, toolbar_y + 7, 35, 24);
+        show(
+            self.app_search,
+            show_search,
+            search_x + 36,
+            toolbar_y + 4,
+            search_width,
+            26,
+        );
+        show(self.app_favorite, home, width - 269, toolbar_y, 75, 32);
+        show(self.load_apps, home, width - 187, toolbar_y, 67, 32);
+        show(self.start_app, home, width - 113, toolbar_y, 67, 32);
         show(
             self.apps,
             home && SendMessageW(self.apps, LB_GETCOUNT, 0, 0) > 0,

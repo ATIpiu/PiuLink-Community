@@ -253,6 +253,14 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
                 profile.device().map(Reply::Configured)
             })
         }
+        Action::SetAppFavorite {
+            profile,
+            host_id,
+            app_id,
+            favorite,
+        } => Repository::local()?
+            .set_app_favorite(profile, &host_id, app_id, favorite, cancelled)
+            .map(|device| Reply::AppFavoriteSaved { device, favorite }),
         Action::Remove(id) => {
             let id = id
                 .parse::<Uuid>()

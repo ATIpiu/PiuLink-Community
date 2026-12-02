@@ -126,6 +126,7 @@ impl Window {
 
     pub(super) unsafe fn sync_worker_ui(&mut self) {
         self.controls.set_busy(self.is_busy());
+        self.refresh_app_actions();
         set_text(
             self.controls.save_settings,
             if self.stream.is_some() || self.reconfigure.is_some() {

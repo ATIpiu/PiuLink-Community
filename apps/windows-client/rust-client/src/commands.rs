@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
 };
 use zeroize::Zeroize;
 
@@ -21,6 +24,8 @@ pub struct Device {
     pub recent_applications: Option<Vec<String>>,
     #[serde(deserialize_with = "optional_metadata", default)]
     pub recent_apps: Option<Vec<Application>>,
+    #[serde(deserialize_with = "optional_metadata", default)]
+    pub favorite_apps: Option<BTreeMap<String, BTreeSet<u32>>>,
 }
 
 fn optional_metadata<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -98,6 +103,12 @@ pub enum Action {
     #[cfg(windows)]
     Edit(String, String, String),
     Configure(String, StreamSettings, Option<String>),
+    SetAppFavorite {
+        profile: uuid::Uuid,
+        host_id: String,
+        app_id: u32,
+        favorite: bool,
+    },
     Remove(String),
     Pair(String, String),
     Apps(String),
@@ -124,7 +135,14 @@ pub enum Reply {
     Configured(Device),
     Removed,
     Paired,
-    Apps(Vec<Application>),
+    Apps {
+        host_id: String,
+        items: Vec<Application>,
+    },
+    AppFavoriteSaved {
+        device: Device,
+        favorite: bool,
+    },
     Displays(Vec<Display>),
     StreamClosed,
     StreamRouteUnavailable(String),
@@ -189,6 +207,7 @@ impl Backend {
             Action::LoadDevices
             | Action::Discover
             | Action::Configure(..)
+            | Action::SetAppFavorite { .. }
             | Action::Remove(..)
             | Action::Wake(..) => return devices::handle(action, cancelled),
             Action::Edit(id, name, address) => return devices::edit(id, name, address, cancelled),
@@ -210,14 +229,24 @@ impl Backend {
             }
             Action::Apps(target) => {
                 let route = devices::routes::resolve_for_stream(target, cancelled)?;
-                let apps = match &route.paired_peer {
-                    Some(peer) => native_session::paired_apps(peer, cancelled),
-                    None => native_session::apps(&route.address, cancelled),
+                let read_catalog = |host: &native_session::PairedHost| {
+                    native_session::paired_apps(host, cancelled).map(|items| Reply::Apps {
+                        host_id: host.host_id().to_ascii_lowercase(),
+                        items,
+                    })
+                };
+                let catalog = match &route.paired_peer {
+                    Some(peer) => read_catalog(peer),
+                    None => native_session::PairedHost::discover_cancellable(
+                        &route.address,
+                        Some(cancelled),
+                    )
+                    .and_then(|peer| read_catalog(&peer)),
                 };
                 return if cancelled.load(Ordering::Acquire) {
                     Ok(Reply::Cancelled)
                 } else {
-                    apps.map(Reply::Apps)
+                    catalog
                 };
             }
             Action::Displays(target) | Action::Quit(target) => {

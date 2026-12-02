@@ -141,7 +141,8 @@ impl Window {
             let rail_button = matches!(id, HOME | SETTINGS | LOAD | DISCOVER | HOST);
             let primary = matches!(id, STREAM | SAVE | SAVE_SETTINGS | ADD);
             let active_filter = (id == APPS_ALL && self.app_view == AppView::All)
-                || (id == APPS_RECENT && self.app_view == AppView::Recent);
+                || (id == APPS_RECENT && self.app_view == AppView::Recent)
+                || (id == APPS_FAVORITES && self.app_view == AppView::Favorites);
             let preset = preset_index(id);
             let active_preset = preset.is_some_and(|(resolution, index)| {
                 if resolution {
@@ -163,6 +164,8 @@ impl Window {
                         | SELECTED_APP
                         | APPS_ALL
                         | APPS_RECENT
+                        | APPS_FAVORITES
+                        | APP_FAVORITE
                 )
             {
                 brushes.card
@@ -339,23 +342,39 @@ impl Window {
             if selected {
                 style::rounded(item.hDC, rect, px(8), colors.selected, None);
             }
+            let favorite = self.app_is_favorite(app);
             let label = RECT {
                 left: rect.left + px(12),
-                right: rect.right - px(8),
+                right: rect.right - px(if favorite { 36 } else { 8 }),
                 ..rect
+            };
+            let text_color = if selected {
+                colors.on_selected
+            } else {
+                colors.ink
             };
             style::label(
                 item.hDC,
                 label,
                 &app.name,
                 self.fonts.body,
-                if selected {
-                    colors.on_selected
-                } else {
-                    colors.ink
-                },
+                text_color,
                 DT_LEFT,
             );
+            if favorite {
+                style::label(
+                    item.hDC,
+                    RECT {
+                        left: rect.right - px(33),
+                        right: rect.right - px(7),
+                        ..rect
+                    },
+                    "★",
+                    self.fonts.body,
+                    text_color,
+                    DT_CENTER,
+                );
+            }
         }
         if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
             let mut focus = rect;
