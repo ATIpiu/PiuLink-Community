@@ -1,6 +1,7 @@
 use crate::{
     audio::Audio,
     control::{wildcard, Control, NegotiatedControl},
+    input::TextTransfer,
     negotiate, BitrateSample, Channel, Decoder, Decoder444, Input, Nv12Frame, P010Decoder,
     P010Frame, Packed444Format, Packed444Frame, ReceiveEvent, SetupRequest, VideoProfile,
     VideoReceiver,
@@ -138,6 +139,7 @@ pub fn play(
     let mut clock = Timeline::default();
     let mut video_data = [0; 4096];
     let mut audio_data = [0; 4096];
+    let mut text = None::<TextTransfer>;
     while !stopped.load(Ordering::Acquire) {
         if !control.service(|kind, payload| {
             if hdr && kind == HDR_STATUS {
@@ -168,8 +170,18 @@ pub fn play(
             hooks.bitrate_sample(sample);
         }
         for _ in 0..64 {
+            if let Some(transfer) = text.as_mut() {
+                if !transfer.pump(&mut control, now)? {
+                    break;
+                }
+                text = None;
+            }
             let Some(input) = hooks.input() else { break };
-            input.send(&mut control, modern, request.version[0])?;
+            match input {
+                Input::Text(data) if !data.is_empty() => text = Some(TextTransfer::new(data)),
+                Input::Text(_) => {}
+                input => input.send(&mut control, modern, request.version[0])?,
+            }
         }
         if last_ping.elapsed() >= MEDIA_PING {
             video.ping()?;

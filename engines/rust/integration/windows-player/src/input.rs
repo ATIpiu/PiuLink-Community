@@ -1,10 +1,19 @@
 use crate::{control::Control, gamepad, keyboard, pointer};
-use std::io;
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
 
-const KEYBOARD: u8 = 2;
+pub(crate) const KEYBOARD: u8 = 2;
 const MOUSE: u8 = 3;
+pub(crate) const UTF8_TEXT: u8 = 6;
+const MAX_TEXT_IN_FLIGHT: usize = 128;
+const TEXT_BATCH: usize = 64;
+const TEXT_KEY_SETTLE: Duration = Duration::from_millis(50);
 
 pub enum Input {
+    Text(Zeroizing<String>),
     Key {
         code: u8,
         released: bool,
@@ -52,6 +61,10 @@ impl Input {
     ) -> io::Result<()> {
         let modern = generation >= 5;
         match self {
+            Self::Text(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Text requires ordered input delivery",
+            )),
             Self::Extension { operation, value } => {
                 let mut data = [0; 8];
                 data[..4].copy_from_slice(&operation.to_le_bytes());
@@ -154,5 +167,45 @@ impl Input {
                 }
             }
         }
+    }
+}
+
+pub(crate) struct TextTransfer {
+    text: Zeroizing<String>,
+    sent: usize,
+    key_settled_at: Option<Instant>,
+}
+
+impl TextTransfer {
+    pub(crate) fn new(text: Zeroizing<String>) -> Self {
+        Self {
+            text,
+            sent: 0,
+            key_settled_at: None,
+        }
+    }
+
+    pub(crate) fn pump(&mut self, control: &mut Control, now: Instant) -> io::Result<bool> {
+        if control.keys_in_flight() != 0 {
+            return Ok(false);
+        }
+        // GameStream handles keyboard and Unicode in separate paths. Let the
+        // acknowledged modifier releases reach the host OS before typing.
+        if now < *self.key_settled_at.get_or_insert(now + TEXT_KEY_SETTLE) {
+            return Ok(false);
+        }
+
+        let budget = MAX_TEXT_IN_FLIGHT
+            .saturating_sub(control.text_in_flight())
+            .min(TEXT_BATCH);
+        for scalar in self.text[self.sent..].chars().take(budget) {
+            let mut record = Zeroizing::new([0u8; 12]);
+            let size = scalar.encode_utf8(&mut record[8..]).len();
+            record[..4].copy_from_slice(&(4 + size as u32).to_be_bytes());
+            record[4..8].copy_from_slice(&0x17u32.to_le_bytes());
+            control.send_input(&record[..8 + size], UTF8_TEXT)?;
+            self.sent += size;
+        }
+        Ok(self.sent == self.text.len() && control.text_in_flight() == 0)
     }
 }

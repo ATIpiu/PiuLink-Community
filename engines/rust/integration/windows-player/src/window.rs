@@ -3,7 +3,7 @@ use crate::{
     frame_pacing::FramePacer,
     ipc::{Bridge, MicrophoneState, MicrophoneStatus},
     mappings::{self, KeyMap},
-    mouse::RelativeMouse,
+    mouse::{AbsoluteClip, RelativeMouse},
     pads::Pads,
     stream_bar,
     system_keys::{Policy as SystemKeyPolicy, SystemKeys, SYSTEM_KEY},
@@ -48,6 +48,8 @@ use windows_sys::Win32::{
     },
 };
 use zeroize::{Zeroize, Zeroizing};
+
+mod local_clipboard;
 
 const NEW_FRAME: u32 = WM_APP + 1;
 const SESSION_ENDED: u32 = WM_APP + 2;
@@ -272,6 +274,11 @@ struct State {
     buttons: RefCell<BTreeSet<u8>>,
     mouse: Cell<Option<(i32, i32)>>,
     relative_mouse: RelativeMouse,
+    absolute_clip: AbsoluteClip,
+    pointer_region_override: Cell<Option<bool>>,
+    pointer_lock_suspended: Cell<bool>,
+    fullscreen_pointer_lock: bool,
+    pointer_video_size: Cell<Option<(u32, u32)>>,
     absolute: Cell<bool>,
     windowed: Cell<Option<WINDOWPLACEMENT>>,
     controls: Arc<Controls>,
@@ -610,6 +617,11 @@ fn new_state(
         buttons: RefCell::new(BTreeSet::new()),
         mouse: Cell::new(None),
         relative_mouse: RelativeMouse::default(),
+        absolute_clip: AbsoluteClip::default(),
+        pointer_region_override: Cell::new(None),
+        pointer_lock_suspended: Cell::new(false),
+        fullscreen_pointer_lock: config.display_mode == "fullscreen",
+        pointer_video_size: Cell::new(None),
         absolute: Cell::new(config.desktop_mouse_mode),
         windowed: Cell::new(None),
         controls,
@@ -879,6 +891,7 @@ unsafe extern "system" fn wndproc(
             {
                 state.relative_mouse.update_clip(window, video);
             }
+            state.update_pointer_lock(window);
         }
         WM_PAINT => state.paint(window),
         WM_ERASEBKGND => return 1,
@@ -900,6 +913,16 @@ unsafe extern "system" fn wndproc(
                     pad.set_enabled(true);
                 }
                 state.update_system_keys(window);
+            }
+            if state.absolute.get() && state.pointer_lock_requested() {
+                let size = state
+                    .picture
+                    .lock()
+                    .ok()
+                    .and_then(|frame| frame.as_ref().map(|frame| (frame.width, frame.height)));
+                if state.pointer_video_size.replace(size) != size {
+                    state.update_pointer_lock(window);
+                }
             }
             InvalidateRect(window, null(), 0);
         }
@@ -978,6 +1001,7 @@ unsafe extern "system" fn wndproc(
         WM_SETFOCUS => {
             state.controls.focused.store(true, Ordering::Relaxed);
             state.update_system_keys(window);
+            state.update_pointer_lock(window);
         }
         WM_KILLFOCUS => {
             state.controls.focused.store(false, Ordering::Relaxed);
@@ -1268,6 +1292,7 @@ impl State {
     }
 
     unsafe fn open_menu(&self, window: HWND) {
+        self.pointer_lock_suspended.set(true);
         self.release();
         self.suspend_system_keys();
         let controls = &self.controls;
@@ -1308,6 +1333,7 @@ impl State {
                 chrome.menu_anchor(area, self.windowed.get().is_some())
             });
         let action = stream_bar::native_menu(window, &state, anchor, microphone);
+        self.pointer_lock_suspended.set(false);
         self.update_system_keys(window);
         match action.kind {
             1 => self.toggle_fullscreen(window),
@@ -1349,6 +1375,7 @@ impl State {
             }
             _ => {}
         }
+        self.update_pointer_lock(window);
         InvalidateRect(window, null(), 0);
     }
 
@@ -1388,7 +1415,7 @@ impl State {
         if !self.playing.get() || modifiers & 7 != 7 || self.keys.borrow().contains(&code) {
             return false;
         }
-        if !matches!(code, b'M' | b'X' | b'S' | b'C' | b'D' | b'Q') {
+        if !matches!(code, b'M' | b'X' | b'S' | b'C' | b'D' | b'Q' | b'L' | b'V') {
             return false;
         }
         self.shortcut_keys.borrow_mut().insert(code);
@@ -1400,6 +1427,17 @@ impl State {
                     self.controls.stats.fetch_xor(true, Ordering::Relaxed);
                 }
                 b'C' if self.absolute.get() => self.toggle_cursor(),
+                b'L' => {
+                    self.pointer_region_override
+                        .set(Some(!self.pointer_lock_requested()));
+                    self.update_pointer_lock(window);
+                }
+                b'V' => {
+                    self.release_keys();
+                    if let Some(text) = local_clipboard::read(window) {
+                        self.enqueue(Input::Text(text));
+                    }
+                }
                 b'D' => {
                     ShowWindow(window, SW_MINIMIZE);
                 }
@@ -1418,6 +1456,7 @@ impl State {
         let absolute = !self.absolute.get();
         self.absolute.set(absolute);
         if absolute {
+            self.update_pointer_lock(window);
             return;
         }
         if self.controls.cursor_hidden.swap(false, Ordering::Relaxed) {
@@ -1475,14 +1514,42 @@ impl State {
         }
     }
 
-    fn release(&self) {
-        unsafe {
-            self.relative_mouse.release();
-        }
+    fn pointer_lock_requested(&self) -> bool {
+        self.pointer_region_override
+            .get()
+            .unwrap_or(self.fullscreen_pointer_lock && self.windowed.get().is_some())
+    }
+
+    unsafe fn update_pointer_lock(&self, window: HWND) {
+        let video = if self.absolute.get()
+            && self.playing.get()
+            && !self.stop.load(Ordering::Relaxed)
+            && self.pointer_lock_requested()
+            && !self.pointer_lock_suspended.get()
+            && self.controls.focused.load(Ordering::Relaxed)
+            && IsIconic(window) == 0
+        {
+            self.video_bounds(window)
+        } else {
+            None
+        };
+        self.absolute_clip.update(window, video);
+    }
+
+    fn release_keys(&self) {
         for code in std::mem::take(&mut *self.keys.borrow_mut()) {
             self.map_key(code, true, 0, 0);
         }
         self.mapping.borrow_mut().clear();
+    }
+
+    fn release(&self) {
+        unsafe {
+            self.relative_mouse.release();
+            self.absolute_clip.release();
+        }
+        self.release_keys();
+        self.pointer_video_size.set(None);
         for button in std::mem::take(&mut *self.buttons.borrow_mut()) {
             self.enqueue(Input::Button {
                 button,
@@ -1579,6 +1646,7 @@ impl State {
             );
         }
         self.update_system_keys(window);
+        self.update_pointer_lock(window);
     }
 
     unsafe fn draw_surface(

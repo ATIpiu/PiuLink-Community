@@ -233,6 +233,100 @@ fn modern_loopback_authenticates_control_rejects_plaintext_and_ignores_replay() 
     worker.join().unwrap();
 }
 
+#[test]
+fn text_waits_for_modifier_release_and_delivers_utf8_on_reliable_encrypted_control() {
+    use crate::input::{TextTransfer, UTF8_TEXT};
+
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let text = "A¢鹊😀\n".to_owned() + &"x".repeat(155);
+    let expected = text.clone();
+    let worker = thread::spawn(move || {
+        let (mut host, peer) = fixture(socket, CHANNEL_LIMIT);
+        assert_eq!(read_encrypted(&mut host, peer).1, REQUEST_IDR);
+        assert_eq!(read_encrypted(&mut host, peer).1, START_B);
+        assert_eq!(
+            read_encrypted(&mut host, peer),
+            (
+                2,
+                INPUT_DATA,
+                vec![0, 0, 0, 10, 4, 0, 0, 0, 0, 0x11, 0x80, 0, 0, 0],
+            )
+        );
+        for character in expected.chars() {
+            loop {
+                let (channel, kind, record) = read_encrypted(&mut host, peer);
+                if kind != INPUT_DATA {
+                    assert_eq!(kind, 0x0200);
+                    continue;
+                }
+                assert_eq!(channel, UTF8_TEXT);
+                assert_eq!(record[..4], (4 + character.len_utf8() as u32).to_be_bytes());
+                assert_eq!(record[4..8], [0x17, 0, 0, 0]);
+                assert_eq!(
+                    std::str::from_utf8(&record[8..])
+                        .unwrap()
+                        .chars()
+                        .collect::<Vec<_>>(),
+                    [character]
+                );
+                break;
+            }
+        }
+        assert!(matches!(event(&mut host), EventNoRef::Disconnect { peer: id, .. } if id == peer));
+    });
+    let mut control = Control::connect(
+        address,
+        CONNECT_DATA,
+        &KEY,
+        KEY_ID,
+        NegotiatedControl::select([7, 1, 450, -1], 7).unwrap(),
+        &AtomicBool::default(),
+    )
+    .unwrap();
+    Input::Key {
+        code: 0x11,
+        released: true,
+        modifiers: 0,
+        flags: 0,
+    }
+    .send(&mut control, true, 7)
+    .unwrap();
+    let mut transfer = TextTransfer::new(Zeroizing::new(text));
+
+    assert_eq!(control.keys_in_flight(), 1);
+    assert!(!transfer.pump(&mut control, Instant::now()).unwrap());
+    assert_eq!(control.text_in_flight(), 0);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while control.keys_in_flight() > 0 {
+        assert!(control.service(|_, _| {}).unwrap());
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let start = Instant::now();
+    assert!(!transfer.pump(&mut control, start).unwrap());
+    assert_eq!(control.text_in_flight(), 0);
+    let ready = start + Duration::from_millis(50);
+    for budget in [64, 128, 128] {
+        assert!(!transfer.pump(&mut control, ready).unwrap());
+        assert_eq!(control.text_in_flight(), budget);
+    }
+    loop {
+        assert!(control.service(|_, _| {}).unwrap());
+        if transfer
+            .pump(&mut control, Instant::now().max(ready))
+            .unwrap()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    drop(control);
+    worker.join().unwrap();
+}
+
 fn fixture(socket: UdpSocket, channels: usize) -> (Host<UdpSocket>, PeerID) {
     let mut host = Host::new(
         socket,

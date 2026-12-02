@@ -1,9 +1,15 @@
-use crate::media_crypto;
+use crate::{
+    input::{KEYBOARD, UTF8_TEXT},
+    media_crypto,
+};
 use rusty_enet::{Event, EventNoRef, Host, HostSettings, Packet, PeerID};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -72,6 +78,25 @@ pub(crate) struct Control {
     protocol: Protocol,
     last_ping: Instant,
     enable_legacy_haptics: bool,
+    keys_in_flight: Arc<AtomicUsize>,
+    text_in_flight: Arc<AtomicUsize>,
+}
+
+struct TrackedRecord {
+    bytes: Vec<u8>,
+    counter: Arc<AtomicUsize>,
+}
+
+impl AsRef<[u8]> for TrackedRecord {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for TrackedRecord {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Control {
@@ -125,6 +150,8 @@ impl Control {
                         protocol,
                         last_ping: Instant::now(),
                         enable_legacy_haptics,
+                        keys_in_flight: Arc::default(),
+                        text_in_flight: Arc::default(),
                     };
                     control.start()?;
                     control.host.flush();
@@ -196,13 +223,48 @@ impl Control {
         }
     }
 
+    pub(crate) fn keys_in_flight(&self) -> usize {
+        self.keys_in_flight.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn text_in_flight(&self) -> usize {
+        self.text_in_flight.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn send_input(&mut self, body: &[u8], channel: u8) -> io::Result<()> {
         if let Protocol::V1(legacy) = &mut self.protocol {
             let record = legacy.input(&self.key, body)?;
-            self.queue_legacy(record, true)
+            self.queue_reliable(record, 0, channel)
         } else {
             self.send_encrypted(INPUT_DATA, body, channel)
         }
+    }
+
+    fn queue_reliable(
+        &mut self,
+        bytes: Vec<u8>,
+        wire_channel: u8,
+        input_channel: u8,
+    ) -> io::Result<()> {
+        let counter = match input_channel {
+            KEYBOARD => Some(&self.keys_in_flight),
+            UTF8_TEXT => Some(&self.text_in_flight),
+            _ => None,
+        };
+        let packet = if let Some(counter) = counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+            // ENet keeps the packet until the reliable command is acknowledged or the peer closes.
+            Packet::reliable(Box::new(TrackedRecord {
+                bytes,
+                counter: Arc::clone(counter),
+            }))
+        } else {
+            Packet::reliable(bytes)
+        };
+        self.host
+            .peer_mut(self.peer)
+            .send(wire_channel, &packet)
+            .map_err(io::Error::other)
     }
 
     pub(crate) fn send_extension(&mut self, body: &[u8]) -> io::Result<()> {
@@ -251,10 +313,12 @@ impl Control {
         {
             return Err(io::Error::other("Could not encrypt control packet"));
         }
-        self.host
-            .peer_mut(self.peer)
-            .send(channel, &Packet::reliable(record))
-            .map_err(io::Error::other)
+        let wire_channel = if channel == UTF8_TEXT && !*sunshine {
+            0
+        } else {
+            channel
+        };
+        self.queue_reliable(record, wire_channel, channel)
     }
 
     pub(crate) fn service(&mut self, mut incoming: impl FnMut(u16, &[u8])) -> io::Result<bool> {

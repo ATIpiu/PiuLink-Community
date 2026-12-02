@@ -13,10 +13,47 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             ClipCursor, GetClipCursor, GetForegroundWindow, GetSystemMetrics, LoadCursorW,
             SetCursor, IDC_ARROW, RIM_INPUT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-            SM_CYVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         },
     },
 };
+
+#[derive(Default)]
+pub(crate) struct AbsoluteClip(Cell<Option<RECT>>);
+
+impl AbsoluteClip {
+    pub(crate) unsafe fn update(&self, window: HWND, video: Option<RECT>) {
+        let region = video.and_then(|video| cursor_region(window, video));
+        let Some(region) = region else {
+            self.release();
+            return;
+        };
+        if let Some(previous) = self.0.get() {
+            if !holds_clip(&previous) {
+                self.0.set(None);
+                return;
+            }
+            if same_rect(&previous, &region) {
+                return;
+            }
+        }
+        if ClipCursor(&region) != 0 {
+            self.0.set(Some(region));
+        }
+    }
+
+    pub(crate) unsafe fn release(&self) {
+        if self.0.take().is_some_and(|region| holds_clip(&region)) {
+            ClipCursor(std::ptr::null());
+        }
+    }
+}
+
+impl Drop for AbsoluteClip {
+    fn drop(&mut self) {
+        unsafe { self.release() };
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct RelativeMouse {
@@ -207,15 +244,39 @@ unsafe fn register(window: HWND, flags: u32) -> bool {
     RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0
 }
 
+unsafe fn cursor_region(window: HWND, video: RECT) -> Option<RECT> {
+    let (start, end) = to_screen(window, video)?;
+    let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    video_region(
+        start,
+        end,
+        RECT {
+            left,
+            top,
+            right: left.saturating_add(GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+            bottom: top.saturating_add(GetSystemMetrics(SM_CYVIRTUALSCREEN)),
+        },
+    )
+}
+
 unsafe fn cursor_anchor(window: HWND, video: RECT) -> Option<RECT> {
-    if window.is_null() || GetForegroundWindow() != window {
-        return None;
-    }
+    let (start, end) = to_screen(window, video)?;
     let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+        return None;
+    }
+    video_anchor(start, end, info.rcMonitor)
+}
+
+unsafe fn to_screen(window: HWND, video: RECT) -> Option<(POINT, POINT)> {
+    if window.is_null() || GetForegroundWindow() != window {
+        return None;
+    }
     let mut top_left = POINT {
         x: video.left,
         y: video.top,
@@ -224,24 +285,33 @@ unsafe fn cursor_anchor(window: HWND, video: RECT) -> Option<RECT> {
         x: video.right,
         y: video.bottom,
     };
-    if monitor.is_null()
-        || GetMonitorInfoW(monitor, &mut info) == 0
-        || ClientToScreen(window, &mut top_left) == 0
-        || ClientToScreen(window, &mut bottom_right) == 0
+    if ClientToScreen(window, &mut top_left) == 0 || ClientToScreen(window, &mut bottom_right) == 0
     {
         return None;
     }
-    video_anchor(top_left, bottom_right, info.rcMonitor)
+    Some((top_left, bottom_right))
+}
+
+fn video_region(start: POINT, end: POINT, screen: RECT) -> Option<RECT> {
+    let left = start.x.max(screen.left);
+    let top = start.y.max(screen.top);
+    let right = end.x.min(screen.right);
+    let bottom = end.y.min(screen.bottom);
+    (right > left && bottom > top).then_some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
 }
 
 fn video_anchor(start: POINT, end: POINT, monitor: RECT) -> Option<RECT> {
-    let left = start.x.max(monitor.left);
-    let top = start.y.max(monitor.top);
-    let right = end.x.min(monitor.right);
-    let bottom = end.y.min(monitor.bottom);
-    if right <= left || bottom <= top {
-        return None;
-    }
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = video_region(start, end, monitor)?;
     // Pin the legacy cursor inside the video so clicks and wheels still hit the stream.
     let x = left + (right - left) / 2;
     let y = top + (bottom - top) / 2;
@@ -315,6 +385,29 @@ mod tests {
             motion.event(device_b, sample(absolute, 12_000, 12_000), extent),
             None
         );
+    }
+
+    #[test]
+    fn absolute_clip_preserves_the_visible_video_rectangle_across_monitors() {
+        let desktop = RECT {
+            left: -1920,
+            top: -120,
+            right: 2560,
+            bottom: 1440,
+        };
+        let start = POINT { x: -2000, y: 225 };
+        let end = POINT { x: 500, y: 850 };
+        let region = video_region(start, end, desktop).unwrap();
+        assert!(same_rect(
+            &region,
+            &RECT {
+                left: -1920,
+                top: 225,
+                right: 500,
+                bottom: 850
+            }
+        ));
+        assert!(video_region(start, POINT { x: -1920, y: 500 }, desktop).is_none());
     }
 
     #[test]

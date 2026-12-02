@@ -102,6 +102,47 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
     chord(window.0, b'S');
     assert!(!state.controls.stats.load(Ordering::Relaxed));
 
+    received.try_iter().for_each(drop);
+    assert!(!state.pointer_lock_requested());
+    chord(window.0, b'L');
+    assert!(state.pointer_lock_requested());
+    chord(window.0, b'M');
+    assert!(!state.absolute.get());
+    assert!(state.pointer_lock_requested());
+    chord(window.0, b'M');
+    assert!(state.absolute.get());
+    assert!(state.pointer_lock_requested());
+    chord(window.0, b'L');
+    assert!(!state.pointer_lock_requested());
+    assert_eq!(clip(), clip_before);
+    assert!(received
+        .try_iter()
+        .all(|event| !matches!(event, Input::Key { code: b'L', .. })));
+
+    local_clipboard::fixture("A鹊😀\r\nnext\r!");
+    chord(window.0, b'V');
+    let mut sent: Vec<_> = received.try_iter().collect();
+    let Some(Input::Text(text)) = sent.pop() else {
+        panic!("The explicit shortcut did not type the clipboard text")
+    };
+    assert_eq!(text.as_str(), "A鹊😀\nnext\r!");
+    for code in [VK_CONTROL, VK_MENU, VK_SHIFT] {
+        assert!(sent.iter().any(|event| matches!(event, Input::Key { code: found, released: true, .. } if *found == code as u8)));
+    }
+    assert!(sent
+        .iter()
+        .all(|event| !matches!(event, Input::Text(_) | Input::Key { code: b'V', .. })));
+
+    event(window.0, WM_KEYDOWN, VK_CONTROL as usize, 1);
+    event(window.0, WM_KEYDOWN, b'V' as usize, 1);
+    event(window.0, WM_KEYUP, b'V' as usize, 1);
+    event(window.0, WM_KEYUP, VK_CONTROL as usize, 1);
+    let sent: Vec<_> = received.try_iter().collect();
+    assert!(!sent.iter().any(|event| matches!(event, Input::Text(_))));
+    for released in [false, true] {
+        assert!(sent.iter().any(|event| matches!(event, Input::Key { code: b'V', released: found, .. } if *found == released)));
+    }
+
     chord(window.0, b'D');
     assert_ne!(unsafe { IsIconic(window.0) }, 0);
     assert_ne!(unsafe { GetForegroundWindow() }, window.0);
