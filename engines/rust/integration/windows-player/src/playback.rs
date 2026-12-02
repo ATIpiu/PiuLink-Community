@@ -1,6 +1,6 @@
 use crate::{
     audio::Audio,
-    control::{wildcard, Control},
+    control::{wildcard, Control, NegotiatedControl},
     negotiate, BitrateSample, Channel, Decoder, Input, Nv12Frame, P010Decoder, P010Frame,
     ReceiveEvent, SetupRequest, VideoProfile, VideoReceiver,
 };
@@ -71,12 +71,7 @@ pub fn play(
     hooks.startup(StartupPhase::Negotiating);
     let setup = negotiate(request, stopped)?;
     let hdr = setup.video_profile.bit_depth() == 10;
-    if setup.encryption & 1 == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "The player requires encrypted ENet control",
-        ));
-    }
+    let control_protocol = NegotiatedControl::select(request.version, setup.encryption)?;
     let mut video = MediaSocket::open(setup.video, false)?;
     let mut audio = MediaSocket::open(setup.audio, true)?;
     let mut audio_output = Audio::open(
@@ -91,14 +86,17 @@ pub fn play(
         setup.control,
         setup.control_data,
         request.key,
-        modern,
+        request.key_id,
+        control_protocol,
         stopped,
     )?;
     let key = (setup.encryption & 2 != 0).then_some(request.key);
     let mut receiver =
-        VideoReceiver::new(key, setup.packet_size, request.version).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "Invalid negotiated media size")
-        })?;
+        VideoReceiver::for_codec(key, setup.packet_size, request.version, profile.codec())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid negotiated media size")
+            })?;
+    control.enable_haptics()?;
     hooks.startup(StartupPhase::WaitingForVideo);
 
     let started = Instant::now();
@@ -144,7 +142,7 @@ pub fn play(
         }
         for _ in 0..64 {
             let Some(input) = hooks.input() else { break };
-            input.send(&mut control, modern, request.version[0] >= 5)?;
+            input.send(&mut control, modern, request.version[0])?;
         }
         if last_ping.elapsed() >= MEDIA_PING {
             video.ping()?;
@@ -162,7 +160,13 @@ pub fn play(
             audio_output.push(&audio_data[..size], hooks.muted());
         }
         if let Some(size) = video.receive(&mut video_data)? {
-            match receiver.push(&mut video_data[..size]) {
+            let event = receiver.push(&mut video_data[..size]);
+            let complete = match &event {
+                ReceiveEvent::Frame(unit) => Some(unit.number),
+                _ => None,
+            };
+            control.observe_video(receiver.latest_seen_frame(), complete);
+            match event {
                 ReceiveEvent::Frame(unit) if unit.keyframe || !needs_idr => {
                     if unit.keyframe {
                         needs_idr = false;

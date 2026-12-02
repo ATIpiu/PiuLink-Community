@@ -1,4 +1,4 @@
-use crate::{recovery, video_cipher::VideoCipher, video_header, BitrateSample};
+use crate::{recovery, video_cipher::VideoCipher, video_header, BitrateSample, Codec};
 use std::{array, time::Duration};
 
 const RTP: usize = 12;
@@ -72,14 +72,26 @@ pub struct VideoReceiver {
     needs_keyframe: bool,
     bitrate: VideoRateMetrics,
     bitrate_frame: Option<u32>,
+    legacy_codec: Option<Codec>,
 }
 
 impl VideoReceiver {
     pub fn new(key: Option<&[u8; 16]>, packet_size: u32, version: [i32; 4]) -> Option<Self> {
+        Self::for_codec(key, packet_size, version, Codec::H264)
+    }
+
+    pub(crate) fn for_codec(
+        key: Option<&[u8; 16]>,
+        packet_size: u32,
+        version: [i32; 4],
+        codec: Codec,
+    ) -> Option<Self> {
         let shard_size = packet_size as usize + RTP + EXTENSION;
         if !(PREFIX + 8..=MAX_DATAGRAM - ENCRYPTION).contains(&shard_size) {
             return None;
         }
+        let [major, minor, patch, _] = version;
+        let legacy_codec = ((major, minor, patch) < (7, 1, 431)).then_some(codec);
         Some(Self {
             cipher: key.and_then(|key| VideoCipher::new(key)),
             version,
@@ -89,11 +101,19 @@ impl VideoReceiver {
             needs_keyframe: true,
             bitrate: VideoRateMetrics::default(),
             bitrate_frame: None,
+            legacy_codec,
         })
     }
 
     pub fn take_bitrate_metrics(&mut self) -> VideoRateMetrics {
         std::mem::take(&mut self.bitrate)
+    }
+
+    pub(crate) fn latest_seen_frame(&self) -> Option<u32> {
+        self.frame
+            .as_ref()
+            .map(|frame| frame.number)
+            .or(self.completed)
     }
 
     fn bitrate_frame(&mut self, number: u32, lost: bool) {
@@ -119,7 +139,7 @@ impl VideoReceiver {
             Some(_) => return ReceiveEvent::Discarded,
             None => &datagram[..],
         };
-        let Some(packet) = Shard::parse(clear, self.shard_size) else {
+        let Some(packet) = Shard::parse(clear, self.shard_size, self.legacy_codec.is_some()) else {
             return ReceiveEvent::Discarded;
         };
         // All validated arrivals occupy the link, including parity that arrives
@@ -177,7 +197,7 @@ impl VideoReceiver {
         self.bitrate.complete_source_shards += source;
         self.bitrate.recovered_source_shards += recovered;
         let number = frame.number;
-        let Some(unit) = frame.finish(&self.version) else {
+        let Some(unit) = frame.finish(&self.version, self.legacy_codec) else {
             self.bitrate_frame(number, true);
             self.needs_keyframe = true;
             return ReceiveEvent::NeedKeyframe;
@@ -213,7 +233,7 @@ struct Shard {
 }
 
 impl Shard {
-    fn parse(packet: &[u8], max_size: usize) -> Option<Self> {
+    fn parse(packet: &[u8], max_size: usize, legacy: bool) -> Option<Self> {
         let tag = *packet.first()?;
         if tag >> 6 != 2 || tag & 0x0f != 0 || packet.len() > max_size {
             return None;
@@ -228,8 +248,10 @@ impl Shard {
         let index = ((fec >> 12) & 0x3ff) as usize;
         let sources = (fec >> 22) as usize;
         let repairs = (sources * ((fec >> 4) & 0xff) as usize).div_ceil(100);
-        let block = ((nv[11] >> 4) & 3) as usize;
-        let last = (nv[11] >> 6) as usize;
+        // Earlier hosts reserve these bytes and send one FEC block per frame.
+        let block_flags = if legacy { 0 } else { nv[11] };
+        let block = ((block_flags >> 4) & 3) as usize;
+        let last = (block_flags >> 6) as usize;
         if sources == 0
             || block > last
             || index >= sources + repairs
@@ -262,7 +284,7 @@ impl Shard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::video_header::pl_write_header;
     use crate::video_sender::{pl_video_shard, pl_video_source};
@@ -272,6 +294,89 @@ mod tests {
     const CAPACITY: usize = 64;
     const PACKET_SIZE: u32 = (CAPACITY + NV) as u32;
     const SHARD_SIZE: usize = PREFIX + CAPACITY;
+
+    #[test]
+    fn pre_350_avc_uses_annex_b_idr_with_reserved_fec_and_header_fields() {
+        const PICTURE: &[u8] = include_bytes!("../test-data/white-640x360.h264");
+        let mut receiver =
+            VideoReceiver::for_codec(None, 1392, [5, 1, 403, 1], Codec::H264).unwrap();
+        let mut unrelated = legacy_packet(1, 8, 2, &[0, 0, 1, 0x41, 0x78]);
+        assert_eq!(receiver.push(&mut unrelated), ReceiveEvent::NeedKeyframe);
+        assert_eq!(receiver.latest_seen_frame(), Some(1));
+        let mut packet = legacy_packet(2, 8, 0, PICTURE);
+        let ReceiveEvent::Frame(unit) = receiver.push(&mut packet) else {
+            panic!("The legacy decoder never received the IDR")
+        };
+        assert_eq!(unit.number, 2);
+        assert!(unit.keyframe);
+        assert_eq!(unit.bytes, PICTURE);
+        let mut decoder = crate::Decoder::open_software(Codec::H264, 640, 360, 30).unwrap();
+        let mut frames = decoder.push(&unit.bytes, 1_000_000).unwrap();
+        frames.extend(decoder.finish().unwrap());
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].bytes[..640 * 360].iter().all(|&y| y >= 230));
+    }
+
+    #[test]
+    fn pre_350_hevc_finds_a_real_random_access_nal_after_vps_and_skips_nonkey_packets() {
+        let mut receiver =
+            VideoReceiver::for_codec(None, 1392, [7, 1, 349, 0], Codec::Hevc).unwrap();
+        let vps_aud_sei = [
+            0, 0, 0, 1, 70, 1, 0x80, 0, 0, 1, 78, 1, 0x80, 0, 0, 0, 1, 64, 1, 0x80,
+        ];
+        let mut dependent = vps_aud_sei.to_vec();
+        dependent.extend([0, 0, 1, 2, 1, 0x80]);
+        assert_eq!(
+            receiver.push(&mut legacy_packet(1, 12, 0, &dependent)),
+            ReceiveEvent::NeedKeyframe
+        );
+        let mut keyframe = vps_aud_sei.to_vec();
+        keyframe.extend([0, 0, 1, 42, 1, 0x80]);
+        let ReceiveEvent::Frame(unit) = receiver.push(&mut legacy_packet(2, 12, 0, &keyframe))
+        else {
+            panic!("The legacy HEVC random access picture was dropped")
+        };
+        assert!(unit.keyframe);
+        assert_eq!(unit.bytes, keyframe);
+    }
+
+    #[test]
+    fn modern_block_validation_and_legacy_frame_type_cutoffs_remain_distinct() {
+        let payload = [0, 0, 1, 0x67, 0x80, 0, 0, 1, 0x65, 0x80];
+        let mut legacy = VideoReceiver::for_codec(None, 1392, [7, 1, 350, 0], Codec::H264).unwrap();
+        assert_eq!(
+            legacy.push(&mut legacy_packet(1, 8, 1, &payload)),
+            ReceiveEvent::NeedKeyframe
+        );
+        assert!(
+            matches!(legacy.push(&mut legacy_packet(2, 8, 2, &payload)), ReceiveEvent::Frame(unit) if unit.keyframe)
+        );
+        let mut current =
+            VideoReceiver::for_codec(None, 1392, [7, 1, 431, 0], Codec::H264).unwrap();
+        assert_eq!(
+            current.push(&mut legacy_packet(1, 8, 2, &payload)),
+            ReceiveEvent::Discarded
+        );
+        assert!(current.latest_seen_frame().is_none());
+    }
+
+    pub(crate) fn legacy_packet(number: u32, header: usize, kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0; PREFIX + header];
+        packet[0] = 0x90;
+        packet[1] = 0xe0;
+        packet[2..4].copy_from_slice(&(number as u16).to_be_bytes());
+        packet[4..8].copy_from_slice(&(number * 3000).to_be_bytes());
+        let nv = RTP + EXTENSION;
+        packet[nv + 4..nv + 8].copy_from_slice(&number.to_le_bytes());
+        packet[nv + 8] = START | END | 1;
+        packet[nv + 10..nv + 12].copy_from_slice(&[0xd7, 0x3f]);
+        packet[nv + 12..nv + 16].copy_from_slice(&(1u32 << 22).to_le_bytes());
+        packet[PREFIX] = 1;
+        packet[PREFIX + 3] = kind;
+        packet[PREFIX + 4..PREFIX + 6].copy_from_slice(&u16::MAX.to_le_bytes());
+        packet.extend_from_slice(payload);
+        packet
+    }
 
     #[test]
     fn authenticates_and_recovers_a_lost_shard_in_a_reordered_multiblock_access_unit() {
@@ -461,7 +566,7 @@ impl Frame {
             })
     }
 
-    fn finish(self, version: &[i32; 4]) -> Option<AccessUnit> {
+    fn finish(self, version: &[i32; 4], legacy_codec: Option<Codec>) -> Option<AccessUnit> {
         let mut slots = self
             .blocks
             .into_iter()
@@ -472,11 +577,12 @@ impl Frame {
         let first = slots.peek()?.as_ref()?;
         let (header, frame_type, latency, final_len) =
             video_header::decode_header(first.get(self.payload_at..)?, version)?;
+        let legacy_annex_b = matches!(legacy_codec, Some(Codec::H264 | Codec::Hevc));
         let mut payload = Vec::new();
         let mut prefix = self.payload_at + header;
         while let Some(shard) = slots.next() {
             let shard = shard?;
-            let tail = if slots.peek().is_none() && final_len != 0 {
+            let tail = if !legacy_annex_b && slots.peek().is_none() && final_len != 0 {
                 self.payload_at + final_len as usize
             } else {
                 shard.len()
@@ -487,13 +593,43 @@ impl Frame {
         if payload.is_empty() {
             return None;
         }
+        let [major, minor, patch, _] = *version;
+        let keyframe = if (major, minor, patch) < (7, 1, 350) && legacy_annex_b {
+            legacy_codec.is_some_and(|codec| legacy_random_access(&payload, codec))
+        } else {
+            frame_type == 2
+        };
         Some(AccessUnit {
             number: self.number,
             timestamp_90khz: self.timestamp,
             host_latency_100us: latency,
-            keyframe: frame_type == 2,
+            keyframe,
             bytes: payload,
         })
+    }
+}
+
+fn legacy_random_access(payload: &[u8], codec: Codec) -> bool {
+    let nal_units = payload.windows(4).filter_map(|sequence| {
+        (sequence[..3] == [0, 0, 1] && sequence[3] < 0x80).then_some(sequence[3])
+    });
+    match codec {
+        Codec::H264 => {
+            let mut types = nal_units
+                .map(|header| header & 0x1f)
+                .filter(|kind| !matches!(kind, 6 | 9));
+            types.next() == Some(7) && types.find(|kind| (1..=5).contains(kind)) == Some(5)
+        }
+        Codec::Hevc => {
+            let mut types = nal_units
+                .map(|header| (header & 0x7e) >> 1)
+                .filter(|kind| !matches!(kind, 35 | 39));
+            types.next() == Some(32)
+                && types
+                    .find(|kind| *kind <= 31)
+                    .is_some_and(|kind| (16..=21).contains(&kind))
+        }
+        Codec::Av1 => false,
     }
 }
 

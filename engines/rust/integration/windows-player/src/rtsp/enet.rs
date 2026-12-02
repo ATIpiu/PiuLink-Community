@@ -142,13 +142,162 @@ fn disconnected() -> io::Error {
 mod tests {
     use super::super::{negotiate, SetupRequest, VideoProfile};
     use super::*;
-    use crate::Codec;
+    use crate::{play, receive::tests::legacy_packet, Codec, Input, Nv12Frame, PlaybackHooks};
     use std::sync::atomic::Ordering;
 
     #[test]
     fn legacy_negotiates_ipv4_gen5_and_ipv6_gen7_over_real_enet() {
         legacy_setup("127.0.0.1:0", "203.0.113.7", [5, 1, 403, 0], 12, 6500);
         legacy_setup("[::1]:0", "[2001:db8::7]", [7, 1, 403, 0], 14, 20000);
+    }
+
+    #[test]
+    fn legacy_gen5_and_gen7_playback_decode_a_frame_after_rtsp_and_encrypted_input() {
+        legacy_playback([5, 1, 403, 0]);
+        legacy_playback([7, 1, 403, 0]);
+    }
+
+    fn legacy_playback(version: [i32; 4]) {
+        let bind = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rtsp = bind();
+        let audio = bind();
+        let video = bind();
+        let control = bind();
+        let peer = rtsp.local_addr().unwrap();
+        let audio_port = audio.local_addr().unwrap().port();
+        let video_port = video.local_addr().unwrap().port();
+        let control_port = control.local_addr().unwrap().port();
+
+        let worker = thread::spawn(move || {
+            let mut rtsp = fixture_host(rtsp);
+            let enet = connect_peer(&mut rtsp);
+            for (index, method) in [
+                "OPTIONS", "DESCRIBE", "SETUP", "SETUP", "SETUP", "ANNOUNCE", "PLAY", "PLAY",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let header = receive_request(&mut rtsp, enet);
+                assert!(header.starts_with(method.as_bytes()));
+                if method == "ANNOUNCE" {
+                    assert!(receive_request(&mut rtsp, enet).starts_with(b"v=0\r\n"));
+                }
+                let fields = match index {
+                    2 => {
+                        format!("Session: playback-test\r\nTransport: server_port={audio_port}\r\n")
+                    }
+                    3 => format!("Transport: server_port={video_port}\r\n"),
+                    4 => format!("Transport: server_port={control_port}\r\n"),
+                    _ => String::new(),
+                };
+                reply(
+                    &mut rtsp,
+                    enet,
+                    format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n{fields}\r\n", index + 1),
+                );
+                if method == "DESCRIBE" {
+                    reply(&mut rtsp, enet, "v=0\r\n");
+                }
+            }
+            assert!(
+                matches!(event(&mut rtsp), EventNoRef::Disconnect { peer: id, .. } if id == enet)
+            );
+
+            let mut control = fixture_host(control);
+            let enet = connect_peer(&mut control);
+            assert_eq!(receive_request(&mut control, enet), [0x05, 0x03, 0, 0]);
+            assert_eq!(receive_request(&mut control, enet), [0x07, 0x03, 0]);
+            let legacy_gcm = version[0] == 7;
+            let expected = if legacy_gcm {
+                let haptics = receive_request(&mut control, enet);
+                assert_eq!(&haptics[..6], &[0x06, 0x02, 0, 0, 0, 26]);
+                "06020000001eab60021479af2bc56f0ff97e88cc17da68bc4dfd61f9fb57ccf7921b3130"
+            } else {
+                "070200000010c64c1feca83d692ef74d50a10e4356b4"
+            };
+            let record: String = receive_request(&mut control, enet)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(record, expected);
+
+            let mut probe = [0; 16];
+            video
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let (count, viewer) = video.recv_from(&mut probe).unwrap();
+            assert_eq!(&probe[..count], b"PING");
+            let picture = include_bytes!("../../test-data/white-640x360.h264");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut number = 1;
+            loop {
+                let packet = legacy_packet(number, 8, if legacy_gcm { 2 } else { 0 }, picture);
+                video.send_to(&packet, viewer).unwrap();
+                number += 1;
+                if matches!(control.service().unwrap().map(Event::no_ref), Some(EventNoRef::Disconnect { peer: id, .. }) if id == enet)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Legacy client did not finish the playback fixture"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            drop(audio);
+        });
+
+        struct Viewer<'a> {
+            stopped: &'a AtomicBool,
+            input: Option<Input>,
+            frames: u32,
+        }
+
+        impl PlaybackHooks for Viewer<'_> {
+            fn input(&mut self) -> Option<Input> {
+                self.input.take()
+            }
+            fn frame(&mut self, frame: Nv12Frame) -> io::Result<()> {
+                assert_eq!((frame.width, frame.height), (640, 360));
+                assert!(frame.bytes[..640 * 360].iter().all(|&luma| luma >= 230));
+                self.frames += 1;
+                self.stopped.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let url = format!("rtspru://203.0.113.7:{}", peer.port());
+        let request = SetupRequest {
+            peer,
+            session_url: &url,
+            key: &[0x61; 16],
+            key_id: 0x82010203,
+            version,
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_kbps: 6500,
+            channels: 2,
+            codec: Codec::H264,
+            hdr: false,
+            server_codec_modes: None,
+            local: true,
+            full_color_range: false,
+        };
+        let stopped = AtomicBool::new(false);
+        let mut viewer = Viewer {
+            stopped: &stopped,
+            frames: 0,
+            input: Some(Input::Key {
+                code: 0x41,
+                released: false,
+                modifiers: 2,
+                flags: 0,
+            }),
+        };
+        play(&request, &stopped, &mut viewer).unwrap();
+        assert!(viewer.frames > 0);
+        worker.join().unwrap();
     }
 
     fn legacy_setup(
