@@ -7,6 +7,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod directory;
+pub use directory::{pack_directory, unpack_directory, MAX_DIRECTORY_BYTES};
+
 #[cfg(windows)]
 use std::os::windows::{
     ffi::{OsStrExt, OsStringExt},
