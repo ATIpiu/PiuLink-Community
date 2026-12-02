@@ -209,6 +209,7 @@ pub fn run() {
                 state.open_host("--silent");
             }
         }
+        windows_sys::Win32::UI::Shell::DragAcceptFiles(root, 1);
         ShowWindow(root, SW_SHOWNORMAL);
         if local_access {
             PostMessageW(root, ACTIVATE, 1, 0);
@@ -263,6 +264,15 @@ unsafe extern "system" fn window_proc(
         return 0;
     }
     let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+    if message == WM_DROPFILES {
+        let files = files::DroppedFiles::from_message(wparam);
+        if let Some(state) = state.as_ref() {
+            if let Ok(mut view) = state.model.try_borrow_mut() {
+                view.send_dropped_files(files);
+            }
+        }
+        return 0;
+    }
     if message == WM_DESTROY {
         PostQuitMessage(0);
         return 0;

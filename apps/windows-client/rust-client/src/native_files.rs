@@ -128,6 +128,10 @@ impl Authorization {
 impl FileSession {
     pub(crate) fn open(endpoint: &str, tunnel: Option<FileRoute>) -> Result<Self, String> {
         let host = PairedHost::discover(endpoint)?;
+        Self::from_paired(host, tunnel)
+    }
+
+    pub(crate) fn from_paired(host: PairedHost, tunnel: Option<FileRoute>) -> Result<Self, String> {
         let loopback = host
             .host()
             .parse::<IpAddr>()

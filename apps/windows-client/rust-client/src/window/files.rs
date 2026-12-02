@@ -5,8 +5,78 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
     OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
+use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+
+pub(super) struct DroppedFiles(HDROP);
+
+impl DroppedFiles {
+    pub(super) unsafe fn from_message(handle: WPARAM) -> Self {
+        Self(handle as HDROP)
+    }
+
+    fn paths(&self) -> Result<Vec<PathBuf>, String> {
+        if self.0.is_null() {
+            return Ok(Vec::new());
+        }
+        let count = unsafe { DragQueryFileW(self.0, u32::MAX, null_mut(), 0) };
+        (0..count)
+            .map(|index| {
+                let length = unsafe { DragQueryFileW(self.0, index, null_mut(), 0) };
+                if length == 0 {
+                    return Err("无法读取拖入的文件名。".into());
+                }
+                let mut name = vec![0; length as usize + 1];
+                let copied =
+                    unsafe { DragQueryFileW(self.0, index, name.as_mut_ptr(), length + 1) };
+                if copied != length {
+                    return Err("无法读取完整的拖入路径。".into());
+                }
+                Ok(PathBuf::from(OsString::from_wide(&name[..length as usize])))
+            })
+            .collect()
+    }
+}
+
+impl Drop for DroppedFiles {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DragFinish(self.0) };
+        }
+    }
+}
 
 impl Window {
+    pub(super) unsafe fn send_dropped_files(&mut self, drop: DroppedFiles) {
+        if self.closing || self.is_busy() {
+            return;
+        }
+        if self.page != Page::Home {
+            self.status("在「远程控制」页选择接收设备后，可把文件拖入窗口。");
+            return;
+        }
+        let Some(device) = self.selected() else {
+            self.status("请先选择要接收文件的电脑。");
+            return;
+        };
+        let paths = match drop.paths() {
+            Ok(paths) if paths.is_empty() => return,
+            Ok(paths) => paths,
+            Err(message) => {
+                self.status(&message);
+                return;
+            }
+        };
+        let target = device.target().to_owned();
+        let destination = device.name.clone();
+        std::mem::drop(drop);
+        if confirm(
+            self.root,
+            &format!("向「{destination}」发送选中的 {} 个文件？", paths.len()),
+        ) {
+            self.start_files(target, Some(paths));
+        }
+    }
+
     pub(super) unsafe fn file_menu(&mut self) {
         let Some(device) = self.selected() else {
             self.status("请先选择一台电脑。");
@@ -78,8 +148,13 @@ impl Window {
             };
             let report = |message| post(WorkerMessage::FileStatus(message));
             let result = (|| {
-                let (endpoint, route) = devices::resolve_metadata(devices::target_metadata(&target)?, &cancel)?;
-                let session = FileSession::open(&endpoint, route.as_ref().and_then(invite::Route::file_route))?;
+                let resolved = devices::routes::resolve_for_stream(&target, &cancel)?;
+                let route = resolved.tunnel;
+                let tunnel = route.as_ref().and_then(invite::Route::file_route);
+                let session = match resolved.paired_peer {
+                    Some(host) => FileSession::from_paired(host, tunnel),
+                    None => FileSession::open(&resolved.address, tunnel),
+                }?;
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(FileOutcome::Cancelled);
                 }
@@ -107,7 +182,10 @@ impl Window {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         receiver_sender(WorkerMessage::FileStatus(format!("已接收 {name}")));
                     })?;
-                    Ok(FileOutcome::Listening(ActiveFileReceiver { listener: receiver, _route: route }))
+                    Ok(FileOutcome::Listening(ActiveFileReceiver {
+                        listener: receiver,
+                        _route: route,
+                    }))
                 }
             })();
             let result =
@@ -197,5 +275,40 @@ unsafe fn pick_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
         Ok(vec![base])
     } else {
         Ok(selected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::{
+        System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        UI::Shell::DROPFILES,
+    };
+
+    #[test]
+    fn windows_drop_preserves_multiple_unicode_paths() {
+        let files = [r"C:\测试 数据\报告.pdf", r"D:\项目\视频 样片.mp4"];
+        let names: Vec<u16> = files
+            .iter()
+            .flat_map(|path| path.encode_utf16().chain([0]))
+            .chain([0])
+            .collect();
+        let header = size_of::<DROPFILES>();
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, header + names.len() * size_of::<u16>());
+            assert!(!handle.is_null());
+            let dropped = DroppedFiles::from_message(handle as WPARAM);
+            let storage = GlobalLock(handle).cast::<u8>();
+            assert!(!storage.is_null());
+            storage.cast::<DROPFILES>().write(DROPFILES {
+                pFiles: header as u32,
+                fWide: 1,
+                ..Default::default()
+            });
+            std::ptr::copy_nonoverlapping(names.as_ptr(), storage.add(header).cast(), names.len());
+            GlobalUnlock(handle);
+            assert_eq!(dropped.paths().unwrap(), files.map(PathBuf::from));
+        }
     }
 }
