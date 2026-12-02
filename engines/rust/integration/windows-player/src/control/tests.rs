@@ -149,10 +149,15 @@ fn legacy_loopback_sends_input_with_the_pinned_cipher_and_control_records() {
         control.request_keyframe().unwrap();
         let mut feedback = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while control
-            .service(|kind, body| feedback.push((kind, body.to_vec())))
-            .unwrap()
-        {
+        loop {
+            match control.service(|kind, body| feedback.push((kind, body.to_vec()))) {
+                Ok(true) => {}
+                Ok(false) if major >= 6 => break,
+                Err(error) if major < 6 && error.kind() == io::ErrorKind::ConnectionAborted => {
+                    break
+                }
+                outcome => panic!("Unexpected legacy close outcome: {outcome:?}"),
+            }
             assert!(
                 Instant::now() < deadline,
                 "Legacy fixture did not close the control connection"
@@ -231,6 +236,76 @@ fn modern_loopback_authenticates_control_rejects_plaintext_and_ignores_replay() 
     assert_eq!(feedback, vec![(0x010b, RUMBLE.to_vec()), (0x55a1, vec![1])]);
     drop(control);
     worker.join().unwrap();
+}
+
+#[test]
+fn encrypted_end_reason_distinguishes_an_intended_stop_from_network_loss() {
+    let graceful = 0x80030023_u32.to_be_bytes();
+    let protected_content = 0x800e9302_u32.to_be_bytes();
+    for (termination, has_video, expected) in [
+        (None, true, Err(io::ErrorKind::ConnectionAborted)),
+        (Some(&graceful[..]), true, Ok(false)),
+        (Some(&[0x00, 0x01][..]), true, Ok(false)),
+        (
+            Some(&graceful[..]),
+            false,
+            Err(io::ErrorKind::ConnectionAborted),
+        ),
+        (
+            Some(&protected_content[..]),
+            true,
+            Err(io::ErrorKind::Unsupported),
+        ),
+    ] {
+        let termination = termination.map(<[u8]>::to_vec);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            let (mut host, peer) = fixture(socket, CHANNEL_LIMIT);
+            assert_eq!(read_encrypted(&mut host, peer).1, REQUEST_IDR);
+            assert_eq!(read_encrypted(&mut host, peer).1, START_B);
+            if let Some(data) = termination {
+                send(&mut host, peer, seal(1, TERMINATION, &[0x23]));
+                send(&mut host, peer, seal(2, TERMINATION, &data));
+                assert!(
+                    matches!(event(&mut host), EventNoRef::Disconnect { peer: id, .. } if id == peer)
+                );
+            } else {
+                // A plaintext claim of grace must not turn an ENet disconnect into success.
+                send(
+                    &mut host,
+                    peer,
+                    legacy::record(TERMINATION, &0x80030023_u32.to_be_bytes()),
+                );
+                host.peer_mut(peer).disconnect_now(0);
+                host.flush();
+            }
+        });
+        let mut control = Control::connect(
+            address,
+            CONNECT_DATA,
+            &KEY,
+            KEY_ID,
+            NegotiatedControl::select([7, 1, 450, -1], 7).unwrap(),
+            &AtomicBool::default(),
+        )
+        .unwrap();
+        if has_video {
+            control.mark_video_decoded();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let outcome = control.service(|kind, _| panic!("Unexpected feedback {kind:#x}"));
+            if !matches!(outcome, Ok(true)) {
+                assert_eq!(outcome.map_err(|error| error.kind()), expected);
+                break;
+            }
+            assert!(Instant::now() < deadline, "Control connection did not end");
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(control);
+        worker.join().unwrap();
+    }
 }
 
 #[test]

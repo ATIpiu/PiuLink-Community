@@ -26,6 +26,7 @@ const REQUEST_IDR: u16 = 0x0302;
 const START_A: u16 = 0x0305;
 const START_B: u16 = 0x0307;
 const INPUT_DATA: u16 = 0x0206;
+const TERMINATION: u16 = 0x0109;
 
 pub(crate) struct NegotiatedControl(Mode);
 
@@ -78,6 +79,7 @@ pub(crate) struct Control {
     protocol: Protocol,
     last_ping: Instant,
     enable_legacy_haptics: bool,
+    video_decoded: bool,
     keys_in_flight: Arc<AtomicUsize>,
     text_in_flight: Arc<AtomicUsize>,
 }
@@ -150,6 +152,7 @@ impl Control {
                         protocol,
                         last_ping: Instant::now(),
                         enable_legacy_haptics,
+                        video_decoded: false,
                         keys_in_flight: Arc::default(),
                         text_in_flight: Arc::default(),
                     };
@@ -200,6 +203,10 @@ impl Control {
         if let Protocol::V1(legacy) = &mut self.protocol {
             legacy.tracks_frame(latest_seen, complete);
         }
+    }
+
+    pub(crate) fn mark_video_decoded(&mut self) {
+        self.video_decoded = true;
     }
 
     pub(crate) fn request_keyframe(&mut self) -> io::Result<()> {
@@ -337,7 +344,12 @@ impl Control {
         }
         for _ in 0..32 {
             match self.host.service()?.map(Event::no_ref) {
-                Some(EventNoRef::Disconnect { peer, .. }) if peer == self.peer => return Ok(false),
+                Some(EventNoRef::Disconnect { peer, .. }) if peer == self.peer => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "The control connection was lost before the host ended the session",
+                    ));
+                }
                 Some(EventNoRef::Receive {
                     peer,
                     channel_id,
@@ -361,6 +373,12 @@ impl Control {
                             None => {}
                         }
                     } else if let Some((kind, body)) = self.decode_encrypted(packet.data()) {
+                        if kind == TERMINATION {
+                            if let Some(result) = self.termination(&body) {
+                                return result;
+                            }
+                            continue;
+                        }
                         incoming(kind, &body);
                     }
                 }
@@ -369,6 +387,31 @@ impl Control {
             }
         }
         Ok(true)
+    }
+
+    fn termination(&self, body: &[u8]) -> Option<io::Result<bool>> {
+        let (code, graceful) = match body {
+            [a, b, c, d, ..] => {
+                let code = u32::from_be_bytes([*a, *b, *c, *d]);
+                (code, code == 0x80030023)
+            }
+            [a, b] => {
+                let code = u32::from(u16::from_le_bytes([*a, *b]));
+                (code, code == 0x0100)
+            }
+            _ => return None,
+        };
+        if graceful && self.video_decoded {
+            return Some(Ok(false));
+        }
+        let kind = match code {
+            0x800e9403 | 0x800e9302 => io::ErrorKind::Unsupported,
+            _ => io::ErrorKind::ConnectionAborted,
+        };
+        Some(Err(io::Error::new(
+            kind,
+            format!("Host ended the control session ({code:#x})"),
+        )))
     }
 
     fn decode_encrypted(&mut self, bytes: &[u8]) -> Option<(u16, Vec<u8>)> {
