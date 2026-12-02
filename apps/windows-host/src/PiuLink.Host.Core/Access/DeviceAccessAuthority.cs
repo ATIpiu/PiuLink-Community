@@ -70,6 +70,7 @@ public sealed class DeviceAccessAuthority
 
     public bool HasPassword { get { lock (_gate) return _state.Password is not null; } }
     public bool PublicEnabled { get { lock (_gate) return _state.PublicEnabled; } }
+    public bool HasPublicRecoveryCode { get { lock (_gate) return _state.PublicRecoveryHash is not null; } }
     public bool MatchesConfiguredPassword(string password) { lock (_gate) return CheckPassword(password); }
 
     public void SetPassword(string password)
@@ -111,6 +112,33 @@ public sealed class DeviceAccessAuthority
                 _challenges.Remove(pair.Key);
             foreach (var pair in _permits.Where(item => item.Value.IsPublic).ToArray())
                 _permits.Remove(pair.Key);
+        }
+    }
+
+    public string PreparePublicRecoveryCode()
+    {
+        var token = RandomNumberGenerator.GetBytes(16);
+        lock (_gate) Commit(_state with { PublicRecoveryHash = SHA256.HashData(token) });
+        return Convert.ToHexString(token);
+    }
+
+    public void RevokePublicRecoveryCode()
+    {
+        lock (_gate)
+            if (_state.PublicRecoveryHash is not null) Commit(_state with { PublicRecoveryHash = null });
+    }
+
+    public bool EnablePublicWithRecoveryCode(string input)
+    {
+        var code = input.Trim();
+        if (code.Length != 32 || !code.All(Uri.IsHexDigit)) return false;
+        var hash = SHA256.HashData(Convert.FromHexString(code));
+        lock (_gate)
+        {
+            if (_state.PublicEnabled || _state.PublicRecoveryHash is not { } expected ||
+                !CryptographicOperations.FixedTimeEquals(hash, expected)) return false;
+            Commit(_state with { PublicEnabled = true, PublicRecoveryHash = null });
+            return true;
         }
     }
 

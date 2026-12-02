@@ -12,9 +12,34 @@ internal static class DeviceAccessTests
     {
         var folder = Path.Combine(Path.GetTempPath(), $"piulink-device-access-{Guid.NewGuid():N}");
         var state = Path.Combine(folder, "devices.json");
-        try { Verify(state); }
+        try
+        {
+            Verify(state);
+            VerifyPublicRecovery(Path.Combine(folder, "recovery.json"));
+        }
         finally { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
         return Task.CompletedTask;
+    }
+
+    private static void VerifyPublicRecovery(string path)
+    {
+        var hostKey = Token();
+        var authority = new DeviceAccessAuthority(hostKey, path);
+        Require(!authority.EnablePublicWithRecoveryCode(new string('0', 32)), "Recovery was possible before enrollment.");
+        var replaced = authority.PreparePublicRecoveryCode();
+        var code = authority.PreparePublicRecoveryCode();
+        Require(!File.ReadAllText(path).Contains(code, StringComparison.Ordinal), "The recovery code was stored in plaintext.");
+        authority = new DeviceAccessAuthority(hostKey, path);
+        Require(authority.HasPublicRecoveryCode && !authority.EnablePublicWithRecoveryCode(replaced),
+            "Replacing the recovery code did not invalidate the old code.");
+        Require(authority.EnablePublicWithRecoveryCode(code.ToLowerInvariant()), "The enrolled recovery code was rejected.");
+        authority = new DeviceAccessAuthority(hostKey, path);
+        Require(authority.PublicEnabled && !authority.HasPublicRecoveryCode, "Public access and code consumption were not saved together.");
+        authority.SetPublicEnabled(false);
+        Require(!authority.EnablePublicWithRecoveryCode(code), "The recovery code was accepted twice.");
+        var revoked = authority.PreparePublicRecoveryCode();
+        authority.RevokePublicRecoveryCode();
+        Require(!authority.EnablePublicWithRecoveryCode(revoked), "A revoked recovery code was accepted.");
     }
 
     private static void Verify(string state)

@@ -27,6 +27,7 @@ public partial class MainWindow
         var recoveryTask = Task.Run(CheckDisplayRecovery);
         var snapshot = await hostSnapshot;
         var service = snapshot.Sunshine;
+        var waitingForSunshine = service.Summary == SunshineProbe.IndependentSunshine;
         var serviceCheck = new LocalCheck("Windows 服务",
             service.IsReady ? "已运行" : "需处理",
             service.State switch
@@ -34,20 +35,21 @@ public partial class MainWindow
                 ComponentState.Ready => UiText(service.Summary),
                 ComponentState.Missing => "找不到串流引擎。请运行 Windows 整合安装包进行修复。",
                 ComponentState.Installed => "已找到引擎，但 Windows 服务未注册。请运行整合安装包进行修复。",
+                _ when waitingForSunshine => "PiuLink Host 已安装。独立 Sunshine 仍可使用共享串流端口。停用或卸载独立 Sunshine 后，PiuLink 会自动尝试启动串流引擎。",
                 _ => "串流服务已安装。请在 Windows「服务」中检查启动状态。"
             }, service.IsReady ? ComponentState.Ready : ComponentState.NeedsAttention);
 
         var streaming = await streamTask;
         var streamCheck = new LocalCheck($"串流入口 · TCP {LocalStreamingProbe.Port}",
-            streaming == LocalStreamingResponse.Ready ? "已响应" : "需处理",
-            streaming switch
+            waitingForSunshine ? "等待 Sunshine" : streaming == LocalStreamingResponse.Ready ? "已响应" : "需处理",
+            waitingForSunshine ? "独立 Sunshine 可能正在响应这个端口。" : streaming switch
             {
                 LocalStreamingResponse.Ready => "本机串流引擎已返回有效的服务信息。",
                 LocalStreamingResponse.NoListener => "本机端口没有监听。请查看运行日志中的引擎启动错误。",
                 LocalStreamingResponse.TimedOut => "本机引擎未在 3 秒内响应。请查看运行日志。",
                 LocalStreamingResponse.UnexpectedResponse => "端口有响应，但内容不符合串流协议。请检查端口占用和引擎安装。",
                 _ => "无法访问本机串流入口。请查看运行日志。"
-            }, streaming == LocalStreamingResponse.Ready ? ComponentState.Ready : ComponentState.NeedsAttention);
+            }, !waitingForSunshine && streaming == LocalStreamingResponse.Ready ? ComponentState.Ready : ComponentState.NeedsAttention);
 
         var companion = new LocalCheck($"屏幕与设备授权 · TCP {DisplayCompanionServer.Port}",
             _displayCompanion.IsListening ? "已监听" : "需处理",

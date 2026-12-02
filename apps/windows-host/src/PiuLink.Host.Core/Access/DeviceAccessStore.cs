@@ -6,7 +6,7 @@ namespace PiuLink.Host.Core.Access;
 internal sealed record PasswordVerifier(byte[] Salt, byte[] Hash);
 
 internal sealed record DeviceAccessState(string HostKey, [property: System.Text.Json.Serialization.JsonRequired] PasswordVerifier? Password,
-    ConnectedDevice[] Devices, bool PublicEnabled = false);
+    ConnectedDevice[] Devices, bool PublicEnabled = false, byte[]? PublicRecoveryHash = null);
 
 /// <summary>The caller places the state under the host owner's private configuration directory.</summary>
 internal sealed class DeviceAccessStore(string path)
@@ -24,6 +24,7 @@ internal sealed class DeviceAccessStore(string path)
             if (input.Length > 128 * 1024) throw new InvalidDataException("Device access state is too large.");
             var state = JsonSerializer.Deserialize<DeviceAccessState>(input);
             if (state?.HostKey != hostKey || (state.Password is not null && state.Password is not { Salt.Length: 16, Hash.Length: 32 }) ||
+                state.PublicRecoveryHash is { Length: not 32 } ||
                 state.Devices is not { Length: <= 128 } ||
                 state.Devices.Any(device => device is null || !DeviceProof.IsFingerprint(device.KeyFingerprint) ||
                     !DeviceProof.IsFingerprint(device.StreamCertificate) || device.Name is not { Length: > 0 and <= 80 }) ||

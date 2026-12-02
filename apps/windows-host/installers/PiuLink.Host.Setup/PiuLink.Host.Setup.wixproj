@@ -3,6 +3,7 @@
     <OutputType>Package</OutputType>
     <Platform>x64</Platform>
     <InstallerPlatform>x64</InstallerPlatform>
+    <Cultures>zh-CN</Cultures>
     <OutputName>PiuLink.Host.Setup</OutputName>
     <!-- A later driver variant must not overwrite a previously copied MSI. -->
     <CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>false</CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>
@@ -27,12 +28,14 @@
 
   <ItemGroup>
     <PackageReference Include="WixToolset.Firewall.wixext" Version="6.0.0" />
+    <PackageReference Include="WixToolset.UI.wixext" Version="6.0.0" />
   </ItemGroup>
 
   <Target Name="PublishPiuLinkHost" BeforeTargets="BeforeBuild">
     <Error Condition="'$(PiuLinkEngineDirectory)' != '' And '$(PiuLinkRustEngineDirectory)' != ''" Text="Select one streaming engine." />
     <Error Condition="'$(PiuLinkRustEngineDirectory)' != '' And !Exists('$(PiuLinkRustEngineDirectory)\VCRUNTIME140.dll')"
            Text="The Rust streaming service requires VCRUNTIME140.dll beside its executable. Re-stage the Rust runtime with Stage-WindowsDevelopmentHost.ps1." />
+    <Exec Condition="'$(PiuLinkRustEngineDirectory)' != ''" Command="&quot;$(PiuLinkRustEngineDirectory)\piulink-stream-service.exe&quot; --check-sunshine-conflict" />
     <Error Condition="'$(VirtualDisplayLayoutTest)' == '1' And '$(PiuLinkVirtualDisplayPackage)' == ''" Text="Provide a virtual display package to check its MSI layout." />
     <XmlPeek XmlInputPath="$(HostProject)" Query="/Project/PropertyGroup/Version/text()">
       <Output TaskParameter="Result" PropertyName="HostVersion" />
@@ -54,7 +57,7 @@
       <DriverLayoutTest Condition="'$(MicrophoneLayoutTest)' == '1' Or '$(VirtualDisplayLayoutTest)' == '1'">1</DriverLayoutTest>
       <BundleVirtualDisplay>0</BundleVirtualDisplay>
       <BundleVirtualDisplay Condition="'$(PiuLinkVirtualDisplayPackage)' != ''">1</BundleVirtualDisplay>
-      <DefineConstants>RustEngine=$(RustEngine);PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);DriverLayoutTest=$(DriverLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone);BundleVirtualDisplay=$(BundleVirtualDisplay)</DefineConstants>
+      <DefineConstants>RustEngine=$(RustEngine);PublishDir=$(PublishDirectory);HostVersion=$(HostVersion);EmbeddedEngine=$(EmbeddedEngine);ShareEnabled=$(ShareEnabled);DriverLayoutTest=$(DriverLayoutTest);LocalMicComputer=$(LocalMicComputer);PublicPreview=$(PiuLinkPublicPreview);BundleMicrophone=$(BundleMicrophone);BundleVirtualDisplay=$(BundleVirtualDisplay);LicenseRtf=$(MSBuildThisFileDirectory)..\..\..\windows-suite\PiuLink-License.zh-CN.rtf</DefineConstants>
       <LayoutArgument Condition="'$(MicrophoneLayoutTest)' == '1'">-LayoutTest</LayoutArgument>
       <DisplayLayoutArgument Condition="'$(VirtualDisplayLayoutTest)' == '1'">-LayoutTest</DisplayLayoutArgument>
     </PropertyGroup>

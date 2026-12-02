@@ -18,6 +18,9 @@ use windows_sys::Win32::{
     System::{Environment::*, JobObjects::*, RemoteDesktop::*, Services::*, Threading::*},
 };
 
+#[path = "../service_sunshine_conflict.rs"]
+mod sunshine_conflict;
+
 static STOP: AtomicBool = AtomicBool::new(false);
 static ALLOW_SINGLE_ACTIVE_WTS: AtomicBool = AtomicBool::new(false);
 
@@ -314,7 +317,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         if let Some(session) =
             session.filter(|_| worker.is_none() && std::time::Instant::now() >= retry)
         {
-            worker = Worker::start(session).ok();
+            if !sunshine_conflict::present() {
+                worker = Worker::start(session).ok();
+            }
             retry = std::time::Instant::now() + Duration::from_secs(5);
         }
         if let Some(worker) = worker.as_ref().filter(|w| Some(w.session) != tray_session) {
@@ -329,6 +334,20 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     report(SERVICE_STOPPED, 0, 0);
 }
 fn main() -> io::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--check-sunshine-conflict")
+    {
+        println!(
+            "{}",
+            if sunshine_conflict::present() {
+                "blocked"
+            } else {
+                "clear"
+            }
+        );
+        return Ok(());
+    }
     ALLOW_SINGLE_ACTIVE_WTS.store(
         std::env::args_os()
             .skip(1)

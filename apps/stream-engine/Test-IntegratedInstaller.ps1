@@ -38,6 +38,12 @@ while ($record = $view.Fetch()) { $files += ($record.StringData(1) -split '\|')[
 $view.Close()
 $requiredFiles = @('PiuLink.Engine.exe', 'PiuLink.Engine.Service.exe', 'dxgi-info.exe', 'piulink-engine.json', 'PiuLink.ShareTarget.exe', 'PiuLink.Share.msix', 'Register-ShareTarget.ps1')
 $rust = 'piulink-stream-service.exe' -in $files
+$view = $database.OpenView('SELECT `Value` FROM `Property` WHERE `Property` = ''PIULINK_RUST_SUNSHINE_COEXISTENCE''')
+$view.Execute()
+$record = $view.Fetch()
+$coexistence = $record -and $record.StringData(1) -eq '1'
+$view.Close()
+if ($coexistence -and !$rust) { throw 'Sunshine coexistence requires the Rust Host service.' }
 if ($RequireVendorCodecs -and !$rust) { throw 'Expected a native Rust Host for vendor codec verification.' }
 if ($PublicPreview) { $requiredFiles += 'piulink-device-access.required' }
 if ($rust -or $RequireEngineRuntime -or $PublicPreview -or $WithVirtualDisplay) {
@@ -156,8 +162,10 @@ while ($record = $view.Fetch()) {
         throw 'A public preview must allow a fresh install on another computer.'
     }
     if ($record.StringData(1) -eq $expectedGuard) { $localGuard = $true }
-    if ($record.StringData(1) -match 'EXISTING_STREAM_SERVICE') { $found = $true }
-    if ($record.StringData(2) -like 'Packaging validation only*' -and !$LayoutOnly) {
+    if ($coexistence) {
+        if ($record.StringData(1) -match 'NOT WIX_UPGRADE_DETECTED.*NOT PIULINK_EXISTING_SUNSHINE_SERVICE.*KnownLegacySunshineImages.*KnownLegacyEngineImages') { $found = $true }
+    } elseif ($record.StringData(1) -match 'EXISTING_STREAM_SERVICE') { $found = $true }
+    if ($record.StringData(2) -match '^(Packaging validation only|此安装包仅供打包验证)' -and !$LayoutOnly) {
         throw 'This MSI is for layout verification only and is blocked from installation.'
     }
 }

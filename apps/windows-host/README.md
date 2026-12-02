@@ -1,5 +1,7 @@
 # PiuLink Host for Windows
 
+机主可以在「允许连接本机 → 公网直连恢复码」通过 Windows 身份验证或本机确认，提前生成一次性恢复码。离开电脑后，可从已经可用的远程管理会话使用该码开启公网直连。恢复码使用后即失效，可以提前更换或作废。连接密码与设备信任仍各自校验。
+
 Windows Host that reports whether the machine is ready for remote streaming and provides a native
 Sunshine control surface. Host runs without a purchase or activation check.
 Reviewed builds carry a pinned Sunshine MSI as a separate GPLv3 component; Tailscale remains an
