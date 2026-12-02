@@ -30,7 +30,7 @@
         android:background="@drawable/bg_text_field"
         android:hint="@string/connect_input_hint"
         android:layout_marginBottom="2dp"
-        android:imeOptions="actionDone"
+        android:imeOptions="actionDone|flagNoExtractUi"
         android:importantForAutofill="no"
         android:inputType="textUri|textNoSuggestions"
         android:paddingStart="16dp"
@@ -72,7 +72,7 @@
             android:layout_width="0dp"
             android:layout_weight="1"
             android:layout_height="56dp"
-            android:imeOptions="actionDone"
+            android:imeOptions="actionDone|flagNoExtractUi"
             android:background="@android:color/transparent"
             android:importantForAutofill="no"
             android:inputType="textPassword"
@@ -138,7 +138,8 @@
         android:paddingBottom="9dp"
         android:fontFamily="sans-serif-medium"
         android:textSize="16sp"
-        android:gravity="center" />
+        android:gravity="center"
+        android:visibility="gone" />
     <Button
         android:id="@+id/punchButton"
         android:minHeight="48dp"
