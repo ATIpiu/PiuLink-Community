@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     ffi::c_void,
     ptr::null_mut,
     slice,
@@ -57,6 +58,12 @@ struct BitmapInfo {
 }
 
 type Handle = *mut c_void;
+type MenuTick = unsafe extern "C" fn(*mut c_void) -> bool;
+type TimerProc = unsafe extern "system" fn(Handle, u32, usize, u32);
+
+thread_local! {
+    static MENU_TICK: Cell<Option<(MenuTick, *mut c_void)>> = const { Cell::new(None) };
+}
 
 #[repr(C)]
 struct Point {
@@ -102,6 +109,17 @@ extern "system" {
     fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
     fn SetForegroundWindow(window: Handle) -> i32;
     fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
+    fn SetTimer(window: Handle, id: usize, interval_ms: u32, callback: Option<TimerProc>) -> usize;
+    fn KillTimer(window: Handle, id: usize) -> i32;
+    fn EndMenu() -> i32;
+}
+
+unsafe extern "system" fn menu_timer_tick(_: Handle, _: u32, _: usize, _: u32) {
+    if let Some((tick, context)) = MENU_TICK.get() {
+        if !tick(context) {
+            EndMenu();
+        }
+    }
 }
 
 struct Menu(Handle);
@@ -205,10 +223,13 @@ pub extern "C" fn pl_client_stream_display_finish(applied: bool) -> bool {
 
 /// Opens the native menu on the stream window thread. The window handle must
 /// remain valid for the duration of the menu, and state must be readable.
+/// A supplied callback and its context must remain valid until this call returns.
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_stream_menu_show(
     window: Handle,
     state: *const MenuState,
+    tick: Option<MenuTick>,
+    context: *mut c_void,
 ) -> MenuAction {
     let (Some(state), Some(menu)) = (state.as_ref(), Menu::new()) else {
         return MenuAction::default();
@@ -356,7 +377,19 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
     }
     // A foreground owner can dismiss the popup with a click outside it.
     SetForegroundWindow(window);
+    MENU_TICK.set(tick.map(|callback| (callback, context)));
+    // The native menu runs its own message loop. Keep the stream's main-thread
+    // renderer active while that loop owns the thread.
+    let timer = if tick.is_some() {
+        SetTimer(null_mut(), 0, 10, Some(menu_timer_tick))
+    } else {
+        0
+    };
     let selected = TrackPopupMenuEx(menu.0, 0x180 | 0x04, point.x, point.y, window, null_mut());
+    if timer != 0 {
+        KillTimer(null_mut(), timer);
+    }
+    MENU_TICK.set(None);
     PostMessageW(window, 0, 0, 0); // WM_NULL lets the owner process the end of the menu loop.
     menu_action(selected as usize)
 }

@@ -42,11 +42,14 @@ typedef struct {
     int32_t value;
 } PlStreamMenuAction;
 
+typedef bool (*PlStreamMenuTick)(void* context);
+
 int32_t pl_client_stream_bar_width(void);
 int32_t pl_client_stream_bar_height(void);
 int32_t pl_client_stream_bar_hit(int32_t window_width, int32_t x, int32_t y);
 bool pl_client_stream_bar_draw(uint32_t* pixels, size_t pixel_count, bool chinese);
-PlStreamMenuAction pl_client_stream_menu_show(void* window, const PlStreamMenuState* state);
+PlStreamMenuAction pl_client_stream_menu_show(void* window, const PlStreamMenuState* state,
+                                              PlStreamMenuTick tick, void* context);
 void pl_client_stream_display_reset(void);
 void pl_client_stream_display_queue(int32_t value);
 int32_t pl_client_stream_display_take(void);

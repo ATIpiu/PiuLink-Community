@@ -291,7 +291,7 @@ index 2017af9c..e51126d6 100644
 +
 +constexpr int SDL_CODE_STREAM_FPS_CHANGED = 111;
 diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
-index 25199282..f7ff7766 100644
+index 25199282..1388d179 100644
 --- a/app/streaming/session.cpp
 +++ b/app/streaming/session.cpp
 @@ -18,6 +18,8 @@
@@ -303,7 +303,7 @@ index 25199282..f7ff7766 100644
  // Scaling the icon down on Win32 looks dreadful, so render at lower res
  #define ICON_SIZE 32
  #else
-@@ -1427,17 +1429,78 @@ void Session::updateOptimalWindowDisplayMode()
+@@ -1427,17 +1429,93 @@ void Session::updateOptimalWindowDisplayMode()
      SDL_SetWindowDisplayMode(m_Window, &bestMode);
  }
  
@@ -350,7 +350,22 @@ index 25199282..f7ff7766 100644
 +    updateFullscreenBarCursor(false);
 +    m_InputHandler->raiseAllKeys();
 +    m_InputHandler->setCaptureActive(false);
-+    const auto action = pl_client_stream_menu_show(info.info.win.window, &state);
++    const auto renderWhileMenuOpen = [](void* context) {
++        if (SDL_HasEvent(SDL_QUIT)) {
++            return false;
++        }
++        auto* session = static_cast<Session*>(context);
++        if (session->m_VideoDecoder) {
++            // The Windows menu dispatches messages independently of the SDL loop.
++            // Drop only the frame wakeups consumed by this callback.
++            SDL_FilterEvents([](void*, SDL_Event* event) {
++                return event->type == SDL_USEREVENT && event->user.code == SDL_CODE_FRAME_READY ? 0 : 1;
++            }, nullptr);
++            session->m_VideoDecoder->renderFrameOnMainThread();
++        }
++        return true;
++    };
++    const auto action = pl_client_stream_menu_show(info.info.win.window, &state, renderWhileMenuOpen, this);
 +    switch (action.kind) {
 +    case PL_STREAM_MENU_FULLSCREEN:
 +        toggleFullscreen();
@@ -386,7 +401,7 @@ index 25199282..f7ff7766 100644
  
  void Session::updateFullscreenBarCursor(bool overButton)
  {
-@@ -1472,9 +1535,13 @@ void Session::toggleFullscreen()
+@@ -1472,9 +1550,13 @@ void Session::toggleFullscreen()
  
      // Actually enter/leave fullscreen
      updateFullscreenBarCursor(false);
@@ -401,7 +416,7 @@ index 25199282..f7ff7766 100644
  
  #ifdef Q_OS_DARWIN
      // SDL on macOS has a bug that causes the window size to be reset to crazy
-@@ -1985,7 +2052,11 @@ void Session::execInternal()
+@@ -1985,7 +2067,11 @@ void Session::execInternal()
          SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
      }
  
@@ -413,7 +428,7 @@ index 25199282..f7ff7766 100644
  
      bool needsFirstEnterCapture = false;
      bool needsPostDecoderCreationCapture = false;
-@@ -2088,6 +2159,15 @@ void Session::execInternal()
+@@ -2088,6 +2174,15 @@ void Session::execInternal()
                          m_ActiveVideoWidth, m_ActiveVideoHeight);
              event.type = SDL_RENDER_DEVICE_RESET;
          }
@@ -429,7 +444,7 @@ index 25199282..f7ff7766 100644
          switch (event.type) {
          case SDL_QUIT:
              SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-@@ -2134,6 +2214,7 @@ void Session::execInternal()
+@@ -2134,6 +2229,7 @@ void Session::execInternal()
              // Early handling of some events
              switch (event.window.event) {
              case SDL_WINDOWEVENT_FOCUS_LOST:
@@ -437,7 +452,7 @@ index 25199282..f7ff7766 100644
                  updateFullscreenBarCursor(false);
                  if (m_Preferences->muteOnFocusLoss) {
                      m_AudioMuted.store(true, std::memory_order_relaxed);
-@@ -2292,7 +2373,7 @@ void Session::execInternal()
+@@ -2292,7 +2388,7 @@ void Session::execInternal()
                  // than the display.
                  int displayHz = StreamUtils::getDisplayRefreshRate(m_Window);
                  bool enableVsync = m_Preferences->enableVsync;
@@ -446,7 +461,7 @@ index 25199282..f7ff7766 100644
                      SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                                  "Disabling V-sync because refresh rate limit exceeded");
                      enableVsync = false;
-@@ -2345,16 +2426,25 @@ void Session::execInternal()
+@@ -2345,16 +2441,25 @@ void Session::execInternal()
          case SDL_MOUSEBUTTONUP:
              presence.runCallbacks();
              if (event.button.button == SDL_BUTTON_LEFT) {
@@ -477,7 +492,7 @@ index 25199282..f7ff7766 100644
                      }
                      break;
                  }
-@@ -2362,7 +2452,7 @@ void Session::execInternal()
+@@ -2362,7 +2467,7 @@ void Session::execInternal()
              m_InputHandler->handleMouseButtonEvent(&event.button);
              break;
          case SDL_MOUSEMOTION:
