@@ -1,0 +1,46 @@
+diff --git a/src/ControlStream.c b/src/ControlStream.c
+--- a/src/ControlStream.c
++++ b/src/ControlStream.c
+@@ -1,5 +1,5 @@
+ #include "Limelight-internal.h"
+-static int piulinkAck[4];
++static int piulinkAck[5];
+ static PLT_MUTEX piulinkAckMutex;
+ 
+ static void storePiuLinkAck(int operation, int value) {
+@@ -285,7 +285,7 @@
+ // Initializes the control stream
+ int initializeControlStream(void) {
+     PltCreateMutex(&piulinkAckMutex);
+-    for (int i = 0; i < 4; i++) piulinkAck[i] = -1;
++    for (int i = 0; i < 5; i++) piulinkAck[i] = -1;
+     stopping = false;
+     PltCreateEvent(&idrFrameRequiredEvent);
+     LbqInitializeLinkedBlockingQueue(&invalidReferenceFrameTuples, 20);
+@@ -824,7 +824,7 @@
+ }
+ 
+ int LiSendPiuLinkControl(int operation, int value) {
+-    if (operation < 0 || operation > 3 || !encryptedControlStream || !IS_SUNSHINE()) return -1;
++    if (operation < 0 || operation >= 5 || !encryptedControlStream || !IS_SUNSHINE()) return -1;
+     uint32_t payload[2] = { LE32(operation), LE32(value) };
+     storePiuLinkAck(operation, -1);
+     return sendMessageAndForget(0x55A0, sizeof(payload), payload, 0, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
+@@ -832,7 +832,7 @@
+ 
+ int LiGetPiuLinkAck(int operation) {
+     int value;
+-    if (operation < 0 || operation > 3) return -1;
++    if (operation < 0 || operation >= 5) return -1;
+     PltLockMutex(&piulinkAckMutex);
+     value = piulinkAck[operation];
+     PltUnlockMutex(&piulinkAckMutex);
+@@ -1215,7 +1215,7 @@
+                 uint32_t words[2];
+                 memcpy(words, ctlHdr + 1, sizeof(words));
+                 uint32_t operation = LE32(words[0]);
+-                if (operation < 4) storePiuLinkAck(operation, (int)LE32(words[1]));
++                if (operation < 5) storePiuLinkAck(operation, (int)LE32(words[1]));
+             }
+             // The actual client callback will be invoked in the async callback thread.
+             if (ctlHdr->type == packetTypes[IDX_HDR_INFO]) {
