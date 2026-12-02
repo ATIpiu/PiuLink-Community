@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
 struct Display {
@@ -19,6 +20,12 @@ struct Display {
 }
 
 pub(crate) struct Inventory(Vec<Display>);
+
+pub(crate) struct PreparedDisplay {
+    pub request: Uuid,
+    pub display: u32,
+    pub permit: Option<Zeroizing<String>>,
+}
 
 #[derive(Debug)]
 pub(crate) struct SelectionError {
@@ -154,7 +161,7 @@ impl Inventory {
         &self,
         body: &[u8],
         fallback: Option<u32>,
-    ) -> Result<(Uuid, u32), SelectionError> {
+    ) -> Result<PreparedDisplay, SelectionError> {
         let request: Selection = serde_json::from_slice(body).map_err(|_| INVALID)?;
         let id = request_id(&request.request_id)?;
         if request.exclusive
@@ -163,7 +170,6 @@ impl Inventory {
             || request.width.is_some()
             || request.height.is_some()
             || request.fps.is_some()
-            || request.access_permit.is_some()
         {
             return Err(UNSUPPORTED);
         }
@@ -185,7 +191,11 @@ impl Inventory {
         let target = target
             .filter(|id| self.0.iter().any(|display| display.id == *id))
             .ok_or(UNSUPPORTED)?;
-        Ok((id, target))
+        Ok(PreparedDisplay {
+            request: id,
+            display: target,
+            permit: request.access_permit.map(Zeroizing::new),
+        })
     }
 }
 
@@ -211,7 +221,7 @@ mod tests {
             inventory
                 .selection(body.to_string().as_bytes(), None)
                 .unwrap()
-                .1,
+                .display,
             2
         );
         let body = json!({"requestId": REQUEST, "deviceId": null, "exclusive": false});
@@ -219,14 +229,14 @@ mod tests {
             inventory
                 .selection(body.to_string().as_bytes(), Some(2))
                 .unwrap()
-                .1,
+                .display,
             2
         );
         assert_eq!(
             inventory
                 .selection(body.to_string().as_bytes(), None)
                 .unwrap()
-                .1,
+                .display,
             1
         );
     }
@@ -237,12 +247,12 @@ mod tests {
         for request in [
             json!({"requestId": REQUEST, "deviceId": "macos:3"}),
             json!({"requestId": REQUEST, "deviceId": "macos:2", "exclusive": true}),
-            json!({"requestId": REQUEST, "deviceId": "macos:2", "accessPermit": "unexpected"}),
         ] {
             assert_eq!(
                 inventory
                     .selection(request.to_string().as_bytes(), None)
-                    .unwrap_err()
+                    .err()
+                    .unwrap()
                     .status,
                 409
             );

@@ -88,6 +88,15 @@ impl Identity {
         self.authorize_named(pem, "Paired client")
     }
     pub fn authorize_named(&self, pem: &str, name: &str) -> Result<()> {
+        self.authorize_with_mode(pem, name, false)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn authorize_device_access(&self, pem: &str, name: &str) -> Result<()> {
+        self.authorize_with_mode(pem, name, true)
+    }
+
+    fn authorize_with_mode(&self, pem: &str, name: &str, access_only: bool) -> Result<()> {
         let _writer = self.writer.lock().unwrap();
         let der = certificate(pem.as_bytes())?;
         let mut state = read_profile(&self.path)?;
@@ -97,7 +106,8 @@ impl Identity {
         }
         let list = devices.as_array_mut().context("invalid device list")?;
         let mut paired = false;
-        for d in list.iter() {
+        let mut promoted = false;
+        for d in list.iter_mut() {
             if certificate(
                 d["cert"]
                     .as_str()
@@ -107,12 +117,21 @@ impl Identity {
             {
                 ensure!(enabled(d), "device is disabled");
                 paired = true;
+                if !access_only && device_access_only(d) {
+                    d.as_object_mut().unwrap().remove("device_access_only");
+                    promoted = true;
+                }
             }
         }
-        if paired {
+        if !paired {
+            let mut device = json!({"uuid":Uuid::new_v4().to_string(),"name":name,"cert":pem,"enabled":true});
+            if access_only {
+                device["device_access_only"] = json!(true);
+            }
+            list.push(device);
+        } else if !promoted {
             return Ok(());
         }
-        list.push(json!({"uuid":Uuid::new_v4().to_string(),"name":name,"cert":pem,"enabled":true}));
         save(&self.path, &state)
     }
 
@@ -151,6 +170,25 @@ impl Identity {
         paired_clients::authorized(&self.state()?, owner)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn authorized_for_mode(&self, owner: &[u8], access_enabled: bool) -> Result<bool> {
+        let state = self.state()?;
+        if !paired_clients::authorized(&state, owner)? {
+            return Ok(false);
+        }
+        if access_enabled {
+            return Ok(true);
+        }
+        for device in state["root"]["named_devices"].as_array().into_iter().flatten() {
+            if !device_access_only(device)
+                && certificate(device["cert"].as_str().context("invalid stored certificate")?.as_bytes())?.as_ref() == owner
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     #[cfg(windows)]
     pub fn change_password(
         &self,
@@ -180,16 +218,29 @@ impl Identity {
     }
 
     pub fn change_clients(&self, change: paired_clients::Change<'_>) -> Result<paired_clients::ChangeResult> {
+        self.change_clients_with(change, |_| Ok(()))
+    }
+
+    pub(crate) fn change_clients_with(
+        &self,
+        change: paired_clients::Change<'_>,
+        before_save: impl FnOnce(&[CertificateDer<'static>]) -> Result<()>,
+    ) -> Result<paired_clients::ChangeResult> {
         let _writer = self.writer.lock().unwrap();
         let mut state = read_profile(&self.path)?;
         let result = paired_clients::change(&mut state, change)?;
         if result.found {
+            before_save(&result.revoked)?;
             save(&self.path, &state)?;
         }
         Ok(result)
     }
 
     pub fn tls(&self) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
+        self.tls_for_mode(true)
+    }
+
+    pub(crate) fn tls_for_mode(&self, access_enabled: bool) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
         let state = self.state()?;
         let mut trusted = Vec::new();
         let mut disabled = Vec::new();
@@ -204,9 +255,9 @@ impl Identity {
                     .context("invalid stored certificate")?
                     .as_bytes(),
             )?;
-            if enabled(d) {
+            if enabled(d) && (access_enabled || !device_access_only(d)) {
                 trusted.push(der);
-            } else {
+            } else if !enabled(d) {
                 disabled.push(der);
             }
         }
@@ -225,6 +276,10 @@ impl Identity {
             .with_single_cert(vec![certificate(&self.public_pem)?], key)?;
         Ok((Arc::new(tls), trusted))
     }
+}
+
+fn device_access_only(device: &Value) -> bool {
+    device.get("device_access_only").is_some_and(|value| value.as_bool() != Some(false))
 }
 
 fn read_profile(path: &Path) -> Result<Value> {

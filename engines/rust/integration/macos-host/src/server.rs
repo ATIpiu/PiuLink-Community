@@ -1,15 +1,22 @@
 use crate::{
     applications::{Application, Catalog},
     codec_support::CodecSupport,
+    device_access::{
+        read_frame, write_frame, Approval, Authority, ChallengeResponse, Channel, Decision,
+        Outcome, Proof, Reply,
+    },
     displays::{self, Inventory},
     enrollment::{Enrollment, Query},
+    enrollment_transport::{self, AUTHENTICATE, DISCOVER, TLS_HANDSHAKE},
     identity::Identity,
     paired_clients,
     session::{LaunchApplication, Sessions},
 };
 use anyhow::{bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use fs2::FileExt;
-use rustls::{ServerConnection, StreamOwned};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,7 +31,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -36,6 +43,8 @@ const HELP: &str =
     "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID]";
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
+const MAX_ACCESS_CLIENTS: usize = 8;
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(25);
 const REQUEST_LIMIT: usize = 24 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const COMPANION_OFFSET: u16 = 22;
@@ -115,6 +124,10 @@ pub(crate) fn run() -> Result<()> {
     }
     let options = Options::parse(args)?;
     let identity = prepare_profile(&options.profile)?;
+    let authority = Authority::open(
+        &options.profile,
+        &enrollment_transport::host_spki(&identity)?,
+    )?;
     let http =
         TcpListener::bind((options.bind, options.port)).context("GameStream HTTP listener")?;
     let https =
@@ -126,14 +139,17 @@ pub(crate) fn run() -> Result<()> {
     }
     let codecs = probe_codecs(&options.capture);
     let host = Arc::new(Host {
+        enrollment_tls: enrollment_transport::tls(&identity)?,
         identity,
         catalog: Catalog::new(&options.profile),
         enrollment: Enrollment::default(),
+        authority,
         access: Mutex::new(AccessState::default()),
         sessions: Sessions::new(options.capture, options.port, codecs, options.display),
         name: options.name,
         port: options.port,
         connections: AtomicUsize::new(0),
+        access_connections: AtomicUsize::new(0),
         stopped: AtomicBool::new(false),
     });
     let _discovery = advertise(options.bind, &host.name, host.port);
@@ -144,7 +160,7 @@ pub(crate) fn run() -> Result<()> {
         for (listener, protocol) in [
             (&http, Protocol::Http),
             (&https, Protocol::GameStreamTls),
-            (&companion, Protocol::CompanionTls),
+            (&companion, Protocol::Companion),
         ] {
             match listener.accept() {
                 Ok((stream, _)) => host.accept(stream, protocol),
@@ -342,11 +358,14 @@ struct Host {
     identity: Identity,
     catalog: Catalog,
     enrollment: Enrollment,
+    enrollment_tls: Arc<ServerConfig>,
+    authority: Authority,
     access: Mutex<AccessState>,
     sessions: Sessions,
     name: String,
     port: u16,
     connections: AtomicUsize,
+    access_connections: AtomicUsize,
     stopped: AtomicBool,
 }
 
@@ -354,25 +373,34 @@ struct Host {
 enum Protocol {
     Http,
     GameStreamTls,
-    CompanionTls,
+    Companion,
 }
 
 #[derive(Default)]
 struct AccessState {
     pending_display: Option<DisplayLease>,
+    approval: Option<PendingApproval>,
+}
+
+struct PendingApproval {
+    id: Uuid,
+    owner: [u8; 32],
+    can_trust: bool,
+    sender: Option<mpsc::SyncSender<Decision>>,
 }
 
 struct DisplayLease {
     request: Uuid,
     owner: [u8; 32],
     address: IpAddr,
+    local: IpAddr,
     display: u32,
     expires: Instant,
 }
 
 impl DisplayLease {
-    fn matches(&self, request: Uuid, owner: [u8; 32], address: IpAddr) -> bool {
-        self.request == request && self.owner == owner && self.address == address
+    fn same_peer(&self, owner: [u8; 32], remote: IpAddr, local: IpAddr) -> bool {
+        self.owner == owner && self.address == remote && self.local == local
     }
 }
 
@@ -382,37 +410,51 @@ impl AccessState {
             .take_if(|lease| lease.expires <= Instant::now());
     }
 
-    fn prepare(&mut self, request: Uuid, owner: [u8; 32], address: IpAddr, display: u32) -> bool {
+    fn can_prepare(&mut self, request: Uuid, channel: Channel, display: u32) -> bool {
         self.expire();
-        if let Some(lease) = &self.pending_display {
-            return lease.matches(request, owner, address) && lease.display == display;
+        self.pending_display.as_ref().is_none_or(|lease| {
+            lease.request == request
+                && lease.display == display
+                && lease.same_peer(channel.owner, channel.remote, channel.local)
+        })
+    }
+
+    fn prepare(&mut self, request: Uuid, channel: Channel, display: u32) {
+        if self.pending_display.is_some() {
+            return;
         }
         self.pending_display = Some(DisplayLease {
             request,
-            owner,
-            address,
+            owner: channel.owner,
+            address: channel.remote,
+            local: channel.local,
             display,
             expires: Instant::now() + DISPLAY_LEASE_LIFETIME,
         });
-        true
     }
 
-    fn consume(&mut self, request: Uuid, owner: [u8; 32], address: IpAddr) -> Option<u32> {
+    fn consume(&mut self, request: Uuid, channel: Channel) -> Option<u32> {
         self.expire();
         self.pending_display
-            .take_if(|lease| lease.matches(request, owner, address))
+            .take_if(|lease| {
+                lease.request == request
+                    && lease.same_peer(channel.owner, channel.remote, channel.local)
+            })
             .map(|lease| lease.display)
     }
 
     fn launch_display(
         &mut self,
         request: Option<&str>,
-        owner: [u8; 32],
-        address: IpAddr,
+        channel: Channel,
+        required: bool,
     ) -> Option<Option<u32>> {
         if let Some(value) = request.filter(|value| !value.is_empty()) {
             let id = Uuid::parse_str(value).ok()?;
-            return self.consume(id, owner, address).map(Some);
+            return self.consume(id, channel).map(Some);
+        }
+        if required {
+            return None;
         }
         // A receiver that ignores an explicitly prepared screen must never
         // start capturing the owner's default screen by omitting the lease ID.
@@ -420,17 +462,16 @@ impl AccessState {
         let pending_for_peer = self
             .pending_display
             .as_ref()
-            .is_some_and(|lease| lease.owner == owner && lease.address == address);
+            .is_some_and(|lease| lease.owner == channel.owner && lease.address == channel.remote);
         (!pending_for_peer).then_some(None)
     }
 
-    fn abort(&mut self, request: Uuid, owner: [u8; 32], address: IpAddr) -> bool {
+    fn abort(&mut self, request: Uuid, channel: Channel) -> bool {
         self.expire();
-        if self
-            .pending_display
-            .as_ref()
-            .is_none_or(|lease| lease.matches(request, owner, address))
-        {
+        if self.pending_display.as_ref().is_none_or(|lease| {
+            lease.request == request
+                && lease.same_peer(channel.owner, channel.remote, channel.local)
+        }) {
             self.pending_display = None;
             true
         } else {
@@ -441,6 +482,30 @@ impl AccessState {
 
 fn certificate_owner(certificate: &[u8]) -> [u8; 32] {
     Sha256::digest(certificate).into()
+}
+
+fn observed_channel(certificate: &[u8], local: IpAddr, remote: IpAddr) -> Channel {
+    Channel {
+        owner: certificate_owner(certificate),
+        local,
+        remote,
+        local_route: enrollment_transport::local_route(local, remote),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceAccessSettings {
+    enabled: bool,
+    password: Option<String>,
+}
+
+struct AccessConnection<'a>(&'a AtomicUsize);
+
+impl Drop for AccessConnection<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 struct Connection(Arc<Host>);
@@ -478,14 +543,7 @@ impl Host {
                 }
                 Some(command @ ("apps" | "publish-app" | "unpublish-app")) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
-                        let payload = line
-                            .trim_ascii_start()
-                            .strip_prefix(command)
-                            .unwrap()
-                            .trim_ascii_start()
-                            .strip_prefix(request)
-                            .unwrap()
-                            .trim_ascii();
+                        let payload = command_payload(&line, command, request);
                         let reply = match self.app_command(command, payload) {
                             Ok(apps) => json!({"ok": true, "apps": apps}),
                             Err(error) => json!({"ok": false, "error": error.to_string()}),
@@ -493,9 +551,23 @@ impl Host {
                         println!("App reply {request} {reply}");
                     }
                 }
+                Some(
+                    command @ ("device-access" | "device-access-set" | "device-access-decide"),
+                ) => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let payload = command_payload(&line, command, request);
+                        let reply = match self.device_access_command(command, payload) {
+                            Ok(settings) => json!({"ok": true, "settings": settings}),
+                            Err(error) => json!({"ok": false, "error": error.to_string()}),
+                        };
+                        println!("Device access reply {request} {reply}");
+                    }
+                }
                 Some(nonce) => {
                     if let (Some(pin), None) = (parts.next(), parts.next()) {
-                        if self.enrollment.approve(nonce, pin).is_err() {
+                        let _access = self.access.lock().unwrap();
+                        if self.authority.enabled() || self.enrollment.approve(nonce, pin).is_err()
+                        {
                             println!("Pairing PIN rejected: {nonce}");
                         } else {
                             println!("Pairing PIN submitted: {nonce}");
@@ -506,6 +578,64 @@ impl Host {
             }
         }
         self.stopped.store(true, Ordering::Release);
+    }
+
+    fn device_access_command(&self, command: &str, payload: &str) -> Result<Value> {
+        let mut access = self.access.lock().unwrap();
+        match command {
+            "device-access" if payload.is_empty() => (),
+            "device-access-set" => {
+                ensure!(payload.len() <= 4096, "Invalid device access settings");
+                let settings: DeviceAccessSettings = serde_json::from_str(payload)
+                    .map_err(|_| anyhow::anyhow!("Invalid device access settings"))?;
+                let password = settings.password.map(Zeroizing::new);
+                let changed = settings.enabled != self.authority.enabled() || password.is_some();
+                let password = password.as_ref().map(|value| value.as_str());
+                self.authority.configure(settings.enabled, password)?;
+                if changed {
+                    access.pending_display = None;
+                    if let Some(approval) = &mut access.approval {
+                        approval.sender.take();
+                    }
+                    self.enrollment.cancel_pending();
+                }
+            }
+            "device-access-decide" => {
+                let mut fields = payload.split_ascii_whitespace();
+                let id = fields
+                    .next()
+                    .filter(|id| valid_command_id(id))
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .context("Invalid approval ID")?;
+                let choice = match (fields.next(), fields.next()) {
+                    (Some("once"), None) => Decision::Once,
+                    (Some("trust"), None) => Decision::Trust,
+                    (Some("deny"), None) => Decision::Deny,
+                    _ => bail!("Invalid owner decision"),
+                };
+                let pending = access
+                    .approval
+                    .as_mut()
+                    .filter(|pending| pending.id == id)
+                    .context("Approval is no longer pending")?;
+                ensure!(
+                    pending.can_trust || !matches!(choice, Decision::Trust),
+                    "This request can only be approved once"
+                );
+                pending
+                    .sender
+                    .take()
+                    .context("Approval is no longer pending")?
+                    .send(choice)
+                    .map_err(|_| anyhow::anyhow!("Client no longer waiting for approval"))?;
+            }
+            _ => bail!("Invalid device access command"),
+        }
+        Ok(json!({
+            "enabled": self.authority.enabled(),
+            "hasPassword": self.authority.has_password(),
+            "hostFingerprint": self.authority.host_pin(),
+        }))
     }
 
     fn app_command(&self, command: &str, payload: &str) -> Result<Vec<Application>> {
@@ -590,7 +720,20 @@ impl Host {
         // Hold the admission lock through the durable update and session stop.
         // An in-flight HTTPS request must check the current identity again.
         let mut access = self.access.lock().unwrap();
-        let result = self.identity.change_clients(change)?;
+        let result = self.identity.change_clients_with(change, |revoked| {
+            for certificate in revoked {
+                let owner = certificate_owner(certificate.as_ref());
+                self.authority.revoke(owner)?;
+                if let Some(approval) = access
+                    .approval
+                    .as_mut()
+                    .filter(|approval| approval.owner == owner)
+                {
+                    approval.sender.take();
+                }
+            }
+            Ok(())
+        })?;
         ensure!(result.found, "Device is no longer paired");
         access.pending_display.take_if(|lease| {
             result
@@ -629,21 +772,40 @@ impl Host {
         if protocol == Protocol::Http {
             return self.request(&mut socket, local, remote, None, deadline);
         }
-        let (tls, paired) = self.identity.tls()?;
-        let mut connection = ServerConnection::new(tls)?;
-        while connection.is_handshaking() {
-            ensure!(Instant::now() < deadline, "TLS handshake timed out");
-            connection.complete_io(&mut socket)?;
+        if protocol == Protocol::Companion {
+            let mut prefix = [0];
+            if socket.peek(&mut prefix)? != 1 {
+                return Ok(());
+            }
+            match prefix[0] {
+                DISCOVER
+                    if self.authority.enabled()
+                        && enrollment_transport::local_route(local.ip(), remote) =>
+                {
+                    socket.read_exact(&mut prefix)?;
+                    socket.write_all(self.authority.host_pin().as_bytes())?;
+                    return Ok(());
+                }
+                AUTHENTICATE
+                    if self.authority.enabled()
+                        && enrollment_transport::local_route(local.ip(), remote) =>
+                {
+                    socket.read_exact(&mut prefix)?;
+                    return self.serve_device_access(socket, local.ip(), remote, deadline);
+                }
+                TLS_HANDSHAKE => (),
+                _ => return Ok(()),
+            }
         }
-        let owner = connection
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .context("unpaired connection")?;
-        ensure!(paired.contains(owner), "client certificate is not paired");
-        let owner = owner.as_ref().to_vec();
-        let mut stream = StreamOwned::new(connection, socket);
-        if protocol == Protocol::CompanionTls {
-            self.companion_request(&mut stream, remote, &owner, deadline)?;
+        let (tls, paired) = self.identity.tls_for_mode(self.authority.enabled())?;
+        let mut stream = handshake(socket, tls, deadline)?;
+        let owner = peer_certificate(&stream)?;
+        ensure!(
+            paired.iter().any(|cert| cert.as_ref() == owner),
+            "client certificate is not paired"
+        );
+        if protocol == Protocol::Companion {
+            self.companion_request(&mut stream, local.ip(), remote, &owner, deadline)?;
         } else {
             self.request(&mut stream, local, remote, Some(&owner), deadline)?;
         }
@@ -652,9 +814,147 @@ impl Host {
         Ok(())
     }
 
+    fn serve_device_access(
+        &self,
+        socket: TcpStream,
+        local: IpAddr,
+        remote: IpAddr,
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.access_connections.fetch_add(1, Ordering::Acquire) >= MAX_ACCESS_CLIENTS {
+            self.access_connections.fetch_sub(1, Ordering::Release);
+            return Ok(());
+        }
+        let _slot = AccessConnection(&self.access_connections);
+        let mut stream = handshake(socket, self.enrollment_tls.clone(), deadline)?;
+        let certificate = peer_certificate(&stream)?;
+        let channel = observed_channel(&certificate, local, remote);
+        let challenge = self.authority.begin(channel, true);
+        let response = write_frame(
+            &mut stream,
+            &ChallengeResponse {
+                nonce: challenge.as_ref().map(|challenge| challenge.nonce.as_str()),
+            },
+        );
+        if let Some(challenge) = challenge {
+            let result = response.and_then(|()| {
+                let proof = read_frame::<Proof>(&mut DeadlineReader {
+                    stream: &mut stream,
+                    deadline,
+                })?;
+                let outcome = self.authority.evaluate(&challenge, proof)?;
+                let outcome = match outcome {
+                    Outcome::Approval(approval) => {
+                        self.wait_owner(&mut stream, channel, approval)?
+                    }
+                    outcome => outcome,
+                };
+                let reply = match outcome {
+                    Outcome::Reply(reply) => reply,
+                    Outcome::Enrollment(enrollment) => {
+                        let _access = self.access.lock().unwrap();
+                        self.authority
+                            .enroll(enrollment, |name| {
+                                self.identity
+                                    .authorize_device_access(&certificate_pem(&certificate), name)
+                            })
+                            .unwrap_or_else(|error| {
+                                eprintln!("Device access enrollment failed: {error}");
+                                Reply::new("Unavailable")
+                            })
+                    }
+                    Outcome::Approval(_) => Reply::new("Unavailable"),
+                };
+                write_frame(&mut stream, &reply)
+            });
+            self.authority.end(challenge.id);
+            result?;
+        } else {
+            response?;
+        }
+        stream.conn.send_close_notify();
+        stream.flush()?;
+        Ok(())
+    }
+
+    fn wait_owner(
+        &self,
+        stream: &mut StreamOwned<ServerConnection, TcpStream>,
+        channel: Channel,
+        approval: Approval,
+    ) -> Result<Outcome> {
+        stream
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(100)))?;
+        let id = approval.id;
+        let receiver = {
+            let mut access = self.access.lock().unwrap();
+            if !self.authority.enabled() {
+                return Ok(Outcome::Reply(Reply::new("Unavailable")));
+            }
+            if access.approval.is_some() {
+                return Ok(Outcome::Reply(Reply::new("RateLimited")));
+            }
+            let (sender, receiver) = mpsc::sync_channel(1);
+            access.approval = Some(PendingApproval {
+                id,
+                owner: channel.owner,
+                sender: Some(sender),
+                can_trust: approval.can_trust,
+            });
+            let event = json!({
+                "id": id.to_string(),
+                "name": approval.name,
+                "address": channel.remote.to_string(),
+                "fingerprint": approval.can_trust.then_some(approval.fingerprint.as_str()),
+                "canTrust": approval.can_trust,
+            });
+            println!("Device access approval {event}");
+            receiver
+        };
+        let deadline = Instant::now() + APPROVAL_TIMEOUT;
+        let mut heartbeat = [0];
+        let decision = loop {
+            if Instant::now() >= deadline {
+                break Err("ApprovalTimedOut");
+            }
+            if self.stopped.load(Ordering::Acquire) {
+                break Err("ApprovalInterrupted");
+            }
+            match receiver.try_recv() {
+                Ok(decision) => break Ok(decision),
+                Err(mpsc::TryRecvError::Disconnected) => break Err("ApprovalInterrupted"),
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
+            match stream.read(&mut heartbeat) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    ()
+                }
+                _ => break Err("ApprovalInterrupted"),
+            }
+        };
+        {
+            let mut access = self.access.lock().unwrap();
+            access.approval.take();
+            println!("Device access approval ended {id}");
+        }
+        match decision {
+            Ok(decision) => self.authority.decide(approval, decision),
+            Err(status) => Ok(Outcome::Reply(Reply::new(status))),
+        }
+    }
+
     fn companion_request(
         &self,
         stream: &mut (impl Read + Write),
+        local: IpAddr,
         remote: IpAddr,
         certificate: &[u8],
         deadline: Instant,
@@ -665,7 +965,7 @@ impl Host {
                 return companion_reply(stream, error.status, json!({"error": error.code}), None)
             }
         };
-        let (status, body) = self.companion_response(&request, remote, certificate)?;
+        let (status, body) = self.companion_response(&request, local, remote, certificate)?;
         let allow = (status == 405).then_some(if request.path == "/v1/displays" {
             "GET"
         } else {
@@ -677,14 +977,16 @@ impl Host {
     fn companion_response(
         &self,
         request: &CompanionRequest,
+        local: IpAddr,
         remote: IpAddr,
         certificate: &[u8],
     ) -> Result<(u16, Value)> {
         let mut access = self.access.lock().unwrap();
-        if !self.identity.authorized(certificate)? {
+        let protected = self.authority.enabled();
+        if !self.identity.authorized_for_mode(certificate, protected)? {
             return Ok((403, json!({"error": "device_not_paired"})));
         }
-        let owner = certificate_owner(certificate);
+        let channel = observed_channel(certificate, local, remote);
         let fallback = self.sessions.configured_display();
         let response = match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/v1/displays") => match Inventory::read(self.sessions.capture_path()) {
@@ -705,16 +1007,35 @@ impl Host {
                         return Ok((503, json!({"error": "display_inventory_unavailable"})));
                     }
                 };
-                match inventory.selection(&request.body, fallback) {
-                    Ok((id, display)) if access.prepare(id, owner, remote, display) => {
-                        (200, json!({"status": "ready"}))
-                    }
-                    Ok(_) => (409, json!({"error": "display_preparing"})),
-                    Err(error) => (error.status, json!({"error": error.code})),
+                let prepared = match inventory.selection(&request.body, fallback) {
+                    Ok(prepared) => prepared,
+                    Err(error) => return Ok((error.status, json!({"error": error.code}))),
+                };
+                if !access.can_prepare(prepared.request, channel, prepared.display) {
+                    return Ok((
+                        409,
+                        json!({"error": "display_preparing", "retrySamePermit": protected}),
+                    ));
                 }
+                let authorized = match prepared.permit.as_ref() {
+                    Some(permit) if protected => {
+                        self.authority.reserve(permit, channel, prepared.request)
+                            && self.authority.consume(permit, channel, prepared.request)
+                    }
+                    None => !protected,
+                    _ => false,
+                };
+                if !authorized {
+                    return Ok((403, json!({"error": "device_authorization_required"})));
+                }
+                access.prepare(prepared.request, channel, prepared.display);
+                (
+                    200,
+                    json!({"status": "ready", "requestId": prepared.request.to_string()}),
+                )
             }
             ("POST", "/v1/displays/lease") => match displays::abort_request(&request.body) {
-                Ok(id) if access.abort(id, owner, remote) => (200, json!({"status": "accepted"})),
+                Ok(id) if access.abort(id, channel) => (200, json!({"status": "accepted"})),
                 Ok(_) => (409, json!({"status": "conflict"})),
                 Err(error) => (error.status, json!({"error": error.code})),
             },
@@ -761,28 +1082,19 @@ impl Host {
                 "duplicate query field"
             );
         }
-        let paired = owner.filter(|cert| self.identity.authorized(cert).unwrap_or(false));
+        let paired = owner.filter(|cert| self.admitted(cert).unwrap_or(false));
         let (code, body) = match (path, paired) {
             ("/serverinfo", paired) => (
                 200,
                 self.server_info(local, paired.is_some() && args.contains_key("uniqueid")),
             ),
-            ("/pair", None) if owner.is_none() => {
-                match self.enrollment.handle(&self.identity, remote, &args) {
-                    Ok(("", _)) => {
-                        println!("Client paired: {remote}");
-                        (200, "<paired>1</paired>".into())
-                    }
-                    Ok((tag, value)) => (200, format!("<paired>1</paired><{tag}>{value}</{tag}>")),
-                    Err(_) => (400, "<paired>0</paired>".into()),
-                }
-            }
+            ("/pair", None) if owner.is_none() => self.legacy_pair(remote, &args),
             ("/pair", Some(_)) if args.get("phrase").is_some_and(|v| v == "pairchallenge") => {
                 (200, "<paired>1</paired>".into())
             }
             ("/applist", Some(cert)) => {
                 let _access = self.access.lock().unwrap();
-                if self.identity.authorized(cert)? {
+                if self.admitted(cert)? {
                     (200, self.application_list())
                 } else {
                     (403, String::new())
@@ -793,7 +1105,8 @@ impl Host {
                 self.launch(cert, local, remote, args, path == "/resume")?
             }
             ("/cancel", Some(cert)) => {
-                let cancelled = self.sessions.cancel(cert);
+                let _access = self.access.lock().unwrap();
+                let cancelled = self.admitted(cert)? && self.sessions.cancel(cert);
                 (
                     if cancelled { 200 } else { 403 },
                     format!("<cancel>{}</cancel>", u8::from(cancelled)),
@@ -812,6 +1125,37 @@ impl Host {
             println!("Client pairing verified: {remote}");
         }
         Ok(())
+    }
+
+    fn admitted(&self, certificate: &[u8]) -> Result<bool> {
+        self.identity
+            .authorized_for_mode(certificate, self.authority.enabled())
+    }
+
+    fn legacy_pair(&self, remote: IpAddr, args: &Query) -> (u16, String) {
+        let access = self.access.lock().unwrap();
+        if self.authority.enabled() {
+            return (403, "<paired>0</paired>".into());
+        }
+        let initial = args
+            .get("phrase")
+            .is_some_and(|value| value == "getservercert");
+        let _guard = if initial {
+            // The initial legacy request blocks waiting for the owner's PIN.
+            drop(access);
+            None
+        } else {
+            // The final phase must persist its certificate before a mode change.
+            Some(access)
+        };
+        match self.enrollment.handle(&self.identity, remote, args) {
+            Ok(("", _)) => {
+                println!("Client paired: {remote}");
+                (200, "<paired>1</paired>".into())
+            }
+            Ok((tag, value)) => (200, format!("<paired>1</paired><{tag}>{value}</{tag}>")),
+            Err(_) => (400, "<paired>0</paired>".into()),
+        }
     }
 
     fn application_list(&self) -> String {
@@ -841,7 +1185,13 @@ impl Host {
         let tag = if resume { "resume" } else { "gamesession" };
         let rejection = |status| (status, format!("<{tag}>0</{tag}>"));
         let mut access = self.access.lock().unwrap();
-        if !self.identity.authorized(cert)? {
+        if !self.admitted(cert)? {
+            return Ok(rejection(403));
+        }
+        let protected = self.authority.enabled();
+        let prepared_request = args.get("piulinkprepared").map(String::as_str);
+        let channel = observed_channel(cert, local.ip(), remote);
+        if protected && (!channel.local_route || prepared_request.is_none_or(str::is_empty)) {
             return Ok(rejection(403));
         }
         let id = if resume {
@@ -860,11 +1210,7 @@ impl Host {
                 return Ok(rejection(503));
             }
         };
-        let Some(display) = access.launch_display(
-            args.get("piulinkprepared").map(String::as_str),
-            certificate_owner(cert),
-            remote,
-        ) else {
+        let Some(display) = access.launch_display(prepared_request, channel, protected) else {
             return Ok(rejection(403));
         };
         let application = if resume {
@@ -902,11 +1248,69 @@ impl Host {
             "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
             "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
             "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
-            "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>0</PiuLinkDeviceAccess><mac>00:00:00:00:00:00</mac>",
+            "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>00:00:00:00:00:00</mac>",
             "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
             "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
-        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.ip(), u8::from(paired), app, state,
+        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.ip(), u8::from(self.authority.enabled()), u8::from(paired), app, state,
         codecs.flags(), codecs.max_hevc_luma())
+    }
+}
+
+fn command_payload<'a>(line: &'a str, command: &str, request: &str) -> &'a str {
+    // The command and request were taken from the first two whitespace tokens.
+    line.trim_ascii_start()[command.len()..].trim_ascii_start()[request.len()..].trim_ascii()
+}
+
+fn handshake(
+    mut socket: TcpStream,
+    settings: Arc<ServerConfig>,
+    deadline: Instant,
+) -> Result<StreamOwned<ServerConnection, TcpStream>> {
+    let mut connection = ServerConnection::new(settings)?;
+    while connection.is_handshaking() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "TLS handshake timed out");
+        socket.set_read_timeout(Some(remaining.min(Duration::from_secs(2))))?;
+        connection.complete_io(&mut socket)?;
+    }
+    Ok(StreamOwned::new(connection, socket))
+}
+
+fn peer_certificate(stream: &StreamOwned<ServerConnection, TcpStream>) -> Result<Vec<u8>> {
+    let certificate = stream
+        .conn
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .context("client certificate required")?;
+    Ok(certificate.as_ref().to_vec())
+}
+
+fn certificate_pem(certificate: &[u8]) -> String {
+    let encoded = BASE64.encode(certificate);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in encoded.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+struct DeadlineReader<'a> {
+    stream: &'a mut StreamOwned<ServerConnection, TcpStream>,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream
+            .sock
+            .set_read_timeout(Some(remaining.min(Duration::from_secs(2))))?;
+        self.stream.read(buffer)
     }
 }
 
@@ -1095,42 +1499,62 @@ mod tests {
 
     #[test]
     fn display_lease_binds_owner_ip_nonce_and_expires_once() {
-        let owner = [5; 32];
-        let other_owner = [6; 32];
         let address: IpAddr = "127.0.0.1".parse().unwrap();
         let other_address: IpAddr = "127.0.0.2".parse().unwrap();
+        let channel = Channel {
+            owner: [5; 32],
+            local: address,
+            remote: address,
+            local_route: true,
+        };
+        let other_owner = Channel {
+            owner: [6; 32],
+            ..channel
+        };
+        let other_remote = Channel {
+            remote: other_address,
+            ..channel
+        };
+        let other_local = Channel {
+            local: other_address,
+            ..channel
+        };
         let request = Uuid::new_v4();
         let unrelated_request = Uuid::new_v4();
         let mut access = AccessState::default();
 
-        assert!(access.prepare(request, owner, address, 12));
+        assert!(access.can_prepare(request, channel, 12));
+        access.prepare(request, channel, 12);
         let expiry = access.pending_display.as_ref().unwrap().expires;
-        assert!(access.prepare(request, owner, address, 12));
+        assert!(access.can_prepare(request, channel, 12));
+        access.prepare(request, channel, 12);
         assert_eq!(access.pending_display.as_ref().unwrap().expires, expiry);
-        assert_eq!(access.launch_display(None, owner, address), None);
-        assert_eq!(access.launch_display(Some(""), owner, address), None);
+        assert_eq!(access.launch_display(None, channel, false), None);
+        assert_eq!(access.launch_display(Some(""), channel, false), None);
+        assert_eq!(access.launch_display(None, other_owner, false), Some(None));
+        assert_eq!(access.launch_display(None, other_remote, false), Some(None));
+        assert_eq!(access.launch_display(None, other_owner, true), None);
+        assert_eq!(access.launch_display(None, other_local, false), None);
+        assert!(!access.can_prepare(request, channel, 13));
+        assert!(!access.can_prepare(unrelated_request, other_owner, 13));
+        assert!(!access.abort(request, other_owner));
+        assert_eq!(access.consume(request, other_remote), None);
+        assert_eq!(access.consume(request, other_local), None);
+        assert_eq!(access.consume(unrelated_request, channel), None);
         assert_eq!(
-            access.launch_display(None, other_owner, address),
-            Some(None)
+            access.launch_display(Some(&request.to_string()), channel, true),
+            Some(Some(12))
         );
-        assert_eq!(
-            access.launch_display(None, owner, other_address),
-            Some(None)
-        );
-        assert!(!access.prepare(request, owner, address, 13));
-        assert!(!access.prepare(unrelated_request, other_owner, address, 13));
-        assert!(!access.abort(request, other_owner, address));
-        assert_eq!(access.consume(request, owner, other_address), None);
-        assert_eq!(access.consume(unrelated_request, owner, address), None);
-        assert_eq!(access.consume(request, owner, address), Some(12));
-        assert_eq!(access.consume(request, owner, address), None);
-        assert!(access.abort(request, owner, address));
+        assert_eq!(access.consume(request, channel), None);
+        assert!(access.abort(request, channel));
 
-        assert!(access.prepare(request, owner, address, 12));
+        assert!(access.can_prepare(request, channel, 12));
+        access.prepare(request, channel, 12);
         access.pending_display.as_mut().unwrap().expires = Instant::now();
-        assert_eq!(access.consume(request, owner, address), None);
-        assert!(access.prepare(unrelated_request, other_owner, address, 13));
-        assert!(access.abort(unrelated_request, other_owner, address));
+        assert_eq!(access.consume(request, channel), None);
+        assert!(access.can_prepare(unrelated_request, other_owner, 13));
+        access.prepare(unrelated_request, other_owner, 13);
+        assert!(access.abort(unrelated_request, other_owner));
         assert!(access.pending_display.is_none());
     }
 
@@ -1173,6 +1597,12 @@ mod tests {
         let client_cert = crate::identity::certificate(&client.public_pem).unwrap();
         identity.authorize_named(client_pem, "Test device").unwrap();
         let test_host = |identity| Host {
+            authority: Authority::open(
+                &host_profile,
+                &enrollment_transport::host_spki(&identity).unwrap(),
+            )
+            .unwrap(),
+            enrollment_tls: enrollment_transport::tls(&identity).unwrap(),
             identity,
             catalog: Catalog::new(&host_profile),
             enrollment: Enrollment::default(),
@@ -1181,6 +1611,7 @@ mod tests {
             name: "Test host".into(),
             port: 47989,
             connections: AtomicUsize::new(0),
+            access_connections: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
         };
 
@@ -1194,12 +1625,12 @@ mod tests {
             .device_command("device-enabled", [id, "False"].into_iter())
             .is_err());
         assert_eq!(host.identity.tls().unwrap().1, [client_cert.clone()]);
-        assert!(host.access.lock().unwrap().prepare(
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        host.access.lock().unwrap().prepare(
             Uuid::new_v4(),
-            certificate_owner(client_cert.as_ref()),
-            "127.0.0.1".parse().unwrap(),
+            observed_channel(client_cert.as_ref(), address, address),
             12,
-        ));
+        );
 
         let disabled = host
             .device_command("device-enabled", [id, "false"].into_iter())
@@ -1226,6 +1657,53 @@ mod tests {
             [device]
         );
         assert_eq!(host.identity.tls().unwrap().1, [client_cert]);
+    }
+
+    #[test]
+    fn protected_enrollment_is_not_a_legacy_pin_pairing() {
+        let directory = tempfile::tempdir().unwrap();
+        let host_profile = directory.path().join("host");
+        let identity = prepare_profile(&host_profile).unwrap();
+        let protected = prepare_profile(&directory.path().join("protected")).unwrap();
+        let legacy = prepare_profile(&directory.path().join("legacy")).unwrap();
+        let protected_pem = std::str::from_utf8(&protected.public_pem).unwrap();
+        let legacy_pem = std::str::from_utf8(&legacy.public_pem).unwrap();
+        let protected_cert = crate::identity::certificate(&protected.public_pem).unwrap();
+        let legacy_cert = crate::identity::certificate(&legacy.public_pem).unwrap();
+
+        identity
+            .authorize_device_access(protected_pem, "Protected device")
+            .unwrap();
+        identity
+            .authorize_named(legacy_pem, "Legacy device")
+            .unwrap();
+        identity
+            .authorize_device_access(legacy_pem, "Keep legacy admission")
+            .unwrap();
+        drop(identity);
+
+        let identity = prepare_profile(&host_profile).unwrap();
+        assert_eq!(
+            identity.tls_for_mode(false).unwrap().1,
+            [legacy_cert.clone()]
+        );
+        assert_eq!(
+            identity.tls_for_mode(true).unwrap().1,
+            [protected_cert.clone(), legacy_cert]
+        );
+        assert!(!identity
+            .authorized_for_mode(protected_cert.as_ref(), false)
+            .unwrap());
+        assert!(identity
+            .authorized_for_mode(protected_cert.as_ref(), true)
+            .unwrap());
+
+        identity
+            .authorize_named(protected_pem, "An explicitly PIN-paired device")
+            .unwrap();
+        assert!(identity
+            .authorized_for_mode(protected_cert.as_ref(), false)
+            .unwrap());
     }
 
     #[test]

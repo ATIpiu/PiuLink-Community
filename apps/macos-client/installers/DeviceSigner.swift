@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import LocalAuthentication
 import Security
 
 @main
@@ -50,8 +51,17 @@ struct DeviceSigner {
         throw KeychainError(status: status)
     }
 
-    static func main() {
+    static func main() async {
         let values = CommandLine.arguments.dropFirst()
+        if values.elementsEqual(["--verify-owner"]) || values.elementsEqual(["--check-owner-verification"]) {
+            let context = LAContext()
+            guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { exit(EX_UNAVAILABLE) }
+            if values.elementsEqual(["--check-owner-verification"]) { return }
+            let verified = try? await context.evaluatePolicy(.deviceOwnerAuthentication,
+                localizedReason: "授权 PiuLink 在这台 Mac 上长期信任该设备")
+            if verified != true { exit(EX_NOPERM) }
+            return
+        }
         guard values.count == 3, values.allSatisfy({ value in
             value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) }
         }) else { exit(EX_USAGE) }

@@ -60,6 +60,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Windows device identity produces verifiable signatures without exporting its key", DeviceKeyTests.Run),
     ("Matches Host companion contract and preserves desktop preferences", CompanionTests.Run),
     ("Times out on incomplete serverinfo without treating caller cancellation as timeout", CompanionTests.IncompleteServerInfo),
+    ("macOS retries a read-only serverinfo request after a stale network route", CompanionTests.RetryMacRouteRefresh),
     ("Clipboard keeps newer copies and does not echo remotely applied text", StreamClipboardTests.Run),
     ("LAN discovery retains a valid Host alongside a malformed response", CompanionTests.DiscoverMixedResponses),
     ("Verifies HTTP XML status, quit, fast 409 failure, bounded discovery, and identity disposal", CompanionTests.VerifyBugfixContracts),

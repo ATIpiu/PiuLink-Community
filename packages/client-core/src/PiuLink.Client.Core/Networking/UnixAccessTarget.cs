@@ -95,11 +95,20 @@ public sealed class UnixAccessTarget
                 endpoint.Port.ToString(System.Globalization.CultureInfo.InvariantCulture), Convert.ToBase64String(der),
                 identity.GetCertHashString(HashAlgorithmName.SHA256)], TimeSpan.FromSeconds(5), deadline.Token);
             if (!record.IsSuccess) throw new IOException("串流组件未能保存已核对的配对信息。");
-            var (current, stored) = UnixQtIdentity.Read(hostId, true);
-            using (current)
-                if (!current.RawData.AsSpan().SequenceEqual(identity.RawData) || !der.AsSpan().SequenceEqual(stored))
+            for (int attempt = 0; ; attempt++)
+            {
+                var (current, stored) = UnixQtIdentity.Read(hostId, requirePair: false);
+                using (current)
+                {
+                    if (!current.RawData.AsSpan().SequenceEqual(identity.RawData) ||
+                        (stored != null && !der.AsSpan().SequenceEqual(stored)))
+                        throw new AuthenticationException("配对身份与已核对的设备不一致。");
+                }
+                if (stored != null) return result;
+                if (!OperatingSystem.IsMacOS() || attempt == 4)
                     throw new AuthenticationException("无法回读本次配对身份。");
-            return result;
+                await Task.Delay(TimeSpan.FromMilliseconds(150), deadline.Token).ConfigureAwait(false);
+            }
         }
         finally { if (secret != null) CryptographicOperations.ZeroMemory(secret); }
     }

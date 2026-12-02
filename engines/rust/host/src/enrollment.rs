@@ -38,6 +38,11 @@ struct Attempt {
 pub struct Enrollment(Mutex<Option<Attempt>>);
 
 impl Enrollment {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cancel_pending(&self) {
+        self.0.lock().unwrap().take();
+    }
+
     pub fn approve(&self, nonce: &str, pin: &str) -> Result<()> {
         let mut slot = self.0.lock().unwrap();
         let attempt = slot.as_mut().context("no pending request")?;

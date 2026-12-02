@@ -16,6 +16,8 @@
 
 Host 使用 Rust 处理配对、串流会话和封包，使用 ScreenCaptureKit 采集屏幕，由 VideoToolbox 编码 H.264 或 HEVC 8 位视频。Host 会在本机探测到 HEVC 编码支持时向客户端提供这个选项。当前主要支持局域网桌面串流。
 
+在「设备授权」打开保护后，客户端可通过连接密码或主机主人批准连接。首次连接时，从这台 Mac 的「主机标识」核对客户端显示的标识。选择「仅允许本次」签发单次连接许可，选择「信任此设备」还需完成 macOS 的本机身份验证。关闭保护时恢复 PIN 配对。
+
 ## 将这台 Mac 作为 Client
 
 1. macOS 12 或更新版本。选择 `osx-arm64`（Apple Silicon）或 `osx-x64`（Intel）包。

@@ -21,6 +21,7 @@ public sealed partial class MainWindow
         var host = new MacHostRuntime();
         var page = Page(HostRoute, "在另一台设备上连接并控制这台 Mac。");
         var (publishedAppsCard, syncPublishedApps, refreshPublishedApps) = CreatePublishedAppsCard(host);
+        var (accessCard, syncDeviceAccess, refreshDeviceAccess, pollAccessApproval) = CreateHostAccessCard(host);
         var state = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
         var address = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
@@ -34,6 +35,7 @@ public sealed partial class MainWindow
         var pin = new TextBox { MaxLength = 4, PasswordChar = '•', Watermark = "四位配对码", MinWidth = 150 };
         var pairDevice = new Button { Content = "确认配对", MinHeight = 40 };
         var pairingHint = HostHint(string.Empty);
+        var pinCard = Card("配对设备", pairingHint, Label("客户端配对码", pin), Flow(pairDevice));
         var pairedDevices = new ComboBox { PlaceholderText = "选择设备" };
         var devicesHint = HostHint("启动主机后可管理已配对设备。");
         var refreshDevices = new Button { Content = "刷新设备", MinHeight = 40 };
@@ -65,6 +67,8 @@ public sealed partial class MainWindow
         void RefreshHostState()
         {
             syncPublishedApps();
+            bool optedInToAccess = syncDeviceAccess();
+            pinCard.IsVisible = !optedInToAccess;
             bool running = host.IsRunning;
             string? request = host.PendingPairing;
             if (displayedRequest != request)
@@ -83,7 +87,7 @@ public sealed partial class MainWindow
                 : refreshingDisplays ? "正在读取屏幕…"
                 : selectedDisplay is { Available: false } ? "所选屏幕已断开。请选择另一块屏幕。"
                 : displayMessage ?? "启动主机时使用此屏幕。";
-            pin.IsEnabled = running && request is not null && !changing && !submitting;
+            pin.IsEnabled = running && !optedInToAccess && request is not null && !changing && !submitting;
             pairDevice.IsEnabled = pin.IsEnabled && IsHostPin(pin.Text);
             pairingHint.Text = submitting ? "正在提交配对码…"
                 : request is not null ? "收到配对请求。输入客户端显示的四位配对码。"
@@ -281,6 +285,7 @@ public sealed partial class MainWindow
             }
             if (start)
             {
+                await refreshDeviceAccess();
                 await UpdateSessionAsync();
                 await UpdateDeviceListAsync();
                 await refreshPublishedApps();
@@ -386,8 +391,8 @@ public sealed partial class MainWindow
         page.Children.Add(publishedAppsCard);
         page.Children.Add(Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)));
         page.Children.Add(Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")));
-        page.Children.Add(Card("配对设备", pairingHint,
-            Label("客户端配对码", pin), Flow(pairDevice)));
+        page.Children.Add(accessCard);
+        page.Children.Add(pinCard);
         page.Children.Add(Card("已配对设备", devicesHint, Label("设备", pairedDevices), Flow(refreshDevices, toggleDevice, revokeDevice)));
         page.Children.Add(Card("macOS 权限",
             HostHint("第一次串流时，macOS 可能提示允许屏幕与系统录音。使用远程键盘和鼠标前，也请为主机授予辅助功能权限。"),
@@ -397,15 +402,18 @@ public sealed partial class MainWindow
         timer.Tick += async (_, _) =>
         {
             RefreshHostState();
+            var approval = pollAccessApproval();
             if (host.PairingRevision != observedPairingRevision) await UpdateDeviceListAsync();
             if (hostPageVisible && Stopwatch.GetElapsedTime(lastSessionUpdate) >= TimeSpan.FromSeconds(2))
                 await UpdateSessionAsync();
+            await approval;
         };
         Opened += (_, _) => timer.Start();
         page.AttachedToVisualTree += async (_, _) =>
         {
             hostPageVisible = true;
             await UpdateCaptureDisplaysAsync();
+            await refreshDeviceAccess();
             await UpdateSessionAsync();
             await refreshPublishedApps();
         };

@@ -57,14 +57,16 @@ internal static class UnixQtIdentity
 
     private static Dictionary<string, string> ReadMac(string home)
     {
+        const string domain = "com.moonlight-stream.Moonlight";
         var values = new Dictionary<string, string>();
-        var path = Path.Combine(home, "Library/Preferences/com.moonlight-stream.Moonlight.plist");
-        if (!File.Exists(path)) return values;
-        var start = new ProcessStartInfo("/usr/bin/plutil") { RedirectStandardOutput = true, UseShellExecute = false };
-        foreach (var arg in new[] { "-convert", "xml1", "-o", "-", path }) start.ArgumentList.Add(arg);
+        // Qt writes through CFPreferences. The backing file can lag behind the system preference store.
+        var start = new ProcessStartInfo("/usr/bin/defaults") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        foreach (var arg in new[] { "export", domain, "-" }) start.ArgumentList.Add(arg);
         using var process = Process.Start(start) ?? throw new IOException("无法读取 Moonlight 配置。");
         var xml = process.StandardOutput.ReadToEnd();
+        _ = process.StandardError.ReadToEnd();
         process.WaitForExit();
+        if (process.ExitCode != 0 && !File.Exists(Path.Combine(home, "Library", "Preferences", domain + ".plist"))) return values;
         if (process.ExitCode != 0) throw new IOException("无法读取 Moonlight 配置。");
         var dict = XDocument.Parse(xml).Root?.Element("dict") ?? throw new IOException("Moonlight 配置格式错误。");
         foreach (var key in dict.Elements("key"))

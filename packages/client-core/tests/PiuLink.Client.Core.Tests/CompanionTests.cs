@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using PiuLink.Client.Core.Models;
@@ -8,6 +9,34 @@ using PiuLink.Client.Core.Streaming;
 
 internal static class CompanionTests
 {
+    public static async Task RetryMacRouteRefresh()
+    {
+        var uri = new Uri("http://127.0.0.1:47989/serverinfo");
+        int calls = 0;
+        using var http = new HttpClient(new Handler(request =>
+        {
+            Check(request.Method == HttpMethod.Get && request.RequestUri == uri, "retry is the same discovery request");
+            if (++calls == 1) throw new HttpRequestException("No route to host", new SocketException((int)SocketError.HostUnreachable));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        }));
+        try
+        {
+            using var result = await QtCompanionIdentity.FetchAdvertisementAsync(http, uri, default);
+            Check(OperatingSystem.IsMacOS() && calls == 2 && result.IsSuccessStatusCode,
+                "macOS retries exactly once after the route refresh");
+        }
+        catch (HttpRequestException) when (!OperatingSystem.IsMacOS() && calls == 1) { }
+
+        calls = 0;
+        using var forbidden = new HttpClient(new Handler(_ =>
+        {
+            ++calls;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        }));
+        using var rejected = await QtCompanionIdentity.FetchAdvertisementAsync(forbidden, uri, default);
+        Check(calls == 1 && rejected.StatusCode == HttpStatusCode.Forbidden, "HTTP rejection is never retried");
+    }
+
     public static async Task VerifyGameStreamAppList()
     {
         var endpoint = HostEndpoint.Parse("127.0.0.1:49189");

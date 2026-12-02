@@ -15,6 +15,8 @@ internal sealed record MacHostDevice(Guid Id, string Name, bool Enabled)
 internal sealed record MacHostDisplay(uint Id, int Width, int Height, bool Main, double X, double Y);
 internal sealed record MacHostSession(Guid Id, string Address, int Width, int Height, int Fps, string Phase);
 internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, string? Error);
+internal sealed record MacHostAccessSettings(bool Enabled, bool HasPassword, string HostFingerprint);
+internal sealed record MacHostAccessApproval(Guid Id, string Name, string Address, string? Fingerprint, bool CanTrust);
 internal sealed record MacHostApp(int Id, string Name, string? Path, bool Desktop)
 {
     public override string ToString() => Desktop ? "桌面" : Name;
@@ -29,6 +31,9 @@ internal sealed class MacHostRuntime : IDisposable
     private const string DeviceReplyPrefix = "Device reply ";
     private const string SessionReplyPrefix = "Session reply ";
     private const string AppReplyPrefix = "App reply ";
+    private const string AccessReplyPrefix = "Device access reply ";
+    private const string AccessApprovalPrefix = "Device access approval ";
+    private const string AccessApprovalEndedPrefix = "Device access approval ended ";
     private const int Port = 47989;
     private const long LogLimit = 1024 * 1024;
     private readonly object state = new();
@@ -36,6 +41,7 @@ internal sealed class MacHostRuntime : IDisposable
     private static readonly JsonSerializerOptions ReplyJsonOptions = new(JsonSerializerDefaults.Web);
     private sealed record DeviceReply(bool Ok, MacHostDevice[]? Devices, string? Error);
     private sealed record AppReply(bool Ok, MacHostApp[]? Apps, string? Error);
+    private sealed record AccessReply(bool Ok, MacHostAccessSettings? Settings, string? Error);
     private Process? engine;
     private bool ready;
     private bool stopping;
@@ -50,6 +56,8 @@ internal sealed class MacHostRuntime : IDisposable
     private Guid? adminRequestId;
     private string? adminReplyPrefix;
     private TaskCompletionSource<string>? adminReply;
+    private MacHostAccessApproval? accessApproval;
+    private long accessApprovalSince;
 
     private static string EngineDirectory => Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkHost.app", "Contents", "MacOS");
     private static string EnginePath => Path.Combine(EngineDirectory, "PiuLinkHost");
@@ -60,6 +68,15 @@ internal sealed class MacHostRuntime : IDisposable
     internal string? LastError { get { lock (state) return lastError; } }
     internal string? PairedAddress { get { lock (state) return pairedAddress; } }
     internal long PairingRevision { get { lock (state) return pairingRevision; } }
+    internal MacHostAccessApproval? PendingAccessApproval
+    {
+        get
+        {
+            lock (state)
+                return accessApproval is not null && Stopwatch.GetElapsedTime(accessApprovalSince) < TimeSpan.FromSeconds(25)
+                    ? accessApproval : null;
+        }
+    }
     internal string? PendingPairing
     {
         get
@@ -159,6 +176,7 @@ internal sealed class MacHostRuntime : IDisposable
                     ready = false;
                     pendingNonce = null;
                     pairedAddress = null;
+                    accessApproval = null;
                     pinResult?.TrySetResult(false);
                     lastError = $"主机进程已退出（退出码 {process.ExitCode}）。请查看主机日志。";
                     started.TrySetException(new InvalidOperationException(lastError));
@@ -300,6 +318,44 @@ internal sealed class MacHostRuntime : IDisposable
         return UpdateAppsAsync(request => FormattableString.Invariant($"unpublish-app {request:D} {id}"), cancellationToken);
     }
 
+    internal Task<MacHostAccessSettings> ReadDeviceAccessAsync(CancellationToken cancellationToken) =>
+        UpdateDeviceAccessAsync(request => $"device-access {request:D}", cancellationToken);
+
+    internal Task<MacHostAccessSettings> SaveDeviceAccessAsync(bool enabled, string? password, CancellationToken cancellationToken) =>
+        UpdateDeviceAccessAsync(request => $"device-access-set {request:D} " +
+            JsonSerializer.Serialize(new { enabled, password }, ReplyJsonOptions), cancellationToken);
+
+    internal Task<MacHostAccessSettings> DecideDeviceAccessAsync(Guid approval, string decision, CancellationToken cancellationToken)
+    {
+        if (decision is not ("once" or "trust" or "deny")) throw new ArgumentException("无效的授权决定。", nameof(decision));
+        return UpdateDeviceAccessAsync(request =>
+        {
+            if (PendingAccessApproval is not { } pending || pending.Id != approval || (decision == "trust" && !pending.CanTrust))
+                throw new IOException("该授权请求已结束或不可用。");
+            return $"device-access-decide {request:D} {approval:D} {decision}";
+        }, cancellationToken);
+    }
+
+    private async Task<MacHostAccessSettings> UpdateDeviceAccessAsync(Func<Guid, string> command, CancellationToken cancellationToken)
+    {
+        AccessReply reply;
+        try
+        {
+            reply = await RequestAdminAsync<AccessReply>(AccessReplyPrefix, command, TimeSpan.FromSeconds(8), cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException("主机没有及时返回设备授权状态。", error);
+        }
+        if (!reply.Ok) throw new IOException(reply.Error ?? "主机未接受设备授权操作。");
+        if (reply.Settings is not { } settings || !IsFingerprint(settings.HostFingerprint))
+            throw new IOException("主机返回了无效的设备授权状态。");
+        return settings;
+    }
+
+    private static bool IsFingerprint(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
+
     private async Task<IReadOnlyList<MacHostApp>> UpdateAppsAsync(Func<Guid, string> command, CancellationToken cancellationToken)
     {
         AppReply reply;
@@ -406,9 +462,33 @@ internal sealed class MacHostRuntime : IDisposable
                 }
                 return;
             }
+            else if (line.StartsWith(AccessApprovalEndedPrefix, StringComparison.Ordinal))
+            {
+                if (Guid.TryParseExact(line.AsSpan(AccessApprovalEndedPrefix.Length), "D", out var approval) &&
+                    accessApproval?.Id == approval)
+                    accessApproval = null;
+                return;
+            }
+            else if (line.StartsWith(AccessApprovalPrefix, StringComparison.Ordinal))
+            {
+                try
+                {
+                    var approval = JsonSerializer.Deserialize<MacHostAccessApproval>(line[AccessApprovalPrefix.Length..], ReplyJsonOptions);
+                    if (approval is { Id: var id, Name.Length: > 0 and <= 160 } && id != Guid.Empty &&
+                        !approval.Name.Any(char.IsControl) && IPAddress.TryParse(approval.Address, out _) &&
+                        (approval.Fingerprint is null ? !approval.CanTrust : IsFingerprint(approval.Fingerprint)))
+                    {
+                        accessApproval = approval;
+                        accessApprovalSince = Stopwatch.GetTimestamp();
+                    }
+                }
+                catch (JsonException) { }
+                return;
+            }
             else if (line.StartsWith(DeviceReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(SessionReplyPrefix, StringComparison.Ordinal) ||
-                line.StartsWith(AppReplyPrefix, StringComparison.Ordinal))
+                line.StartsWith(AppReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(AccessReplyPrefix, StringComparison.Ordinal))
             {
                 if (adminReplyPrefix is { } prefix && line.StartsWith(prefix, StringComparison.Ordinal))
                 {
@@ -454,6 +534,7 @@ internal sealed class MacHostRuntime : IDisposable
             ready = false;
             pendingNonce = null;
             pairedAddress = null;
+            accessApproval = null;
         }
         if (process is null)
         {
