@@ -2,7 +2,7 @@ use std::slice;
 
 /// Parses the deliberately small command shape accepted by the Windows Qt
 /// streaming bridge and applies the same bounds as the bridge protocol.
-/// Returns 1 for bitrate, 2 for content-adaptive, and 0 for invalid input.
+/// Returns 1 for bitrate, 2 for content-adaptive, 3 for display result, or 0 for invalid input.
 fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
     let mut p = Parser { s: line, i: 0 };
     p.ws();
@@ -67,6 +67,9 @@ fn parse_command(line: &[u8], ceiling_kbps: i32) -> (i32, i32) {
             (1, (value as i32).min(ceiling_kbps))
         }
         b"setContentAdaptive" if value == 0 || value == 1 => (2, value as i32),
+        b"displayModeResult" if has_protocol_version && (value == 0 || (15..=240).contains(&value)) => {
+            (3, value as i32)
+        }
         _ => (0, 0),
     }
 }
@@ -271,6 +274,14 @@ mod tests {
             parse_command(br#"{"command":"setContentAdaptive","value":0}"#, 30_000),
             (2, 0)
         );
+    }
+
+    #[test]
+    fn validates_reply_to_live_display_request() {
+        assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":120}"#, 0), (3, 120));
+        assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":0}"#, 0), (3, 0));
+        assert_eq!(parse_command(br#"{"protocolVersion":1,"command":"displayModeResult","value":241}"#, 0), (0, 0));
+        assert_eq!(parse_command(br#"{"command":"displayModeResult","value":60}"#, 0), (0, 0));
     }
 
     #[test]

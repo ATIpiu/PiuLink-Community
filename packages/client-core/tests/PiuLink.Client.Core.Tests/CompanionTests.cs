@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using PiuLink.Client.Core.Models;
@@ -335,6 +336,53 @@ internal static class CompanionTests
         }
         catch (IOException) { }
     }
+    internal static async Task VerifyLiveStreamModes()
+    {
+        var sessionId = Guid.NewGuid().ToString("D");
+        var key = new string('a', 64);
+        var endpoint = HostEndpoint.Parse("127.0.0.1");
+        var writes = new List<HostDisplayMode>();
+        var echoActual = true;
+        using var http = new HttpClient(new Handler(async request =>
+        {
+            Check(request.Method == HttpMethod.Post &&
+                request.RequestUri?.AbsoluteUri == "https://127.0.0.1:48011/v1/displays/session", "paired display route");
+            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync())!;
+            Check(body["sessionId"]!.GetValue<string>() == sessionId, "use the current session lease");
+            if (body["action"]!.GetValue<string>() == "list")
+                return new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = JsonContent.Create(new {
+                        outputs = new[] { new { key, active = true, capture = true }, new { key = new string('b', 64), active = true, capture = false } },
+                        encodedVideo = new { width = 1600, height = 1000, fps = 60 }
+                    })
+                };
+            Check(body["action"]!.GetValue<string>() == "stream-mode" &&
+                body["key"]!.GetValue<string>() == key, "apply to the current capture output");
+            var requested = new HostDisplayMode(body["width"]!.GetValue<int>(), body["height"]!.GetValue<int>(),
+                body["fps"]!.GetValue<int>());
+            writes.Add(requested);
+            return new HttpResponseMessage(HttpStatusCode.OK) {
+                Content = JsonContent.Create(new { encodedVideo = new {
+                    width = requested.Width, height = requested.Height, fps = echoActual ? requested.Fps : 59
+                } })
+            };
+        }));
+        using var client = new HostCompanionClient(http);
+        var resized = await client.RequestLiveStreamModeAsync(endpoint, sessionId, -1920, default);
+        Check(resized == new HostDisplayMode(1920, 1200, 60), "retain aspect ratio and current frame rate");
+        var changedFps = await client.RequestLiveStreamModeAsync(endpoint, sessionId, 120, default);
+        Check(changedFps == new HostDisplayMode(1600, 1000, 120), "retain current encoded dimensions");
+        await client.RequestLiveStreamModeAsync(endpoint, sessionId, 60, default);
+        Check(writes.SequenceEqual([resized, changedFps]), "skip an unchanged mode");
+        echoActual = false;
+        try
+        {
+            await client.RequestLiveStreamModeAsync(endpoint, sessionId, 30, default);
+            throw new Exception("the client accepted an unconfirmed frame rate");
+        }
+        catch (IOException) { }
+    }
+
     private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) { token.ThrowIfCancellationRequested(); return send(request); }
     }

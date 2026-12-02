@@ -8,10 +8,16 @@ The MSI and portable distributions include `piulink.exe` for discovery, pairing,
 and automation. See the [Windows CLI guide](../../docs/CLI.md) for usage and examples.
 
 Open **设置 → 窗口模式** to start streaming in a movable window, full screen, or borderless full
-screen. In either full-screen mode, **退出全屏** at the top of the video restores the stream's
-window without disconnecting. Relative mouse mode can release the pointer with `Ctrl+Alt+Shift+Z`.
-The Windows receiver was tested with its existing pairing in all three modes. Clicking the bar from
-exclusive and borderless full screen restored a decorated window while the original stream was active.
+screen. During playback, open **串流控制** at the top of the video or press `Ctrl+Alt+Shift+O`.
+The menu controls full screen, minimize, stream audio mute, performance statistics, and the local
+cursor in desktop mouse mode. **断开串流** is available in the menu and on the bar. In relative mouse
+mode, `Ctrl+Alt+Shift+Z` releases the pointer.
+
+On a compatible paired Host, **串流分辨率** and **帧率** use the same live video-mode endpoint as
+Android. Resolution choices preserve the current aspect ratio. The client checks the Host's
+returned width, height, and FPS before reporting success. Bitrate choices respect the session's
+negotiated ceiling. A session started with automatic bitrate can use a fixed rate temporarily and
+return to automatic. These changes apply to the current session.
 
 **键盘与鼠标 → 共享文本剪贴板** enables normal copy and paste of newly copied Unicode text
 between the Windows client and an updated Windows Host. The choice is saved per Host for the next
@@ -39,8 +45,10 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
   timing, SDL audio queue control, libsoundio buffering and validation of bitrate and
   content-adaptive control messages.
   Moonlight C supplies the response metadata to the native streaming workers and opens the legacy ENet connection. The bundled ENet library handles UDP reliability. C++ owns
-  Qt frame presentation and the embedded compatibility engine. WPF and Qt provide the
-  Windows interface. FFmpeg and Direct3D provide the codec and graphics APIs.
+  Qt frame presentation and the embedded compatibility engine. Rust draws the session toolbar and
+  owns the Win32 menu. The SDL adapter dispatches actions on the stream thread, and the WPF client
+  sends live display requests through the paired Host session. FFmpeg and Direct3D provide the
+  codec and graphics APIs.
   [Frame pacing verification](engine/audit/frame-pacer/README.md) ·
   [Decoder state verification](engine/audit/decoder-state/README.md) ·
   [Audio playback verification](engine/audit/audio-playback/README.md) ·

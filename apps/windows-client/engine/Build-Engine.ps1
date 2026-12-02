@@ -64,6 +64,9 @@ foreach ($symbol in 'pl_client_loss_feedback', 'pl_client_request_idr', 'pl_clie
     if ($exportNames -cnotcontains $symbol) { throw "Missing Rust export $symbol in $builtExe" }
 }
 $antiHookingDll = Join-Path $buildRoot 'AntiHooking\release\AntiHooking.dll'
+foreach ($symbol in 'pl_client_stream_menu_show', 'pl_client_stream_bar_draw') {
+    if ($exportNames -cnotcontains $symbol) { throw "Missing Rust export $symbol in $builtExe" }
+}
 if (-not (Test-Path -LiteralPath $antiHookingDll)) { throw "Native build did not produce $antiHookingDll" }
 if ($SkipDeploy) { Write-Output $builtExe; return }
 

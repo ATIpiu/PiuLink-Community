@@ -46,6 +46,8 @@ public sealed record PiuLinkEngineCommand(
         new(PiuLinkEngineProtocol.CurrentVersion, "setBitrateKbps", bitrateKbps);
     public static PiuLinkEngineCommand SetContentAdaptive(bool enabled) =>
         new(PiuLinkEngineProtocol.CurrentVersion, "setContentAdaptive", enabled ? 1 : 0);
+    public static PiuLinkEngineCommand ReportDisplayModeResult(int? appliedFps) =>
+        new(PiuLinkEngineProtocol.CurrentVersion, "displayModeResult", appliedFps ?? 0);
     public static PiuLinkEngineCommand SetVirtualGamepad(
         int buttons, int leftX, int leftY, int rightX, int rightY, int leftTrigger, int rightTrigger) =>
         new(PiuLinkEngineProtocol.CurrentVersion, "setVirtualGamepad", null,
@@ -56,7 +58,8 @@ public sealed record PiuLinkEngineCommand(
         if (ProtocolVersion != PiuLinkEngineProtocol.CurrentVersion)
             throw new InvalidDataException($"Unsupported PiuLink engine protocol version: {ProtocolVersion}.");
         if ((Command == "setBitrateKbps" && Value is >= 500 and <= 500000) ||
-            (Command == "setContentAdaptive" && Value is 0 or 1)) return;
+            (Command == "setContentAdaptive" && Value is 0 or 1) ||
+            (Command == "displayModeResult" && Value is 0 or (>= 15 and <= 240))) return;
         if (Command == "setVirtualGamepad" && Buttons is >= 0 and <= 0x00FF_FFFF &&
             LeftX is >= short.MinValue and <= short.MaxValue && LeftY is >= short.MinValue and <= short.MaxValue &&
             RightX is >= short.MinValue and <= short.MaxValue && RightY is >= short.MinValue and <= short.MaxValue &&
@@ -71,7 +74,8 @@ public sealed record PiuLinkEngineTelemetry(
     bool ContentAdaptiveRequested, bool ContentAdaptiveConfirmed, string ContentAdaptiveState,
     double FramesPerSecond, double NetworkDroppedPercent, double JitterDroppedPercent,
     int RoundTripTimeMs, int RoundTripVarianceMs, double DecodeTimeMs, double RenderTimeMs,
-    string? Error = null, int? HistoricalReceivedKbps = null)
+    string? Error = null, int? HistoricalReceivedKbps = null, int DisplayModeRequest = 0,
+    bool? AutoBitrateActive = null)
 {
     public void Validate()
     {

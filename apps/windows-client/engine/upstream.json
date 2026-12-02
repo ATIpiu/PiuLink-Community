@@ -37,7 +37,8 @@
     "patches/0026-rust-host-selection.patch",
     "patches/0027-rust-decoder-fallback.patch",
     "patches/0028-rust-decoder-capabilities.patch",
-    "patches/0029-windows-local-cursor.patch"
+    "patches/0029-windows-local-cursor.patch",
+    "patches/0031-rust-stream-controls.patch"
   ],
   "dependencyPatches": [
     {

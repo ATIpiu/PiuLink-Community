@@ -195,6 +195,59 @@ public sealed class HostCompanionClient : IDisposable
         return desktop;
     }
 
+    public async Task<HostDisplayMode> RequestLiveStreamModeAsync(HostEndpoint endpoint, string sessionId,
+        int selection, CancellationToken token)
+    {
+        if (!Guid.TryParseExact(sessionId, "D", out _)) throw new ArgumentException("Invalid stream session ID.", nameof(sessionId));
+        if (selection is not (-1280 or -1920 or -2560 or -3840 or 24 or 30 or 45 or 60 or 90 or 120 or 144))
+            throw new ArgumentOutOfRangeException(nameof(selection));
+
+        using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
+        var client = paired ?? _http;
+        var address = new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/session").Uri;
+        using var listed = await ReadAsync(new { sessionId, action = "list" });
+        var state = listed.RootElement.Deserialize<LiveSessionDisplayState>(Json);
+        var current = state?.EncodedVideo;
+        var capture = state?.Outputs?.SingleOrDefault(output => output.Capture && output.Active);
+        if (current is not { Width: >= 320 and <= 8192, Height: >= 240 and <= 8192, Fps: >= 15 and <= 240 } ||
+            capture?.Key is not { Length: 64 } key || !key.All(Uri.IsHexDigit))
+            throw new IOException("当前主机或桌面尚未提供实时串流画面设置。");
+
+        var target = selection > 0 ? current with { Fps = selection } : ResizeStreamMode(current, -selection);
+        if (target == current) return current;
+        if (target.Width is < 320 or > 8192 || target.Height is < 240 or > 8192)
+            throw new IOException("此分辨率超出当前串流画面的可用范围。");
+
+        using var applied = await ReadAsync(new { sessionId, action = "stream-mode", key,
+            target.Width, target.Height, target.Fps });
+        if (!applied.RootElement.TryGetProperty("encodedVideo", out var video) ||
+            video.Deserialize<HostDisplayMode>(Json) != target)
+            throw new IOException("主机回读的串流分辨率或帧率与所选设置不一致。");
+        return target;
+
+        async Task<JsonDocument> ReadAsync<T>(T payload)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, address) { Content = JsonContent.Create(payload, options: Json) };
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            if (response.StatusCode == HttpStatusCode.Conflict)
+                throw new IOException("主机无法应用所选画面设置，请选择其他分辨率或帧率。");
+            CheckResponse(response);
+            return JsonDocument.Parse(await ReadBounded(response, 128 * 1024, token));
+        }
+    }
+
+    private static HostDisplayMode ResizeStreamMode(HostDisplayMode current, int longEdge)
+    {
+        var scale = (double)longEdge / Math.Max(current.Width, current.Height);
+        return current with {
+            Width = 2 * (int)Math.Round(current.Width * scale / 2, MidpointRounding.AwayFromZero),
+            Height = 2 * (int)Math.Round(current.Height * scale / 2, MidpointRounding.AwayFromZero)
+        };
+    }
+
+    private sealed record LiveSessionDisplayState(LiveSessionOutput[]? Outputs, HostDisplayMode? EncodedVideo);
+    private sealed record LiveSessionOutput(string? Key, bool Capture, bool Active);
+
     public async Task<ClipboardChannel> OpenClipboardAsync(HostEndpoint endpoint, string sessionId, CancellationToken token)
     {
         if (!Guid.TryParseExact(sessionId, "D", out _)) throw new ArgumentException("Invalid stream session ID.", nameof(sessionId));

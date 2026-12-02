@@ -95,6 +95,8 @@ mod client_sdp_offer;
 mod client_soundio;
 #[cfg(any(target_os = "windows", test))]
 mod client_termination;
+#[cfg(target_os = "windows")]
+mod client_stream_bar;
 #[cfg(any(target_os = "windows", test))]
 mod windows_bridge_policy;
 #[cfg(any(target_os = "windows", test))]

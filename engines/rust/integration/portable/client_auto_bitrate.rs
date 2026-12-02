@@ -174,6 +174,16 @@ impl AutoBitrate {
         })
     }
 
+    fn set_fps(&mut self, fps: u32) {
+        if !(15..=240).contains(&fps) || self.fps == fps {
+            return;
+        }
+        self.fps = fps;
+        self.pressure.clear();
+        self.healthy = 0;
+        self.queue_delay.reset_windows();
+    }
+
     fn observe(
         &mut self,
         now_ms: u64,
@@ -459,6 +469,13 @@ pub extern "C" fn pl_client_auto_bitrate_new_with_options(
 pub unsafe extern "C" fn pl_client_auto_bitrate_free(state: *mut c_void) {
     if !state.is_null() {
         drop(Box::from_raw(state.cast::<AutoBitrate>()));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_auto_bitrate_set_fps(state: *mut c_void, fps: u32) {
+    if let Some(state) = state.cast::<AutoBitrate>().as_mut() {
+        state.set_fps(fps);
     }
 }
 
