@@ -41,6 +41,8 @@ mod pairing;
 mod server;
 #[cfg(target_os = "macos")]
 mod session;
+#[cfg(target_os = "macos")]
+mod transfer;
 
 #[cfg(target_os = "macos")]
 #[path = "../../sunshine/announce.rs"]

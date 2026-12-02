@@ -11,15 +11,18 @@ namespace PiuLink.Host.Services;
 
 internal static partial class FileTransferSender
 {
+    internal const int TransferPort = 48012;
+    internal const long MaximumFileBytes = 2_147_483_648;
+
     internal static async Task SendToPeerAsync(Stream input, long size, string filename, string deviceId,
         string transferToken, string fingerprint, IEnumerable<string> addresses, X509Certificate2 identity,
         Func<X509Certificate?, bool> isPaired, CancellationToken token, IProgress<(long Sent, long Total)>? progress = null,
         IEnumerable<int>? tunnelPorts = null)
     {
-        if (size is < 0 or > FileTransferServer.MaximumFileBytes) throw new IOException("文件不能超过 2 GiB。");
+        if (size is < 0 or > MaximumFileBytes) throw new IOException("文件不能超过 2 GiB。");
         var endpoints = (tunnelPorts ?? []).Select(port => new IPEndPoint(IPAddress.Loopback, port))
             .Concat(addresses.Where(address => IPAddress.TryParse(address, out _))
-                .Select(address => new IPEndPoint(IPAddress.Parse(address), FileTransferServer.Port)));
+                .Select(address => new IPEndPoint(IPAddress.Parse(address), TransferPort)));
         var connection = await ConnectToKnownAddressAsync(endpoints, fingerprint, identity, isPaired, token).ConfigureAwait(false);
         using var socket = connection.Client;
         await using var stream = connection.Stream;
@@ -70,15 +73,15 @@ internal static partial class FileTransferSender
             await stream.FlushAsync(idle.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        { throw new IOException("传输连续 2 分钟没有进展，已中止连接；请检查网络和手机存储。"); }
+        { throw new IOException("传输连续 2 分钟没有进展，已中止连接；请检查网络和对方设备的存储空间。"); }
         var ack = new byte[1];
         idle.CancelAfter(TimeSpan.FromMinutes(3));
         try { await stream.ReadExactlyAsync(ack, idle.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        { throw new IOException("未收到手机保存确认，结果未知。可以重试；新版接收端会校验已经保存的内容。"); }
+        { throw new IOException("未收到对方的保存确认。可以重试，新版接收端会校验已经保存的内容。"); }
         catch (EndOfStreamException)
-        { throw new IOException("手机关闭连接且没有返回保存确认。请检查手机接收日志和存储空间。"); }
-        if (ack[0] != 1) throw new IOException("手机拒绝或未能保存文件，请检查接收日志。");
+        { throw new IOException("对方关闭连接且没有返回保存确认。请检查接收日志和存储空间。"); }
+        if (ack[0] != 1) throw new IOException("对方未能保存文件，请检查接收日志。");
     }
 
     private static async Task<(TcpClient Client, SslStream Stream)> ConnectToKnownAddressAsync(

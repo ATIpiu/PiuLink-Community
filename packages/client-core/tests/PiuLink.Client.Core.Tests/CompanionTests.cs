@@ -9,6 +9,42 @@ using PiuLink.Client.Core.Streaming;
 
 internal static class CompanionTests
 {
+    public static async Task VerifyFileTransferRegistration()
+    {
+        var endpoint = HostEndpoint.Parse("127.0.0.1");
+        string device = new('A', 64);
+        string secret = new('B', 44);
+        int requests = 0;
+        using var companion = new HttpClient(new Handler(async request =>
+        {
+            Check(request.Method == HttpMethod.Post &&
+                request.RequestUri?.AbsoluteUri == "https://127.0.0.1:48011/v1/transfer/pair",
+                "file registration uses the paired companion route");
+            var body = request.Content!;
+            Check(body.Headers.ContentLength is > 20 and <= 4096, "Windows requires a bounded Content-Length");
+            var json = JsonNode.Parse(await body.ReadAsStringAsync())!.AsObject();
+            Check(json.Count == 3 && json["deviceId"]?.GetValue<string>() == device &&
+                json["deviceName"]?.GetValue<string>() == "Mac" && json["transport"]?.GetValue<string>() == "tls-v2",
+                "registration sends identity and transport but no file content");
+            return ++requests switch
+            {
+                1 => new(HttpStatusCode.OK) { Content = new StringContent(
+                    $$"""{"status":"ready","transport":"tls-v2","port":48012,"token":"{{secret}}"}""") },
+                2 => new(HttpStatusCode.OK) { Content = new StringContent(
+                    $$"""{"status":"ready","transport":"tls-v2","port":48013,"token":"{{secret}}"}""") },
+                _ => new(HttpStatusCode.Forbidden)
+            };
+        }));
+        Check(await PairedFileSender.RegisterAsync(companion, endpoint, device, "Mac\n", default) == secret,
+            "paired host returns a tls-v2 authorization");
+        for (int denied = 0; denied < 2; denied++)
+        {
+            try { await PairedFileSender.RegisterAsync(companion, endpoint, device, "Mac", default); }
+            catch (IOException) { continue; }
+            throw new Exception("A mismatched port or denied registration must prevent sending.");
+        }
+    }
+
     public static async Task VerifyClipboardSession()
     {
         var endpoint = HostEndpoint.Parse("127.0.0.1");

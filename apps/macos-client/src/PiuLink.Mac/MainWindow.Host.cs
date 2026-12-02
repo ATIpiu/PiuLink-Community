@@ -35,6 +35,7 @@ public sealed partial class MainWindow
         var (publishedAppsCard, syncPublishedApps, refreshPublishedApps) = CreatePublishedAppsCard(host);
         var (accessCard, syncDeviceAccess, hasAccessPassword, refreshDeviceAccess, pollAccessApproval) = CreateHostAccessCard(host, SaveAccessAsync);
         var (inviteCard, syncInvites, refreshInvites, stopInviteAsync) = CreateHostInviteCard(host, syncDeviceAccess, hasAccessPassword, inviteChanges);
+        var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
         stopExternalInviteAsync = stopInviteAsync;
         var state = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
@@ -94,6 +95,7 @@ public sealed partial class MainWindow
             syncInvites(optedInToAccess);
             pinCard.IsVisible = !optedInToAccess;
             bool running = host.IsRunning;
+            syncFiles(running && !changing);
             string? request = host.PendingPairing;
             if (displayedRequest != request)
             {
@@ -367,6 +369,7 @@ public sealed partial class MainWindow
                 await UpdateSessionAsync();
                 await UpdateDeviceListAsync();
                 await refreshPublishedApps();
+                await refreshFiles();
             }
             else await UpdateCaptureDisplaysAsync();
         }
@@ -474,6 +477,7 @@ public sealed partial class MainWindow
         page.Children.Add(inviteCard);
         page.Children.Add(pinCard);
         page.Children.Add(Card("已配对设备", devicesHint, Label("设备", pairedDevices), Flow(refreshDevices, toggleDevice, revokeDevice)));
+        page.Children.Add(filesCard);
         page.Children.Add(Card("macOS 权限",
             HostHint("第一次串流时，macOS 可能提示允许屏幕与系统录音。当前串流会随远程键鼠操作重新检查辅助功能权限。"),
             inputAccessHint, Flow(requestInputAccess, accessibility, recording)));
@@ -500,6 +504,7 @@ public sealed partial class MainWindow
             await refreshInvites();
             await UpdateSessionAsync();
             await refreshPublishedApps();
+            await refreshFiles();
         };
         page.DetachedFromVisualTree += (_, _) => hostPageVisible = false;
         Activated += async (_, _) =>

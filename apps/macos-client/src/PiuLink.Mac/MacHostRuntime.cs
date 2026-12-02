@@ -56,6 +56,9 @@ internal sealed class MacHostRuntime : IDisposable
     private const string AccessReplyPrefix = "Device access reply ";
     private const string InputAccessReplyPrefix = "Input access reply ";
     private const string InviteReplyPrefix = "Invite reply ";
+    private const string FilePeersReplyPrefix = "File peers reply ";
+    private const string FileSendReplyPrefix = "File send reply ";
+    private const string FileSendProgressPrefix = "File send progress ";
     private const string AccessApprovalPrefix = "Device access approval ";
     private const string AccessApprovalEndedPrefix = "Device access approval ended ";
     private const int Port = 47989;
@@ -68,6 +71,12 @@ internal sealed class MacHostRuntime : IDisposable
     private sealed record AccessReply(bool Ok, MacHostAccessSettings? Settings, string? Error);
     private sealed record InputAccessReply(bool Ok, bool? Allowed, string? Error);
     private sealed record InviteReply(bool Ok, string[]? Addresses, MacHostInvitation? Invitation, string? Error);
+    internal sealed record FilePeer(string Id, string Name, bool TransferReady);
+    private sealed record FilePeersReply(bool Ok, FilePeer[]? Peers, string? Error);
+    private sealed record FileSendReply(bool Ok, string? Error);
+    private sealed record FileProgress(long Sent, long Total);
+    private sealed record FileSendRequest(Guid Id, IProgress<(long Sent, long Total)>? Progress,
+        TaskCompletionSource<FileSendReply> Completion);
     private Process? engine;
     private bool ready;
     private bool stopping;
@@ -83,6 +92,7 @@ internal sealed class MacHostRuntime : IDisposable
     private Guid? adminRequestId;
     private string? adminReplyPrefix;
     private TaskCompletionSource<string>? adminReply;
+    private FileSendRequest? fileSend;
     private MacHostAccessApproval? accessApproval;
     private long accessApprovalSince;
 
@@ -116,6 +126,8 @@ internal sealed class MacHostRuntime : IDisposable
         }
     }
     internal string LogPath => Path.Combine(DesktopPlatform.Logs, "Host", "host.log");
+    internal static string FileInbox => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "PiuLink");
 
     internal async Task<IReadOnlyList<MacHostDisplay>> ListDisplaysAsync(CancellationToken cancellationToken)
     {
@@ -186,7 +198,8 @@ internal sealed class MacHostRuntime : IDisposable
                 ArgumentList =
                 {
                     "--profile", profile, "--capture", CapturePath, "--bind", "0.0.0.0",
-                    "--port", Port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--name", Dns.GetHostName()
+                    "--port", Port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--name", Dns.GetHostName(),
+                    "--file-inbox", FileInbox
                 }
             };
             if (shareClipboard)
@@ -216,6 +229,7 @@ internal sealed class MacHostRuntime : IDisposable
                     lastError = $"主机进程已退出（退出码 {process.ExitCode}）。请查看主机日志。";
                     started.TrySetException(new InvalidOperationException(lastError));
                     adminReply?.TrySetException(new InvalidOperationException(lastError));
+                    fileSend?.Completion.TrySetException(new IOException(lastError));
                 }
             };
             try
@@ -395,6 +409,99 @@ internal sealed class MacHostRuntime : IDisposable
 
     private static bool IsFingerprint(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
+    internal async Task<IReadOnlyList<FilePeer>> ListFilePeersAsync(CancellationToken cancellationToken)
+    {
+        var reply = await RequestAdminAsync<FilePeersReply>(FilePeersReplyPrefix, request => $"file-peers {request:D}",
+            TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+        if (!reply.Ok) throw FileTransferError(reply.Error);
+        if (reply.Peers is not { } peers ||
+            peers.Any(peer => peer is null || !IsFingerprint(peer.Id) || string.IsNullOrWhiteSpace(peer.Name) ||
+                peer.Name.Any(char.IsControl)) ||
+            peers.Select(peer => peer.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != peers.Length)
+            throw new IOException("主机返回了无效的收件设备列表。");
+        return peers;
+    }
+
+    internal async Task SendFileAsync(string peerId, string absolutePath, IProgress<(long Sent, long Total)>? progress,
+        CancellationToken cancellationToken)
+    {
+        if (!IsFingerprint(peerId) || !Path.IsPathFullyQualified(absolutePath))
+            throw new ArgumentException("请选择有效的收件设备和本机文件。");
+        var request = new FileSendRequest(Guid.NewGuid(), progress,
+            new TaskCompletionSource<FileSendReply>(TaskCreationOptions.RunContinuationsAsynchronously));
+        Process process;
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (state)
+            {
+                process = engine is not null && ready ? engine : throw new IOException("主机未运行。");
+                if (fileSend != null) throw new IOException("主机正在发送另一个文件。");
+                fileSend = request;
+            }
+            try
+            {
+                string body = JsonSerializer.Serialize(new { peerId, path = absolutePath }, ReplyJsonOptions);
+                // Once queued, always finish writing the complete command line before sending its cancellation.
+                await process.StandardInput.WriteLineAsync($"file-send {request.Id:D} {body}").ConfigureAwait(false);
+            }
+            catch
+            {
+                lock (state) fileSend = null;
+                throw;
+            }
+        }
+        finally { lifecycle.Release(); }
+
+        try
+        {
+            var reply = await request.Completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (!reply.Ok) throw FileTransferError(reply.Error);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await CancelFileSendAsync(process, request).ConfigureAwait(false);
+            if (request.Completion.Task.IsCompletedSuccessfully && request.Completion.Task.Result.Ok) return;
+            throw;
+        }
+        finally
+        {
+            lock (state)
+                if (fileSend == request) fileSend = null;
+        }
+    }
+
+    private async Task CancelFileSendAsync(Process process, FileSendRequest request)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        try
+        {
+            await lifecycle.WaitAsync(timeout.Token).ConfigureAwait(false);
+            try
+            {
+                lock (state)
+                    if (engine != process || !ready || request.Completion.Task.IsCompleted) return;
+                await process.StandardInput.WriteLineAsync($"file-send-cancel {request.Id:D}".AsMemory(), timeout.Token)
+                    .ConfigureAwait(false);
+            }
+            finally { lifecycle.Release(); }
+            await request.Completion.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (IOException) { }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
+    }
+
+    private static IOException FileTransferError(string? code) => new(code switch
+    {
+        "peer_unavailable" or "not_paired" => "收件设备当前没有文件传输授权。请在对方打开 PiuLink 后刷新。",
+        "transfer_busy" => "主机正在发送另一个文件。",
+        "transfer_unavailable" => "主机文件服务未启动。请查看主机日志。",
+        "peer_unreachable" => "暂时没有收件设备的局域网地址。请在对方打开 PiuLink 后刷新。",
+        "invalid_request" or "invalid_file" => "无法读取所选文件，请检查文件是否存在且不超过 2 GiB。",
+        "cancelled" => "发送已停止。",
+        _ => "对方未确认保存。请检查接收设备和网络。"
+    });
+
     internal async Task<bool> ReadInputAccessAsync(bool prompt, CancellationToken cancellationToken)
     {
         string command = prompt ? "input-access-request" : "input-access";
@@ -544,6 +651,16 @@ internal sealed class MacHostRuntime : IDisposable
     private void HandleOutput(Process process, string? line, TaskCompletionSource started)
     {
         if (line is null) return;
+        if (line.StartsWith(FileSendReplyPrefix, StringComparison.Ordinal))
+        {
+            HandleFileSendOutput(process, line, FileSendReplyPrefix);
+            return;
+        }
+        if (line.StartsWith(FileSendProgressPrefix, StringComparison.Ordinal))
+        {
+            HandleFileSendOutput(process, line, FileSendProgressPrefix);
+            return;
+        }
         lock (state)
         {
             if (engine != process || stopping) return;
@@ -614,6 +731,7 @@ internal sealed class MacHostRuntime : IDisposable
                 line.StartsWith(AppReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(AccessReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(InputAccessReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(FilePeersReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(InviteReplyPrefix, StringComparison.Ordinal))
             {
                 if (adminReplyPrefix is { } prefix && line.StartsWith(prefix, StringComparison.Ordinal))
@@ -627,6 +745,35 @@ internal sealed class MacHostRuntime : IDisposable
                 return;
             }
             AppendLog(line);
+        }
+    }
+
+    private void HandleFileSendOutput(Process process, string line, string prefix)
+    {
+        int space = line.IndexOf(' ', prefix.Length);
+        if (space < 0 || !Guid.TryParseExact(line.AsSpan(prefix.Length, space - prefix.Length), "D", out var id)) return;
+        FileSendRequest request;
+        lock (state)
+        {
+            if (engine != process || stopping || fileSend is not { } pending || pending.Id != id) return;
+            request = pending;
+        }
+        try
+        {
+            string json = line[(space + 1)..];
+            if (prefix == FileSendReplyPrefix)
+            {
+                var reply = JsonSerializer.Deserialize<FileSendReply>(json, ReplyJsonOptions) ?? throw new JsonException();
+                request.Completion.TrySetResult(reply);
+            }
+            else if (JsonSerializer.Deserialize<FileProgress>(json, ReplyJsonOptions) is { } bytes &&
+                bytes.Sent >= 0 && bytes.Sent <= bytes.Total && bytes.Total <= 2_147_483_648)
+                request.Progress?.Report((bytes.Sent, bytes.Total));
+        }
+        catch (JsonException error)
+        {
+            if (prefix == FileSendReplyPrefix)
+                request.Completion.TrySetException(new IOException("主机返回了无效的文件发送结果。", error));
         }
     }
 
@@ -661,6 +808,7 @@ internal sealed class MacHostRuntime : IDisposable
             pendingNonce = null;
             pairedAddress = null;
             accessApproval = null;
+            fileSend?.Completion.TrySetException(new IOException("主机已停止。"));
         }
         if (process is null)
         {

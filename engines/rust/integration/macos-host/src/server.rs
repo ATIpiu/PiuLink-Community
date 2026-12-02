@@ -13,6 +13,7 @@ use crate::{
     input::Input,
     paired_clients,
     session::{LaunchApplication, Preparation, Sessions},
+    transfer::{self, Receiver, SendTarget, TransferIdentity},
 };
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -22,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     env,
     ffi::{c_char, c_void, CString},
     fs,
@@ -41,8 +43,12 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[path = "transfer_peers.rs"]
+mod transfer_peers;
+use transfer_peers::{PairRequest, TransferPeers};
+
 const HELP: &str =
-    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false]";
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--file-inbox DIR]";
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
 const MAX_ACCESS_CLIENTS: usize = 8;
@@ -51,6 +57,8 @@ const REQUEST_LIMIT: usize = 24 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const COMPANION_OFFSET: u16 = 22;
 const DEFAULT_GAMESTREAM_PORT: u16 = 47989;
+const TRANSFER_OFFSET: u16 = transfer::PORT - DEFAULT_GAMESTREAM_PORT;
+const MAX_FILE_SENDS: usize = 4;
 const PRIVATE_COMPANION_PORT: u16 = 48013;
 const COMPANION_HEADER_LIMIT: usize = 8192;
 const COMPANION_BODY_LIMIT: usize = 4096;
@@ -65,6 +73,7 @@ struct Options {
     name: String,
     display: Option<u32>,
     clipboard: bool,
+    file_inbox: Option<PathBuf>,
 }
 
 impl Options {
@@ -77,6 +86,7 @@ impl Options {
         let mut name = String::from("PiuLink Mac");
         let mut display = None;
         let mut clipboard = false;
+        let mut file_inbox = None;
         while let Some(flag) = args.next() {
             let value = args
                 .next()
@@ -87,6 +97,11 @@ impl Options {
                 "--bind" => bind = value.parse()?,
                 "--port" => port = value.parse()?,
                 "--name" => name = value,
+                "--file-inbox" => {
+                    let inbox = PathBuf::from(value);
+                    ensure!(inbox.is_absolute(), "File inbox must be an absolute path");
+                    file_inbox = Some(inbox);
+                }
                 "--clipboard" => {
                     clipboard = value.parse().context("Clipboard must be true or false")?
                 }
@@ -98,8 +113,13 @@ impl Options {
                 _ => bail!("unknown option {flag}\n{HELP}"),
             }
         }
+        let port_offset = if file_inbox.is_some() {
+            TRANSFER_OFFSET
+        } else {
+            COMPANION_OFFSET
+        };
         ensure!(
-            (6..=u16::MAX - COMPANION_OFFSET).contains(&port),
+            (6..=u16::MAX - port_offset).contains(&port),
             "invalid base port"
         );
         ensure!(
@@ -119,6 +139,7 @@ impl Options {
             name,
             display,
             clipboard,
+            file_inbox,
         })
     }
 }
@@ -153,6 +174,15 @@ pub(crate) fn run() -> Result<()> {
         .clipboard
         .then(|| clipboard::helper(&options.capture))
         .flatten();
+    let files = options.file_inbox.as_ref().and_then(|_| {
+        match FileTransfers::open(&options.profile, options.port) {
+            Ok(files) => Some(files),
+            Err(_) => {
+                eprintln!("File transfer registry or identity is unavailable.");
+                None
+            }
+        }
+    });
     let host = Arc::new(Host {
         enrollment_tls: enrollment_transport::tls(&identity)?,
         identity,
@@ -162,12 +192,26 @@ pub(crate) fn run() -> Result<()> {
         access: Mutex::new(AccessState::default()),
         sessions: Sessions::new(options.capture, options.port, codecs, options.display),
         clipboard,
+        files,
         name: options.name,
         bind: options.bind,
         port: options.port,
         connections: AtomicUsize::new(0),
         access_connections: AtomicUsize::new(0),
         stopped: AtomicBool::new(false),
+    });
+    let _receiver = options.file_inbox.and_then(|inbox| {
+        let files = host.files.as_ref()?;
+        match host.start_file_receiver(files, inbox) {
+            Ok(receiver) => {
+                files.ready.store(true, Ordering::Release);
+                Some(receiver)
+            }
+            Err(_) => {
+                eprintln!("File transfer listener is unavailable.");
+                None
+            }
+        }
     });
     let _discovery = advertise(options.bind, &host.name, host.port);
     let command_host = host.clone();
@@ -381,12 +425,40 @@ struct Host {
     access: Mutex<AccessState>,
     sessions: Sessions,
     clipboard: Option<PathBuf>,
+    files: Option<FileTransfers>,
     name: String,
     bind: Ipv4Addr,
     port: u16,
     connections: AtomicUsize,
     access_connections: AtomicUsize,
     stopped: AtomicBool,
+}
+
+struct FileTransfers {
+    identity: TransferIdentity,
+    peers: TransferPeers,
+    port: u16,
+    ready: AtomicBool,
+    jobs: Mutex<HashMap<Uuid, Arc<AtomicBool>>>,
+}
+
+impl FileTransfers {
+    fn open(profile: &Path, game_port: u16) -> Result<Self> {
+        Ok(Self {
+            identity: TransferIdentity::load(profile)?,
+            peers: TransferPeers::open(profile)?,
+            port: game_port + TRANSFER_OFFSET,
+            ready: AtomicBool::new(false),
+            jobs: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileSendRequest {
+    peer_id: String,
+    path: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,7 +662,7 @@ impl Drop for Connection {
 }
 
 impl Host {
-    fn commands(&self) {
+    fn commands(self: &Arc<Self>) {
         for line in io::stdin().lock().lines() {
             let Ok(line) = line else { break };
             let line = Zeroizing::new(line);
@@ -599,6 +671,16 @@ impl Host {
             }
             let mut parts = line.split_ascii_whitespace();
             match parts.next() {
+                Some(command @ ("file-peers" | "file-send" | "file-send-cancel")) => {
+                    if let Some(id) = parts.next().filter(|id| valid_command_id(id)) {
+                        let payload = command_payload(&line, command, id);
+                        self.file_command(
+                            command,
+                            Uuid::parse_str(id).expect("Valid command ID"),
+                            payload,
+                        );
+                    }
+                }
                 Some(command @ ("devices" | "unpair" | "device-enabled")) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let result = self.device_command(command, parts);
@@ -676,7 +758,173 @@ impl Host {
                 None => {}
             }
         }
+        if let Some(files) = &self.files {
+            for job in files.jobs.lock().unwrap().values() {
+                job.store(true, Ordering::Release);
+            }
+        }
         self.stopped.store(true, Ordering::Release);
+    }
+
+    fn start_file_receiver(
+        self: &Arc<Self>,
+        files: &FileTransfers,
+        inbox: PathBuf,
+    ) -> Result<Receiver> {
+        let tls_host = self.clone();
+        let auth_host = self.clone();
+        Receiver::start(
+            SocketAddr::from((self.bind, files.port)),
+            inbox,
+            move || tls_host.identity.tls_for_mode(tls_host.authority.enabled()),
+            move |certificate, id, token| {
+                let _access = auth_host.access.lock().unwrap();
+                auth_host.transfer_authorized(certificate)
+                    && auth_host
+                        .files
+                        .as_ref()
+                        .is_some_and(|files| files.peers.validate(certificate, id, token))
+            },
+        )
+    }
+
+    fn ready_file_transfers(&self) -> Option<&FileTransfers> {
+        self.files
+            .as_ref()
+            .filter(|files| files.ready.load(Ordering::Acquire))
+    }
+
+    // Callers hold the admission lock to serialize checks with pairing revocation.
+    fn transfer_authorized(&self, certificate: &[u8]) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+            && self
+                .identity
+                .authorized_for_mode(certificate, self.authority.enabled())
+                .unwrap_or(false)
+    }
+
+    fn file_command(self: &Arc<Self>, command: &str, request: Uuid, payload: &str) {
+        match command {
+            "file-peers" => {
+                let reply = match self.ready_file_transfers().filter(|_| payload.is_empty()) {
+                    Some(files) => {
+                        let _access = self.access.lock().unwrap();
+                        let peers: Vec<_> = files
+                            .peers
+                            .list()
+                            .iter()
+                            .filter_map(|(id, peer)| {
+                                let certificate = peer.certificate().ok()?;
+                                self.transfer_authorized(&certificate).then(|| {
+                                    serde_json::to_value(peer.summary(id.clone()))
+                                        .expect("Serializable file peer")
+                                })
+                            })
+                            .collect();
+                        json!({"ok": true, "peers": peers})
+                    }
+                    None => json!({"ok": false, "error": "transfer_unavailable"}),
+                };
+                println!("File peers reply {request} {reply}");
+            }
+            "file-send" => {
+                if let Err(error) = self.start_file_send(request, payload) {
+                    file_send_reply(request, Err(error));
+                }
+            }
+            "file-send-cancel" if payload.is_empty() => {
+                if let Some(files) = &self.files {
+                    if let Some(job) = files.jobs.lock().unwrap().get(&request) {
+                        job.store(true, Ordering::Release);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn start_file_send(
+        self: &Arc<Self>,
+        request: Uuid,
+        payload: &str,
+    ) -> std::result::Result<(), &'static str> {
+        let files = self.ready_file_transfers().ok_or("transfer_unavailable")?;
+        let args: FileSendRequest = serde_json::from_str(payload).map_err(|_| "invalid_request")?;
+        let mut fingerprint = [0; 32];
+        hex::decode_to_slice(&args.peer_id, &mut fingerprint).map_err(|_| "invalid_request")?;
+        if !args.path.is_absolute() {
+            return Err("invalid_request");
+        }
+        let peer = {
+            let _access = self.access.lock().unwrap();
+            let peer = files
+                .peers
+                .get(&hex::encode(fingerprint))
+                .ok_or("peer_unavailable")?;
+            if !self.transfer_authorized(&peer.certificate().map_err(|_| "peer_unavailable")?) {
+                return Err("peer_unavailable");
+            }
+            if peer.addresses.is_empty() {
+                return Err("peer_unreachable");
+            }
+            peer
+        };
+        let mut jobs = files.jobs.lock().unwrap();
+        if jobs.contains_key(&request) {
+            return Ok(());
+        }
+        if jobs.len() >= MAX_FILE_SENDS {
+            return Err("transfer_busy");
+        }
+        let canceled = Arc::new(AtomicBool::new(false));
+        jobs.insert(request, canceled.clone());
+        let host = self.clone();
+        let worker = thread::Builder::new()
+            .name("piulink-file-send".into())
+            .spawn(move || {
+                let files = host.files.as_ref().expect("File transfer enabled");
+                let endpoints: Vec<_> = peer
+                    .addresses
+                    .iter()
+                    .map(|ip| SocketAddr::new(*ip, transfer::PORT))
+                    .collect();
+                let result = transfer::send_file(
+                    &args.path,
+                    SendTarget {
+                        endpoints: &endpoints,
+                        fingerprint,
+                        device_id: &peer.device_id,
+                        token: &peer.token,
+                    },
+                    &files.identity,
+                    |cert| {
+                        let _access = host.access.lock().unwrap();
+                        host.transfer_authorized(cert)
+                            && files.peers.validate(cert, &peer.device_id, &peer.token)
+                    },
+                    &canceled,
+                    |sent, total| {
+                        println!(
+                            "File send progress {request} {}",
+                            json!({"sent": sent, "total": total})
+                        )
+                    },
+                );
+                files.jobs.lock().unwrap().remove(&request);
+                let result = result.map_err(|_| {
+                    if canceled.load(Ordering::Acquire) {
+                        "cancelled"
+                    } else {
+                        "transfer_failed"
+                    }
+                });
+                file_send_reply(request, result);
+            });
+        if worker.is_err() {
+            jobs.remove(&request);
+            return Err("transfer_unavailable");
+        }
+        Ok(())
     }
 
     fn device_access_command(&self, command: &str, payload: &str) -> Result<Value> {
@@ -938,6 +1186,9 @@ impl Host {
             for certificate in revoked {
                 let owner = certificate_owner(certificate.as_ref());
                 self.authority.revoke(owner)?;
+                if let Some(files) = &self.files {
+                    files.peers.remove(certificate.as_ref())?;
+                }
                 if let Some(approval) = access
                     .approval
                     .as_mut()
@@ -1241,6 +1492,7 @@ impl Host {
         }
         let fallback = self.sessions.configured_display();
         let response = match (request.method.as_str(), request.path.as_str()) {
+            ("POST", transfer_peers::PAIR_PATH) => self.file_pair(request, channel, certificate),
             ("POST", clipboard::PATH) => {
                 let Some(helper) = &self.clipboard else {
                     return Ok((404, json!({"error": "unsupported"})));
@@ -1312,11 +1564,43 @@ impl Host {
             },
             (
                 _,
-                "/v1/displays" | "/v1/displays/select" | "/v1/displays/lease" | clipboard::PATH,
+                "/v1/displays"
+                | "/v1/displays/select"
+                | "/v1/displays/lease"
+                | clipboard::PATH
+                | transfer_peers::PAIR_PATH,
             ) => (405, json!({"error": "method_not_allowed"})),
             _ => (404, json!({"error": "unsupported"})),
         };
         Ok(response)
+    }
+
+    fn file_pair(
+        &self,
+        request: &CompanionRequest,
+        channel: Channel,
+        certificate: &[u8],
+    ) -> (u16, Value) {
+        let Some(files) = self
+            .ready_file_transfers()
+            .filter(|_| channel.route == ChannelRoute::Lan)
+        else {
+            return (403, json!({"error": "pairing_unavailable"}));
+        };
+        let Ok(request) = serde_json::from_slice::<PairRequest>(&request.body) else {
+            return (400, json!({"error": "invalid_request"}));
+        };
+        if request.transport.as_deref() != Some(transfer_peers::TRANSPORT) {
+            return (409, json!({"error": "transfer_update_required"}));
+        }
+        match files.peers.bind(certificate, request, channel.remote) {
+            Ok(Some(token)) => (
+                200,
+                json!({"status": "ready", "token": token.as_str(), "port": files.port, "transport": transfer_peers::TRANSPORT}),
+            ),
+            Ok(None) => (400, json!({"error": "invalid_request"})),
+            Err(_) => (503, json!({"error": "pairing_failed"})),
+        }
     }
 
     fn request(
@@ -1559,6 +1843,14 @@ fn invitations_expiry() -> Result<u64> {
 fn command_payload<'a>(line: &'a str, command: &str, request: &str) -> &'a str {
     // The command and request were taken from the first two whitespace tokens.
     line.trim_ascii_start()[command.len()..].trim_ascii_start()[request.len()..].trim_ascii()
+}
+
+fn file_send_reply(request: Uuid, result: std::result::Result<(), &'static str>) {
+    let reply = match result {
+        Ok(()) => json!({"ok": true}),
+        Err(error) => json!({"ok": false, "error": error}),
+    };
+    println!("File send reply {request} {reply}");
 }
 
 fn handshake(
@@ -2079,6 +2371,11 @@ mod tests {
             access: Mutex::new(AccessState::default()),
             sessions: Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None),
             clipboard: None,
+            files: Some({
+                let files = FileTransfers::open(&host_profile, DEFAULT_GAMESTREAM_PORT).unwrap();
+                files.ready.store(true, Ordering::Release);
+                files
+            }),
             name: "Test host".into(),
             bind: Ipv4Addr::LOCALHOST,
             port: 47989,
@@ -2109,6 +2406,34 @@ mod tests {
                 .unwrap(),
             (403, json!({"error":"session_required"}))
         );
+        let mut file_request = CompanionRequest {
+            method: "POST".into(),
+            path: transfer_peers::PAIR_PATH.into(),
+            body: Zeroizing::new(
+                br#"{"deviceId":"android-12345678","deviceName":"Test phone"}"#.to_vec(),
+            ),
+        };
+        assert_eq!(
+            host.companion_response(&file_request, channel, client_cert.as_ref())
+                .unwrap(),
+            (409, json!({"error":"transfer_update_required"})),
+        );
+        file_request.body = Zeroizing::new(
+            br#"{"deviceId":"android-12345678","deviceName":"Test phone","transport":"tls-v2","refreshOnly":true}"#.to_vec()
+        );
+        let (status, file_pair) = host
+            .companion_response(&file_request, channel, client_cert.as_ref())
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(file_pair["status"], "ready");
+        assert_eq!(file_pair["transport"], "tls-v2");
+        assert_eq!(file_pair["port"], transfer::PORT);
+        let token = file_pair["token"].as_str().unwrap();
+        assert!(host.files.as_ref().unwrap().peers.validate(
+            client_cert.as_ref(),
+            "android-12345678",
+            token
+        ));
         let device = host
             .device_command("devices", std::iter::empty())
             .unwrap()
@@ -2132,6 +2457,16 @@ mod tests {
         );
         assert!(!host.identity.authorized(client_cert.as_ref()).unwrap());
         assert!(host.identity.tls().is_err());
+        assert_eq!(
+            host.companion_response(&file_request, channel, client_cert.as_ref())
+                .unwrap(),
+            (403, json!({"error":"device_not_paired"})),
+        );
+        assert!(!host.files.as_ref().unwrap().peers.validate(
+            client_cert.as_ref(),
+            "android-12345678",
+            token
+        ));
         assert!(host.access.lock().unwrap().pending_display.is_none());
         drop(host);
 
@@ -2147,7 +2482,12 @@ mod tests {
                 .unwrap(),
             [device]
         );
-        assert_eq!(host.identity.tls().unwrap().1, [client_cert]);
+        assert_eq!(host.identity.tls().unwrap().1, [client_cert.clone()]);
+        let (status, repaired) = host
+            .companion_response(&file_request, channel, client_cert.as_ref())
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_ne!(repaired["token"], file_pair["token"]);
     }
 
     #[test]

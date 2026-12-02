@@ -1,0 +1,379 @@
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read, Write},
+    net::IpAddr,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use subtle::ConstantTimeEq;
+use tempfile::NamedTempFile;
+use zeroize::{Zeroize, Zeroizing};
+
+pub(super) const PAIR_PATH: &str = "/v1/transfer/pair";
+pub(super) const TRANSPORT: &str = "tls-v2";
+const MAX_ADDRESSES: usize = 8;
+const MAX_PEERS: usize = 256;
+const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PairRequest {
+    device_id: Option<String>,
+    device_name: Option<String>,
+    pub(super) transport: Option<String>,
+    #[serde(rename = "refreshOnly")]
+    _refresh_only: Option<bool>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Peer {
+    certificate: String,
+    pub(super) device_id: String,
+    name: String,
+    pub(super) token: String,
+    pub(super) addresses: Vec<IpAddr>,
+}
+
+impl Peer {
+    pub(super) fn certificate(&self) -> Result<Vec<u8>> {
+        BASE64
+            .decode(&self.certificate)
+            .context("Invalid file-transfer certificate")
+    }
+
+    pub(super) fn summary(&self, id: String) -> PeerSummary<'_> {
+        PeerSummary {
+            id,
+            name: &self.name,
+            transfer_ready: !self.addresses.is_empty(),
+        }
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PeerSummary<'a> {
+    id: String,
+    name: &'a str,
+    transfer_ready: bool,
+}
+
+pub(super) struct TransferPeers {
+    path: PathBuf,
+    entries: Mutex<BTreeMap<String, Peer>>,
+}
+
+impl TransferPeers {
+    pub(super) fn open(profile: &Path) -> Result<Self> {
+        let path = profile.join("file-transfer-peers.json");
+        let entries = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => {
+                let metadata = file.metadata()?;
+                ensure!(
+                    metadata.is_file()
+                        && metadata.permissions().mode() & 0o077 == 0
+                        && metadata.len() <= MAX_STATE_BYTES,
+                    "File-transfer peer registry must be a private regular file"
+                );
+                let mut bytes = Zeroizing::new(Vec::new());
+                file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() as u64 <= MAX_STATE_BYTES,
+                    "File-transfer peer registry too large"
+                );
+                let entries: BTreeMap<String, Peer> = serde_json::from_slice(&bytes)
+                    .context("Invalid file-transfer peer registry")?;
+                ensure!(
+                    entries.len() <= MAX_PEERS
+                        && entries.iter().all(|(id, peer)| {
+                            peer.certificate().is_ok_and(|cert| *id == peer_id(&cert))
+                                && valid_device_id(&peer.device_id)
+                                && valid_name(&peer.name)
+                                && BASE64
+                                    .decode(&peer.token)
+                                    .is_ok_and(|bytes| Zeroizing::new(bytes).len() == 32)
+                                && peer.addresses.len() <= MAX_ADDRESSES
+                                && peer
+                                    .addresses
+                                    .iter()
+                                    .all(|address| receiver_address(*address) == Some(*address))
+                        }),
+                    "Invalid file-transfer peer registry entry"
+                );
+                entries
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error).context("Cannot open file-transfer peer registry"),
+        };
+        Ok(Self {
+            path,
+            entries: Mutex::new(entries),
+        })
+    }
+
+    pub(super) fn bind(
+        &self,
+        certificate: &[u8],
+        request: PairRequest,
+        observed_address: IpAddr,
+    ) -> Result<Option<Zeroizing<String>>> {
+        let Some(device_id) = request.device_id else {
+            return Ok(None);
+        };
+        let name = request
+            .device_name
+            .unwrap_or_else(|| "Android device".into());
+        if !valid_device_id(&device_id) || !valid_name(&name) {
+            return Ok(None);
+        }
+        let id = peer_id(certificate);
+        let mut entries = self.entries.lock().unwrap();
+        let previous = entries.get(&id);
+        ensure!(
+            previous.is_some() || entries.len() < MAX_PEERS,
+            "File-transfer peer registry full"
+        );
+        let addresses = receiver_address(observed_address)
+            .into_iter()
+            .chain(
+                previous
+                    .into_iter()
+                    .flat_map(|peer| peer.addresses.iter().copied()),
+            )
+            .fold(Vec::new(), |mut addresses, address| {
+                if addresses.len() < MAX_ADDRESSES && !addresses.contains(&address) {
+                    addresses.push(address);
+                }
+                addresses
+            });
+        if let Some(peer) = previous.filter(|peer| {
+            peer.device_id == device_id && peer.name == name && peer.addresses == addresses
+        }) {
+            return Ok(Some(Zeroizing::new(peer.token.clone())));
+        }
+        let token = Zeroizing::new(previous.map_or_else(new_token, |peer| peer.token.clone()));
+        let mut next = entries.clone();
+        next.insert(
+            id,
+            Peer {
+                certificate: BASE64.encode(certificate),
+                device_id,
+                name,
+                token: token.to_string(),
+                addresses,
+            },
+        );
+        self.save(&next)?;
+        *entries = next;
+        Ok(Some(token))
+    }
+
+    pub(super) fn validate(&self, certificate: &[u8], device_id: &str, token: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(&peer_id(certificate))
+            .is_some_and(|peer| {
+                peer.device_id == device_id
+                    && bool::from(
+                        Sha256::digest(peer.token.as_bytes()).ct_eq(&Sha256::digest(token)),
+                    )
+            })
+    }
+
+    pub(super) fn list(&self) -> Vec<(String, Peer)> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, peer)| (id.clone(), peer.clone()))
+            .collect()
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<Peer> {
+        self.entries.lock().unwrap().get(id).cloned()
+    }
+
+    pub(super) fn remove(&self, certificate: &[u8]) -> Result<()> {
+        let id = peer_id(certificate);
+        let mut entries = self.entries.lock().unwrap();
+        if entries.contains_key(&id) {
+            let mut next = entries.clone();
+            next.remove(&id);
+            self.save(&next)?;
+            *entries = next;
+        }
+        Ok(())
+    }
+
+    fn save(&self, entries: &BTreeMap<String, Peer>) -> Result<()> {
+        let contents = Zeroizing::new(serde_json::to_vec(entries)?);
+        ensure!(
+            contents.len() as u64 <= MAX_STATE_BYTES,
+            "File-transfer peer registry too large"
+        );
+        let mut candidate =
+            NamedTempFile::new_in(self.path.parent().context("Missing transfer profile")?)?;
+        candidate.write_all(&contents)?;
+        candidate.as_file().sync_all()?;
+        candidate.persist(&self.path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(id: &str, name: &str) -> PairRequest {
+        serde_json::from_value(serde_json::json!({
+            "deviceId": id,
+            "deviceName": name,
+            "transport": TRANSPORT,
+            "token": "older token never imported",
+            "refreshOnly": true,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn binds_stable_private_token_and_revokes_by_exact_certificate() {
+        let profile = tempfile::tempdir().unwrap();
+        let peers = TransferPeers::open(profile.path()).unwrap();
+        let address = "192.168.18.2".parse().unwrap();
+        let cert = b"current pairing";
+        let another_cert = b"independently paired";
+        let id = "android-12345678";
+        let token = peers
+            .bind(cert, request(id, "Android"), address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(BASE64.decode(token.as_bytes()).unwrap().len(), 32);
+        assert!(peers.validate(cert, id, &token));
+        assert!(!peers.validate(cert, "different-id", &token));
+        assert!(!peers.validate(cert, id, "older token never imported"));
+        assert!(!peers.validate(another_cert, id, &token));
+        let another_token = peers
+            .bind(another_cert, request(id, "Other"), address)
+            .unwrap()
+            .unwrap();
+        assert_ne!(another_token.as_str(), token.as_str());
+        drop(peers);
+        let peers = TransferPeers::open(profile.path()).unwrap();
+        assert_eq!(
+            fs::metadata(&peers.path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let retry = peers
+            .bind(cert, request(id, "New name"), address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.as_str(), token.as_str());
+        assert_eq!(peers.list().len(), 2);
+        let peer = peers.get(&peer_id(cert)).unwrap();
+        assert_eq!(peer.certificate().unwrap(), cert);
+        assert_eq!(
+            serde_json::to_value(peer.summary(peer_id(cert))).unwrap(),
+            serde_json::json!({
+                "id": peer_id(cert), "name": "New name", "transferReady": true,
+            })
+        );
+        peers.remove(cert).unwrap();
+        assert!(!peers.validate(cert, id, &token));
+        assert!(peers.validate(another_cert, id, &another_token));
+        assert!(!TransferPeers::open(profile.path())
+            .unwrap()
+            .validate(cert, id, &token));
+    }
+
+    #[test]
+    fn coalesces_observed_lan_addresses_and_excludes_loopback() {
+        let profile = tempfile::tempdir().unwrap();
+        let peers = TransferPeers::open(profile.path()).unwrap();
+        let cert = b"current pairing";
+        for last in 1..=10 {
+            peers
+                .bind(
+                    cert,
+                    request("android-12345678", "Phone"),
+                    IpAddr::from([192, 168, 18, last]),
+                )
+                .unwrap();
+        }
+        for address in ["127.0.0.1", "::1", "0.0.0.0", "::ffff:192.168.18.10"] {
+            peers
+                .bind(
+                    cert,
+                    request("android-12345678", "Phone"),
+                    address.parse().unwrap(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            peers.get(&peer_id(cert)).unwrap().addresses,
+            (3..=10)
+                .rev()
+                .map(|last| IpAddr::from([192, 168, 18, last]))
+                .collect::<Vec<_>>()
+        );
+        assert!(peers
+            .bind(
+                cert,
+                request("invalid!", "Phone"),
+                "192.168.18.20".parse().unwrap()
+            )
+            .unwrap()
+            .is_none());
+        assert!(peers
+            .bind(
+                cert,
+                request("android-12345678", "Phone\n"),
+                "192.168.18.20".parse().unwrap()
+            )
+            .unwrap()
+            .is_none());
+    }
+}
+
+fn peer_id(certificate: &[u8]) -> String {
+    hex::encode(Sha256::digest(certificate))
+}
+
+fn new_token() -> String {
+    let mut bytes = Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(bytes.as_mut());
+    BASE64.encode(bytes.as_ref())
+}
+
+fn valid_device_id(id: &str) -> bool {
+    (8..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=80).contains(&name.encode_utf16().count()) && !name.chars().any(char::is_control)
+}
+
+fn receiver_address(address: IpAddr) -> Option<IpAddr> {
+    let address = address.to_canonical();
+    (!address.is_loopback() && !address.is_unspecified()).then_some(address)
+}

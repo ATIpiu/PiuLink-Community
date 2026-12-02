@@ -1,0 +1,932 @@
+//! The paired TLS-v2 file transport shared with the Windows and mobile endpoints.
+use crate::enrollment_transport::local_route;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{ring, verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+    server::{
+        danger::{ClientCertVerified, ClientCertVerifier},
+        NoServerSessionStorage,
+    },
+    ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, Error as TlsError,
+    ServerConfig, ServerConnection, SignatureScheme, StreamOwned,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use tempfile::{Builder as TempBuilder, NamedTempFile};
+use zeroize::Zeroizing;
+
+pub(crate) const PORT: u16 = 48012;
+const MAGIC: &[u8; 8] = b"PIULINK1";
+const MAX_BYTES: u64 = 2_147_483_648;
+const BUFFER: usize = 65_536;
+const CONNECT: Duration = Duration::from_secs(4);
+const HANDSHAKE: Duration = Duration::from_secs(10);
+const IDLE: Duration = Duration::from_secs(120);
+const ACK: Duration = Duration::from_secs(180);
+const TOTAL: Duration = Duration::from_secs(3600);
+const POLL: Duration = Duration::from_millis(200);
+
+pub(crate) struct TransferIdentity {
+    certificate: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+}
+
+impl TransferIdentity {
+    pub(crate) fn load(profile: &Path) -> Result<Self> {
+        Self::load_files(&profile.join("host.pem"), &profile.join("host-key.pem"))
+    }
+
+    pub(crate) fn load_files(certificate: &Path, key: &Path) -> Result<Self> {
+        let certificate = crate::identity::certificate(&fs::read(certificate)?)?;
+        let pem = Zeroizing::new(fs::read(key)?);
+        let key =
+            rustls_pemfile::private_key(&mut pem.as_slice())?.context("missing transfer key")?;
+        Ok(Self { certificate, key })
+    }
+
+    fn client_config(&self, fingerprint: [u8; 32]) -> Result<Arc<ClientConfig>> {
+        let provider = Arc::new(ring::default_provider());
+        let verifier = Arc::new(PinnedPeer {
+            fingerprint,
+            algorithms: provider.signature_verification_algorithms,
+        });
+        let mut config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![self.certificate.clone()], self.key.clone_key())?;
+        config.resumption = rustls::client::Resumption::disabled();
+        Ok(Arc::new(config))
+    }
+}
+
+#[derive(Debug)]
+struct PinnedPeer {
+    fingerprint: [u8; 32],
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedPeer {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        _chain: &[CertificateDer<'_>],
+        _name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        if <[u8; 32]>::from(Sha256::digest(cert.as_ref())) != self.fingerprint {
+            return Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, signed, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, signed, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct PairedFilePeers {
+    certificates: Vec<CertificateDer<'static>>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ClientCertVerifier for PairedFilePeers {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        _chain: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        if !self
+            .certificates
+            .iter()
+            .any(|paired| paired.as_ref() == cert.as_ref())
+        {
+            return Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, signed, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, signed, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+struct TransferSocket<'a> {
+    stream: TcpStream,
+    canceled: &'a AtomicBool,
+    total: Instant,
+    operation: Instant,
+}
+
+impl<'a> TransferSocket<'a> {
+    fn new(stream: TcpStream, canceled: &'a AtomicBool, total: Instant) -> Result<Self> {
+        stream.set_nonblocking(false)?;
+        stream.set_nodelay(true)?;
+        let _ = socket2::SockRef::from(&stream).set_keepalive(true);
+        Ok(Self {
+            stream,
+            canceled,
+            total,
+            operation: Instant::now() + HANDSHAKE,
+        })
+    }
+
+    fn deadline(&mut self, duration: Duration) {
+        self.operation = Instant::now() + duration;
+    }
+
+    fn timeout(&self) -> io::Result<Duration> {
+        check_active(self.canceled, self.total.min(self.operation))?;
+        Ok(self
+            .total
+            .min(self.operation)
+            .saturating_duration_since(Instant::now())
+            .min(POLL)
+            .max(Duration::from_millis(1)))
+    }
+
+    fn retry(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    }
+}
+
+impl Read for TransferSocket<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            self.stream.set_read_timeout(Some(self.timeout()?))?;
+            match self.stream.read(bytes) {
+                Err(error) if Self::retry(&error) => (),
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Write for TransferSocket<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        loop {
+            self.stream.set_write_timeout(Some(self.timeout()?))?;
+            match self.stream.write(bytes) {
+                Err(error) if Self::retry(&error) => (),
+                result => return result,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn check_active(canceled: &AtomicBool, deadline: Instant) -> io::Result<()> {
+    if canceled.load(Ordering::Acquire) {
+        return Err(io::Error::other("file transfer canceled"));
+    }
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "file transfer timed out",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Copy, Clone)]
+struct Header {
+    device: usize,
+    token: usize,
+    name: usize,
+    size: u64,
+}
+
+impl Header {
+    fn from_lengths(device: usize, token: usize, name: usize, size: u64) -> Result<Self> {
+        ensure!(
+            (8..=128).contains(&device)
+                && (32..=128).contains(&token)
+                && (1..=512).contains(&name)
+                && size <= MAX_BYTES,
+            "invalid file transfer header"
+        );
+        Ok(Self {
+            device,
+            token,
+            name,
+            size,
+        })
+    }
+
+    fn read(reader: &mut impl Read) -> Result<Self> {
+        let mut wire = [0; 22];
+        reader.read_exact(&mut wire)?;
+        ensure!(&wire[..8] == MAGIC, "invalid file transfer protocol");
+        let length =
+            |offset: usize| usize::from(u16::from_be_bytes([wire[offset], wire[offset + 1]]));
+        Self::from_lengths(
+            length(8),
+            length(10),
+            length(12),
+            u64::from_be_bytes(wire[14..].try_into()?),
+        )
+    }
+
+    fn encode(self) -> [u8; 22] {
+        let mut wire = [0; 22];
+        wire[..8].copy_from_slice(MAGIC);
+        wire[8..10].copy_from_slice(&(self.device as u16).to_be_bytes());
+        wire[10..12].copy_from_slice(&(self.token as u16).to_be_bytes());
+        wire[12..14].copy_from_slice(&(self.name as u16).to_be_bytes());
+        wire[14..22].copy_from_slice(&self.size.to_be_bytes());
+        wire
+    }
+}
+
+pub(crate) struct SendTarget<'a> {
+    pub endpoints: &'a [SocketAddr],
+    pub fingerprint: [u8; 32],
+    pub device_id: &'a str,
+    pub token: &'a str,
+}
+
+pub(crate) fn send_file(
+    path: &Path,
+    target: SendTarget<'_>,
+    identity: &TransferIdentity,
+    is_still_paired: impl Fn(&[u8]) -> bool,
+    canceled: &AtomicBool,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<()> {
+    let started = Instant::now();
+    let total = started + TOTAL;
+    check_active(canceled, total)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .context("cannot open selected file")?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "select a regular file");
+    let name = path
+        .file_name()
+        .and_then(|part| part.to_str())
+        .context("invalid file name")?;
+    let header = Header::from_lengths(
+        target.device_id.len(),
+        target.token.len(),
+        name.len(),
+        metadata.len(),
+    )?;
+    let config = identity.client_config(target.fingerprint)?;
+    let mut authenticated = None;
+    let mut last_error = None;
+    for &endpoint in target.endpoints.iter().take(8) {
+        check_active(canceled, total)?;
+        match connect_peer(endpoint, config.clone(), canceled, total).and_then(|stream| {
+            let certificate = peer_certificate(stream.conn.peer_certificates())?;
+            ensure!(
+                is_still_paired(certificate),
+                "file transfer device is no longer paired"
+            );
+            Ok(stream)
+        }) {
+            Ok(stream) => {
+                authenticated = Some(stream);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    check_active(canceled, total)?;
+    let mut stream = authenticated
+        .ok_or_else(|| {
+            last_error.unwrap_or_else(|| anyhow!("paired device has no eligible address"))
+        })
+        .context("could not connect to the paired file transfer receiver")?;
+    let certificate = peer_certificate(stream.conn.peer_certificates())?.to_vec();
+    stream.sock.deadline(IDLE);
+    stream.write_all(&header.encode())?;
+    stream.write_all(target.device_id.as_bytes())?;
+    stream.write_all(target.token.as_bytes())?;
+    stream.write_all(name.as_bytes())?;
+
+    let mut buffer = vec![0; BUFFER];
+    let mut sent = 0;
+    let mut notified = Instant::now();
+    progress(0, header.size);
+    while sent < header.size {
+        check_active(canceled, total)?;
+        let length = (header.size - sent).min(BUFFER as u64) as usize;
+        let count = file.read(&mut buffer[..length])?;
+        ensure!(count != 0, "selected file was truncated during transfer");
+        stream.sock.deadline(IDLE);
+        stream.write_all(&buffer[..count])?;
+        sent += count as u64;
+        if sent == header.size || notified.elapsed() >= POLL {
+            ensure!(
+                is_still_paired(&certificate),
+                "file transfer device is no longer paired"
+            );
+            progress(sent, header.size);
+            notified = Instant::now();
+        }
+    }
+    stream.flush()?;
+    stream.sock.deadline(ACK);
+    let mut ack = [0];
+    stream
+        .read_exact(&mut ack)
+        .context("no save confirmation received from the paired device")?;
+    ensure!(ack == [1], "the paired device could not save the file");
+    Ok(())
+}
+
+fn connect_peer(
+    endpoint: SocketAddr,
+    config: Arc<ClientConfig>,
+    canceled: &AtomicBool,
+    total: Instant,
+) -> Result<StreamOwned<ClientConnection, TransferSocket<'_>>> {
+    let socket = TcpStream::connect_timeout(&endpoint, CONNECT)?;
+    ensure!(
+        local_route(socket.local_addr()?.ip(), endpoint.ip()),
+        "file transfer requires a local route"
+    );
+    let mut socket = TransferSocket::new(socket, canceled, total)?;
+    let mut connection =
+        ClientConnection::new(config, ServerName::IpAddress(endpoint.ip().into()))?;
+    while connection.is_handshaking() {
+        connection.complete_io(&mut socket)?;
+    }
+    Ok(StreamOwned::new(connection, socket))
+}
+
+fn peer_certificate<'a>(certs: Option<&'a [CertificateDer<'static>]>) -> Result<&'a [u8]> {
+    Ok(certs
+        .and_then(|certs| certs.first())
+        .context("missing peer certificate")?
+        .as_ref())
+}
+
+type ServerTls = (Arc<ServerConfig>, Vec<CertificateDer<'static>>);
+
+pub(crate) struct Receiver {
+    stopped: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    local: SocketAddr,
+}
+
+impl Receiver {
+    pub(crate) fn start(
+        bind: SocketAddr,
+        inbox: PathBuf,
+        tls: impl Fn() -> Result<ServerTls> + Send + Sync + 'static,
+        authorize: impl Fn(&[u8], &str, &str) -> bool + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind(bind).context("file transfer listener")?;
+        listener.set_nonblocking(true)?;
+        #[cfg(test)]
+        let local = listener.local_addr()?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stopped = stopped.clone();
+        let callbacks = Arc::new((inbox, tls, authorize));
+        let worker = thread::Builder::new()
+            .name("piulink-files".into())
+            .spawn(move || {
+                let mut clients: Vec<(std::net::IpAddr, JoinHandle<()>)> = Vec::new();
+                while !worker_stopped.load(Ordering::Acquire) {
+                    let mut index = 0;
+                    while index < clients.len() {
+                        if clients[index].1.is_finished() {
+                            let _ = clients.swap_remove(index).1.join();
+                        } else {
+                            index += 1;
+                        }
+                    }
+                    if let Ok((socket, peer)) = listener.accept() {
+                        let allowed = socket
+                            .local_addr()
+                            .is_ok_and(|local| local_route(local.ip(), peer.ip()));
+                        if allowed
+                            && clients.len() < 8
+                            && clients
+                                .iter()
+                                .filter(|(address, _)| *address == peer.ip())
+                                .count()
+                                < 2
+                        {
+                            let callbacks = callbacks.clone();
+                            let stopped = worker_stopped.clone();
+                            if let Ok(worker) = thread::Builder::new()
+                                .name("piulink-file-receive".into())
+                                .spawn(move || {
+                                    let (inbox, tls, authorize) = &*callbacks;
+                                    let _ = handle_receive(socket, inbox, tls, authorize, &stopped);
+                                })
+                            {
+                                clients.push((peer.ip(), worker));
+                            }
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                for (_, client) in clients {
+                    let _ = client.join();
+                }
+            })?;
+        Ok(Self {
+            stopped,
+            worker: Some(worker),
+            #[cfg(test)]
+            local,
+        })
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn handle_receive(
+    socket: TcpStream,
+    inbox: &Path,
+    tls: impl Fn() -> Result<ServerTls>,
+    authorize: impl Fn(&[u8], &str, &str) -> bool,
+    stopped: &AtomicBool,
+) -> Result<()> {
+    let total = Instant::now() + TOTAL;
+    let (tls, paired) = tls()?;
+    // Transfer uses both halves of the existing paired identities. The Host
+    // certificate may have serverAuth EKU only, so verify the exact paired DER
+    // and TLS CertificateVerify signature as Windows does for TLS-v2 transfer.
+    let provider = Arc::new(ring::default_provider());
+    let verifier = PairedFilePeers {
+        certificates: paired,
+        algorithms: provider.signature_verification_algorithms,
+    };
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_client_cert_verifier(Arc::new(verifier))
+        .with_cert_resolver(tls.cert_resolver.clone());
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    let mut socket = TransferSocket::new(socket, stopped, total)?;
+    let mut connection = ServerConnection::new(Arc::new(config))?;
+    while connection.is_handshaking() {
+        connection.complete_io(&mut socket)?;
+    }
+    let certificate = peer_certificate(connection.peer_certificates())?.to_vec();
+    let mut stream = StreamOwned::new(connection, socket);
+    stream.sock.deadline(HANDSHAKE);
+    let result = receive_file(&mut stream, inbox, &certificate, authorize, stopped, total);
+    stream.sock.deadline(Duration::from_secs(5));
+    if result.is_err() {
+        let _ = stream.write_all(&[0]);
+        let _ = stream.flush();
+    } else {
+        stream.write_all(&[1])?;
+        stream.flush()?;
+    }
+    result
+}
+
+fn receive_file(
+    stream: &mut StreamOwned<ServerConnection, TransferSocket<'_>>,
+    inbox: &Path,
+    cert: &[u8],
+    authorize: impl Fn(&[u8], &str, &str) -> bool,
+    stopped: &AtomicBool,
+    total: Instant,
+) -> Result<()> {
+    let header = Header::read(stream)?;
+    let mut fields = Zeroizing::new(vec![0; header.device + header.token + header.name]);
+    stream.read_exact(&mut fields)?;
+    let (device, fields) = fields.split_at(header.device);
+    let (token, name) = fields.split_at(header.token);
+    let (device, token) = (std::str::from_utf8(device)?, std::str::from_utf8(token)?);
+    ensure!(
+        authorize(cert, device, token),
+        "file transfer authorization rejected"
+    );
+    let name = safe_name(std::str::from_utf8(name)?);
+    check_active(stopped, total)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(inbox)
+        .context("cannot create file inbox")?;
+    ensure!(fs::symlink_metadata(inbox)?.is_dir(), "invalid file inbox");
+    let mut temporary = TempBuilder::new()
+        .prefix(".piulink-")
+        .suffix(".tmp")
+        .tempfile_in(inbox)?;
+    let mut hash = Sha256::new();
+    let mut remaining = header.size;
+    let mut buffer = vec![0; BUFFER];
+    while remaining > 0 {
+        stream.sock.deadline(IDLE);
+        let length = remaining.min(BUFFER as u64) as usize;
+        let count = stream.read(&mut buffer[..length])?;
+        ensure!(count != 0, "file transfer interrupted");
+        temporary.write_all(&buffer[..count])?;
+        hash.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    temporary.as_file().sync_all()?;
+    check_active(stopped, total)?;
+    ensure!(
+        authorize(cert, device, token),
+        "file transfer authorization revoked"
+    );
+    commit_unique(
+        temporary,
+        inbox,
+        &name,
+        header.size,
+        hash.finalize().into(),
+        stopped,
+        total,
+    )
+}
+
+fn safe_name(name: &str) -> String {
+    let mut clean: String = name
+        .chars()
+        .map(|character| {
+            if character.is_control()
+                || matches!(
+                    character,
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+            {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    let start =
+        clean.trim_start_matches(|character: char| character.is_whitespace() || character == '.');
+    if start.len() != clean.len() {
+        clean.drain(..clean.len() - start.len());
+    }
+    let mut budget = 220;
+    let mut length = 0;
+    for character in clean.chars() {
+        if character.len_utf8() > budget {
+            break;
+        }
+        budget -= character.len_utf8();
+        length += character.len_utf8();
+    }
+    clean.truncate(length);
+    clean.truncate(
+        clean
+            .trim_end_matches(|character: char| character.is_whitespace() || character == '.')
+            .len(),
+    );
+    if clean.is_empty() {
+        "shared-file".into()
+    } else {
+        clean
+    }
+}
+
+fn commit_unique(
+    mut temporary: NamedTempFile,
+    inbox: &Path,
+    name: &str,
+    size: u64,
+    digest: [u8; 32],
+    canceled: &AtomicBool,
+    deadline: Instant,
+) -> Result<()> {
+    let (stem, ext) = name.rsplit_once('.').map_or((name, ""), |(stem, ext)| {
+        (stem, &name[stem.len()..stem.len() + 1 + ext.len()])
+    });
+    for index in 1..10_000 {
+        check_active(canceled, deadline)?;
+        let target = if index == 1 {
+            inbox.join(name)
+        } else {
+            inbox.join(format!("{stem} ({index}){ext}"))
+        };
+        match temporary.persist_noclobber(&target) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                temporary = error.file;
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+        // After a lost acknowledgement a sender may retry identical bytes.
+        // A symlink or another existing file is never opened as our commit target.
+        if same_file(&target, size, digest, canceled, deadline).unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    bail!("too many files with the same name")
+}
+
+fn same_file(
+    path: &Path,
+    size: u64,
+    digest: [u8; 32],
+    canceled: &AtomicBool,
+    deadline: Instant,
+) -> Result<bool> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != size {
+        return Ok(false);
+    }
+    let mut file = file.take(size + 1);
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; BUFFER];
+    let mut examined = 0;
+    loop {
+        check_active(canceled, deadline)?;
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        examined += count as u64;
+        hash.update(&buffer[..count]);
+    }
+    Ok(examined == size && <[u8; 32]>::from(hash.finalize()) == digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+    use std::{
+        os::unix::fs::symlink,
+        process::{Command, Stdio},
+    };
+
+    fn profile(root: &Path, name: &str) -> PathBuf {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        let config = path.join("identity.cnf");
+        fs::write(&config, "[req]\ndistinguished_name=name\nx509_extensions=peer\n[name]\n[peer]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n").unwrap();
+        let result = Command::new("/usr/bin/openssl")
+            .args([
+                "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1", "-subj",
+            ])
+            .arg(format!("/CN={name}"))
+            .arg("-config")
+            .arg(config)
+            .arg("-out")
+            .arg(path.join("host.pem"))
+            .arg("-keyout")
+            .arg(path.join("host-key.pem"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(result.success());
+        path
+    }
+
+    #[test]
+    fn header_codec_and_file_sanitization_preserve_the_windows_wire_contract() {
+        let header = Header::from_lengths(8, 32, 1, MAX_BYTES).unwrap().encode();
+        let expected = b"PIULINK1\0\x08\0\x20\0\x01\0\0\0\0\x80\0\0\0";
+        assert_eq!(&header, expected);
+        assert_eq!(Header::read(&mut &header[..]).unwrap().size, MAX_BYTES);
+        let mut invalid = header;
+        invalid[14] = 0xFF;
+        assert!(Header::read(&mut &invalid[..]).is_err());
+        assert!(Header::from_lengths(8, 31, 1, 1).is_err());
+        assert_eq!(safe_name("../../folder\\name"), "_.._folder_name");
+        assert_eq!(safe_name(".  "), "shared-file");
+        let unicode = safe_name(&"界".repeat(200));
+        assert!(unicode.len() <= 220 && unicode.chars().all(|value| value == '界'));
+    }
+
+    #[test]
+    fn pinned_mutual_tls_commits_without_overwriting_and_rejects_unpaired_or_partial_files() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let root = fixtures.path();
+        let receiver_profile = profile(root, "receiver");
+        let sender_profile = profile(root, "sender");
+        let identity = TransferIdentity::load(&sender_profile).unwrap();
+        let receiver = Arc::new(Identity::open(&receiver_profile).unwrap());
+        let sender_pem = fs::read_to_string(sender_profile.join("host.pem")).unwrap();
+        receiver
+            .authorize_named(&sender_pem, "Transfer fixture")
+            .unwrap();
+        let inbox = root.join("inbox");
+        fs::create_dir(&inbox).unwrap();
+        let file = root.join("notes.txt");
+        let unrelated = root.join("keep.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+        symlink(&unrelated, inbox.join("notes.txt")).unwrap();
+        let peer = crate::identity::certificate(&receiver.public_pem).unwrap();
+        let fingerprint = Sha256::digest(peer.as_ref()).into();
+        let sender = identity.certificate.clone();
+        let device_id = "device-fixture";
+        let token = "T".repeat(44);
+        let peer_token = token.clone();
+        let valid = Arc::new(AtomicBool::new(true));
+        let receiver_valid = valid.clone();
+        let listener = Receiver::start(
+            "127.0.0.1:0".parse().unwrap(),
+            inbox.clone(),
+            move || receiver.tls(),
+            move |cert, id, secret| {
+                receiver_valid.load(Ordering::Acquire)
+                    && cert == sender.as_ref()
+                    && id == device_id
+                    && secret == peer_token
+            },
+        )
+        .unwrap();
+        let endpoints = [listener.local];
+        let stopped = AtomicBool::new(false);
+        let send = |fingerprint, token: &str, canceled: &AtomicBool| {
+            send_file(
+                &file,
+                SendTarget {
+                    endpoints: &endpoints,
+                    fingerprint,
+                    device_id,
+                    token,
+                },
+                &identity,
+                |cert| cert == peer.as_ref(),
+                canceled,
+                |_, _| {},
+            )
+        };
+        fs::write(&file, b"first").unwrap();
+        assert!(send([0; 32], &token, &stopped).is_err());
+        assert!(send(fingerprint, &"X".repeat(44), &stopped).is_err());
+        let unpaired = TransferIdentity::load(&receiver_profile).unwrap();
+        assert!(send_file(
+            &file,
+            SendTarget {
+                endpoints: &endpoints,
+                fingerprint,
+                device_id,
+                token: &token
+            },
+            &unpaired,
+            |cert| cert == peer.as_ref(),
+            &stopped,
+            |_, _| {},
+        )
+        .is_err());
+        send(fingerprint, &token, &stopped).unwrap();
+        send(fingerprint, &token, &stopped).unwrap();
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+        assert_eq!(fs::read(inbox.join("notes (2).txt")).unwrap(), b"first");
+        assert!(!inbox.join("notes (3).txt").exists());
+        fs::write(&file, b"second").unwrap();
+        send(fingerprint, &token, &stopped).unwrap();
+        assert_eq!(fs::read(inbox.join("notes (3).txt")).unwrap(), b"second");
+        let canceled = AtomicBool::new(true);
+        assert!(send(fingerprint, &token, &canceled).is_err());
+
+        let mut wire = connect_peer(
+            listener.local,
+            identity.client_config(fingerprint).unwrap(),
+            &stopped,
+            Instant::now() + HANDSHAKE,
+        )
+        .unwrap();
+        let partial = b"cut.txt";
+        wire.write_all(
+            &Header::from_lengths(device_id.len(), token.len(), partial.len(), 10)
+                .unwrap()
+                .encode(),
+        )
+        .unwrap();
+        wire.write_all(device_id.as_bytes()).unwrap();
+        wire.write_all(token.as_bytes()).unwrap();
+        wire.write_all(partial).unwrap();
+        wire.write_all(b"one").unwrap();
+        wire.conn.send_close_notify();
+        wire.flush().unwrap();
+        let mut ack = [1];
+        wire.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, [0]);
+
+        let mut wire = connect_peer(
+            listener.local,
+            identity.client_config(fingerprint).unwrap(),
+            &stopped,
+            Instant::now() + HANDSHAKE,
+        )
+        .unwrap();
+        let revoked = b"revoked.txt";
+        wire.write_all(
+            &Header::from_lengths(device_id.len(), token.len(), revoked.len(), 5)
+                .unwrap()
+                .encode(),
+        )
+        .unwrap();
+        wire.write_all(device_id.as_bytes()).unwrap();
+        wire.write_all(token.as_bytes()).unwrap();
+        wire.write_all(revoked).unwrap();
+        wire.flush().unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while !fs::read_dir(&inbox).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".piulink-")
+        }) {
+            assert!(Instant::now() < until, "file transfer was not admitted");
+            thread::sleep(Duration::from_millis(5));
+        }
+        valid.store(false, Ordering::Release);
+        wire.write_all(b"first").unwrap();
+        wire.flush().unwrap();
+        wire.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, [0]);
+        assert!(send(fingerprint, &token, &stopped).is_err());
+        drop(listener);
+        assert!(!inbox.join("cut.txt").exists());
+        assert!(!inbox.join("revoked.txt").exists());
+        assert!(fs::read_dir(&inbox).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".piulink-")));
+    }
+}

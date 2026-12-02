@@ -182,6 +182,11 @@ public sealed partial class MainWindow : Window
             Activated += (_, _) => CheckLocalHost();
             home.Children.Add(Card("文件传输", fileHint, fileButton));
         }
+        if (OperatingSystem.IsMacOS())
+        {
+            sendToHost = Action("发送文件到所选电脑", OpenClientFileSender);
+            home.Children.Add(Card("文件传输", sendToHost));
+        }
 
         var options = new StackPanel { Spacing = 12 };
         saveSettings = Action("保存到所选电脑", SaveStreamSettings, primary: true);
@@ -392,6 +397,7 @@ public sealed partial class MainWindow : Window
         saveSettings.IsEnabled = selected && loaded && !busy;
         disconnectInvite.IsEnabled = selected && SelectedHost().InviteLink != null;
         connect.IsEnabled = selected && apps.SelectedItem is string;
+        if (sendToHost != null) sendToHost.IsEnabled = selected && loaded && !busy;
     }
     private async Task Run(Func<Task> action, string? stage = null)
     {

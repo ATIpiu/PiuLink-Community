@@ -69,11 +69,16 @@ internal static class QtCompanionIdentity
     internal static HttpClient CreateClient(string hostId)
     {
         var (certificate, pin) = ReadIdentity(hostId, true);
+        return new PairedClient(CreateHandler(certificate, pin), certificate) { Timeout = TimeSpan.FromSeconds(25) };
+    }
+
+    internal static HttpClientHandler CreateHandler(X509Certificate2 certificate, byte[]? pin)
+    {
         var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
         handler.ClientCertificates.Add(certificate);
         handler.ServerCertificateCustomValidationCallback = (_, peer, _, _) => peer != null && pin != null &&
             CryptographicOperations.FixedTimeEquals(peer.RawData, pin);
-        return new PairedClient(handler, certificate) { Timeout = TimeSpan.FromSeconds(25) };
+        return handler;
     }
 
     internal static (X509Certificate2 Certificate, byte[]? Pin) ReadIdentity(string hostId, bool requirePair)
