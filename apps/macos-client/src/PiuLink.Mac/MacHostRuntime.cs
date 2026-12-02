@@ -64,6 +64,7 @@ internal sealed class MacHostRuntime : IDisposable
     private const string VirtualDisplaysReplyPrefix = "Virtual displays reply ";
     private const string InviteReplyPrefix = "Invite reply ";
     private const string FilePeersReplyPrefix = "File peers reply ";
+    private const string FileTunnelReplyPrefix = "File tunnel reply ";
     private const string FileSendReplyPrefix = "File send reply ";
     private const string FileSendProgressPrefix = "File send progress ";
     private const string AccessApprovalPrefix = "Device access approval ";
@@ -82,6 +83,7 @@ internal sealed class MacHostRuntime : IDisposable
     private sealed record InviteReply(bool Ok, string[]? Addresses, MacHostInvitation? Invitation, string? Error);
     internal sealed record FilePeer(string Id, string Name, bool TransferReady);
     private sealed record FilePeersReply(bool Ok, FilePeer[]? Peers, string? Error);
+    private sealed record FileTunnelReply(bool Ok, int? Port);
     private sealed record FileSendReply(bool Ok, string? Error);
     private sealed record FileProgress(long Sent, long Total);
     private sealed record FileSendRequest(Guid Id, IProgress<(long Sent, long Total)>? Progress,
@@ -655,6 +657,40 @@ internal sealed class MacHostRuntime : IDisposable
         return reply;
     }
 
+    internal async Task<int> OpenFileTunnelAsync(Guid inviteId, string peerFingerprint, Guid routeId,
+        CancellationToken cancellationToken)
+    {
+        var reply = await FileTunnelCommandAsync("file-tunnel-open", inviteId, peerFingerprint, routeId,
+            null, cancellationToken).ConfigureAwait(false);
+        if (reply.Port is { } port && port is >= 1024 and <= 65535) return port;
+        throw new IOException("主机返回了无效的文件接收端口。");
+    }
+
+    internal Task RegisterFileTunnelAsync(Guid inviteId, string peerFingerprint, Guid routeId, int port,
+        CancellationToken cancellationToken) =>
+        FileTunnelCommandAsync("file-tunnel-register", inviteId, peerFingerprint, routeId, port, cancellationToken);
+
+    internal Task RemoveFileTunnelAsync(Guid inviteId, string peerFingerprint, Guid routeId,
+        CancellationToken cancellationToken) =>
+        FileTunnelCommandAsync("file-tunnel-remove", inviteId, peerFingerprint, routeId, null, cancellationToken);
+
+    private async Task<FileTunnelReply> FileTunnelCommandAsync(string command, Guid inviteId, string peerFingerprint,
+        Guid routeId, int? port, CancellationToken cancellationToken)
+    {
+        if (inviteId == Guid.Empty || routeId == Guid.Empty || peerFingerprint.Length != 64 ||
+            !peerFingerprint.All(char.IsAsciiHexDigitLower) || port is < 1024 or > 65535)
+            throw new ArgumentException("邀请文件路由无效。");
+        var payload = port is { } reversePort
+            ? JsonSerializer.Serialize(new { inviteId, peerFingerprint, routeId, port = reversePort })
+            : JsonSerializer.Serialize(new { inviteId, peerFingerprint, routeId });
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        var reply = await RequestAdminAsync<FileTunnelReply>(FileTunnelReplyPrefix,
+            request => $"{command} {request:D} {payload}", TimeSpan.FromSeconds(3), deadline.Token).ConfigureAwait(false);
+        if (!reply.Ok) throw new IOException("主机未接受邀请文件路由。");
+        return reply;
+    }
+
     internal Task<MacHostInviteState> ListInvitesAsync(CancellationToken cancellationToken) =>
         UpdateInvitesAsync(request => $"invite-list {request:D}", false, cancellationToken);
 
@@ -870,6 +906,7 @@ internal sealed class MacHostRuntime : IDisposable
                 line.StartsWith(MicrophoneStatusReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(VirtualDisplaysReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(FilePeersReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(FileTunnelReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(InviteReplyPrefix, StringComparison.Ordinal))
             {
                 if (adminReplyPrefix is { } prefix && line.StartsWith(prefix, StringComparison.Ordinal))

@@ -54,20 +54,21 @@ func ServiceBase(value string) (string, error) {
 }
 
 type Config struct {
-	ICENetwork          transport.Net `json:"-"`
-	ICEInterface        string        `json:"-"`
-	Lease               Lease
-	ClientID            string
-	Role                Role
-	ListenHost          string
-	ForwardHost         string
-	PrivateCompanion    bool
-	EphemeralFilePort   bool `json:"-"`
-	ReverseFileTransfer bool `json:"-"`
-	TCPPorts            []uint16
-	UDPPorts            []uint16
-	StartupTimeout      time.Duration
-	IdleTimeout         time.Duration
+	ICENetwork              transport.Net `json:"-"`
+	ICEInterface            string        `json:"-"`
+	Lease                   Lease
+	ClientID                string
+	Role                    Role
+	ListenHost              string
+	ForwardHost             string
+	PrivateCompanion        bool
+	PrivateFileTransferPort uint16
+	EphemeralFilePort       bool `json:"-"`
+	ReverseFileTransfer     bool `json:"-"`
+	TCPPorts                []uint16
+	UDPPorts                []uint16
+	StartupTimeout          time.Duration
+	IdleTimeout             time.Duration
 }
 
 func (c *Config) normalize() error {
@@ -134,12 +135,25 @@ func (c *Config) normalize() error {
 			return errors.New("private companion forwarding requires virtual TCP port 48011 and excludes 48013")
 		}
 	}
+	if c.PrivateFileTransferPort != 0 {
+		if c.Role != RoleHost || c.ForwardHost != "127.0.0.1" {
+			return errors.New("private file forwarding requires the local IPv4 Host")
+		}
+		if !slices.Contains(c.TCPPorts, FileTransferPort) || c.PrivateFileTransferPort < 1024 ||
+			c.PrivateFileTransferPort == privateCompanionPort || slices.Contains(c.TCPPorts, c.PrivateFileTransferPort) ||
+			slices.Contains(DefaultTCPPorts, c.PrivateFileTransferPort) {
+			return errors.New("private file forwarding requires virtual TCP port 48012 and a distinct local endpoint")
+		}
+	}
 	return nil
 }
 
 func (c Config) forwardTCPPort(port uint16) uint16 {
 	if c.PrivateCompanion && port == companionPort {
 		return privateCompanionPort
+	}
+	if c.PrivateFileTransferPort != 0 && port == FileTransferPort {
+		return c.PrivateFileTransferPort
 	}
 	return port
 }

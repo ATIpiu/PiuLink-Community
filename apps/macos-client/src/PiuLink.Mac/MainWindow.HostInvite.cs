@@ -111,7 +111,7 @@ public sealed partial class MainWindow
             registration = (invitation.Id, deadline);
             try
             {
-                await MacHostP2pInvite.RunAsync(owner, link, ready => Dispatcher.UIThread.Post(() =>
+                await MacHostP2pInvite.RunAsync(host, invitation.Id, owner, link, ready => Dispatcher.UIThread.Post(() =>
                 {
                     if (closed || deadline.IsCancellationRequested || registration?.Lifetime != deadline) return;
                     externalReady = ready;

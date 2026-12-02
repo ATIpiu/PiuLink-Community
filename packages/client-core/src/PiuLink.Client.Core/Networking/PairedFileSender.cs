@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using PiuLink.Client.Core.Streaming;
 using PiuLink.Host.Services;
+using PiuLink.Rendezvous;
 
 namespace PiuLink.Client.Core.Networking;
 
@@ -16,15 +17,48 @@ public sealed class PairedFileSender : IDisposable
     private readonly string fingerprint;
     private readonly string deviceId;
     private readonly string transferToken;
+    private readonly int port;
+    private readonly CancellationToken routeClosed;
 
     private PairedFileSender(HostEndpoint endpoint, X509Certificate2 identity, byte[] hostPin,
-        string deviceId, string transferToken)
+        string deviceId, string transferToken, int port, CancellationToken routeClosed)
     {
         this.endpoint = endpoint;
         this.identity = identity;
         fingerprint = Convert.ToHexString(SHA256.HashData(hostPin));
         this.deviceId = deviceId;
         this.transferToken = transferToken;
+        this.port = port;
+        this.routeClosed = routeClosed;
+    }
+
+    public sealed class InviteRoute
+    {
+        private readonly Guid hostId;
+        private readonly HostEndpoint endpoint;
+        private readonly int localPort;
+        private readonly byte[] hostCertificate;
+        private readonly CancellationToken closed;
+
+        internal InviteRoute(Guid hostId, HostEndpoint endpoint, int localPort, byte[] hostCertificate,
+            CancellationToken closed)
+        {
+            this.hostId = hostId;
+            this.endpoint = endpoint;
+            this.localPort = localPort;
+            this.hostCertificate = hostCertificate;
+            this.closed = closed;
+        }
+
+        public Task<PairedFileSender> ConnectAsync(string deviceName, CancellationToken token) =>
+            ConnectCoreAsync(endpoint, deviceName, localPort, hostId.ToString("D"), hostCertificate, closed, token);
+    }
+
+    public static Task<InviteRoute> GetInviteRouteAsync(HostEndpoint endpoint, string inviteLink, CancellationToken token)
+    {
+        if (HostInvite.Parse(inviteLink) is not { } invite)
+            throw new IOException("邀请链接已失效。请使用当前邀请重新连接。");
+        return DirectInviteClient.GetFileRouteAsync(invite, endpoint, token);
     }
 
     public static async Task<PairedFileSender> ConnectAsync(HostEndpoint endpoint, string deviceName, CancellationToken token)
@@ -32,20 +66,40 @@ public sealed class PairedFileSender : IDisposable
         if (endpoint.Port != HostEndpoint.DefaultSunshineHttpPort)
             throw new IOException("请使用已配对主机的局域网地址发送文件。");
         var hostId = await QtCompanionIdentity.ReadHostIdAsync(endpoint, token).ConfigureAwait(false);
+        return await ConnectCoreAsync(endpoint, deviceName, FileTransferSender.TransferPort, hostId, null, default, token)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task<PairedFileSender> ConnectCoreAsync(HostEndpoint endpoint, string deviceName, int port,
+        string hostId, byte[]? expectedHostCertificate, CancellationToken routeClosed, CancellationToken token)
+    {
+        ThrowIfRouteClosed(routeClosed);
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(token, routeClosed);
         var (identity, hostPin) = QtCompanionIdentity.ReadIdentity(hostId, requirePair: true);
         try
         {
             if (hostPin is null) throw new IOException("无法确认主机证书。请重新配对。");
+            if (expectedHostCertificate != null && !CryptographicOperations.FixedTimeEquals(hostPin, expectedHostCertificate))
+                throw new IOException("邀请主机与本机保存的配对证书不符。");
             string deviceId = FileTransferTls.Fingerprint(identity);
             using var companion = new HttpClient(QtCompanionIdentity.CreateHandler(identity, hostPin));
-            string transferToken = await RegisterAsync(companion, endpoint, deviceId, deviceName, token).ConfigureAwait(false);
-            return new PairedFileSender(endpoint, identity, hostPin, deviceId, transferToken);
+            string transferToken = await RegisterAsync(companion, endpoint, deviceId, deviceName, operation.Token)
+                .ConfigureAwait(false);
+            ThrowIfRouteClosed(routeClosed);
+            return new PairedFileSender(endpoint, identity, hostPin, deviceId, transferToken, port, routeClosed);
         }
         catch
         {
             identity.Dispose();
+            if (!token.IsCancellationRequested) ThrowIfRouteClosed(routeClosed);
             throw;
         }
+    }
+
+    private static void ThrowIfRouteClosed(CancellationToken routeClosed)
+    {
+        if (routeClosed.IsCancellationRequested)
+            throw new IOException("邀请连接已断开。请重新连接后再发送。");
     }
 
     internal static async Task<string> RegisterAsync(HttpClient companion, HostEndpoint endpoint, string deviceId,
@@ -93,20 +147,30 @@ public sealed class PairedFileSender : IDisposable
 
     public async Task SendAsync(string path, IProgress<(long Sent, long Total)>? progress, CancellationToken token)
     {
+        ThrowIfRouteClosed(routeClosed);
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(token, routeClosed);
         await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         long size = input.Length;
         if (size > FileTransferSender.MaximumFileBytes) throw new IOException("文件不能超过 2 GiB。");
         using var socket = new TcpClient();
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(4));
-        await socket.ConnectAsync(endpoint.Host, FileTransferSender.TransferPort, deadline.Token).ConfigureAwait(false);
-        socket.NoDelay = true;
-        using var stream = FileTransferTls.Create(socket.GetStream(), fingerprint, _ => true);
-        deadline.CancelAfter(TimeSpan.FromSeconds(10));
-        await FileTransferTls.ConnectAsync(stream, identity, endpoint.Host, deadline.Token).ConfigureAwait(false);
-        await FileTransferSender.SendPayloadAsync(stream, input, size, Path.GetFileName(path), deviceId, transferToken,
-            token, progress).ConfigureAwait(false);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
+        try
+        {
+            deadline.CancelAfter(TimeSpan.FromSeconds(4));
+            await socket.ConnectAsync(endpoint.Host, port, deadline.Token).ConfigureAwait(false);
+            socket.NoDelay = true;
+            using var stream = FileTransferTls.Create(socket.GetStream(), fingerprint, _ => true);
+            deadline.CancelAfter(TimeSpan.FromSeconds(10));
+            await FileTransferTls.ConnectAsync(stream, identity, endpoint.Host, deadline.Token).ConfigureAwait(false);
+            await FileTransferSender.SendPayloadAsync(stream, input, size, Path.GetFileName(path), deviceId, transferToken,
+                operation.Token, progress).ConfigureAwait(false);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && routeClosed.IsCancellationRequested &&
+            error is OperationCanceledException or IOException or SocketException or System.Security.Authentication.AuthenticationException)
+        {
+            throw new IOException("邀请连接已断开。请重新连接后再发送。", error);
+        }
     }
 
     public void Dispose() => identity.Dispose();

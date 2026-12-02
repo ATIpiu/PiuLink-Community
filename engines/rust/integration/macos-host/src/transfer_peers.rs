@@ -48,11 +48,11 @@ impl Peer {
             .context("Invalid file-transfer certificate")
     }
 
-    pub(super) fn summary(&self, id: String) -> PeerSummary<'_> {
+    pub(super) fn summary(&self, id: String, tunneled: bool) -> PeerSummary<'_> {
         PeerSummary {
             id,
             name: &self.name,
-            transfer_ready: !self.addresses.is_empty(),
+            transfer_ready: tunneled || !self.addresses.is_empty(),
         }
     }
 }
@@ -132,7 +132,7 @@ impl TransferPeers {
         &self,
         certificate: &[u8],
         request: PairRequest,
-        observed_address: IpAddr,
+        observed_address: Option<IpAddr>,
     ) -> Result<Option<Zeroizing<String>>> {
         let Some(device_id) = request.device_id else {
             return Ok(None);
@@ -150,7 +150,8 @@ impl TransferPeers {
             previous.is_some() || entries.len() < MAX_PEERS,
             "File-transfer peer registry full"
         );
-        let addresses = receiver_address(observed_address)
+        let addresses = observed_address
+            .and_then(receiver_address)
             .into_iter()
             .chain(
                 previous
@@ -262,7 +263,7 @@ mod tests {
         let another_cert = b"independently paired";
         let id = "android-12345678";
         let token = peers
-            .bind(cert, request(id, "Android"), address)
+            .bind(cert, request(id, "Android"), Some(address))
             .unwrap()
             .unwrap();
         assert_eq!(BASE64.decode(token.as_bytes()).unwrap().len(), 32);
@@ -271,7 +272,7 @@ mod tests {
         assert!(!peers.validate(cert, id, "older token never imported"));
         assert!(!peers.validate(another_cert, id, &token));
         let another_token = peers
-            .bind(another_cert, request(id, "Other"), address)
+            .bind(another_cert, request(id, "Other"), Some(address))
             .unwrap()
             .unwrap();
         assert_ne!(another_token.as_str(), token.as_str());
@@ -282,7 +283,7 @@ mod tests {
             0o600
         );
         let retry = peers
-            .bind(cert, request(id, "New name"), address)
+            .bind(cert, request(id, "New name"), Some(address))
             .unwrap()
             .unwrap();
         assert_eq!(retry.as_str(), token.as_str());
@@ -290,7 +291,7 @@ mod tests {
         let peer = peers.get(&peer_id(cert)).unwrap();
         assert_eq!(peer.certificate().unwrap(), cert);
         assert_eq!(
-            serde_json::to_value(peer.summary(peer_id(cert))).unwrap(),
+            serde_json::to_value(peer.summary(peer_id(cert), false)).unwrap(),
             serde_json::json!({
                 "id": peer_id(cert), "name": "New name", "transferReady": true,
             })
@@ -313,7 +314,7 @@ mod tests {
                 .bind(
                     cert,
                     request("android-12345678", "Phone"),
-                    IpAddr::from([192, 168, 18, last]),
+                    Some(IpAddr::from([192, 168, 18, last])),
                 )
                 .unwrap();
         }
@@ -322,7 +323,7 @@ mod tests {
                 .bind(
                     cert,
                     request("android-12345678", "Phone"),
-                    address.parse().unwrap(),
+                    Some(address.parse().unwrap()),
                 )
                 .unwrap();
         }
@@ -337,7 +338,7 @@ mod tests {
             .bind(
                 cert,
                 request("invalid!", "Phone"),
-                "192.168.18.20".parse().unwrap()
+                Some("192.168.18.20".parse().unwrap())
             )
             .unwrap()
             .is_none());
@@ -345,7 +346,7 @@ mod tests {
             .bind(
                 cert,
                 request("android-12345678", "Phone\n"),
-                "192.168.18.20".parse().unwrap()
+                Some("192.168.18.20".parse().unwrap())
             )
             .unwrap()
             .is_none());

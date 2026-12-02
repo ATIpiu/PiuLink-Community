@@ -13,7 +13,7 @@ use crate::{
     input::Input,
     microphone, paired_clients,
     session::{DisplaySwitchError, LaunchApplication, Preparation, SessionDisplay, Sessions},
-    transfer::{self, Receiver, SendTarget, TransferIdentity},
+    transfer::{self, Receiver, SendEndpoint, SendTarget, TransferIdentity},
     virtual_displays::VirtualDisplays,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -60,6 +60,7 @@ const COMPANION_OFFSET: u16 = 22;
 const DEFAULT_GAMESTREAM_PORT: u16 = 47989;
 const TRANSFER_OFFSET: u16 = transfer::PORT - DEFAULT_GAMESTREAM_PORT;
 const MAX_FILE_SENDS: usize = 4;
+const MAX_FILE_TUNNELS: usize = 4;
 const PRIVATE_COMPANION_PORT: u16 = 48013;
 const COMPANION_HEADER_LIMIT: usize = 8192;
 const COMPANION_BODY_LIMIT: usize = 4096;
@@ -217,8 +218,8 @@ pub(crate) fn run() -> Result<()> {
             }
         }
     });
-    let files = options.file_inbox.as_ref().and_then(|_| {
-        match FileTransfers::open(&options.profile, options.port) {
+    let files = options.file_inbox.and_then(|inbox| {
+        match FileTransfers::open(&options.profile, options.port, inbox) {
             Ok(files) => Some(files),
             Err(_) => {
                 eprintln!("File transfer registry or identity is unavailable.");
@@ -247,9 +248,10 @@ pub(crate) fn run() -> Result<()> {
         local_display_switch: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
     });
-    let _receiver = options.file_inbox.and_then(|inbox| {
-        let files = host.files.as_ref()?;
-        match host.start_file_receiver(files, inbox) {
+    let _receiver = host
+        .files
+        .as_ref()
+        .and_then(|files| match host.start_file_receiver(files) {
             Ok(receiver) => {
                 files.ready.store(true, Ordering::Release);
                 Some(receiver)
@@ -258,8 +260,7 @@ pub(crate) fn run() -> Result<()> {
                 eprintln!("File transfer listener is unavailable.");
                 None
             }
-        }
-    });
+        });
     let _discovery = advertise(options.bind, &host.name, host.port);
     let command_host = host.clone();
     thread::spawn(move || command_host.commands());
@@ -277,9 +278,16 @@ pub(crate) fn run() -> Result<()> {
             }
         }
         host.accept_tunnel()?;
+        host.reap_file_tunnels();
         thread::sleep(Duration::from_millis(10));
     }
     host.sessions.shutdown();
+    let file_tunnels = {
+        let mut access = host.access.lock().unwrap();
+        access.stop_file_tunnels();
+        std::mem::take(&mut access.file_tunnels)
+    };
+    drop(file_tunnels);
     host.virtual_displays.lock().unwrap().clear();
     Ok(())
 }
@@ -525,16 +533,18 @@ struct FileTransfers {
     identity: TransferIdentity,
     peers: TransferPeers,
     port: u16,
+    inbox: PathBuf,
     ready: AtomicBool,
     jobs: Mutex<HashMap<Uuid, Arc<AtomicBool>>>,
 }
 
 impl FileTransfers {
-    fn open(profile: &Path, game_port: u16) -> Result<Self> {
+    fn open(profile: &Path, game_port: u16, inbox: PathBuf) -> Result<Self> {
         Ok(Self {
             identity: TransferIdentity::load(profile)?,
             peers: TransferPeers::open(profile)?,
             port: game_port + TRANSFER_OFFSET,
+            inbox,
             ready: AtomicBool::new(false),
             jobs: Mutex::new(HashMap::new()),
         })
@@ -546,6 +556,22 @@ impl FileTransfers {
 struct FileSendRequest {
     peer_id: String,
     path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileTunnelRequest {
+    invite_id: String,
+    peer_fingerprint: String,
+    route_id: String,
+    port: Option<u16>,
+}
+
+struct FileTunnel {
+    invite: Uuid,
+    owner: [u8; 32],
+    receiver: Receiver,
+    reverse_port: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -611,6 +637,7 @@ struct AccessState {
     approval: Option<PendingApproval>,
     invitation: Option<ActiveInvitation>,
     tunnel_listener: Option<TcpListener>,
+    file_tunnels: HashMap<Uuid, FileTunnel>,
 }
 
 struct ActiveInvitation {
@@ -687,8 +714,27 @@ impl AccessState {
 
     fn close_tunnel(&mut self) {
         self.tunnel_listener.take();
+        self.stop_file_tunnels();
         self.pending_display
             .take_if(|lease| lease.route == ChannelRoute::Tunnel);
+    }
+
+    fn stop_file_tunnels(&self) {
+        for route in self.file_tunnels.values() {
+            route.receiver.request_stop();
+        }
+    }
+
+    fn live_file_tunnels(&self, owner: [u8; 32]) -> impl Iterator<Item = &FileTunnel> {
+        let invite = self
+            .invitation
+            .as_ref()
+            .filter(|invite| invite.address.is_none());
+        self.file_tunnels.values().filter(move |route| {
+            route.owner == owner
+                && invite.is_some_and(|invite| invite.id == route.invite)
+                && !route.receiver.stopping()
+        })
     }
 
     fn consume(&mut self, request: Uuid, channel: Channel) -> Option<Preparation> {
@@ -809,6 +855,19 @@ impl Host {
                             Uuid::parse_str(id).expect("Valid command ID"),
                             payload,
                         );
+                    }
+                }
+                Some(
+                    command @ ("file-tunnel-open" | "file-tunnel-register" | "file-tunnel-remove"),
+                ) => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let payload = command_payload(&line, command, request);
+                        let reply = match self.file_tunnel_command(command, payload) {
+                            Ok(Some(port)) => json!({"ok": true, "port": port}),
+                            Ok(None) => json!({"ok": true}),
+                            Err(error) => json!({"ok": false, "error": error}),
+                        };
+                        println!("File tunnel reply {request} {reply}");
                     }
                 }
                 Some(command @ ("devices" | "unpair" | "device-enabled")) => {
@@ -1000,16 +1059,12 @@ impl Host {
         self.virtual_displays.lock().unwrap().remove(id)
     }
 
-    fn start_file_receiver(
-        self: &Arc<Self>,
-        files: &FileTransfers,
-        inbox: PathBuf,
-    ) -> Result<Receiver> {
+    fn start_file_receiver(self: &Arc<Self>, files: &FileTransfers) -> Result<Receiver> {
         let tls_host = self.clone();
         let auth_host = self.clone();
         Receiver::start(
             SocketAddr::from((self.bind, files.port)),
-            inbox,
+            files.inbox.clone(),
             move || tls_host.identity.tls_for_mode(tls_host.authority.enabled()),
             move |certificate, id, token| {
                 let _access = auth_host.access.lock().unwrap();
@@ -1020,6 +1075,166 @@ impl Host {
                         .is_some_and(|files| files.peers.validate(certificate, id, token))
             },
         )
+    }
+
+    fn file_tunnel_command(
+        self: &Arc<Self>,
+        command: &str,
+        payload: &str,
+    ) -> std::result::Result<Option<u16>, &'static str> {
+        if payload.len() > 512 {
+            return Err("invalid_request");
+        }
+        let request: FileTunnelRequest =
+            serde_json::from_str(payload).map_err(|_| "invalid_request")?;
+        let mut owner = [0; 32];
+        hex::decode_to_slice(&request.peer_fingerprint, &mut owner)
+            .map_err(|_| "invalid_request")?;
+        let parse_id = |value: &str| {
+            valid_command_id(value)
+                .then(|| Uuid::parse_str(value).ok())
+                .flatten()
+                .filter(|id| !id.is_nil())
+                .ok_or("invalid_request")
+        };
+        let invite_id = parse_id(&request.invite_id)?;
+        let route_id = parse_id(&request.route_id)?;
+        let matches = |route: &FileTunnel| route.invite == invite_id && route.owner == owner;
+        if command == "file-tunnel-remove" && request.port.is_none() {
+            let removed = {
+                let mut access = self.access.lock().unwrap();
+                access
+                    .file_tunnels
+                    .get(&route_id)
+                    .is_some_and(matches)
+                    .then(|| {
+                        let route = access.file_tunnels.remove(&route_id).unwrap();
+                        route.receiver.request_stop();
+                        route
+                    })
+            };
+            drop(removed);
+            return Ok(None);
+        }
+
+        let files = self.ready_file_transfers().ok_or("transfer_unavailable")?;
+        let mut access = self.access.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire)
+            || !self.authority.tunnel_active()
+            || !access
+                .invitation
+                .as_ref()
+                .is_some_and(|invite| invite.id == invite_id && invite.address.is_none())
+        {
+            return Err("invitation_inactive");
+        }
+        match (command, request.port) {
+            ("file-tunnel-open", None) => {
+                if let Some(route) = access.file_tunnels.get(&route_id) {
+                    return if matches(route) && !route.receiver.stopping() {
+                        Ok(Some(route.receiver.local_addr().port()))
+                    } else {
+                        Err("route_conflict")
+                    };
+                }
+                if access.file_tunnels.len() >= MAX_FILE_TUNNELS {
+                    return Err("transfer_busy");
+                }
+                let receiver = self
+                    .start_tunnel_file_receiver(files, route_id, invite_id, owner)
+                    .map_err(|_| "transfer_unavailable")?;
+                let port = receiver.local_addr().port();
+                access.file_tunnels.insert(
+                    route_id,
+                    FileTunnel {
+                        invite: invite_id,
+                        owner,
+                        receiver,
+                        reverse_port: None,
+                    },
+                );
+                Ok(Some(port))
+            }
+            ("file-tunnel-register", Some(port)) if port != 0 => {
+                if port == files.port
+                    || access.file_tunnels.iter().any(|(id, route)| {
+                        route.receiver.local_addr().port() == port
+                            || (*id != route_id && route.reverse_port == Some(port))
+                    })
+                {
+                    return Err("route_conflict");
+                }
+                let route = access
+                    .file_tunnels
+                    .get_mut(&route_id)
+                    .filter(|route| matches(route) && !route.receiver.stopping())
+                    .ok_or("route_inactive")?;
+                if route.reverse_port.is_some_and(|current| current != port) {
+                    return Err("route_conflict");
+                }
+                route.reverse_port = Some(port);
+                Ok(None)
+            }
+            _ => Err("invalid_request"),
+        }
+    }
+
+    fn start_tunnel_file_receiver(
+        self: &Arc<Self>,
+        files: &FileTransfers,
+        route_id: Uuid,
+        invite_id: Uuid,
+        owner: [u8; 32],
+    ) -> Result<Receiver> {
+        let tls_host = Arc::downgrade(self);
+        let auth_host = tls_host.clone();
+        Receiver::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            files.inbox.clone(),
+            move || {
+                let host = tls_host.upgrade().context("Host stopped")?;
+                let (config, mut paired) = host.identity.tls_for_mode(true)?;
+                paired.retain(|cert| certificate_owner(cert.as_ref()) == owner);
+                ensure!(!paired.is_empty(), "Tunnel peer is no longer paired");
+                Ok((config, paired))
+            },
+            move |certificate, id, token| {
+                let Some(host) = auth_host.upgrade() else {
+                    return false;
+                };
+                let access = host.access.lock().unwrap();
+                certificate_owner(certificate) == owner
+                    && host.authority.tunnel_active()
+                    && access.file_tunnels.get(&route_id).is_some_and(|route| {
+                        route.invite == invite_id
+                            && route.owner == owner
+                            && !route.receiver.stopping()
+                            && access
+                                .invitation
+                                .as_ref()
+                                .is_some_and(|invite| invite.id == invite_id)
+                    })
+                    && host.transfer_authorized(certificate)
+                    && host
+                        .files
+                        .as_ref()
+                        .is_some_and(|files| files.peers.validate(certificate, id, token))
+            },
+        )
+    }
+
+    fn reap_file_tunnels(&self) {
+        let routes = {
+            let Ok(mut access) = self.access.try_lock() else {
+                return;
+            };
+            access
+                .file_tunnels
+                .extract_if(|_, route| route.receiver.stopping())
+                .map(|(_, route)| route)
+                .collect::<Vec<_>>()
+        };
+        drop(routes);
     }
 
     fn ready_file_transfers(&self) -> Option<&FileTransfers> {
@@ -1042,7 +1257,8 @@ impl Host {
             "file-peers" => {
                 let reply = match self.ready_file_transfers().filter(|_| payload.is_empty()) {
                     Some(files) => {
-                        let _access = self.access.lock().unwrap();
+                        let access = self.access.lock().unwrap();
+                        let tunnel_active = self.authority.tunnel_active();
                         let peers: Vec<_> = files
                             .peers
                             .list()
@@ -1050,7 +1266,11 @@ impl Host {
                             .filter_map(|(id, peer)| {
                                 let certificate = peer.certificate().ok()?;
                                 self.transfer_authorized(&certificate).then(|| {
-                                    serde_json::to_value(peer.summary(id.clone()))
+                                    let tunneled = tunnel_active
+                                        && access
+                                            .live_file_tunnels(certificate_owner(&certificate))
+                                            .any(|route| route.reverse_port.is_some());
+                                    serde_json::to_value(peer.summary(id.clone(), tunneled))
                                         .expect("Serializable file peer")
                                 })
                             })
@@ -1089,8 +1309,8 @@ impl Host {
         if !args.path.is_absolute() {
             return Err("invalid_request");
         }
-        let peer = {
-            let _access = self.access.lock().unwrap();
+        let (peer, endpoints) = {
+            let access = self.access.lock().unwrap();
             let peer = files
                 .peers
                 .get(&hex::encode(fingerprint))
@@ -1098,10 +1318,24 @@ impl Host {
             if !self.transfer_authorized(&peer.certificate().map_err(|_| "peer_unavailable")?) {
                 return Err("peer_unavailable");
             }
-            if peer.addresses.is_empty() {
+            let mut endpoints = Vec::new();
+            if self.authority.tunnel_active() {
+                endpoints.extend(access.live_file_tunnels(fingerprint).filter_map(|route| {
+                    Some(SendEndpoint::tunnel(
+                        route.reverse_port?,
+                        route.receiver.stop_token(),
+                    ))
+                }));
+            }
+            endpoints.extend(
+                peer.addresses
+                    .iter()
+                    .map(|ip| SendEndpoint::lan(SocketAddr::new(*ip, transfer::PORT))),
+            );
+            if endpoints.is_empty() {
                 return Err("peer_unreachable");
             }
-            peer
+            (peer, endpoints)
         };
         let mut jobs = files.jobs.lock().unwrap();
         if jobs.contains_key(&request) {
@@ -1117,11 +1351,6 @@ impl Host {
             .name("piulink-file-send".into())
             .spawn(move || {
                 let files = host.files.as_ref().expect("File transfer enabled");
-                let endpoints: Vec<_> = peer
-                    .addresses
-                    .iter()
-                    .map(|ip| SocketAddr::new(*ip, transfer::PORT))
-                    .collect();
                 let result = transfer::send_file(
                     &args.path,
                     SendTarget {
@@ -1269,6 +1498,7 @@ impl Host {
                         None
                     };
                     let secret = self.authority.mint_tunnel_invitation()?;
+                    access.stop_file_tunnels();
                     if let Some(listener) = listener {
                         access.tunnel_listener = Some(listener);
                     }
@@ -1503,6 +1733,15 @@ impl Host {
             Ok(())
         })?;
         ensure!(result.found, "Device is no longer paired");
+        for route in access.file_tunnels.values() {
+            if result
+                .revoked
+                .iter()
+                .any(|cert| certificate_owner(cert.as_ref()) == route.owner)
+            {
+                route.receiver.request_stop();
+            }
+        }
         access.pending_display.take_if(|lease| {
             result
                 .revoked
@@ -1860,7 +2099,9 @@ impl Host {
         }
         let fallback = self.sessions.configured_display();
         let response = match (request.method.as_str(), request.path.as_str()) {
-            ("POST", transfer_peers::PAIR_PATH) => self.file_pair(request, channel, certificate),
+            ("POST", transfer_peers::PAIR_PATH) => {
+                self.file_pair(request, channel, certificate, &access)
+            }
             ("POST", INPUT_STATUS_PATH) => {
                 return Ok(self.input_status(&request.body, channel, certificate, access));
             }
@@ -2130,12 +2371,17 @@ impl Host {
         request: &CompanionRequest,
         channel: Channel,
         certificate: &[u8],
+        access: &AccessState,
     ) -> (u16, Value) {
-        let Some(files) = self
-            .ready_file_transfers()
-            .filter(|_| channel.route == ChannelRoute::Lan)
-        else {
+        let Some(files) = self.ready_file_transfers() else {
             return (403, json!({"error": "pairing_unavailable"}));
+        };
+        let (address, port) = match channel.route {
+            ChannelRoute::Lan => (Some(channel.remote), files.port),
+            ChannelRoute::Tunnel if access.live_file_tunnels(channel.owner).next().is_some() => {
+                (None, transfer::PORT)
+            }
+            _ => return (403, json!({"error": "pairing_unavailable"})),
         };
         let Ok(request) = serde_json::from_slice::<PairRequest>(&request.body) else {
             return (400, json!({"error": "invalid_request"}));
@@ -2143,10 +2389,10 @@ impl Host {
         if request.transport.as_deref() != Some(transfer_peers::TRANSPORT) {
             return (409, json!({"error": "transfer_update_required"}));
         }
-        match files.peers.bind(certificate, request, channel.remote) {
+        match files.peers.bind(certificate, request, address) {
             Ok(Some(token)) => (
                 200,
-                json!({"status": "ready", "token": token.as_str(), "port": files.port, "transport": transfer_peers::TRANSPORT}),
+                json!({"status": "ready", "token": token.as_str(), "port": port, "transport": transfer_peers::TRANSPORT}),
             ),
             Ok(None) => (400, json!({"error": "invalid_request"})),
             Err(_) => (503, json!({"error": "pairing_failed"})),
@@ -3345,7 +3591,9 @@ mod tests {
             microphone: None,
             virtual_displays: Mutex::new(VirtualDisplays::new(Path::new(""), false)),
             files: Some({
-                let files = FileTransfers::open(profile, DEFAULT_GAMESTREAM_PORT).unwrap();
+                let files =
+                    FileTransfers::open(profile, DEFAULT_GAMESTREAM_PORT, profile.join("inbox"))
+                        .unwrap();
                 files.ready.store(true, Ordering::Release);
                 files
             }),
@@ -3357,6 +3605,224 @@ mod tests {
             local_display_switch: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn file_tunnel_scopes_both_directions_to_the_live_offer_and_paired_certificate() {
+        let root = tempfile::tempdir().unwrap();
+        let host_profile = root.path().join("host");
+        let first_profile = root.path().join("first-phone");
+        let second_profile = root.path().join("second-phone");
+        let identity = prepare_profile(&host_profile).unwrap();
+        let host_cert = crate::identity::certificate(&identity.public_pem).unwrap();
+        let host_owner = certificate_owner(host_cert.as_ref());
+        let first = prepare_profile(&first_profile).unwrap();
+        let second = prepare_profile(&second_profile).unwrap();
+        first
+            .authorize_named(std::str::from_utf8(&identity.public_pem).unwrap(), "Host")
+            .unwrap();
+        let host = Arc::new(fixture_host(identity, &host_profile));
+        host.authority.configure(true, None).unwrap();
+        let invite = Uuid::new_v4();
+        host.authority.mint_tunnel_invitation().unwrap();
+        host.access.lock().unwrap().invitation = Some(ActiveInvitation {
+            id: invite,
+            address: None,
+            expires_at_unix_seconds: invitations_expiry().unwrap(),
+        });
+        let first_cert = crate::identity::certificate(&first.public_pem).unwrap();
+        let first_owner = certificate_owner(first_cert.as_ref());
+        let second_cert = crate::identity::certificate(&second.public_pem).unwrap();
+        let second_owner = certificate_owner(second_cert.as_ref());
+        let first_route = Uuid::new_v4();
+        let second_route = Uuid::new_v4();
+        let command = |name: &str, owner: [u8; 32], route: Uuid, port: Option<u16>| {
+            let mut payload = json!({
+                "inviteId": invite.to_string(),
+                "routeId": route.to_string(),
+                "peerFingerprint": hex::encode(owner),
+            });
+            if let Some(port) = port {
+                payload["port"] = json!(port);
+            }
+            host.file_tunnel_command(name, &payload.to_string())
+        };
+        let first_port = command("file-tunnel-open", first_owner, first_route, None)
+            .unwrap()
+            .unwrap();
+        let second_port = command("file-tunnel-open", second_owner, second_route, None)
+            .unwrap()
+            .unwrap();
+        assert_ne!(first_port, second_port);
+        assert_ne!(first_port, transfer::PORT);
+        let pair = CompanionRequest {
+            method: "POST".into(),
+            path: transfer_peers::PAIR_PATH.into(),
+            body: Zeroizing::new(
+                br#"{"deviceId":"phone-fixture","deviceName":"Phone","transport":"tls-v2"}"#
+                    .to_vec(),
+            ),
+            microphone_session: None,
+        };
+        let channel = |cert| {
+            observed_channel(
+                cert,
+                Ipv4Addr::LOCALHOST.into(),
+                Ipv4Addr::LOCALHOST.into(),
+                Protocol::TunnelCompanion,
+            )
+        };
+        assert_eq!(
+            host.companion_response(&pair, channel(first_cert.as_ref()), first_cert.as_ref())
+                .unwrap()
+                .0,
+            403
+        );
+
+        let first_transfer = TransferIdentity::load(&first_profile).unwrap();
+        let inbound = root.path().join("inbound.txt");
+        fs::write(&inbound, b"over a private ingress").unwrap();
+        let upload = |port, token: &str| {
+            let endpoints = [SendEndpoint::lan(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                port,
+            )))];
+            transfer::send_file(
+                &inbound,
+                SendTarget {
+                    endpoints: &endpoints,
+                    fingerprint: host_owner,
+                    device_id: "phone-fixture",
+                    token,
+                },
+                &first_transfer,
+                |cert| cert == host_cert.as_ref(),
+                &AtomicBool::new(false),
+                |_, _| {},
+            )
+        };
+        assert!(upload(first_port, &"X".repeat(44)).is_err());
+        for peer in [&first, &second] {
+            host.identity
+                .authorize_device_access(
+                    &String::from_utf8(peer.public_pem.clone()).unwrap(),
+                    "Phone",
+                )
+                .unwrap();
+        }
+        let (status, pairing) = host
+            .companion_response(&pair, channel(first_cert.as_ref()), first_cert.as_ref())
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(pairing["port"], transfer::PORT);
+        let token = pairing["token"].as_str().unwrap();
+        let files = host.ready_file_transfers().unwrap();
+        assert!(files
+            .peers
+            .get(&hex::encode(first_owner))
+            .unwrap()
+            .addresses
+            .is_empty());
+        assert!(
+            upload(second_port, token).is_err(),
+            "other offer accepted the first cert"
+        );
+        assert!(
+            upload(first_port, &"X".repeat(44)).is_err(),
+            "wrong token was accepted"
+        );
+        upload(first_port, token).unwrap();
+        assert_eq!(
+            fs::read(files.inbox.join("inbound.txt")).unwrap(),
+            b"over a private ingress"
+        );
+
+        let phone_inbox = root.path().join("phone-inbox");
+        let reverse_token = token.to_owned();
+        let reverse = Receiver::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            phone_inbox.clone(),
+            move || first.tls(),
+            move |cert, id, token| {
+                certificate_owner(cert) == host_owner
+                    && id == "phone-fixture"
+                    && token == reverse_token
+            },
+        )
+        .unwrap();
+        let reverse_port = reverse.local_addr().port();
+        assert_eq!(
+            command(
+                "file-tunnel-register",
+                first_owner,
+                first_route,
+                Some(first_port)
+            ),
+            Err("route_conflict")
+        );
+        assert_eq!(
+            command(
+                "file-tunnel-register",
+                second_owner,
+                first_route,
+                Some(reverse_port)
+            ),
+            Err("route_inactive")
+        );
+        command(
+            "file-tunnel-register",
+            first_owner,
+            first_route,
+            Some(reverse_port),
+        )
+        .unwrap();
+        command("file-tunnel-remove", second_owner, first_route, None).unwrap();
+        let outbound = root.path().join("outbound.txt");
+        fs::write(&outbound, b"over a paired reverse route").unwrap();
+        let args = json!({ "peerId": hex::encode(first_owner), "path": outbound });
+        let job = Uuid::new_v4();
+        host.start_file_send(job, &args.to_string()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while files.jobs.lock().unwrap().contains_key(&job) {
+            assert!(Instant::now() < deadline, "reverse transfer timeout");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read(phone_inbox.join("outbound.txt")).unwrap(),
+            b"over a paired reverse route"
+        );
+
+        let closed = host.access.lock().unwrap().file_tunnels[&first_route]
+            .receiver
+            .stop_token();
+        command("file-tunnel-remove", first_owner, first_route, None).unwrap();
+        assert!(closed.load(Ordering::Acquire));
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, first_port)).is_err());
+        assert_eq!(
+            host.start_file_send(Uuid::new_v4(), &args.to_string()),
+            Err("peer_unreachable")
+        );
+        assert_eq!(
+            host.companion_response(&pair, channel(first_cert.as_ref()), first_cert.as_ref())
+                .unwrap()
+                .0,
+            403
+        );
+        assert!(host
+            .access
+            .lock()
+            .unwrap()
+            .file_tunnels
+            .contains_key(&second_route));
+        host.invitation_command("invite-revoke", &invite.to_string())
+            .unwrap();
+        host.reap_file_tunnels();
+        assert!(host.access.lock().unwrap().file_tunnels.is_empty());
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, second_port)).is_err());
+        assert_eq!(
+            command("file-tunnel-open", first_owner, Uuid::new_v4(), None),
+            Err("invitation_inactive")
+        );
     }
 
     #[test]

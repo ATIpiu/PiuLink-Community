@@ -37,6 +37,37 @@ func TestFileUploadForwardingRoles(t *testing.T) {
 	}
 }
 
+func TestPrivateFileTransferTarget(t *testing.T) {
+	cfg := Config{
+		Role: RoleHost, ClientID: "host", PrivateCompanion: true, PrivateFileTransferPort: 49248,
+		Lease: Lease{LeaseID: "test", Ticket: "test", SourceClientID: "source", HostClientID: "host",
+			TransportKey: encodeBase64URL(make([]byte, 32))},
+	}
+	if err := cfg.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.forwardTCPPort(FileTransferPort) != 49248 ||
+		cfg.forwardTCPPort(companionPort) != privateCompanionPort ||
+		cfg.forwardTCPPort(47989) != 47989 {
+		t.Fatal("private file mapping must only remap the virtual file transfer port")
+	}
+	for _, change := range []func(*Config){
+		func(c *Config) { c.Role, c.ClientID = RoleSource, "source" },
+		func(c *Config) { c.ForwardHost = "::1" },
+		func(c *Config) { c.TCPPorts = []uint16{companionPort} },
+		func(c *Config) { c.TCPPorts = []uint16{companionPort, FileTransferPort, c.PrivateFileTransferPort} },
+		func(c *Config) { c.PrivateFileTransferPort = privateCompanionPort },
+		func(c *Config) { c.PrivateFileTransferPort = 47989 },
+	} {
+		invalid := cfg
+		change(&invalid)
+		if invalid.normalize() == nil {
+			t.Fatalf("allowed invalid private file mapping: role=%s address=%s target=%d virtual=%v",
+				invalid.Role, invalid.ForwardHost, invalid.PrivateFileTransferPort, invalid.TCPPorts)
+		}
+	}
+}
+
 type connectedFixtureUDP struct {
 	*net.UDPConn
 	peer *net.UDPAddr
@@ -44,7 +75,7 @@ type connectedFixtureUDP struct {
 
 func (c connectedFixtureUDP) Write(p []byte) (int, error) { return c.WriteToUDP(p, c.peer) }
 
-func TestReverseFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
+func TestFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
 	for _, sourceSupports := range []bool{true, false} {
 		t.Run(fmt.Sprintf("source_supports=%t", sourceSupports), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -66,6 +97,14 @@ func TestReverseFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
 			}
 			udpPort := uint16(proxyUDP.LocalAddr().(*net.UDPAddr).Port)
 			proxyUDP.Close()
+			privateReceiver, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: local.IP})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer privateReceiver.Close()
+			privatePort := uint16(privateReceiver.Addr().(*net.TCPAddr).Port)
+			deadline, _ := ctx.Deadline()
+			_ = privateReceiver.SetDeadline(deadline)
 
 			secret := make([]byte, 32)
 			lease := Lease{LeaseID: "reverse-fixture", Ticket: "test", SourceClientID: "source", HostClientID: "host", TransportKey: encodeBase64URL(secret)}
@@ -95,7 +134,8 @@ func TestReverseFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
 			hostResult := make(chan result, 1)
 			go func() {
 				session, err := startWithRendezvous(ctx, Config{Lease: lease, ClientID: "host", Role: RoleHost,
-					ReverseFileTransfer: true, TCPPorts: []uint16{FileTransferPort}, UDPPorts: []uint16{udpPort}}, discover)
+					PrivateFileTransferPort: privatePort,
+					ReverseFileTransfer:     true, TCPPorts: []uint16{FileTransferPort}, UDPPorts: []uint16{udpPort}}, discover)
 				hostResult <- result{session, err}
 			}()
 			source, err := startWithRendezvous(ctx, Config{Lease: lease, ClientID: "source", Role: RoleSource,
@@ -111,6 +151,31 @@ func TestReverseFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
 			if err != nil || host.err != nil {
 				t.Fatalf("start source: %v, host: %v", err, host.err)
 			}
+			verify := func(writer, reader net.Conn, value string) {
+				t.Helper()
+				if _, err := io.WriteString(writer, value); err != nil {
+					t.Fatal(err)
+				}
+				data := make([]byte, len(value))
+				if _, err := io.ReadFull(reader, data); err != nil || string(data) != value {
+					t.Fatalf("received %q, err %v", data, err)
+				}
+			}
+			upload, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", source.FileTransferLocalPort()), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer upload.Close()
+			_ = upload.SetDeadline(deadline)
+			private, err := privateReceiver.AcceptTCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer private.Close()
+			_ = private.SetDeadline(deadline)
+			verify(upload, private, "file sent to private receiver")
+			verify(private, upload, "saved ACK from Host receiver")
+
 			port := host.session.FileTransferLocalPort()
 			if (port != 0) != sourceSupports {
 				t.Fatalf("negotiated reverse port = %d", port)
@@ -123,7 +188,6 @@ func TestReverseFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
 				t.Skipf("receiver port is already occupied; run in a separate network namespace: %v", err)
 			}
 			defer receiver.Close()
-			deadline, _ := ctx.Deadline()
 			_ = receiver.SetDeadline(deadline)
 
 			outgoing, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
@@ -138,16 +202,6 @@ func TestReverseFileTransferAcrossAuthenticatedQUIC(t *testing.T) {
 			defer incoming.Close()
 			_ = outgoing.SetDeadline(deadline)
 			_ = incoming.SetDeadline(deadline)
-			verify := func(writer, reader net.Conn, value string) {
-				t.Helper()
-				if _, err := io.WriteString(writer, value); err != nil {
-					t.Fatal(err)
-				}
-				data := make([]byte, len(value))
-				if _, err := io.ReadFull(reader, data); err != nil || string(data) != value {
-					t.Fatalf("received %q, err %v", data, err)
-				}
-			}
 			verify(outgoing, incoming, "file sent from Windows")
 			verify(incoming, outgoing, "saved ACK from Android receiver")
 

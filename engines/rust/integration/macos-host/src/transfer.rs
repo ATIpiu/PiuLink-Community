@@ -175,18 +175,25 @@ impl ClientCertVerifier for PairedFilePeers {
 struct TransferSocket<'a> {
     stream: TcpStream,
     canceled: &'a AtomicBool,
+    route_closed: Option<&'a AtomicBool>,
     total: Instant,
     operation: Instant,
 }
 
 impl<'a> TransferSocket<'a> {
-    fn new(stream: TcpStream, canceled: &'a AtomicBool, total: Instant) -> Result<Self> {
+    fn new(
+        stream: TcpStream,
+        canceled: &'a AtomicBool,
+        route_closed: Option<&'a AtomicBool>,
+        total: Instant,
+    ) -> Result<Self> {
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
         let _ = socket2::SockRef::from(&stream).set_keepalive(true);
         Ok(Self {
             stream,
             canceled,
+            route_closed,
             total,
             operation: Instant::now() + HANDSHAKE,
         })
@@ -198,6 +205,15 @@ impl<'a> TransferSocket<'a> {
 
     fn timeout(&self) -> io::Result<Duration> {
         check_active(self.canceled, self.total.min(self.operation))?;
+        if self
+            .route_closed
+            .is_some_and(|closed| closed.load(Ordering::Acquire))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "file tunnel closed",
+            ));
+        }
         Ok(self
             .total
             .min(self.operation)
@@ -305,8 +321,29 @@ impl Header {
     }
 }
 
+pub(crate) struct SendEndpoint {
+    address: SocketAddr,
+    route_closed: Option<Arc<AtomicBool>>,
+}
+
+impl SendEndpoint {
+    pub(crate) fn lan(address: SocketAddr) -> Self {
+        Self {
+            address,
+            route_closed: None,
+        }
+    }
+
+    pub(crate) fn tunnel(port: u16, route_closed: Arc<AtomicBool>) -> Self {
+        Self {
+            address: SocketAddr::from(([127, 0, 0, 1], port)),
+            route_closed: Some(route_closed),
+        }
+    }
+}
+
 pub(crate) struct SendTarget<'a> {
-    pub endpoints: &'a [SocketAddr],
+    pub endpoints: &'a [SendEndpoint],
     pub fingerprint: [u8; 32],
     pub device_id: &'a str,
     pub token: &'a str,
@@ -343,7 +380,7 @@ pub(crate) fn send_file(
     let config = identity.client_config(target.fingerprint)?;
     let mut authenticated = None;
     let mut last_error = None;
-    for &endpoint in target.endpoints.iter().take(8) {
+    for endpoint in target.endpoints {
         check_active(canceled, total)?;
         match connect_peer(endpoint, config.clone(), canceled, total).and_then(|stream| {
             let certificate = peer_certificate(stream.conn.peer_certificates())?;
@@ -404,20 +441,27 @@ pub(crate) fn send_file(
     Ok(())
 }
 
-fn connect_peer(
-    endpoint: SocketAddr,
+fn connect_peer<'a>(
+    endpoint: &'a SendEndpoint,
     config: Arc<ClientConfig>,
-    canceled: &AtomicBool,
+    canceled: &'a AtomicBool,
     total: Instant,
-) -> Result<StreamOwned<ClientConnection, TransferSocket<'_>>> {
-    let socket = TcpStream::connect_timeout(&endpoint, CONNECT)?;
-    ensure!(
-        local_route(socket.local_addr()?.ip(), endpoint.ip()),
-        "file transfer requires a local route"
-    );
-    let mut socket = TransferSocket::new(socket, canceled, total)?;
-    let mut connection =
-        ClientConnection::new(config, ServerName::IpAddress(endpoint.ip().into()))?;
+) -> Result<StreamOwned<ClientConnection, TransferSocket<'a>>> {
+    let address = endpoint.address;
+    let route_closed = endpoint.route_closed.as_deref();
+    if let Some(closed) = route_closed {
+        check_active(closed, total)?;
+    }
+    let socket = TcpStream::connect_timeout(&address, CONNECT)?;
+    let local = socket.local_addr()?.ip();
+    let eligible = if route_closed.is_some() {
+        local.is_loopback() && address.ip().is_loopback()
+    } else {
+        local_route(local, address.ip())
+    };
+    ensure!(eligible, "file transfer requires an authorized route");
+    let mut socket = TransferSocket::new(socket, canceled, route_closed, total)?;
+    let mut connection = ClientConnection::new(config, ServerName::IpAddress(address.ip().into()))?;
     while connection.is_handshaking() {
         connection.complete_io(&mut socket)?;
     }
@@ -436,7 +480,6 @@ type ServerTls = (Arc<ServerConfig>, Vec<CertificateDer<'static>>);
 pub(crate) struct Receiver {
     stopped: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-    #[cfg(test)]
     local: SocketAddr,
 }
 
@@ -449,7 +492,6 @@ impl Receiver {
     ) -> Result<Self> {
         let listener = TcpListener::bind(bind).context("file transfer listener")?;
         listener.set_nonblocking(true)?;
-        #[cfg(test)]
         let local = listener.local_addr()?;
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stopped = stopped.clone();
@@ -502,15 +544,30 @@ impl Receiver {
         Ok(Self {
             stopped,
             worker: Some(worker),
-            #[cfg(test)]
             local,
         })
+    }
+
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    pub(crate) fn stop_token(&self) -> Arc<AtomicBool> {
+        self.stopped.clone()
+    }
+
+    pub(crate) fn request_stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 }
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
+        self.request_stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -540,7 +597,7 @@ fn handle_receive(
         .with_cert_resolver(tls.cert_resolver.clone());
     config.session_storage = Arc::new(NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
-    let mut socket = TransferSocket::new(socket, stopped, total)?;
+    let mut socket = TransferSocket::new(socket, stopped, None, total)?;
     let mut connection = ServerConnection::new(Arc::new(config))?;
     while connection.is_handshaking() {
         connection.complete_io(&mut socket)?;
@@ -815,7 +872,7 @@ mod tests {
             },
         )
         .unwrap();
-        let endpoints = [listener.local];
+        let endpoints = [SendEndpoint::lan(listener.local_addr())];
         let stopped = AtomicBool::new(false);
         let send = |fingerprint, token: &str, canceled: &AtomicBool| {
             send_file(
@@ -862,7 +919,7 @@ mod tests {
         assert!(send(fingerprint, &token, &canceled).is_err());
 
         let mut wire = connect_peer(
-            listener.local,
+            &endpoints[0],
             identity.client_config(fingerprint).unwrap(),
             &stopped,
             Instant::now() + HANDSHAKE,
@@ -886,7 +943,7 @@ mod tests {
         assert_eq!(ack, [0]);
 
         let mut wire = connect_peer(
-            listener.local,
+            &endpoints[0],
             identity.client_config(fingerprint).unwrap(),
             &stopped,
             Instant::now() + HANDSHAKE,

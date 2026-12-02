@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -18,15 +19,17 @@ import (
 )
 
 type inputConfig struct {
-	Lease               tunnel.Lease `json:"lease"`
-	ClientID            string       `json:"clientId"`
-	Role                tunnel.Role  `json:"role"`
-	ListenHost          string       `json:"listenHost,omitempty"`
-	ForwardHost         string       `json:"forwardHost,omitempty"`
-	PrivateCompanion    bool         `json:"privateCompanion,omitempty"`
-	TCPPorts            []uint16     `json:"tcpPorts,omitempty"`
-	UDPPorts            []uint16     `json:"udpPorts,omitempty"`
-	ReverseFileTransfer bool         `json:"reverseFileTransfer,omitempty"`
+	Lease                   tunnel.Lease `json:"lease"`
+	ClientID                string       `json:"clientId"`
+	Role                    tunnel.Role  `json:"role"`
+	ListenHost              string       `json:"listenHost,omitempty"`
+	ForwardHost             string       `json:"forwardHost,omitempty"`
+	PrivateCompanion        bool         `json:"privateCompanion,omitempty"`
+	PrivateFileTransferPort uint16       `json:"privateFileTransferPort,omitempty"`
+	EphemeralFilePort       bool         `json:"ephemeralFilePort,omitempty"`
+	TCPPorts                []uint16     `json:"tcpPorts,omitempty"`
+	UDPPorts                []uint16     `json:"udpPorts,omitempty"`
+	ReverseFileTransfer     bool         `json:"reverseFileTransfer,omitempty"`
 }
 
 type event struct {
@@ -88,6 +91,10 @@ func run() error {
 	if err := decoder.Decode(&input); err != nil {
 		return fmt.Errorf("read tunnel configuration from stdin: %w", err)
 	}
+	if input.EphemeralFilePort && (input.Role != tunnel.RoleSource ||
+		len(input.TCPPorts) > 0 && !slices.Contains(input.TCPPorts, tunnel.FileTransferPort)) {
+		return errors.New("ephemeral file forwarding requires virtual TCP port 48012 on the source")
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// The parent owns stdin. Closing it also tears down pending ICE checks.
@@ -95,8 +102,9 @@ func run() error {
 	session, err := tunnel.Start(ctx, tunnel.Config{
 		Lease: input.Lease, ClientID: input.ClientID, Role: input.Role,
 		ListenHost: input.ListenHost, ForwardHost: input.ForwardHost,
-		PrivateCompanion: input.PrivateCompanion,
-		TCPPorts:         input.TCPPorts, UDPPorts: input.UDPPorts,
+		PrivateCompanion: input.PrivateCompanion, PrivateFileTransferPort: input.PrivateFileTransferPort,
+		EphemeralFilePort: input.EphemeralFilePort,
+		TCPPorts:          input.TCPPorts, UDPPorts: input.UDPPorts,
 		ReverseFileTransfer: input.ReverseFileTransfer,
 	})
 	if err != nil {

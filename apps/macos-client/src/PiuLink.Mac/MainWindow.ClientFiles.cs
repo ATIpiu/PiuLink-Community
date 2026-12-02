@@ -14,9 +14,12 @@ public sealed partial class MainWindow
     {
         var host = SelectedHost();
         var endpoint = await ResolveSelectedAsync();
-        if (endpoint.Port != HostEndpoint.DefaultSunshineHttpPort ||
-            (host.InviteLink != null && IsTunnelEndpoint(endpoint.Host)))
-            throw new IOException("请添加已配对主机的局域网地址，再发送文件。");
+        if (endpoint.Port != HostEndpoint.DefaultSunshineHttpPort)
+            throw new IOException("请使用已配对 PiuLink Host 的默认端口发送文件。");
+        var route = host.InviteLink != null && IsTunnelEndpoint(endpoint.Host)
+            ? await PairedFileSender.GetInviteRouteAsync(endpoint, host.InviteLink, lifetime.Token)
+            : null;
+        string target = route == null ? endpoint.MoonlightTarget : $"{host.Name}（P2P）";
         var selectedFiles = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions {
             Title = "选择要发送的文件", AllowMultiple = true
         });
@@ -34,7 +37,7 @@ public sealed partial class MainWindow
 
         var detail = new TextBlock {
             Classes = { "hint" }, TextWrapping = TextWrapping.Wrap,
-            Text = $"将 {paths.Length} 个文件发送到 {endpoint.MoonlightTarget}。待对方保存后，这里会显示回执。"
+            Text = $"将 {paths.Length} 个文件发送到 {target}。待对方保存后，这里会显示回执。"
         };
         var progress = new ProgressBar { Minimum = 0, Maximum = 1, IsVisible = false };
         var start = new Button { Content = "确认发送", Classes = { "connect" } };
@@ -75,7 +78,9 @@ public sealed partial class MainWindow
             string phase = "authorization";
             try
             {
-                using var sender = await PairedFileSender.ConnectAsync(endpoint, Environment.MachineName, current.Token);
+                using var sender = route == null
+                    ? await PairedFileSender.ConnectAsync(endpoint, Environment.MachineName, current.Token)
+                    : await route.ConnectAsync(Environment.MachineName, current.Token);
                 phase = "send/save";
                 for (; confirmed < paths.Length; confirmed++)
                 {
@@ -103,7 +108,7 @@ public sealed partial class MainWindow
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or HttpRequestException or
                 System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or TimeoutException)
             {
-                bool routeError = OperatingSystem.IsMacOS() && IsNetworkRouteError(error);
+                bool routeError = route == null && OperatingSystem.IsMacOS() && IsNetworkRouteError(error);
                 localNetworkSettings.IsVisible = routeError;
                 string reason = routeError ? LocalNetworkGuidance : error.Message;
                 string stage = phase == "authorization" ? "主机授权未完成。" : "未收到保存回执。";

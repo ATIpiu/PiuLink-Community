@@ -16,8 +16,10 @@ internal static class MacHostP2pInvite
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private sealed record DirectoryJob(string Ticket, PunchOffer Offer);
     private sealed record PunchOffer(string Id, long Time, string Wrapped, string Cert, string Signature);
+    private sealed record SidecarEvent(string? Type, int? FileTransferPort);
 
-    internal static async Task RunAsync(string owner, HostInvite invite, Action<bool> readiness, CancellationToken token)
+    internal static async Task RunAsync(MacHostRuntime host, Guid invitationId, string owner, HostInvite invite,
+        Action<bool> readiness, CancellationToken token)
     {
         var profile = Path.Combine(DesktopPlatform.Config, "Host");
         using var identity = X509Certificate2.CreateFromPemFile(Path.Combine(profile, "host.pem"), Path.Combine(profile, "host-key.pem"));
@@ -27,11 +29,12 @@ internal static class MacHostP2pInvite
         };
         var sidecar = Path.Combine(AppContext.BaseDirectory, "piulink-direct");
         if (!File.Exists(sidecar)) throw new IOException("找不到 P2P 传输组件。");
-        await RegisterAsync(http, owner, invite, identity, sidecar, readiness, token).ConfigureAwait(false);
+        await RegisterAsync(http, owner, invite, identity, sidecar, readiness, token, host, invitationId).ConfigureAwait(false);
     }
 
     internal static async Task RegisterAsync(HttpClient http, string owner, HostInvite invite, X509Certificate2 identity,
-        string sidecar, Action<bool> readiness, CancellationToken token)
+        string sidecar, Action<bool> readiness, CancellationToken token, MacHostRuntime? runtime = null,
+        Guid invitationId = default)
     {
         if (owner.Length != 64 || owner.Any(character => !char.IsAsciiHexDigitLower(character)) ||
             HostInvite.FromOwner(owner, invite.HostId, invite.ServiceBase).Room != invite.Room ||
@@ -91,7 +94,7 @@ internal static class MacHostP2pInvite
                         if (job is { Ticket.Length: > 0 and <= 512, Offer.Id.Length: 32 } &&
                             job.Offer.Id.All(char.IsAsciiHexDigit) && job.Offer.Time >= now - 65 && job.Offer.Time <= now + 45 &&
                             seen.Count < 256 && seen.TryAdd(job.Offer.Id, now))
-                            running.Add(RunOfferAsync(job, invite, identity, sidecar, lifetime.Token));
+                            running.Add(RunOfferAsync(job, invite, identity, sidecar, runtime, invitationId, lifetime.Token));
                     }
                 }
                 catch (Exception error) when (!token.IsCancellationRequested && error is HttpRequestException or OperationCanceledException or JsonException)
@@ -122,8 +125,11 @@ internal static class MacHostP2pInvite
         return request;
     }
 
-    private static async Task RunOfferAsync(DirectoryJob job, HostInvite invite, X509Certificate2 host, string sidecar, CancellationToken token)
+    private static async Task RunOfferAsync(DirectoryJob job, HostInvite invite, X509Certificate2 host, string sidecar,
+        MacHostRuntime? runtime, Guid invitationId, CancellationToken token)
     {
+        var routeId = Guid.NewGuid();
+        string? fingerprint = null;
         try
         {
             var offer = job.Offer;
@@ -137,23 +143,45 @@ internal static class MacHostP2pInvite
             if (!deviceKey.VerifyData(transcript, Convert.FromBase64String(offer.Signature), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
                 return;
             byte[] secret = hostKey.Decrypt(Convert.FromBase64String(offer.Wrapped), RSAEncryptionPadding.OaepSHA256);
+            int? ingress = null;
             string config;
             try
             {
                 if (secret.Length != 32) return;
-                config = JsonSerializer.Serialize(new
+                if (runtime is not null && invitationId != Guid.Empty)
                 {
-                    role = "host",
-                    clientId = "host",
-                    privateCompanion = true,
-                    tcpPorts = new[] { 47984, 47989, 48010, 48011 },
-                    lease = new
+                    fingerprint = device.GetCertHashString(HashAlgorithmName.SHA256).ToLowerInvariant();
+                    try
+                    {
+                        ingress = await runtime.OpenFileTunnelAsync(invitationId, fingerprint, routeId, token)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (!token.IsCancellationRequested && IsRouteFailure(error))
+                    {
+                        await LocalLog.WriteAsync("P2P file ingress is unavailable.").ConfigureAwait(false);
+                    }
+                }
+                var settings = new Dictionary<string, object>
+                {
+                    ["role"] = "host",
+                    ["clientId"] = "host",
+                    ["privateCompanion"] = true,
+                    ["tcpPorts"] = ingress.HasValue
+                        ? new[] { 47984, 47989, 48010, 48011, 48012 }
+                        : new[] { 47984, 47989, 48010, 48011 },
+                    ["lease"] = new
                     {
                         serviceBase = invite.ServiceBase, leaseId = offer.Id, ticket = job.Ticket,
                         transportKey = Convert.ToBase64String(secret).TrimEnd('=').Replace('+', '-').Replace('/', '_'),
                         sourceClientId = "source", hostClientId = "host"
                     }
-                });
+                };
+                if (ingress is { } inboundPort)
+                {
+                    settings["privateFileTransferPort"] = inboundPort;
+                    settings["reverseFileTransfer"] = true;
+                }
+                config = JsonSerializer.Serialize(settings);
             }
             finally { CryptographicOperations.ZeroMemory(secret); }
 
@@ -169,7 +197,11 @@ internal static class MacHostP2pInvite
             {
                 await process.StandardInput.WriteLineAsync(config.AsMemory(), token).ConfigureAwait(false);
                 await process.StandardInput.FlushAsync(token).ConfigureAwait(false);
-                await process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, token).ConfigureAwait(false);
+                if (runtime is not null && fingerprint is not null && ingress is { } privatePort)
+                    await TrackFileRouteAsync(process.StandardOutput, runtime, invitationId, fingerprint, routeId,
+                        privatePort, token).ConfigureAwait(false);
+                else
+                    await process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, token).ConfigureAwait(false);
             }
             finally
             {
@@ -189,5 +221,45 @@ internal static class MacHostP2pInvite
         {
             await LocalLog.WriteAsync($"P2P transport setup failed: {error.GetType().Name}").ConfigureAwait(false);
         }
+        finally
+        {
+            // An open request may have reached Rust before its response was cancelled.
+            if (runtime is not null && fingerprint is not null)
+            {
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try { await runtime.RemoveFileTunnelAsync(invitationId, fingerprint, routeId, cleanup.Token).ConfigureAwait(false); }
+                catch (Exception error) when (IsRouteFailure(error)) { }
+            }
+        }
     }
+
+    private static async Task TrackFileRouteAsync(StreamReader output, MacHostRuntime runtime, Guid invitationId,
+        string fingerprint, Guid routeId, int privatePort, CancellationToken token)
+    {
+        while (await output.ReadLineAsync(token).ConfigureAwait(false) is { } line)
+        {
+            if (line.Length is 0 or > 4096) continue;
+            SidecarEvent? message;
+            try { message = JsonSerializer.Deserialize<SidecarEvent>(line, Json); }
+            catch (JsonException) { continue; }
+            if (message?.Type != "ready") continue;
+            if (message.FileTransferPort is { } port && port is >= 1024 and <= 65535 && port != privatePort)
+            {
+                try
+                {
+                    await runtime.RegisterFileTunnelAsync(invitationId, fingerprint, routeId, port, token).ConfigureAwait(false);
+                }
+                catch (Exception error) when (!token.IsCancellationRequested && IsRouteFailure(error))
+                {
+                    await LocalLog.WriteAsync("P2P reverse file route is unavailable.").ConfigureAwait(false);
+                }
+            }
+            // Subsequent sidecar lines cannot replace the port negotiated at readiness.
+            break;
+        }
+        await output.BaseStream.CopyToAsync(Stream.Null, token).ConfigureAwait(false);
+    }
+
+    private static bool IsRouteFailure(Exception error) =>
+        error is IOException or InvalidOperationException or OperationCanceledException or TimeoutException;
 }
