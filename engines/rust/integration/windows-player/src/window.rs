@@ -40,8 +40,9 @@ use windows_sys::Win32::{
         },
         Input::KeyboardAndMouse::{
             GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-            TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_F11, VK_F4, VK_LWIN, VK_MENU,
-            VK_RWIN, VK_SHIFT,
+            TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_F11, VK_F4, VK_LCONTROL,
+            VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+            VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
@@ -266,11 +267,12 @@ struct State {
     picture: FrameSlot,
     input: mpsc::Sender<Input>,
     keys: RefCell<BTreeSet<u8>>,
+    shortcut_keys: RefCell<BTreeSet<u8>>,
     mapping: RefCell<KeyMap>,
     buttons: RefCell<BTreeSet<u8>>,
     mouse: Cell<Option<(i32, i32)>>,
     relative_mouse: RelativeMouse,
-    absolute: bool,
+    absolute: Cell<bool>,
     windowed: Cell<Option<WINDOWPLACEMENT>>,
     controls: Arc<Controls>,
     chrome: RefCell<Option<Chrome>>,
@@ -567,13 +569,12 @@ fn show_picture(window: usize, frames: &FrameSlot, picture: Arc<Picture>) -> io:
     Ok(())
 }
 
-pub fn run() -> io::Result<()> {
-    let config = Config::read()?;
-    let name = std::env::var("PIULINK_ENGINE_PIPE").ok().filter(|name| {
-        (10..=160).contains(&name.len())
-            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-    });
-    let (sender, inbox) = mpsc::channel();
+fn new_state(
+    config: &Config,
+    input: mpsc::Sender<Input>,
+    mapping: KeyMap,
+    has_bridge: bool,
+) -> Box<State> {
     let ceiling = config
         .bitrate_ceiling_kbps
         .unwrap_or(config.bitrate_kbps)
@@ -594,23 +595,24 @@ pub fn run() -> io::Result<()> {
         cursor_hidden: AtomicBool::new(false),
         fps_milli: AtomicI32::new(0),
         focused: AtomicBool::new(false),
-        microphone: (name.is_some()
+        microphone: (has_bridge
             && std::env::var_os("PIULINK_SESSION_MICROPHONE").is_some_and(|value| value == "1"))
         .then(Mutex::default),
         microphone_intent: AtomicI32::new(0),
     });
-    let state = Box::new(State {
+    Box::new(State {
         stop: Arc::new(AtomicBool::new(false)),
         picture: Arc::new(Mutex::new(None)),
-        input: sender,
+        input,
         keys: RefCell::new(BTreeSet::new()),
-        mapping: RefCell::new(mappings::load().unwrap_or_default()),
+        shortcut_keys: RefCell::new(BTreeSet::new()),
+        mapping: RefCell::new(mapping),
         buttons: RefCell::new(BTreeSet::new()),
         mouse: Cell::new(None),
         relative_mouse: RelativeMouse::default(),
-        absolute: config.desktop_mouse_mode,
+        absolute: Cell::new(config.desktop_mouse_mode),
         windowed: Cell::new(None),
-        controls: controls.clone(),
+        controls,
         chrome: RefCell::new(None),
         show_toolbar: Cell::new(false),
         hovered: Cell::new(Button::None),
@@ -635,7 +637,24 @@ pub fn run() -> io::Result<()> {
             config.display_mode.as_str(),
             "fullscreen" | "borderless"
         )),
+    })
+}
+
+pub fn run() -> io::Result<()> {
+    let config = Config::read()?;
+    let name = std::env::var("PIULINK_ENGINE_PIPE").ok().filter(|name| {
+        (10..=160).contains(&name.len())
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
     });
+    let (sender, inbox) = mpsc::channel();
+    let state = new_state(
+        &config,
+        sender,
+        mappings::load().unwrap_or_default(),
+        name.is_some(),
+    );
+    let controls = state.controls.clone();
+    let ceiling = controls.bitrate_ceiling as u32;
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
@@ -964,6 +983,7 @@ unsafe extern "system" fn wndproc(
             state.controls.focused.store(false, Ordering::Relaxed);
             state.update_system_keys(window);
             state.release();
+            state.shortcut_keys.borrow_mut().clear();
         }
         WM_CAPTURECHANGED => state.pressed.set(Button::None),
         MOUSE_LEAVE => {
@@ -998,25 +1018,41 @@ unsafe extern "system" fn wndproc(
                 matches!(message, WM_KEYUP | WM_SYSKEYUP)
             };
             let mut modifiers = modifiers() | if lparam & (1 << 24) != 0 { 0x10 } else { 0 };
-            if message == SYSTEM_KEY && lparam & (1 << 29) != 0 {
+            let alt_context = matches!(message, SYSTEM_KEY | WM_SYSKEYDOWN | WM_SYSKEYUP)
+                && lparam & (1 << 29) != 0;
+            if message == SYSTEM_KEY && alt_context {
                 modifiers |= 4;
             }
-            if state
+            let tracked = state
                 .keys
                 .borrow()
                 .iter()
-                .any(|&code| code == VK_LWIN as u8 || code == VK_RWIN as u8)
-            {
-                modifiers |= 8;
-            }
+                .copied()
+                .map(tracked_modifier)
+                .fold(0, |left, right| left | right);
+            modifiers |= tracked & 8;
             if message == WM_SYSKEYDOWN && wparam == VK_F4 as usize {
                 return DefWindowProcW(window, message, wparam, lparam);
+            }
+            let local_modifiers = modifiers | tracked | (u8::from(alt_context) << 2);
+            if state.local_shortcut(
+                window,
+                code,
+                local_modifiers,
+                released,
+                lparam & (1 << 30) != 0,
+            ) {
+                return 0;
             }
             if wparam == VK_ESCAPE as usize && !state.playing.get() {
                 if released {
                     PostMessageW(window, WM_CLOSE, 0, 0);
                 }
-            } else if code == b'Z' && modifiers & 7 == 7 && state.playing.get() && !state.absolute {
+            } else if code == b'Z'
+                && modifiers & 7 == 7
+                && state.playing.get()
+                && !state.absolute.get()
+            {
                 if released {
                     state.release();
                 }
@@ -1115,7 +1151,7 @@ unsafe extern "system" fn wndproc(
                     return 0;
                 }
                 SetFocus(window);
-                if button == 1 && !state.absolute && !state.relative_mouse.active() {
+                if button == 1 && !state.absolute.get() && !state.relative_mouse.active() {
                     if let Some(video) = state.video_bounds(window) {
                         if state.relative_mouse.capture(window, video) {
                             SetCursor(null_mut());
@@ -1241,7 +1277,7 @@ impl State {
             fullscreen: self.windowed.get().is_some(),
             stats: controls.stats.load(Ordering::Relaxed),
             muted: controls.muted.load(Ordering::Relaxed),
-            local_cursor_available: self.absolute,
+            local_cursor_available: self.absolute.get(),
             live_display: controls.live_display,
             ceiling_kbps: if bitrate_supported {
                 controls.bitrate_ceiling
@@ -1284,18 +1320,7 @@ impl State {
             4 => {
                 ShowWindow(window, SW_MINIMIZE);
             }
-            5 => {
-                let was_hidden = controls.cursor_hidden.fetch_xor(true, Ordering::Relaxed);
-                self.enqueue(Input::Extension {
-                    operation: 4,
-                    value: u32::from(was_hidden),
-                });
-                SetCursor(if was_hidden {
-                    LoadCursorW(null_mut(), IDC_ARROW)
-                } else {
-                    null_mut()
-                });
-            }
+            5 => self.toggle_cursor(),
             6 => stream_bar::pl_client_stream_display_queue(action.value),
             7 if action.value == -1 || (500..=controls.bitrate_ceiling).contains(&action.value) => {
                 let rate = if action.value == -1 {
@@ -1346,6 +1371,84 @@ impl State {
         }
     }
 
+    unsafe fn local_shortcut(
+        &self,
+        window: HWND,
+        code: u8,
+        modifiers: u8,
+        released: bool,
+        repeated: bool,
+    ) -> bool {
+        if released {
+            return self.shortcut_keys.borrow_mut().remove(&code);
+        }
+        if self.shortcut_keys.borrow().contains(&code) {
+            return true;
+        }
+        if !self.playing.get() || modifiers & 7 != 7 || self.keys.borrow().contains(&code) {
+            return false;
+        }
+        if !matches!(code, b'M' | b'X' | b'S' | b'C' | b'D' | b'Q') {
+            return false;
+        }
+        self.shortcut_keys.borrow_mut().insert(code);
+        if !repeated {
+            match code {
+                b'M' => self.toggle_mouse_mode(window),
+                b'X' => self.toggle_fullscreen(window),
+                b'S' => {
+                    self.controls.stats.fetch_xor(true, Ordering::Relaxed);
+                }
+                b'C' if self.absolute.get() => self.toggle_cursor(),
+                b'D' => {
+                    ShowWindow(window, SW_MINIMIZE);
+                }
+                b'Q' => {
+                    PostMessageW(window, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            }
+            InvalidateRect(window, null(), 0);
+        }
+        true
+    }
+
+    unsafe fn toggle_mouse_mode(&self, window: HWND) {
+        self.release();
+        let absolute = !self.absolute.get();
+        self.absolute.set(absolute);
+        if absolute {
+            return;
+        }
+        if self.controls.cursor_hidden.swap(false, Ordering::Relaxed) {
+            self.enqueue(Input::Extension {
+                operation: 4,
+                value: 1,
+            });
+        }
+        if self.controls.focused.load(Ordering::Relaxed) {
+            if let Some(video) = self.video_bounds(window) {
+                self.relative_mouse.capture(window, video);
+            }
+        }
+    }
+
+    unsafe fn toggle_cursor(&self) {
+        let was_hidden = self
+            .controls
+            .cursor_hidden
+            .fetch_xor(true, Ordering::Relaxed);
+        self.enqueue(Input::Extension {
+            operation: 4,
+            value: u32::from(was_hidden),
+        });
+        SetCursor(if was_hidden {
+            LoadCursorW(null_mut(), IDC_ARROW)
+        } else {
+            null_mut()
+        });
+    }
+
     unsafe fn update_system_keys(&self, window: HWND) {
         let target = if self.playing.get()
             && !self.stop.load(Ordering::Relaxed)
@@ -1390,7 +1493,7 @@ impl State {
     }
 
     unsafe fn move_mouse(&self, window: HWND, (x, y): (i32, i32)) {
-        if self.absolute {
+        if self.absolute.get() {
             if let Some(ratio) = self.video_bounds(window) {
                 if x >= ratio.left && x < ratio.right && y >= ratio.top && y < ratio.bottom {
                     self.enqueue(Input::Position {
@@ -1676,6 +1779,20 @@ unsafe fn modifiers() -> u8 {
         | u8::from(pressed(VK_MENU)) << 2
         | u8::from(pressed(VK_LWIN) || pressed(VK_RWIN)) << 3
 }
+
+fn tracked_modifier(code: u8) -> u8 {
+    match u16::from(code) {
+        VK_SHIFT | VK_LSHIFT | VK_RSHIFT => 1,
+        VK_CONTROL | VK_LCONTROL | VK_RCONTROL => 2,
+        VK_MENU | VK_LMENU | VK_RMENU => 4,
+        VK_LWIN | VK_RWIN => 8,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+#[path = "window/shortcut_tests.rs"]
+mod shortcut_tests;
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()

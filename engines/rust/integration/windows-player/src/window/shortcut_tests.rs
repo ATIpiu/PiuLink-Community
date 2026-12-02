@@ -1,0 +1,183 @@
+use super::*;
+
+#[test]
+fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "endpoint": "127.0.0.1",
+        "rtspUrl": "rtspenc://127.0.0.1:48010",
+        "riKey": ([0u8; 16]),
+        "riKeyId": 0,
+        "width": 16,
+        "height": 8,
+        "fps": 30,
+        "codec": "H.264",
+        "bitrateKbps": 6500,
+        "audioChannels": 2,
+        "displayMode": "windowed",
+        "desktopMouseMode": true,
+        "hdr": false,
+    }))
+    .unwrap();
+    let (sender, received) = mpsc::channel();
+    let state = new_state(&config, sender, KeyMap::default(), false);
+    let window = TestWindow::new(&state);
+    let mouse_move = || event(window.0, WM_MOUSEMOVE, 0, 70 << 16 | 100);
+
+    chord(window.0, b'M');
+    assert!(state.absolute.get());
+    assert!(received.try_recv().is_err());
+    state.playing.set(true);
+    state.picture.lock().unwrap().replace(Arc::new(Picture {
+        width: 16,
+        height: 8,
+        serial: 1,
+        bytes: vec![128; 16 * 8 * 3 / 2],
+        format: PictureFormat::Nv12,
+        bitmap: OnceLock::new(),
+    }));
+    mouse_move();
+    assert!(matches!(received.try_recv(), Ok(Input::Position { .. })));
+    state.buttons.borrow_mut().insert(1);
+    state.controls.cursor_hidden.store(true, Ordering::Relaxed);
+    let clip_before = clip();
+
+    chord(window.0, b'M');
+    assert!(!state.absolute.get());
+    assert!(!state.controls.cursor_hidden.load(Ordering::Relaxed));
+    assert!(
+        !state.relative_mouse.active(),
+        "A hidden window must not capture the pointer"
+    );
+    assert!(state.keys.borrow().is_empty());
+    assert!(state.buttons.borrow().is_empty());
+    let sent: Vec<_> = received.try_iter().collect();
+    assert!(sent.iter().any(|event| matches!(
+        event,
+        Input::Button {
+            button: 1,
+            released: true
+        }
+    )));
+    assert!(sent.iter().any(|event| matches!(
+        event,
+        Input::Extension {
+            operation: 4,
+            value: 1
+        }
+    )));
+    assert!(sent
+        .iter()
+        .all(|event| !matches!(event, Input::Key { code: b'M', .. })));
+    mouse_move();
+    assert!(received.try_recv().is_err());
+    state.mouse.set(Some((94, 72)));
+    mouse_move();
+    assert!(matches!(
+        received.try_recv(),
+        Ok(Input::Relative { x: 6, y: -2 })
+    ));
+
+    chord(window.0, b'M');
+    assert!(state.absolute.get());
+    assert!(state.mouse.get().is_none());
+    assert_eq!(
+        clip(),
+        clip_before,
+        "The hidden window changed desktop pointer confinement"
+    );
+    received.try_iter().for_each(drop);
+    mouse_move();
+    assert!(matches!(received.try_recv(), Ok(Input::Position { .. })));
+
+    event(window.0, WM_KEYDOWN, b'M' as usize, 1);
+    event(window.0, WM_KEYUP, b'M' as usize, 1);
+    for released in [false, true] {
+        assert!(matches!(received.try_recv(),
+            Ok(Input::Key { code: b'M', released: actual, .. }) if actual == released));
+    }
+    assert!(state.absolute.get());
+    assert!(!state.controls.stats.load(Ordering::Relaxed));
+    chord(window.0, b'S');
+    assert!(state.controls.stats.load(Ordering::Relaxed));
+    chord(window.0, b'S');
+    assert!(!state.controls.stats.load(Ordering::Relaxed));
+
+    chord(window.0, b'D');
+    assert_ne!(unsafe { IsIconic(window.0) }, 0);
+    assert_ne!(unsafe { GetForegroundWindow() }, window.0);
+    chord(window.0, b'Q');
+    let mut quit = MSG::default();
+    assert_ne!(
+        unsafe { PeekMessageW(&mut quit, window.0, WM_CLOSE, WM_CLOSE, PM_REMOVE) },
+        0
+    );
+}
+
+struct TestWindow(HWND);
+
+impl TestWindow {
+    fn new(state: &State) -> Self {
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let class = wide("PiuLinkLocalKeyFixture");
+            let registration = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&registration), 0);
+            let window = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                220,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!window.is_null());
+            SetWindowLongPtrW(window, GWLP_USERDATA, state as *const State as isize);
+            assert_eq!(IsWindowVisible(window), 0);
+            Self(window)
+        }
+    }
+}
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+            DestroyWindow(self.0);
+        }
+    }
+}
+
+fn event(window: HWND, message: u32, key: usize, options: isize) {
+    unsafe {
+        SendMessageW(window, message, key, options);
+    }
+}
+
+fn chord(window: HWND, key: u8) {
+    for modifier in [VK_CONTROL, VK_MENU, VK_SHIFT] {
+        event(window, WM_KEYDOWN, modifier as usize, 1);
+    }
+    event(window, WM_SYSKEYDOWN, key.into(), 1 | (1 << 29));
+    event(window, WM_SYSKEYDOWN, key.into(), 1 | (1 << 29) | (1 << 30));
+    for modifier in [VK_SHIFT, VK_MENU, VK_CONTROL] {
+        event(window, WM_KEYUP, modifier as usize, 1);
+    }
+    event(window, WM_KEYUP, key.into(), 1);
+}
+
+fn clip() -> (i32, i32, i32, i32) {
+    let mut rect = RECT::default();
+    assert_ne!(unsafe { GetClipCursor(&mut rect) }, 0);
+    (rect.left, rect.top, rect.right, rect.bottom)
+}
