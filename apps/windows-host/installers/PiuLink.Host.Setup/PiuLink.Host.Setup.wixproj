@@ -64,6 +64,7 @@
     <PropertyGroup>
       <PiuLinkPowerShellExecutable Condition="'$(PiuLinkPowerShellExecutable)' == ''">powershell.exe</PiuLinkPowerShellExecutable>
     </PropertyGroup>
+    <Exec Command="&quot;$(PiuLinkPowerShellExecutable)&quot; -NoProfile -File &quot;$(MSBuildThisFileDirectory)..\..\..\windows-client\file-transfer\Build-FileTransfer.ps1&quot; -OutputDirectory &quot;$(PublishDirectory)&quot;" />
     <Exec Condition="'$(PiuLinkEngineDirectory)' != ''" Command="&quot;$(PiuLinkPowerShellExecutable)&quot; -NoProfile -File &quot;$(MSBuildThisFileDirectory)..\Stage-EngineRuntime.ps1&quot; -EngineDirectory &quot;$(PublishDirectory)\engine&quot; -RuntimeDirectory &quot;$(PiuLinkVcRuntimeDirectory)&quot;" />
     <!-- Public installers enable device access for both the Host UI and the engine. -->
     <Touch Condition="'$(PiuLinkPublicPreview)' == '1' And '$(EmbeddedEngine)' == '1'" Files="$(PublishDirectory)\engine\piulink-device-access.required" AlwaysCreate="true" />

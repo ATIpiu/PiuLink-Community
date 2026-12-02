@@ -30,9 +30,6 @@ internal static partial class FileTransferSender
     public static async Task SendAsync(FileTransferPairingStore.Peer peer, string path, CancellationToken token,
         IProgress<(long Sent, long Total)>? progress = null)
     {
-        await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, true);
-        var size = input.Length;
-        if (size > 2_147_483_648) throw new IOException("文件不能超过 2 GiB。");
         if (peer.CertificateFingerprint is null)
             throw new IOException("请更新接收设备的 PiuLink，以迁移文件传输授权。");
         peer = new FileTransferPairingStore().Peers().SingleOrDefault(saved => saved.CertificateFingerprint == peer.CertificateFingerprint)
@@ -43,10 +40,37 @@ internal static partial class FileTransferSender
             tunnelPorts = TunnelRoutes.TryGetValue(peer.CertificateFingerprint!, out var routes) ? routes.ToArray() : [];
         if (addresses.Length == 0 && tunnelPorts.Length == 0)
             throw new IOException("未找到接收路径。请在对方设备启用文件接收，并保持局域网、Tailscale 或 P2P 直连。");
+        var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
+        if (string.IsNullOrEmpty(name)) throw new IOException("请选择磁盘中的文件或文件夹。");
+        var directory = Directory.Exists(path);
         using var identity = PairedDisplaySecurity.LoadServerCertificate();
-        await SendToPeerAsync(input, size, Path.GetFileName(path), peer.DeviceId, FileTransferPairingStore.Token(peer),
-            peer.CertificateFingerprint!, addresses, identity,
-            PairedDisplaySecurity.IsPaired, token, progress, tunnelPorts, peer.ReceiverPort ?? FileTransferServer.Port).ConfigureAwait(false);
+        if (!directory)
+        {
+            await SendPathAsync(path).ConfigureAwait(false);
+            return;
+        }
+        if (!peer.DirectoryV1) throw new IOException("接收设备尚未启用目录传输。请在对方更新 PiuLink 并重新开启接收。");
+        var scratch = Directory.CreateTempSubdirectory("piulink-folder-");
+        var archive = Path.Combine(scratch.FullName, "directory.bin");
+        try
+        {
+            await Task.Run(() => DirectoryFileTransfer.Pack(path, archive, token), token).ConfigureAwait(false);
+            await SendPathAsync(archive).ConfigureAwait(false);
+        }
+        finally
+        {
+            try { File.Delete(archive); scratch.Delete(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+
+        async Task SendPathAsync(string source)
+        {
+            token.ThrowIfCancellationRequested();
+            await using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, true);
+            await SendToPeerAsync(input, input.Length, name, peer.DeviceId, FileTransferPairingStore.Token(peer),
+                peer.CertificateFingerprint!, addresses, identity, PairedDisplaySecurity.IsPaired, token, progress,
+                tunnelPorts, peer.ReceiverPort ?? FileTransferServer.Port, directory).ConfigureAwait(false);
+        }
     }
 
     internal static Task SendPayloadAsync(SslStream stream, Stream input, long size, string filename,

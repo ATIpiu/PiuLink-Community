@@ -304,8 +304,10 @@ public sealed class DisplayCompanionServer : IDisposable
                     int? receiverPort = root.TryGetProperty("receiverPort", out var advertisedPort)
                         ? advertisedPort.GetInt32() : null;
                     if (!FileTransferPairRequest.ValidReceiverPort(receiverPort)) throw new JsonException();
+                    var directoryV1 = receiverPort is not null &&
+                        root.TryGetProperty("directoryV1", out var directory) && directory.ValueKind == JsonValueKind.True;
                     var request = new FileTransferPairRequest(root.GetProperty("deviceId").GetString() ?? "", root.GetProperty("deviceName").GetString() ?? "Android device", root.TryGetProperty("token", out var token) ? token.GetString() : null, transferRemote.Address.ToString(),
-                        root.TryGetProperty("refreshOnly", out var refresh) && refresh.GetBoolean(), certificateFingerprint, receiverPort);
+                        root.TryGetProperty("refreshOnly", out var refresh) && refresh.GetBoolean(), certificateFingerprint, receiverPort, directoryV1);
                     if (request.DeviceName.Length is < 1 or > 80 || request.DeviceName.Any(char.IsControl)) throw new JsonException();
                     var response = await _pairFileTransfer(request, cancellationToken);
                     if (response is null) await WriteResponseAsync(stream, 403, new { error = "pairing_denied" }, cancellationToken);

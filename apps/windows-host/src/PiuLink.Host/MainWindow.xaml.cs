@@ -319,7 +319,8 @@ public partial class MainWindow : Window
         cancellationToken.ThrowIfCancellationRequested();
         var token = _fileTransferPairings.Bind(request,
             fingerprint => PairedDisplaySecurity.ReadPairedFingerprints()?.Contains(fingerprint) == true);
-        return Task.FromResult<FileTransferPairResponse?>(token is null ? null : new("ready", token, FileTransferServer.Port, ReceiverPort: request.ReceiverPort));
+        return Task.FromResult<FileTransferPairResponse?>(token is null ? null : new("ready", token, FileTransferServer.Port,
+            ReceiverPort: request.ReceiverPort, DirectoryV1: DirectoryFileTransfer.IsAvailable));
     }
 
     private static bool IsTrustedPairingRequest(string remoteAddress) =>
@@ -724,6 +725,8 @@ public partial class MainWindow : Window
         var logsItem = new Forms.ToolStripMenuItem("View logs");
         var sendItem = new Forms.ToolStripMenuItem("发送文件到设备…");
         sendItem.Click += (_, _) => Dispatcher.Invoke(() => SendFilesToPhone());
+        var sendFolderItem = new Forms.ToolStripMenuItem("发送文件夹到设备…");
+        sendFolderItem.Click += (_, _) => Dispatcher.Invoke(() => SendFilesToPhone(pickFolders: true));
         var autoStartItem = new Forms.ToolStripMenuItem("Launch at sign-in") { CheckOnClick = true, Checked = StartupService.IsEnabled };
         var silentItem = new Forms.ToolStripMenuItem("Start silently in tray") { CheckOnClick = true, Checked = HostPreferences.StartSilently };
         var exitItem = new Forms.ToolStripMenuItem("Exit PiuLink");
@@ -737,6 +740,7 @@ public partial class MainWindow : Window
         exitItem.Click += (_, _) => Dispatcher.Invoke(RequestExit);
         menu.Items.Add(openItem);
         menu.Items.Add(sendItem);
+        if (DirectoryFileTransfer.IsAvailable) menu.Items.Add(sendFolderItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add(networkItem);
         menu.Items.Add(sunshineItem);
@@ -764,22 +768,35 @@ public partial class MainWindow : Window
         return (icon, networkItem, sunshineItem, autoStartItem, silentItem);
     }
 
-    internal void SendFilesToPhone(string[]? paths = null)
+    internal void SendFilesToPhone(string[]? paths = null, bool pickFolders = false)
     {
         ShowFromTray();
-        if (paths is null)
+        if (paths is null && pickFolders)
+        {
+            var picker = new Microsoft.Win32.OpenFolderDialog { Title = "选择要发送的文件夹", Multiselect = true };
+            if (picker.ShowDialog(InteractionWindow) != true) return;
+            paths = picker.FolderNames;
+        }
+        else if (paths is null)
         {
             var picker = new Microsoft.Win32.OpenFileDialog { Title = "选择要发送的文件", Multiselect = true };
             if (picker.ShowDialog(InteractionWindow) != true) return;
             paths = picker.FileNames;
         }
+        if (paths.Length == 0) return;
+        var containsFolders = paths.Any(Directory.Exists);
+        var kind = containsFolders ? "项目" : "文件";
+        string Name(string path) => Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
         var allPeers = _fileTransferPairings.Peers();
         var paired = PairedDisplaySecurity.ReadPairedFingerprints();
         var peers = allPeers.Where(peer => peer.CertificateFingerprint is not null &&
-            paired?.Contains(peer.CertificateFingerprint) == true).ToList();
+            paired?.Contains(peer.CertificateFingerprint) == true && (!containsFolders || peer.DirectoryV1)).ToList();
         if (peers.Count == 0)
         {
-            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "请在已配对的设备上打开 PiuLink 并启用文件接收，然后再发送文件。", "PiuLink 文件传输");
+            var message = containsFolders
+                ? "请在已配对的设备上更新 PiuLink 并开启目录接收。"
+                : "请在已配对的设备上打开 PiuLink 并启用文件接收，然后再发送文件。";
+            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, message, "PiuLink 文件传输");
             return;
         }
         var panel = new System.Windows.Controls.StackPanel { Margin = new Thickness(24, 20, 24, 20) };
@@ -796,20 +813,20 @@ public partial class MainWindow : Window
         };
         panel.Children.Add(new System.Windows.Controls.TextBlock
         {
-            Text = $"已选择 {paths.Length} 个文件",
+            Text = $"已选择 {paths.Length} 个{kind}",
             FontSize = 20,
             FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(0, 0, 0, 16),
         });
         var progressBar = new System.Windows.Controls.ProgressBar { Height = 8, Maximum = 100 };
         var status = new System.Windows.Controls.TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 8) };
-        var cancel = new System.Windows.Controls.Button { Content = "取消当前文件", IsEnabled = false };
+        var cancel = new System.Windows.Controls.Button { Content = $"取消当前{kind}", IsEnabled = false };
         var destinations = new List<System.Windows.Controls.Button>();
         CancellationTokenSource? sending = null;
         cancel.Click += (_, _) => { cancel.IsEnabled = false; sending?.Cancel(); };
         panel.Children.Add(progressBar); panel.Children.Add(status); panel.Children.Add(cancel);
         var files = paths.Select(path => new System.Windows.Controls.TextBlock {
-            Text = Path.GetFileName(path) + " · 等待发送", TextWrapping = TextWrapping.Wrap
+            Text = Name(path) + " · 等待发送", TextWrapping = TextWrapping.Wrap
         }).ToArray();
         foreach (var label in files) panel.Children.Add(label);
         foreach (var peer in peers) {
@@ -821,18 +838,18 @@ public partial class MainWindow : Window
                 foreach (var choice in destinations) choice.IsEnabled = false;
                 int nextFile = 0;
                 for (int i = 0; i < files.Length; i++)
-                    files[i].Text = Path.GetFileName(paths[i]) + (acknowledged.Contains(i) ? " · 对方已保存" : " · 等待发送");
+                    files[i].Text = Name(paths[i]) + (acknowledged.Contains(i) ? " · 对方已保存" : " · 等待发送");
                 try {
                     for (; nextFile < paths.Length; nextFile++) {
                         if (acknowledged.Contains(nextFile)) continue;
                         dialogLifetime.Token.ThrowIfCancellationRequested();
                         var row = files[nextFile];
-                        string path = paths[nextFile], file = Path.GetFileName(path);
+                        string path = paths[nextFile], file = Name(paths[nextFile]);
                         string label = $"{nextFile + 1}/{paths.Length} · {file}";
                         using var current = CancellationTokenSource.CreateLinkedTokenSource(dialogLifetime.Token);
                         sending = current; cancel.IsEnabled = true; progressBar.Value = 0;
                         var clock = Stopwatch.StartNew();
-                        row.Text = status.Text = label + " · 正在连接";
+                        row.Text = status.Text = label + (Directory.Exists(path) ? " · 正在准备文件夹" : " · 正在连接");
                         var progress = new Progress<(long Sent, long Total)>(value => {
                             if (dialogClosed || !ReferenceEquals(current, sending)) return;
                             progressBar.Value = value.Total == 0 ? 100 : 100.0 * value.Sent / value.Total;
@@ -848,13 +865,13 @@ public partial class MainWindow : Window
                             row.Text = file + " · 已取消";
                         }
                     }
-                    status.Text = $"对方已确认保存 {acknowledged.Count}/{paths.Length} 个文件。";
+                    status.Text = $"对方已确认保存 {acknowledged.Count}/{paths.Length} 个{kind}。";
                     if (acknowledged.Count == paths.Length) button.Content = "发送完成";
-                    else status.Text += " 点击设备可重试未完成的文件。";
+                    else status.Text += $" 点击设备可重试未完成的{kind}。";
                 } catch (OperationCanceledException) when (dialogClosed) {
                 } catch (Exception error) {
-                    if (nextFile < files.Length) files[nextFile].Text = Path.GetFileName(paths[nextFile]) + " · 未收到确认";
-                    status.Text = $"第 {nextFile + 1} 个文件未确认。{error.Message} 点击设备可重试。";
+                    if (nextFile < files.Length) files[nextFile].Text = Name(paths[nextFile]) + " · 未收到确认";
+                    status.Text = $"第 {nextFile + 1} 个{kind}未确认。{error.Message} 点击设备可重试。";
                     await _log.WriteAsync($"File transfer failed to {peer.Name}: {error.Message}");
                 } finally {
                     sendInFlight = false;
