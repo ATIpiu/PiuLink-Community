@@ -3,6 +3,7 @@ using PiuLink.Host.Services;
 using static PiuLink.Host.Services.DisplayTopologyService;
 
 if (ManagedVirtualDisplayAcceptance.TryRun(args)) return;
+DisplayTopologyRebindTests.Run();
 IdempotentDisplayRestoreTests.Run();
 if (args.SequenceEqual(["--restore-idempotence"])) return;
 
@@ -180,6 +181,7 @@ Console.WriteLine("PASS topology guards, primary origin, multi-monitor layout, i
 
 var bounds = new System.Drawing.Rectangle(-1920, 0, 1920, 1080);
 var workArea = new System.Drawing.Rectangle(-1872, 40, 1872, 1040);
+WindowMonitorIdentityTests.Run();
 var normal = new WindowPlacementService.NativeRect(-1800, 100, -1000, 700);
 var screenRect = WindowPlacementService.OffsetPlacement(normal, bounds, workArea, true, false);
 Require(screenRect.Left == -1752 && screenRect.Top == 140, "Taskbar offsets were not applied");

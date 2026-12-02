@@ -12,7 +12,7 @@ internal static class ManagedVirtualDisplayAcceptance
 
     internal sealed record Evidence(string Computer, uint ConsoleSession, DateTimeOffset CapturedAt, bool Started, bool PersistentlyDisabled,
         uint Problem, int Active, int Connected, int ManagedActive, int ManagedConnected, int PhysicalActive,
-        string PhysicalLayout, string PhysicalScales);
+        string PhysicalLayout, string PhysicalScales, int ActiveSources, int PhysicalSources, int PhysicalScalesRead);
 
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
 
@@ -62,7 +62,8 @@ internal static class ManagedVirtualDisplayAcceptance
         var topology = DisplayTopologyService.ReadAcceptanceTopology(Adapter);
         return new(Environment.MachineName, console, DateTimeOffset.UtcNow, (status & 8) != 0, persisted, problem,
             topology.Active, topology.Connected, topology.ManagedActive, topology.ManagedConnected,
-            topology.PhysicalActive, topology.PhysicalLayout, topology.PhysicalScales);
+            topology.PhysicalActive, topology.PhysicalLayout, topology.PhysicalScales, topology.ActiveSources,
+            topology.PhysicalSources, topology.PhysicalScalesRead);
     }
 
     internal static void Check(Func<string, Evidence> read)
@@ -82,10 +83,10 @@ internal static class ManagedVirtualDisplayAcceptance
                 throw new InvalidDataException($"{name}: Windows did not confirm one connected and active owned virtual display.");
             if (name.StartsWith("extension", StringComparison.Ordinal))
             {
-                if (active.Active != 3 || active.Connected != 3 || active.PhysicalActive != 2 || !SamePhysical(baseline, active))
+                if (active.Active != 3 || active.ActiveSources != 3 || active.Connected != 3 || active.PhysicalActive != 2 || !SamePhysical(baseline, active))
                     throw new InvalidDataException($"{name}: expected three connected screens with the original physical layout intact.");
             }
-            else if (active.Active != 1 || active.PhysicalActive != 0)
+            else if (active.Active != 1 || active.ActiveSources != 1 || active.PhysicalActive != 0)
             {
                 throw new InvalidDataException($"{name}: only the managed virtual display should be driving the desktop.");
             }
@@ -101,10 +102,12 @@ internal static class ManagedVirtualDisplayAcceptance
 
     private static bool IsRestored(Evidence baseline, Evidence restored) =>
         !restored.Started && restored.PersistentlyDisabled && restored.Problem == 22 && restored.Active == 2 && restored.Connected == 2 &&
-        restored.PhysicalActive == 2 && restored.ManagedActive == 0 && restored.ManagedConnected == 0 &&
+        restored.ActiveSources == 2 && restored.PhysicalActive == 2 && restored.ManagedActive == 0 && restored.ManagedConnected == 0 &&
         SamePhysical(baseline, restored);
 
     private static bool SamePhysical(Evidence baseline, Evidence after) =>
+        baseline.PhysicalSources == 2 && after.PhysicalSources == 2 &&
+        baseline.PhysicalScalesRead == 2 && after.PhysicalScalesRead == 2 &&
         baseline.PhysicalLayout == after.PhysicalLayout && baseline.PhysicalScales == after.PhysicalScales;
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
@@ -123,7 +126,8 @@ internal static class ManagedVirtualDisplayAcceptance
 internal static partial class DisplayTopologyService
 {
     internal static (int Active, int Connected, int ManagedActive, int ManagedConnected, int PhysicalActive,
-        string PhysicalLayout, string PhysicalScales) ReadAcceptanceTopology(string instanceId)
+        string PhysicalLayout, string PhysicalScales, int ActiveSources, int PhysicalSources, int PhysicalScalesRead)
+        ReadAcceptanceTopology(string instanceId)
     {
         var (active, modes) = ReadActive();
         var physical = active.Where(IsKnownPhysicalPath).ToArray();
@@ -142,6 +146,7 @@ internal static partial class DisplayTopologyService
         if (LayoutSignature(active, modes) != LayoutSignature(final.Paths, final.Modes))
             throw new InvalidOperationException("The Windows topology changed during capture. Repeat after Windows has settled.");
         return (active.Length, known.Count, managedActive, managedConnected, physical.Length,
-            physicalSnapshot.Layout, scales);
+            physicalSnapshot.Layout, scales, active.DistinctBy(path => (path.Source.Adapter, path.Source.Id)).Count(),
+            physical.DistinctBy(path => (path.Source.Adapter, path.Source.Id)).Count(), physicalSnapshot.Scales.Count);
     }
 }

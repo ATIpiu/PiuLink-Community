@@ -135,9 +135,12 @@ internal static partial class DisplayTopologyService
     {
         if (CanSkipRestore(snapshot, forceRedrive, CaptureDesktop)) return true;
         var (available, _) = ReadTopology(AllPaths); // QDC_ALL_PATHS includes connected but disabled monitors.
-        var names = available.Where(path => path.Target.Available != 0)
-            .Select(path => GetTargetName(path).DevicePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var paths = snapshot.Paths.Where((path, index) => names.Contains(snapshot.TargetNames[index])).ToArray();
+        var availableByName = available.Where(path => path.Target.Available != 0)
+            .ToLookup(path => GetTargetName(path).DevicePath, StringComparer.OrdinalIgnoreCase);
+        var routes = snapshot.Paths.Select((path, index) =>
+                (Saved: path, Candidates: availableByName[snapshot.TargetNames[index]].ToArray()))
+            .Where(route => route.Candidates.Length != 0).ToArray();
+        var paths = routes.Select(route => route.Saved).ToArray();
         if (requirePhysicalPath && !paths.Any(path => !IsVirtual(path))) return false;
         if (paths.Length == 0) {
             // Another display driver can remove every saved output before recovery.
@@ -164,28 +167,12 @@ internal static partial class DisplayTopologyService
         }
         var modeList = snapshot.Modes.ToList();
         var claimedSourceModes = new Dictionary<uint, (Luid Adapter, uint Id)>();
+        var reboundPaths = MatchRestoreSources(routes);
+        if (reboundPaths is null) return false;
         var originalPaths = (DisplayPath[])paths.Clone();
         for (var index = 0; index < paths.Length; index++) {
-            var originalIndex = Array.FindIndex(snapshot.Paths, path => path.Equals(paths[index]));
-            var name = snapshot.TargetNames[originalIndex];
             var saved = originalPaths[index];
-            var candidates = available.Where(path => path.Target.Available != 0 &&
-                string.Equals(GetTargetName(path).DevicePath, name, StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (candidates.Length == 0) return false;
-            bool SameSource(DisplayPath left, DisplayPath right) =>
-                left.Source.Id == right.Source.Id && left.Source.Adapter.Equals(right.Source.Adapter);
-            var rebound = candidates.FirstOrDefault(path => SameSource(path, saved));
-            if (rebound.Equals(default(DisplayPath))) {
-                // Do not turn two different saved desktops into clones when PnP renumbers sources.
-                rebound = candidates.OrderByDescending(path => (path.Flags & PathActive) != 0)
-                    .FirstOrDefault(path => !paths.Take(index).Any(used => SameSource(used, path)) &&
-                        !originalPaths.Skip(index + 1).Any(other => SameSource(other, path)));
-                if (rebound.Equals(default(DisplayPath))) {
-                    rebound = candidates.OrderByDescending(path => (path.Flags & PathActive) != 0)
-                        .FirstOrDefault(path => !paths.Take(index).Any(used => SameSource(used, path)));
-                }
-                if (rebound.Equals(default(DisplayPath))) rebound = candidates[0];
-            }
+            var rebound = reboundPaths[index];
             paths[index].Source.Adapter = rebound.Source.Adapter;
             paths[index].Source.Id = rebound.Source.Id;
             paths[index].Target.Adapter = rebound.Target.Adapter;
@@ -241,7 +228,7 @@ internal static partial class DisplayTopologyService
             if (snapshot.Scales.TryGetValue(GetTargetName(path).DevicePath, out var scale) &&
                 !SetDisplayScale(GetSourceName(path), scale)) return false;
         }
-        if (snapshot.TargetNames.All(names.Contains)) {
+        if (snapshot.TargetNames.All(availableByName.Contains)) {
             if (!LayoutMatches(actual.Paths, actual.Modes, snapshot)) return false;
             if (snapshot.PersistIdleLayout) {
                 // Save only the complete, verified idle layout. Session-only modes and
@@ -256,6 +243,50 @@ internal static partial class DisplayTopologyService
         // A missing monitor must not prevent restoring the still-connected output.
         return actual.Paths.Length > 0 && actual.Paths.All(path => snapshot.TargetNames.Contains(
             GetTargetName(path).DevicePath, StringComparer.OrdinalIgnoreCase));
+    }
+
+    internal static DisplayPath[]? MatchRestoreSources(
+        IReadOnlyList<(DisplayPath Saved, DisplayPath[] Candidates)> routes)
+    {
+        static (Luid Adapter, uint Id) SourceIdentity(DisplayPath path) => (path.Source.Adapter, path.Source.Id);
+
+        // Saved clones share a source. Extended displays must keep distinct sources even when
+        // Windows has reassigned their original source IDs to different monitor paths.
+        var groups = Enumerable.Range(0, routes.Count).GroupBy(index => SourceIdentity(routes[index].Saved))
+            .Select(group => (Routes: group.ToArray(), Sources: routes[group.First()].Candidates
+                .OrderByDescending(path => SourceIdentity(path).Equals(group.Key))
+                .ThenByDescending(path => (path.Flags & PathActive) != 0)
+                .Select(SourceIdentity).Distinct().Where(source =>
+                    group.All(index => routes[index].Candidates.Any(path => SourceIdentity(path).Equals(source))))
+                .ToArray()))
+            .OrderBy(group => group.Sources.Length).ToArray();
+
+        var owners = new Dictionary<(Luid Adapter, uint Id), int>();
+        bool Assign(int group, HashSet<(Luid Adapter, uint Id)> visited)
+        {
+            foreach (var source in groups[group].Sources)
+            {
+                if (owners.ContainsKey(source) || !visited.Add(source)) continue;
+                owners[source] = group;
+                return true;
+            }
+            foreach (var source in groups[group].Sources)
+            {
+                if (!visited.Add(source) || !Assign(owners[source], visited)) continue;
+                owners[source] = group;
+                return true;
+            }
+            return false;
+        }
+
+        for (var group = 0; group < groups.Length; group++)
+            if (!Assign(group, [])) return null;
+
+        var rebound = new DisplayPath[routes.Count];
+        foreach (var (source, group) in owners)
+            foreach (var index in groups[group].Routes)
+                rebound[index] = routes[index].Candidates.First(path => SourceIdentity(path).Equals(source));
+        return rebound;
     }
 
     internal static bool CanSkipRestore(Snapshot saved, bool forceRedrive, Func<Snapshot> readCurrent)
