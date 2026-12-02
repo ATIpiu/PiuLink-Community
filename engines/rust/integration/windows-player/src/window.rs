@@ -31,7 +31,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::*,
+    Graphics::{Dwm::DwmDefWindowProc, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::{
@@ -40,9 +40,9 @@ use windows_sys::Win32::{
         },
         Input::KeyboardAndMouse::{
             GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-            TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_F11, VK_F4, VK_LCONTROL,
-            VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
-            VK_SHIFT,
+            TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_F11, VK_F4,
+            VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+            VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
@@ -730,6 +730,7 @@ pub fn run() -> io::Result<()> {
         Chrome::apply(window);
         SetTimer(window, SPINNER, 140, None);
         ShowWindow(window, SW_SHOWNORMAL);
+        UpdateWindow(window);
         let hdr_ready = if config.hdr {
             let frame = letterbox(
                 state.viewport(window),
@@ -838,7 +839,9 @@ unsafe extern "system" fn wndproc(
         return DefWindowProcW(window, message, wparam, lparam);
     };
     match message {
-        WM_NCCALCSIZE => return 0,
+        WM_NCCALCSIZE | WM_NCPAINT => return 0,
+        // Keep activation and the native window manager while the client paints the entire frame.
+        WM_NCACTIVATE => return DefWindowProcW(window, message, wparam, -1),
         WM_NCHITTEST => {
             let (x, y) = coordinates(lparam);
             let mut position = POINT { x, y };
@@ -854,6 +857,31 @@ unsafe extern "system" fn wndproc(
                     state.playing.get(),
                 ) as LRESULT;
             }
+        }
+        WM_NCMOUSEMOVE | WM_NCMOUSELEAVE => {
+            if message == WM_NCMOUSEMOVE && wparam == HTMAXBUTTON as usize {
+                if state.hovered.replace(Button::Maximize) != Button::Maximize {
+                    InvalidateRect(window, null(), 0);
+                }
+                track_mouse_leave(window, TME_NONCLIENT);
+            } else if state.hovered.get() == Button::Maximize {
+                state.hovered.set(Button::None);
+                InvalidateRect(window, null(), 0);
+            }
+            let mut result = 0;
+            if DwmDefWindowProc(window, message, wparam, lparam, &mut result) != 0 {
+                return result;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        WM_NCLBUTTONDOWN if wparam == HTMAXBUTTON as usize => {
+            state.press_local(window, Button::Maximize);
+        }
+        WM_NCLBUTTONUP if state.pressed.get() == Button::Maximize => {
+            let (x, y) = coordinates(lparam);
+            let mut position = POINT { x, y };
+            ScreenToClient(window, &mut position);
+            state.release_local(window, (position.x, position.y));
         }
         WM_GETMINMAXINFO => {
             if let Some(info) = (lparam as *mut MINMAXINFO).as_mut() {
@@ -893,7 +921,8 @@ unsafe extern "system" fn wndproc(
             }
             state.update_pointer_lock(window);
         }
-        WM_PAINT => state.paint(window),
+        WM_PAINT => state.paint(window, null_mut()),
+        WM_PRINTCLIENT if wparam != 0 => state.paint(window, wparam as HDC),
         WM_ERASEBKGND => return 1,
         NEW_FRAME => {
             if state.failure.get().is_some() {
@@ -1009,12 +1038,16 @@ unsafe extern "system" fn wndproc(
             state.release();
             state.shortcut_keys.borrow_mut().clear();
         }
-        WM_CAPTURECHANGED => state.pressed.set(Button::None),
+        WM_CAPTURECHANGED => {
+            if state.pressed.replace(Button::None) != Button::None {
+                InvalidateRect(window, null(), 0);
+            }
+        }
         MOUSE_LEAVE => {
             state.mouse.set(None);
-            if (state.hovered.replace(Button::None) != Button::None)
-                | state.show_toolbar.replace(false)
-            {
+            let hover_changed = state.hovered.get() != Button::Maximize
+                && state.hovered.replace(Button::None) != Button::None;
+            if hover_changed | state.show_toolbar.replace(false) {
                 InvalidateRect(window, null(), 0);
             }
         }
@@ -1112,13 +1145,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_MOUSEMOVE => {
             let point = coordinates(lparam);
-            let mut tracking = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: window,
-                dwHoverTime: 0,
-            };
-            TrackMouseEvent(&mut tracking);
+            track_mouse_leave(window, 0);
             let toolbar = state.playing.get()
                 && state.windowed.get().is_some()
                 && state.chrome.borrow().as_ref().is_some_and(|chrome| {
@@ -1138,21 +1165,13 @@ unsafe extern "system" fn wndproc(
         WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONUP
         | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP => {
             let point = coordinates(lparam);
-            if message == WM_LBUTTONUP {
-                let pressed = state.pressed.replace(Button::None);
-                if pressed != Button::None {
-                    ReleaseCapture();
-                    if state.local_button(window, point) == pressed {
-                        state.click_local(window, pressed);
-                    }
-                    return 0;
-                }
+            if message == WM_LBUTTONUP && state.release_local(window, point) {
+                return 0;
             }
             if message == WM_LBUTTONDOWN {
                 let local = state.local_button(window, point);
                 if local != Button::None {
-                    state.pressed.set(local);
-                    SetCapture(window);
+                    state.press_local(window, local);
                     return 0;
                 }
             }
@@ -1203,6 +1222,16 @@ unsafe extern "system" fn wndproc(
         _ => return DefWindowProcW(window, message, wparam, lparam),
     }
     0
+}
+
+unsafe fn track_mouse_leave(window: HWND, flags: u32) {
+    let mut tracking = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE | flags,
+        hwndTrack: window,
+        dwHoverTime: 0,
+    };
+    TrackMouseEvent(&mut tracking);
 }
 
 pub fn retryable(kind: io::ErrorKind) -> bool {
@@ -1259,6 +1288,27 @@ impl State {
                     self.show_toolbar.get(),
                 )
             })
+    }
+
+    unsafe fn press_local(&self, window: HWND, button: Button) {
+        self.pressed.set(button);
+        SetCapture(window);
+        InvalidateRect(window, null(), 0);
+    }
+
+    unsafe fn release_local(&self, window: HWND, point: (i32, i32)) -> bool {
+        let pressed = self.pressed.replace(Button::None);
+        if pressed == Button::None {
+            return false;
+        }
+        if GetCapture() == window {
+            ReleaseCapture();
+        }
+        InvalidateRect(window, null(), 0);
+        if self.local_button(window, point) == pressed {
+            self.click_local(window, pressed);
+        }
+        true
     }
 
     unsafe fn click_local(&self, window: HWND, button: Button) {
@@ -1681,19 +1731,18 @@ impl State {
         succeeded
     }
 
-    unsafe fn paint(&self, window: HWND) {
+    unsafe fn paint(&self, window: HWND, print_dc: HDC) {
         let rect = client_area(window);
         let chrome = self.chrome.borrow();
         let fullscreen = self.windowed.get().is_some();
         let viewport = chrome
             .as_ref()
             .map_or(rect, |skin| skin.viewport(rect, fullscreen));
-        let mut frame = self
-            .picture
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
-            .filter(|_| self.failure.get().is_none());
+        let mut frame = if self.playing.get() && self.failure.get().is_none() {
+            self.picture.lock().ok().and_then(|slot| slot.clone())
+        } else {
+            None
+        };
         let fps = self.controls.fps_milli.load(Ordering::Relaxed);
         let toolbar = chrome
             .as_ref()
@@ -1720,20 +1769,17 @@ impl State {
             .as_ref()
             .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32));
         let now = Instant::now();
+        let presenting = print_dc.is_null() && self.controls.painting.load(Ordering::Relaxed);
         let on_gpu = match (frame.as_ref(), target) {
-            (Some(frame), Some(target)) if self.controls.painting.load(Ordering::Relaxed) => self
-                .draw_surface(
-                    window,
-                    frame,
-                    target,
-                    [toolbar, stats, microphone.map(|(_, rect)| rect)],
-                ),
+            (Some(frame), Some(target)) if presenting => self.draw_surface(
+                window,
+                frame,
+                target,
+                [toolbar, stats, microphone.map(|(_, rect)| rect)],
+            ),
             _ => false,
         };
-        if !on_gpu
-            && frame.as_ref().is_some_and(|frame| frame.format.hdr())
-            && self.controls.painting.load(Ordering::Relaxed)
-        {
+        if presenting && !on_gpu && frame.as_ref().is_some_and(|frame| frame.format.hdr()) {
             self.failure.set(Some(
                 "无法继续 HDR 播放。请检查当前显示器的 Windows HDR 设置。",
             ));
@@ -1741,7 +1787,11 @@ impl State {
             frame = None;
         }
         let mut update = PAINTSTRUCT::default();
-        let dc = BeginPaint(window, &mut update);
+        let dc = if print_dc.is_null() {
+            BeginPaint(window, &mut update)
+        } else {
+            print_dc
+        };
         if dc.is_null() {
             return;
         }
@@ -1750,18 +1800,20 @@ impl State {
                 dc,
                 rect,
                 self.hovered.get(),
+                self.pressed.get(),
                 IsZoomed(window) != 0,
                 self.playing.get(),
             );
         }
         if let (Some(frame), Some(target)) = (frame, target) {
-            if on_gpu
+            if !print_dc.is_null()
+                || on_gpu
                 || target.left != viewport.left
                 || target.top != viewport.top
                 || target.right != viewport.right
                 || target.bottom != viewport.bottom
             {
-                FillRect(dc, &viewport, GetStockObject(BLACK_BRUSH) as HBRUSH);
+                Chrome::paint_video_matte(dc, viewport);
             }
             let painted = on_gpu
                 || (!frame.format.hdr()
@@ -1769,7 +1821,7 @@ impl State {
                         .bitmap
                         .get_or_init(|| Bitmap::from_frame(&frame, self.full_color_range))
                         .draw(dc, target));
-            if painted && frame.serial != self.presented.replace(frame.serial) {
+            if presenting && painted && frame.serial != self.presented.replace(frame.serial) {
                 if let Ok(mut render) = self.controls.render_measurement.lock() {
                     render.0 = render.0.saturating_add(1);
                     render.1 += now.elapsed();
@@ -1796,7 +1848,9 @@ impl State {
                 self.hovered.get(),
             );
         }
-        EndPaint(window, &update);
+        if print_dc.is_null() {
+            EndPaint(window, &update);
+        }
     }
 }
 
@@ -1808,14 +1862,61 @@ unsafe fn client_area(window: HWND) -> RECT {
 
 unsafe fn initial_size(render_width: u32, render_height: u32) -> (i32, i32) {
     let dpi = GetDpiForSystem().max(96) as i32;
-    let mut width = (render_width.min(1440) as i32).max(620 * dpi / 96);
-    let mut height = (render_height.min(960) as i32).max(430 * dpi / 96);
     let mut work = RECT::default();
-    if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) != 0 {
-        width = width.min(work.right - work.left);
-        height = height.min(work.bottom - work.top);
+    let bounds = (SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0)
+        != 0)
+        .then_some((work.right - work.left, work.bottom - work.top));
+    initial_size_for_work_area(render_width, render_height, dpi, bounds)
+}
+
+fn initial_size_for_work_area(
+    render_width: u32,
+    render_height: u32,
+    dpi: i32,
+    bounds: Option<(i32, i32)>,
+) -> (i32, i32) {
+    let title = chrome::title_height(dpi);
+    let min_width = chrome::scale(dpi, 620);
+    let min_height = chrome::scale(dpi, 430);
+    let mut width = (render_width.min(1440) as i32).max(min_width);
+    let mut height = (render_height.min(960) as i32 + title).max(min_height);
+    if let Some((work_width, work_height)) = bounds {
+        width = width.min(work_width.max(1));
+        height = height.min(work_height.max(1));
     }
-    (width, height)
+    let viewport = chrome::rect(0, 0, width, (height - title).max(1));
+    let video = letterbox(
+        viewport,
+        render_width.clamp(1, 8192) as i32,
+        render_height.clamp(1, 8192) as i32,
+    );
+    (
+        (video.right - video.left).max(min_width).min(width),
+        (video.bottom - video.top + title)
+            .max(min_height)
+            .min(height),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn initial_window_fits_the_stream_without_unnecessary_letterbox_bands() {
+    assert_eq!(
+        initial_size_for_work_area(1920, 1080, 96, Some((1920, 1040))),
+        (1440, 854)
+    );
+    assert_eq!(
+        initial_size_for_work_area(3840, 2160, 96, Some((1280, 680))),
+        (1130, 680)
+    );
+    assert_eq!(
+        initial_size_for_work_area(3440, 1440, 144, Some((980, 650))),
+        (980, 645)
+    );
+    assert_eq!(
+        initial_size_for_work_area(8, 8, 96, Some((800, 650))),
+        (620, 430)
+    );
 }
 
 fn letterbox(area: RECT, width: i32, height: i32) -> RECT {
