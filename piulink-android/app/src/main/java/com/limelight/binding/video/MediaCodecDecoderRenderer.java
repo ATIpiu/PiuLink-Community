@@ -72,6 +72,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private int maxDecodeWidth, maxDecodeHeight;
     private volatile MediaCodecInfo.VideoCapabilities liveVideoCaps, frameRateCaps;
     private volatile android.util.Size decodedSize;
+    private volatile int outputTransfer = -1;
     private volatile long firstSizePts = Long.MAX_VALUE;
     private android.util.Size nextOutputSize;
 
@@ -95,7 +96,19 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             h = outputFormat.getInteger("crop-bottom") - outputFormat.getInteger("crop-top") + 1;
         }
         nextOutputSize = new android.util.Size(w, h);
-        LimeLog.info("PiuLink decoder output " + nextOutputSize);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            int standard = outputFormatInteger(MediaFormat.KEY_COLOR_STANDARD);
+            int range = outputFormatInteger(MediaFormat.KEY_COLOR_RANGE);
+            outputTransfer = outputFormatInteger(MediaFormat.KEY_COLOR_TRANSFER);
+            LimeLog.info("PiuLink decoder output " + nextOutputSize + ", color-standard=" + standard +
+                    ", color-range=" + range + ", color-transfer=" + outputTransfer);
+        } else {
+            LimeLog.info("PiuLink decoder output " + nextOutputSize);
+        }
+    }
+
+    private int outputFormatInteger(String name) {
+        return outputFormat.containsKey(name) ? outputFormat.getInteger(name) : -1;
     }
     private int videoFormat;
     private SurfaceHolder renderTarget;
@@ -781,6 +794,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.initialHeight = height;
         this.videoFormat = format;
         this.refreshRate = redrawRate;
+        this.outputTransfer = -1;
+
+        LimeLog.info("PiuLink negotiated video format=0x" + Integer.toHexString(format) +
+                ", requested decode size=" + width + "x" + height + "@" + redrawRate);
 
         return initializeDecoder(false);
     }
@@ -1389,6 +1406,19 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 sb.append(context.getString(R.string.perf_compact_network,
                         receivedVideoMbps, lossPercent, (int)(rttInfo >> 32), (int)rttInfo)).append('\n');
                 sb.append(context.getString(R.string.perf_overlay_decoder, decoder));
+                if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0) {
+                    sb.append(" (10-bit)");
+                }
+                int transfer = outputTransfer;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    if (transfer == MediaFormat.COLOR_TRANSFER_ST2084) {
+                        sb.append(" | HDR PQ");
+                    } else if (transfer == MediaFormat.COLOR_TRANSFER_HLG) {
+                        sb.append(" | HDR HLG");
+                    } else if (transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
+                        sb.append(" | SDR");
+                    }
+                }
                 if (lastTwo.framesWithHostProcessingLatency > 0) {
                     sb.append(" | ").append(context.getString(R.string.perf_compact_host_latency,
                             (float)lastTwo.totalHostProcessingLatency / 10 /
