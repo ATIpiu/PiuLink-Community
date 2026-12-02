@@ -62,6 +62,7 @@ def main():
     run("git", "fetch", "--depth=1", manifest["upstreamRepository"], manifest["upstreamCommit"], cwd=source)
     run("git", "checkout", "--detach", "FETCH_HEAD", cwd=source)
     run("git", "submodule", "update", "--init", "--recursive", "--depth=1", cwd=source)
+    run("git", "apply", Path(__file__).with_name("receiver-geometry.patch").resolve(), cwd=source)
     run(sys.executable, ROOT / "packages/client-security/prepare.py", "macos", source)
     run(sys.executable, CORE / "client.py", "macos", source / "moonlight-common-c/moonlight-common-c/src")
     run(sys.executable, ROOT / "packages/client-core/qt-access/prepare.py", source)
@@ -78,13 +79,14 @@ def main():
     app = build / "app/PiuLinkStream.app"
     # Check both slices of the actual process before shipping its dependencies.
     binary = app / "Contents/MacOS/PiuLinkStream"
-    run("xcrun", "lipo", binary, "-verify_arch", "x86_64", "arm64")
     for arch in ("x86_64", "arm64"):
+        run("xcrun", "lipo", binary, "-verify_arch", arch)
         symbols = subprocess.check_output(["xcrun", "nm", "-arch", arch, "-gU", binary], text=True)
         if not all(name in symbols.split() for name in ("_pl_video_recover", "_pl_rtsp_parse", "_pl_block_readiness", "_pl_audio_recover", "_pl_frame_stage", "_pl_nal_fragment_policy")):
             raise RuntimeError(f"Rust media symbols missing from {arch} client")
     run("macdeployqt", app, "-qmldir=" + str(source / "app"), "-appstore-compliant")
-    run("xcrun", "lipo", binary, "-verify_arch", "x86_64", "arm64")
+    for arch in ("x86_64", "arm64"):
+        run("xcrun", "lipo", binary, "-verify_arch", arch)
     run("ditto", app, out / "PiuLinkStream.app")
 
 
