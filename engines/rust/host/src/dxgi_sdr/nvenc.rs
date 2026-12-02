@@ -133,8 +133,9 @@ fn configure(
         v.chromaSampleLocationBot = 0;
         v.bitstreamRestrictionFlag = 1;
     };
-    let gop = settings.numerator.div_ceil(settings.denominator);
-    config.gopLength = gop;
+    // The native stream sends IDRs at startup, on recovery, and during bitrate resets.
+    // An unsolicited IDR can briefly lose detail even when the desktop is static.
+    config.gopLength = NVENC_INFINITE_GOPLENGTH;
     config.frameIntervalP = 1;
     config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::CBR;
     config.rcParams.averageBitRate = settings.kbps * 1000;
@@ -142,7 +143,7 @@ fn configure(
     // A single-frame budget starves IDRs at high refresh rates and makes fine text flash.
     // Allow up to three frame budgets, capping the extra headroom at 25 ms of bitrate.
     let bitrate = u64::from(config.rcParams.averageBitRate);
-    let frames_per_second = u64::from(gop);
+    let frames_per_second = u64::from(settings.numerator.div_ceil(settings.denominator));
     let frame_budget = bitrate / frames_per_second;
     let refresh_budget = (bitrate * 3 / frames_per_second).min(bitrate / 40);
     config.rcParams.vbvBufferSize = frame_budget.max(refresh_budget) as u32;
@@ -162,7 +163,7 @@ fn configure(
                 if yuv444 {
                     h.chromaFormatIDC = 3;
                 }
-                h.idrPeriod = gop;
+                h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
                 h.set_repeatSPSPPS(1);
                 h.set_outputAUD(1);
                 h.set_enableFillerDataInsertion(0);
@@ -184,7 +185,7 @@ fn configure(
                 if yuv444 {
                     h.set_chromaFormatIDC(3);
                 }
-                h.idrPeriod = gop;
+                h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
                 h.set_repeatSPSPPS(1);
                 h.set_outputAUD(1);
                 h.set_enableFillerDataInsertion(0);
@@ -199,7 +200,7 @@ fn configure(
                 if yuv444 {
                     a.set_chromaFormatIDC(3);
                 }
-                a.idrPeriod = gop;
+                a.idrPeriod = NVENC_INFINITE_GOPLENGTH;
                 a.set_repeatSeqHdr(1);
                 a.set_enableBitstreamPadding(0);
                 a.maxNumRefFramesInDPB = refs;
@@ -544,6 +545,42 @@ fn split_mode(
 #[cfg(test)]
 mod tuning_tests {
     use super::*;
+
+    #[test]
+    fn streaming_codecs_leave_idrs_to_startup_and_recovery() {
+        for codec in 0..=2 {
+            let settings = Settings {
+                codec,
+                width: 1920,
+                height: 1080,
+                numerator: 120,
+                denominator: 1,
+                kbps: 10_500,
+                refs: 5,
+                color: CodecColor {
+                    primaries: 1,
+                    transfer: 1,
+                    matrix: 1,
+                    range: 1,
+                    swscale: 0,
+                },
+                options: Tuning::default(),
+            };
+            let mut config: NV_ENC_CONFIG = unsafe { std::mem::zeroed() };
+            configure(&mut config, &settings, settings.refs, false, false);
+            assert_eq!(config.gopLength, NVENC_INFINITE_GOPLENGTH);
+            assert_eq!(config.frameIntervalP, 1);
+            let idr_period = unsafe {
+                match codec {
+                    0 => config.encodeCodecConfig.h264Config.idrPeriod,
+                    1 => config.encodeCodecConfig.hevcConfig.idrPeriod,
+                    2 => config.encodeCodecConfig.av1Config.idrPeriod,
+                    _ => unreachable!(),
+                }
+            };
+            assert_eq!(idr_period, NVENC_INFINITE_GOPLENGTH);
+        }
+    }
 
     #[test]
     fn legacy_nvenc_tuning_maps_to_sdk_values_and_respects_encoder_count() {
