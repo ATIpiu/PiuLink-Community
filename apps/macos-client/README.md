@@ -77,6 +77,8 @@ python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --codec hevc --verify-audio
 ```
 
+加入 `--verify-protected-access` 可验证受保护设备授权。测试在临时配置里批准一次，使用许可启动实际串流，并在断开后确认同一启动租约无法重用。
+
 也可独立运行 Rust Host 的无界面测试。
 
 ```sh

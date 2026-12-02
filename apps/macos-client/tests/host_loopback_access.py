@@ -1,0 +1,242 @@
+"""Protected display preparation for an isolated packaged Host and Qt Client."""
+
+import base64
+import configparser
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import tempfile
+from urllib.parse import urlencode
+import uuid
+import xml.etree.ElementTree as ET
+
+
+LOOPBACK = "127.0.0.1"
+TOKEN = re.compile(r"[A-F0-9]{64}")
+APPROVAL_EVENT = r"^Device access approval (\{.+\})$"
+MAX_ACCESS_FRAME = 4096
+MAX_RESPONSE = 32768
+
+
+def _openssl(*arguments, data=None):
+    return subprocess.run(["/usr/bin/openssl", *arguments], input=data, capture_output=True,
+                          timeout=5, check=True).stdout
+
+
+def _fingerprint(value):
+    return hashlib.sha256(value).hexdigest().upper()
+
+
+def _write_private(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as output:
+        output.write(data)
+
+
+def _qt_pem(value):
+    value = value.strip('"')
+    if value.startswith("@ByteArray(") and value.endswith(")"):
+        value = value[11:-1]
+    return value.replace("\\r", "\r").replace("\\n", "\n")
+
+
+def _read_frame(stream):
+    header = stream.read(4)
+    if len(header) != 4:
+        raise RuntimeError("Incomplete device access frame header.")
+    size, = struct.unpack(">I", header)
+    if not 1 <= size <= MAX_ACCESS_FRAME:
+        raise RuntimeError("Invalid device access frame size.")
+    body = stream.read(size)
+    if len(body) != size:
+        raise RuntimeError("Incomplete device access frame body.")
+    return json.loads(body)
+
+
+class ProtectedAccess:
+    def __init__(self, server, home, port, display_id):
+        home = Path(home).resolve(strict=True)
+        scratch = Path(tempfile.gettempdir()).resolve(strict=True)
+        metadata = home.stat()
+        if (scratch not in home.parents or not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or metadata.st_mode & 0o077 or not (home / "portable.dat").is_file()
+                or not 1024 <= port <= 65500 or port == 47989):
+            raise ValueError("Device access requires a private portable profile and isolated loopback port.")
+        self.server = server
+        self.https_port = port - 5
+        self.companion_port = port + 22
+        self.display_id = display_id
+
+        settings = configparser.RawConfigParser()
+        with (home / "moonlight-stream.com/Moonlight.ini").open(encoding="utf-8") as ini:
+            settings.read_file(ini)
+        host_pem = (home / "host/host.pem").read_bytes()
+        self.host_der = ssl.PEM_cert_to_DER_cert(host_pem.decode("ascii"))
+        pins = [_qt_pem(value) for section in ("hosts", "hostsbackup")
+                if settings.has_section(section) for name, value in settings.items(section)
+                if name.endswith(r"\srvcert")]
+        if self.host_der not in [ssl.PEM_cert_to_DER_cert(pin) for pin in pins if pin]:
+            raise RuntimeError("The isolated Qt identity did not pin the fixture Host.")
+        public_pem = _openssl("x509", "-noout", "-pubkey", data=host_pem)
+        self.host_pin = _fingerprint(_openssl("pkey", "-pubin", "-outform", "der", data=public_pem))
+
+        certificate = _qt_pem(settings["General"]["certificate"])
+        key = _qt_pem(settings["General"]["key"])
+        self.owner = _fingerprint(ssl.PEM_cert_to_DER_cert(certificate))
+        identity = home / "protected-loopback-client.pem"
+        _write_private(identity, (certificate + "\n" + key).encode("ascii"))
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.tls.check_hostname = False
+        self.tls.verify_mode = ssl.CERT_NONE
+        try:
+            self.tls.load_cert_chain(identity)
+        finally:
+            identity.unlink()
+
+        self.signing_key = home / "protected-loopback-signing.pem"
+        _write_private(self.signing_key, _openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout"))
+        self.public_key = _openssl("pkey", "-pubout", "-outform", "der", "-in", str(self.signing_key))
+
+    def verify_and_prepare(self):
+        """Check protected admission, then return a fresh prepared lease for Qt."""
+        devices = self._local("Device", "devices")["devices"]
+        if len(devices) != 1 or devices[0].get("enabled") is not True:
+            raise RuntimeError("Expected one temporary Qt PIN pairing.")
+        bootstrap_id = str(uuid.UUID(devices[0]["id"]))
+        if self._local("Device", "unpair", bootstrap_id)["devices"]:
+            raise RuntimeError("The fixture Host retained the temporary Qt pairing.")
+
+        settings = self._owner_command("device-access-set", '{"enabled":true}')
+        if not settings["enabled"] or settings["hostFingerprint"] != self.host_pin:
+            raise RuntimeError("The fixture Host did not enable pinned device access.")
+        self._authorize("deny")
+        try:
+            self._request(self.https_port, "GET", "/applist")
+        except (ssl.SSLError, ConnectionResetError, http.client.RemoteDisconnected):
+            pass
+        else:
+            raise RuntimeError("A declined device access request unexpectedly enrolled the Qt identity.")
+
+        permit = self._authorize("once")
+        self._require_permit()
+        request = self._prepare(permit)
+        if self._post("/v1/displays/lease", {"requestId": request, "action": "abort"}) != (
+                200, {"status": "accepted"}):
+            raise RuntimeError("The fixture Host did not release the prepared display.")
+        self._require_permit(permit)
+        return self.prepare()
+
+    def prepare(self):
+        """Approve the isolated Qt identity once and consume its permit for a display."""
+        return self._prepare(self._authorize("once"))
+
+    def verify_consumed(self, lease):
+        """Check that a prepared ID cannot launch again after its stream ends."""
+        if self._local("Session", "session").get("session") is not None:
+            raise RuntimeError("Disconnect the protected fixture stream before checking lease replay.")
+        query = urlencode({
+            "appid": 1, "mode": "1280x720x30", "rikey": os.urandom(16).hex(), "rikeyid": 1,
+            "surroundAudioInfo": 196610, "localAudioPlayMode": 0, "corever": 1,
+            "piulinkPrepared": str(uuid.UUID(lease)),
+        })
+        status, body = self._request(self.https_port, "GET", "/launch?" + query)
+        reply = ET.fromstring(body)
+        if status != 200 or reply.get("status_code") != "403" or reply.findtext("gamesession") != "0":
+            raise RuntimeError("The fixture Host did not reject reuse of a consumed launch lease.")
+        if self._local("Session", "session").get("session") is not None:
+            raise RuntimeError("A rejected lease replay unexpectedly created a session.")
+
+    def _owner_command(self, command, payload):
+        return self._local("Device access", command, payload)["settings"]
+
+    def _local(self, label, command, payload=""):
+        request = str(uuid.uuid4())
+        self.server.send(f"{command} {request} {payload}".rstrip())
+        response = json.loads(self.server.expect(rf"^{label} reply {request} (\{{.+\}})$", 8)[1])
+        if response.get("ok") is not True:
+            raise RuntimeError(f"The fixture Host rejected {command}.")
+        return response
+
+    def _check_peer(self, tls):
+        if tls.getpeercert(binary_form=True) != self.host_der:
+            raise RuntimeError("The fixture Host TLS certificate did not match the native Qt pin.")
+
+    def _authorize(self, choice):
+        with socket.create_connection((LOOPBACK, self.companion_port), timeout=8) as raw:
+            raw.sendall(b"\x01")
+            with self.tls.wrap_socket(raw, server_hostname="piulink-device-access") as tls:
+                self._check_peer(tls)
+                with tls.makefile("rb") as frames:
+                    nonce = _read_frame(frames).get("nonce")
+                    if not isinstance(nonce, str) or not TOKEN.fullmatch(nonce):
+                        raise RuntimeError("The fixture Host did not send a valid device access challenge.")
+                    transcript = f"piulink-device-access-v1\n{self.host_pin}\n{nonce}\n{self.owner}".encode("ascii")
+                    signature = _openssl("dgst", "-sha256", "-sign", str(self.signing_key), data=transcript)
+                    proof = json.dumps({
+                        "key": base64.b64encode(self.public_key).decode("ascii"),
+                        "signature": base64.b64encode(signature).decode("ascii"),
+                        "name": "Isolated Qt loopback fixture",
+                        "requestApproval": True,
+                        "directAddress": True,
+                    }).encode("ascii")
+                    tls.sendall(struct.pack(">I", len(proof)) + proof)
+                    event = json.loads(self.server.expect(APPROVAL_EVENT, 8)[1])
+                    if event.get("canTrust") is not True or event.get("fingerprint") != _fingerprint(self.public_key):
+                        raise RuntimeError("The owner prompt did not identify the fixture's signing key.")
+                    approval = str(uuid.UUID(event["id"]))
+                    self._owner_command("device-access-decide", f"{approval} {choice}")
+                    response = _read_frame(frames)
+        permit = response.get("launchPermit")
+        if choice == "deny":
+            if response != {"status": "Declined", "launchPermit": None, "method": None}:
+                raise RuntimeError("A declined device access request unexpectedly granted a permit.")
+        elif (response.get("status") != "Authorized" or response.get("method") != "once"
+              or not isinstance(permit, str) or not TOKEN.fullmatch(permit)):
+            raise RuntimeError("The owner approved the device once but no valid permit was issued.")
+        return permit
+
+    def _post(self, path, payload):
+        status, body = self._request(self.companion_port, "POST", path, payload)
+        return status, json.loads(body)
+
+    def _request(self, port, method, path, payload=None):
+        connection = http.client.HTTPSConnection(LOOPBACK, port, context=self.tls, timeout=5)
+        try:
+            connection.connect()
+            self._check_peer(connection.sock)
+            if payload is None:
+                connection.request(method, path)
+            else:
+                connection.request(method, path, json.dumps(payload), {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            body = response.read(MAX_RESPONSE + 1)
+            if len(body) > MAX_RESPONSE:
+                raise RuntimeError("The fixture Host sent an oversized authorization response.")
+            return response.status, body
+        finally:
+            connection.close()
+
+    def _select(self, permit):
+        request = str(uuid.uuid4())
+        payload = {"requestId": request, "deviceId": f"macos:{self.display_id}", "exclusive": False}
+        if permit is not None:
+            payload["accessPermit"] = permit
+        return request, self._post("/v1/displays/select", payload)
+
+    def _require_permit(self, permit=None):
+        if self._select(permit)[1] != (403, {"error": "device_authorization_required"}):
+            raise RuntimeError("The fixture Host did not require a fresh permit for display preparation.")
+
+    def _prepare(self, permit):
+        request, response = self._select(permit)
+        if response != (200, {"status": "ready", "requestId": request}):
+            raise RuntimeError("The fixture Host did not prepare the authorized display.")
+        return request

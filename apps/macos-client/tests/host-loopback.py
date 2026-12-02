@@ -135,12 +135,16 @@ def main():
                         help="disable, re-enable, and revoke the temporary paired client")
     parser.add_argument("--verify-session-management", action="store_true",
                         help="check active-session details and disconnect the temporary stream")
+    parser.add_argument("--verify-protected-access", action="store_true",
+                        help="use temporary protected approvals and reject a replayed streaming lease")
     args = parser.parse_args()
     helpers = args.bundle.resolve() / "Contents/Helpers"
     host = helpers / "PiuLinkHost.app/Contents/MacOS"
     client = helpers / "PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
     if args.headless and (args.display_id is not None or args.port == 47989):
         parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
+    if args.verify_protected_access and not args.headless:
+        parser.error("Protected-access verification requires --headless and a temporary profile.")
     port = args.port if args.port is not None else available_loopback_port() if args.headless else 47989
     if not 1024 <= port <= 65500:
         parser.error("The Host port must be between 1024 and 65500.")
@@ -170,10 +174,13 @@ def main():
         ):
             parser.error("The requested display is not active.")
 
-        def launch(*command, qt_command=False):
+        def launch(*command, qt_command=False, display_lease=None):
             environment = dict(env)
             if qt_command:
                 environment.update(TMPDIR=temporary, PIULINK_QT_HEADLESS="1")
+                environment.pop("PIULINK_DISPLAY_LEASE", None)
+                if display_lease is not None:
+                    environment["PIULINK_DISPLAY_LEASE"] = display_lease
             if qt_command and args.headless:
                 environment.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
                                    SDL_VIDEODRIVER="dummy")
@@ -214,13 +221,27 @@ def main():
                 print("PIN pairing passed. The Qt list command returned early; testing Desktop launch directly.",
                       flush=True)
 
+            protected_access = None
+            first_lease = None
+            if args.verify_protected_access:
+                from host_loopback_access import ProtectedAccess
+                display_id = displays[0]["id"]
+                protected_access = ProtectedAccess(server, home, port, display_id)
+                first_lease = protected_access.verify_and_prepare()
+                print("Protected Host rejected denied or reused approval and accepted a one-time permit", flush=True)
+
             codec, expected_slice = ("HEVC", "HEVC") if args.codec == "hevc" else ("H.264", "AVC")
             def start_desktop():
+                nonlocal first_lease
+                lease = first_lease
+                first_lease = None
+                if protected_access is not None and lease is None:
+                    lease = protected_access.prepare()
                 decoder = ["--video-decoder", "software", "--no-vsync", "--no-frame-pacing",
                            "--audio-config", "stereo"] if args.headless else []
                 process = launch(client, "stream", endpoint, "Desktop", "--720", "--fps", "30",
                                  "--video-codec", codec, "--display-mode", "windowed", "--no-quit-after",
-                                 *decoder, qt_command=True)
+                                 *decoder, qt_command=True, display_lease=lease)
                 server.expect(r"^Streaming to ", 40)
                 if args.headless:
                     process.expect(r"^PIULINK_TEST_HEADLESS_FRAME_DECODED$", 20)
@@ -230,9 +251,9 @@ def main():
                     server.expect(r"^PIULINK_TEST_HEADLESS_INPUT_RECEIVED$", 12)
                     if args.verify_audio:
                         process.expect(r"^PIULINK_TEST_HEADLESS_AUDIO_DECODED$", 12, include_seen=True)
-                return process
+                return process, lease
 
-            playback = start_desktop()
+            playback, lease = start_desktop()
             if args.headless:
                 print(f"Loopback Client decoded synthetic {codec} video from the packaged Rust Host", flush=True)
                 print("Host received the Client's authenticated synthetic mouse movement", flush=True)
@@ -254,7 +275,7 @@ def main():
                 playback.expect(r"Received first audio packet", 12)
                 print("Loopback Client received system audio packets", flush=True)
 
-            if args.verify_session_management:
+            if args.verify_session_management or protected_access is not None:
                 def session_reply(command, target=""):
                     request = str(uuid.uuid4())
                     server.send(f"{command} {request} {target}".rstrip())
@@ -264,18 +285,24 @@ def main():
                 active = overview.get("session")
                 if not overview.get("ok") or active is None or active["phase"] != "streaming":
                     raise RuntimeError(f"Host did not report the live stream: {overview}")
-                stale = session_reply("disconnect-session", str(uuid.uuid4()))
-                if stale.get("ok") or session_reply("session").get("session") != active:
-                    raise RuntimeError("A stale disconnect request affected the current stream")
+                if args.verify_session_management:
+                    stale = session_reply("disconnect-session", str(uuid.uuid4()))
+                    if stale.get("ok") or session_reply("session").get("session") != active:
+                        raise RuntimeError("A stale disconnect request affected the current stream")
                 stopped = session_reply("disconnect-session", active["id"])
                 if not stopped.get("ok") or stopped.get("session") is not None:
                     raise RuntimeError(f"Host did not disconnect the selected session: {stopped}")
                 playback.close()
-                playback = start_desktop()
-                restarted = session_reply("session").get("session")
-                if not restarted or restarted["id"] == active["id"]:
-                    raise RuntimeError("The next stream did not receive its own session ID")
-                print("Session overview, stale disconnect protection, and reconnect passed", flush=True)
+                if protected_access is not None:
+                    protected_access.verify_consumed(lease)
+                    print("Host rejected replay of the lease consumed by the protected stream", flush=True)
+                if args.verify_session_management or args.verify_device_management:
+                    playback, lease = start_desktop()
+                    restarted = session_reply("session").get("session")
+                    if not restarted or restarted["id"] == active["id"]:
+                        raise RuntimeError("The next stream did not receive its own session ID")
+                    if args.verify_session_management:
+                        print("Session overview, stale disconnect protection, and reconnect passed", flush=True)
 
             if args.verify_device_management:
                 def devices(command, target=""):
