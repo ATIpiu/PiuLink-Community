@@ -725,6 +725,8 @@ fn unsupported(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod playback_444;
+
     use std::net::{Ipv4Addr, TcpListener};
 
     #[test]
@@ -865,7 +867,37 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let key = [0x54; 16];
-        let worker = thread::spawn(move || {
+        let worker = encrypted_host(
+            listener,
+            key,
+            [47998, 47996, 47999],
+            profile,
+            [format, hdr, csc, 1280],
+        );
+        let url = format!("rtspenc://203.0.113.10:{}", address.port());
+        let setup = negotiate(
+            &fixture_request(address, &url, &key, profile),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(setup.video.peer, (Ipv4Addr::LOCALHOST, 47996).into());
+        assert_eq!(setup.audio.peer, (Ipv4Addr::LOCALHOST, 47998).into());
+        assert_eq!(setup.control_data, 395);
+        assert_eq!(setup.encryption, 7);
+        assert_eq!(setup.video.ping, Some(*b"abcdef0123456789"));
+        assert_eq!(setup.video_profile, profile);
+        worker.join().unwrap();
+    }
+
+    fn encrypted_host(
+        listener: TcpListener,
+        key: [u8; 16],
+        [audio, video, control]: [u16; 3],
+        profile: VideoProfile,
+        [format, hdr, csc, width]: [u32; 4],
+    ) -> thread::JoinHandle<()> {
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
             let sequence = [
                 "OPTIONS", "DESCRIBE", "SETUP", "SETUP", "SETUP", "ANNOUNCE", "PLAY",
             ];
@@ -896,15 +928,18 @@ mod tests {
                     ""
                 };
                 let fields = match index {
-                    2 => "Session: live;timeout=90\r\nTransport: unicast;server_port=47998-47999\r\nX-SS-Ping-Payload: abcdef0123456789\r\n",
-                    3 => "Session: live;timeout=90\r\nTransport: server_port=47996\r\nX-SS-Ping-Payload: abcdef0123456789\r\n",
-                    4 => "Session: live;timeout=90\r\nTransport: server_port=47999\r\nX-SS-Connect-Data: 395\r\n",
-                    _ => "",
+                    2 => format!("Session: live;timeout=90\r\nTransport: unicast;server_port={audio}\r\nX-SS-Ping-Payload: abcdef0123456789\r\n"),
+                    3 => format!("Session: live;timeout=90\r\nTransport: server_port={video}\r\nX-SS-Ping-Payload: abcdef0123456789\r\n"),
+                    4 => format!("Session: live;timeout=90\r\nTransport: server_port={control}\r\nX-SS-Connect-Data: 395\r\n"),
+                    _ => String::new(),
                 };
                 if method == "ANNOUNCE" {
                     assert!(request.contains("a=x-ss-general.encryptionEnabled:7"));
-                    assert!(request.contains("a=x-nv-video[0].clientViewportWd:1280"));
                     let (_, offer) = request.split_once("\r\n\r\n").unwrap();
+                    assert_eq!(
+                        sdp_value(offer, "x-nv-video[0].clientViewportWd"),
+                        Some(width)
+                    );
                     assert_eq!(sdp_value(offer, "x-nv-video[0].encoderCscMode"), Some(csc));
                     assert_eq!(
                         sdp_value(offer, "x-nv-video[0].dynamicRangeMode"),
@@ -925,19 +960,6 @@ mod tests {
                 stream.write_all(&record[..3]).unwrap();
                 stream.write_all(&record[3..]).unwrap();
             }
-        });
-        let url = format!("rtspenc://203.0.113.10:{}", address.port());
-        let setup = negotiate(
-            &fixture_request(address, &url, &key, profile),
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        assert_eq!(setup.video.peer, (Ipv4Addr::LOCALHOST, 47996).into());
-        assert_eq!(setup.audio.peer, (Ipv4Addr::LOCALHOST, 47998).into());
-        assert_eq!(setup.control_data, 395);
-        assert_eq!(setup.encryption, 7);
-        assert_eq!(setup.video.ping, Some(*b"abcdef0123456789"));
-        assert_eq!(setup.video_profile, profile);
-        worker.join().unwrap();
+        })
     }
 }
