@@ -10,6 +10,8 @@ impl Window {
         if dc.is_null() {
             return;
         }
+        let brushes = self.brushes.borrow();
+        let colors = brushes.colors;
         let frame = Layout::read(self.root, self.fonts.dpi);
         let Layout {
             dpi,
@@ -23,37 +25,40 @@ impl Window {
         let card = |x, y, w, h, fill, border| {
             style::rounded(dc, rect(x, y, w, h), 17 * dpi / 96, fill, border);
         };
-        FillRect(dc, &paint.rcPaint, self.brushes.canvas);
-        FillRect(dc, &rect(0, 0, rail, height), self.brushes.rail);
+        FillRect(dc, &paint.rcPaint, brushes.canvas);
+        FillRect(dc, &rect(0, 0, rail, height), brushes.rail);
 
         let brand = rect(25, 23, 32, 32);
-        style::rounded(dc, brand, 10 * dpi / 96, style::ACCENT, None);
+        style::rounded(dc, brand, 10 * dpi / 96, colors.accent, None);
         style::monitor(
             dc,
             Bounds::new(31, 30, 20, 13),
             dpi,
-            style::ACCENT,
-            style::RAIL,
+            colors.accent,
+            colors.rail,
         );
         style::label(
             dc,
             rect(69, 22, rail - 85, 33),
             "PiuLink",
             self.fonts.emphasis,
-            style::WHITE,
+            colors.rail_text,
             DT_LEFT,
         );
-        FillRect(
+        let y = 173 * dpi / 96;
+        style::stroke(
             dc,
-            &rect(22, 173, rail - 44, 1),
-            GetSysColorBrush(COLOR_3DSHADOW),
+            (22 * dpi / 96, y),
+            ((rail - 22) * dpi / 96, y),
+            1,
+            colors.border,
         );
         style::label(
             dc,
             rect(25, height - 124, rail - 47, 21),
             "本机 · PiuLink 整合端",
             self.fonts.small,
-            style::RAIL_MUTED,
+            colors.rail_muted,
             DT_LEFT,
         );
         if self.visible.is_empty() {
@@ -62,30 +67,30 @@ impl Window {
                 rect(25, 232, rail - 50, 23),
                 "暂无设备",
                 self.fonts.body,
-                style::RAIL_MUTED,
+                colors.rail_muted,
                 DT_LEFT,
             );
         }
 
         match self.page {
             Page::Home => {
-                card(main, 115, body, 200, style::HERO, None);
+                card(main, 115, body, 200, colors.hero, None);
                 let art_x = width - 158;
-                card(art_x - 11, 156, 100, 111, style::RAIL_LIGHT, None);
+                card(art_x - 11, 156, 100, 111, colors.rail_light, None);
                 style::monitor(
                     dc,
                     Bounds::new(art_x, 175, 77, 52),
                     dpi,
-                    style::RAIL,
-                    style::ACCENT,
+                    colors.rail,
+                    colors.accent,
                 );
                 card(
                     main,
                     329,
                     body,
                     height - 440,
-                    style::WHITE,
-                    Some(style::BORDER),
+                    colors.card,
+                    Some(colors.border),
                 );
                 if self.apps.is_empty() {
                     style::label(
@@ -97,7 +102,7 @@ impl Window {
                             "点击「读取应用」查看主机发布的应用"
                         },
                         self.fonts.body,
-                        style::MUTED,
+                        colors.muted,
                         DT_LEFT,
                     );
                 }
@@ -107,10 +112,10 @@ impl Window {
                 112,
                 body,
                 height - 226,
-                style::WHITE,
-                Some(style::BORDER),
+                colors.card,
+                Some(colors.border),
             ),
-            Page::Add => card(main, 112, body, 281, style::WHITE, Some(style::BORDER)),
+            Page::Add => card(main, 112, body, 281, colors.card, Some(colors.border)),
         }
         let y = height - 54;
         style::stroke(
@@ -118,12 +123,14 @@ impl Window {
             (main * dpi / 96, y * dpi / 96),
             ((width - 30) * dpi / 96, y * dpi / 96),
             1,
-            style::BORDER,
+            colors.border,
         );
         EndPaint(self.root, &paint);
     }
 
     pub(super) unsafe fn draw_item(&self, item: &DRAWITEMSTRUCT) -> bool {
+        let brushes = self.brushes.borrow();
+        let colors = brushes.colors;
         if item.CtlType == ODT_BUTTON {
             let mut rect = item.rcItem;
             let id = item.CtlID as u16;
@@ -131,56 +138,68 @@ impl Window {
                 || (id == SETTINGS && self.page == Page::Settings);
             let rail_button = matches!(id, HOME | SETTINGS | LOAD | DISCOVER | HOST);
             let primary = matches!(id, STREAM | SAVE | SAVE_SETTINGS | ADD);
+            let preset = preset_index(id);
+            let active_preset = preset.is_some_and(|(resolution, index)| {
+                if resolution {
+                    get_text(self.controls.resolution).trim() == RESOLUTION_PRESETS[index].1
+                } else {
+                    get_text(self.controls.fps).trim() == FPS_PRESETS[index]
+                }
+            });
             let background = if rail_button {
-                self.brushes.rail
+                brushes.rail
             } else if id == STREAM || id == FILE_TRANSFER {
-                self.brushes.hero
-            } else if matches!(id, SAVE | REMOVE | SAVE_SETTINGS | LOAD_APPS | SELECTED_APP) {
-                self.brushes.white
+                brushes.hero
+            } else if preset.is_some()
+                || matches!(id, SAVE | REMOVE | SAVE_SETTINGS | LOAD_APPS | SELECTED_APP)
+            {
+                brushes.card
             } else {
-                self.brushes.canvas
+                brushes.canvas
             };
             FillRect(item.hDC, &rect, background);
             let pressed = item.itemState & ODS_SELECTED != 0;
             let disabled = item.itemState & ODS_DISABLED != 0;
             let (fill, color, line) = if active_tab || id == HOST {
-                (style::RAIL_LIGHT, style::ACCENT, None)
+                (colors.rail_light, colors.accent, Some(colors.border))
             } else if rail_button {
                 (
-                    style::RAIL,
-                    style::RAIL_MUTED,
+                    colors.rail,
+                    colors.rail_muted,
                     if id == DISCOVER {
-                        Some(style::RAIL_LIGHT)
+                        Some(colors.rail_light)
                     } else {
                         None
                     },
                 )
             } else if id == FILE_TRANSFER {
-                (
-                    style::RAIL_LIGHT,
-                    style::WHITE,
-                    Some(style::rgb(73, 120, 107)),
-                )
+                (colors.rail_light, colors.rail_text, Some(colors.border))
             } else if primary {
-                (style::ACCENT, style::INK, None)
+                (colors.accent, colors.on_accent, None)
+            } else if active_preset {
+                (colors.selected, colors.on_selected, Some(colors.border))
             } else {
-                (style::WHITE, style::INK, Some(style::BORDER))
+                (colors.card, colors.ink, Some(colors.border))
             };
             let fill = if pressed {
                 if rail_button || id == FILE_TRANSFER {
-                    style::RAIL_LIGHT
+                    colors.rail_light
                 } else {
-                    style::PALE
+                    colors.selected
                 }
             } else {
                 fill
             };
             let color = if disabled {
                 if rail_button || id == FILE_TRANSFER {
-                    style::RAIL_MUTED
+                    colors.rail_muted
+                } else if primary {
+                    colors.on_accent
                 } else {
-                    style::MUTED
+                    colors.muted
                 }
+            } else if pressed && !rail_button && id != FILE_TRANSFER {
+                colors.on_selected
             } else {
                 color
             };
@@ -228,13 +247,13 @@ impl Window {
             let Some(device) = self.visible.get(item.itemID as usize) else {
                 return false;
             };
-            FillRect(item.hDC, &rect, self.brushes.rail);
+            FillRect(item.hDC, &rect, brushes.rail);
             let card = RECT {
                 bottom: rect.bottom - px(5),
                 ..rect
             };
             if selected {
-                style::rounded(item.hDC, card, px(10), style::RAIL_LIGHT, None);
+                style::rounded(item.hDC, card, px(10), colors.rail_light, None);
             }
             let icon = RECT {
                 left: rect.left + px(10),
@@ -247,9 +266,9 @@ impl Window {
                 icon,
                 px(8),
                 if selected {
-                    style::ACCENT
+                    colors.accent
                 } else {
-                    style::RAIL_LIGHT
+                    colors.rail_light
                 },
                 None,
             );
@@ -264,9 +283,9 @@ impl Window {
                 icon_rect,
                 px(3),
                 if selected {
-                    style::RAIL
+                    colors.rail
                 } else {
-                    style::RAIL_MUTED
+                    colors.rail_muted
                 },
                 None,
             );
@@ -276,9 +295,9 @@ impl Window {
                 (icon.right - px(12), icon.bottom - px(6)),
                 1,
                 if selected {
-                    style::RAIL
+                    colors.rail
                 } else {
-                    style::RAIL_MUTED
+                    colors.rail_muted
                 },
             );
             let line = |top, bottom| RECT {
@@ -292,7 +311,7 @@ impl Window {
                 line(5, 30),
                 &device.name,
                 self.fonts.emphasis,
-                style::WHITE,
+                colors.rail_text,
                 DT_LEFT,
             );
             style::label(
@@ -300,20 +319,31 @@ impl Window {
                 line(28, 47),
                 safe_address(&device.address),
                 self.fonts.small,
-                style::RAIL_MUTED,
+                colors.rail_muted,
                 DT_LEFT,
             );
         } else if let Some(app) = self.apps.get(item.itemID as usize) {
-            FillRect(item.hDC, &rect, self.brushes.white);
+            FillRect(item.hDC, &rect, brushes.card);
             if selected {
-                style::rounded(item.hDC, rect, px(8), style::PALE, None);
+                style::rounded(item.hDC, rect, px(8), colors.selected, None);
             }
             let label = RECT {
                 left: rect.left + px(12),
                 right: rect.right - px(8),
                 ..rect
             };
-            style::label(item.hDC, label, app, self.fonts.body, style::INK, DT_LEFT);
+            style::label(
+                item.hDC,
+                label,
+                app,
+                self.fonts.body,
+                if selected {
+                    colors.on_selected
+                } else {
+                    colors.ink
+                },
+                DT_LEFT,
+            );
         }
         if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
             let mut focus = rect;
@@ -330,13 +360,14 @@ pub(super) unsafe fn control_color(
     dc: HDC,
     handle: HWND,
 ) -> HBRUSH {
+    let colors = brushes.colors;
     let (text, background, brush) = match GetDlgCtrlID(handle) as u16 {
-        DEVICES | DEVICES_LABEL => (style::RAIL_MUTED, style::RAIL, brushes.rail),
-        SELECTED_DEVICE => (style::WHITE, style::HERO, brushes.hero),
-        SELECTED_DETAIL => (style::RAIL_MUTED, style::HERO, brushes.hero),
-        TITLE => (style::INK, style::CANVAS, brushes.canvas),
-        SUBTITLE | STATUS => (style::MUTED, style::CANVAS, brushes.canvas),
-        _ => (style::INK, style::WHITE, brushes.white),
+        DEVICES | DEVICES_LABEL => (colors.rail_muted, colors.rail, brushes.rail),
+        SELECTED_DEVICE => (colors.rail_text, colors.hero, brushes.hero),
+        SELECTED_DETAIL => (colors.rail_muted, colors.hero, brushes.hero),
+        TITLE => (colors.ink, colors.canvas, brushes.canvas),
+        SUBTITLE | STATUS => (colors.muted, colors.canvas, brushes.canvas),
+        _ => (colors.ink, colors.card, brushes.card),
     };
     SetTextColor(dc, text);
     SetBkColor(dc, background);

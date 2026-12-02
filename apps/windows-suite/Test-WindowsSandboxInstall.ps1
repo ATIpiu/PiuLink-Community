@@ -7,6 +7,25 @@ $results = 'C:\PiuLinkQA\Results'
 $report = [ordered]@{ Status = 'Starting'; Scope = 'InstallAndRestartService'; Started = (Get-Date).ToString('o') }
 $receipt = Join-Path $results 'install-result.json'
 
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NativeSuiteCheck {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetDlgItem(IntPtr window, int id);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")]
+    public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")]
+    public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+}
+'@
+
 function Wait-RustService {
     $deadline = (Get-Date).AddSeconds(35)
     do {
@@ -17,6 +36,24 @@ function Wait-RustService {
         Start-Sleep -Milliseconds 500
     } until ((Get-Date) -ge $deadline)
     throw 'The automatic Rust service did not start.'
+}
+
+function Wait-NativeWindow([string]$Class, [string]$Title, [int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    do {
+        $window = [NativeSuiteCheck]::FindWindow($Class, $Title)
+        if ($window -ne [IntPtr]::Zero -and [NativeSuiteCheck]::IsWindowVisible($window)) { return $window }
+        Start-Sleep -Milliseconds 150
+    } until ((Get-Date) -ge $deadline)
+    throw "Missing window: $Title"
+}
+
+function Click-NativeButton([IntPtr]$Window, [int]$Id) {
+    $button = [NativeSuiteCheck]::GetDlgItem($Window, $Id)
+    if ($button -eq [IntPtr]::Zero -or ![NativeSuiteCheck]::IsWindowVisible($button) -or
+        ![NativeSuiteCheck]::PostMessage($button, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)) {
+        throw "The controller did not expose button $Id."
+    }
 }
 
 try {
@@ -34,9 +71,16 @@ try {
     if ($suite.Count -ne 1 -or $suite[0].DisplayVersion -ne $expected) { throw "Expected suite $expected." }
     $report.SuiteVersion = $suite[0].DisplayVersion
     $root = Join-Path $env:ProgramFiles 'ATIPiu Labs'
-    foreach ($path in 'PiuLink Host/engine/piulink-stream-host.exe', 'PiuLink Client/PiuLink.Client.Rust.exe', 'PiuLink Client/moonlight-qt/PiuLink-Stream.exe') {
+    foreach ($path in 'PiuLink Host/engine/piulink-stream-host.exe', 'PiuLink Client/PiuLink.Client.Rust.exe',
+        'PiuLink Client/PiuLink-Stream-Rust.exe', 'PiuLink Client/piulink.exe') {
         if (!(Test-Path -LiteralPath (Join-Path $root $path) -PathType Leaf)) { throw "Missing installed component $path." }
     }
+    foreach ($path in 'PiuLink Client/PiuLink.Client.exe', 'PiuLink Client/coreclr.dll', 'PiuLink Client/moonlight-qt') {
+        if (Test-Path -LiteralPath (Join-Path $root $path)) { throw "Unexpected legacy client component $path." }
+    }
+    $cli = Join-Path $root 'PiuLink Client/piulink.exe'
+    $help = & $cli --help
+    if ($LASTEXITCODE -ne 0 -or ($help -join "`n") -notmatch 'stream') { throw 'The native Windows client CLI did not start.' }
     $client = Join-Path $root 'PiuLink Client/PiuLink.Client.Rust.exe'
     $shell = New-Object -ComObject WScript.Shell
     $desktop = $shell.SpecialFolders.Item('AllUsersDesktop')
@@ -67,6 +111,32 @@ try {
     Restart-Service -Name PiuLinkRustStream
     $report.RestartedService = Wait-RustService
     if ($report.FirstService -eq $report.RestartedService) { throw 'The service process did not restart.' }
+    $hostBinary = Join-Path $root 'PiuLink Host/PiuLink.Host.exe'
+    Start-Process -FilePath $hostBinary -ArgumentList '--access'
+    $access = Wait-NativeWindow 'PiuLinkNativeSettings' 'PiuLink · 允许连接本机' 30
+    [uint32]$controllerPid = 0
+    [void][NativeSuiteCheck]::GetWindowThreadProcessId($access, [ref]$controllerPid)
+    if ((Get-Process -Id $controllerPid).Path -ine $client) { throw 'Local access did not open the native controller.' }
+    $report.NativeLocalAccess = $true
+    $controller = Wait-NativeWindow 'PiuLinkRustClient' 'PiuLink 控制端' 10
+    [void][NativeSuiteCheck]::PostMessage($access, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 250
+    Click-NativeButton $controller 118
+    Start-Sleep -Milliseconds 250
+    Click-NativeButton $controller 113
+    $settings = Wait-NativeWindow 'PiuLinkNativeSettings' 'PiuLink · 应用设置' 15
+    $deadline = (Get-Date).AddSeconds(12)
+    do {
+        $combo = [NativeSuiteCheck]::GetDlgItem($settings, 509)
+        $count = [NativeSuiteCheck]::SendMessage($combo, 0x0146, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
+        if ($count -ge 13) { break }
+        Start-Sleep -Milliseconds 250
+    } until ((Get-Date) -ge $deadline)
+    if ($count -lt 13) { throw 'The native settings did not receive the installed Host language list.' }
+    $report.LocalHostLanguageChoices = $count
+    [void][NativeSuiteCheck]::PostMessage($settings, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 250
+    [void][NativeSuiteCheck]::PostMessage($controller, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     $report.Status = 'Passed'
 } catch {
     $report.Status = 'Failed'

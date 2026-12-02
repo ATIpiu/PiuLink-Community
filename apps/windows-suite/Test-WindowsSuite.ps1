@@ -121,13 +121,25 @@ foreach ($pkg in $chain) {
     $restored = Get-AdminFiles $msi "bundle-$role"
     Assert-EqualFiles $original $restored "$role installation files"
     $app = Join-Path $work "bundle-$role/PFiles64/ATIPiu Labs/PiuLink $role/PiuLink.$role"
-    $runtime = (Get-Content -LiteralPath "$app.runtimeconfig.json" -Raw | ConvertFrom-Json).runtimeOptions
-    if ($runtime.includedFrameworks) {
-        $deps = Get-Content -LiteralPath "$app.deps.json" -Raw | ConvertFrom-Json -AsHashtable
-        $target = $deps.targets[$deps.runtimeTarget.name]
-        $hasRuntime = $target.Values | Where-Object { $_.native -and $_.native.Keys -contains 'coreclr.dll' }
-        if (!$hasRuntime -or !(Test-Path -LiteralPath (Join-Path (Split-Path $app) 'coreclr.dll'))) {
-            throw "$role self-contained runtime configuration does not match its dependency manifest and runtime files."
+    $appRoot = Split-Path -Parent $app
+    if ($role -eq 'Client' -and (Test-Path -LiteralPath (Join-Path $appRoot 'PiuLink-Stream-Rust.exe'))) {
+        foreach ($file in 'PiuLink.Client.Rust.exe', 'PiuLink-Stream-Rust.exe', 'piulink.exe', 'PiuLink.ico') {
+            if (!(Test-Path -LiteralPath (Join-Path $appRoot $file) -PathType Leaf)) {
+                throw "Missing native Windows client component: $file"
+            }
+        }
+        foreach ($file in 'PiuLink.Client.exe', 'PiuLink.Client.dll', 'PiuLink.Client.runtimeconfig.json', 'coreclr.dll', 'moonlight-qt') {
+            if (Test-Path -LiteralPath (Join-Path $appRoot $file)) { throw "Unexpected legacy client payload: $file" }
+        }
+    } else {
+        $runtime = (Get-Content -LiteralPath "$app.runtimeconfig.json" -Raw | ConvertFrom-Json).runtimeOptions
+        if ($runtime.includedFrameworks) {
+            $deps = Get-Content -LiteralPath "$app.deps.json" -Raw | ConvertFrom-Json -AsHashtable
+            $target = $deps.targets[$deps.runtimeTarget.name]
+            $hasRuntime = $target.Values | Where-Object { $_.native -and $_.native.Keys -contains 'coreclr.dll' }
+            if (!$hasRuntime -or !(Test-Path -LiteralPath (Join-Path $appRoot 'coreclr.dll'))) {
+                throw "$role self-contained runtime configuration does not match its dependency manifest and runtime files."
+            }
         }
     }
     Write-Output "PASS $role - $($original.Count) installed paths and SHA-256 hashes match."

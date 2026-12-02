@@ -1,5 +1,5 @@
 use super::*;
-use crate::{devices, native_files::FileSession};
+use crate::{devices, invite, native_files::FileSession};
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -13,27 +13,6 @@ impl Window {
             return;
         };
         let target = device.target().to_owned();
-        let metadata = match devices::target_metadata(&target) {
-            Ok(metadata) => metadata,
-            Err(message) => {
-                self.status(&message);
-                return;
-            }
-        };
-        if metadata.invite_link.is_some() {
-            let Some(id) = device.id.as_deref() else {
-                self.status("请保存受邀设备后打开文件传输。");
-                return;
-            };
-            match std::process::Command::new(self.executable.with_file_name("PiuLink.Client.exe"))
-                .args(["--transfer-profile", id])
-                .spawn()
-            {
-                Ok(_) => self.status("已打开邀请连接的文件传输。"),
-                Err(error) => self.status(&format!("无法打开文件传输（{error}）。")),
-            }
-            return;
-        }
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
@@ -61,10 +40,10 @@ impl Window {
         match selected {
             1 => match pick_files(self.root) {
                 Ok(paths) if paths.is_empty() => {}
-                Ok(paths) => self.start_files(metadata.raw_address, Some(paths)),
+                Ok(paths) => self.start_files(target, Some(paths)),
                 Err(message) => self.status(&message),
             },
-            2 => self.start_files(metadata.raw_address, None),
+            2 => self.start_files(target, None),
             3 => {
                 self.file_receiver = None;
                 self.status("已停止接收文件。");
@@ -84,7 +63,7 @@ impl Window {
         }
     }
 
-    unsafe fn start_files(&mut self, address: String, files: Option<Vec<PathBuf>>) {
+    unsafe fn start_files(&mut self, target: String, files: Option<Vec<PathBuf>>) {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         self.controls.set_busy(true);
@@ -99,7 +78,12 @@ impl Window {
             };
             let report = |message| post(WorkerMessage::FileStatus(message));
             let result = (|| {
-                let session = FileSession::open(&address, None)?;
+                let metadata = devices::target_metadata(&target)?;
+                let route = metadata.invite_link.as_ref().map(|link| {
+                    invite::resolve(link, &metadata.raw_address, &cancel)
+                }).transpose()?;
+                let endpoint = route.as_ref().map_or(metadata.raw_address.as_str(), invite::Route::address);
+                let session = FileSession::open(endpoint, route.as_ref().and_then(invite::Route::file_route))?;
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(FileOutcome::Cancelled);
                 }
@@ -127,7 +111,7 @@ impl Window {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         receiver_sender(WorkerMessage::FileStatus(format!("已接收 {name}")));
                     })?;
-                    Ok(FileOutcome::Listening(receiver))
+                    Ok(FileOutcome::Listening(ActiveFileReceiver { listener: receiver, _route: route }))
                 }
             })();
             let result =
@@ -153,7 +137,7 @@ impl Window {
             Ok(FileOutcome::Listening(receiver)) => {
                 self.status(&format!(
                     "正在接收文件 · 端口 {} · 下载/PiuLink",
-                    receiver.port()
+                    receiver.listener.port()
                 ));
                 self.file_receiver = Some(receiver);
             }

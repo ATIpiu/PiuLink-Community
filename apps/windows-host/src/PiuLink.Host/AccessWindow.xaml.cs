@@ -76,6 +76,8 @@ public partial class AccessWindow : Window
 public partial class MainWindow
 {
     private AccessWindow? _accessCenter;
+    private TaskCompletionSource<bool>? _nativeNetworkRequest;
+    private Guid _nativeNetworkRequestId;
     internal (bool Enabled, string? Link, string? Request) InvitationState =>
         (_inviteSession != null, _publishedInvite?.Link, _punchApproval != null ? PunchApproval.Content as string : null);
     internal void ShowAccessCenter()
@@ -89,6 +91,27 @@ public partial class MainWindow
         _accessCenter.Activate();
     }
     internal TaskCompletionSource<bool>? PendingNetworkRequest => _punchApproval;
+
+    internal (bool Ready, bool Enabled, string? Link, Guid? ApprovalId, string? ApprovalLabel, ulong InvitationPresentations) NativeAccessState()
+    {
+        var request = PendingNetworkRequest;
+        if (!ReferenceEquals(request, _nativeNetworkRequest))
+        {
+            _nativeNetworkRequest = request;
+            _nativeNetworkRequestId = request == null ? Guid.Empty : Guid.NewGuid();
+        }
+        var (enabled, link, label) = InvitationState;
+        var pending = request != null && !request.Task.IsCompleted ? _nativeNetworkRequestId : (Guid?)null;
+        return (ReadSunshineCredential() != null, enabled, link, pending, pending != null ? label : null, _nativeInvitationPresentations);
+    }
+
+    internal bool ApproveNativeNetworkRequest(Guid id)
+    {
+        if (id == Guid.Empty || id != _nativeNetworkRequestId || _nativeNetworkRequest is not { } pending ||
+            !ReferenceEquals(pending, PendingNetworkRequest))
+            return false;
+        return pending.TrySetResult(true);
+    }
     internal void EnableInvitation()
     {
         if (_inviteSession != null) return;

@@ -1,0 +1,176 @@
+use std::{
+    env,
+    io::Write,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::PathBuf,
+    process::{Child, Command, ExitStatus, Stdio},
+    ptr::null,
+    sync::atomic::AtomicBool,
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM},
+    System::JobObjects::*,
+    UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE},
+};
+use zeroize::Zeroizing;
+
+use super::{cancelled, launch::NegotiatedLaunch, pipe::EnginePipe, wait};
+
+pub(super) struct Player(PathBuf);
+
+impl Player {
+    pub fn find() -> Result<Self, String> {
+        let executable = env::current_exe().map_err(|_| "无法定位当前客户端。")?;
+        let player = executable.with_file_name("PiuLink-Stream-Rust.exe");
+        if player.is_file() {
+            Ok(Self(player))
+        } else {
+            Err("找不到整合端播放器。请修复 PiuLink 安装。".into())
+        }
+    }
+
+    pub fn launch(
+        &self,
+        parameters: &NegotiatedLaunch<'_>,
+        pipe: &EnginePipe,
+        live: bool,
+    ) -> Result<Session, String> {
+        let payload = Zeroizing::new(
+            serde_json::to_vec(parameters).map_err(|_| "无法编码串流会话画面参数。")?,
+        );
+        let mut command = Command::new(&self.0);
+        if let Some(parent) = self.0.parent() {
+            command.current_dir(parent);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env("PIULINK_ENGINE_PIPE", &pipe.name)
+            .env(
+                "PIULINK_SESSION_MICROPHONE",
+                if parameters.lease_id.is_empty() {
+                    "0"
+                } else {
+                    "1"
+                },
+            )
+            .env(
+                "PIULINK_SESSION_DISPLAY_CONTROL",
+                if live { "1" } else { "0" },
+            );
+        let job = create_job()?;
+        let mut session = Session {
+            child: command.spawn().map_err(|_| "无法启动整合端播放器。")?,
+            _job: job,
+        };
+        if unsafe {
+            AssignProcessToJobObject(session._job.as_raw_handle(), session.child.as_raw_handle())
+        } == 0
+        {
+            return Err("无法将播放器加入可清理的串流会话。".into());
+        }
+        let mut pipe = session
+            .child
+            .stdin
+            .take()
+            .ok_or("播放器没有打开私有会话通道。")?;
+        pipe.write_all(&payload)
+            .and_then(|()| pipe.write_all(b"\n"))
+            .map_err(|_| "无法向播放器传递会话参数。")?;
+        Ok(session)
+    }
+}
+pub(super) struct Session {
+    child: Child,
+    _job: OwnedHandle,
+}
+
+impl Session {
+    pub fn startup(&mut self, pipe: &EnginePipe, cancel: &AtomicBool) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            cancelled(cancel)?;
+            if let Some(exit) = self.poll()? {
+                return Err(format!("播放器尚未打开串流窗口（退出状态 {exit}）。"));
+            }
+            if pipe.poll_connection(self.child.id())? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("播放器未连接到私有串流控制通道。".into());
+            }
+            wait(cancel, Duration::from_millis(25))?;
+        }
+    }
+
+    pub fn poll(&mut self) -> Result<Option<ExitStatus>, String> {
+        self.child
+            .try_wait()
+            .map_err(|_| "无法读取播放器的退出状态。".into())
+    }
+
+    pub fn stop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
+        unsafe {
+            EnumWindows(Some(close_process_window), self.child.id() as LPARAM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+unsafe extern "system" fn close_process_window(
+    window: HWND,
+    pid: LPARAM,
+) -> windows_sys::core::BOOL {
+    let mut owner = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(window, &mut owner);
+    }
+    if owner as LPARAM == pid {
+        unsafe {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+        }
+    }
+    1
+}
+
+fn create_job() -> Result<OwnedHandle, String> {
+    let handle = unsafe { CreateJobObjectW(null(), null()) };
+    if handle.is_null() {
+        return Err("无法创建播放器会话。".into());
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut information = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if unsafe {
+        SetInformationJobObject(
+            handle.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&information as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&information) as u32,
+        )
+    } == 0
+    {
+        return Err("无法设置播放器退出时的进程清理。".into());
+    }
+    Ok(handle)
+}

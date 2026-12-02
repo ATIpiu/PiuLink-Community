@@ -1,4 +1,4 @@
-use super::{check_cancelled, validate_settings, Endpoint};
+use super::{check_cancelled, validate_settings, Endpoint, TargetMetadata};
 use crate::commands::{Device, StreamSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -18,6 +18,7 @@ use windows_sys::Win32::{
     Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION},
     Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ},
 };
+use zeroize::Zeroizing;
 
 const INVALID: &str = "已保存的设备列表包含无效数据。";
 pub(super) const MISSING: &str = "找不到已保存的设备。";
@@ -66,6 +67,20 @@ impl Profile {
             .map_err(|_| INVALID.to_owned())
     }
 
+    pub(super) fn target_metadata(&self) -> Result<TargetMetadata, String> {
+        Ok(TargetMetadata {
+            raw_address: self.device()?.address,
+            invite_link: self
+                .string("inviteLink")
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| Zeroizing::new(value.to_owned())),
+        })
+    }
+
+    pub(super) fn value(&self, key: &str) -> &Value {
+        self.0.get(key).unwrap_or(&Value::Null)
+    }
+
     pub(super) fn configure(&mut self, settings: &StreamSettings, display: Option<String>) {
         let mut stream = match self.0.remove("streamSettings") {
             Some(Value::Object(stream)) => stream,
@@ -89,6 +104,9 @@ impl Profile {
             unreachable!()
         };
         stream.extend(values);
+        if let Ok(Value::Object(values)) = serde_json::to_value(&settings.extras) {
+            stream.extend(values);
+        }
         self.0
             .insert("streamSettings".into(), Value::Object(stream));
         if let Some(display) = display {
@@ -177,7 +195,15 @@ impl Repository {
         cancelled: &AtomicBool,
         change: impl FnOnce(&mut Vec<Profile>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let parent = self.0.parent().ok_or("无法找到设备列表创建目录。")?;
+        self.mutate_with(cancelled, change)
+    }
+
+    pub(super) fn mutate_with<T, E: From<String>>(
+        &self,
+        cancelled: &AtomicBool,
+        change: impl FnOnce(&mut Vec<Profile>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let parent = self.0.parent().ok_or_else(|| "无法找到设备列表创建目录。".to_owned())?;
         fs::create_dir_all(parent).map_err(storage_error)?;
         let _writer = self.lock(cancelled)?;
         let mut profiles = self.load()?;
@@ -313,20 +339,12 @@ mod tests {
             serde_json::to_vec(&[profile.clone()]).unwrap(),
         )
         .unwrap();
-        let settings = StreamSettings {
-            frames_per_second: 90,
-            ..StreamSettings::default()
-        };
         repository
             .mutate(&AtomicBool::new(false), |profiles| {
-                assert_eq!(
-                    profiles[0]
-                        .device()?
-                        .stream_settings
-                        .unwrap()
-                        .frames_per_second,
-                    120
-                );
+                let mut settings = profiles[0].device()?.stream_settings.unwrap();
+                assert_eq!(settings.frames_per_second, 120);
+                assert!(settings.extras.enable_yuv444);
+                settings.frames_per_second = 90;
                 profiles[0].configure(&settings, None);
                 Ok(())
             })

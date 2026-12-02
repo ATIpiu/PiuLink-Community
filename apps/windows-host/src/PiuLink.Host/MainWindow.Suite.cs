@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using PiuLink.Host.Core.Sunshine;
@@ -22,9 +23,24 @@ public partial class MainWindow : ILocalSettings
 
     internal bool OpenIntegrated(string section = "Home")
     {
+        var clientDirectory = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "PiuLink Client"));
+        if (section is "Home" or "Access")
+        {
+            var nativeClient = Path.Combine(clientDirectory, "PiuLink.Client.Rust.exe");
+            if (File.Exists(nativeClient))
+            {
+                var launch = new ProcessStartInfo(nativeClient) { WorkingDirectory = clientDirectory };
+                if (section == "Access") launch.ArgumentList.Add("--local-access");
+                try
+                {
+                    using var process = Process.Start(launch);
+                    if (process != null) return true;
+                }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+        }
         if (_desktop == null)
         {
-            var clientDirectory = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "PiuLink Client"));
             var clientPath = Path.Combine(clientDirectory, "PiuLink.Client.dll");
             if (!File.Exists(clientPath)) return false;
             var assembly = Assembly.LoadFrom(clientPath);

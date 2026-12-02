@@ -6,13 +6,16 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+pub(crate) mod cli;
 mod network;
 mod repository;
 
+pub(crate) use network::{is_local_approval_route, DirectInviteError, Invite};
 use repository::Repository;
 
 const DEFAULT_PORT: u16 = 47_989;
 const CANCELLED: &str = "操作已取消。";
+pub(crate) const DUPLICATE_ADDRESS: &str = "这个地址已在设备列表中。";
 
 pub(crate) struct Endpoint {
     pub host: String,
@@ -139,18 +142,28 @@ pub(crate) fn target_metadata(target: &str) -> Result<TargetMetadata, String> {
     let repository = Repository::local()?;
     let profiles = repository.load()?;
     if let Some(profile) = repository::find(&profiles, target)? {
-        let device = profile.device()?;
-        return Ok(TargetMetadata {
-            raw_address: device.address,
-            invite_link: profile
-                .string("inviteLink")
-                .map(|s| Zeroizing::new(s.to_owned())),
-        });
+        return profile.target_metadata();
     }
     Ok(TargetMetadata {
         raw_address: target.to_owned(),
         invite_link: None,
     })
+}
+
+pub(crate) fn resolve_metadata(
+    metadata: TargetMetadata,
+    cancelled: &AtomicBool,
+) -> Result<(String, Option<crate::invite::Route>), String> {
+    match metadata.invite_link {
+        Some(link) => {
+            let route = crate::invite::resolve(&link, &metadata.raw_address, cancelled)?;
+            Ok((route.address().to_owned(), Some(route)))
+        }
+        None => Ok((
+            Endpoint::parse(&metadata.raw_address)?.moonlight_target(),
+            None,
+        )),
+    }
 }
 
 pub(crate) fn handle(action: Action, cancelled: &AtomicBool) -> Result<Reply, String> {
@@ -243,15 +256,50 @@ fn save_device(name: &str, input: &str, cancelled: &AtomicBool) -> Result<Reply,
     } else {
         Endpoint::parse(input)?
     };
+    store_device(name, &endpoint, link, cancelled).map_err(Into::into)
+}
+
+pub(crate) fn save_invite_route(
+    name: &str,
+    link: &str,
+    route: &crate::invite::Route,
+    cancelled: &AtomicBool,
+) -> Result<Reply, String> {
+    let result: Result<Reply, String> = (|| {
+        check_cancelled(cancelled)?;
+        let invite = Invite::parse(link)?;
+        if invite.host_id != route.host_id() {
+            return Err("该连接与邀请中的主机不符。".into());
+        }
+        let endpoint = Endpoint::parse(route.address())?;
+        store_device(
+            validate_name(name)?,
+            &endpoint,
+            Some(link.trim()),
+            cancelled,
+        )
+    })();
+    match result {
+        Err(ref error) if error == CANCELLED => Ok(Reply::Cancelled),
+        result => result,
+    }
+}
+
+fn store_device(
+    name: &str,
+    endpoint: &Endpoint,
+    link: Option<&str>,
+    cancelled: &AtomicBool,
+) -> Result<Reply, String> {
     let address = endpoint.moonlight_target();
-    let mac = network::read_mac(&endpoint, cancelled);
-    Ok(Repository::local()?.mutate(cancelled, |profiles| {
+    let mac = network::read_mac(endpoint, cancelled);
+    Repository::local()?.mutate(cancelled, |profiles| {
         ensure_address_available(profiles, &address, None)?;
         let profile = repository::Profile::new(name, &address, link, mac.as_deref())?;
         let device = profile.device()?;
         profiles.push(profile);
         Ok(Reply::Saved(device))
-    })?)
+    })
 }
 
 pub(crate) fn edit(
@@ -323,13 +371,13 @@ fn ensure_address_available(
                     .is_ok_and(|endpoint| endpoint.moonlight_target().eq_ignore_ascii_case(address))
             })
     }) {
-        Err("这个地址已在设备列表中。".into())
+        Err(DUPLICATE_ADDRESS.into())
     } else {
         Ok(())
     }
 }
 
-fn validate_name(name: &str) -> Result<&str, String> {
+pub(crate) fn validate_name(name: &str) -> Result<&str, String> {
     let name = name.trim();
     if name.is_empty() || name.encode_utf16().count() > 128 {
         Err("设备名称须为 1–128 个字符。".into())
@@ -338,7 +386,7 @@ fn validate_name(name: &str) -> Result<&str, String> {
     }
 }
 
-fn validate_settings(settings: &StreamSettings) -> Result<(), String> {
+pub(crate) fn validate_settings(settings: &StreamSettings) -> Result<(), String> {
     let valid_dimension = |value: &str| {
         matches!(value.parse::<u32>(), Ok(100..=99_999))
             && value.bytes().all(|b| b.is_ascii_digit())

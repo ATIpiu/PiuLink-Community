@@ -9,6 +9,7 @@ public partial class MainWindow
     private DeviceAccessCoordinator? _deviceAccess;
     private int _approvalShowing;
     private long _lastApproval;
+    private ulong _nativeInvitationPresentations;
     private const string FraudWarning = "远程连接可查看并操作桌面。请勿按陌生客服指示开启远控、转账或展示验证码。";
 
     internal bool ConfirmShareInvite() => !DeviceAccessRequested() || ConfirmAccess("分享连接邀请",
@@ -16,6 +17,8 @@ public partial class MainWindow
 
     private void OnInvitationPresented(string tag) => Dispatcher.BeginInvoke(new Action(() =>
     {
+        if (_publishedInvite is { } invitation && InviteQrWindow.CreateInvitationTag(invitation) == tag)
+            _nativeInvitationPresentations = unchecked(_nativeInvitationPresentations + 1);
         if (_inviteQrWindow is not { IsVisible: true } qr || qr.InvitationTag != tag) return;
         qr.Close();
         InviteStatus.Text = "已收到这张邀请的连接请求，二维码已收起。";

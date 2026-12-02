@@ -314,6 +314,13 @@ fn build(c: &Configuration, address: &str, style: OfferStyle) -> io::Result<(Sdp
     Ok((sdp, effects))
 }
 
+pub(crate) fn desktop_offer(
+    config: &Configuration,
+    address: &str,
+) -> io::Result<(Vec<u8>, Effects)> {
+    build(config, address, OfferStyle::Desktop).map(|(sdp, effects)| (sdp.0, effects))
+}
+
 /// The address is a native NUL-terminated numeric address. The allocator
 /// returns writable memory owned by the caller. On failure, no effects commit.
 #[no_mangle]
@@ -324,7 +331,7 @@ pub unsafe extern "C" fn pl_client_sdp_offer(
     output: *mut Effects,
     allocate: unsafe extern "C" fn(usize) -> *mut c_void,
 ) -> *mut c_char {
-    offer(config, address, length, output, allocate, OfferStyle::Desktop)
+    offer(config, address, length, output, allocate, desktop_offer)
 }
 
 /// Android's Moonlight baseline does not advertise the desktop YUV 4:4:4
@@ -338,7 +345,16 @@ pub unsafe extern "C" fn pl_android_sdp_offer(
     output: *mut Effects,
     allocate: unsafe extern "C" fn(usize) -> *mut c_void,
 ) -> *mut c_char {
-    offer(config, address, length, output, allocate, OfferStyle::Android)
+    offer(
+        config,
+        address,
+        length,
+        output,
+        allocate,
+        |config, address| {
+            build(config, address, OfferStyle::Android).map(|(sdp, effects)| (sdp.0, effects))
+        },
+    )
 }
 
 unsafe fn offer(
@@ -347,7 +363,7 @@ unsafe fn offer(
     length: &mut i32,
     output: *mut Effects,
     allocate: unsafe extern "C" fn(usize) -> *mut c_void,
-    style: OfferStyle,
+    build: impl FnOnce(&Configuration, &str) -> io::Result<(Vec<u8>, Effects)>,
 ) -> *mut c_char {
     if address.is_null() || output.is_null() {
         return ptr::null_mut();
@@ -355,14 +371,14 @@ unsafe fn offer(
     let Ok(address) = CStr::from_ptr(address).to_str() else {
         return ptr::null_mut();
     };
-    let Ok((sdp, effects)) = build(config, address, style) else {
+    let Ok((sdp, effects)) = build(config, address) else {
         return ptr::null_mut();
     };
-    let data = allocate(sdp.0.len() + 1).cast::<u8>();
+    let data = allocate(sdp.len() + 1).cast::<u8>();
     if !data.is_null() {
-        ptr::copy_nonoverlapping(sdp.0.as_ptr(), data, sdp.0.len());
-        data.add(sdp.0.len()).write(0);
-        *length = sdp.0.len() as i32;
+        ptr::copy_nonoverlapping(sdp.as_ptr(), data, sdp.len());
+        data.add(sdp.len()).write(0);
+        *length = sdp.len() as i32;
         output.write(effects);
     }
     data.cast()

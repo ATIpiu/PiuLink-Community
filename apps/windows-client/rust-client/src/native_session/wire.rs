@@ -2,8 +2,10 @@ use rustls::pki_types::ServerName;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream, ToSocketAddrs},
-    time::Instant,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 const GAMESTREAM_PORT: u16 = 47989;
 const HEADER_LIMIT: usize = 32 * 1024;
@@ -67,26 +69,12 @@ impl Endpoint {
         }
     }
 
-    #[cfg(windows)]
-    pub fn moonlight_target(&self) -> String {
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        if self.port == GAMESTREAM_PORT {
-            host
-        } else {
-            format!("{host}:{}", self.port)
-        }
-    }
-
     pub fn server_name(&self) -> Result<ServerName<'static>, String> {
         let name = self.host.split('%').next().unwrap_or(&self.host);
         ServerName::try_from(name.to_owned()).map_err(|_| "主机名无法用于安全连接。".to_owned())
     }
 
-    pub fn connect(&self, deadline: Instant) -> Result<DeadlineSocket, String> {
+    pub fn connect(&self, deadline: Instant) -> Result<DeadlineSocket<'static>, String> {
         if let Some(addr) = ipv6_address(&self.host, self.port) {
             return DeadlineSocket::connect(addr, deadline);
         }
@@ -120,20 +108,37 @@ fn parse_port(value: &str) -> Result<u16, String> {
         .ok_or_else(|| "主机端口无效。".into())
 }
 
-pub(super) struct DeadlineSocket {
+pub(crate) struct DeadlineSocket<'a> {
     socket: TcpStream,
     deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
 }
 
-impl DeadlineSocket {
+impl<'a> DeadlineSocket<'a> {
     pub fn connect(addr: SocketAddr, deadline: Instant) -> Result<Self, String> {
         let socket = TcpStream::connect_timeout(&addr, remaining(deadline).map_err(io_error)?)
             .map_err(io_error)?;
-        Ok(Self { socket, deadline })
+        Ok(Self {
+            socket,
+            deadline,
+            cancel: None,
+        })
+    }
+
+    pub(crate) fn with_cancel<'b>(self, cancel: Option<&'b AtomicBool>) -> DeadlineSocket<'b> {
+        DeadlineSocket {
+            socket: self.socket,
+            deadline: self.deadline,
+            cancel,
+        }
     }
 
     pub fn peer_addr(&self) -> Result<SocketAddr, String> {
         self.socket.peer_addr().map_err(io_error)
+    }
+
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
     }
 
     pub fn set_deadline(&mut self, deadline: Instant) {
@@ -143,21 +148,46 @@ impl DeadlineSocket {
     pub fn into_inner(self) -> TcpStream {
         self.socket
     }
-}
 
-impl Read for DeadlineSocket {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket
-            .set_read_timeout(Some(remaining(self.deadline)?))?;
-        self.socket.read(buffer)
+    fn io<T>(
+        &mut self,
+        mut op: impl FnMut(&mut TcpStream, Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let Some(cancel) = self.cancel else {
+            return op(&mut self.socket, remaining(self.deadline)?);
+        };
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let timeout = remaining(self.deadline)?.min(Duration::from_millis(125));
+            match op(&mut self.socket, timeout) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) => {}
+                result => return result,
+            }
+        }
     }
 }
 
-impl Write for DeadlineSocket {
+impl Read for DeadlineSocket<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.io(|socket, timeout| {
+            socket.set_read_timeout(Some(timeout))?;
+            socket.read(buffer)
+        })
+    }
+}
+
+impl Write for DeadlineSocket<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.socket
-            .set_write_timeout(Some(remaining(self.deadline)?))?;
-        self.socket.write(buffer)
+        self.io(|socket, timeout| {
+            socket.set_write_timeout(Some(timeout))?;
+            socket.write(buffer)
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -205,7 +235,9 @@ pub(super) fn request(
         return Err("Host 请求参数无效。".into());
     }
 
-    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    let mut request = Zeroizing::new(format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n"
+    ));
     for &(name, value) in headers {
         if name.is_empty()
             || !name
@@ -356,6 +388,35 @@ fn read_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_interrupts_a_peer_that_accepts_but_never_replies() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let cancel = AtomicBool::new(false);
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut client = DeadlineSocket::connect(address, deadline)
+            .unwrap()
+            .with_cancel(Some(&cancel));
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let (socket, _) = listener.accept().unwrap();
+                ready.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+                cancel.store(true, Ordering::Release);
+                // Keep the connection open so EOF cannot be mistaken for cancellation.
+                std::thread::sleep(Duration::from_millis(500));
+                drop(socket);
+            });
+            waiting.recv_timeout(Duration::from_secs(1)).unwrap();
+            let started = Instant::now();
+            let error = client.read(&mut [0]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+            assert!(started.elapsed() < Duration::from_millis(450));
+            peer.join().unwrap();
+        });
+    }
 
     #[test]
     fn parses_direct_endpoints() {

@@ -17,12 +17,6 @@
             <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client" Name="InstallLocation"
                            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
           </Component>
-          <Component Id="ClientFileTransferFirewall" Guid="8F51AF32-DB89-45BE-983F-B842C2860558">
-            <firewall:FirewallException Id="ClientFileTransferTcp" Name="PiuLink Client file transfer"
-                Program="[INSTALLFOLDER]PiuLink.Client.exe" Port="48012-48013" Protocol="tcp" Profile="all" Scope="any" />
-            <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client"
-                           Name="FileTransferFirewall" Type="integer" Value="1" KeyPath="yes" />
-          </Component>
           <Component Id="NativeClientFileTransferFirewall" Guid="1C2A05F7-D16E-4E15-B749-EA00D24291FE">
             <firewall:FirewallException Id="NativeClientFileTransferTcp" Name="PiuLink native file transfer"
                 Program="[INSTALLFOLDER]PiuLink.Client.Rust.exe" Port="48012-48013" Protocol="tcp" Profile="all" Scope="any" />

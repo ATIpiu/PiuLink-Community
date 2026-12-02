@@ -28,6 +28,7 @@ const TOGGLE_CURSOR: i32 = 5;
 const DISPLAY_MODE: i32 = 6;
 const BITRATE: i32 = 7;
 const DISCONNECT: i32 = 8;
+const TOGGLE_MICROPHONE: i32 = 9;
 
 const DISPLAY_PENDING: i32 = 1;
 const DISPLAY_APPLIED: i32 = 2;
@@ -210,30 +211,31 @@ impl Drop for Menu {
 
 #[repr(C)]
 pub struct MenuState {
-    chinese: bool,
-    fullscreen: bool,
-    stats: bool,
-    muted: bool,
-    local_cursor_available: bool,
-    live_display: bool,
-    ceiling_kbps: i32,
-    requested_kbps: i32,
-    applied_kbps: i32,
-    can_restore_auto: bool,
-    auto_active: bool,
+    pub(crate) chinese: bool,
+    pub(crate) fullscreen: bool,
+    pub(crate) stats: bool,
+    pub(crate) muted: bool,
+    pub(crate) local_cursor_available: bool,
+    pub(crate) live_display: bool,
+    pub(crate) ceiling_kbps: i32,
+    pub(crate) requested_kbps: i32,
+    pub(crate) applied_kbps: i32,
+    pub(crate) can_restore_auto: bool,
+    pub(crate) auto_active: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct MenuAction {
-    kind: i32,
-    value: i32,
+    pub(crate) kind: i32,
+    pub(crate) value: i32,
 }
 
 fn menu_action(id: usize) -> MenuAction {
     let (kind, value) = match id {
         1..=5 => (id as i32, 0),
         8 => (DISCONNECT, 0),
+        9 => (TOGGLE_MICROPHONE, 0),
         10..=13 => (DISPLAY_MODE, -SIZE_EDGES[id - 10]),
         20..=26 => (DISPLAY_MODE, FRAME_RATES[id - 20]),
         30 => (BITRATE, 0),
@@ -318,6 +320,32 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
     state: *const MenuState,
     tick: Option<MenuTick>,
     context: *mut c_void,
+) -> MenuAction {
+    show_menu(window, state, tick, context, None, None)
+}
+
+pub(crate) struct MicrophoneMenu<'a> {
+    pub enabled: bool,
+    pub waiting: bool,
+    pub detail: &'a str,
+}
+
+pub(crate) unsafe fn native_menu(
+    window: Handle,
+    state: &MenuState,
+    anchor: (i32, i32),
+    microphone: Option<MicrophoneMenu<'_>>,
+) -> MenuAction {
+    show_menu(window, state, None, null_mut(), Some(anchor), microphone)
+}
+
+unsafe fn show_menu(
+    window: Handle,
+    state: *const MenuState,
+    tick: Option<MenuTick>,
+    context: *mut c_void,
+    anchor: Option<(i32, i32)>,
+    microphone: Option<MicrophoneMenu<'_>>,
 ) -> MenuAction {
     let (Some(state), Some(menu)) = (state.as_ref(), Menu::new()) else {
         return MenuAction::default();
@@ -453,6 +481,20 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
         TOGGLE_MUTE as usize,
         local("Mute stream audio", "静音串流声音"),
     );
+    if let Some(microphone) = microphone {
+        menu.append(
+            checked(microphone.enabled) | if microphone.waiting { DISABLED } else { 0 },
+            TOGGLE_MICROPHONE as usize,
+            if microphone.enabled {
+                local("Stop sharing microphone", "关闭麦克风")
+            } else {
+                local("Share microphone", "开启麦克风")
+            },
+        );
+        if !microphone.detail.is_empty() {
+            menu.append(DISABLED, 0, &microphone.detail.replace('&', "&&"));
+        }
+    }
     menu.append(
         checked(state.stats),
         TOGGLE_STATS as usize,
@@ -480,10 +522,8 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
     if GetClientRect(window, &mut rect) == 0 {
         return MenuAction::default();
     }
-    let mut point = Point {
-        x: (rect.right / 2).max(0),
-        y: HEIGHT,
-    };
+    let (x, y) = anchor.unwrap_or_else(|| ((rect.right / 2).max(0), HEIGHT));
+    let mut point = Point { x, y };
     if ClientToScreen(window, &mut point) == 0 {
         return MenuAction::default();
     }

@@ -48,6 +48,18 @@ const HAS_LATENCY: u8 = 2;
 const HAS_TAIL: u8 = 4;
 const COMPLETE: u8 = 8;
 
+pub(crate) fn decode_header(data: &[u8], version: &[i32; 4]) -> Option<(usize, u8, u16, u16)> {
+    let length = u32::try_from(data.len()).ok()?;
+    // The input slice backs all length-checked fields inspected below.
+    let (header, flags) = unsafe { inspect(data.as_ptr(), length, version) };
+    (flags & COMPLETE != 0).then_some((
+        header.size as usize,
+        header.kind,
+        header.latency,
+        header.tail,
+    ))
+}
+
 // A partial packet may carry valid fields even when the declared header extends
 // past its end. The receiver chooses the appropriate recovery behavior.
 unsafe fn inspect(ptr: *const u8, len: u32, version: &[i32; 4]) -> (FrameHeader, u8) {

@@ -14,11 +14,7 @@ internal partial class InviteQrWindow : Window
     {
         InitializeComponent();
         MaxHeight = SystemParameters.WorkArea.Height;
-        if (invitation.AccessSecret is { } secret) {
-            var bytes = Convert.FromHexString(secret);
-            try { InvitationTag = Convert.ToHexString(SHA256.HashData(bytes)); }
-            finally { CryptographicOperations.ZeroMemory(bytes); }
-        }
+        InvitationTag = CreateInvitationTag(invitation);
         var png = QRCoder.PngByteQRCodeHelper.GetQRCode(invitation.Link, QRCoder.QRCodeGenerator.ECCLevel.M, 8);
         using var stream = new MemoryStream(png);
         var image = new BitmapImage();
@@ -28,5 +24,13 @@ internal partial class InviteQrWindow : Window
         image.EndInit();
         image.Freeze();
         InviteImage.Source = image;
+    }
+
+    internal static string? CreateInvitationTag(HostInvite invitation)
+    {
+        if (invitation.AccessSecret is not { } secret) return null;
+        var bytes = Convert.FromHexString(secret);
+        try { return Convert.ToHexString(SHA256.HashData(bytes)); }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 }

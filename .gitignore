@@ -106,3 +106,5 @@ id_ed25519
 
 # Rust binary targets are source code.
 !engines/rust/src/bin/
+/apps/windows-client/rust-client/target/
+/engines/rust/integration/windows-player/target/

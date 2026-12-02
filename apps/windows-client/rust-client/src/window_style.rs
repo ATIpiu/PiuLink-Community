@@ -17,6 +17,94 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Colors {
+    pub canvas: Color,
+    pub card: Color,
+    pub ink: Color,
+    pub muted: Color,
+    pub border: Color,
+    pub rail: Color,
+    pub rail_text: Color,
+    pub rail_light: Color,
+    pub rail_muted: Color,
+    pub hero: Color,
+    pub accent: Color,
+    pub on_accent: Color,
+    pub selected: Color,
+    pub on_selected: Color,
+}
+
+impl Colors {
+    pub unsafe fn load(dark: bool) -> Self {
+        use windows_sys::Win32::UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST},
+        };
+        let mut contrast = HIGHCONTRASTW {
+            cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        let contrast_on = SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            (&mut contrast as *mut HIGHCONTRASTW).cast(),
+            0,
+        ) != 0
+            && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
+        if contrast_on {
+            let window = GetSysColor(COLOR_WINDOW);
+            let text = GetSysColor(COLOR_WINDOWTEXT);
+            let highlight = GetSysColor(COLOR_HIGHLIGHT);
+            let highlight_text = GetSysColor(COLOR_HIGHLIGHTTEXT);
+            return Self {
+                canvas: window,
+                card: window,
+                ink: text,
+                muted: text,
+                border: text,
+                rail: window,
+                rail_text: text,
+                rail_light: window,
+                rail_muted: text,
+                hero: window,
+                accent: highlight,
+                on_accent: highlight_text,
+                selected: highlight,
+                on_selected: highlight_text,
+            };
+        }
+        let (canvas, card, ink, muted, border, selected) = if dark {
+            (
+                rgb(19, 32, 34),
+                rgb(27, 47, 47),
+                rgb(228, 245, 240),
+                rgb(172, 200, 193),
+                rgb(64, 92, 90),
+                rgb(45, 76, 71),
+            )
+        } else {
+            (CANVAS, WHITE, INK, MUTED, BORDER, PALE)
+        };
+        Self {
+            canvas,
+            card,
+            ink,
+            muted,
+            border,
+            rail: RAIL,
+            rail_text: WHITE,
+            rail_light: RAIL_LIGHT,
+            rail_muted: RAIL_MUTED,
+            hero: HERO,
+            accent: ACCENT,
+            on_accent: INK,
+            selected,
+            on_selected: ink,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Bounds {
     pub x: i32,
@@ -93,26 +181,28 @@ impl Drop for Fonts {
 }
 
 pub struct Brushes {
+    pub colors: Colors,
     pub canvas: HBRUSH,
-    pub white: HBRUSH,
+    pub card: HBRUSH,
     pub rail: HBRUSH,
     pub hero: HBRUSH,
 }
 
 impl Brushes {
-    pub unsafe fn new() -> Self {
+    pub unsafe fn new(colors: Colors) -> Self {
         Self {
-            canvas: CreateSolidBrush(CANVAS),
-            white: CreateSolidBrush(WHITE),
-            rail: CreateSolidBrush(RAIL),
-            hero: CreateSolidBrush(HERO),
+            colors,
+            canvas: CreateSolidBrush(colors.canvas),
+            card: CreateSolidBrush(colors.card),
+            rail: CreateSolidBrush(colors.rail),
+            hero: CreateSolidBrush(colors.hero),
         }
     }
 }
 
 impl Drop for Brushes {
     fn drop(&mut self) {
-        for brush in [self.canvas, self.white, self.rail, self.hero] {
+        for brush in [self.canvas, self.card, self.rail, self.hero] {
             if !brush.is_null() {
                 unsafe { DeleteObject(brush) };
             }

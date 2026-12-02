@@ -5,13 +5,16 @@ use std::{
     collections::HashSet,
     io,
     net::{SocketAddr, TcpStream},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 #[path = "native_session/identity.rs"]
-mod identity;
+pub(crate) mod identity;
 #[cfg(windows)]
 #[path = "native_session/pairing.rs"]
 mod pairing;
@@ -19,10 +22,12 @@ mod pairing;
 mod wire;
 
 use identity::Identity;
-use wire::{DeadlineSocket, Endpoint};
+use wire::Endpoint;
+use zeroize::Zeroizing;
 
 #[cfg(windows)]
 pub(crate) use pairing::{pair, NativePair};
+pub(crate) use wire::DeadlineSocket;
 pub(crate) use wire::HttpResponse;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,9 +37,38 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 const XML_LIMIT: usize = 32 * 1024;
 const COMPANION_PORT: u16 = 48011;
 
+pub(crate) fn probe_port(address: &str, timeout: Duration) -> Result<Duration, String> {
+    let endpoint = Endpoint::parse(address)?;
+    let start = Instant::now();
+    let _connection = endpoint.connect(start + timeout)?;
+    Ok(start.elapsed())
+}
+
 struct HostStatus {
     id: String,
     https_port: Option<u16>,
+    device_access: bool,
+}
+
+pub(crate) struct StreamAdvertisement {
+    pub(crate) host_id: String,
+    pub(crate) host: String,
+    pub(crate) peer: SocketAddr,
+    pub(crate) endpoint_port: u16,
+    pub(crate) device_access: bool,
+    pub(crate) https_port: Option<u16>,
+}
+
+pub(crate) fn stream_advertisement(address: &str) -> Result<StreamAdvertisement, String> {
+    let (endpoint, peer, status) = discover_endpoint(address, None)?;
+    Ok(StreamAdvertisement {
+        host_id: status.id,
+        host: endpoint.host,
+        peer,
+        endpoint_port: endpoint.port,
+        device_access: status.device_access,
+        https_port: status.https_port,
+    })
 }
 
 pub(crate) struct NativeDisplay {
@@ -52,7 +86,14 @@ pub(crate) struct PairedHost {
 
 impl PairedHost {
     pub(crate) fn discover(address: &str) -> Result<Self, String> {
-        let (endpoint, peer, status) = discover_endpoint(address)?;
+        Self::discover_cancellable(address, None)
+    }
+
+    pub(crate) fn discover_cancellable(
+        address: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
+        let (endpoint, peer, status) = discover_endpoint(address, cancel)?;
         let identity = Identity::read(&status.id)?;
         let config = identity.client_config();
         Ok(Self {
@@ -64,12 +105,35 @@ impl PairedHost {
         })
     }
 
+    pub(crate) fn from_advertisement(advertisement: &StreamAdvertisement) -> Result<Self, String> {
+        let identity = Identity::read(&advertisement.host_id)?;
+        let config = identity.client_config();
+        Ok(Self {
+            endpoint: Endpoint {
+                host: advertisement.host.clone(),
+                port: advertisement.endpoint_port,
+            },
+            peer: advertisement.peer,
+            status: HostStatus {
+                id: advertisement.host_id.clone(),
+                https_port: advertisement.https_port,
+                device_access: advertisement.device_access,
+            },
+            identity,
+            config,
+        })
+    }
+
     pub(crate) fn host(&self) -> &str {
         &self.endpoint.host
     }
 
     pub(crate) fn host_id(&self) -> &str {
         &self.status.id
+    }
+
+    pub(crate) fn peer_addr(&self) -> SocketAddr {
+        self.peer
     }
 
     pub(crate) fn endpoint_port(&self) -> u16 {
@@ -84,14 +148,18 @@ impl PairedHost {
         Ok(self.identity.server_config())
     }
 
-    fn connect_tls(
+    pub(crate) fn connect_tls<'a>(
         &self,
         port: u16,
         deadline: Instant,
-    ) -> Result<rustls::StreamOwned<rustls::ClientConnection, DeadlineSocket>, String> {
+        cancel: Option<&'a AtomicBool>,
+    ) -> Result<rustls::StreamOwned<rustls::ClientConnection, DeadlineSocket<'a>>, String> {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+            return Err("串流操作已取消。".into());
+        }
         let mut addr = self.peer;
         addr.set_port(port);
-        let mut socket = DeadlineSocket::connect(addr, deadline)?;
+        let mut socket = DeadlineSocket::connect(addr, deadline)?.with_cancel(cancel);
         let hostname = self.endpoint.server_name()?;
         let mut connection = rustls::ClientConnection::new(self.config.clone(), hostname)
             .map_err(|_| "无法初始化安全连接。".to_owned())?;
@@ -105,7 +173,7 @@ impl PairedHost {
         &self,
         port: u16,
     ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
-        let stream = self.connect_tls(port, Instant::now() + TLS_TIMEOUT)?;
+        let stream = self.connect_tls(port, Instant::now() + TLS_TIMEOUT, None)?;
         let socket = stream.sock.into_inner();
         socket
             .set_read_timeout(Some(HTTP_TIMEOUT))
@@ -137,7 +205,7 @@ impl PairedHost {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn request_until(
+    pub(crate) fn request_until(
         &self,
         port: u16,
         method: &str,
@@ -147,7 +215,23 @@ impl PairedHost {
         max_body: usize,
         deadline: Instant,
     ) -> Result<HttpResponse, String> {
-        let mut stream = self.connect_tls(port, deadline.min(Instant::now() + TLS_TIMEOUT))?;
+        self.request_cancellable(port, method, path, headers, body, max_body, deadline, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_cancellable(
+        &self,
+        port: u16,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        max_body: usize,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<HttpResponse, String> {
+        let mut stream =
+            self.connect_tls(port, deadline.min(Instant::now() + TLS_TIMEOUT), cancel)?;
         stream.sock.set_deadline(deadline);
         wire::request(
             &mut stream,
@@ -160,26 +244,68 @@ impl PairedHost {
         )
     }
 
-    fn game_request(&self, action: &str, deadline: Instant) -> Result<HttpResponse, String> {
+    pub(crate) fn game_request_cancellable(
+        &self,
+        action: &str,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<HttpResponse, String> {
         let port = self
             .status
             .https_port
             .ok_or("Host 未公布有效的 HTTPS 控制端口。")?;
-        self.request_until(
-            port,
-            "GET",
-            &game_path(action),
-            &[],
-            &[],
-            XML_LIMIT,
-            deadline,
-        )
+        let path = Zeroizing::new(game_path(action));
+        self.request_cancellable(port, "GET", &path, &[], &[], XML_LIMIT, deadline, cancel)
     }
 }
 
-pub(crate) fn apps(address: &str) -> Result<Vec<String>, String> {
-    let host = PairedHost::discover(address)?;
-    let response = host.game_request("applist", Instant::now() + HTTP_TIMEOUT)?;
+#[cfg(test)]
+pub(crate) fn paired_fixture(
+    peer: SocketAddr,
+    id: &str,
+) -> (PairedHost, Arc<rustls::ServerConfig>) {
+    let make_key = || rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let server = make_key();
+    let client = make_key();
+    let client_identity = Identity::from_pem(
+        server.cert.der().clone(),
+        client.cert.pem().as_bytes(),
+        client.signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let server_identity = Identity::from_pem(
+        client.cert.der().clone(),
+        server.cert.pem().as_bytes(),
+        server.signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let config = client_identity.client_config();
+    (
+        PairedHost {
+            endpoint: Endpoint {
+                host: "localhost".to_owned(),
+                port: peer.port(),
+            },
+            peer,
+            status: HostStatus {
+                id: id.to_owned(),
+                https_port: Some(peer.port()),
+                device_access: true,
+            },
+            identity: client_identity,
+            config,
+        },
+        server_identity.server_config(),
+    )
+}
+
+pub(crate) fn apps(address: &str, cancel: &AtomicBool) -> Result<Vec<String>, String> {
+    let host = PairedHost::discover_cancellable(address, Some(cancel))?;
+    let response = host.game_request_cancellable(
+        "applist",
+        Instant::now() + HTTP_TIMEOUT,
+        Some(cancel),
+    )?;
     require_success(&response)?;
     let xml = parse_xml(&response.body)?;
     let root = success_root(&xml)?;
@@ -200,11 +326,11 @@ pub(crate) fn displays(address: &str) -> Result<Vec<NativeDisplay>, String> {
     parse_displays(&response.body)
 }
 
-pub(crate) fn quit(address: &str) -> Result<(), String> {
-    let host = PairedHost::discover(address)?;
+pub(crate) fn quit(address: &str, cancel: &AtomicBool) -> Result<(), String> {
+    let host = PairedHost::discover_cancellable(address, Some(cancel))?;
     let deadline = Instant::now() + QUIT_TIMEOUT;
     // A lost response still allows the Host to have received the request.
-    let response = host.game_request("cancel", deadline)?;
+    let response = host.game_request_cancellable("cancel", deadline, Some(cancel))?;
     let xml = parse_xml(&response.body)?;
     let root = xml.root_element();
     let pending = matches!(response.status, 200 | 503)
@@ -220,7 +346,7 @@ pub(crate) fn quit(address: &str) -> Result<(), String> {
         }
     }
     loop {
-        let response = host.game_request("serverinfo", deadline)?;
+        let response = host.game_request_cancellable("serverinfo", deadline, Some(cancel))?;
         require_success(&response)?;
         let xml = parse_xml(&response.body)?;
         let root = success_root(&xml)?;
@@ -235,9 +361,17 @@ pub(crate) fn quit(address: &str) -> Result<(), String> {
     }
 }
 
-fn discover_endpoint(address: &str) -> Result<(Endpoint, SocketAddr, HostStatus), String> {
+fn discover_endpoint(
+    address: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Endpoint, SocketAddr, HostStatus), String> {
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        return Err("操作已取消。".into());
+    }
     let endpoint = Endpoint::parse(address)?;
-    let mut stream = endpoint.connect(Instant::now() + PROBE_TIMEOUT)?;
+    let mut stream = endpoint
+        .connect(Instant::now() + PROBE_TIMEOUT)?
+        .with_cancel(cancel);
     let peer = stream.peer_addr()?;
     let response = wire::request(
         &mut stream,
@@ -259,6 +393,7 @@ fn discover_endpoint(address: &str) -> Result<(Endpoint, SocketAddr, HostStatus)
         https_port: child_text(root, "HttpsPort")
             .and_then(|port| port.parse().ok())
             .filter(|port| *port != 0),
+        device_access: child_text(root, "PiuLinkDeviceAccess") == Some("1"),
     };
     Ok((endpoint, peer, status))
 }
@@ -273,6 +408,7 @@ fn tls_error(error: io::Error) -> String {
 }
 
 fn game_path(action: &str) -> String {
+    let (route, query) = action.split_once('?').unwrap_or((action, ""));
     let mut request_id = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut request_id);
     request_id[6] = (request_id[6] & 0x0f) | 0x40;
@@ -281,7 +417,11 @@ fn game_path(action: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    format!("/{action}?uniqueid=0123456789ABCDEF&uuid={suffix}")
+    if query.is_empty() {
+        format!("/{route}?uniqueid=0123456789ABCDEF&uuid={suffix}")
+    } else {
+        format!("/{route}?uniqueid=0123456789ABCDEF&uuid={suffix}&{query}")
+    }
 }
 
 fn require_success(response: &HttpResponse) -> Result<(), String> {

@@ -1,0 +1,1533 @@
+use crate::{
+    chrome::{self, Button, Chrome},
+    ipc::{Bridge, MicrophoneState, MicrophoneStatus},
+    mappings::{self, KeyMap},
+    mouse::RelativeMouse,
+    pads::Pads,
+    stream_bar,
+    virtual_pad::{VirtualPad, VirtualPadInput},
+};
+use piulink_windows_player::{
+    play, BitrateController, BitrateSample, Codec, Input, Nv12Frame, P010Frame, PlaybackHooks,
+    SetupRequest, StartupPhase, VideoColor, VideoSurface,
+};
+use serde::Deserialize;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    io::{self, BufRead, Read},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    os::windows::ffi::OsStrExt,
+    ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::*,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        HiDpi::{
+            GetDpiForSystem, SetProcessDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        },
+        Input::KeyboardAndMouse::{
+            GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+            TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_F11, VK_F4, VK_LWIN, VK_MENU,
+            VK_RWIN, VK_SHIFT,
+        },
+        WindowsAndMessaging::*,
+    },
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const NEW_FRAME: u32 = WM_APP + 1;
+const SESSION_ENDED: u32 = WM_APP + 2;
+const STARTUP_PHASE: u32 = WM_APP + 3;
+const SPINNER: usize = 1;
+const MOUSE_LEAVE: u32 = 0x02a3;
+const MAX_CONFIG: u64 = 16 * 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Config {
+    endpoint: String,
+    peer_address: Option<String>,
+    rtsp_url: String,
+    ri_key: [u8; 16],
+    ri_key_id: i32,
+    width: u32,
+    height: u32,
+    fps: u16,
+    codec: String,
+    server_codec_modes: Option<u32>,
+    bitrate_kbps: u32,
+    bitrate_ceiling_kbps: Option<u32>,
+    #[serde(default)]
+    auto_bitrate: bool,
+    #[serde(default)]
+    hold_quality_on_loss: bool,
+    audio_channels: u8,
+    display_mode: String,
+    enable_vsync: Option<bool>,
+    desktop_mouse_mode: bool,
+    app_version: Option<String>,
+    hdr: bool,
+    #[serde(default)]
+    show_performance_overlay: bool,
+    #[serde(default)]
+    show_virtual_gamepad: bool,
+    #[serde(default)]
+    color_range: String,
+    #[serde(default)]
+    mute_on_focus_loss: bool,
+    #[serde(default)]
+    background_gamepad: bool,
+    #[serde(default)]
+    swap_gamepad_face_buttons: bool,
+    #[serde(default)]
+    multi_controller: bool,
+    #[serde(default)]
+    gamepad_deadzone_percent: u8,
+}
+
+impl Config {
+    fn read() -> io::Result<Self> {
+        let mut line = Zeroizing::new(Vec::new());
+        io::stdin()
+            .lock()
+            .take(MAX_CONFIG + 1)
+            .read_until(b'\n', &mut line)?;
+        if line.len() > MAX_CONFIG as usize || !line.ends_with(b"\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid private player configuration",
+            ));
+        }
+        serde_json::from_slice(&line).map_err(io::Error::other)
+    }
+
+    fn target(&self) -> io::Result<SocketAddr> {
+        if let Some(address) = &self.peer_address {
+            return address
+                .parse()
+                .or_else(|_| {
+                    address
+                        .parse::<IpAddr>()
+                        .map(|ip| SocketAddr::new(ip, 47989))
+                })
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "Invalid verified media peer")
+                });
+        }
+        if let Ok(endpoint) = self.endpoint.parse() {
+            return Ok(endpoint);
+        }
+        let host = self.endpoint.trim_matches(['[', ']']);
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(SocketAddr::new(ip, 47989));
+        }
+        (host, 47989).to_socket_addrs()?.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "Media peer address was unavailable",
+            )
+        })
+    }
+
+    fn setup(&self) -> io::Result<SetupRequest<'_>> {
+        let codec = match self.codec.as_str() {
+            "auto"
+                if self.hdr
+                    && self
+                        .server_codec_modes
+                        .is_some_and(|modes| modes & 0x200 == 0 && modes & 0x20000 != 0) =>
+            {
+                Codec::Av1
+            }
+            "auto" if self.hdr => Codec::Hevc,
+            "auto" | "H.264" => Codec::H264,
+            "HEVC" => Codec::Hevc,
+            "AV1" => Codec::Av1,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Unsupported video codec",
+                ))
+            }
+        };
+        let mut version = [7, 1, 450, -1];
+        if let Some(value) = &self.app_version {
+            for (segment, component) in value.split('.').zip(&mut version) {
+                if let Ok(parsed) = segment.parse() {
+                    *component = parsed;
+                }
+            }
+        }
+        let peer = self.target()?;
+        let local = match peer.ip() {
+            IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+            IpAddr::V6(ip) => {
+                ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local()
+            }
+        };
+        Ok(SetupRequest {
+            peer,
+            session_url: &self.rtsp_url,
+            key: &self.ri_key,
+            key_id: self.ri_key_id as u32,
+            version,
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            codec,
+            bitrate_kbps: self.bitrate_kbps,
+            channels: self.audio_channels,
+            local,
+            full_color_range: self.color_range == "full",
+            hdr: self.hdr,
+            server_codec_modes: self.server_codec_modes,
+        })
+    }
+}
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        self.ri_key.zeroize();
+        self.ri_key_id.zeroize();
+        self.rtsp_url.zeroize();
+    }
+}
+
+type FrameSlot = Arc<Mutex<Option<Arc<Picture>>>>;
+
+struct Picture {
+    width: u32,
+    height: u32,
+    serial: u64,
+    bytes: Vec<u8>,
+    hdr: bool,
+    bitmap: OnceLock<Bitmap>,
+}
+
+struct State {
+    stop: Arc<AtomicBool>,
+    picture: FrameSlot,
+    input: mpsc::Sender<Input>,
+    keys: RefCell<BTreeSet<u8>>,
+    mapping: RefCell<KeyMap>,
+    buttons: RefCell<BTreeSet<u8>>,
+    mouse: Cell<Option<(i32, i32)>>,
+    relative_mouse: RelativeMouse,
+    absolute: bool,
+    windowed: Cell<Option<WINDOWPLACEMENT>>,
+    controls: Arc<Controls>,
+    chrome: RefCell<Option<Chrome>>,
+    show_toolbar: Cell<bool>,
+    hovered: Cell<Button>,
+    pressed: Cell<Button>,
+    phase: Cell<&'static str>,
+    failure: Cell<Option<&'static str>>,
+    tick: Cell<u8>,
+    playing: Cell<bool>,
+    presented: Cell<u64>,
+    user_closed: Cell<bool>,
+    fullscreen_on_ready: Cell<bool>,
+    virtual_pad: RefCell<Option<VirtualPad>>,
+    surface: RefCell<Option<VideoSurface>>,
+    surface_unavailable: Cell<bool>,
+    surface_monitor: Cell<isize>,
+    full_color_range: bool,
+    enable_vsync: bool,
+}
+
+struct Controls {
+    live_display: bool,
+    bitrate_ceiling: i32,
+    requested_bitrate: AtomicI32,
+    applied_bitrate: AtomicI32,
+    rate_supported: AtomicBool,
+    can_restore_auto: bool,
+    auto_active: AtomicBool,
+    painting: AtomicBool,
+    render_measurement: Mutex<(u32, Duration)>,
+    muted: AtomicBool,
+    stats: AtomicBool,
+    cursor_hidden: AtomicBool,
+    fps_milli: AtomicI32,
+    focused: AtomicBool,
+    microphone: Option<Mutex<MicrophoneStatus>>,
+    microphone_intent: AtomicI32,
+}
+
+struct Hooks {
+    window: usize,
+    frames: FrameSlot,
+    input: mpsc::Receiver<Input>,
+    telemetry: Option<Bridge>,
+    telemetry_name: Option<String>,
+    measured: Instant,
+    frame_count: u32,
+    controls: Arc<Controls>,
+    pads: Pads,
+    virtual_pad: Option<VirtualPadInput>,
+    background_gamepad: bool,
+    mute_on_focus_loss: bool,
+    hdr_ready: bool,
+    sequence: u64,
+    rate: BitrateController,
+    rate_started: Instant,
+    rate_sampled: Instant,
+}
+
+impl PlaybackHooks for Hooks {
+    fn startup(&mut self, phase: StartupPhase) {
+        unsafe {
+            PostMessageW(self.window as HWND, STARTUP_PHASE, phase as usize, 0);
+        }
+    }
+
+    fn frame(&mut self, frame: Nv12Frame) -> io::Result<()> {
+        self.publish_frame(frame.width, frame.height, frame.bytes, false)
+    }
+
+    fn hdr_supported(&self) -> bool {
+        self.hdr_ready
+    }
+
+    fn hdr_frame(&mut self, frame: P010Frame) -> io::Result<()> {
+        self.publish_frame(frame.width, frame.height, frame.bytes, true)
+    }
+
+    fn input(&mut self) -> Option<Input> {
+        let fps = f64::from(self.controls.fps_milli.load(Ordering::Relaxed)) / 1000.0;
+        let bridge_input = if let Some(pipe) = &mut self.telemetry {
+            let microphone = self.controls.microphone_intent.swap(0, Ordering::AcqRel);
+            let sent = if microphone != 0 {
+                pipe.request_microphone(microphone > 0)
+            } else {
+                Ok(())
+            };
+            match sent.and_then(|()| {
+                pipe.poll(
+                    fps,
+                    self.controls.live_display,
+                    self.controls.bitrate_ceiling,
+                    |status| {
+                        if let Some(Ok(mut mic)) =
+                            self.controls.microphone.as_ref().map(Mutex::lock)
+                        {
+                            *mic = status;
+                        }
+                    },
+                )
+            }) {
+                Ok(input) => input,
+                Err(_) => {
+                    if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
+                        mic.state = MicrophoneState::Failed;
+                        mic.detail = "串流控制通道已断开。".into();
+                    }
+                    self.telemetry = None;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(input) = bridge_input.or_else(|| self.input.try_recv().ok()) {
+            match input {
+                Input::Extension {
+                    operation: 1,
+                    value,
+                } => {
+                    self.rate.select_manual(value);
+                }
+                Input::Extension {
+                    operation: 2,
+                    value: 2,
+                } => {
+                    self.rate.restore_auto();
+                }
+                _ => return Some(input),
+            }
+        }
+        self.publish_rate();
+        self.rate.poll(self.rate_time()).or_else(|| {
+            self.pads.next_with_virtual(
+                self.background_gamepad || self.controls.focused.load(Ordering::Relaxed),
+                self.virtual_pad
+                    .as_ref()
+                    .and_then(VirtualPadInput::snapshot),
+            )
+        })
+    }
+
+    fn muted(&self) -> bool {
+        self.controls.muted.load(Ordering::Relaxed)
+            || (self.mute_on_focus_loss && !self.controls.focused.load(Ordering::Relaxed))
+    }
+
+    fn control(&mut self, kind: u16, payload: &[u8]) {
+        self.pads.feedback(kind, payload);
+        self.rate.acknowledge(kind, payload);
+        self.publish_rate();
+        if kind != 0x55a1 || payload.len() != 8 {
+            return;
+        }
+        let operation = u32::from_le_bytes(payload[..4].try_into().unwrap());
+        let value = i32::from_le_bytes(payload[4..].try_into().unwrap());
+        if operation == 0 {
+            self.controls
+                .rate_supported
+                .store(value & 1 != 0, Ordering::Release);
+        }
+    }
+
+    fn bitrate_sample(&mut self, mut sample: BitrateSample) {
+        let elapsed = self.rate_sampled.elapsed().as_secs_f32();
+        self.rate_sampled = Instant::now();
+        if let Ok(mut render) = self.controls.render_measurement.lock() {
+            let (frames, time) = std::mem::take(&mut *render);
+            if elapsed > 0.0 && self.controls.painting.load(Ordering::Relaxed) {
+                sample.rendered_fps = Some(frames as f32 / elapsed);
+                sample.render_ms =
+                    (frames != 0).then(|| time.as_secs_f32() * 1000.0 / frames as f32);
+            }
+        }
+        self.rate.observe(self.rate_time(), sample);
+        self.publish_rate();
+    }
+}
+
+impl Hooks {
+    fn publish_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        hdr: bool,
+    ) -> io::Result<()> {
+        self.sequence += 1;
+        *self
+            .frames
+            .lock()
+            .map_err(|_| io::Error::other("Player frame queue unavailable"))? =
+            Some(Arc::new(Picture {
+                width,
+                height,
+                bytes,
+                serial: self.sequence,
+                hdr,
+                bitmap: OnceLock::new(),
+            }));
+        unsafe {
+            PostMessageW(self.window as HWND, NEW_FRAME, 0, 0);
+        }
+        self.frame_count += 1;
+        if let Some(name) = self.telemetry_name.take() {
+            self.telemetry = Some(Bridge::open(&name)?);
+            self.report(0.0, true)?;
+        } else if self.measured.elapsed() >= Duration::from_secs(1) {
+            self.report(
+                f64::from(self.frame_count) / self.measured.elapsed().as_secs_f64(),
+                false,
+            )?;
+            self.measured = Instant::now();
+            self.frame_count = 0;
+        }
+        Ok(())
+    }
+
+    fn rate_time(&self) -> u64 {
+        self.rate_started.elapsed().as_millis() as u64
+    }
+
+    fn publish_rate(&self) {
+        let rate = self.rate.telemetry();
+        self.controls
+            .requested_bitrate
+            .store(rate.requested_kbps.unwrap_or(0) as i32, Ordering::Relaxed);
+        self.controls
+            .applied_bitrate
+            .store(rate.confirmed_kbps.unwrap_or(0) as i32, Ordering::Relaxed);
+        self.controls
+            .auto_active
+            .store(rate.auto_selected, Ordering::Relaxed);
+    }
+
+    fn report(&mut self, fps: f64, first: bool) -> io::Result<()> {
+        self.controls
+            .fps_milli
+            .store((fps * 1000.0) as i32, Ordering::Relaxed);
+        if let Some(pipe) = &mut self.telemetry {
+            pipe.report(
+                fps,
+                first,
+                self.controls.live_display,
+                self.rate.telemetry(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub fn run() -> io::Result<()> {
+    let config = Config::read()?;
+    let name = std::env::var("PIULINK_ENGINE_PIPE").ok().filter(|name| {
+        (10..=160).contains(&name.len())
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    });
+    let (sender, inbox) = mpsc::channel();
+    let ceiling = config
+        .bitrate_ceiling_kbps
+        .unwrap_or(config.bitrate_kbps)
+        .min(150_000);
+    let controls = Arc::new(Controls {
+        live_display: std::env::var_os("PIULINK_SESSION_DISPLAY_CONTROL")
+            .is_some_and(|value| value == "1"),
+        bitrate_ceiling: ceiling as i32,
+        requested_bitrate: AtomicI32::new(0),
+        applied_bitrate: AtomicI32::new(0),
+        rate_supported: AtomicBool::new(false),
+        can_restore_auto: config.auto_bitrate,
+        auto_active: AtomicBool::new(config.auto_bitrate),
+        painting: AtomicBool::new(true),
+        render_measurement: Mutex::default(),
+        muted: AtomicBool::new(false),
+        stats: AtomicBool::new(config.show_performance_overlay),
+        cursor_hidden: AtomicBool::new(false),
+        fps_milli: AtomicI32::new(0),
+        focused: AtomicBool::new(false),
+        microphone: (name.is_some()
+            && std::env::var_os("PIULINK_SESSION_MICROPHONE").is_some_and(|value| value == "1"))
+        .then(Mutex::default),
+        microphone_intent: AtomicI32::new(0),
+    });
+    let state = Box::new(State {
+        stop: Arc::new(AtomicBool::new(false)),
+        picture: Arc::new(Mutex::new(None)),
+        input: sender,
+        keys: RefCell::new(BTreeSet::new()),
+        mapping: RefCell::new(mappings::load().unwrap_or_default()),
+        buttons: RefCell::new(BTreeSet::new()),
+        mouse: Cell::new(None),
+        relative_mouse: RelativeMouse::default(),
+        absolute: config.desktop_mouse_mode,
+        windowed: Cell::new(None),
+        controls: controls.clone(),
+        chrome: RefCell::new(None),
+        show_toolbar: Cell::new(false),
+        hovered: Cell::new(Button::None),
+        pressed: Cell::new(Button::None),
+        phase: Cell::new("正在准备播放器…"),
+        failure: Cell::new(None),
+        tick: Cell::new(0),
+        playing: Cell::new(false),
+        presented: Cell::new(0),
+        user_closed: Cell::new(false),
+        virtual_pad: RefCell::new(None),
+        surface: RefCell::new(None),
+        surface_unavailable: Cell::new(false),
+        surface_monitor: Cell::new(0),
+        full_color_range: config.color_range == "full",
+        enable_vsync: config.enable_vsync.unwrap_or(true),
+        fullscreen_on_ready: Cell::new(matches!(
+            config.display_mode.as_str(),
+            "fullscreen" | "borderless"
+        )),
+    });
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(null());
+        let class_name = wide("PiuLinkRustPlayer");
+        let branded_icon = std::env::current_exe()
+            .ok()
+            .map(|path| {
+                let file = path.with_file_name("PiuLink.ico");
+                let icon_path: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
+                LoadImageW(
+                    null_mut(),
+                    icon_path.as_ptr(),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                ) as HICON
+            })
+            .filter(|icon| !icon.is_null());
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            hIcon: branded_icon.unwrap_or_else(|| LoadIconW(null_mut(), IDI_APPLICATION)),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class_name.as_ptr(),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let (width, height) = initial_size(config.width, config.height);
+        let window = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class_name.as_ptr(),
+            wide("PiuLink 串流").as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if window.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let gamepad_input = if config.show_virtual_gamepad {
+            VirtualPad::create(window, false).ok().map(|pad| {
+                let input = pad.input();
+                state.virtual_pad.replace(Some(pad));
+                input
+            })
+        } else {
+            None
+        };
+        state.chrome.replace(Some(Chrome::new(window)));
+        SetWindowLongPtrW(window, GWLP_USERDATA, (&*state as *const State) as isize);
+        Chrome::apply(window);
+        SetTimer(window, SPINNER, 140, None);
+        ShowWindow(window, SW_SHOWNORMAL);
+        let hdr_ready = if config.hdr {
+            let frame = letterbox(
+                state.viewport(window),
+                config.width.max(1) as i32,
+                config.height.max(1) as i32,
+            );
+            if let Ok(surface) = VideoSurface::new(window, frame, VideoColor::Hdr10) {
+                state.surface.replace(Some(surface));
+                true
+            } else {
+                state.failure.set(Some(
+                    "当前显示器无法使用 HDR。请在 Windows 设置中开启 HDR，或关闭串流 HDR。",
+                ));
+                false
+            }
+        } else {
+            false
+        };
+        let stop = state.stop.clone();
+        let mut hooks = Hooks {
+            window: window as usize,
+            frames: state.picture.clone(),
+            input: inbox,
+            telemetry: None,
+            telemetry_name: name,
+            measured: Instant::now(),
+            frame_count: 0,
+            controls,
+            pads: Pads::new(
+                config.multi_controller,
+                config.swap_gamepad_face_buttons,
+                config.gamepad_deadzone_percent,
+            ),
+            virtual_pad: gamepad_input,
+            background_gamepad: config.background_gamepad,
+            mute_on_focus_loss: config.mute_on_focus_loss,
+            hdr_ready,
+            sequence: 0,
+            rate: BitrateController::new(
+                config.auto_bitrate,
+                config.bitrate_kbps,
+                ceiling,
+                u32::from(config.fps),
+                config.hold_quality_on_loss,
+            ),
+            rate_started: Instant::now(),
+            rate_sampled: Instant::now(),
+        };
+        let _ = state.input.send(Input::Extension {
+            operation: 0,
+            value: 0,
+        });
+        let worker = thread::spawn(move || {
+            let result = config
+                .setup()
+                .and_then(|request| play(&request, &stop, &mut hooks));
+            let detail = match result.as_ref().map_err(io::Error::kind) {
+                Ok(()) => 0,
+                Err(io::ErrorKind::TimedOut) => 1,
+                Err(io::ErrorKind::Unsupported) => 2,
+                Err(_) => 3,
+            };
+            PostMessageW(hooks.window as HWND, SESSION_ENDED, detail, 0);
+            result
+        });
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        state.stop.store(true, Ordering::Release);
+        let result = worker
+            .join()
+            .map_err(|_| io::Error::other("Player worker ended unexpectedly"))?;
+        if state.user_closed.get() {
+            return Ok(());
+        }
+        result
+    }
+}
+
+unsafe extern "system" fn wndproc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let Some(state) = (GetWindowLongPtrW(window, GWLP_USERDATA) as *const State).as_ref() else {
+        return DefWindowProcW(window, message, wparam, lparam);
+    };
+    match message {
+        WM_NCCALCSIZE => return 0,
+        WM_NCHITTEST => {
+            let (x, y) = coordinates(lparam);
+            let mut position = POINT { x, y };
+            ScreenToClient(window, &mut position);
+            let area = client_area(window);
+            if let Some(chrome) = state.chrome.borrow().as_ref() {
+                return chrome.hit(
+                    area,
+                    position.x,
+                    position.y,
+                    state.windowed.get().is_some(),
+                    IsZoomed(window) != 0,
+                    state.playing.get(),
+                ) as LRESULT;
+            }
+        }
+        WM_GETMINMAXINFO => {
+            if let Some(info) = (lparam as *mut MINMAXINFO).as_mut() {
+                chrome::work_area(window, info);
+            }
+        }
+        WM_DPICHANGED => {
+            state.chrome.replace(Some(Chrome::new(window)));
+            if let Some(next) = (lparam as *const RECT).as_ref() {
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    next.left,
+                    next.top,
+                    next.right - next.left,
+                    next.bottom - next.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
+        WM_SIZE | WM_MOVE => {
+            if message == WM_SIZE {
+                if wparam == SIZE_MINIMIZED as usize {
+                    state.change_microphone(false);
+                }
+                state
+                    .controls
+                    .painting
+                    .store(wparam != SIZE_MINIMIZED as usize, Ordering::Relaxed);
+            }
+            if let Some(video) = state
+                .video_bounds(window)
+                .filter(|_| state.relative_mouse.active())
+            {
+                state.relative_mouse.update_clip(window, video);
+            }
+        }
+        WM_PAINT => state.paint(window),
+        WM_ERASEBKGND => return 1,
+        NEW_FRAME => {
+            if state.failure.get().is_some() {
+                return 0;
+            }
+            if !state.playing.replace(true) {
+                KillTimer(window, SPINNER);
+                state.hovered.set(Button::None);
+                state.pressed.set(Button::None);
+                if GetCapture() == window {
+                    ReleaseCapture();
+                }
+                if state.fullscreen_on_ready.replace(false) {
+                    state.toggle_fullscreen(window);
+                }
+                if let Some(pad) = state.virtual_pad.borrow().as_ref() {
+                    pad.set_enabled(true);
+                }
+            }
+            InvalidateRect(window, null(), 0);
+        }
+        STARTUP_PHASE => {
+            state
+                .phase
+                .set(if wparam == StartupPhase::Negotiating as usize {
+                    "正在协商串流参数…"
+                } else {
+                    "已连接，正在等待远端画面…"
+                });
+            InvalidateRect(window, null(), 0);
+        }
+        WM_TIMER if wparam == SPINNER => {
+            state.tick.set(state.tick.get().wrapping_add(1));
+            InvalidateRect(window, null(), 0);
+        }
+        SESSION_ENDED if !state.playing.get() || wparam != 0 => {
+            KillTimer(window, SPINNER);
+            state.playing.set(false);
+            if let Some(pad) = state.virtual_pad.borrow().as_ref() {
+                pad.set_enabled(false);
+            }
+            if let Ok(mut picture) = state.picture.lock() {
+                *picture = None;
+            }
+            let description = match wparam {
+                1 => "远端画面响应超时，请稍后重试。",
+                2 => "当前画质或串流模式无法启动。",
+                _ => "串流连接已结束，请返回设备页重试。",
+            };
+            if state.failure.get().is_none() {
+                state.failure.set(Some(description));
+            }
+            state.surface.borrow_mut().take();
+            state.release();
+            InvalidateRect(window, null(), 0);
+        }
+        SESSION_ENDED | WM_CLOSE => {
+            if message == WM_CLOSE && state.failure.get().is_none() {
+                state.user_closed.set(true);
+            }
+            state.stop.store(true, Ordering::Release);
+            state.release();
+            state.surface.borrow_mut().take();
+            DestroyWindow(window);
+        }
+        WM_DESTROY => PostQuitMessage(0),
+        WM_SETFOCUS => state.controls.focused.store(true, Ordering::Relaxed),
+        WM_KILLFOCUS => {
+            state.controls.focused.store(false, Ordering::Relaxed);
+            state.release();
+        }
+        WM_CAPTURECHANGED => state.pressed.set(Button::None),
+        MOUSE_LEAVE => {
+            state.mouse.set(None);
+            if (state.hovered.replace(Button::None) != Button::None)
+                | state.show_toolbar.replace(false)
+            {
+                InvalidateRect(window, null(), 0);
+            }
+        }
+        WM_SETCURSOR if lparam as u16 == HTCLIENT as u16 => {
+            let mut point = POINT::default();
+            if (state.relative_mouse.active()
+                || state.controls.cursor_hidden.load(Ordering::Relaxed))
+                && GetCursorPos(&mut point) != 0
+                && ScreenToClient(window, &mut point) != 0
+                && state.video_point(window, (point.x, point.y))
+            {
+                SetCursor(null_mut());
+                return 1;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let code = wparam as u8;
+            let released = matches!(message, WM_KEYUP | WM_SYSKEYUP);
+            let modifiers = modifiers() | if lparam & (1 << 24) != 0 { 0x10 } else { 0 };
+            if message == WM_SYSKEYDOWN && wparam == VK_F4 as usize {
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+            if wparam == VK_ESCAPE as usize && !state.playing.get() {
+                if released {
+                    PostMessageW(window, WM_CLOSE, 0, 0);
+                }
+            } else if code == b'Z' && modifiers & 7 == 7 && state.playing.get() && !state.absolute {
+                if released {
+                    state.release();
+                }
+            } else if code == b'O' && modifiers & 7 == 7 && state.playing.get() {
+                if released {
+                    state.open_menu(window);
+                }
+            } else if wparam == VK_F11 as usize && state.playing.get() {
+                if released {
+                    state.toggle_fullscreen(window);
+                }
+            } else if wparam == VK_ESCAPE as usize
+                && GetKeyState(VK_CONTROL as i32) < 0
+                && GetKeyState(VK_MENU as i32) < 0
+            {
+                if released {
+                    PostMessageW(window, WM_CLOSE, 0, 0);
+                }
+            } else if state.playing.get() && released {
+                if state.keys.borrow_mut().remove(&code) {
+                    state.map_key(code, released, modifiers, 0);
+                }
+            } else if state.playing.get() {
+                state.keys.borrow_mut().insert(code);
+                state.map_key(code, released, modifiers, 0);
+            }
+        }
+        WM_INPUT => {
+            if let Some((x, y)) = state.relative_mouse.movement(wparam, lparam) {
+                state.enqueue(Input::Relative { x, y });
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        WM_MOUSEMOVE => {
+            let point = coordinates(lparam);
+            let mut tracking = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: window,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut tracking);
+            let toolbar = state.playing.get()
+                && state.windowed.get().is_some()
+                && state.chrome.borrow().as_ref().is_some_and(|chrome| {
+                    chrome.fullscreen_hover(client_area(window), point, state.show_toolbar.get())
+                });
+            let toolbar_changed = state.show_toolbar.replace(toolbar) != toolbar;
+            let hover = state.local_button(window, point);
+            if state.hovered.replace(hover) != hover || toolbar_changed {
+                InvalidateRect(window, null(), 0);
+            }
+            if state.video_point(window, point) {
+                state.move_mouse(window, point);
+            } else {
+                state.mouse.set(None);
+            }
+        }
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONUP
+        | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP => {
+            let point = coordinates(lparam);
+            if message == WM_LBUTTONUP {
+                let pressed = state.pressed.replace(Button::None);
+                if pressed != Button::None {
+                    ReleaseCapture();
+                    if state.local_button(window, point) == pressed {
+                        state.click_local(window, pressed);
+                    }
+                    return 0;
+                }
+            }
+            if message == WM_LBUTTONDOWN {
+                let local = state.local_button(window, point);
+                if local != Button::None {
+                    state.pressed.set(local);
+                    SetCapture(window);
+                    return 0;
+                }
+            }
+            let button = match message {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
+                WM_MBUTTONDOWN | WM_MBUTTONUP => 2,
+                WM_RBUTTONDOWN | WM_RBUTTONUP => 3,
+                _ => 3 + ((wparam >> 16) as u8).clamp(1, 2),
+            };
+            let released = matches!(
+                message,
+                WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP
+            );
+            if released {
+                if !state.buttons.borrow_mut().remove(&button) {
+                    return 0;
+                }
+            } else {
+                if !state.video_point(window, point) {
+                    return 0;
+                }
+                SetFocus(window);
+                if button == 1 && !state.absolute && !state.relative_mouse.active() {
+                    if let Some(video) = state.video_bounds(window) {
+                        if state.relative_mouse.capture(window, video) {
+                            SetCursor(null_mut());
+                        } else {
+                            state.mouse.set(Some(point));
+                        }
+                    }
+                }
+                state.buttons.borrow_mut().insert(button);
+            }
+            state.enqueue(Input::Button { button, released });
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if state.playing.get() => {
+            let (x, y) = coordinates(lparam);
+            let mut point = POINT { x, y };
+            if ScreenToClient(window, &mut point) != 0
+                && state.video_point(window, (point.x, point.y))
+            {
+                state.enqueue(Input::Scroll {
+                    amount: (wparam >> 16) as i16,
+                    horizontal: message == WM_MOUSEHWHEEL,
+                });
+            }
+        }
+        _ => return DefWindowProcW(window, message, wparam, lparam),
+    }
+    0
+}
+
+impl State {
+    fn enqueue(&self, event: Input) {
+        let _ = self.input.send(event);
+    }
+
+    fn map_key(&self, source: u8, released: bool, modifiers: u8, flags: u8) {
+        if let Some(event) = self
+            .mapping
+            .borrow_mut()
+            .event(source, !released, modifiers, flags)
+        {
+            self.enqueue(Input::Key {
+                code: event.key,
+                released,
+                modifiers: event.modifiers,
+                flags: event.flags,
+            });
+        }
+    }
+
+    unsafe fn viewport(&self, window: HWND) -> RECT {
+        let area = client_area(window);
+        self.chrome.borrow().as_ref().map_or(area, |chrome| {
+            chrome.viewport(area, self.windowed.get().is_some())
+        })
+    }
+
+    unsafe fn local_button(&self, window: HWND, point: (i32, i32)) -> Button {
+        self.chrome
+            .borrow()
+            .as_ref()
+            .map_or(Button::None, |chrome| {
+                chrome.button(
+                    client_area(window),
+                    point,
+                    self.windowed.get().is_some(),
+                    !self.playing.get(),
+                    self.show_toolbar.get(),
+                )
+            })
+    }
+
+    unsafe fn click_local(&self, window: HWND, button: Button) {
+        match button {
+            Button::None => {}
+            Button::Controls => self.open_menu(window),
+            Button::Minimize => {
+                ShowWindow(window, SW_MINIMIZE);
+            }
+            Button::Maximize => {
+                let command = if IsZoomed(window) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindow(window, command);
+            }
+            Button::Close | Button::Leave => {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
+    unsafe fn video_point(&self, window: HWND, (x, y): (i32, i32)) -> bool {
+        if !self.playing.get() {
+            return false;
+        }
+        self.video_bounds(window).is_some_and(|video| {
+            (video.left..video.right).contains(&x) && (video.top..video.bottom).contains(&y)
+        }) && self.local_button(window, (x, y)) == Button::None
+    }
+
+    unsafe fn open_menu(&self, window: HWND) {
+        self.release();
+        let controls = &self.controls;
+        let bitrate_supported = controls.rate_supported.load(Ordering::Acquire);
+        let state = stream_bar::MenuState {
+            chinese: true,
+            fullscreen: self.windowed.get().is_some(),
+            stats: controls.stats.load(Ordering::Relaxed),
+            muted: controls.muted.load(Ordering::Relaxed),
+            local_cursor_available: self.absolute,
+            live_display: controls.live_display,
+            ceiling_kbps: if bitrate_supported {
+                controls.bitrate_ceiling
+            } else {
+                0
+            },
+            requested_kbps: controls.requested_bitrate.load(Ordering::Relaxed),
+            applied_kbps: controls.applied_bitrate.load(Ordering::Acquire),
+            can_restore_auto: controls.can_restore_auto && bitrate_supported,
+            auto_active: controls.auto_active.load(Ordering::Relaxed),
+        };
+        let mic = controls
+            .microphone
+            .as_ref()
+            .and_then(|mic| mic.lock().ok())
+            .map(|mic| mic.clone());
+        let microphone = mic.as_ref().map(|mic| stream_bar::MicrophoneMenu {
+            enabled: matches!(mic.state, MicrophoneState::Starting | MicrophoneState::On),
+            waiting: mic.state == MicrophoneState::Stopping,
+            detail: &mic.detail,
+        });
+        let area = client_area(window);
+        let anchor = self
+            .chrome
+            .borrow()
+            .as_ref()
+            .map_or((area.right / 2, 40), |chrome| {
+                chrome.menu_anchor(area, self.windowed.get().is_some())
+            });
+        let action = stream_bar::native_menu(window, &state, anchor, microphone);
+        match action.kind {
+            1 => self.toggle_fullscreen(window),
+            2 => {
+                controls.stats.fetch_xor(true, Ordering::Relaxed);
+            }
+            3 => {
+                controls.muted.fetch_xor(true, Ordering::Relaxed);
+            }
+            4 => {
+                ShowWindow(window, SW_MINIMIZE);
+            }
+            5 => {
+                let was_hidden = controls.cursor_hidden.fetch_xor(true, Ordering::Relaxed);
+                self.enqueue(Input::Extension {
+                    operation: 4,
+                    value: u32::from(was_hidden),
+                });
+                SetCursor(if was_hidden {
+                    LoadCursorW(null_mut(), IDC_ARROW)
+                } else {
+                    null_mut()
+                });
+            }
+            6 => stream_bar::pl_client_stream_display_queue(action.value),
+            7 if action.value == -1 || (500..=controls.bitrate_ceiling).contains(&action.value) => {
+                let rate = if action.value == -1 {
+                    controls.bitrate_ceiling
+                } else {
+                    action.value
+                };
+                controls.requested_bitrate.store(rate, Ordering::Relaxed);
+                self.enqueue(Input::Extension {
+                    operation: 1,
+                    value: rate as u32,
+                });
+            }
+            7 if action.value == 0 => self.enqueue(Input::Extension {
+                operation: 2,
+                value: 2,
+            }),
+            8 => {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+            9 => {
+                let enable = mic.is_some_and(|mic| {
+                    matches!(mic.state, MicrophoneState::Off | MicrophoneState::Failed)
+                });
+                self.change_microphone(enable);
+            }
+            _ => {}
+        }
+        InvalidateRect(window, null(), 0);
+    }
+
+    fn change_microphone(&self, enable: bool) {
+        let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) else {
+            return;
+        };
+        match (enable, mic.state) {
+            (true, MicrophoneState::Off | MicrophoneState::Failed) => {
+                mic.state = MicrophoneState::Starting;
+                mic.detail = "正在连接主机的麦克风通道…".into();
+                self.controls.microphone_intent.store(1, Ordering::Release);
+            }
+            (false, MicrophoneState::Starting | MicrophoneState::On) => {
+                mic.state = MicrophoneState::Stopping;
+                mic.detail = "正在关闭麦克风…".into();
+                self.controls.microphone_intent.store(-1, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
+    fn release(&self) {
+        unsafe {
+            self.relative_mouse.release();
+        }
+        for code in std::mem::take(&mut *self.keys.borrow_mut()) {
+            self.map_key(code, true, 0, 0);
+        }
+        self.mapping.borrow_mut().clear();
+        for button in std::mem::take(&mut *self.buttons.borrow_mut()) {
+            self.enqueue(Input::Button {
+                button,
+                released: true,
+            });
+        }
+        self.mouse.set(None);
+    }
+
+    unsafe fn move_mouse(&self, window: HWND, (x, y): (i32, i32)) {
+        if self.absolute {
+            if let Some(ratio) = self.video_bounds(window) {
+                if x >= ratio.left && x < ratio.right && y >= ratio.top && y < ratio.bottom {
+                    self.enqueue(Input::Position {
+                        x: x - ratio.left,
+                        y: y - ratio.top,
+                        width: ratio.right - ratio.left,
+                        height: ratio.bottom - ratio.top,
+                    });
+                }
+            }
+        } else if let Some((previous_x, previous_y)) = self.mouse.get() {
+            self.mouse.set(Some((x, y)));
+            if (x, y) != (previous_x, previous_y) {
+                self.enqueue(Input::Relative {
+                    x: x - previous_x,
+                    y: y - previous_y,
+                });
+            }
+        }
+    }
+
+    unsafe fn video_bounds(&self, window: HWND) -> Option<RECT> {
+        let viewport = self.viewport(window);
+        self.picture
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32))
+    }
+
+    unsafe fn toggle_fullscreen(&self, window: HWND) {
+        self.release();
+        self.show_toolbar.set(false);
+        if let Some(placement) = self.windowed.take() {
+            Chrome::set_fullscreen(window, false);
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN) as isize,
+            );
+            SetWindowPlacement(window, &placement);
+            SetWindowPos(
+                window,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        } else {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(window, &mut placement) == 0 {
+                return;
+            }
+            let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return;
+            }
+            self.windowed.set(Some(placement));
+            Chrome::set_fullscreen(window, true);
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as isize,
+            );
+            let rect = info.rcMonitor;
+            SetWindowPos(
+                window,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    unsafe fn draw_surface(
+        &self,
+        window: HWND,
+        picture: &Picture,
+        area: RECT,
+        overlays: [Option<RECT>; 2],
+    ) -> bool {
+        if self.surface_unavailable.get() {
+            return false;
+        }
+        let mut surface = self.surface.borrow_mut();
+        if surface.is_none() {
+            let color = if picture.hdr {
+                VideoColor::Hdr10
+            } else if self.full_color_range {
+                VideoColor::Bt709Full
+            } else {
+                VideoColor::Bt709Limited
+            };
+            *surface = VideoSurface::new(window, area, color).ok();
+        }
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) as isize;
+        let moved = self.surface_monitor.replace(monitor) != monitor;
+        let succeeded = surface.as_mut().is_some_and(|surface| {
+            let frame = (picture.width, picture.height);
+            (!moved || surface.monitor_changed().is_ok())
+                && surface.clip_overlays(area, overlays).is_ok()
+                && surface
+                    .present_with_vsync(&picture.bytes, frame, area, self.enable_vsync)
+                    .is_ok()
+        });
+        if !succeeded {
+            surface.take();
+            self.surface_unavailable.set(true);
+        }
+        succeeded
+    }
+
+    unsafe fn paint(&self, window: HWND) {
+        let rect = client_area(window);
+        let chrome = self.chrome.borrow();
+        let fullscreen = self.windowed.get().is_some();
+        let viewport = chrome
+            .as_ref()
+            .map_or(rect, |skin| skin.viewport(rect, fullscreen));
+        let mut frame = self
+            .picture
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .filter(|_| self.failure.get().is_none());
+        let fps = self.controls.fps_milli.load(Ordering::Relaxed);
+        let toolbar = chrome
+            .as_ref()
+            .filter(|_| fullscreen && self.show_toolbar.get())
+            .map(|skin| skin.fullscreen_panel(viewport));
+        let stats = chrome
+            .as_ref()
+            .filter(|_| fps > 0 && self.controls.stats.load(Ordering::Relaxed))
+            .map(|skin| skin.fps_panel(viewport));
+        let target = frame
+            .as_ref()
+            .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32));
+        let now = Instant::now();
+        let on_gpu = match (frame.as_ref(), target) {
+            (Some(frame), Some(target)) if self.controls.painting.load(Ordering::Relaxed) => {
+                self.draw_surface(window, frame, target, [toolbar, stats])
+            }
+            _ => false,
+        };
+        if !on_gpu
+            && frame.as_ref().is_some_and(|frame| frame.hdr)
+            && self.controls.painting.load(Ordering::Relaxed)
+        {
+            self.failure.set(Some(
+                "无法继续 HDR 播放。请检查当前显示器的 Windows HDR 设置。",
+            ));
+            self.stop.store(true, Ordering::Release);
+            frame = None;
+        }
+        let mut update = PAINTSTRUCT::default();
+        let dc = BeginPaint(window, &mut update);
+        if dc.is_null() {
+            return;
+        }
+        if let Some(skin) = chrome.as_ref().filter(|_| !fullscreen) {
+            skin.paint_title(
+                dc,
+                rect,
+                self.hovered.get(),
+                IsZoomed(window) != 0,
+                self.playing.get(),
+            );
+        }
+        if let (Some(frame), Some(target)) = (frame, target) {
+            if on_gpu
+                || target.left != viewport.left
+                || target.top != viewport.top
+                || target.right != viewport.right
+                || target.bottom != viewport.bottom
+            {
+                FillRect(dc, &viewport, GetStockObject(BLACK_BRUSH) as HBRUSH);
+            }
+            let painted = on_gpu
+                || (!frame.hdr
+                    && frame
+                        .bitmap
+                        .get_or_init(|| Bitmap::from_frame(&frame, self.full_color_range))
+                        .draw(dc, target));
+            if painted && frame.serial != self.presented.replace(frame.serial) {
+                if let Ok(mut render) = self.controls.render_measurement.lock() {
+                    render.0 = render.0.saturating_add(1);
+                    render.1 += now.elapsed();
+                }
+            }
+            if let Some(skin) = chrome.as_ref() {
+                if toolbar.is_some() {
+                    skin.paint_fullscreen_controls(dc, viewport, self.hovered.get());
+                }
+                if let Some(panel) = stats {
+                    skin.paint_fps(dc, panel, f64::from(fps) / 1000.0);
+                }
+            }
+        } else if let Some(skin) = chrome.as_ref() {
+            skin.paint_wait(
+                dc,
+                viewport,
+                self.phase.get(),
+                self.failure.get(),
+                self.tick.get(),
+                self.hovered.get(),
+            );
+        }
+        EndPaint(window, &update);
+    }
+}
+
+unsafe fn client_area(window: HWND) -> RECT {
+    let mut area = RECT::default();
+    GetClientRect(window, &mut area);
+    area
+}
+
+unsafe fn initial_size(render_width: u32, render_height: u32) -> (i32, i32) {
+    let dpi = GetDpiForSystem().max(96) as i32;
+    let mut width = (render_width.min(1440) as i32).max(620 * dpi / 96);
+    let mut height = (render_height.min(960) as i32).max(430 * dpi / 96);
+    let mut work = RECT::default();
+    if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) != 0 {
+        width = width.min(work.right - work.left);
+        height = height.min(work.bottom - work.top);
+    }
+    (width, height)
+}
+
+fn letterbox(area: RECT, width: i32, height: i32) -> RECT {
+    let wide = (area.right - area.left).max(1);
+    let tall = (area.bottom - area.top).max(1);
+    let (w, h) = if wide * height <= tall * width {
+        (wide, (wide * height / width).max(1))
+    } else {
+        ((tall * width / height).max(1), tall)
+    };
+    let x = area.left + (wide - w) / 2;
+    let y = area.top + (tall - h) / 2;
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+fn coordinates(value: LPARAM) -> (i32, i32) {
+    (i32::from(value as i16), i32::from((value >> 16) as i16))
+}
+
+unsafe fn modifiers() -> u8 {
+    let pressed = |code| GetKeyState(i32::from(code)) < 0;
+    u8::from(pressed(VK_SHIFT))
+        | u8::from(pressed(VK_CONTROL)) << 1
+        | u8::from(pressed(VK_MENU)) << 2
+        | u8::from(pressed(VK_LWIN) || pressed(VK_RWIN)) << 3
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
+
+struct Bitmap {
+    width: i32,
+    height: i32,
+    pixels: Vec<u32>,
+}
+
+impl Bitmap {
+    unsafe fn draw(&self, dc: HDC, rect: RECT) -> bool {
+        let bitmap = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: self.width,
+                biHeight: -self.height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchDIBits(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            0,
+            0,
+            self.width,
+            self.height,
+            self.pixels.as_ptr().cast(),
+            &bitmap,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        ) > 0
+    }
+
+    fn from_frame(frame: &Picture, full_range: bool) -> Self {
+        let width = frame.width as usize;
+        let height = frame.height as usize;
+        let (y, uv) = frame.bytes.split_at(width * height);
+        let mut pixels = Vec::with_capacity(y.len());
+        let (offset, gain, red, green_cb, green_cr, blue) = if full_range {
+            (0, 256, 403, 48, 120, 475)
+        } else {
+            (16, 298, 459, 55, 136, 541)
+        };
+        for (row, luma) in y.chunks_exact(width).enumerate() {
+            let chroma = &uv[(row / 2) * width..(row / 2 + 1) * width];
+            for (pair, uv) in luma.chunks_exact(2).zip(chroma.chunks_exact(2)) {
+                let cb = i32::from(uv[0]) - 128;
+                let cr = i32::from(uv[1]) - 128;
+                for &sample in pair {
+                    let luma = gain * (i32::from(sample) - offset).max(0);
+                    let clamp = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u32;
+                    let r = clamp(luma + red * cr);
+                    let g = clamp(luma - green_cb * cb - green_cr * cr);
+                    let b = clamp(luma + blue * cb);
+                    pixels.push(b | g << 8 | r << 16);
+                }
+            }
+        }
+        Self {
+            width: frame.width as i32,
+            height: frame.height as i32,
+            pixels,
+        }
+    }
+}

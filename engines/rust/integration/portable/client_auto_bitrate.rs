@@ -23,7 +23,7 @@ pub struct ThroughputHistory {
 }
 
 impl ThroughputHistory {
-    fn observe(&mut self, now_ms: u64, received_kbps: u32) -> u32 {
+    pub(crate) fn observe(&mut self, now_ms: u64, received_kbps: u32) -> u32 {
         while self
             .samples
             .front()
@@ -142,7 +142,7 @@ impl AutoBitrate {
         Self::new_with_options(initial, ceiling, fps, false)
     }
 
-    fn new_with_options(
+    pub(crate) fn new_with_options(
         initial: u32,
         ceiling: u32,
         fps: u32,
@@ -174,7 +174,7 @@ impl AutoBitrate {
         })
     }
 
-    fn set_fps(&mut self, fps: u32) {
+    pub(crate) fn set_fps(&mut self, fps: u32) {
         if !(15..=240).contains(&fps) || self.fps == fps {
             return;
         }
@@ -184,6 +184,7 @@ impl AutoBitrate {
         self.queue_delay.reset_windows();
     }
 
+    #[cfg(test)]
     fn observe(
         &mut self,
         now_ms: u64,
@@ -210,7 +211,7 @@ impl AutoBitrate {
         )
     }
 
-    fn observe_with_received_fps(
+    pub(crate) fn observe_with_received_fps(
         &mut self,
         now_ms: u64,
         acknowledged: u32,

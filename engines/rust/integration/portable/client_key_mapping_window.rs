@@ -63,16 +63,16 @@ extern "system" {
 
 #[repr(C)]
 pub struct CatalogKey {
-    code: u16,
-    label: *const u16,
-    length: usize,
+    pub(crate) code: u16,
+    pub(crate) label: *const u16,
+    pub(crate) length: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]
 pub struct KeyMapping {
-    source: u16,
-    target: u16,
+    pub(crate) source: u16,
+    pub(crate) target: u16,
 }
 
 struct Key {

@@ -95,6 +95,25 @@ fn subnet_mask(prefix: u8) -> u32 {
     u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
 }
 
+pub(crate) fn is_local_approval_route(source: IpAddr, target: IpAddr) -> bool {
+    let (IpAddr::V4(source), IpAddr::V4(target)) = (source.to_canonical(), target.to_canonical())
+    else {
+        return false;
+    };
+    if source.octets()[..2] != [192, 168] || target.octets()[..2] != [192, 168] {
+        return false;
+    }
+    ipv4_interfaces().is_ok_and(|interfaces| {
+        interfaces.iter().any(|interface| {
+            if !interface.active || interface.address != source || interface.prefix == 0 {
+                return false;
+            }
+            let mask = subnet_mask(interface.prefix);
+            u32::from(source) & mask == u32::from(target) & mask
+        })
+    })
+}
+
 fn direct_http(timeout: Duration) -> Agent {
     Agent::config_builder()
         .max_redirects(0)
@@ -155,15 +174,22 @@ fn parse_host_id(xml: &roxmltree::Document<'_>) -> Option<Uuid> {
         .ok()
 }
 
-pub(super) struct Invite<'a> {
+pub(crate) struct Invite<'a> {
     authority: &'a str,
-    room: &'a str,
-    host_id: Uuid,
+    pub(crate) room: &'a str,
+    pub(crate) host_id: Uuid,
+    pub(crate) host_key: Option<&'a str>,
+    pub(crate) access_secret: Option<&'a str>,
     hints: Vec<IpAddr>,
 }
 
+pub(crate) enum DirectInviteError {
+    Unavailable,
+    Invalid(String),
+}
+
 impl<'a> Invite<'a> {
-    pub(super) fn parse(input: &'a str) -> Result<Self, String> {
+    pub(crate) fn parse(input: &'a str) -> Result<Self, String> {
         let invalid = || "请输入从 PiuLink Host 复制的完整邀请链接。".to_owned();
         let (service, fragment) = input
             .trim()
@@ -185,15 +211,15 @@ impl<'a> Invite<'a> {
         let parts: Vec<_> = fragment.splitn(5, '.').collect();
         let is_lower_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
         let is_upper_hex = |byte: u8| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte);
-        let (room, id, hints) = match parts.as_slice() {
-            [room, id] => (*room, *id, ""),
+        let (room, id, host_key, access_secret, hints) = match parts.as_slice() {
+            [room, id] => (*room, *id, None, None, ""),
             [room, id, key, secret, hints]
                 if key.len() == 64
                     && key.bytes().all(is_upper_hex)
                     && secret.len() == 64
                     && secret.bytes().all(is_upper_hex) =>
             {
-                (*room, *id, *hints)
+                (*room, *id, Some(*key), Some(*secret), *hints)
             }
             _ => return Err(invalid()),
         };
@@ -225,14 +251,54 @@ impl<'a> Invite<'a> {
             authority,
             room,
             host_id,
+            host_key,
+            access_secret,
             hints,
         })
     }
 
     pub(super) fn resolve(&self, cancelled: &AtomicBool) -> Result<Endpoint, SaveError> {
+        self.resolve_direct("", cancelled)
+            .map_err(|error| match error {
+                DirectInviteError::Unavailable => SaveError::InviteRouteUnavailable,
+                DirectInviteError::Invalid(message) => SaveError::Other(message),
+            })
+    }
+
+    pub(crate) fn service_base(&self) -> String {
+        format!("https://{}/piulink/", self.authority.to_ascii_lowercase())
+    }
+
+    pub(crate) fn verify_route(&self, endpoint: &Endpoint) -> bool {
+        server_info(
+            &direct_http(Duration::from_secs(3)),
+            endpoint,
+            parse_host_id,
+        ) == Some(self.host_id)
+    }
+
+    pub(crate) fn resolve_direct(
+        &self,
+        cached: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<Endpoint, DirectInviteError> {
+        use DirectInviteError::{Invalid, Unavailable};
         let direct = direct_http(Duration::from_secs(3));
-        check_cancelled(cancelled)?;
-        if let Some(endpoint) = self.probe(&direct, self.hints.iter().copied(), cancelled)? {
+        check_cancelled(cancelled).map_err(Invalid)?;
+        if let Some(cached) = cached
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .ok()
+            .filter(|ip| is_candidate(*ip))
+        {
+            if let Some(endpoint) = self.probe(&direct, [cached], cancelled).map_err(Invalid)? {
+                return Ok(endpoint);
+            }
+        }
+        if let Some(endpoint) = self
+            .probe(&direct, self.hints.iter().copied(), cancelled)
+            .map_err(Invalid)?
+        {
             return Ok(endpoint);
         }
 
@@ -248,40 +314,45 @@ impl<'a> Invite<'a> {
             .timeout_global(Some(Duration::from_secs(6)))
             .build()
             .into();
-        let service = format!("https://{}/piulink/v1/resolve", self.authority);
+        let service = format!("{}v1/resolve", self.service_base());
         let authorization = Zeroizing::new(format!("Bearer {}", self.room));
-        let mut header =
-            ureq::http::HeaderValue::from_str(&authorization).map_err(|_| "邀请凭据无效。")?;
+        let mut header = ureq::http::HeaderValue::from_str(&authorization)
+            .map_err(|_| Invalid("邀请凭据无效。".into()))?;
         header.set_sensitive(true);
         let response = directory
             .post(service)
             .header("Authorization", header)
             .send_empty();
-        check_cancelled(cancelled)?;
+        check_cancelled(cancelled).map_err(Invalid)?;
         let response = match response {
             Err(ureq::Error::StatusCode(404)) => {
-                return Err("邀请已关闭或主机离线。请在被控端检查邀请状态。".into())
+                return Err(Invalid(
+                    "邀请已关闭或主机离线。请在被控端检查邀请状态。".into(),
+                ))
             }
+            Err(ureq::Error::StatusCode(408 | 502 | 503 | 504)) => return Err(Unavailable),
+            Err(error) if !matches!(error, ureq::Error::StatusCode(_)) => return Err(Unavailable),
             Ok(response) if response.status().is_success() => response,
-            _ => return Err("暂时无法访问邀请服务。请检查网络连接。".into()),
+            _ => return Err(Invalid("暂时无法访问邀请服务。请检查网络连接。".into())),
         };
         let presence: Presence = response
             .into_body()
             .into_with_config()
             .limit(4096)
             .read_json()
-            .map_err(|_| "邀请服务返回了无效的主机信息。")?;
+            .map_err(|_| Invalid("邀请服务返回了无效的主机信息。".into()))?;
         if presence.host_id.parse::<Uuid>().ok() != Some(self.host_id)
             || !(1..=13).contains(&presence.addresses.len())
         {
-            return Err("邀请与服务返回的主机信息不符。".into());
+            return Err(Invalid("邀请与服务返回的主机信息不符。".into()));
         }
         let addresses = presence
             .addresses
             .iter()
             .filter_map(|address| address.parse::<IpAddr>().ok());
-        self.probe(&direct, addresses, cancelled)?
-            .ok_or(SaveError::InviteRouteUnavailable)
+        self.probe(&direct, addresses, cancelled)
+            .map_err(Invalid)?
+            .ok_or(Unavailable)
     }
 
     fn probe(
@@ -378,7 +449,7 @@ fn wake_error(error: io::Error) -> String {
     format!("无法打开网络唤醒套接字（{error}）。")
 }
 
-fn magic_packet(mac: &str) -> Option<[u8; 102]> {
+pub(super) fn magic_packet(mac: &str) -> Option<[u8; 102]> {
     let compact: String = mac.chars().filter(|ch| ch.is_ascii_hexdigit()).collect();
     if compact.len() != 12
         || mac

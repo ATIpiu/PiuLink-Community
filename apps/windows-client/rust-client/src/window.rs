@@ -2,6 +2,7 @@ use crate::{
     auth_dialog::{authorize, Choice},
     commands::{Action, Answer, Backend, Device, Display, Prompt, Reply, StreamSettings},
     native_files::FileReceiver,
+    settings::{self, Appearance, Layout as SettingsLayout},
     window_style::{self as style, Bounds, Brushes, Fonts},
 };
 use rand::Rng;
@@ -68,7 +69,20 @@ const STATUS: u16 = 126;
 const DEVICES_LABEL: u16 = 127;
 const SELECTED_DEVICE: u16 = 128;
 const SELECTED_DETAIL: u16 = 129;
+const ADVANCED_PROFILE: u16 = 130;
+const RESOLUTION_PRESET: u16 = 131;
+const FPS_PRESET: u16 = 135;
+const RESOLUTION_FIELD: u16 = 139;
+const FPS_FIELD: u16 = 140;
+const RESOLUTION_PRESETS: [(&str, &str); 4] = [
+    ("720p", "1280x720"),
+    ("1080p", "1920x1080"),
+    ("1440p", "2560x1440"),
+    ("4K", "3840x2160"),
+];
+const FPS_PRESETS: [&str; 4] = ["30", "60", "90", "120"];
 const ACTIVATE: u32 = WM_APP + 2;
+const OPEN_LOCAL_ACCESS: u32 = WM_APP + 3;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
@@ -84,6 +98,7 @@ pub fn run() {
         let Ok(executable) = std::env::current_exe() else {
             return;
         };
+        let local_access = std::env::args_os().any(|arg| arg == "--local-access");
         let instance = GetModuleHandleW(null());
         let class_name = wide("PiuLinkRustClient");
         let mutex_name = wide("Local\\ATIPiuLabs.PiuLink.NativeController");
@@ -93,7 +108,7 @@ pub fn run() {
             for _ in 0..20 {
                 let existing = FindWindowW(class_name.as_ptr(), null());
                 if !existing.is_null() {
-                    PostMessageW(existing, ACTIVATE, 0, 0);
+                    PostMessageW(existing, ACTIVATE, usize::from(local_access), 0);
                     SetForegroundWindow(existing);
                     return;
                 }
@@ -161,9 +176,12 @@ pub fn run() {
         if root.is_null() {
             return;
         }
-        let brushes = Rc::new(Brushes::new());
+        let appearance = Appearance::load();
+        let brushes = Rc::new(RefCell::new(Brushes::new(style::Colors::load(
+            appearance.dark(),
+        ))));
         let state = Box::new(WindowData {
-            model: RefCell::new(Window::new(root, executable, brushes.clone())),
+            model: RefCell::new(Window::new(root, executable, brushes.clone(), appearance)),
             brushes,
         });
         SetWindowLongPtrW(root, GWLP_USERDATA, (&*state as *const WindowData) as isize);
@@ -177,6 +195,10 @@ pub fn run() {
             }
         }
         ShowWindow(root, SW_SHOWNORMAL);
+        if local_access {
+            PostMessageW(root, ACTIVATE, 1, 0);
+        }
+        thread::spawn(|| settings::record_event("app.start"));
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             if IsDialogMessageW(root, &message) == 0 {
@@ -191,7 +213,7 @@ struct InstanceMutex(windows_sys::Win32::Foundation::HANDLE);
 
 struct WindowData {
     model: RefCell<Window>,
-    brushes: Rc<Brushes>,
+    brushes: Rc<RefCell<Brushes>>,
 }
 
 impl Drop for InstanceMutex {
@@ -214,7 +236,15 @@ unsafe extern "system" fn window_proc(
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
-        SetForegroundWindow(hwnd);
+        let popup = GetLastActivePopup(hwnd);
+        if popup != hwnd && !popup.is_null() && IsWindowVisible(popup) != 0 {
+            SetForegroundWindow(popup);
+        } else {
+            SetForegroundWindow(hwnd);
+            if wparam == 1 {
+                PostMessageW(hwnd, OPEN_LOCAL_ACCESS, 0, 0);
+            }
+        }
         return 0;
     }
     let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
@@ -229,10 +259,26 @@ unsafe extern "system" fn window_proc(
         }
         if matches!(
             message,
+            settings::APPEARANCE_CHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED
+        ) {
+            let appearance = Appearance::load();
+            let colors = style::Colors::load(appearance.dark());
+            if let Ok(mut brushes) = state.brushes.try_borrow_mut() {
+                if brushes.colors != colors {
+                    *brushes = Brushes::new(colors);
+                }
+            }
+            if let Ok(mut model) = state.model.try_borrow_mut() {
+                model.appearance = appearance;
+                model.layout();
+            }
+        }
+        if matches!(
+            message,
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
         ) {
             return presentation::control_color(
-                &state.brushes,
+                &state.brushes.borrow(),
                 message,
                 wparam as HDC,
                 lparam as HWND,
@@ -279,6 +325,10 @@ unsafe extern "system" fn window_proc(
                     state.command(wparam as u16, (wparam >> 16) as u16);
                     return 0;
                 }
+                OPEN_LOCAL_ACCESS => {
+                    state.open_local_access();
+                    return 0;
+                }
                 WM_CLOSE => {
                     if let Some(cancel) = &state.cancel {
                         cancel.store(true, Ordering::Relaxed);
@@ -301,17 +351,18 @@ struct Window {
     executable: PathBuf,
     controls: Controls,
     fonts: Fonts,
-    brushes: Rc<Brushes>,
+    brushes: Rc<RefCell<Brushes>>,
+    appearance: Appearance,
     page: Page,
-    pending_desktop: bool,
     editing_device: Option<String>,
-    file_receiver: Option<FileReceiver>,
+    file_receiver: Option<ActiveFileReceiver>,
     saved: Vec<Device>,
     discovered: Vec<Device>,
     visible: Vec<Device>,
     apps: Vec<String>,
     displays: Vec<Display>,
     display_choice: Option<String>,
+    profile_extras: crate::profile_settings::StreamExtras,
     sender: mpsc::Sender<WorkerMessage>,
     receiver: mpsc::Receiver<WorkerMessage>,
     cancel: Option<Arc<AtomicBool>>,
@@ -328,8 +379,13 @@ enum WorkerMessage {
 
 enum FileOutcome {
     Sent,
-    Listening(FileReceiver),
+    Listening(ActiveFileReceiver),
     Cancelled,
+}
+
+struct ActiveFileReceiver {
+    listener: FileReceiver,
+    _route: Option<crate::invite::Route>,
 }
 
 unsafe fn complete_worker(hwnd: HWND, state: &RefCell<Window>) {
@@ -396,6 +452,11 @@ unsafe fn prompt_answer(hwnd: HWND, mut prompt: Prompt, active: bool) -> Answer 
                 answer.decision = "approve";
             }
         }
+        "streamReplace" => {
+            if confirm(hwnd, "远端已有其他应用运行。结束它并打开所选应用？") {
+                answer.decision = "approve";
+            }
+        }
         "authorize" => match authorize(hwnd, &prompt.host, &prompt.fingerprint, &prompt.status) {
             Choice::Cancel => {}
             Choice::Once => answer.decision = "once",
@@ -420,7 +481,12 @@ unsafe fn prompt_answer(hwnd: HWND, mut prompt: Prompt, active: bool) -> Answer 
 }
 
 impl Window {
-    unsafe fn new(root: HWND, executable: PathBuf, brushes: Rc<Brushes>) -> Self {
+    unsafe fn new(
+        root: HWND,
+        executable: PathBuf,
+        brushes: Rc<RefCell<Brushes>>,
+        appearance: Appearance,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
             root,
@@ -428,8 +494,8 @@ impl Window {
             controls: Controls::new(root),
             fonts: Fonts::new(GetDpiForWindow(root).max(96) as i32),
             brushes,
+            appearance,
             page: Page::Home,
-            pending_desktop: false,
             editing_device: None,
             file_receiver: None,
             saved: Vec::new(),
@@ -438,6 +504,7 @@ impl Window {
             apps: Vec::new(),
             displays: Vec::new(),
             display_choice: None,
+            profile_extras: crate::profile_settings::StreamExtras::default(),
             sender,
             receiver,
             cancel: None,
@@ -456,8 +523,12 @@ impl Window {
         } else {
             self.controls.set_fonts(&self.fonts);
         }
-        self.controls
-            .layout(frame, self.page, self.editing_device.is_some());
+        self.controls.layout(
+            frame,
+            self.page,
+            self.editing_device.is_some(),
+            self.appearance.layout == SettingsLayout::Presets,
+        );
         RedrawWindow(
             self.root,
             null(),
@@ -511,18 +582,22 @@ impl Window {
         self.cancel = Some(cancel.clone());
         self.controls.set_busy(true);
         self.status(message);
-        let backend = Backend::beside(&self.executable);
         let sender = self.sender.clone();
         let window = self.root as usize;
         thread::spawn(move || {
             let input_sender = sender.clone();
-            let result = backend.call(action, &cancel, move |prompt, answer| {
+            let result = Backend::call(action, &cancel, move |prompt, answer| {
                 if input_sender
                     .send(WorkerMessage::NeedsInput(prompt, answer))
                     .is_ok()
                 {
                     PostMessageW(window as HWND, COMPLETE, 0, 0);
                 }
+            });
+            settings::record_event(if result.is_err() {
+                "app.error"
+            } else {
+                "app.event"
             });
             let _ = sender.send(WorkerMessage::Completed(result));
             PostMessageW(window as HWND, COMPLETE, 0, 0);
@@ -540,6 +615,22 @@ impl Window {
         }
         if self.cancel.is_some() {
             return;
+        }
+        if notification == EN_CHANGE as u16 && matches!(id, RESOLUTION_FIELD | FPS_FIELD) {
+            self.controls.redraw_presets();
+            return;
+        }
+        if notification == BN_CLICKED as u16 {
+            if let Some((resolution, index)) = preset_index(id) {
+                let (target, value) = if resolution {
+                    (self.controls.resolution, RESOLUTION_PRESETS[index].1)
+                } else {
+                    (self.controls.fps, FPS_PRESETS[index])
+                };
+                set_text(target, value);
+                self.controls.redraw_presets();
+                return;
+            }
         }
         match (id, notification as u32) {
             (DEVICES, LBN_SELCHANGE) => {
@@ -568,7 +659,7 @@ impl Window {
                 self.editing_device = device.id.clone();
                 self.show_page(Page::Add, self.controls.add_name);
             }
-            (HOST, BN_CLICKED) => self.open_host("--access"),
+            (HOST, BN_CLICKED) => self.open_local_access(),
             (LOAD, BN_CLICKED) => self.start(Action::LoadDevices, "正在刷新已保存的电脑…"),
             (DISCOVER, BN_CLICKED) => self.start(Action::Discover, "正在局域网搜索 PiuLink Host…"),
             (SAVE, BN_CLICKED) => {
@@ -635,8 +726,18 @@ impl Window {
                     Err(message) => self.status(&message),
                 }
             }
+            (ADVANCED_PROFILE, BN_CLICKED) => {
+                if self.selected().is_none() {
+                    self.status("请先选择一台电脑。");
+                } else if let Some(extras) =
+                    crate::settings::edit_profile(self.root, &self.profile_extras)
+                {
+                    self.profile_extras = extras;
+                    self.status("高级设置已应用到本次连接，点击「保存设置」可保留。");
+                }
+            }
             (KEY_MAPPINGS, BN_CLICKED) => {
-                let engine = self.executable.with_file_name("moonlight-qt");
+                let engine = self.executable.with_file_name("PiuLink-Stream-Rust.exe");
                 let player = ["PiuLink-Stream.exe", "PiuLink-Moonlight.exe"]
                     .into_iter()
                     .map(|name| engine.join(name))
@@ -654,8 +755,18 @@ impl Window {
                     Err(error) => self.status(&format!("无法打开按键映射（{error}）。")),
                 }
             }
-            (COMPATIBILITY, BN_CLICKED) => self.open_host("--settings"),
+            (COMPATIBILITY, BN_CLICKED) => {
+                if let Err(error) = crate::settings::open(self.root, &self.executable) {
+                    self.status(&error);
+                }
+            }
             _ => {}
+        }
+    }
+
+    unsafe fn open_local_access(&self) {
+        if let Err(message) = crate::settings::open_local_access(self.root, &self.executable) {
+            self.status(&message);
         }
     }
 
@@ -707,7 +818,6 @@ impl Window {
     unsafe fn device_changed(&mut self) {
         let device = self.selected().cloned();
         self.apps.clear();
-        self.pending_desktop = false;
         self.displays.clear();
         self.display_choice = device.as_ref().and_then(|device| device.display_id.clone());
         reset(self.controls.apps, LB_RESETCONTENT);
@@ -735,11 +845,13 @@ impl Window {
         InvalidateRect(self.controls.stream, null(), 0);
     }
 
-    unsafe fn populate_settings(&self, settings: &StreamSettings) {
+    unsafe fn populate_settings(&mut self, settings: &StreamSettings) {
+        self.profile_extras = settings.extras.clone();
         let controls = &self.controls;
         set_text(controls.resolution, &settings.resolution);
         set_text(controls.fps, &settings.frames_per_second.to_string());
         set_text(controls.bitrate, &settings.bitrate_kbps.to_string());
+        controls.redraw_presets();
         choose(
             controls.rate,
             if !settings.auto_bitrate {
@@ -783,8 +895,7 @@ impl Window {
             return;
         }
         if self.apps.is_empty() {
-            self.pending_desktop = true;
-            self.with_target(Action::Apps, "正在查找可用的远程桌面…");
+            self.launch_app("Desktop".into());
         } else {
             self.open_desktop_app();
         }
@@ -804,13 +915,17 @@ impl Window {
     }
 
     unsafe fn start_stream(&mut self) {
-        let Some(device) = self.selected() else {
-            self.status("请先选择一台电脑。");
-            return;
-        };
         let app = selected(self.controls.apps, LB_GETCURSEL).and_then(|index| self.apps.get(index));
         let Some(app) = app.cloned() else {
             self.status("请先读取并选择要连接的远程应用。");
+            return;
+        };
+        self.launch_app(app);
+    }
+
+    unsafe fn launch_app(&mut self, app: String) {
+        let Some(device) = self.selected() else {
+            self.status("请先选择一台电脑。");
             return;
         };
         let (settings, display) = match self.stream_settings() {
@@ -833,6 +948,7 @@ impl Window {
     }
 
     unsafe fn stream_settings(&self) -> Result<(StreamSettings, Option<String>), String> {
+        self.profile_extras.validate()?;
         let controls = &self.controls;
         let fps = get_text(controls.fps);
         let bitrate = get_text(controls.bitrate);
@@ -859,6 +975,7 @@ impl Window {
             play_audio_on_host: checked(controls.play_audio_on_host),
             enable_vsync: checked(controls.vsync),
             share_clipboard: checked(controls.share_clipboard),
+            extras: self.profile_extras.clone(),
         };
         let display = selected(controls.display, CB_GETCURSEL)
             .and_then(|i| i.checked_sub(1))
@@ -875,7 +992,6 @@ impl Window {
             return;
         }
         self.controls.set_busy(false);
-        let pending_desktop = std::mem::take(&mut self.pending_desktop);
         let status = match result {
             Ok(Reply::Devices(devices)) => {
                 let target = self.selected().map(|device| device.target().to_owned());
@@ -933,10 +1049,6 @@ impl Window {
                     SendMessageW(self.controls.apps, LB_SETCURSEL, 0, 0);
                 }
                 self.layout();
-                if pending_desktop {
-                    self.open_desktop_app();
-                    return;
-                }
                 format!("主机发布了 {} 个应用。", self.apps.len())
             }
             Ok(Reply::Displays(displays)) => {
@@ -1037,8 +1149,11 @@ struct Controls {
     apps: HWND,
     settings_label: HWND,
     save_settings: HWND,
+    advanced_profile: HWND,
     resolution: HWND,
     fps: HWND,
+    resolution_presets: [HWND; RESOLUTION_PRESETS.len()],
+    fps_presets: [HWND; FPS_PRESETS.len()],
     bitrate: HWND,
     rate: HWND,
     mode: HWND,
@@ -1064,11 +1179,11 @@ impl Controls {
         let text = |value| label(0, value);
         let button = |id, label| create("BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32, id, label);
         let checkbox = |label| create("BUTTON", WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0, label);
-        let edit = || {
+        let edit = |id| {
             create(
                 "EDIT",
                 WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-                0,
+                id,
                 "",
             )
         };
@@ -1119,9 +1234,9 @@ impl Controls {
             devices_label: label(DEVICES_LABEL, "我的设备"),
             devices: list(DEVICES),
             name_label: text("设备名称"),
-            add_name: edit(),
+            add_name: edit(0),
             address_label: text("地址或邀请链接"),
-            add_address: edit(),
+            add_address: edit(0),
             save: button(SAVE, "保存设备"),
             remove: button(REMOVE, "移除设备"),
             selected: label(SELECTED_DEVICE, "添加一台电脑"),
@@ -1134,9 +1249,19 @@ impl Controls {
             apps: list(APPLICATIONS),
             settings_label: text("本次连接设置"),
             save_settings: button(SAVE_SETTINGS, "保存设置"),
-            resolution: edit(),
-            fps: edit(),
-            bitrate: edit(),
+            advanced_profile: button(ADVANCED_PROFILE, "高级连接设置"),
+            resolution: edit(RESOLUTION_FIELD),
+            fps: edit(FPS_FIELD),
+            resolution_presets: std::array::from_fn(|index| {
+                button(
+                    RESOLUTION_PRESET + index as u16,
+                    RESOLUTION_PRESETS[index].0,
+                )
+            }),
+            fps_presets: std::array::from_fn(|index| {
+                button(FPS_PRESET + index as u16, FPS_PRESETS[index])
+            }),
+            bitrate: edit(0),
             rate: combo(&["固定", "自动 · 均衡", "自动 · 稳定", "自动 · 画质"]),
             mode: combo(&["全屏", "窗口", "无边框全屏"]),
             codec: combo(&["自动", "H.264", "HEVC", "AV1"]),
@@ -1188,8 +1313,12 @@ impl Controls {
             self.quit_remote,
             self.file_transfer,
             self.save_settings,
+            self.advanced_profile,
             self.stream,
         ] {
+            set_enabled(handle, !busy);
+        }
+        for &handle in self.resolution_presets.iter().chain(&self.fps_presets) {
             set_enabled(handle, !busy);
         }
         set_enabled(self.cancel, busy);
@@ -1250,7 +1379,7 @@ impl Controls {
         );
     }
 
-    unsafe fn layout(&self, frame: Layout, page: Page, editing: bool) {
+    unsafe fn layout(&self, frame: Layout, page: Page, editing: bool, presets: bool) {
         let Layout {
             dpi,
             width,
@@ -1369,7 +1498,7 @@ impl Controls {
         .enumerate()
         {
             let x = main + 21 + (index % 2) as i32 * columns;
-            let y = 169 + (index / 2) as i32 * 49;
+            let y = 169 + (index / 2) as i32 * 49 + if presets && index > 1 { 26 } else { 0 };
             show(self.setting_labels[index], settings, x, y + 2, 79, 23);
             show(
                 handle,
@@ -1379,6 +1508,22 @@ impl Controls {
                 columns - 95,
                 if index >= 3 { 200 } else { 26 },
             );
+        }
+        let preset_width = (columns - 96) / 4;
+        for (column, handles) in [&self.resolution_presets, &self.fps_presets]
+            .into_iter()
+            .enumerate()
+        {
+            for (index, &handle) in handles.iter().enumerate() {
+                show(
+                    handle,
+                    settings && presets,
+                    main + 101 + column as i32 * columns + index as i32 * preset_width,
+                    199,
+                    preset_width - 4,
+                    23,
+                );
+            }
         }
         for (index, handle) in [
             self.hdr,
@@ -1403,6 +1548,14 @@ impl Controls {
         show(self.load_displays, settings, main, height - 96, 105, 33);
         show(self.key_mappings, settings, main + 114, height - 96, 97, 33);
         show(
+            self.advanced_profile,
+            settings,
+            main + 220,
+            height - 96,
+            117,
+            33,
+        );
+        show(
             self.compatibility,
             settings,
             width - 140,
@@ -1422,6 +1575,27 @@ impl Controls {
     unsafe fn has_devices(&self) -> bool {
         SendMessageW(self.devices, LB_GETCOUNT, 0, 0) > 0
     }
+
+    unsafe fn redraw_presets(&self) {
+        for &handle in self.resolution_presets.iter().chain(&self.fps_presets) {
+            InvalidateRect(handle, null(), 0);
+        }
+    }
+}
+
+fn preset_index(id: u16) -> Option<(bool, usize)> {
+    for (resolution, base, count) in [
+        (true, RESOLUTION_PRESET, RESOLUTION_PRESETS.len()),
+        (false, FPS_PRESET, FPS_PRESETS.len()),
+    ] {
+        if let Some(index) = id
+            .checked_sub(base)
+            .filter(|&offset| (offset as usize) < count)
+        {
+            return Some((resolution, index as usize));
+        }
+    }
+    None
 }
 
 pub(super) fn wide(text: &str) -> Vec<u16> {

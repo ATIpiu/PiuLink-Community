@@ -26,7 +26,7 @@ impl Identity {
         Self::from_pem(pin, &certificate, &secret)
     }
 
-    fn from_pem(
+    pub(super) fn from_pem(
         pin: CertificateDer<'static>,
         certificate: &[u8],
         secret: &[u8],
@@ -187,37 +187,161 @@ impl ClientCertVerifier for PinVerifier {
 type StoredIdentity = (CertificateDer<'static>, Vec<u8>, Zeroizing<Vec<u8>>);
 
 #[cfg(windows)]
+pub(crate) const SETTINGS_PATH: &str = r"Software\Moonlight Game Streaming Project\Moonlight";
+
+#[cfg(windows)]
+pub(crate) struct InviteCredentials {
+    pub pin: Option<CertificateDer<'static>>,
+    pub certificate: Vec<u8>,
+    pub private_key: Zeroizing<Vec<u8>>,
+}
+
+#[cfg(windows)]
+pub(crate) fn invite_credentials(
+    host_id: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<InviteCredentials, String> {
+    registry::read_invite(host_id, cancelled)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn synthetic_credentials() -> Result<InviteCredentials, String> {
+    registry::generate_identity()
+}
+
+#[cfg(windows)]
 mod registry {
     use super::*;
-    use crate::native_session::pairing::{find_player, portable_player};
-    use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr, thread, time::Duration};
+    use std::{
+        ffi::OsStr,
+        os::windows::ffi::OsStrExt,
+        ptr,
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::{Duration, Instant},
+    };
     use windows_sys::Win32::{
         Foundation::{
-            ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
-            WIN32_ERROR,
+            CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_NO_MORE_ITEMS,
+            ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
         },
         System::Registry::{
-            RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-            KEY_READ, REG_BINARY, REG_SZ,
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
+            RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
+            REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
         },
+        System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
     };
 
-    const SETTINGS: &str = r"Software\Moonlight Game Streaming Project\Moonlight";
     const MAX_VALUE_BYTES: u32 = 128 * 1024;
+    const UNPAIRED: RegistryError =
+        RegistryError::Data("该地址未绑定到唯一的已配对 Host，请刷新并重新配对。");
 
     pub(super) fn read(host_id: &str) -> Result<StoredIdentity, String> {
-        if find_player().as_deref().is_some_and(portable_player) {
-            return Err("便携 Qt 配置不受当前客户端支持，请使用完整安装包。".into());
-        }
         for attempt in 0..3 {
-            match read_once(host_id) {
+            match read_once(host_id, true) {
                 Err(RegistryError::Status(ERROR_KEY_DELETED)) if attempt < 2 => {
                     thread::sleep(Duration::from_millis(20))
                 }
-                result => return result.map_err(RegistryError::message),
+                result => {
+                    let identity = result
+                        .map_err(RegistryError::message)?
+                        .ok_or_else(|| UNPAIRED.message())?;
+                    return Ok((
+                        identity.pin.ok_or_else(|| UNPAIRED.message())?,
+                        identity.certificate,
+                        identity.private_key,
+                    ));
+                }
             }
         }
         unreachable!()
+    }
+
+    pub(super) fn read_invite(
+        host_id: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<InviteCredentials, String> {
+        for attempt in 0..3 {
+            match read_once(host_id, false) {
+                Ok(Some(identity)) => return Ok(identity),
+                Ok(None) => break,
+                Err(RegistryError::Status(ERROR_KEY_DELETED)) if attempt < 2 => {
+                    thread::sleep(Duration::from_millis(20))
+                }
+                Err(error) => return Err(error.message()),
+            }
+        }
+        let _guard = IdentityMutex::lock(cancelled)?;
+        if let Some(identity) = read_once(host_id, false).map_err(RegistryError::message)? {
+            return Ok(identity);
+        }
+        let identity = generate_identity()?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("操作已取消。".into());
+        }
+        Key::create(HKEY_CURRENT_USER, &wide(SETTINGS_PATH))
+            .and_then(|settings| settings.write_identity(&identity))
+            .map_err(RegistryError::message)?;
+        Ok(identity)
+    }
+
+    struct IdentityMutex(HANDLE);
+
+    impl IdentityMutex {
+        fn lock(cancelled: &AtomicBool) -> Result<Self, String> {
+            let name = wide(r"Local\ATIPiuLabs.PiuLink.GameStreamIdentity");
+            let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err("无法锁定本地串流身份。".into());
+            }
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
+                match unsafe { WaitForSingleObject(handle, 50) } {
+                    WAIT_OBJECT_0 | WAIT_ABANDONED => return Ok(Self(handle)),
+                    WAIT_TIMEOUT => {}
+                    _ => break,
+                }
+            }
+            unsafe { CloseHandle(handle) };
+            Err("未能取得本地串流身份锁，请重试。".into())
+        }
+    }
+
+    impl Drop for IdentityMutex {
+        fn drop(&mut self) {
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub(super) fn generate_identity() -> Result<InviteCredentials, String> {
+        use rsa::{pkcs8::EncodePrivateKey, RsaPrivateKey};
+        let error = || "无法创建本地串流证书。".to_owned();
+        let rsa = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).map_err(|_| error())?;
+        let der = rsa.to_pkcs8_der().map_err(|_| error())?;
+        let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+            &rustls::pki_types::PrivatePkcs8KeyDer::from(der.as_bytes()),
+            &rcgen::PKCS_RSA_SHA256,
+        )
+        .map_err(|_| error())?;
+        let mut params = rcgen::CertificateParams::new(Vec::new()).map_err(|_| error())?;
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::days(1);
+        params.not_after = now + time::Duration::days(365 * 20);
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "NVIDIA GameStream Client");
+        let certificate = params.self_signed(&key).map_err(|_| error())?;
+        let private_key = Zeroizing::new(key.serialize_pem().into_bytes());
+        Ok(InviteCredentials {
+            pin: None,
+            certificate: certificate.pem().into_bytes(),
+            private_key,
+        })
     }
 
     #[derive(Debug)]
@@ -236,59 +360,68 @@ mod registry {
         }
     }
 
-    fn read_once(host_id: &str) -> Result<StoredIdentity, RegistryError> {
-        const UNPAIRED: RegistryError =
-            RegistryError::Data("该地址未绑定到唯一的已配对 Host，请刷新并重新配对。");
-        let settings = Key::open(HKEY_CURRENT_USER, &wide(SETTINGS))?.ok_or(UNPAIRED)?;
+    fn read_once(
+        host_id: &str,
+        require_pin: bool,
+    ) -> Result<Option<InviteCredentials>, RegistryError> {
+        let Some(settings) = Key::open(HKEY_CURRENT_USER, &wide(SETTINGS_PATH))? else {
+            return Ok(None);
+        };
         let hosts = match settings.subkey("hostsbackup")? {
-            Some(backup) => backup,
-            None => settings.subkey("hosts")?.ok_or(UNPAIRED)?,
+            Some(backup) => Some(backup),
+            None => settings.subkey("hosts")?,
         };
         let mut pin = None;
-        for index in 0.. {
-            let Some(name) = hosts.child_name(index)? else {
-                break;
-            };
-            let host =
-                Key::open(hosts.0, &name)?.ok_or(RegistryError::Status(ERROR_KEY_DELETED))?;
-            let Some(uuid) = host.get("uuid")? else {
-                continue;
-            };
-            if !uuid.eq_ignore_ascii_case(host_id.as_bytes()) {
-                continue;
+        if let Some(hosts) = hosts {
+            for index in 0.. {
+                let Some(name) = hosts.child_name(index)? else {
+                    break;
+                };
+                let host =
+                    Key::open(hosts.0, &name)?.ok_or(RegistryError::Status(ERROR_KEY_DELETED))?;
+                let Some(uuid) = host.get("uuid")? else {
+                    continue;
+                };
+                if !uuid.eq_ignore_ascii_case(host_id.as_bytes()) {
+                    continue;
+                }
+                let Some(pem) = host.get("srvcert")? else {
+                    continue;
+                };
+                let pem = unwrap_pem(&pem);
+                if pem.is_empty() {
+                    continue;
+                }
+                let certificate = certificates(pem)
+                    .map_err(|_| RegistryError::Data("已配对的 Host 证书无效，请重新配对。"))?
+                    .remove(0);
+                if pin
+                    .as_ref()
+                    .is_some_and(|previous| previous != &certificate)
+                {
+                    return Err(RegistryError::Data(
+                        "该 Host 存在冲突的证书记录，请清理并重新配对。",
+                    ));
+                }
+                pin = Some(certificate);
             }
-            let Some(pem) = host.get("srvcert")? else {
-                continue;
-            };
-            let pem = unwrap_pem(&pem);
-            if pem.is_empty() {
-                continue;
-            }
-            let certificate = certificates(pem)
-                .map_err(|_| RegistryError::Data("已配对的 Host 证书无效，请重新配对。"))?
-                .remove(0);
-            if pin
-                .as_ref()
-                .is_some_and(|previous| previous != &certificate)
-            {
-                return Err(RegistryError::Data(
-                    "该 Host 存在冲突的证书记录，请清理并重新配对。",
-                ));
-            }
-            pin = Some(certificate);
         }
-        let pin = pin.ok_or(UNPAIRED)?;
-        let certificate = settings
-            .get("certificate")?
-            .ok_or(RegistryError::Data("未找到已配对的客户端证书。"))?;
-        let secret = settings
-            .get("key")?
-            .ok_or(RegistryError::Data("未找到已配对设备的身份密钥。"))?;
-        Ok((
-            pin,
-            unwrap_pem(&certificate).to_vec(),
-            Zeroizing::new(unwrap_pem(&secret).to_vec()),
-        ))
+        if require_pin && pin.is_none() {
+            return Err(UNPAIRED);
+        }
+        let certificate = settings.get("certificate")?;
+        let secret = settings.get("key")?;
+        match (certificate, secret) {
+            (Some(certificate), Some(secret)) => Ok(Some(InviteCredentials {
+                pin,
+                certificate: unwrap_pem(&certificate).to_vec(),
+                private_key: Zeroizing::new(unwrap_pem(&secret).to_vec()),
+            })),
+            (None, None) if pin.is_none() => Ok(None),
+            _ => Err(RegistryError::Data(
+                "本地串流身份不完整。请检查已有配对记录。",
+            )),
+        }
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -308,6 +441,59 @@ mod registry {
     struct Key(HKEY);
 
     impl Key {
+        fn create(root: HKEY, path: &[u16]) -> Result<Self, RegistryError> {
+            let mut handle = ptr::null_mut();
+            let result = unsafe {
+                RegCreateKeyExW(
+                    root,
+                    path.as_ptr(),
+                    0,
+                    ptr::null_mut(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_READ | KEY_WRITE,
+                    ptr::null(),
+                    &mut handle,
+                    ptr::null_mut(),
+                )
+            };
+            if result == ERROR_SUCCESS {
+                Ok(Self(handle))
+            } else {
+                Err(RegistryError::Status(result))
+            }
+        }
+
+        fn write_identity(&self, identity: &InviteCredentials) -> Result<(), RegistryError> {
+            if self.get("certificate")?.is_some() || self.get("key")?.is_some() {
+                return Err(RegistryError::Data("本地串流身份正在更新，请重试。"));
+            }
+            let serialize = |pem: &[u8]| -> Result<Zeroizing<Vec<u8>>, RegistryError> {
+                let pem = std::str::from_utf8(pem)
+                    .map_err(|_| RegistryError::Data("本机串流证书编码无效。"))?;
+                // QSettings stores a printable QByteArray as a Windows string.
+                let value = Zeroizing::new(format!("@ByteArray({pem})"));
+                Ok(Zeroizing::new(
+                    value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+                ))
+            };
+            let private_data = serialize(&identity.private_key)?;
+            let certificate_data = serialize(&identity.certificate)?;
+            let write = |name: &[u16], data: &[u8]| unsafe {
+                RegSetValueExW(self.0, name.as_ptr(), 0, REG_SZ, data.as_ptr(), data.len() as u32)
+            };
+            let private = wide("key");
+            let result = write(&private, &private_data);
+            if result != ERROR_SUCCESS {
+                return Err(RegistryError::Status(result));
+            }
+            let result = write(&wide("certificate"), &certificate_data);
+            if result != ERROR_SUCCESS {
+                unsafe { RegDeleteValueW(self.0, private.as_ptr()) };
+                return Err(RegistryError::Status(result));
+            }
+            Ok(())
+        }
+
         fn open(root: HKEY, path: &[u16]) -> Result<Option<Self>, RegistryError> {
             let mut handle = ptr::null_mut();
             let result = unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ, &mut handle) };

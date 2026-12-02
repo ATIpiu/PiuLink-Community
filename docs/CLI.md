@@ -1,6 +1,6 @@
 # PiuLink Windows CLI
 
-Windows Client 的 MSI 和便携包附带 `piulink.exe`。Windows Host 的 MSI 附带 `piulink-host.exe`。从各自的安装目录运行，或在 PowerShell 中使用完整路径。便携包使用解压后的目录。
+Windows 整合安装包会安装控制端的 `piulink.exe` 和被控端的 `piulink-host.exe`。可从各自的安装目录运行，或在 PowerShell 中使用完整路径。另行构建的控制端便携包也附带 `piulink.exe`。
 
 ```powershell
 $client = "$env:ProgramFiles\ATIPiu Labs\PiuLink Client\piulink.exe"
@@ -61,7 +61,7 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 
 ```powershell
 dotnet run --project apps/windows-host/src/PiuLink.Host.Cli -c Release -- status --json
-dotnet run --project apps/windows-client/src/PiuLink.Client.Cli -c Release -- hosts --json
+cargo run --manifest-path apps/windows-client/rust-client/Cargo.toml --release --bin piulink -- hosts --json
 ```
 
-从源码运行依赖 Qt 引擎的命令时，可将 `PIULINK_MOONLIGHT_QT_EXE_PATH` 指向 PiuLink Client 包内的 `moonlight-qt\PiuLink-Moonlight.exe`。发布包中的 CLI 会自动找到一同打包的引擎。
+串流命令需要与 `piulink.exe` 放在同一目录的 Rust 播放器。可使用 Windows 整合安装包安装的版本，或按 Windows 客户端的构建流程生成完整便携包。

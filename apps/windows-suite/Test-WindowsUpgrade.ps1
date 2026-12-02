@@ -22,7 +22,13 @@ function Get-ExecutableDigests($HostRoot, $ClientRoot) {
         RustHost = (Join-Path $HostRoot 'engine/piulink-stream-host.exe')
         RustService = (Join-Path $HostRoot 'engine/piulink-stream-service.exe')
         CaptureHelper = (Join-Path $HostRoot 'engine/codecs/piulink-dxgi-sdr.exe')
-        QtReceiver = (Join-Path $ClientRoot 'moonlight-qt/PiuLink-Stream.exe')
+    }
+    if (Test-Path -LiteralPath (Join-Path $ClientRoot 'PiuLink-Stream-Rust.exe') -PathType Leaf) {
+        $paths.NativeController = Join-Path $ClientRoot 'PiuLink.Client.Rust.exe'
+        $paths.NativeReceiver = Join-Path $ClientRoot 'PiuLink-Stream-Rust.exe'
+        $paths.NativeClientCli = Join-Path $ClientRoot 'piulink.exe'
+    } else {
+        $paths.QtReceiver = Join-Path $ClientRoot 'moonlight-qt/PiuLink-Stream.exe'
     }
     $digests = [ordered]@{}
     foreach ($item in $paths.GetEnumerator()) {
@@ -134,13 +140,14 @@ if ($Phase -eq 'Baseline') {
     if (!$SuiteCheckDirectory) { throw 'Baseline needs the output directory from Test-WindowsSuite.ps1.' }
     $layout = (Resolve-Path -LiteralPath $SuiteCheckDirectory).Path
     [xml]$manifest = Get-Content -Raw -LiteralPath (Join-Path $layout 'ba/manifest.xml')
+    [xml]$bundlePackages = Get-Content -Raw -LiteralPath (Join-Path $layout 'ba/BootstrapperApplicationData.xml')
     $suite = $manifest.SelectSingleNode("//*[local-name()='Registration']").Version
     $hostRoot = Join-Path $layout 'bundle-Host/PFiles64/ATIPiu Labs/PiuLink Host'
     $clientRoot = Join-Path $layout 'bundle-Client/PFiles64/ATIPiu Labs/PiuLink Client'
     $expectedProducts = [ordered]@{
         'PiuLink Windows' = $suite
-        'PiuLink Host' = (Get-Item -LiteralPath (Join-Path $hostRoot 'PiuLink.Host.exe')).VersionInfo.FileVersion
-        'PiuLink Client' = (Get-Item -LiteralPath (Join-Path $clientRoot 'PiuLink.Client.exe')).VersionInfo.FileVersion
+        'PiuLink Host' = $bundlePackages.SelectSingleNode("//*[local-name()='WixPackageProperties' and @Package='Host']").Version
+        'PiuLink Client' = $bundlePackages.SelectSingleNode("//*[local-name()='WixPackageProperties' and @Package='Client']").Version
     }
     if ([version]$expectedProducts['PiuLink Windows'] -le [version]$snapshot.Products['PiuLink Windows']) {
         throw 'The candidate suite does not upgrade the installed suite.'
