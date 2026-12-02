@@ -142,6 +142,15 @@ pub struct RecoveryPeer {
 }
 
 impl RecoveryPeer {
+    #[cfg(test)]
+    pub(crate) fn for_window_test() -> Self {
+        Self {
+            host_id: "fixture-host".into(),
+            fingerprint: [0x12; 32],
+            app_id: Some(7),
+        }
+    }
+
     fn from_host(host: &PairedHost) -> Self {
         Self {
             host_id: host.host_id().to_string(),

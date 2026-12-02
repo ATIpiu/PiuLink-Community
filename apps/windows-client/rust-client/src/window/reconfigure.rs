@@ -280,6 +280,81 @@ mod tests {
     }
 
     #[test]
+    fn late_cleanup_confirmation_cannot_restart_after_cancel_close_or_device_change() {
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    if IsWindow(self.0) != 0 {
+                        DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        const ACTIVE: &str = "invalid/device fixture";
+        for (cancelled, closing, selected_id) in [
+            (true, false, ACTIVE),
+            (false, true, ACTIVE),
+            (false, false, "another-device"),
+        ] {
+            unsafe {
+                let root = HiddenWindow(CreateWindowExW(
+                    0,
+                    wide("STATIC").as_ptr(),
+                    wide("PiuLink reconfigure test").as_ptr(),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    830,
+                    630,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                ));
+                assert!(!root.0.is_null());
+                let appearance = Appearance::load();
+                let mut window = Window::new(
+                    root.0,
+                    std::env::current_exe().unwrap(),
+                    Rc::new(RefCell::new(Brushes::new(style::Colors::load(false)))),
+                    appearance,
+                );
+                window.saved.push(Device {
+                    id: Some(selected_id.into()),
+                    name: "fixture".into(),
+                    address: "invalid/device fixture".into(),
+                    stream_settings: None,
+                    display_id: None,
+                });
+                window.rebuild_devices(Some(selected_id));
+                assert_eq!(window.selected_profile(), Some(selected_id));
+                window.stream = Some(ActiveStream {
+                    target: ACTIVE.into(),
+                    app: "Desktop".into(),
+                    privacy: true,
+                    control: Arc::new(ReconfigureControl::default()),
+                });
+                window.reconfigure = Some(PendingReconfigure::Stopping(
+                    StreamSettings::default(),
+                    None,
+                ));
+                window.cancel = Some(Arc::new(AtomicBool::new(cancelled)));
+                window.closing = closing;
+                window.complete(Ok(Reply::StreamReadyToReconfigure(
+                    RecoveryPeer::for_window_test(),
+                )));
+                assert!(window.stream.is_none());
+                assert!(!window.is_busy());
+                if closing {
+                    assert_eq!(IsWindow(root.0), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_saved_profile_snapshot_is_consumed_at_most_once() {
         let mut pending = Some(PendingReconfigure::Saving {
             target: "original-device".into(),
