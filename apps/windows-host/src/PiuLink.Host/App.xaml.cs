@@ -150,7 +150,7 @@ public partial class App : System.Windows.Application
         window.HideOnStartup();
         window.Opacity = 1;
         window.ShowActivated = true;
-        FileSendEntry.Register();
+        FileSendEntry.RemoveLegacyRegistration();
 
         if (sending) {
             window.ShowFromTray();

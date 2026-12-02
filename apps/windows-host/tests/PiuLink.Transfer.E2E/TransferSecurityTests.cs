@@ -47,8 +47,16 @@ internal static class TransferSecurityTests
             var first = store.Bind(request, Trusted);
             Check(first is not null && first != oldToken && store.Validate(device, first, phoneId), "Trusted first upload");
             var fresh = store.Peers().Single(p => p.CertificateFingerprint == phoneId);
-            Check(!fresh.Addresses!.Contains(oldAddress) && store.Peers().Contains(legacy), "Unproven legacy identity was inherited");
+            Check(fresh.Address.Length == 0 && !FileTransferPairingStore.ReceiverAddresses(fresh).Any()
+                && store.Peers().Contains(legacy), "Tunnel-only pairing should retain authorization without a receiver address");
             Check(store.Bind(request with { RemoteAddress = "192.0.2.28", RefreshOnly = false }, Trusted) == first, "LAN refresh after P2P changed token");
+            Check(store.Bind(request with { RemoteAddress = "::ffff:127.0.0.1" }, Trusted) == first, "P2P refresh changed a valid transfer token");
+            var refreshed = store.Peers().Single(p => p.CertificateFingerprint == phoneId);
+            Check(refreshed.Address == "192.0.2.28" && refreshed.Addresses!.SequenceEqual(["192.0.2.28"]),
+                "P2P refresh replaced or polluted the direct receiver route");
+            var stale = refreshed with { Address = "::1", Addresses = ["127.0.0.1", "192.0.2.28", "::ffff:192.0.2.28"] };
+            Check(FileTransferPairingStore.ReceiverAddresses(stale).SequenceEqual(["192.0.2.28"]),
+                "Existing records must discard self addresses and deduplicate mapped IPv4");
             var second = store.Bind(request with { CertificateFingerprint = hostId, DeviceName = "Other fixture", Token = oldToken }, Trusted);
             Check(store.Peers().Single(p => p.CertificateFingerprint == hostId).Addresses!.Contains(oldAddress), "Proven legacy address lost");
             Check(second is not null && first != second && !store.Validate(device, first!, hostId) &&
@@ -85,13 +93,11 @@ internal static class TransferSecurityTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var receive = ReceiveAsync();
-        using var client = new TcpClient();
-        await client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port, ct);
-        await using var outgoing = FileTransferTls.Create(client.GetStream(), expectedReceiver,
-            cert => cert is not null && FileTransferTls.Fingerprint(cert) == expectedReceiver);
-        await FileTransferTls.ConnectAsync(outgoing, sender, "localhost", ct);
         using var input = new MemoryStream(payload);
-        await Task.WhenAll(receive, FileTransferSender.SendPayloadAsync(outgoing, input, input.Length, filename, peer, ct));
+        await Task.WhenAll(receive, FileTransferSender.SendToPeerAsync(input, input.Length, filename,
+            peer.DeviceId, FileTransferPairingStore.Token(peer), expectedReceiver, [], sender,
+            cert => cert is not null && FileTransferTls.Fingerprint(cert) == expectedReceiver,
+            ct, tunnelPorts: [((IPEndPoint)listener.LocalEndpoint).Port]));
 
         async Task ReceiveAsync()
         {

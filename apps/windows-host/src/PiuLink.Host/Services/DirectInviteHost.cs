@@ -15,7 +15,7 @@ internal static class DirectInviteHost
 {
     private sealed record Offer(string Id, long Time, string Cert, string Wrapped, string Signature);
     private sealed record Pending(Offer Offer, string Ticket);
-    private sealed record SidecarEvent(string Type, string? Reason);
+    private sealed record SidecarEvent(string Type, string? Reason, int FileTransferPort);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public static async Task RunAsync(string owner, HostInvite invite, Func<string, CancellationToken, Task<bool>> approve,
@@ -94,10 +94,18 @@ internal static class DirectInviteHost
             CryptographicOperations.ZeroMemory(secret);
             using var process = new Process {StartInfo = new(Path.Combine(AppContext.BaseDirectory,"piulink-direct.exe")) {
                 RedirectStandardInput=true,RedirectStandardOutput=true, UseShellExecute=false,CreateNoWindow=true}};
+            var fingerprint = FileTransferTls.Fingerprint(device);
             process.Start();
+            int fileTransferPort = 0;
             try
             {
-                await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new {role="host",clientId="host",lease}));
+                await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new
+                {
+                    role = "host",
+                    clientId = "host",
+                    lease,
+                    reverseFileTransfer = true
+                }));
                 await process.StandardInput.FlushAsync();
                 while (await process.StandardOutput.ReadLineAsync(token) is { } line)
                 {
@@ -105,6 +113,11 @@ internal static class DirectInviteHost
                     SidecarEvent? output;
                     try { output = JsonSerializer.Deserialize<SidecarEvent>(line, Json); }
                     catch (JsonException) { continue; }
+                    if (fileTransferPort == 0 && output is { Type: "ready", FileTransferPort: > 0 and <= 65535 })
+                    {
+                        fileTransferPort = output.FileTransferPort;
+                        FileTransferSender.AddTunnelRoute(fingerprint, fileTransferPort);
+                    }
                     // Older sidecars omit the controlled reason, but still emit type=error.
                     if (output?.Type == "error")
                         PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("p2p", reason: output.Reason);
@@ -112,6 +125,7 @@ internal static class DirectInviteHost
             }
             finally
             {
+                if (fileTransferPort != 0) FileTransferSender.RemoveTunnelRoute(fingerprint, fileTransferPort);
                 process.StandardInput.Close();
                 if(!process.HasExited) process.Kill();
                 await process.WaitForExitAsync();
