@@ -125,6 +125,7 @@
         android:layout_marginTop="12dp"
         android:layout_marginBottom="12dp"
         android:background="@drawable/bg_stream_menu_panel"
+        android:clickable="true"
         android:clipToPadding="false"
         android:elevation="12dp"
         android:orientation="vertical"
@@ -151,8 +152,10 @@
                 android:textStyle="bold" />
             <Button
                 android:id="@+id/streamMenuClose"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="48dp"
+                android:minHeight="48dp"
                 android:background="@drawable/bg_stream_action"
                 android:contentDescription="@string/screen_close_panel"
                 android:text="×"
@@ -160,15 +163,20 @@
                 android:textSize="20sp" />
         </LinearLayout>
 
-        <TextView
-            android:id="@+id/remoteMicDetail"
+        <HorizontalScrollView
+            android:id="@+id/streamMenuTabsScroll"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="8dp"
-            android:accessibilityLiveRegion="polite"
-            android:textColor="#FFE5EFF5"
-            android:textSize="14sp"
-            android:visibility="gone" />
+            android:fillViewport="true"
+            android:focusable="false">
+
+            <LinearLayout
+                android:id="@+id/streamMenuTabs"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
 
         <ScrollView
             android:id="@+id/streamMenuScroll"
@@ -177,12 +185,65 @@
             android:layout_weight="1"
             android:fillViewport="true"
             android:focusable="false">
+
             <LinearLayout
-                android:id="@+id/streamMenuItems"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical" />
+                android:orientation="vertical">
+
+                <LinearLayout
+                    android:id="@+id/streamMenuScreenPage"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <LinearLayout
+                        android:id="@+id/streamMenuDisplayContent"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/streamMenuInputPage"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/remoteMicDetail"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="8dp"
+                        android:accessibilityLiveRegion="polite"
+                        android:textColor="#FFE5EFF5"
+                        android:textSize="14sp"
+                        android:visibility="gone" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/streamMenuConnectionPage"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:id="@+id/streamMenuSessionPage"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone" />
+            </LinearLayout>
         </ScrollView>
+
+        <LinearLayout
+            android:id="@+id/streamMenuFooter"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="vertical" />
     </LinearLayout>
 
     <ScrollView

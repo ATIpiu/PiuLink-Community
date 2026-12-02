@@ -32,16 +32,20 @@ public final class SessionDisplayControls {
     private static final long REFRESH_INTERVAL_MS = 5000;
     private final Activity activity;
     private final String host, session;
-    private final LinearLayout content;
+    private final LinearLayout panel, content;
     private final ScrollView scroll;
     private final TextView status;
     private final LinearLayout targets, displayPage;
     private final CaptureOptions captureOptions;
     private final MonitorSelection.StreamMode streamMode;
-    final AlertDialog dialog;
+    private final AlertDialog dialog;
+    private final Button refreshButton;
+    private AlertDialog picker;
+    private boolean closed;
     private final ExecutorService requests = Executors.newSingleThreadExecutor(r ->
             new Thread(r, "PiuLink session displays"));
     private final Runnable poll = this::pollWhileVisible;
+    private final Runnable resume = this::resumePolling;
     private boolean requesting;
     private int requestNumber;
     private String renderedState;
@@ -54,25 +58,42 @@ public final class SessionDisplayControls {
         void render(SessionDisplayControls panel, DisplayInventoryClient.Inventory inventory);
     }
 
-    static void show(Activity activity, String host, String session, DisplayInventoryClient.Inventory initial,
-            MonitorSelection.StreamMode streamMode, CaptureOptions captureOptions) {
-        SessionDisplayControls panel = new SessionDisplayControls(activity, host, session, streamMode, captureOptions);
-        panel.dialog.show();
-        panel.request("list", null, -1, activity.getString(R.string.monitor_loading));
-        if (initial == null) panel.loadTargets();
-        else panel.renderTargets(initial);
+    static SessionDisplayControls open(Activity activity, String host, String session,
+            DisplayInventoryClient.Inventory initial, MonitorSelection.StreamMode streamMode,
+            CaptureOptions captureOptions, LinearLayout parent) {
+        SessionDisplayControls controls = new SessionDisplayControls(activity, host, session, streamMode, captureOptions, parent);
+        if (controls.dialog != null) controls.dialog.show();
+        if (initial != null) controls.renderTargets(initial);
+        controls.request("list", null, -1, activity.getString(R.string.monitor_loading));
+        if (initial == null) controls.loadTargets();
+        return controls;
     }
 
     private SessionDisplayControls(Activity activity, String host, String session,
-            MonitorSelection.StreamMode streamMode, CaptureOptions captureOptions) {
+            MonitorSelection.StreamMode streamMode, CaptureOptions captureOptions, LinearLayout parent) {
         this.activity = activity;
         this.host = host;
         this.session = session;
         this.captureOptions = captureOptions;
         this.streamMode = streamMode;
-        LinearLayout panel = new LinearLayout(activity);
+        panel = new LinearLayout(activity) {
+            @Override protected void onVisibilityChanged(View changedView, int visibility) {
+                super.onVisibilityChanged(changedView, visibility);
+                if (parent != null) updateInlineVisibility(visibility == View.VISIBLE);
+            }
+
+            @Override protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                if (parent != null) updateInlineVisibility(true);
+            }
+
+            @Override protected void onDetachedFromWindow() {
+                super.onDetachedFromWindow();
+                if (parent != null) dispose();
+            }
+        };
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(20), dp(6), dp(20), dp(6));
+        if (parent == null) panel.setPadding(dp(20), dp(6), dp(20), dp(6));
         status = new TextView(activity);
         status.setTextColor(activity.getColor(R.color.home_muted));
         status.setTextSize(14);
@@ -84,11 +105,22 @@ public final class SessionDisplayControls {
         displayPage.setOrientation(LinearLayout.VERTICAL);
         targets = new LinearLayout(activity);
         targets.setOrientation(LinearLayout.VERTICAL);
-        displayPage.addView(targets);
         content = new LinearLayout(activity);
         content.setOrientation(LinearLayout.VERTICAL);
         panel.addView(content);
         panel.addView(displayPage);
+        if (parent != null) {
+            scroll = null;
+            dialog = null;
+            heading(displayPage, activity.getString(R.string.session_displays));
+            displayPage.addView(targets);
+            refreshButton = choice(activity.getString(R.string.monitor_refresh), false);
+            refreshButton.setOnClickListener(v -> refresh());
+            displayPage.addView(refreshButton, new LinearLayout.LayoutParams(-1, -2));
+            parent.addView(panel, new LinearLayout.LayoutParams(-1, -2));
+            return;
+        }
+        displayPage.addView(targets);
         displayPage.setVisibility(View.GONE);
         scroll = new ScrollView(activity);
         scroll.addView(panel);
@@ -122,6 +154,7 @@ public final class SessionDisplayControls {
         dialog = new TouchDialog(activity)
                 .setTitle(R.string.monitor_select_title).setCustomTitle(header).setView(scroll)
                 .setNeutralButton(R.string.monitor_refresh, null).setNegativeButton(R.string.screen_close_panel, null).create();
+        refreshButton = null;
         dialog.setOnShowListener(d -> {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> refresh());
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setAllCaps(false);
@@ -132,10 +165,50 @@ public final class SessionDisplayControls {
             Window window = dialog.getWindow();
             if (window != null) window.setBackgroundDrawableResource(R.drawable.bg_display_window);
         });
-        dialog.setOnDismissListener(d -> {
-            scroll.removeCallbacks(poll);
-            requests.shutdown();
-        });
+        dialog.setOnDismissListener(d -> close());
+    }
+
+    void close() {
+        dispose();
+        if (dialog == null && panel.getParent() instanceof ViewGroup)
+            ((ViewGroup) panel.getParent()).removeView(panel);
+    }
+
+    private void dispose() {
+        if (closed) return;
+        closed = true;
+        panel.removeCallbacks(poll);
+        panel.removeCallbacks(resume);
+        if (dialog == null && picker != null) picker.dismiss();
+        requests.shutdown();
+    }
+
+    private void updateInlineVisibility(boolean shown) {
+        // An ancestor tab can change visibility without detaching this panel.
+        if (panel == null || closed) return;
+        panel.removeCallbacks(poll);
+        panel.removeCallbacks(resume);
+        if (shown) {
+            panel.post(resume);
+        } else if (picker != null) {
+            picker.dismiss();
+        }
+    }
+
+    private void resumePolling() {
+        if (!visible() || requesting) return;
+        if (renderedState == null) refresh();
+        else request("list", null, -1, null);
+    }
+
+    private void runTarget(Runnable select) {
+        if (!visible() || requesting || (picker != null && picker.isShowing())) return;
+        if (dialog != null) dialog.dismiss();
+        select.run();
+    }
+
+    void trackConfirmation(AlertDialog confirmation) {
+        if (dialog == null) picker = confirmation;
     }
 
     private int dp(int value) { return Math.round(value * activity.getResources().getDisplayMetrics().density); }
@@ -159,7 +232,8 @@ public final class SessionDisplayControls {
         button.setCompoundDrawablePadding(dp(10));
     }
 
-    private void refresh() {
+    void refresh() {
+        if (!visible() || requesting) return;
         request("list", null, -1, activity.getString(R.string.monitor_loading));
         loadTargets();
     }
@@ -173,7 +247,7 @@ public final class SessionDisplayControls {
             catch (Exception ignored) { }
             final DisplayInventoryClient.Inventory result = inventory;
             activity.runOnUiThread(() -> {
-                if (visible() && generation == inventoryGeneration) renderTargets(result);
+                if (isOpen() && generation == inventoryGeneration) renderTargets(result);
             });
         });
     }
@@ -215,10 +289,7 @@ public final class SessionDisplayControls {
         only.setPaddingRelative(dp(12), 0, dp(12), 0);
         only.setOnClickListener(v -> {
             only.setChecked(checked);
-            if (!requesting) {
-                dialog.dismiss();
-                select.run();
-            }
+            runTarget(select);
         });
         targets.addView(only, new LinearLayout.LayoutParams(-1, -2));
     }
@@ -277,7 +348,7 @@ public final class SessionDisplayControls {
             choose.setCompoundDrawables(null, null, null, null);
             choose.setGravity(Gravity.CENTER);
             choose.setMinWidth(dp(58));
-            View.OnClickListener switchHere = v -> { if (!requesting) { dialog.dismiss(); select.run(); } };
+            View.OnClickListener switchHere = v -> runTarget(select);
             text.setOnClickListener(switchHere);
             choose.setOnClickListener(switchHere);
             row.addView(choose);
@@ -313,13 +384,13 @@ public final class SessionDisplayControls {
     }
 
     private void schedulePoll() {
-        scroll.removeCallbacks(poll);
-        if (visible()) scroll.postDelayed(poll, REFRESH_INTERVAL_MS);
+        panel.removeCallbacks(poll);
+        if (visible()) panel.postDelayed(poll, REFRESH_INTERVAL_MS);
     }
 
     private void pollWhileVisible() {
         if (!visible() || requesting) return;
-        if (scroll.hasWindowFocus() && scroll.getWindowVisibility() == View.VISIBLE) {
+        if (panel.hasWindowFocus() && panel.getWindowVisibility() == View.VISIBLE) {
             request("list", null, -1, null);
         } else {
             schedulePoll();
@@ -343,7 +414,7 @@ public final class SessionDisplayControls {
         String revision = resizing
                 ? com.limelight.preferences.PreferenceConfiguration.displaySettingsRevision(activity) : null;
         if (requesting || !visible()) return;
-        scroll.removeCallbacks(poll);
+        panel.removeCallbacks(poll);
         boolean automatic = waiting == null;
         int number = ++requestNumber;
         if (!automatic) {
@@ -381,12 +452,12 @@ public final class SessionDisplayControls {
                             streamMode.resolutionApplied(desktop, virtual, revision);
                     });
                 }
-                activity.runOnUiThread(() -> { if (visible() && number == requestNumber) render(result); });
+                activity.runOnUiThread(() -> { if (isOpen() && number == requestNumber) render(result); });
             } catch (Exception error) {
                 String reason = error instanceof DisplayInventoryClient.SessionError
                         ? ((DisplayInventoryClient.SessionError) error).reason : "";
                 activity.runOnUiThread(() -> {
-                    if (visible() && number == requestNumber) {
+                    if (isOpen() && number == requestNumber) {
                         if (automatic && error instanceof java.io.IOException &&
                                 !(error instanceof DisplayInventoryClient.SessionError) && content.getChildCount() > 0) {
                             // A failed poll cannot invalidate the last confirmed picture mode.
@@ -407,7 +478,13 @@ public final class SessionDisplayControls {
         });
     }
 
-    private boolean visible() { return dialog.isShowing() && !activity.isFinishing() && !activity.isDestroyed(); }
+    private boolean isOpen() {
+        return !closed && !activity.isFinishing() && !activity.isDestroyed();
+    }
+
+    private boolean visible() {
+        return isOpen() && panel.isShown() && (dialog == null || dialog.isShowing());
+    }
 
     void render(JSONObject state) {
         JSONArray outputs = state.optJSONArray("outputs");
@@ -421,7 +498,7 @@ public final class SessionDisplayControls {
             DisplayInventoryClient.invalidate(host);
             loadTargets();
         }
-        int scrollY = scroll.getScrollY();
+        int scrollY = scroll == null ? 0 : scroll.getScrollY();
         requesting = false;
         setNavigationEnabled(true);
         status.setVisibility(View.GONE);
@@ -495,8 +572,8 @@ public final class SessionDisplayControls {
         resolution.setText(checked < 0 ? activity.getString(R.string.stream_session_resolution)
                 : activity.getString(R.string.stream_session_resolution_value, currentWidth, currentHeight));
         resolution.setOnClickListener(v -> {
-            if (requesting) return;
-            TouchDialog.positionOnStreamLeft(new TouchDialog(activity)
+            if (!visible() || requesting || (picker != null && picker.isShowing())) return;
+            picker = new TouchDialog(activity)
                     .setTitle(R.string.stream_session_resolution)
                     .setSingleChoiceItems(labels, checked, (picker, which) -> {
                         picker.dismiss();
@@ -505,7 +582,8 @@ public final class SessionDisplayControls {
                             request(action, key, -1, activity.getString(R.string.stream_session_resolution_changing),
                                     new DisplayInventoryClient.Mode(choices[offset], choices[offset + 1], displayHz));
                         }
-                    }).setNegativeButton(android.R.string.cancel, null).show(), activity);
+                    }).setNegativeButton(android.R.string.cancel, null).show();
+            TouchDialog.positionOnStreamLeft(picker, activity);
         });
         content.addView(resolution);
         label(activity.getString(R.string.stream_session_resolution_explained));
@@ -592,13 +670,18 @@ public final class SessionDisplayControls {
         if (!activity.getString(message).contentEquals(status.getText())) status.setText(message);
         status.setVisibility(View.VISIBLE);
         setNavigationEnabled(true);
-        if (!automatic) scroll.smoothScrollTo(0, 0);
+        if (!automatic && scroll != null) scroll.smoothScrollTo(0, 0);
+        else if (!automatic && visible()) status.post(() -> {
+            if (visible() && status.isShown()) status.requestRectangleOnScreen(
+                    new android.graphics.Rect(0, 0, status.getWidth(), status.getHeight()), false);
+        });
         if (automatic && !"unsupported".equals(reason) && !"session_required".equals(reason)) schedulePoll();
     }
 
     private void setNavigationEnabled(boolean enabled) {
         for (int i = 0; i < targets.getChildCount(); i++) targets.getChildAt(i).setEnabled(enabled);
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(enabled);
+        if (refreshButton != null) refreshButton.setEnabled(enabled);
+        else dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(enabled);
     }
 
     private void heading(LinearLayout parent, String text) {

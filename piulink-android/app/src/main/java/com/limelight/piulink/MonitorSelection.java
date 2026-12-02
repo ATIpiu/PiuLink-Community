@@ -287,27 +287,51 @@ public final class MonitorSelection {
         void accept(int index, int width, int height, int fps, String requestId, boolean superScreen);
     }
 
+    public interface StreamDisplayAttachment extends AutoCloseable {
+        @Override void close();
+    }
+
+    public static StreamDisplayAttachment attachStreamDisplays(Activity activity, String host, String address,
+            String session, CaptureChanged captureChanged, StreamMode streamMode, StreamSwitch callback,
+            StreamDisplaySelected onReady, LinearLayout panel) {
+        GuardedSelection selection = streamSelection(activity, host, address, session, captureChanged,
+                streamMode, callback, onReady, false);
+        SessionDisplayControls controls = showSessionPanel(activity, host, address, selection, null, panel);
+        return controls::close;
+    }
+
     private static final java.util.Set<Activity> liveChanges = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
 
     public static void openStreamDisplays(Activity activity, String host, String address, String session,
             boolean quick, int dx, int dy, CaptureChanged captureChanged,
             StreamMode streamMode, StreamSwitch callback, StreamDisplaySelected onReady) {
         if (liveChanges.contains(activity)) return;
-        GuardedSelection selection = guard(activity, (index, width, height, fps, requestId) ->
-                onReady.accept(index, width, height, fps, requestId, isSuperScreenProfile(host)));
+        GuardedSelection selection = streamSelection(activity, host, address, session, captureChanged,
+                streamMode, callback, onReady, true);
+        if (!quick) {
+            showSessionPanel(activity, host, address, selection, null, null);
+            return;
+        }
+        DesktopLayout.Direction direction = dx < 0 ? DesktopLayout.Direction.LEFT : dx > 0 ? DesktopLayout.Direction.RIGHT :
+                dy < 0 ? DesktopLayout.Direction.UP : dy > 0 ? DesktopLayout.Direction.DOWN : null;
+        loadChoices(activity, host, address, false, selection, true, direction);
+    }
+
+    private static GuardedSelection streamSelection(Activity activity, String host, String address, String session,
+            CaptureChanged captureChanged, StreamMode streamMode, StreamSwitch callback, StreamDisplaySelected onReady,
+            boolean resetSelection) {
+        Selected selected = (index, width, height, fps, requestId) ->
+                onReady.accept(index, width, height, fps, requestId, isSuperScreenProfile(host));
+        // Closing and reopening the inline view must preserve acknowledgements from the active stream.
+        GuardedSelection selection = resetSelection ? guard(activity, selected) :
+                new GuardedSelection(activity, selected, generation(activity));
         selection.streamDisplaySelected = onReady;
         selection.address = address;
         selection.streamSwitch = callback;
         selection.session = session;
         selection.captureChanged = captureChanged;
         selection.streamMode = streamMode;
-        if (!quick) {
-            showSessionPanel(activity, host, address, selection, null);
-            return;
-        }
-        DesktopLayout.Direction direction = dx < 0 ? DesktopLayout.Direction.LEFT : dx > 0 ? DesktopLayout.Direction.RIGHT :
-                dy < 0 ? DesktopLayout.Direction.UP : dy > 0 ? DesktopLayout.Direction.DOWN : null;
-        loadChoices(activity, host, address, false, selection, true, direction);
+        return selection;
     }
 
     private static void loadChoices(Activity activity, String hostId, String hostAddress, boolean beforeConnection,
@@ -334,7 +358,7 @@ public final class MonitorSelection {
                 if (loading != null) loading.dismiss();
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) return;
                 if (quick && (result == null || result.displays.isEmpty())) {
-                    showSessionPanel(activity, hostId, hostAddress, (GuardedSelection)selected, null);
+                    showSessionPanel(activity, hostId, hostAddress, (GuardedSelection)selected, null, null);
                 } else if (result == null || result.displays.isEmpty()) {
                     showUnavailable(activity, hostId, hostAddress, beforeConnection, selected);
                 } else if (quick) {
@@ -352,7 +376,7 @@ public final class MonitorSelection {
             DisplayInventoryClient.Inventory inventory, DesktopLayout.Direction direction) {
         GuardedSelection selection = (GuardedSelection)selected;
         if (!inventory.supportsSessionDisplays || inventory.exclusive || isSuperScreenProfile(host)) {
-            showSessionPanel(activity, host, address, selection, inventory);
+            showSessionPanel(activity, host, address, selection, inventory, null);
             return;
         }
         List<DisplayInventoryClient.Display> screens = new ArrayList<>();
@@ -361,16 +385,16 @@ public final class MonitorSelection {
         int current = currentScreen(activity, host, screens);
         if (direction != null && current >= 0 && screens.get(current).bounds != null) {
             int next = DesktopLayout.neighbor(screens, current, direction);
-            if (next >= 0) switchTo(activity, host, selection, screens.get(next));
+            if (next >= 0) switchTo(activity, host, selection, screens.get(next), null);
             else android.widget.Toast.makeText(activity, R.string.no_screen_direction, android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
         int other = DesktopLayout.onlyOtherActive(screens, current);
         if (direction == null && other >= 0) {
-            switchTo(activity, host, selection, screens.get(other));
+            switchTo(activity, host, selection, screens.get(other), null);
             return;
         }
-        showSessionPanel(activity, host, address, selection, inventory);
+        showSessionPanel(activity, host, address, selection, inventory, null);
     }
 
     private static int currentScreen(Activity activity, String host, List<DisplayInventoryClient.Display> screens) {
@@ -385,7 +409,8 @@ public final class MonitorSelection {
         return savedIndex >= 0 ? savedIndex : primary;
     }
 
-    private static void switchTo(Activity activity, String host, GuardedSelection selection, DisplayInventoryClient.Display target) {
+    private static void switchTo(Activity activity, String host, GuardedSelection selection,
+            DisplayInventoryClient.Display target, Runnable onCaptured) {
         if (liveChanges.contains(activity)) return;
         liveChanges.add(activity);
         new Thread(() -> {
@@ -410,12 +435,13 @@ public final class MonitorSelection {
                         .putBoolean(key(host) + ":virtual", target.virtual)
                         .putBoolean(key(host) + EXCLUSIVE_SUFFIX, false).apply();
                 android.widget.Toast.makeText(activity, target.name, android.widget.Toast.LENGTH_SHORT).show();
+                if (onCaptured != null) onCaptured.run();
             });
         }, "PiuLink live capture").start();
     }
 
-    private static void showSessionPanel(Activity activity, String host, String address, GuardedSelection selection,
-            DisplayInventoryClient.Inventory initial) {
+    private static SessionDisplayControls showSessionPanel(Activity activity, String host, String address,
+            GuardedSelection selection, DisplayInventoryClient.Inventory initial, LinearLayout parent) {
         StreamMode streamMode = new StreamMode() {
             @Override public boolean supports(int width, int height, int fps) {
                 return selection.streamMode.supports(width, height, fps);
@@ -434,7 +460,7 @@ public final class MonitorSelection {
                 }
             }
         };
-        SessionDisplayControls.show(activity, address, selection.session, initial, streamMode, (panel, inventory) -> {
+        return SessionDisplayControls.open(activity, address, selection.session, initial, streamMode, (panel, inventory) -> {
             int currentIndex = currentScreen(activity, host, inventory.displays);
             DisplayInventoryClient.Display current = currentIndex < 0 ? null : inventory.displays.get(currentIndex);
             String physicalProfile = baseDisplayProfile(host);
@@ -448,9 +474,9 @@ public final class MonitorSelection {
             if (virtual != null && MoonBridge.rustDisplayRouteAction(true, superScreen, inventory.exclusive,
                     isSuperScreenProfile(host), virtual.isActive(), inventory.supportsSessionDisplays,
                     canPrepare) == PREPARE_TOPOLOGY)
-                useSuperScreen = () -> changeStreamTopology(activity, host, selection, virtual, true);
+                useSuperScreen = () -> panel.trackConfirmation(changeStreamTopology(activity, host, selection, virtual, true));
             if (canPrepare && superScreen)
-                useSuperScreen = () -> changeStreamTopology(activity, host, selection, physical, false);
+                useSuperScreen = () -> panel.trackConfirmation(changeStreamTopology(activity, host, selection, physical, false));
             panel.addSuperScreen(superScreen, virtual != null, useSuperScreen);
 
             for (DisplayInventoryClient.Display display : inventory.displays) {
@@ -459,17 +485,18 @@ public final class MonitorSelection {
                 int action = MoonBridge.rustDisplayRouteAction(false, captured, inventory.exclusive,
                         isSuperScreenProfile(host), display.isActive(), inventory.supportsSessionDisplays, canPrepare);
                 Runnable select = switch (action) {
-                    case CAPTURE_LIVE -> () -> switchTo(activity, host, selection, display);
-                    case PREPARE_TOPOLOGY -> () -> changeStreamTopology(activity, host, selection, display, false);
+                    case CAPTURE_LIVE -> () -> switchTo(activity, host, selection, display, panel::refresh);
+                    case PREPARE_TOPOLOGY -> () ->
+                            panel.trackConfirmation(changeStreamTopology(activity, host, selection, display, false));
                     default -> null;
                 };
                 panel.addTarget(display, captured, select, !inventory.exclusive);
                 if (action == TOGGLE_EXCLUSIVE) {
-                    panel.addSingleDisplayOption(inventory.exclusive, () ->
-                            changeStreamTopology(activity, host, selection, display, !inventory.exclusive));
+                    panel.addSingleDisplayOption(inventory.exclusive, () -> panel.trackConfirmation(
+                            changeStreamTopology(activity, host, selection, display, !inventory.exclusive)));
                 }
             }
-        });
+        }, parent);
     }
 
     private static DisplayInventoryClient.Display physicalReturnTarget(
@@ -484,10 +511,10 @@ public final class MonitorSelection {
         return primary != null ? primary : first;
     }
 
-    private static void changeStreamTopology(Activity activity, String currentProfile, GuardedSelection current,
+    private static AlertDialog changeStreamTopology(Activity activity, String currentProfile, GuardedSelection current,
             DisplayInventoryClient.Display target, boolean exclusive) {
         if (!isCurrent(activity, current) || activity.isFinishing() || activity.isDestroyed() ||
-                current.streamSwitch == null) return;
+                current.streamSwitch == null) return null;
 
         boolean superScreen = target != null && target.virtual && exclusive;
         String nextProfile = displayProfile(baseDisplayProfile(currentProfile), superScreen);
@@ -502,7 +529,7 @@ public final class MonitorSelection {
                 exclusive ? R.string.stream_only_display : R.string.stream_restore_displays;
         int message = superScreen ? R.string.stream_super_screen_transition :
                 exclusive ? R.string.stream_only_display_transition : R.string.stream_restore_displays_transition;
-        TouchDialog.positionOnStreamLeft(new TouchDialog(activity)
+        AlertDialog confirmation = new TouchDialog(activity)
                 .setTitle(title)
                 .setMessage(message)
                 .setNegativeButton(android.R.string.cancel, null)
@@ -522,7 +549,9 @@ public final class MonitorSelection {
                             prepareAndAccept(activity, nextProfile, current.address, next, target, exclusive,
                                     mode.width, mode.height, mode.fps, 0);
                     });
-                }).show(), activity);
+                }).show();
+        TouchDialog.positionOnStreamLeft(confirmation, activity);
+        return confirmation;
     }
 
     private static void showDisplays(Activity activity, String hostId, String hostAddress,
@@ -1179,7 +1208,7 @@ public final class MonitorSelection {
             boolean wasExclusive = preferences(activity).getBoolean(key(host) + EXCLUSIVE_SUFFIX, false);
             if (routeChanged && !wasExclusive && display.isActive() && !display.virtual && !exclusive &&
                     !desiredGather(activity, host, selected) && (scalePercent == 0 || scalePercent == display.scalePercent)) {
-                switchTo(activity, host, guarded, display);
+                switchTo(activity, host, guarded, display, null);
                 return;
             }
             if (!routeChanged && sameMode && sameGather && scalePercent == preferredScale(activity, host, display) &&
