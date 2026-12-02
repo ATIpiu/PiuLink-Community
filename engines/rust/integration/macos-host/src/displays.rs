@@ -209,6 +209,10 @@ pub(crate) fn abort_request(body: &[u8]) -> Result<Uuid, SelectionError> {
 }
 
 impl Inventory {
+    pub(crate) fn is_fixture(&self, id: u32) -> bool {
+        matches!(self.0.as_slice(), [display] if display.main && display.id == id)
+    }
+
     pub(crate) fn mark_virtual(&mut self, ids: &[u32]) {
         for display in &mut self.0 {
             display.virtual_display = ids.contains(&display.id);

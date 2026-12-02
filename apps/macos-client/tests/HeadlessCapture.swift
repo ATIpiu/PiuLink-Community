@@ -1,0 +1,300 @@
+// A loopback-only test fixture. It generates pictures in memory and never
+// opens ScreenCaptureKit, an audio device, or a desktop window.
+import CoreMedia
+import CoreVideo
+import Darwin
+import Foundation
+import VideoToolbox
+
+private let displayID = 314159265
+private let maxSeconds = 120
+private let maxAccessUnit = 8 * 1024 * 1024
+private let startCode: [UInt8] = [0, 0, 0, 1]
+
+private struct FixtureError: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
+private func check(_ status: OSStatus, _ operation: String) throws {
+    guard status == noErr else { throw FixtureError("\(operation) failed (\(status))") }
+}
+
+private enum Codec: String, CaseIterable {
+    case h264, hevc
+
+    var type: CMVideoCodecType { self == .h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC }
+    var profile: CFString { self == .h264 ? kVTProfileLevel_H264_Main_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel }
+
+    func isKeyframe(_ first: UInt8) -> Bool {
+        self == .h264 ? first & 31 == 5 : (16...21).contains((first >> 1) & 63)
+    }
+
+    func parameterSet(
+        _ format: CMFormatDescription, index: Int, pointer: UnsafeMutablePointer<UnsafePointer<UInt8>?>?,
+        size: UnsafeMutablePointer<Int>?, count: UnsafeMutablePointer<Int>?, header: UnsafeMutablePointer<Int32>?
+    ) -> OSStatus {
+        switch self {
+        case .h264:
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                format, parameterSetIndex: index, parameterSetPointerOut: pointer,
+                parameterSetSizeOut: size, parameterSetCountOut: count, nalUnitHeaderLengthOut: header
+            )
+        case .hevc:
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                format, parameterSetIndex: index, parameterSetPointerOut: pointer,
+                parameterSetSizeOut: size, parameterSetCountOut: count, nalUnitHeaderLengthOut: header
+            )
+        }
+    }
+}
+
+private struct Options {
+    var codec = Codec.h264
+    var width = 1280
+    var height = 720
+    var fps = 30
+    var frames: Int?
+
+    init(_ args: [String]) throws {
+        var iter = args.makeIterator()
+        var framed = false
+        while let flag = iter.next() {
+            switch flag {
+            case "--framed": framed = true
+            case "--codec":
+                guard let value = iter.next(), let codec = Codec(rawValue: value) else {
+                    throw FixtureError("Expected --codec h264 or hevc")
+                }
+                self.codec = codec
+            case "--display-id", "--width", "--height", "--fps", "--frames":
+                guard let raw = iter.next(), let value = Int(raw), value > 0 else {
+                    throw FixtureError("Missing or invalid value for \(flag)")
+                }
+                switch flag {
+                case "--display-id":
+                    guard value == displayID else { throw FixtureError("Invalid fixture display ID") }
+                case "--width": width = value
+                case "--height": height = value
+                case "--fps": fps = value
+                case "--frames": frames = value
+                default: break
+                }
+            default: throw FixtureError("Unexpected option \(flag)")
+            }
+        }
+        guard framed, (64...3840).contains(width), width.isMultiple(of: 2),
+              (64...2160).contains(height), height.isMultiple(of: 2), (1...120).contains(fps),
+              frames.map({ $0 <= fps * maxSeconds }) ?? true else {
+            throw FixtureError("Unsupported fixture framing, frame count, or dimensions")
+        }
+    }
+}
+
+private final class FrameOutput: @unchecked Sendable {
+    let ready = DispatchSemaphore(value: 0)
+    var status: OSStatus = noErr
+    var sample: CMSampleBuffer?
+}
+
+private final class Encoder {
+    let codec: Codec
+    let width: Int
+    let height: Int
+    let fps: Int
+    private let session: VTCompressionSession
+    private let pixels: CVPixelBuffer
+
+    init(codec: Codec, width: Int, height: Int, fps: Int) throws {
+        self.codec = codec
+        self.width = width
+        self.height = height
+        self.fps = fps
+        var image: CVPixelBuffer?
+        try check(CVPixelBufferCreate(
+            nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &image
+        ), "Allocate synthetic frame")
+        guard let image else { throw FixtureError("Missing pixel buffer") }
+        pixels = image
+
+        var created: VTCompressionSession?
+        try check(VTCompressionSessionCreate(
+            allocator: nil, width: Int32(width), height: Int32(height), codecType: codec.type,
+            encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
+            outputCallback: nil, refcon: nil, compressionSessionOut: &created
+        ), "Create \(codec.rawValue) encoder")
+        guard let created else { throw FixtureError("Missing VideoToolbox encoder") }
+        session = created
+        try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: codec.profile), "Set profile")
+        try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue), "Enable realtime")
+        try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse), "Disable B frames")
+        try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps)), "Set frame rate")
+        try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps)), "Set keyframe interval")
+        try check(VTCompressionSessionPrepareToEncodeFrames(session), "Prepare encoder")
+    }
+
+    deinit { VTCompressionSessionInvalidate(session) }
+
+    func encode(_ index: Int, force: Bool) throws -> (Data, Bool) {
+        try paint(index)
+        let properties = force ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
+        let timestamp = CMTime(value: Int64(index), timescale: Int32(fps))
+        let output = FrameOutput()
+        try check(VTCompressionSessionEncodeFrame(
+            session, imageBuffer: pixels, presentationTimeStamp: timestamp,
+            duration: CMTime(value: 1, timescale: Int32(fps)), frameProperties: properties, infoFlagsOut: nil
+        ) { status, _, sample in
+            output.status = status
+            output.sample = sample
+            output.ready.signal()
+        }, "Submit synthetic frame")
+        try check(VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: timestamp), "Complete synthetic frame")
+        guard output.ready.wait(timeout: .now() + .seconds(2)) == .success else {
+            throw FixtureError("Encoded frame timed out")
+        }
+        try check(output.status, "Encode synthetic frame")
+        guard let sample = output.sample else { throw FixtureError("Encoder dropped a synthetic frame") }
+        return try accessUnit(sample)
+    }
+
+    private func paint(_ index: Int) throws {
+        try check(CVPixelBufferLockBaseAddress(pixels, []), "Lock synthetic frame")
+        defer { CVPixelBufferUnlockBaseAddress(pixels, []) }
+        guard let luma = CVPixelBufferGetBaseAddressOfPlane(pixels, 0),
+              let chroma = CVPixelBufferGetBaseAddressOfPlane(pixels, 1) else {
+            throw FixtureError("Missing YUV planes")
+        }
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+        let stripe = width / 8
+        let position = (index * 8) % (width - stripe)
+        for y in 0..<height {
+            let row = luma.advanced(by: y * stride)
+            memset(row, y < height / 2 ? 45 : 110, stride)
+            memset(row.advanced(by: position), 215, stripe)
+        }
+        memset(chroma, 128, CVPixelBufferGetBytesPerRowOfPlane(pixels, 1) * (height / 2))
+    }
+
+    private func accessUnit(_ sample: CMSampleBuffer) throws -> (Data, Bool) {
+        guard let block = CMSampleBufferGetDataBuffer(sample),
+              let format = CMSampleBufferGetFormatDescription(sample) else {
+            throw FixtureError("Missing coded frame")
+        }
+        let size = CMBlockBufferGetDataLength(block)
+        guard size > 0, size <= maxAccessUnit else { throw FixtureError("Invalid coded size") }
+        let dimensions = CMVideoFormatDescriptionGetPresentationDimensions(
+            format, usePixelAspectRatio: false, useCleanAperture: true
+        )
+        guard dimensions.width == Double(width), dimensions.height == Double(height) else {
+            throw FixtureError("Unexpected visible frame dimensions \(dimensions)")
+        }
+        var parameterCount = 0
+        var header: Int32 = 0
+        try check(codec.parameterSet(format, index: 0, pointer: nil, size: nil, count: &parameterCount, header: &header),
+                  "Get codec configuration")
+        guard (1...4).contains(header), (2...16).contains(parameterCount) else {
+            throw FixtureError("Invalid codec configuration")
+        }
+
+        var coded = Data(count: size)
+        try check(coded.withUnsafeMutableBytes { bytes in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: bytes.baseAddress!)
+        }, "Read coded frame")
+        var result = Data()
+        var offset = 0
+        var keyframe = false
+        while offset < size {
+            let prefix = Int(header)
+            guard size - offset >= prefix else { throw FixtureError("Truncated NAL length") }
+            let count = coded[offset..<(offset + prefix)].reduce(0) { ($0 << 8) | Int($1) }
+            offset += prefix
+            guard count > 0, count <= size - offset else { throw FixtureError("Invalid NAL length") }
+            keyframe = keyframe || codec.isKeyframe(coded[offset])
+            result.append(contentsOf: startCode)
+            result.append(coded[offset..<(offset + count)])
+            offset += count
+        }
+        guard keyframe else { return (result, false) }
+        var configured = Data()
+        for index in 0..<parameterCount {
+            var bytes: UnsafePointer<UInt8>?
+            var size = 0
+            try check(codec.parameterSet(format, index: index, pointer: &bytes, size: &size, count: nil, header: nil),
+                      "Read codec parameter set")
+            guard let bytes, size > 0, size < 4096 else { throw FixtureError("Invalid parameter set") }
+            configured.append(contentsOf: startCode)
+            configured.append(bytes, count: size)
+        }
+        configured.append(result)
+        return (configured, true)
+    }
+}
+
+@main
+private enum HeadlessCapture {
+    static func main() {
+        // Also bound native calls and a stalled stdout reader.
+        _ = alarm(UInt32(maxSeconds + 5))
+        do {
+            try run(Array(CommandLine.arguments.dropFirst()))
+        } catch {
+            let detail = (error as? FixtureError)?.message ?? error.localizedDescription
+            FileHandle.standardError.write(Data("HeadlessCapture: \(detail)\n".utf8))
+            exit(1)
+        }
+    }
+
+    static func run(_ args: [String]) throws {
+        if args == ["--list-displays"] {
+            print("[{\"id\":\(displayID),\"width\":1920,\"height\":1080,\"main\":true,\"x\":0,\"y\":0}]")
+            return
+        }
+        if args == ["--encoder-capabilities"] {
+            let supported = Codec.allCases.filter { codec in
+                if let encoder = try? Encoder(codec: codec, width: 1280, height: 720, fps: 30),
+                   let frame = try? encoder.encode(0, force: true) {
+                    return frame.1
+                }
+                return false
+            }
+            guard supported.contains(.h264) else { throw FixtureError("No H.264 encoder") }
+            print(supported.map(\.rawValue).joined(separator: " "))
+            return
+        }
+        let options = try Options(args)
+        let idr = DispatchSemaphore(value: 0)
+        _ = signal(SIGPIPE, SIG_IGN)
+        _ = signal(SIGUSR1, SIG_IGN)
+        let keyframe = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .global())
+        keyframe.setEventHandler { idr.signal() }
+        keyframe.resume()
+        defer { keyframe.cancel() }
+
+        let encoder = try Encoder(codec: options.codec, width: options.width, height: options.height, fps: options.fps)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let step = 1_000_000_000 / UInt64(options.fps)
+        let deadline = start + UInt64(maxSeconds) * 1_000_000_000
+        var next = start
+        for index in 0..<(options.frames ?? options.fps * maxSeconds) {
+            guard DispatchTime.now().uptimeNanoseconds < deadline else { break }
+            let requested = idr.wait(timeout: .now()) == .success
+            let forced = index % options.fps == 0 || requested
+            let (frame, isKeyframe) = try encoder.encode(index, force: forced)
+            guard (!forced || isKeyframe), frame.count <= maxAccessUnit else {
+                throw FixtureError("Invalid encoded access unit")
+            }
+            var length = UInt32(frame.count).bigEndian
+            var wire = Data(bytes: &length, count: 4)
+            wire.append(frame)
+            try FileHandle.standardOutput.write(contentsOf: wire)
+            next += step
+            let now = DispatchTime.now().uptimeNanoseconds
+            if next > now {
+                Thread.sleep(forTimeInterval: Double(next - now) / 1_000_000_000)
+            } else {
+                next = now
+            }
+        }
+    }
+}

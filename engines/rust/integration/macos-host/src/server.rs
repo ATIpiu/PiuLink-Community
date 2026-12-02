@@ -30,7 +30,7 @@ use std::{
     fs,
     io::{self, BufRead, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
@@ -49,7 +49,7 @@ mod transfer_peers;
 use transfer_peers::{PairRequest, TransferPeers};
 
 const HELP: &str =
-    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--file-inbox DIR] [--microphone-device UID] [--virtual-displays true|false]";
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--file-inbox DIR] [--microphone-device UID] [--virtual-displays true|false] [--headless-capture]";
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
 const MAX_ACCESS_CLIENTS: usize = 8;
@@ -84,6 +84,7 @@ struct Options {
     file_inbox: Option<PathBuf>,
     microphone_device: Option<String>,
     virtual_displays: bool,
+    headless_capture: bool,
 }
 
 impl Options {
@@ -91,7 +92,7 @@ impl Options {
         let mut args = args.into_iter();
         let mut profile = None;
         let mut capture = None;
-        let mut bind = Ipv4Addr::LOCALHOST;
+        let mut bind = None;
         let mut port = DEFAULT_GAMESTREAM_PORT;
         let mut name = String::from("PiuLink Mac");
         let mut display = None;
@@ -99,14 +100,19 @@ impl Options {
         let mut file_inbox = None;
         let mut microphone_device = None;
         let mut virtual_displays = false;
+        let mut headless_capture = false;
         while let Some(flag) = args.next() {
+            if flag == "--headless-capture" {
+                headless_capture = true;
+                continue;
+            }
             let value = args
                 .next()
                 .with_context(|| format!("missing value for {flag}"))?;
             match flag.as_str() {
                 "--profile" => profile = Some(PathBuf::from(value)),
                 "--capture" => capture = Some(PathBuf::from(value)),
-                "--bind" => bind = value.parse()?,
+                "--bind" => bind = Some(value.parse()?),
                 "--port" => port = value.parse()?,
                 "--name" => name = value,
                 "--microphone-device" => microphone_device = Some(value),
@@ -149,10 +155,26 @@ impl Options {
             .canonicalize()
             .context("capture helper not found")?;
         ensure!(capture.is_file(), "capture helper is not a regular file");
+        let profile = profile.context(HELP)?;
+        if headless_capture {
+            ensure!(
+                bind == Some(Ipv4Addr::LOCALHOST) && port != DEFAULT_GAMESTREAM_PORT,
+                "Headless capture requires --bind 127.0.0.1 and a nondefault Host port"
+            );
+            ensure!(
+                display.is_none_or(|id| id == crate::session::HEADLESS_DISPLAY)
+                    && !clipboard
+                    && file_inbox.is_none()
+                    && microphone_device.is_none()
+                    && !virtual_displays,
+                "Headless capture requires the fixture display and disabled desktop integrations"
+            );
+            ensure_private_fixture_profile(&profile)?;
+        }
         Ok(Self {
-            profile: profile.context(HELP)?,
+            profile,
             capture,
-            bind,
+            bind: bind.unwrap_or(Ipv4Addr::LOCALHOST),
             port,
             name,
             display,
@@ -160,8 +182,33 @@ impl Options {
             file_inbox,
             microphone_device,
             virtual_displays,
+            headless_capture,
         })
     }
+}
+
+fn ensure_private_fixture_profile(profile: &Path) -> Result<()> {
+    let parent = profile
+        .parent()
+        .context("Missing temporary fixture directory")?
+        .canonicalize()?;
+    let temp = env::temp_dir().canonicalize()?;
+    let metadata = fs::symlink_metadata(&parent)?;
+    ensure!(
+        profile.is_absolute()
+            && profile.file_name().is_some()
+            && parent != temp
+            && parent.starts_with(&temp)
+            && metadata.is_dir()
+            && metadata.permissions().mode() & 0o077 == 0
+            && metadata.uid() == unsafe { libc::geteuid() },
+        "Headless capture requires a profile in a private temporary directory"
+    );
+    ensure!(
+        matches!(fs::symlink_metadata(profile), Err(error) if error.kind() == io::ErrorKind::NotFound),
+        "Headless capture requires a fresh fixture profile"
+    );
+    Ok(())
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -182,6 +229,12 @@ pub(crate) fn run() -> Result<()> {
         return Ok(());
     }
     let options = Options::parse(args)?;
+    if options.headless_capture {
+        ensure!(
+            Inventory::read(&options.capture)?.is_fixture(crate::session::HEADLESS_DISPLAY),
+            "Headless capture requires the matching generated display helper"
+        );
+    }
     let identity = prepare_profile(&options.profile)?;
     let authority = Authority::open(
         &options.profile,
@@ -235,7 +288,11 @@ pub(crate) fn run() -> Result<()> {
         enrollment: Enrollment::default(),
         authority,
         access: Mutex::new(AccessState::default()),
-        sessions: Sessions::new(options.capture, options.port, codecs, options.display),
+        sessions: if options.headless_capture {
+            Sessions::headless(options.capture, options.port, codecs)
+        } else {
+            Sessions::new(options.capture, options.port, codecs, options.display)
+        },
         clipboard,
         microphone,
         virtual_displays: Mutex::new(virtual_displays),
@@ -4300,6 +4357,52 @@ mod tests {
         for invalid in ["0", "-1", "4294967296", "unknown"] {
             assert!(parse(Some(invalid)).is_err());
         }
+    }
+
+    #[test]
+    fn headless_capture_requires_isolated_loopback_and_private_fixture_profile() {
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let profile = temp.path().join("profile");
+        let helper = env::current_exe().unwrap();
+        let parse = |bind: Option<&str>, port: &str, profile: &Path, extra: &[&str]| {
+            let mut args = vec![
+                "--headless-capture".into(),
+                "--profile".into(),
+                profile.to_string_lossy().into_owned(),
+                "--capture".into(),
+                helper.to_string_lossy().into_owned(),
+                "--port".into(),
+                port.into(),
+            ];
+            if let Some(bind) = bind {
+                args.extend(["--bind".into(), bind.into()]);
+            }
+            args.extend(extra.iter().map(|value| (*value).to_owned()));
+            Options::parse(args)
+        };
+        let localhost = Some("127.0.0.1");
+        assert!(
+            parse(localhost, "49180", &profile, &[])
+                .unwrap()
+                .headless_capture
+        );
+        assert!(parse(None, "49180", &profile, &[]).is_err());
+        assert!(parse(Some("0.0.0.0"), "49180", &profile, &[]).is_err());
+        assert!(parse(localhost, "47989", &profile, &[]).is_err());
+        assert!(parse(localhost, "49180", Path::new("profile"), &[]).is_err());
+        assert!(parse(localhost, "49180", &profile, &["--display-id", "10"]).is_err());
+        assert!(parse(localhost, "49180", &profile, &["--clipboard", "true"]).is_err());
+        fs::create_dir(&profile).unwrap();
+        assert!(parse(localhost, "49180", &profile, &[]).is_err());
+        fs::remove_dir(&profile).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("absent"), &profile).unwrap();
+        assert!(parse(localhost, "49180", &profile, &[]).is_err());
+        fs::remove_file(&profile).unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(parse(localhost, "49180", &profile, &[]).is_err());
     }
 
     #[test]

@@ -42,12 +42,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const DISPLAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_RTSP_PAYLOAD: u32 = 65_536;
+pub(crate) const HEADLESS_DISPLAY: u32 = 314159265;
 
 pub(crate) struct Sessions {
     capture: PathBuf,
     base_port: u16,
     codecs: CodecSupport,
     display: Option<u32>,
+    headless: bool,
     media: MediaUdp,
     registry: Mutex<Registry>,
 }
@@ -201,6 +203,7 @@ impl Active {
     fn capture_update(
         &self,
         change: Option<CaptureChange>,
+        display_active: impl Fn(u32) -> bool,
     ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
         let capture = self.capture_state.lock().unwrap();
         if !capture.streaming || self.stop.load(Ordering::Acquire) {
@@ -223,7 +226,7 @@ impl Active {
         if self.switching.load(Ordering::Acquire) {
             return Some(Err(DisplaySwitchError::Busy));
         }
-        if !Input::display_active(target.display) {
+        if !display_active(target.display) {
             return Some(Err(DisplaySwitchError::OutputsChanged));
         }
         if target == current {
@@ -278,8 +281,16 @@ impl Sessions {
             base_port,
             codecs,
             display,
+            headless: false,
             media: MediaUdp::default(),
             registry: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn headless(capture: PathBuf, base_port: u16, codecs: CodecSupport) -> Self {
+        Self {
+            headless: true,
+            ..Self::new(capture, base_port, codecs, Some(HEADLESS_DISPLAY))
         }
     }
 
@@ -423,7 +434,7 @@ impl Sessions {
         active
             .preparation
             .filter(|prepared| prepared.request == request && prepared.channel == channel)?;
-        active.capture_update(change)
+        active.capture_update(change, |id| display_active(id, self.headless))
     }
 
     pub(crate) fn switch_local_display(
@@ -437,7 +448,9 @@ impl Sessions {
             .active
             .as_ref()
             .filter(|active| active.id == id)?
-            .capture_update(Some(CaptureChange::Display(target)))
+            .capture_update(Some(CaptureChange::Display(target)), |id| {
+                display_active(id, self.headless)
+            })
     }
 
     pub(crate) fn disconnect(&self, id: Uuid) -> bool {
@@ -472,7 +485,7 @@ impl Sessions {
             .or(self.display)
             .unwrap_or_else(Input::main_display);
         ensure!(
-            Input::display_active(display),
+            display_active(display, self.headless),
             "Selected display is unavailable"
         );
         let mode = Mode::parse(query.get("mode").context("missing video mode")?)?;
@@ -516,6 +529,10 @@ impl Sessions {
             }
         };
         ensure!(
+            !self.headless || application_id == DESKTOP,
+            "The headless fixture only streams Desktop"
+        );
+        ensure!(
             registry.used_keys.len() < 65_536 && registry.used_keys.insert(fingerprint),
             "session requires a fresh key"
         );
@@ -534,15 +551,42 @@ impl Sessions {
         let audio = self
             .media
             .subscribe(local_address(11), client, cookie, false)?;
-        let control = Control::start(
-            local_address(10),
-            remote,
-            token,
-            *key,
-            Some(display),
-            [mode.width, mode.height],
-            stop.clone(),
-        )?;
+        let control = if self.headless {
+            Control::start_with_input(
+                local_address(10),
+                remote,
+                token,
+                *key,
+                stop.clone(),
+                Default::default(),
+                || {
+                    let mut observed = false;
+                    Ok(move |_: u32, packet: &[u8]| {
+                        use piulink_macos_capture::input::{decode_packet, InputReport};
+                        if !observed
+                            && matches!(
+                                decode_packet(packet),
+                                Some(InputReport::Relative { delta: [3, -2] })
+                            )
+                        {
+                            println!("PIULINK_TEST_HEADLESS_INPUT_RECEIVED");
+                            observed = true;
+                        }
+                        Ok(true)
+                    })
+                },
+            )?
+        } else {
+            Control::start(
+                local_address(10),
+                remote,
+                token,
+                *key,
+                Some(display),
+                [mode.width, mode.height],
+                stop.clone(),
+            )?
+        };
         let id = Uuid::new_v4();
         let resumable = Arc::new(AtomicBool::new(
             application.is_none() || application_id == DESKTOP,
@@ -567,6 +611,7 @@ impl Sessions {
             id: id.simple().to_string(),
             stop: stop.clone(),
             capture: self.capture.clone(),
+            headless: self.headless,
         };
         let worker = thread::Builder::new()
             .name("piulink-session".into())
@@ -648,6 +693,14 @@ impl Sessions {
         if let Some(active) = active {
             active.stop();
         }
+    }
+}
+
+fn display_active(display: u32, headless: bool) -> bool {
+    if headless {
+        display == HEADLESS_DISPLAY
+    } else {
+        Input::display_active(display)
     }
 }
 
@@ -778,11 +831,13 @@ struct Session {
     id: String,
     stop: Arc<AtomicBool>,
     capture: PathBuf,
+    headless: bool,
 }
 
 impl Session {
     fn run(self) -> Result<()> {
-        self.run_with_display_probe(Input::display_active)
+        let headless = self.headless;
+        self.run_with_display_probe(|id| display_active(id, headless))
     }
 
     fn run_with_display_probe(mut self, display_active: impl Fn(u32) -> bool) -> Result<()> {
@@ -792,6 +847,9 @@ impl Session {
         if let Some(application) = &self.application {
             application.open(&self.stop)?;
             self.resumable.store(true, Ordering::Release);
+        }
+        if self.headless {
+            return self.stream(offer, &display_active);
         }
         let helper = self.capture.with_file_name("PiuLinkAudioCapture");
         let _audio = match Audio::start(
@@ -960,7 +1018,7 @@ impl Session {
             Mode::from(initial),
             offer.codec,
             initial.display,
-            true,
+            !self.headless,
         )?;
         let mut packetizer =
             Packetizer::with_codec(&self.key, offer.packet_size, 20, offer.min_fec, offer.codec)?;

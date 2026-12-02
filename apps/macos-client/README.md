@@ -70,7 +70,14 @@ python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64
 
 锁屏时，桌面应用会等待可用的显示器再初始化界面。可以先运行 `PiuLink.app/Contents/MacOS/PiuLink.Mac --probe-host <主机地址>`，使用已有配对读取主机应用列表并输出 JSON。
 
-无活动显示器时，可运行 Rust Host 的无界面测试。测试使用临时配置和本机回环。
+无活动显示器时，可用构建后的整合包运行同机回环。测试用 Swift 工具链生成画面，通过随包的 Host 和 Client 验证 PIN 配对、应用列表、实际解码和认证后的测试鼠标事件。测试绑定随机的本机回环端口，使用临时配置及内存输入，不移动系统鼠标。
+
+```sh
+python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --verify-session-management --verify-device-management
+python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --codec hevc
+```
+
+也可独立运行 Rust Host 的无界面测试。
 
 ```sh
 cargo test --locked --manifest-path engines/rust/integration/macos-host/Cargo.toml -- --test-threads=1

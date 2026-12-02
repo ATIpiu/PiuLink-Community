@@ -104,6 +104,7 @@ fn headless_encrypted_session_switches_mode_without_restarting_media_or_control(
         id: SESSION_ID.into(),
         stop: stop.clone(),
         capture,
+        headless: false,
     };
 
     thread::scope(|scope| {

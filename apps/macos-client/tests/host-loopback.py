@@ -3,6 +3,7 @@
 import argparse
 from array import array
 from collections import deque
+from contextlib import ExitStack
 import http.client
 import json
 import math
@@ -12,6 +13,7 @@ import queue
 import re
 import secrets
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -101,10 +103,26 @@ class Process:
                 self.process.wait()
 
 
+def available_loopback_port():
+    for _ in range(32):
+        port = 41000 + secrets.randbelow(5000)
+        try:
+            with ExitStack() as stack:
+                for transport, offsets in ((socket.SOCK_STREAM, (-5, 0, 21, 22)), (socket.SOCK_DGRAM, (9, 10, 11))):
+                    for offset in offsets:
+                        listener = stack.enter_context(socket.socket(socket.AF_INET, transport))
+                        listener.bind(("127.0.0.1", port + offset))
+            return port
+        except OSError:
+            continue
+    raise RuntimeError("Could not allocate an isolated loopback port range.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
-    parser.add_argument("--port", type=int, default=47989)
+    parser.add_argument("--port", type=int, help="port for the temporary Host (headless tests choose an isolated port)")
+    parser.add_argument("--headless", action="store_true", help="decode synthetic video without a desktop display")
     parser.add_argument("--codec", choices=("h264", "hevc"), default="h264")
     parser.add_argument("--display-id", type=int, help="capture a specific active macOS display")
     parser.add_argument("--verify-audio", action="store_true", help="play a brief quiet test tone")
@@ -116,18 +134,12 @@ def main():
     helpers = args.bundle.resolve() / "Contents/Helpers"
     host = helpers / "PiuLinkHost.app/Contents/MacOS"
     client = helpers / "PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
-    try:
-        displays = json.loads(subprocess.check_output(
-            [host / "PiuLinkCapture", "--list-displays"], timeout=8))
-    except (OSError, subprocess.SubprocessError, ValueError):
-        parser.error("Cannot enumerate the bundle's active displays.")
-    if not isinstance(displays, list) or not displays:
-        parser.error("No active desktop display. Unlock the Mac or run the headless Rust tests.")
-    if args.display_id is not None and not any(
-        isinstance(display, dict) and display.get("id") == args.display_id for display in displays
-    ):
-        parser.error("The requested display is not active.")
-    endpoint = "127.0.0.1" if args.port == 47989 else f"127.0.0.1:{args.port}"
+    if args.headless and (args.verify_audio or args.display_id is not None or args.port == 47989):
+        parser.error("Headless loopback uses synthetic video, silent audio, and a nondefault port.")
+    port = args.port if args.port is not None else available_loopback_port() if args.headless else 47989
+    if not 1024 <= port <= 65500:
+        parser.error("The Host port must be between 1024 and 65500.")
+    endpoint = "127.0.0.1" if port == 47989 else f"127.0.0.1:{port}"
     processes = []
     with tempfile.TemporaryDirectory(prefix="piulink-loopback-") as temporary:
         home = Path(temporary)
@@ -136,17 +148,40 @@ def main():
         env = dict(os.environ, HOME=temporary, CFFIXED_USER_HOME=temporary,
                    XDG_CONFIG_HOME=str(home / "config"), XDG_DATA_HOME=str(home / "data"),
                    SDL_AUDIODRIVER="dummy")
+        capture = host / "PiuLinkCapture"
+        if args.headless:
+            capture = home / "PiuLinkHeadlessCapture"
+            subprocess.run(["xcrun", "swiftc", "-O", "-parse-as-library",
+                            Path(__file__).with_name("HeadlessCapture.swift"), "-o", capture],
+                           check=True, timeout=90)
+        try:
+            displays = json.loads(subprocess.check_output([capture, "--list-displays"], timeout=8, env=env))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            parser.error("Cannot enumerate the capture helper's displays.")
+        if not isinstance(displays, list) or not displays:
+            parser.error("No active desktop display. Unlock the Mac or use --headless.")
+        if args.display_id is not None and not any(
+            isinstance(display, dict) and display.get("id") == args.display_id for display in displays
+        ):
+            parser.error("The requested display is not active.")
 
         def launch(*command, qt_command=False):
-            environment = dict(env, PIULINK_QT_HEADLESS="1") if qt_command else env
+            environment = dict(env)
+            if qt_command:
+                environment.update(TMPDIR=temporary, PIULINK_QT_HEADLESS="1")
+            if qt_command and args.headless:
+                environment.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
+                                   SDL_VIDEODRIVER="dummy")
+                environment["PIULINK_TEST_HEADLESS_LOOPBACK"] = "1"
             process = Process(command, environment, home)
             processes.append(process)
             return process
 
         display = ["--display-id", str(args.display_id)] if args.display_id is not None else []
-        server = launch(host / "PiuLinkHost", "--profile", home / "host", "--capture", host / "PiuLinkCapture",
-                        "--bind", "127.0.0.1", "--port", str(args.port),
-                        "--name", f"PiuLink Loopback {secrets.token_hex(4)}", *display)
+        test_mode = ["--headless-capture"] if args.headless else []
+        server = launch(host / "PiuLinkHost", "--profile", home / "host", "--capture", capture,
+                        "--bind", "127.0.0.1", "--port", str(port),
+                        "--name", f"PiuLink Loopback {secrets.token_hex(4)}", *display, *test_mode)
         try:
             server.expect(r"^Host ready: ", 30)
             pin = f"{secrets.randbelow(10000):04d}"
@@ -156,32 +191,45 @@ def main():
             nonce = server.expect(r"Pairing request ([0-9A-Fa-f-]{36})\.", 35)[1]
             server.send(f"{nonce} {pin}")
             server.expect(r"^Client pairing verified: 127\.0\.0\.1", 20)
-            # Qt displays a success dialog before it exits. Its background
-            # preference writer persists the pinned certificate independently.
-            time.sleep(2)
-            if pairing.process.poll() is not None:
-                pairing.success(1)
-            pairing.close_mac_window()
+            if args.headless:
+                pairing.success(15)
+            else:
+                # The normal Qt success dialog waits for dismissal.
+                time.sleep(2)
+                if pairing.process.poll() is not None:
+                    pairing.success(1)
+                pairing.close_mac_window()
             browser = launch(client, "list", endpoint, qt_command=True)
             browser.success(25)
             if any(line.strip() == "Desktop" for line in browser.tail):
                 print("PIN pairing and authenticated Desktop listing passed", flush=True)
+            elif args.headless:
+                raise RuntimeError("The paired Client did not list the Host's Desktop app.")
             else:
                 print("PIN pairing passed. The Qt list command returned early; testing Desktop launch directly.",
                       flush=True)
 
             codec, expected_slice = ("HEVC", "HEVC") if args.codec == "hevc" else ("H.264", "AVC")
             def start_desktop():
+                decoder = ["--video-decoder", "software", "--no-vsync", "--no-frame-pacing"] if args.headless else []
                 process = launch(client, "stream", endpoint, "Desktop", "--720", "--fps", "30",
                                  "--video-codec", codec, "--display-mode", "windowed", "--no-quit-after",
-                                 qt_command=True)
+                                 *decoder, qt_command=True)
                 server.expect(r"^Streaming to ", 40)
+                if args.headless:
+                    process.expect(r"^PIULINK_TEST_HEADLESS_FRAME_DECODED$", 20)
                 process.expect(r"Received first video packet", 20)
                 process.expect(f"Rust Annex B first reference slice: {expected_slice}", 20)
+                if args.headless:
+                    server.expect(r"^PIULINK_TEST_HEADLESS_INPUT_RECEIVED$", 12)
                 return process
 
             playback = start_desktop()
-            print(f"Loopback Client received and parsed the bundled Rust Host's {codec} desktop stream", flush=True)
+            if args.headless:
+                print(f"Loopback Client decoded synthetic {codec} video from the packaged Rust Host", flush=True)
+                print("Host received the Client's authenticated synthetic mouse movement", flush=True)
+            else:
+                print(f"Loopback Client received and parsed the bundled Rust Host's {codec} desktop stream", flush=True)
             if args.verify_audio:
                 tone = home / "loopback-tone.wav"
                 frames = array("h", (
@@ -229,7 +277,7 @@ def main():
                     return response["devices"]
 
                 def require_idle():
-                    connection = http.client.HTTPConnection("127.0.0.1", args.port, timeout=5)
+                    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                     try:
                         connection.request("GET", "/serverinfo")
                         info = ET.fromstring(connection.getresponse().read())
