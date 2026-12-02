@@ -909,6 +909,8 @@ public class StreamSettings extends ThemedActivity {
             manualResolutionPreference.setEnabled(!smartDisplayPreference.isChecked());
             smartDisplayPreference.setOnPreferenceChangeListener((preference, newValue) -> {
                 manualResolutionPreference.setEnabled(!(Boolean) newValue);
+                if (!newValue.equals(smartDisplayPreference.isChecked()))
+                    PreferenceConfiguration.noteDisplaySettingsChanged(getActivity());
                 return true;
             });
 
@@ -939,6 +941,8 @@ public class StreamSettings extends ThemedActivity {
 
                     // Write the new bitrate value
                     resetBitrateToDefault(prefs, valueStr, null);
+                    if (!valueStr.equals(((ListPreference) preference).getValue()))
+                        PreferenceConfiguration.noteDisplaySettingsChanged(getActivity());
 
                     // Allow the original preference change to take place
                     return true;

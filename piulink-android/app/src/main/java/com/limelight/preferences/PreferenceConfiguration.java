@@ -37,6 +37,7 @@ public class PreferenceConfiguration {
     static final String AUTO_BITRATE_PREF_STRING = "checkbox_auto_bitrate";
     static final String CONTENT_ADAPTIVE_ENCODING_PREF_STRING = "checkbox_content_adaptive_encoding";
     static final String AUTO_BITRATE_MODE_PREF_STRING = "list_auto_bitrate_mode";
+    private static final String DISPLAY_SETTINGS_REVISION = "display_settings_revision";
     private static final String SMART_DISPLAY_PREF_STRING = "checkbox_smart_display";
     static final String SAVE_METERED_DATA_PREF_STRING = "checkbox_save_metered_data";
     private static final String BITRATE_PREF_OLD_STRING = "seekbar_bitrate";
@@ -167,7 +168,7 @@ public class PreferenceConfiguration {
     public boolean showGuideButton;
     public boolean enableHdr;
     public boolean enablePip;
-    public boolean enablePerfOverlay;
+    public volatile boolean enablePerfOverlay;
     public boolean enableLatencyToast;
     public boolean bindAllUsb;
     public boolean mouseEmulation;
@@ -436,6 +437,15 @@ public class PreferenceConfiguration {
                 prefs.getString(FPS_PREF_STRING, DEFAULT_FPS));
     }
 
+    public static String displaySettingsRevision(Context context) {
+        return PreferenceManager.getDefaultSharedPreferences(context).getString(DISPLAY_SETTINGS_REVISION, "");
+    }
+
+    static void noteDisplaySettingsChanged(Context context) {
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putString(DISPLAY_SETTINGS_REVISION, java.util.UUID.randomUUID().toString()).apply();
+    }
+
     public static void saveDisplayDefaults(Context context, int width, int height, int fps) {
         if (width < 640 || height < 360 || fps < 30 || fps > 360) {
             throw new IllegalArgumentException("Invalid stream display mode");
@@ -446,6 +456,7 @@ public class PreferenceConfiguration {
                 .putString(RESOLUTION_PREF_STRING, width + "x" + height)
                 .putString(FPS_PREF_STRING, Integer.toString(fps))
                 .putBoolean(SMART_DISPLAY_PREF_STRING, false)
+                .putString(DISPLAY_SETTINGS_REVISION, java.util.UUID.randomUUID().toString())
                 .apply();
     }
 
@@ -542,6 +553,7 @@ public class PreferenceConfiguration {
                 .remove(LEGACY_RES_FPS_PREF_STRING)
                 .remove(RESOLUTION_PREF_STRING)
                 .remove(FPS_PREF_STRING)
+                .putString(DISPLAY_SETTINGS_REVISION, java.util.UUID.randomUUID().toString())
                 .remove(VIDEO_FORMAT_PREF_STRING)
                 .remove(ENABLE_HDR_PREF_STRING)
                 .remove(UNLOCK_FPS_STRING)

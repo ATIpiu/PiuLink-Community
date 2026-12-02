@@ -6,9 +6,10 @@ public abstract class InputCaptureProvider {
     protected boolean isCapturing;
     protected boolean isCursorVisible;
 
-    public void enableCapture() {
+    public void enableCapture(boolean showLocalCursor) {
         isCapturing = true;
-        hideCursor();
+        if (showLocalCursor) showCursor();
+        else hideCursor();
     }
     public void disableCapture() {
         isCapturing = false;

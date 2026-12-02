@@ -271,7 +271,7 @@ public class EvdevCaptureProvider extends InputCaptureProvider {
     }
 
     @Override
-    public void enableCapture() {
+    public void enableCapture(boolean showLocalCursor) {
         if (!started) {
             // Start the handler thread if it's our first time
             // capturing
@@ -280,8 +280,7 @@ public class EvdevCaptureProvider extends InputCaptureProvider {
         }
 
         // Call the superclass only after we've started the handler thread.
-        // It will invoke hideCursor() when we call it.
-        super.enableCapture();
+        super.enableCapture(showLocalCursor);
     }
 
     @Override
