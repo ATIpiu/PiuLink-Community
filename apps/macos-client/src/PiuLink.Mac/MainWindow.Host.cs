@@ -22,6 +22,7 @@ public sealed partial class MainWindow
         var page = Page(HostRoute, "在另一台设备上连接并控制这台 Mac。");
         var (publishedAppsCard, syncPublishedApps, refreshPublishedApps) = CreatePublishedAppsCard(host);
         var (accessCard, syncDeviceAccess, refreshDeviceAccess, pollAccessApproval) = CreateHostAccessCard(host);
+        var (inviteCard, syncInvites, refreshInvites) = CreateHostInviteCard(host, syncDeviceAccess);
         var state = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
         var address = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
@@ -68,6 +69,7 @@ public sealed partial class MainWindow
         {
             syncPublishedApps();
             bool optedInToAccess = syncDeviceAccess();
+            syncInvites(optedInToAccess);
             pinCard.IsVisible = !optedInToAccess;
             bool running = host.IsRunning;
             string? request = host.PendingPairing;
@@ -286,6 +288,7 @@ public sealed partial class MainWindow
             if (start)
             {
                 await refreshDeviceAccess();
+                await refreshInvites();
                 await UpdateSessionAsync();
                 await UpdateDeviceListAsync();
                 await refreshPublishedApps();
@@ -392,6 +395,7 @@ public sealed partial class MainWindow
         page.Children.Add(Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)));
         page.Children.Add(Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")));
         page.Children.Add(accessCard);
+        page.Children.Add(inviteCard);
         page.Children.Add(pinCard);
         page.Children.Add(Card("已配对设备", devicesHint, Label("设备", pairedDevices), Flow(refreshDevices, toggleDevice, revokeDevice)));
         page.Children.Add(Card("macOS 权限",
@@ -414,6 +418,7 @@ public sealed partial class MainWindow
             hostPageVisible = true;
             await UpdateCaptureDisplaysAsync();
             await refreshDeviceAccess();
+            await refreshInvites();
             await UpdateSessionAsync();
             await refreshPublishedApps();
         };

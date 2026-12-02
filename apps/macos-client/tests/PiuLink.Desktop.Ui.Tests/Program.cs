@@ -84,6 +84,9 @@ internal static class Program
                 var accessMode = Control<CheckBox>("启用设备授权");
                 Check(accessMode.IsChecked == false && !accessMode.IsEnabled && !Control<Button>("保存授权设置").IsEnabled,
                     "Mac Host device access is opt-in and only editable for a verified running Host");
+                Check(!Control<Button>("创建直连邀请").IsEnabled && !Control<Button>("复制邀请链接").IsEnabled &&
+                      !Control<Button>("撤销邀请").IsEnabled && !Control<Button>("刷新邀请状态").IsEnabled,
+                    "Mac direct invitations require a running host and do not create or copy a link on startup");
                 Check(!Control<Button>("断开串流").IsEnabled &&
                       window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "串流会话"),
                     "Mac Host shows an overview and disables disconnect without a current session");

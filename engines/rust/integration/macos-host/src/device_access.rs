@@ -17,6 +17,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -31,6 +32,7 @@ const PASSWORD_WINDOW: Duration = Duration::from_secs(60);
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(30);
 const APPROVAL_LIFETIME: Duration = Duration::from_secs(28);
 const PERMIT_LIFETIME: Duration = Duration::from_secs(45);
+pub(crate) const INVITATION_LIFETIME: Duration = Duration::from_secs(120);
 const ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
 // Canonical DER SubjectPublicKeyInfo for an uncompressed P-256 point.
 const P256_SPKI: &[u8] = &[
@@ -308,6 +310,7 @@ struct Entry {
     nonce: String,
     expires: Instant,
     allow_approval: bool,
+    invitation: Option<[u8; 32]>,
     stage: Stage,
 }
 
@@ -336,12 +339,19 @@ struct Permit {
     request: Option<Uuid>,
 }
 
+struct Invitation {
+    digest: [u8; 32],
+    local: IpAddr,
+    expires: Instant,
+}
+
 struct State {
     settings: Settings,
     entries: HashMap<Uuid, Entry>,
     permits: HashMap<String, Permit>,
     failed_passwords: VecDeque<Instant>,
     verifying_passwords: usize,
+    invitation: Option<Invitation>,
 }
 
 impl State {
@@ -355,11 +365,45 @@ impl State {
         {
             self.failed_passwords.pop_front();
         }
+        if self
+            .invitation
+            .as_ref()
+            .is_some_and(|invite| invite.expires <= now)
+        {
+            self.invitation = None;
+        }
     }
 
     fn clear_pending(&mut self) {
         self.entries.clear();
         self.permits.clear();
+    }
+
+    fn invitation_valid(&self, digest: &[u8; 32], local: IpAddr, now: Instant) -> bool {
+        self.invitation.as_ref().is_some_and(|invite| {
+            invite.local == local && invite.expires > now && bool::from(invite.digest.ct_eq(digest))
+        })
+    }
+
+    fn verify_invitation(
+        &self,
+        encoded: Option<&str>,
+        local: IpAddr,
+        now: Instant,
+    ) -> Option<[u8; 32]> {
+        let secret = Zeroizing::new(STANDARD.decode(encoded?).ok()?);
+        if secret.len() != 32 {
+            return None;
+        }
+        let digest = Sha256::digest(&*secret).into();
+        self.invitation_valid(&digest, local, now).then_some(digest)
+    }
+
+    fn entry_invitation_valid(&self, entry: &Entry, now: Instant) -> bool {
+        entry
+            .invitation
+            .as_ref()
+            .is_none_or(|digest| self.invitation_valid(digest, entry.channel.local, now))
     }
 
     fn binding_status(&self, device: &Device) -> Option<&'static str> {
@@ -426,6 +470,7 @@ impl Authority {
                 permits: HashMap::new(),
                 failed_passwords: VecDeque::new(),
                 verifying_passwords: 0,
+                invitation: None,
             }),
         })
     }
@@ -457,7 +502,41 @@ impl Authority {
         state.settings = settings;
         state.clear_pending();
         state.failed_passwords.clear();
+        if !enabled {
+            state.invitation = None;
+        }
         Ok(())
+    }
+
+    /// Replace the active invitation. Only its SHA-256 digest is kept in memory.
+    pub fn mint_invitation(&self, local: IpAddr) -> Result<Zeroizing<[u8; 32]>> {
+        ensure!(
+            matches!(local, IpAddr::V4(address) if !address.is_unspecified() && !address.is_multicast() && !address.is_broadcast()),
+            "the invitation requires an explicit IPv4 address"
+        );
+        let mut state = self.state.lock().unwrap();
+        ensure!(state.settings.enabled, "device access is disabled");
+        let mut secret = Zeroizing::new([0; 32]);
+        OsRng.fill_bytes(&mut *secret);
+        state.invitation = Some(Invitation {
+            digest: Sha256::digest(&*secret).into(),
+            local,
+            expires: Instant::now() + INVITATION_LIFETIME,
+        });
+        Ok(secret)
+    }
+
+    pub fn close_invitation(&self) {
+        self.state.lock().unwrap().invitation = None;
+    }
+
+    pub fn invitation_active(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.settings.enabled
+            && state
+                .invitation
+                .as_ref()
+                .is_some_and(|invite| invite.expires > Instant::now())
     }
 
     #[cfg(test)]
@@ -509,6 +588,7 @@ impl Authority {
                 nonce: nonce.clone(),
                 expires: now + CHALLENGE_LIFETIME,
                 allow_approval,
+                invitation: None,
                 stage: Stage::Challenge,
             },
         );
@@ -551,7 +631,14 @@ impl Authority {
             return Ok(Outcome::reject(status));
         }
         if is_new && (!proof.direct_address || proof.invitation.is_some()) {
-            return Ok(Outcome::reject("InviteRequired"));
+            let Some(digest) = state.verify_invitation(
+                proof.invitation.as_deref(),
+                entry.channel.local,
+                Instant::now(),
+            ) else {
+                return Ok(Outcome::reject("InviteRequired"));
+            };
+            entry.invitation = Some(digest);
         }
         if device.trusted {
             return Ok(ready(&mut state, challenge.id, entry, device, "trusted"));
@@ -631,15 +718,20 @@ impl Authority {
         let id = enrollment.id;
         let (device, method) = {
             let mut state = self.state.lock().unwrap();
-            state.purge(Instant::now());
-            let Some(entry) = state.entries.get_mut(&id) else {
+            let now = Instant::now();
+            state.purge(now);
+            let Some(entry) = state.entries.get(&id) else {
                 return Ok(Reply::new("Unavailable"));
             };
             let Stage::Enrollment(device, method) = &entry.stage else {
                 return Ok(Reply::new("Unavailable"));
             };
+            if !state.entry_invitation_valid(entry, now) {
+                state.entries.remove(&id);
+                return Ok(Reply::new("InviteRequired"));
+            }
             let (device, method) = (device.clone(), *method);
-            entry.stage = Stage::Enrolling(device.clone());
+            state.entries.get_mut(&id).unwrap().stage = Stage::Enrolling(device.clone());
             (device, method)
         };
         if let Err(error) = register(&device.name) {
@@ -658,6 +750,9 @@ impl Authority {
             || state.permits.len() >= MAX_PENDING
         {
             return Ok(Reply::new("Unavailable"));
+        }
+        if !state.entry_invitation_valid(&entry, now) {
+            return Ok(Reply::new("InviteRequired"));
         }
         let mut settings = state.settings.clone();
         settings.devices.retain(|item| item.key != device.key);
@@ -725,6 +820,9 @@ fn ready(
     device: Device,
     method: &'static str,
 ) -> Outcome {
+    if !state.entry_invitation_valid(&entry, Instant::now()) {
+        return Outcome::reject("InviteRequired");
+    }
     if let Some(status) = state.binding_status(&device) {
         return Outcome::reject(status);
     }
@@ -862,6 +960,20 @@ mod tests {
             panic!("expected owner approval")
         };
         request
+    }
+
+    fn invitation_proof(
+        host: &Authority,
+        signer: &Signer,
+        client: Channel,
+        secret: &[u8],
+        request_approval: bool,
+    ) -> (Challenge, Proof) {
+        let challenge = host.begin(client, true).unwrap();
+        let mut proof = signer.proof(host, &challenge, client, None, request_approval);
+        proof.direct_address = false;
+        proof.invitation = Some(STANDARD.encode(secret));
+        (challenge, proof)
     }
 
     #[test]
@@ -1204,5 +1316,106 @@ mod tests {
         let state = host.state.lock().unwrap();
         assert!(state.settings.devices.is_empty());
         assert!(state.permits.is_empty());
+    }
+
+    #[test]
+    fn local_invitation_is_reusable_but_each_guest_still_needs_authorization() {
+        let profile = tempfile::tempdir().unwrap();
+        let host = Authority::open(profile.path(), b"invitation host").unwrap();
+        let client = channel(10, "127.0.0.1");
+        let signer = Signer::new();
+        assert!(host.mint_invitation(client.local).is_err());
+        host.configure(true, None).unwrap();
+        assert!(host.mint_invitation("0.0.0.0".parse().unwrap()).is_err());
+        let secret = host.mint_invitation(client.local).unwrap();
+        assert!(host.invitation_active());
+
+        let mut different = client;
+        different.local = "127.0.0.2".parse().unwrap();
+        let (challenge, proof) = invitation_proof(&host, &signer, different, &*secret, true);
+        rejected(host.evaluate(&challenge, proof).unwrap(), "InviteRequired");
+        different.local_route = false;
+        assert!(host.begin(different, true).is_none());
+
+        let (challenge, proof) = invitation_proof(&host, &signer, client, &[1; 31], true);
+        rejected(host.evaluate(&challenge, proof).unwrap(), "InviteRequired");
+        let mut wrong = *secret;
+        wrong[0] ^= 1;
+        let (challenge, proof) = invitation_proof(&host, &signer, client, &wrong, true);
+        rejected(host.evaluate(&challenge, proof).unwrap(), "InviteRequired");
+        let (challenge, proof) = invitation_proof(&host, &signer, client, &*secret, false);
+        rejected(
+            host.evaluate(&challenge, proof).unwrap(),
+            "PasswordRequired",
+        );
+
+        let (challenge, proof) = invitation_proof(&host, &signer, client, &*secret, true);
+        let request = approval(host.evaluate(&challenge, proof).unwrap());
+        let grant = enrollment(host.decide(request, Decision::Once).unwrap());
+        let first = host.enroll(grant, |_| Ok(())).unwrap();
+        assert_eq!(first.method, Some("once"));
+
+        let guest = channel(11, "127.0.0.1");
+        let (challenge, proof) = invitation_proof(&host, &Signer::new(), guest, &*secret, true);
+        let request = approval(host.evaluate(&challenge, proof).unwrap());
+        let grant = enrollment(host.decide(request, Decision::Once).unwrap());
+        assert_eq!(host.enroll(grant, |_| Ok(())).unwrap().method, Some("once"));
+
+        host.close_invitation();
+        assert!(!host.invitation_active());
+        let permit = first.launch_permit.unwrap();
+        let request = Uuid::new_v4();
+        assert!(host.reserve(&permit, client, request));
+        assert!(host.consume(&permit, client, request));
+    }
+
+    #[test]
+    fn expiration_rotation_and_revocation_block_pending_invite_enrollment() {
+        let profile = tempfile::tempdir().unwrap();
+        let host = Authority::open(profile.path(), b"rotating invitation host").unwrap();
+        host.configure(true, None).unwrap();
+        let client = channel(12, "127.0.0.1");
+        let signer = Signer::new();
+        let expired = host.mint_invitation(client.local).unwrap();
+        host.state
+            .lock()
+            .unwrap()
+            .invitation
+            .as_mut()
+            .unwrap()
+            .expires = Instant::now();
+        assert!(!host.invitation_active());
+        let (challenge, proof) = invitation_proof(&host, &signer, client, &*expired, true);
+        rejected(host.evaluate(&challenge, proof).unwrap(), "InviteRequired");
+
+        let invitation = host.mint_invitation(client.local).unwrap();
+        let (challenge, proof) = invitation_proof(&host, &signer, client, &*invitation, true);
+        let request = approval(host.evaluate(&challenge, proof).unwrap());
+        let replacement = host.mint_invitation(client.local).unwrap();
+        rejected(
+            host.decide(request, Decision::Once).unwrap(),
+            "InviteRequired",
+        );
+        let (challenge, proof) = invitation_proof(&host, &signer, client, &*replacement, true);
+        let request = approval(host.evaluate(&challenge, proof).unwrap());
+        let grant = enrollment(host.decide(request, Decision::Once).unwrap());
+        host.close_invitation();
+        let reply = host
+            .enroll(grant, |_| {
+                panic!("revoked invitation registered a certificate")
+            })
+            .unwrap();
+        assert_eq!(reply.status, "InviteRequired");
+        assert!(reply.launch_permit.is_none());
+
+        let _secret = host.mint_invitation(client.local).unwrap();
+        assert!(
+            !Authority::open(profile.path(), b"rotating invitation host")
+                .unwrap()
+                .invitation_active()
+        );
+        host.configure(false, None).unwrap();
+        host.configure(true, None).unwrap();
+        assert!(!host.invitation_active());
     }
 }

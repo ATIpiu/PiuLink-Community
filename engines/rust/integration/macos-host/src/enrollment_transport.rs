@@ -101,11 +101,29 @@ pub(crate) fn local_route(local: IpAddr, remote: IpAddr) -> bool {
     if !local.is_private() || !remote.is_private() {
         return false;
     }
+    private_ipv4_interfaces()
+        .into_iter()
+        .any(|(address, mask)| address == local && same_subnet(local, remote, mask))
+}
+
+pub(crate) fn invitation_addresses(bind: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let mut addresses: Vec<_> = private_ipv4_interfaces()
+        .into_iter()
+        .map(|(address, _)| address)
+        .filter(|&address| bind.is_unspecified() || bind == address)
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+fn private_ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
     let mut address_list = ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut address_list) } != 0 {
-        return false;
+        return Vec::new();
     }
     let list = InterfaceList(address_list);
+    let mut networks = Vec::new();
     let mut current = list.0;
     while let Some(interface) = unsafe { current.as_ref() } {
         let is_up = interface.ifa_flags & libc::IFF_UP as u32 != 0;
@@ -114,13 +132,15 @@ pub(crate) fn local_route(local: IpAddr, remote: IpAddr) -> bool {
         if is_up && is_local_network {
             let address = unsafe { ipv4_address(interface.ifa_addr) };
             let mask = unsafe { ipv4_netmask(interface.ifa_netmask) };
-            if address == Some(local) && mask.is_some_and(|mask| same_subnet(local, remote, mask)) {
-                return true;
+            if let (Some(address), Some(mask)) = (address, mask) {
+                if address.is_private() && same_subnet(address, address, mask) {
+                    networks.push((address, mask));
+                }
             }
         }
         current = interface.ifa_next;
     }
-    false
+    networks
 }
 
 struct InterfaceList(*mut libc::ifaddrs);

@@ -2,7 +2,9 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text.Json;
+using PiuLink.Rendezvous;
 
 namespace PiuLink.Mac;
 
@@ -17,6 +19,22 @@ internal sealed record MacHostSession(Guid Id, string Address, int Width, int He
 internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, string? Error);
 internal sealed record MacHostAccessSettings(bool Enabled, bool HasPassword, string HostFingerprint);
 internal sealed record MacHostAccessApproval(Guid Id, string Name, string Address, string? Fingerprint, bool CanTrust);
+internal sealed record MacHostInvitation(Guid Id, Guid HostId, string HostFingerprint, string[] Addresses,
+    long ExpiresAtUnixSeconds, string? Secret)
+{
+    internal bool IsActive => ExpiresAtUnixSeconds > DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    public override string ToString() => Id.ToString("D");
+
+    internal HostInvite CreateLink(string address)
+    {
+        if (!IsActive || Secret is not { } secret || !Addresses.Contains(address, StringComparer.Ordinal))
+            throw new IOException("邀请已过期或所选地址已不可用。");
+        var room = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        var invite = new HostInvite(room, HostId, HostKey: HostFingerprint, AccessSecret: secret, LocalHints: address);
+        return HostInvite.Parse(invite.Link) ?? throw new IOException("主机无法生成有效的邀请链接。");
+    }
+}
+internal sealed record MacHostInviteState(string[] Addresses, MacHostInvitation? Invitation);
 internal sealed record MacHostApp(int Id, string Name, string? Path, bool Desktop)
 {
     public override string ToString() => Desktop ? "桌面" : Name;
@@ -32,6 +50,7 @@ internal sealed class MacHostRuntime : IDisposable
     private const string SessionReplyPrefix = "Session reply ";
     private const string AppReplyPrefix = "App reply ";
     private const string AccessReplyPrefix = "Device access reply ";
+    private const string InviteReplyPrefix = "Invite reply ";
     private const string AccessApprovalPrefix = "Device access approval ";
     private const string AccessApprovalEndedPrefix = "Device access approval ended ";
     private const int Port = 47989;
@@ -42,6 +61,7 @@ internal sealed class MacHostRuntime : IDisposable
     private sealed record DeviceReply(bool Ok, MacHostDevice[]? Devices, string? Error);
     private sealed record AppReply(bool Ok, MacHostApp[]? Apps, string? Error);
     private sealed record AccessReply(bool Ok, MacHostAccessSettings? Settings, string? Error);
+    private sealed record InviteReply(bool Ok, string[]? Addresses, MacHostInvitation? Invitation, string? Error);
     private Process? engine;
     private bool ready;
     private bool stopping;
@@ -356,6 +376,63 @@ internal sealed class MacHostRuntime : IDisposable
 
     private static bool IsFingerprint(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
+    internal Task<MacHostInviteState> ListInvitesAsync(CancellationToken cancellationToken) =>
+        UpdateInvitesAsync(request => $"invite-list {request:D}", false, cancellationToken);
+
+    internal async Task<MacHostInviteState> CreateInviteAsync(string address, CancellationToken cancellationToken)
+    {
+        if (!IsDirectInviteAddress(address)) throw new ArgumentException("无效的邀请直连地址。", nameof(address));
+        var state = await UpdateInvitesAsync(request => $"invite-create {request:D} {address}", true, cancellationToken)
+            .ConfigureAwait(false);
+        if (state.Invitation is not { } invitation || invitation.Addresses[0] != address)
+            throw new IOException("主机未返回所选地址的新邀请。");
+        return state;
+    }
+
+    internal async Task<MacHostInviteState> RevokeInviteAsync(Guid invitation, CancellationToken cancellationToken)
+    {
+        if (invitation == Guid.Empty) throw new ArgumentException("无效的邀请标识。", nameof(invitation));
+        var state = await UpdateInvitesAsync(request => $"invite-revoke {request:D} {invitation:D}", false, cancellationToken)
+            .ConfigureAwait(false);
+        if (state.Invitation is not null)
+            throw new IOException("主机未确认邀请已撤销。");
+        return state;
+    }
+
+    internal static bool IsDirectInviteAddress(string? value)
+    {
+        if (!IPAddress.TryParse(value, out var address) || address.AddressFamily != AddressFamily.InterNetwork ||
+            address.ToString() != value || !HostInvite.IsCandidate(address)) return false;
+        var bytes = address.GetAddressBytes();
+        return bytes[0] == 10 || (bytes[0] == 172 && bytes[1] is >= 16 and <= 31) ||
+            (bytes[0] == 192 && bytes[1] == 168) || (bytes[0] == 100 && bytes[1] is >= 64 and <= 127);
+    }
+
+    private async Task<MacHostInviteState> UpdateInvitesAsync(Func<Guid, string> command, bool includeSecret,
+        CancellationToken cancellationToken)
+    {
+        InviteReply reply;
+        try
+        {
+            reply = await RequestAdminAsync<InviteReply>(InviteReplyPrefix, command, TimeSpan.FromSeconds(8), cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException("主机没有及时返回邀请状态。", error);
+        }
+        if (!reply.Ok) throw new IOException(reply.Error ?? "主机未接受邀请操作。");
+        if (reply.Addresses is not { } addresses || addresses.Any(value => !IsDirectInviteAddress(value)) ||
+            (reply.Invitation is { } invite &&
+            (invite.Id == Guid.Empty || invite.HostId == Guid.Empty || !IsFingerprint(invite.HostFingerprint) ||
+             invite.HostFingerprint != invite.HostFingerprint.ToUpperInvariant() ||
+             invite.ExpiresAtUnixSeconds is <= 0 or > 253402300799 ||
+             invite.Addresses is not { Length: 1 } || !IsDirectInviteAddress(invite.Addresses[0]) ||
+             (includeSecret ? !IsFingerprint(invite.Secret) || invite.Secret != invite.Secret?.ToUpperInvariant() : invite.Secret is not null))))
+            throw new IOException("主机返回了无效的邀请状态。");
+        return new MacHostInviteState(addresses, reply.Invitation);
+    }
+
     private async Task<IReadOnlyList<MacHostApp>> UpdateAppsAsync(Func<Guid, string> command, CancellationToken cancellationToken)
     {
         AppReply reply;
@@ -488,7 +565,8 @@ internal sealed class MacHostRuntime : IDisposable
             else if (line.StartsWith(DeviceReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(SessionReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(AppReplyPrefix, StringComparison.Ordinal) ||
-                line.StartsWith(AccessReplyPrefix, StringComparison.Ordinal))
+                line.StartsWith(AccessReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(InviteReplyPrefix, StringComparison.Ordinal))
             {
                 if (adminReplyPrefix is { } prefix && line.StartsWith(prefix, StringComparison.Ordinal))
                 {

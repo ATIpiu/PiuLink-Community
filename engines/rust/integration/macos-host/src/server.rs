@@ -3,7 +3,7 @@ use crate::{
     codec_support::CodecSupport,
     device_access::{
         read_frame, write_frame, Approval, Authority, ChallengeResponse, Channel, Decision,
-        Outcome, Proof, Reply,
+        Outcome, Proof, Reply, INVITATION_LIFETIME,
     },
     displays::{self, Inventory},
     enrollment::{Enrollment, Query},
@@ -34,7 +34,7 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -48,6 +48,7 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(25);
 const REQUEST_LIMIT: usize = 24 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const COMPANION_OFFSET: u16 = 22;
+const DEFAULT_GAMESTREAM_PORT: u16 = 47989;
 const COMPANION_HEADER_LIMIT: usize = 8192;
 const COMPANION_BODY_LIMIT: usize = 4096;
 const DISPLAY_LEASE_LIFETIME: Duration = Duration::from_secs(45);
@@ -67,7 +68,7 @@ impl Options {
         let mut profile = None;
         let mut capture = None;
         let mut bind = Ipv4Addr::LOCALHOST;
-        let mut port = 47989;
+        let mut port = DEFAULT_GAMESTREAM_PORT;
         let mut name = String::from("PiuLink Mac");
         let mut display = None;
         while let Some(flag) = args.next() {
@@ -147,6 +148,7 @@ pub(crate) fn run() -> Result<()> {
         access: Mutex::new(AccessState::default()),
         sessions: Sessions::new(options.capture, options.port, codecs, options.display),
         name: options.name,
+        bind: options.bind,
         port: options.port,
         connections: AtomicUsize::new(0),
         access_connections: AtomicUsize::new(0),
@@ -363,6 +365,7 @@ struct Host {
     access: Mutex<AccessState>,
     sessions: Sessions,
     name: String,
+    bind: Ipv4Addr,
     port: u16,
     connections: AtomicUsize,
     access_connections: AtomicUsize,
@@ -380,6 +383,13 @@ enum Protocol {
 struct AccessState {
     pending_display: Option<DisplayLease>,
     approval: Option<PendingApproval>,
+    invitation: Option<ActiveInvitation>,
+}
+
+struct ActiveInvitation {
+    id: Uuid,
+    address: Ipv4Addr,
+    expires_at_unix_seconds: u64,
 }
 
 struct PendingApproval {
@@ -563,6 +573,15 @@ impl Host {
                         println!("Device access reply {request} {reply}");
                     }
                 }
+                Some(command @ ("invite-create" | "invite-list" | "invite-revoke")) => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let payload = command_payload(&line, command, request);
+                        let reply = self.invitation_command(command, payload).unwrap_or_else(
+                            |error| json!({"ok": false, "error": error.to_string()}),
+                        );
+                        println!("Invite reply {request} {reply}");
+                    }
+                }
                 Some(nonce) => {
                     if let (Some(pin), None) = (parts.next(), parts.next()) {
                         let _access = self.access.lock().unwrap();
@@ -594,6 +613,7 @@ impl Host {
                 self.authority.configure(settings.enabled, password)?;
                 if changed {
                     access.pending_display = None;
+                    access.invitation = None;
                     if let Some(approval) = &mut access.approval {
                         approval.sender.take();
                     }
@@ -636,6 +656,88 @@ impl Host {
             "hasPassword": self.authority.has_password(),
             "hostFingerprint": self.authority.host_pin(),
         }))
+    }
+
+    fn invitation_command(&self, command: &str, payload: &str) -> Result<Value> {
+        let mut access = self.access.lock().unwrap();
+        let addresses = if self.port == DEFAULT_GAMESTREAM_PORT {
+            enrollment_transport::invitation_addresses(self.bind)
+        } else {
+            Vec::new()
+        };
+        if !self.authority.invitation_active()
+            || access
+                .invitation
+                .as_ref()
+                .is_some_and(|invite| !addresses.contains(&invite.address))
+        {
+            self.authority.close_invitation();
+            access.invitation = None;
+        }
+        let secret = match command {
+            "invite-list" if payload.is_empty() => None,
+            "invite-create" => {
+                ensure!(
+                    self.authority.enabled(),
+                    "Enable device access to create an invitation"
+                );
+                ensure!(
+                    self.port == DEFAULT_GAMESTREAM_PORT,
+                    "Invitations require the standard Host ports"
+                );
+                let address: Ipv4Addr = payload.parse().context("Select a Host IPv4 address")?;
+                ensure!(
+                    addresses.contains(&address),
+                    "Selected address is unavailable on this Host"
+                );
+                let host_id =
+                    Uuid::parse_str(&self.identity.id).context("Invalid Host identity")?;
+                ensure!(!host_id.is_nil(), "Invalid Host identity");
+                let expires_at_unix_seconds = (SystemTime::now() + INVITATION_LIFETIME)
+                    .duration_since(UNIX_EPOCH)?
+                    .as_secs();
+                let secret = self.authority.mint_invitation(IpAddr::V4(address))?;
+                access.invitation = Some(ActiveInvitation {
+                    id: Uuid::new_v4(),
+                    address,
+                    expires_at_unix_seconds,
+                });
+                Some(Zeroizing::new(hex::encode_upper(secret.as_ref())))
+            }
+            "invite-revoke" => {
+                ensure!(valid_command_id(payload), "Invalid invitation ID");
+                let id = Uuid::parse_str(payload)?;
+                ensure!(
+                    access
+                        .invitation
+                        .as_ref()
+                        .is_some_and(|invite| invite.id == id),
+                    "Invitation is no longer active"
+                );
+                self.authority.close_invitation();
+                access.invitation = None;
+                None
+            }
+            _ => bail!("Invalid invitation command"),
+        };
+        let invitation = access.invitation.as_ref().map(|invite| {
+            let mut response = json!({
+                "id": invite.id.to_string(),
+                "hostId": self.identity.id,
+                "hostFingerprint": self.authority.host_pin(),
+                "addresses": [invite.address.to_string()],
+                "expiresAtUnixSeconds": invite.expires_at_unix_seconds,
+            });
+            if let Some(secret) = &secret {
+                response["secret"] = json!(secret.as_str());
+            }
+            response
+        });
+        let addresses: Vec<_> = addresses
+            .into_iter()
+            .map(|address| address.to_string())
+            .collect();
+        Ok(json!({"ok": true, "addresses": addresses, "invitation": invitation}))
     }
 
     fn app_command(&self, command: &str, payload: &str) -> Result<Vec<Application>> {
@@ -1609,6 +1711,7 @@ mod tests {
             access: Mutex::new(AccessState::default()),
             sessions: Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None),
             name: "Test host".into(),
+            bind: Ipv4Addr::LOCALHOST,
             port: 47989,
             connections: AtomicUsize::new(0),
             access_connections: AtomicUsize::new(0),
