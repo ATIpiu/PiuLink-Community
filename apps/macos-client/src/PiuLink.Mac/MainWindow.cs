@@ -14,6 +14,8 @@ namespace PiuLink.Mac;
 
 public sealed partial class MainWindow : Window
 {
+    private const string LocalNetworkGuidance = "Mac 无法连接所选主机。如果主机在同一局域网，请在「系统设置 → 隐私与安全性 → 本地网络」允许 PiuLink，然后重试。";
+    private static readonly Uri LocalNetworkSettings = new("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork");
     internal string? StartupHostProbe { private get; init; }
     private readonly JsonHostRepository repository;
     private readonly CancellationTokenSource lifetime = new();
@@ -414,19 +416,18 @@ public sealed partial class MainWindow : Window
             if (!closed) {
                 status.Text = "未完成：" + error.Message;
                 if (OperatingSystem.IsMacOS() && IsNetworkRouteError(error)) {
-                    const string guidance = "Mac 无法连接所选主机。如果主机在同一局域网，请在「系统设置 → 隐私与安全性 → 本地网络」允许 PiuLink，然后重试。";
-                    status.Text = guidance;
+                    status.Text = LocalNetworkGuidance;
                     var dialog = new Window { Title = "无法连接主机", Width = 440, SizeToContent = SizeToContent.Height,
                         CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
                     var settings = new Button { Content = "打开本地网络设置", IsDefault = true };
                     var close = new Button { Content = "关闭", IsCancel = true };
                     settings.Click += async (_, _) => {
-                        await Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"));
+                        await Launcher.LaunchUriAsync(LocalNetworkSettings);
                         dialog.Close();
                     };
                     close.Click += (_, _) => dialog.Close();
                     dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 14, Children = {
-                        new TextBlock { Text = guidance, TextWrapping = TextWrapping.Wrap }, Flow(settings, close)
+                        new TextBlock { Text = LocalNetworkGuidance, TextWrapping = TextWrapping.Wrap }, Flow(settings, close)
                     }};
                     await dialog.ShowDialog(this);
                 } else if (error is PublicConnectionException) {

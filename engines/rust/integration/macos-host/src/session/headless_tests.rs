@@ -22,26 +22,34 @@ const COOKIE: &[u8; 16] = b"MAC_FIXTURE_2026";
 const SESSION_ID: &str = "02345678901234567890123456789012";
 const ACCESS_UNIT: &[u8] = b"\0\0\0\x01\x67\x42\0\0\0\x01\x68\xce\0\0\0\x01\x65BASE";
 const RECOVERY_UNIT: &[u8] = b"\0\0\0\x01\x67\x42\0\0\0\x01\x68\xce\0\0\0\x01\x65NEXT";
+const RESIZED_UNIT: &[u8] = b"\0\0\0\x01\x67\x4d\0\0\0\x01\x68\xcf\0\0\0\x01\x65MODE";
 const OPUS_PACKET: [u8; 80] = [0xa5; 80];
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
-fn headless_encrypted_session_streams_media_and_routes_paired_control() -> Result<()> {
+fn headless_encrypted_session_switches_mode_without_restarting_media_or_control() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let capture = fixture.path().join("PiuLinkCapture");
     write_helper(
         &capture,
         &format!(
-            "[ \"$*\" = '--display-id 123 --request-access --framed --width 1280 --height 720 --fps 30' ] || exit 1\n\
-             emit_recovery() {{ {} ; }}\ntrap emit_recovery USR1\n{}\nwhile :; do /bin/sleep 0.05; done\n",
+            "case \"$*\" in\n\
+             '--display-id 123 --request-access --framed --width 1280 --height 720 --fps 30')\n\
+             emit_recovery() {{ {} ; }}\ntrap emit_recovery USR1\n{};;\n\
+             '--display-id 123 --framed --width 1600 --height 900 --fps 58') exit 1;;\n\
+             '--display-id 123 --framed --width 1920 --height 1080 --fps 60') {};;\n\
+             *) exit 2;;\nesac\nwhile :; do /bin/sleep 0.05; done\n",
             emit_frame(RECOVERY_UNIT),
-            emit_frame(ACCESS_UNIT)
+            emit_frame(ACCESS_UNIT),
+            emit_frame(RESIZED_UNIT)
         ),
     )?;
     write_helper(
         &capture.with_file_name("PiuLinkAudioCapture"),
         &format!(
-            "[ \"$*\" = '--packet-ms 5' ] || exit 1\n{}\nexec /bin/sleep 10\n",
+            "[ \"$*\" = '--packet-ms 5' ] || exit 1\n{}\n\
+             while [ ! -f \"$0.more\" ]; do /bin/sleep 0.05; done\n{}\nexec /bin/sleep 10\n",
+            emit_frame(&OPUS_PACKET),
             emit_frame(&OPUS_PACKET)
         ),
     )?;
@@ -55,18 +63,18 @@ fn headless_encrypted_session_streams_media_and_routes_paired_control() -> Resul
     let video = media.subscribe(bind, bind.into(), *COOKIE, true)?;
     let audio = media.subscribe(bind, bind.into(), *COOKIE, false)?;
     let stop = Arc::new(AtomicBool::new(false));
-    let streaming = Arc::new(Mutex::new(false));
+    let original = Mode::parse("1280x720x30")?.session_display(123);
+    let capture_state = CaptureState::new(original);
     let (input, input_events) = mpsc::channel();
     let (completion, finished) = mpsc::channel();
     let token = 0x73126184;
-    let display = Arc::new(AtomicU32::new(123));
     let control = Control::start_with_input(
         bind,
         remote,
         token,
         KEY,
         stop.clone(),
-        Arc::new(Mutex::new(Some(123))),
+        Default::default(),
         || {
             Ok(move |_, packet: &[u8]| {
                 let Some(event) = decode_packet(packet) else {
@@ -77,7 +85,7 @@ fn headless_encrypted_session_streams_media_and_routes_paired_control() -> Resul
             })
         },
     )?;
-    let (_switches, switch_requests) = mpsc::sync_channel(1);
+    let (switches, switch_requests) = mpsc::sync_channel(1);
     let session = Session {
         rtsp,
         audio: Some(audio),
@@ -85,9 +93,8 @@ fn headless_encrypted_session_streams_media_and_routes_paired_control() -> Resul
         control,
         application: None,
         resumable: Arc::new(AtomicBool::new(true)),
-        mode: Mode::parse("1280x720x30")?,
         codecs: CodecSupport::AVC_ONLY,
-        display,
+        capture_state: capture_state.clone(),
         switch_requests,
         key: Zeroizing::new(KEY),
         key_id: KEY_ID,
@@ -95,14 +102,13 @@ fn headless_encrypted_session_streams_media_and_routes_paired_control() -> Resul
         token,
         ping: std::str::from_utf8(COOKIE)?.into(),
         id: SESSION_ID.into(),
-        streaming: streaming.clone(),
         stop: stop.clone(),
         capture,
     };
 
     thread::scope(|scope| {
         scope.spawn(move || {
-            let _ = completion.send(session.run());
+            let _ = completion.send(session.run_with_display_probe(|display| display == 123));
         });
         // Signal stop before the scope joins when any client assertion fails.
         struct StopOnExit(Arc<AtomicBool>);
@@ -133,7 +139,7 @@ fn headless_encrypted_session_streams_media_and_routes_paired_control() -> Resul
         let control = client.request("SETUP", "streamid=control/13", "", 200)?;
         let connect_data = field(&control, "X-SS-Connect-Data")?.parse::<u32>()?;
         assert_eq!(connect_data, token);
-        assert!(!*streaming.lock().unwrap());
+        assert!(!capture_state.lock().unwrap().streaming);
         client.request("ANNOUNCE", "/", OFFER, 200)?;
         client.request("PLAY", "/", "", 200)?;
 
@@ -150,9 +156,9 @@ fn headless_encrypted_session_streams_media_and_routes_paired_control() -> Resul
         let audio_udp = media_receiver(bind, &audio)?;
         let video_udp = media_receiver(bind, &video)?;
         let first_video = video_packet(&video_udp, 1, ACCESS_UNIT)?;
-        compare_audio(&audio_udp)?;
+        compare_audio(&audio_udp, 0)?;
         assert!(
-            *streaming.lock().unwrap(),
+            capture_state.lock().unwrap().streaming,
             "the first video packet did not activate the session"
         );
 
@@ -198,12 +204,58 @@ fn headless_encrypted_session_streams_media_and_routes_paired_control() -> Resul
             }]
         );
 
+        let stage_mode = |target| -> Result<_> {
+            let (reply, result) = mpsc::sync_channel(1);
+            switches.send(SwitchRequest {
+                target,
+                deadline: Instant::now() + DISPLAY_SWITCH_TIMEOUT,
+                reply,
+                reservation: SwitchReservation(Arc::new(AtomicBool::new(true))),
+            })?;
+            result
+                .recv_timeout(TIMEOUT)
+                .context("capture mode acknowledgement")
+        };
+        let refused = Mode::parse("1600x900x58")?.session_display(123);
+        assert_eq!(
+            stage_mode(refused)?,
+            Err(DisplaySwitchError::OutputUnavailable)
+        );
+        assert_eq!(capture_state.lock().unwrap().output, original);
+        let rollback_video = video_packet(&video_udp, 3, RECOVERY_UNIT)?;
+        assert!(rollback_video > recovery_video);
+
+        let target = Mode::parse("1920x1080x60")?.session_display(123);
+        assert_eq!(stage_mode(target)?, Ok(target));
+        assert_eq!(capture_state.lock().unwrap().output, target);
+        let resized_video = video_packet(&video_udp, 4, RESIZED_UNIT)?;
+        assert!(resized_video > rollback_video);
+        fs::write(fixture.path().join("PiuLinkAudioCapture.more"), [])?;
+        compare_audio(&audio_udp, 1)?;
+
+        let key_up = [0, 0, 0, 10, 4, 0, 0, 0, 0, b'A', 0x80, 1, 0, 0];
+        enet.peer_mut(peer)
+            .send(
+                0,
+                &Packet::reliable(control_record(&KEY, 3, 0x0206, &key_up)),
+            )
+            .map_err(|error| anyhow!("control send after resize: {error}"))?;
+        enet.flush();
+        assert_eq!(
+            input_events.recv_timeout(TIMEOUT)?,
+            InputReport::Key {
+                code: 0,
+                modifiers: 1,
+                pressed: false
+            }
+        );
+
         enet.peer_mut(peer).disconnect_now(0);
         finished
             .recv_timeout(TIMEOUT)
             .context("authenticated disconnect did not stop the session")??;
         assert!(stop.load(Ordering::Acquire));
-        assert!(!*streaming.lock().unwrap());
+        assert!(!capture_state.lock().unwrap().streaming);
         Ok(())
     })
 }
@@ -342,15 +394,17 @@ fn video_packet(socket: &UdpSocket, frame_id: u32, expected: &[u8]) -> Result<u6
     bail!("video frame {frame_id} did not carry the expected capture payload")
 }
 
-fn compare_audio(socket: &UdpSocket) -> Result<()> {
+fn compare_audio(socket: &UdpSocket, seq: u16) -> Result<()> {
     let mut packet = [0; 2048];
     let length = socket
         .recv(&mut packet)
         .context("encrypted audio datagram")?;
     ensure!(length > 12, "audio datagram too short");
-    assert_eq!(&packet[..8], &[128, 97, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(&packet[..2], &[128, 97]);
+    assert_eq!(&packet[2..4], &seq.to_be_bytes());
+    assert_eq!(&packet[4..8], &(u32::from(seq) * 5).to_be_bytes());
     let mut iv = [0; 16];
-    iv[..4].copy_from_slice(&KEY_ID.to_be_bytes());
+    iv[..4].copy_from_slice(&KEY_ID.wrapping_add(u32::from(seq)).to_be_bytes());
     let clear = cbc::Decryptor::<aes_gcm::aes::Aes128>::new(&KEY.into(), &iv.into())
         .decrypt_padded_mut::<Pkcs7>(&mut packet[12..length])
         .map_err(|_| anyhow!("audio packet did not decrypt"))?;

@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -83,12 +83,10 @@ struct Active {
     owner: Vec<u8>,
     address: IpAddr,
     application: i32,
-    mode: Mode,
     preparation: Option<Preparation>,
-    display: Arc<AtomicU32>,
+    capture_state: Arc<Mutex<CaptureState>>,
     switches: mpsc::SyncSender<SwitchRequest>,
     switching: Arc<AtomicBool>,
-    streaming: Arc<Mutex<bool>>,
     stop: Arc<AtomicBool>,
     worker: JoinHandle<()>,
 }
@@ -113,11 +111,31 @@ pub(crate) struct SessionDisplay {
     pub fps: u32,
 }
 
+struct CaptureState {
+    output: SessionDisplay,
+    streaming: bool,
+}
+
+impl CaptureState {
+    fn new(output: SessionDisplay) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            output,
+            streaming: false,
+        }))
+    }
+}
+
+enum CaptureChange {
+    Display(u32),
+    StreamMode(SessionDisplay),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DisplaySwitchError {
     OutputsChanged,
     OutputUnavailable,
     Busy,
+    InvalidMode,
 }
 
 impl DisplaySwitchError {
@@ -126,6 +144,7 @@ impl DisplaySwitchError {
             Self::OutputsChanged => "outputs_changed",
             Self::OutputUnavailable => "output_unavailable",
             Self::Busy => "display_switching",
+            Self::InvalidMode => "unsupported_stream_mode",
         }
     }
 }
@@ -179,26 +198,36 @@ impl Active {
         let _ = self.worker.join();
     }
 
-    fn display_update(
+    fn capture_update(
         &self,
-        target: Option<u32>,
+        change: Option<CaptureChange>,
     ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
-        if !*self.streaming.lock().unwrap() || self.stop.load(Ordering::Acquire) {
+        let capture = self.capture_state.lock().unwrap();
+        if !capture.streaming || self.stop.load(Ordering::Acquire) {
             return None;
         }
-        let current = self.display.load(Ordering::Acquire);
-        let snapshot = self.mode.session_display(current);
-        let Some(target) = target else {
-            return Some(Ok(DisplayUpdate::Immediate(snapshot)));
+        let current = capture.output;
+        let target = match change {
+            None => return Some(Ok(DisplayUpdate::Immediate(current))),
+            Some(CaptureChange::Display(display)) => SessionDisplay { display, ..current },
+            Some(CaptureChange::StreamMode(target)) => {
+                if target.display != current.display {
+                    return Some(Err(DisplaySwitchError::OutputsChanged));
+                }
+                if !Mode::from(target).supported() {
+                    return Some(Err(DisplaySwitchError::InvalidMode));
+                }
+                target
+            }
         };
         if self.switching.load(Ordering::Acquire) {
             return Some(Err(DisplaySwitchError::Busy));
         }
-        if !Input::display_active(target) {
+        if !Input::display_active(target.display) {
             return Some(Err(DisplaySwitchError::OutputsChanged));
         }
         if target == current {
-            return Some(Ok(DisplayUpdate::Immediate(snapshot)));
+            return Some(Ok(DisplayUpdate::Immediate(current)));
         }
         if self
             .switching
@@ -209,7 +238,7 @@ impl Active {
         }
         let (send, reply) = mpsc::sync_channel(1);
         let request = SwitchRequest {
-            target: self.mode.session_display(target),
+            target,
             deadline: Instant::now() + DISPLAY_SWITCH_TIMEOUT,
             reply: send,
             reservation: SwitchReservation(self.switching.clone()),
@@ -267,7 +296,8 @@ impl Sessions {
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
         registry.active.as_ref().is_some_and(|active| {
-            active.switching.load(Ordering::Acquire) || active.display.load(Ordering::Acquire) == id
+            active.switching.load(Ordering::Acquire)
+                || active.capture_state.lock().unwrap().output.display == id
         })
     }
 
@@ -298,19 +328,22 @@ impl Sessions {
     pub(crate) fn overview(&self) -> Option<SessionInfo> {
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
-        registry.active.as_ref().map(|active| SessionInfo {
-            id: active.id.to_string(),
-            address: active.address.to_string(),
-            width: active.mode.width,
-            height: active.mode.height,
-            fps: active.mode.fps,
-            display_id: Some(active.display.load(Ordering::Acquire))
-                .filter(|display| *display != 0),
-            phase: if *active.streaming.lock().unwrap() {
-                "streaming"
-            } else {
-                "starting"
-            },
+        registry.active.as_ref().map(|active| {
+            let capture = active.capture_state.lock().unwrap();
+            let output = capture.output;
+            SessionInfo {
+                id: active.id.to_string(),
+                address: active.address.to_string(),
+                width: output.width,
+                height: output.height,
+                fps: output.fps,
+                display_id: Some(output.display).filter(|display| *display != 0),
+                phase: if capture.streaming {
+                    "streaming"
+                } else {
+                    "starting"
+                },
+            }
         })
     }
 
@@ -332,11 +365,11 @@ impl Sessions {
             .filter(|prepared| prepared.request == request && prepared.channel == channel)?;
         // Serialize against session teardown and discard a result if the
         // control channel signals a disconnect while the operation runs.
-        let streaming = active.streaming.lock().unwrap();
-        if !*streaming || active.stop.load(Ordering::Acquire) {
+        let capture = active.capture_state.lock().unwrap();
+        if !capture.streaming || active.stop.load(Ordering::Acquire) {
             return None;
         }
-        let result = operation(active.display.load(Ordering::Acquire), &active.stop);
+        let result = operation(capture.output.display, &active.stop);
         (!active.stop.load(Ordering::Acquire)).then_some(result)
     }
 
@@ -356,6 +389,31 @@ impl Sessions {
         request: Uuid,
         target: Option<u32>,
     ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
+        self.prepared_capture_update(owner, channel, request, target.map(CaptureChange::Display))
+    }
+
+    pub(crate) fn stream_mode(
+        &self,
+        owner: &[u8],
+        channel: Channel,
+        request: Uuid,
+        target: SessionDisplay,
+    ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
+        self.prepared_capture_update(
+            owner,
+            channel,
+            request,
+            Some(CaptureChange::StreamMode(target)),
+        )
+    }
+
+    fn prepared_capture_update(
+        &self,
+        owner: &[u8],
+        channel: Channel,
+        request: Uuid,
+        change: Option<CaptureChange>,
+    ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
         let active = registry
@@ -365,7 +423,7 @@ impl Sessions {
         active
             .preparation
             .filter(|prepared| prepared.request == request && prepared.channel == channel)?;
-        active.display_update(target)
+        active.capture_update(change)
     }
 
     pub(crate) fn switch_local_display(
@@ -379,7 +437,7 @@ impl Sessions {
             .active
             .as_ref()
             .filter(|active| active.id == id)?
-            .display_update(Some(target))
+            .capture_update(Some(CaptureChange::Display(target)))
     }
 
     pub(crate) fn disconnect(&self, id: Uuid) -> bool {
@@ -489,8 +547,7 @@ impl Sessions {
         let resumable = Arc::new(AtomicBool::new(
             application.is_none() || application_id == DESKTOP,
         ));
-        let streaming = Arc::new(Mutex::new(false));
-        let display = Arc::new(AtomicU32::new(display));
+        let capture_state = CaptureState::new(mode.session_display(display));
         let (switches, switch_requests) = mpsc::sync_channel(1);
         let session = Session {
             rtsp,
@@ -499,9 +556,8 @@ impl Sessions {
             control,
             application,
             resumable: resumable.clone(),
-            mode,
             codecs: self.codecs,
-            display: display.clone(),
+            capture_state: capture_state.clone(),
             switch_requests,
             key,
             key_id,
@@ -509,7 +565,6 @@ impl Sessions {
             token,
             ping,
             id: id.simple().to_string(),
-            streaming: streaming.clone(),
             stop: stop.clone(),
             capture: self.capture.clone(),
         };
@@ -530,12 +585,10 @@ impl Sessions {
             owner: owner.to_vec(),
             address: remote,
             application: application_id,
-            mode,
             preparation,
-            display,
+            capture_state,
             switches,
             switching: Arc::new(AtomicBool::new(false)),
-            streaming,
             stop,
             worker,
         });
@@ -623,6 +676,16 @@ struct Mode {
     fps: u32,
 }
 
+impl From<SessionDisplay> for Mode {
+    fn from(output: SessionDisplay) -> Self {
+        Self {
+            width: output.width,
+            height: output.height,
+            fps: output.fps,
+        }
+    }
+}
+
 impl Mode {
     fn session_display(&self, display: u32) -> SessionDisplay {
         SessionDisplay {
@@ -644,15 +707,16 @@ impl Mode {
             height: height.parse()?,
             fps: fps.parse()?,
         };
-        ensure!(
-            (64..=3840).contains(&mode.width)
-                && mode.width % 2 == 0
-                && (64..=2160).contains(&mode.height)
-                && mode.height % 2 == 0
-                && (1..=120).contains(&mode.fps),
-            "unsupported video mode"
-        );
+        ensure!(mode.supported(), "unsupported video mode");
         Ok(mode)
+    }
+
+    fn supported(self) -> bool {
+        (64..=3840).contains(&self.width)
+            && self.width % 2 == 0
+            && (64..=2160).contains(&self.height)
+            && self.height % 2 == 0
+            && (1..=120).contains(&self.fps)
     }
 
     fn negotiate(self, body: &str, codecs: CodecSupport) -> Result<Offer, u16> {
@@ -703,9 +767,8 @@ struct Session {
     control: Control,
     application: Option<Application>,
     resumable: Arc<AtomicBool>,
-    mode: Mode,
     codecs: CodecSupport,
-    display: Arc<AtomicU32>,
+    capture_state: Arc<Mutex<CaptureState>>,
     switch_requests: mpsc::Receiver<SwitchRequest>,
     key: Zeroizing<[u8; 16]>,
     key_id: u32,
@@ -713,13 +776,16 @@ struct Session {
     token: u32,
     ping: String,
     id: String,
-    streaming: Arc<Mutex<bool>>,
     stop: Arc<AtomicBool>,
     capture: PathBuf,
 }
 
 impl Session {
-    fn run(mut self) -> Result<()> {
+    fn run(self) -> Result<()> {
+        self.run_with_display_probe(Input::display_active)
+    }
+
+    fn run_with_display_probe(mut self, display_active: impl Fn(u32) -> bool) -> Result<()> {
         let Some(offer) = self.negotiate()? else {
             return Ok(());
         };
@@ -742,11 +808,12 @@ impl Session {
                 None
             }
         };
-        self.stream(offer)
+        self.stream(offer, &display_active)
     }
 
     fn negotiate(&self) -> Result<Option<Offer>> {
         let deadline = Instant::now() + NEGOTIATION_TIMEOUT;
+        let mode = Mode::from(self.capture_state.lock().unwrap().output);
         let mut described = false;
         let mut setup = 0;
         let mut offer = None;
@@ -831,7 +898,7 @@ impl Session {
                         404
                     }
                 }
-                "ANNOUNCE" if setup == 7 => match self.mode.negotiate(request.body, self.codecs) {
+                "ANNOUNCE" if setup == 7 => match mode.negotiate(request.body, self.codecs) {
                     Ok(mode) => {
                         offer = Some(mode);
                         200
@@ -867,11 +934,11 @@ impl Session {
         Ok(None)
     }
 
-    fn stream(&self, offer: Offer) -> Result<()> {
-        struct StreamingScope<'a>(&'a Mutex<bool>);
+    fn stream(&self, offer: Offer, display_active: &impl Fn(u32) -> bool) -> Result<()> {
+        struct StreamingScope<'a>(&'a Mutex<CaptureState>);
         impl Drop for StreamingScope<'_> {
             fn drop(&mut self) {
-                *self.0.lock().unwrap() = false;
+                self.0.lock().unwrap().streaming = false;
             }
         }
         let deadline = Instant::now() + NEGOTIATION_TIMEOUT;
@@ -887,23 +954,24 @@ impl Session {
                 break target;
             }
         };
+        let initial = self.capture_state.lock().unwrap().output;
         let mut capture = CaptureWorker::start(
             &self.capture,
-            self.mode,
+            Mode::from(initial),
             offer.codec,
-            self.display.load(Ordering::Acquire),
+            initial.display,
             true,
         )?;
         let mut packetizer =
             Packetizer::with_codec(&self.key, offer.packet_size, 20, offer.min_fec, offer.codec)?;
-        let _streaming_scope = StreamingScope(&self.streaming);
+        let _streaming_scope = StreamingScope(&self.capture_state);
         let epoch = Instant::now();
         let mut first_frame = true;
         let mut candidate = None;
         while !self.stop.load(Ordering::Acquire) {
             if candidate.is_none() {
                 if let Ok(request) = self.switch_requests.try_recv() {
-                    candidate = self.stage_display(request, offer.codec);
+                    candidate = self.stage_capture(request, offer.codec, display_active);
                 }
             }
             if let Some(result) = candidate
@@ -912,7 +980,14 @@ impl Session {
             {
                 let staged = candidate.take().unwrap();
                 let result = result.and_then(|frame| {
-                    self.publish_display(&staged.request, &frame, &mut packetizer, epoch, target)
+                    self.publish_capture(
+                        &staged.request,
+                        &frame,
+                        &mut packetizer,
+                        epoch,
+                        target,
+                        display_active,
+                    )
                 });
                 if result.is_err() {
                     // The incumbent stays live. Refresh its NAL chain if the
@@ -933,7 +1008,7 @@ impl Session {
                         self.video.socket().send_to(packet, target)
                     })?;
                     if first_frame && sent {
-                        *self.streaming.lock().unwrap() = true;
+                        self.capture_state.lock().unwrap().streaming = true;
                         println!("Streaming to {target}");
                         if !self.control.connected() {
                             eprintln!("Waiting for authenticated control.");
@@ -953,32 +1028,38 @@ impl Session {
         Ok(())
     }
 
-    fn stage_display(&self, request: SwitchRequest, codec: Codec) -> Option<CaptureSwitch> {
+    fn stage_capture(
+        &self,
+        request: SwitchRequest,
+        codec: Codec,
+        display_active: &impl Fn(u32) -> bool,
+    ) -> Option<CaptureSwitch> {
         if self.stop.load(Ordering::Acquire) || Instant::now() >= request.deadline {
             request.finish(Err(DisplaySwitchError::OutputUnavailable));
             return None;
         }
-        if !Input::display_active(request.target.display) {
+        if !display_active(request.target.display) {
             request.finish(Err(DisplaySwitchError::OutputsChanged));
             return None;
         }
-        CaptureSwitch::start(&self.capture, self.mode, codec, request)
+        CaptureSwitch::start(&self.capture, codec, request)
     }
 
-    fn publish_display(
+    fn publish_capture(
         &self,
         request: &SwitchRequest,
         frame: &[u8],
         packetizer: &mut Packetizer,
         epoch: Instant,
         target: SocketAddr,
+        display_active: &impl Fn(u32) -> bool,
     ) -> Result<(), DisplaySwitchError> {
         let display = request.target.display;
         let can_commit = || {
             if self.stop.load(Ordering::Acquire) || Instant::now() >= request.deadline {
                 return Err(DisplaySwitchError::OutputUnavailable);
             }
-            if !Input::display_active(display) {
+            if !display_active(display) {
                 return Err(DisplaySwitchError::OutputsChanged);
             }
             Ok(())
@@ -988,18 +1069,22 @@ impl Session {
         let packets = packetizer
             .packetize(frame, timestamp)
             .map_err(|_| DisplaySwitchError::OutputUnavailable)?;
-        let _session_operation = self.streaming.lock().unwrap();
-        let published = self.control.publish_display(display, || {
+        let mut state = self.capture_state.lock().unwrap();
+        let video = [request.target.width, request.target.height];
+        let published = self.control.publish_capture(display, video, || {
             can_commit()?;
             let sent = send_video(&packets, &self.stop, true, |packet| {
+                if Instant::now() >= request.deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 self.video.socket().send_to(packet, target)
             })
             .map_err(|_| DisplaySwitchError::OutputUnavailable)?;
-            let committed = sent && !self.stop.load(Ordering::Acquire);
-            if committed {
-                self.display.store(display, Ordering::Release);
+            if sent {
+                can_commit()?;
+                state.output = request.target;
             }
-            Ok(committed)
+            Ok(sent)
         })?;
         published
             .then_some(())
@@ -1170,8 +1255,9 @@ struct CaptureSwitch {
 }
 
 impl CaptureSwitch {
-    fn start(path: &Path, mode: Mode, codec: Codec, request: SwitchRequest) -> Option<Self> {
-        match CaptureWorker::start(path, mode, codec, request.target.display, false) {
+    fn start(path: &Path, codec: Codec, request: SwitchRequest) -> Option<Self> {
+        let output = request.target;
+        match CaptureWorker::start(path, Mode::from(output), codec, output.display, false) {
             Ok(capture) => Some(Self { request, capture }),
             Err(error) => {
                 eprintln!("Display switch capture failed: {error}");
@@ -1445,7 +1531,7 @@ pub(crate) mod tests {
         send_and_check(&mut packets, &first, 9000, 0, 1);
 
         let (request, reply, busy) = reserve();
-        let candidate = CaptureSwitch::start(&helper, mode, Codec::Avc, request).unwrap();
+        let candidate = CaptureSwitch::start(&helper, Codec::Avc, request).unwrap();
         let replacement = await_ready(&candidate);
         assert_eq!(replacement, new_frame);
         let shards = packets.packetize(&replacement, 12000).unwrap();
@@ -1471,7 +1557,7 @@ pub(crate) mod tests {
         send_and_check(&mut packets, &retained, 15000, 4, 3);
 
         let (request, reply, busy) = reserve();
-        let candidate = CaptureSwitch::start(&helper, mode, Codec::Avc, request).unwrap();
+        let candidate = CaptureSwitch::start(&helper, Codec::Avc, request).unwrap();
         let replacement = await_ready(&candidate);
         send_and_check(&mut packets, &replacement, 18000, 6, 4);
         candidate.finish(&mut incumbent, Ok(()));
@@ -1551,7 +1637,7 @@ pub(crate) mod tests {
         let owner = b"device certificate";
         let id = Uuid::new_v4();
         let (active, drained) = test_active(id, owner);
-        let streaming = active.streaming.clone();
+        let capture_state = active.capture_state.clone();
         {
             let mut registry = sessions.registry.lock().unwrap();
             registry.last_launch = Some(test_launch(owner));
@@ -1567,7 +1653,7 @@ pub(crate) mod tests {
         );
         assert!(!sessions.disconnect(Uuid::new_v4()));
         assert!(sessions.busy());
-        *streaming.lock().unwrap() = true;
+        capture_state.lock().unwrap().streaming = true;
         assert_eq!(sessions.overview().unwrap().phase, "streaming");
         assert!(sessions.disconnect(id));
         assert_eq!(drained.try_recv(), Ok(()));
@@ -1596,12 +1682,12 @@ pub(crate) mod tests {
                 owner: owner.to_vec(),
                 address: "127.0.0.1".parse().unwrap(),
                 application: DESKTOP,
-                mode: Mode::parse("1280x720x30").unwrap(),
                 preparation: None,
-                display: Arc::new(AtomicU32::new(0)),
+                capture_state: CaptureState::new(
+                    Mode::parse("1280x720x30").unwrap().session_display(0),
+                ),
                 switches: mpsc::sync_channel(1).0,
                 switching: Arc::new(AtomicBool::new(false)),
-                streaming: Arc::new(Mutex::new(false)),
                 stop,
                 worker,
             },
@@ -1616,8 +1702,11 @@ pub(crate) mod tests {
     ) -> mpsc::Receiver<()> {
         let (mut active, drained) = test_active(Uuid::new_v4(), owner);
         active.preparation = Some(preparation);
-        active.display.store(preparation.display, Ordering::Release);
-        *active.streaming.lock().unwrap() = true;
+        {
+            let mut capture = active.capture_state.lock().unwrap();
+            capture.output.display = preparation.display;
+            capture.streaming = true;
+        }
         assert!(sessions
             .registry
             .lock()
@@ -1657,10 +1746,10 @@ pub(crate) mod tests {
         );
 
         let (active, drained) = test_active(id, owner);
-        let streaming = active.streaming.clone();
+        let capture_state = active.capture_state.clone();
         let instance = active.stop.clone();
         sessions.registry.lock().unwrap().active = Some(active);
-        *streaming.lock().unwrap() = true;
+        capture_state.lock().unwrap().streaming = true;
         // A legacy stream without a consumed display request cannot opt in
         // merely by guessing the current Host session UUID.
         assert_eq!(
@@ -1675,14 +1764,14 @@ pub(crate) mod tests {
                 channel,
                 display: 12,
             });
-            active.display.store(12, Ordering::Release);
+            active.capture_state.lock().unwrap().output.display = 12;
         }
-        *streaming.lock().unwrap() = false;
+        capture_state.lock().unwrap().streaming = false;
         assert_eq!(
             sessions.with_prepared_session(owner, channel, request, |_, _| rejected()),
             None::<()>
         );
-        *streaming.lock().unwrap() = true;
+        capture_state.lock().unwrap().streaming = true;
         let tunnel = Channel {
             route: ChannelRoute::Tunnel,
             ..channel
@@ -1695,6 +1784,7 @@ pub(crate) mod tests {
             local: "127.0.0.2".parse().unwrap(),
             ..channel
         };
+        let target = Mode::parse("1920x1080x60").unwrap().session_display(12);
         for (certificate, route, candidate) in [
             (owner.as_slice(), channel, id),
             (b"another fixture certificate".as_slice(), channel, request),
@@ -1706,7 +1796,42 @@ pub(crate) mod tests {
                 sessions.with_prepared_session(certificate, route, candidate, |_, _| rejected()),
                 None::<()>
             );
+            assert!(sessions
+                .stream_mode(certificate, route, candidate, target)
+                .is_none());
         }
+        assert!(matches!(
+            sessions.stream_mode(
+                owner,
+                channel,
+                request,
+                SessionDisplay {
+                    display: 22,
+                    ..target
+                }
+            ),
+            Some(Err(DisplaySwitchError::OutputsChanged))
+        ));
+        assert!(matches!(
+            sessions.stream_mode(
+                owner,
+                channel,
+                request,
+                SessionDisplay {
+                    width: 1921,
+                    ..target
+                }
+            ),
+            Some(Err(DisplaySwitchError::InvalidMode))
+        ));
+        assert_eq!(
+            sessions
+                .display_session(owner, channel, request, None)
+                .unwrap()
+                .unwrap()
+                .wait(),
+            Ok(Mode::parse("1280x720x30").unwrap().session_display(12))
+        );
         assert_eq!(
             sessions.with_prepared_session(owner, channel, request, |display, _| display),
             Some(12)

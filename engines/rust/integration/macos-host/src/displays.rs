@@ -1,6 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     path::Path,
@@ -35,8 +36,20 @@ pub(crate) const SESSION_BODY_LIMIT: usize = 1024;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SessionAction {
     List,
-    Capture(u32),
+    Capture(CaptureTarget),
+    StreamMode {
+        key: [u8; 32],
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
     Unsupported(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureTarget {
+    Display(u32),
+    Output([u8; 32]),
 }
 
 #[derive(Deserialize)]
@@ -56,9 +69,9 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
     let command: SessionCommand = serde_json::from_slice(body).map_err(|_| INVALID)?;
     let session = request_id(&command.session_id)?;
     let key = command.key.as_deref();
-    let output_key = key.is_some_and(|key| {
-        display_id(key).is_some() || key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
-    });
+    let output_key = key.and_then(parse_output_key);
+    let legacy_id = key.and_then(display_id);
+    let has_output = output_key.is_some() || legacy_id.is_some();
     let action = command.action.as_str();
     if (action != "stream-mode" && command.fps.is_some())
         || (!matches!(
@@ -72,29 +85,42 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
     let dimensions = command.width.zip(command.height);
     let action = match action {
         "list" if key.is_none() => SessionAction::List,
-        "capture" => SessionAction::Capture(key.and_then(display_id).ok_or(INVALID)?),
-        "enable" | "disable" if output_key => SessionAction::Unsupported("output_protected"),
+        "capture" => SessionAction::Capture(
+            legacy_id
+                .map(CaptureTarget::Display)
+                .or_else(|| output_key.map(CaptureTarget::Output))
+                .ok_or(INVALID)?,
+        ),
+        "enable" | "disable" if has_output => SessionAction::Unsupported("output_protected"),
         "create"
             if key.is_none() && command.expected_count.is_some_and(|n| (0..16).contains(&n)) =>
         {
             SessionAction::Unsupported("output_unavailable")
         }
         "resize" | "resize-stream" | "resize-display-stream"
-            if output_key && dimensions.is_some_and(|(w, h)| w > 0 && h > 0) =>
+            if has_output && dimensions.is_some_and(|(w, h)| w > 0 && h > 0) =>
         {
             SessionAction::Unsupported("display_mode_unavailable")
         }
-        "stream-mode"
-            if output_key
-                && command.fps.is_some_and(|fps| (15..=240).contains(&fps))
-                && dimensions.is_some_and(|(w, h)| {
-                    (320..=8192).contains(&w)
-                        && (240..=8192).contains(&h)
-                        && w % 2 == 0
-                        && h % 2 == 0
-                }) =>
-        {
-            SessionAction::Unsupported("display_mode_unavailable")
+        "stream-mode" => {
+            let (width, height) = dimensions
+                .filter(|&(width, height)| {
+                    (320..=8192).contains(&width)
+                        && (240..=8192).contains(&height)
+                        && width % 2 == 0
+                        && height % 2 == 0
+                })
+                .ok_or(INVALID)?;
+            let fps = command
+                .fps
+                .filter(|fps| (15..=240).contains(fps))
+                .ok_or(INVALID)?;
+            SessionAction::StreamMode {
+                key: output_key.ok_or(INVALID)?,
+                width: width as u32,
+                height: height as u32,
+                fps: fps as u32,
+            }
         }
         _ => return Err(INVALID),
     };
@@ -109,6 +135,21 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
 fn display_id(device: &str) -> Option<u32> {
     let id = device.strip_prefix("macos:")?.parse().ok()?;
     (id != 0).then_some(id)
+}
+
+fn parse_output_key(key: &str) -> Option<[u8; 32]> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(key, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+pub(crate) fn output_key(host_id: &str, display: u32) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"PiuLink macOS display control\0")
+        .chain_update(host_id.as_bytes())
+        .chain_update(display.to_be_bytes())
+        .finalize()
+        .into()
 }
 
 #[derive(Debug)]
@@ -259,14 +300,31 @@ impl Inventory {
         self.0.iter().any(|display| display.id == id)
     }
 
-    pub fn session_response(&self, selected: u32, width: u32, height: u32, fps: u32) -> Value {
+    pub fn capture_target(&self, host_id: &str, target: CaptureTarget) -> Option<u32> {
+        self.0
+            .iter()
+            .find(|display| match target {
+                CaptureTarget::Display(id) => display.id == id,
+                CaptureTarget::Output(key) => output_key(host_id, display.id) == key,
+            })
+            .map(|display| display.id)
+    }
+
+    pub fn session_response(
+        &self,
+        host_id: &str,
+        selected: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Value {
         let outputs: Vec<_> = self
             .0
             .iter()
             .enumerate()
             .map(|(index, display)| {
                 json!({
-                    "key": format!("macos:{}", display.id),
+                    "key": hex::encode(output_key(host_id, display.id)),
                     "name": display_name(display, index),
                     "active": true,
                 "virtual": display.virtual_display,
@@ -381,7 +439,7 @@ mod tests {
         assert_eq!(inventory_json["displays"][0]["isVirtual"], false);
         assert_eq!(inventory_json["displays"][1]["isVirtual"], true);
         assert_eq!(inventory_json["supportsVirtualDesktopResize"], false);
-        let current = inventory.session_response(2, 1280, 720, 30);
+        let current = inventory.session_response("fixture-host", 2, 1280, 720, 30);
         assert_eq!(current["outputs"][1]["virtual"], true);
         assert_eq!(current["outputs"][1]["capture"], true);
         let selection = json!({"requestId": REQUEST, "deviceId": "macos:2"});
@@ -396,13 +454,13 @@ mod tests {
 
     #[test]
     fn live_display_state_identifies_captured_physical_output_and_encoder() {
-        let response = inventory().session_response(2, 1600, 900, 60);
+        let response = inventory().session_response("fixture-host", 2, 1600, 900, 60);
         assert_eq!(
             response,
             json!({
                 "outputs": [
-                    {"key":"macos:1", "name":"主显示器", "active":true, "virtual":false, "capture":false},
-                    {"key":"macos:2", "name":"显示器 2", "active":true, "virtual":false, "capture":true},
+                    {"key":hex::encode(output_key("fixture-host", 1)), "name":"主显示器", "active":true, "virtual":false, "capture":false},
+                    {"key":hex::encode(output_key("fixture-host", 2)), "name":"显示器 2", "active":true, "virtual":false, "capture":true},
                 ],
                 "virtualCount":null,
                 "createStatus":"unsupported",
@@ -410,6 +468,15 @@ mod tests {
                 "captureDesktop":null,
                 "encodedVideo":{"width":1600,"height":900,"fps":60},
             })
+        );
+        let first = response["outputs"][0]["key"].as_str().unwrap();
+        let second = response["outputs"][1]["key"].as_str().unwrap();
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, second);
+        assert_ne!(hex::encode(output_key("another-host", 1)), first);
+        assert_eq!(
+            inventory().session_response("fixture-host", 1, 1280, 720, 30)["outputs"][0]["key"],
+            first
         );
     }
 
@@ -426,10 +493,18 @@ mod tests {
             (json!({"action":"list"}), SessionAction::List),
             (
                 json!({"action":"capture","key":"macos:2"}),
-                SessionAction::Capture(2),
+                SessionAction::Capture(CaptureTarget::Display(2)),
             ),
             (
-                json!({"action":"disable","key":"macos:2"}),
+                json!({"action":"capture","key":"AB".repeat(32)}),
+                SessionAction::Capture(CaptureTarget::Output([0xab; 32])),
+            ),
+            (
+                json!({"action":"disable","key":"e".repeat(64)}),
+                SessionAction::Unsupported("output_protected"),
+            ),
+            (
+                json!({"action":"enable","key":"macos:2"}),
                 SessionAction::Unsupported("output_protected"),
             ),
             (
@@ -445,8 +520,17 @@ mod tests {
                 SessionAction::Unsupported("display_mode_unavailable"),
             ),
             (
-                json!({"action":"stream-mode","key":"macos:2","width":1920,"height":1080,"fps":60}),
+                json!({"action":"resize-stream","key":"macos:2","width":1920,"height":1080}),
                 SessionAction::Unsupported("display_mode_unavailable"),
+            ),
+            (
+                json!({"action":"stream-mode","key":"AB".repeat(32),"width":1920,"height":1080,"fps":60}),
+                SessionAction::StreamMode {
+                    key: [0xab; 32],
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                },
             ),
         ] {
             assert_eq!(parse(command).unwrap(), expected);
@@ -458,11 +542,35 @@ mod tests {
             json!({"action":"enable","key":"wrong"}),
             json!({"action":"create","expectedCount":16}),
             json!({"action":"resize","key":"macos:2","width":0,"height":300}),
-            json!({"action":"stream-mode","key":"macos:2","width":1921,"height":1080,"fps":60}),
+            json!({"action":"stream-mode","key":"macos:2","width":1920,"height":1080,"fps":60}),
+            json!({"action":"stream-mode","key":"a".repeat(64),"width":1921,"height":1080,"fps":60}),
+            json!({"action":"stream-mode","key":"a".repeat(64),"width":1920,"height":1080,"fps":241}),
+            json!({"action":"stream-mode","key":"a".repeat(64),"width":1920,"height":1080}),
             json!({"action":"exclusive","key":"macos:2"}),
         ] {
             assert_eq!(parse(command).unwrap_err().status, 400);
         }
+    }
+
+    #[test]
+    fn capture_resolves_returned_keys_on_the_same_host_and_accepts_legacy_ids() {
+        let inventory = inventory();
+        let host = "fixture-host";
+        let list = inventory.session_response(host, 1, 1280, 720, 30);
+        let target = |key: &str| {
+            let request = json!({"sessionId":REQUEST,"action":"capture","key":key});
+            let (_, SessionAction::Capture(target)) =
+                session_request(request.to_string().as_bytes()).unwrap()
+            else {
+                panic!("Expected a capture target")
+            };
+            inventory.capture_target(host, target)
+        };
+        assert_eq!(target(list["outputs"][1]["key"].as_str().unwrap()), Some(2));
+        assert_eq!(target("macos:2"), Some(2));
+        assert_eq!(target("macos:99"), None);
+        assert_eq!(target(&hex::encode(output_key("another-host", 2))), None);
+        assert_eq!(target(&hex::encode(output_key(host, 99))), None);
     }
 
     #[test]

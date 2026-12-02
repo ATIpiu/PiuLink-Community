@@ -112,6 +112,7 @@ private struct Options {
 
 @available(macOS 13.0, *)
 private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private let dimensions: CGSize
     private let frameLimit: Int?
     private let framed: Bool
     private let codec: Codec
@@ -128,6 +129,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         width: Int, height: Int, fps: Int, frameLimit: Int?, framed: Bool, codec: Codec,
         completion: AsyncStream<Void>.Continuation
     ) throws {
+        dimensions = CGSize(width: width, height: height)
         self.frameLimit = frameLimit
         self.framed = framed
         self.codec = codec
@@ -327,6 +329,12 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
 
         guard idr else { return result }
+        let visibleDimensions = CMVideoFormatDescriptionGetPresentationDimensions(
+            description, usePixelAspectRatio: false, useCleanAperture: true
+        )
+        guard visibleDimensions == dimensions else {
+            throw CaptureFailure("VideoToolbox returned \(visibleDimensions) instead of \(dimensions).")
+        }
         var withParameters = Data()
         for index in 0..<parameterCount {
             var bytes: UnsafePointer<UInt8>?

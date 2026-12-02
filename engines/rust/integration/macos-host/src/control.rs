@@ -30,8 +30,14 @@ const REQUEST_IDR: u16 = 0x0302;
 pub struct Control {
     address: SocketAddr,
     signals: Arc<Signals>,
-    display: Arc<Mutex<Option<u32>>>,
+    target: Arc<Mutex<InputTarget>>,
     worker: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct InputTarget {
+    display: Option<u32>,
+    video: [u32; 2],
 }
 
 struct Signals {
@@ -55,7 +61,7 @@ impl Control {
         video: [u32; 2],
         stopped: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let selected = Arc::new(Mutex::new(display));
+        let selected = Arc::new(Mutex::new(InputTarget { display, video }));
         let routing = selected.clone();
         Self::start_with_input(
             local,
@@ -65,11 +71,11 @@ impl Control {
             stopped,
             selected,
             move || {
-                let keyboard = input_on_display(routing, move |display| {
+                let keyboard = input_on_target(routing, move |target| {
                     permission_gated_input(
                         Input::has_access,
                         move || {
-                            let mut input = Input::new(display, video)?;
+                            let mut input = Input::new(target.display, target.video)?;
                             Ok(move |packet: &[u8]| input.handle_packet(packet))
                         },
                         Instant::now,
@@ -89,7 +95,7 @@ impl Control {
         token: u32,
         key: [u8; 16],
         stopped: Arc<AtomicBool>,
-        display: Arc<Mutex<Option<u32>>>,
+        target: Arc<Mutex<InputTarget>>,
         make_input: F,
     ) -> io::Result<Self>
     where
@@ -150,7 +156,7 @@ impl Control {
         Ok(Self {
             address,
             signals,
-            display,
+            target,
             worker: Some(worker),
         })
     }
@@ -179,12 +185,20 @@ impl Control {
 
     /// Excludes input dispatch while the first replacement frame is sent.
     /// A failed frame publication leaves the previous input target in place.
-    pub fn publish_display<E>(
+    pub fn publish_capture<E>(
         &self,
         display: u32,
+        video: [u32; 2],
         publish: impl FnOnce() -> Result<bool, E>,
     ) -> Result<bool, E> {
-        publish_display(&self.display, display, publish)
+        publish_target(
+            &self.target,
+            InputTarget {
+                display: Some(display),
+                video,
+            },
+            publish,
+        )
     }
 }
 
@@ -212,37 +226,37 @@ fn route_input<S: crate::gamepad_input::GamepadSink>(
     }
 }
 
-fn publish_display<E>(
-    selected: &Mutex<Option<u32>>,
-    display: u32,
+fn publish_target<E>(
+    selected: &Mutex<InputTarget>,
+    target: InputTarget,
     publish: impl FnOnce() -> Result<bool, E>,
 ) -> Result<bool, E> {
     let mut selected = selected.lock().unwrap();
     let published = publish()?;
     if published {
-        *selected = Some(display);
+        *selected = target;
     }
     Ok(published)
 }
 
-fn input_on_display<I>(
-    selected: Arc<Mutex<Option<u32>>>,
-    mut connect: impl FnMut(Option<u32>) -> I,
+fn input_on_target<I>(
+    selected: Arc<Mutex<InputTarget>>,
+    mut connect: impl FnMut(InputTarget) -> I,
 ) -> impl FnMut(&[u8]) -> io::Result<bool>
 where
     I: FnMut(&[u8]) -> io::Result<bool>,
 {
-    let mut input: Option<(Option<u32>, I)> = None;
+    let mut input: Option<(InputTarget, I)> = None;
     move |packet| {
-        let display = selected.lock().unwrap();
+        let target = selected.lock().unwrap();
         if input
             .as_ref()
-            .is_none_or(|(current, _)| *current != *display)
+            .is_none_or(|(current, _)| *current != *target)
         {
             // Drop the former sink first so it releases any held keys/buttons at
-            // their original location before consuming reports on the new display.
+            // their original location before using the replacement coordinate map.
             drop(input.take());
-            input = Some((*display, connect(*display)));
+            input = Some((*target, connect(*target)));
         }
         let (_, receiver) = input.as_mut().unwrap();
         receiver(packet)
@@ -553,7 +567,7 @@ mod tests {
 
     #[test]
     fn mapping_changes_only_when_the_replacement_frame_is_published() -> io::Result<()> {
-        struct Receiver<'a>(u32, &'a RefCell<Vec<(u32, bool)>>);
+        struct Receiver<'a>(InputTarget, &'a RefCell<Vec<(InputTarget, bool)>>);
         impl Receiver<'_> {
             fn record(&self) {
                 self.1.borrow_mut().push((self.0, true));
@@ -565,26 +579,35 @@ mod tests {
             }
         }
         let actions = RefCell::new(Vec::new());
-        let selected = Arc::new(Mutex::new(Some(10)));
-        let mut input = input_on_display(selected.clone(), |display| {
-            let sink = Receiver(display.unwrap(), &actions);
+        let original = InputTarget {
+            display: Some(10),
+            video: [1920, 1080],
+        };
+        // Geometry can change while the physical display remains the same.
+        let resized = InputTarget {
+            video: [1680, 1050],
+            ..original
+        };
+        let selected = Arc::new(Mutex::new(original));
+        let mut input = input_on_target(selected.clone(), |target| {
+            let sink = Receiver(target, &actions);
             move |_: &[u8]| {
                 sink.record();
                 Ok(true)
             }
         });
         assert!(input(b"before")?);
-        assert!(!publish_display(&selected, 20, || Ok::<_, io::Error>(
+        assert!(!publish_target(&selected, resized, || Ok::<_, io::Error>(
             false
         ))?);
         assert!(
-            publish_display(&selected, 20, || Err::<bool, _>(io::Error::other(
+            publish_target(&selected, resized, || Err::<bool, _>(io::Error::other(
                 "encoder failed"
             )))
             .is_err()
         );
         assert!(input(b"after rollback")?);
-        assert!(publish_display(&selected, 20, || {
+        assert!(publish_target(&selected, resized, || {
             assert!(matches!(
                 selected.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
@@ -594,7 +617,12 @@ mod tests {
         assert!(input(b"after commit")?);
         assert_eq!(
             *actions.borrow(),
-            [(10, true), (10, true), (10, false), (20, true)]
+            [
+                (original, true),
+                (original, true),
+                (original, false),
+                (resized, true)
+            ]
         );
         Ok(())
     }

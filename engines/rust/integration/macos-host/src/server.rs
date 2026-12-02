@@ -12,7 +12,7 @@ use crate::{
     identity::Identity,
     input::Input,
     microphone, paired_clients,
-    session::{LaunchApplication, Preparation, Sessions},
+    session::{DisplaySwitchError, LaunchApplication, Preparation, SessionDisplay, Sessions},
     transfer::{self, Receiver, SendTarget, TransferIdentity},
     virtual_displays::VirtualDisplays,
 };
@@ -2005,6 +2005,12 @@ impl Host {
             Ok(command) => command,
             Err(rejection) => return Ok(error(rejection.status, rejection.code)),
         };
+        let Some(session) = self
+            .sessions
+            .prepared_session_token(certificate, channel, id)
+        else {
+            return Ok(error(403, "session_required"));
+        };
         let current = match self
             .sessions
             .display_session(certificate, channel, id, None)
@@ -2019,50 +2025,104 @@ impl Host {
         if let SessionAction::Unsupported(code) = action {
             return Ok(error(409, code));
         }
+        if let SessionAction::StreamMode { key, .. } = action {
+            if key != displays::output_key(&self.identity.id, current.display) {
+                return Ok(error(409, "outputs_changed"));
+            }
+        }
         let inventory = match self.capture_inventory() {
             Ok(inventory) => inventory,
             Err(_) => return Ok(error(503, "output_unavailable")),
         };
-        let current = if let SessionAction::Capture(target) = action {
-            if !inventory.contains(target) {
+        let render = |state: SessionDisplay| {
+            (
+                200,
+                inventory.session_response(
+                    &self.identity.id,
+                    state.display,
+                    state.width,
+                    state.height,
+                    state.fps,
+                ),
+            )
+        };
+        let (target, changing_mode, update) = match action {
+            SessionAction::List => return Ok(render(current)),
+            SessionAction::Capture(target) => {
+                let Some(display) = inventory.capture_target(&self.identity.id, target) else {
+                    return Ok(error(409, "outputs_changed"));
+                };
+                (
+                    SessionDisplay { display, ..current },
+                    false,
+                    self.sessions
+                        .display_session(certificate, channel, id, Some(display)),
+                )
+            }
+            SessionAction::StreamMode {
+                width, height, fps, ..
+            } if inventory.contains(current.display) => {
+                let target = SessionDisplay {
+                    width,
+                    height,
+                    fps,
+                    ..current
+                };
+                (
+                    target,
+                    true,
+                    self.sessions.stream_mode(certificate, channel, id, target),
+                )
+            }
+            SessionAction::StreamMode { .. } => {
                 return Ok(error(409, "outputs_changed"));
             }
-            let update = match self
-                .sessions
-                .display_session(certificate, channel, id, Some(target))
-            {
-                Some(Ok(update)) => update,
-                Some(Err(failure)) => return Ok(error(409, failure.code())),
-                None => return Ok(error(403, "session_required")),
-            };
-            drop(access);
-            let result = update.wait();
-            let _access = self.access.lock().unwrap();
-            if !self.admitted(certificate)?
-                || (channel.route == ChannelRoute::Tunnel && !self.authority.route_enabled(channel))
-            {
-                return Ok(error(403, "session_required"));
-            }
-            let confirmed = match self
-                .sessions
-                .display_session(certificate, channel, id, None)
-            {
-                Some(Ok(update)) => update.wait(),
-                Some(Err(failure)) => Err(failure),
-                None => return Ok(error(403, "session_required")),
-            };
-            match (result, confirmed) {
-                (Err(failure), _) | (_, Err(failure)) => return Ok(error(409, failure.code())),
-                (_, Ok(current)) if current.display == target => current,
-                _ => return Ok(error(409, "outputs_changed")),
-            }
-        } else {
-            current
+            SessionAction::Unsupported(code) => return Ok(error(409, code)),
         };
-        Ok((
-            200,
-            inventory.session_response(current.display, current.width, current.height, current.fps),
-        ))
+        let conflict = |failure: DisplaySwitchError| {
+            let code = match (changing_mode, failure) {
+                (true, DisplaySwitchError::InvalidMode | DisplaySwitchError::OutputUnavailable) => {
+                    "display_mode_unavailable"
+                }
+                (true, DisplaySwitchError::Busy) => "outputs_changed",
+                _ => failure.code(),
+            };
+            error(409, code)
+        };
+        let update = match update {
+            Some(Ok(update)) => update,
+            Some(Err(failure)) => return Ok(conflict(failure)),
+            None => return Ok(error(403, "session_required")),
+        };
+        drop(access);
+        let result = update.wait();
+        let _access = self.access.lock().unwrap();
+        if !self.admitted(certificate)?
+            || (channel.route == ChannelRoute::Tunnel && !self.authority.route_enabled(channel))
+            || !self
+                .sessions
+                .prepared_session_token(certificate, channel, id)
+                .is_some_and(|current| Arc::ptr_eq(&session, &current))
+        {
+            return Ok(error(403, "session_required"));
+        }
+        let confirmed = match self
+            .sessions
+            .display_session(certificate, channel, id, None)
+        {
+            Some(Ok(update)) => update.wait(),
+            Some(Err(failure)) => Err(failure),
+            None => return Ok(error(403, "session_required")),
+        };
+        match (result, confirmed) {
+            (Err(failure), _) | (_, Err(failure)) => Ok(conflict(failure)),
+            (_, Ok(current))
+                if current.display == target.display && (!changing_mode || current == target) =>
+            {
+                Ok(render(current))
+            }
+            _ => Ok(error(409, "outputs_changed")),
+        }
     }
 
     fn file_pair(
@@ -3297,6 +3357,116 @@ mod tests {
             local_display_switch: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn live_stream_mode_requires_current_output_session_and_supported_mac_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let identity = prepare_profile(&profile).unwrap();
+        let peer = prepare_profile(&root.path().join("peer")).unwrap();
+        identity
+            .authorize_named(
+                std::str::from_utf8(&peer.public_pem).unwrap(),
+                "Mode fixture",
+            )
+            .unwrap();
+        let peer = crate::identity::certificate(&peer.public_pem).unwrap();
+        let mut host = fixture_host(identity, &profile);
+        let capture = root.path().join("capture-fixture");
+        fs::write(&capture, "#!/bin/sh\nprintf '%s\\n' '[{\"id\":12,\"width\":1920,\"height\":1080,\"main\":true}]'\n").unwrap();
+        fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
+        host.sessions = Sessions::new(
+            capture,
+            DEFAULT_GAMESTREAM_PORT,
+            CodecSupport::AVC_ONLY,
+            None,
+        );
+        let session = Uuid::new_v4();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let channel = observed_channel(peer.as_ref(), address, address, Protocol::Companion);
+        let drained = crate::session::tests::start_prepared_fixture(
+            &host.sessions,
+            peer.as_ref(),
+            Preparation {
+                request: session,
+                channel,
+                display: 12,
+            },
+        );
+        let post = |body: Value, route| {
+            let request = CompanionRequest {
+                method: "POST".into(),
+                path: displays::SESSION_PATH.into(),
+                microphone_session: None,
+                body: Zeroizing::new(serde_json::to_vec(&body).unwrap()),
+            };
+            host.companion_response(&request, route, peer.as_ref())
+                .unwrap()
+        };
+        let (status, listing) = post(
+            json!({"sessionId":session.to_string(),"action":"list"}),
+            channel,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(listing["captureDesktop"], Value::Null);
+        assert_eq!(listing["virtualDesktop"], Value::Null);
+        let key = listing["outputs"][0]["key"].as_str().unwrap();
+        assert_eq!(
+            key,
+            hex::encode(displays::output_key(&host.identity.id, 12))
+        );
+        let mode = |lease: Uuid, key: &str, width, fps| json!({"sessionId":lease.to_string(),"action":"stream-mode","key":key,"width":width,"height":1080,"fps":fps});
+        for (command, route, status, error) in [
+            (
+                mode(session, "macos:12", 1920, 60),
+                channel,
+                400,
+                "invalid_request",
+            ),
+            (
+                mode(Uuid::new_v4(), key, 1920, 60),
+                channel,
+                403,
+                "session_required",
+            ),
+            (
+                mode(session, key, 1920, 60),
+                Channel {
+                    remote: "127.0.0.2".parse().unwrap(),
+                    ..channel
+                },
+                403,
+                "session_required",
+            ),
+            (
+                mode(
+                    session,
+                    &hex::encode(displays::output_key(&host.identity.id, 13)),
+                    1920,
+                    60,
+                ),
+                channel,
+                409,
+                "outputs_changed",
+            ),
+            (
+                mode(session, key, 8192, 60),
+                channel,
+                409,
+                "display_mode_unavailable",
+            ),
+            (
+                mode(session, key, 1920, 144),
+                channel,
+                409,
+                "display_mode_unavailable",
+            ),
+        ] {
+            assert_eq!(post(command, route), (status, json!({"error":error})));
+        }
+        host.sessions.shutdown();
+        assert_eq!(drained.try_recv(), Ok(()));
     }
 
     #[test]
