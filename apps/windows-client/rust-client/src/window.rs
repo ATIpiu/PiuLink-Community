@@ -39,6 +39,9 @@ use windows_sys::Win32::{
 mod files;
 mod presentation;
 mod qr_import;
+mod reconfigure;
+
+use reconfigure::{ActiveStream, PendingReconfigure, STREAM_SETTINGS_TIMER};
 
 const COMPLETE: u32 = WM_APP + 1;
 const DEVICES: u16 = 100;
@@ -294,6 +297,10 @@ unsafe extern "system" fn window_proc(
                     state.layout();
                     return 0;
                 }
+                WM_TIMER if wparam == STREAM_SETTINGS_TIMER => {
+                    state.refresh_stream_settings();
+                    return 0;
+                }
                 WM_ERASEBKGND => return 1,
                 WM_PAINT => {
                     state.paint();
@@ -334,9 +341,10 @@ unsafe extern "system" fn window_proc(
                     return 0;
                 }
                 WM_CLOSE => {
-                    if let Some(cancel) = &state.cancel {
-                        cancel.store(true, Ordering::Relaxed);
+                    if state.is_busy() {
                         state.closing = true;
+                        state.cancel_jobs();
+                        state.sync_worker_ui();
                         state.status("正在关闭客户端服务…");
                     } else {
                         DestroyWindow(hwnd);
@@ -370,12 +378,15 @@ struct Window {
     sender: mpsc::Sender<WorkerMessage>,
     receiver: mpsc::Receiver<WorkerMessage>,
     cancel: Option<Arc<AtomicBool>>,
+    stream: Option<ActiveStream>,
+    reconfigure: Option<PendingReconfigure>,
     closing: bool,
     prompt_open: bool,
 }
 
 enum WorkerMessage {
     Completed(Result<Reply, String>),
+    ReconfigureSaved(Result<Reply, String>),
     NeedsInput(Prompt, mpsc::Sender<Answer>),
     Status(String),
     FileStatus(String),
@@ -407,11 +418,22 @@ unsafe fn complete_worker(hwnd: HWND, state: &RefCell<Window>) {
         match view.receiver.try_recv() {
             Ok(WorkerMessage::Completed(result)) => {
                 view.complete(result);
-                return;
+                if view.closing {
+                    return;
+                }
             }
-            Ok(WorkerMessage::Status(message) | WorkerMessage::FileStatus(message)) => {
-                view.status(&message)
+            Ok(WorkerMessage::ReconfigureSaved(result)) => {
+                view.finish_reconfigure_save(result);
+                if view.closing {
+                    return;
+                }
             }
+            Ok(WorkerMessage::Status(message)) => {
+                if !view.closing && view.reconfigure.is_none() {
+                    view.status(&message);
+                }
+            }
+            Ok(WorkerMessage::FileStatus(message)) => view.status(&message),
             Ok(WorkerMessage::FileFinished(result)) => {
                 view.finish_files(result);
                 return;
@@ -469,6 +491,16 @@ unsafe fn prompt_answer(hwnd: HWND, mut prompt: Prompt, active: bool) -> Answer 
                 answer.decision = "approve";
             }
         }
+        "streamReconfigure" => {
+            if MessageBoxW(
+                hwnd,
+                wide("应用新的屏幕设置需要结束当前远端应用。请先在远端保存工作。\n\n结束应用并继续重连？").as_ptr(),
+                wide("应用屏幕设置").as_ptr(),
+                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) == IDOK {
+                answer.decision = "approve";
+            }
+        }
         "authorize" => match authorize(hwnd, &prompt.host, &prompt.fingerprint, &prompt.status) {
             Choice::Cancel => {}
             Choice::Once => answer.decision = "once",
@@ -520,6 +552,8 @@ impl Window {
             sender,
             receiver,
             cancel: None,
+            stream: None,
+            reconfigure: None,
             closing: false,
             prompt_open: false,
         }
@@ -587,12 +621,12 @@ impl Window {
     }
 
     unsafe fn start(&mut self, action: Action, message: &str) {
-        if self.cancel.is_some() {
+        if self.is_busy() || self.closing {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
-        self.controls.set_busy(true);
+        self.sync_worker_ui();
         self.status(message);
         let sender = self.sender.clone();
         let window = self.root as usize;
@@ -626,16 +660,30 @@ impl Window {
     }
 
     unsafe fn command(&mut self, id: u16, notification: u16) {
+        if self.closing {
+            return;
+        }
         if id == CANCEL {
-            if let Some(cancel) = &self.cancel {
-                cancel.store(true, Ordering::Relaxed);
+            if self.is_busy() {
+                self.cancel_jobs();
+                self.sync_worker_ui();
                 self.status("正在取消…");
-                set_enabled(self.controls.cancel, false);
             }
             return;
         }
-        if self.cancel.is_some() {
-            return;
+        if self.is_busy() {
+            let stream_navigation = self.stream.is_some()
+                && notification == BN_CLICKED as u16
+                && matches!(id, HOME | SETTINGS);
+            let stream_settings = self.can_apply_running_settings()
+                && ((notification == BN_CLICKED as u16
+                    && (matches!(id, SAVE_SETTINGS | ADVANCED_PROFILE)
+                        || preset_index(id).is_some()))
+                    || (notification == EN_CHANGE as u16
+                        && matches!(id, RESOLUTION_FIELD | FPS_FIELD)));
+            if !stream_navigation && !stream_settings {
+                return;
+            }
         }
         if notification == EN_CHANGE as u16 && matches!(id, RESOLUTION_FIELD | FPS_FIELD) {
             self.controls.redraw_presets();
@@ -739,6 +787,7 @@ impl Window {
                 }
             }
             (FILE_TRANSFER, BN_CLICKED) => self.file_menu(),
+            (SAVE_SETTINGS, BN_CLICKED) if self.stream.is_some() => self.apply_running_settings(),
             (SAVE_SETTINGS, BN_CLICKED) => {
                 let Some(id) = self.selected().and_then(|device| device.id.clone()) else {
                     self.status("请先保存这台电脑。");
@@ -759,15 +808,21 @@ impl Window {
                     crate::settings::edit_profile(self.root, &self.profile_extras)
                 {
                     self.profile_extras = extras;
-                    self.status("高级设置已应用到本次连接，点击「保存设置」可保留。");
+                    self.status(if self.stream.is_some() {
+                        "点击「应用并重连」将高级设置应用到当前连接。"
+                    } else {
+                        "高级设置已应用到本次连接，点击「保存设置」可保留。"
+                    });
+                }
+                if self.stream.is_some() {
+                    // The modal can consume posted worker wakes while Window is borrowed.
+                    PostMessageW(self.root, COMPLETE, 0, 0);
                 }
             }
-            (KEY_MAPPINGS, BN_CLICKED) => {
-                match crate::stream::edit_key_mappings() {
-                    Ok(_) => self.status("已打开按键映射。"),
-                    Err(error) => self.status(&error),
-                }
-            }
+            (KEY_MAPPINGS, BN_CLICKED) => match crate::stream::edit_key_mappings() {
+                Ok(_) => self.status("已打开按键映射。"),
+                Err(error) => self.status(&error),
+            },
             (COMPATIBILITY, BN_CLICKED) => {
                 if let Err(error) = crate::settings::open(self.root, &self.executable) {
                     self.status(&error);
@@ -862,9 +917,7 @@ impl Window {
         self.displays.clear();
         self.display_choice = device.as_ref().and_then(|device| device.display_id.clone());
         reset(self.controls.apps, LB_RESETCONTENT);
-        reset(self.controls.display, CB_RESETCONTENT);
-        append(self.controls.display, CB_ADDSTRING, "使用已保存或自动选择");
-        SendMessageW(self.controls.display, CB_SETCURSEL, 0, 0);
+        self.rebuild_display_options();
         set_text(
             self.controls.selected,
             &device
@@ -976,15 +1029,13 @@ impl Window {
                 return;
             }
         };
-        self.start(
-            Action::Stream {
-                target: device.target().to_owned(),
-                app,
-                display,
-                settings,
-                privacy: checked(self.controls.privacy),
-            },
-            "正在连接。关闭串流窗口或点击取消即可断开。",
+        self.begin_stream(
+            device.target().to_owned(),
+            app,
+            checked(self.controls.privacy),
+            settings,
+            display,
+            None,
         );
     }
 
@@ -1018,21 +1069,24 @@ impl Window {
             share_clipboard: checked(controls.share_clipboard),
             extras: self.profile_extras.clone(),
         };
-        let display = selected(controls.display, CB_GETCURSEL)
-            .and_then(|i| i.checked_sub(1))
-            .and_then(|i| self.displays.get(i))
-            .map(|display| display.device_id.clone())
-            .or_else(|| self.display_choice.clone());
-        Ok((settings, display))
+        Ok((settings, self.selected_display()))
     }
 
     unsafe fn complete(&mut self, result: Result<Reply, String>) {
-        self.cancel = None;
+        let cancelled = self
+            .cancel
+            .take()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        let Some(result) = self.finish_stream(cancelled, result) else {
+            return;
+        };
         if self.closing {
-            DestroyWindow(self.root);
+            if !self.is_busy() {
+                DestroyWindow(self.root);
+            }
             return;
         }
-        self.controls.set_busy(false);
+        self.sync_worker_ui();
         let status = match result {
             Ok(Reply::Devices(devices)) => {
                 let target = self.selected().map(|device| device.target().to_owned());
@@ -1059,13 +1113,7 @@ impl Window {
                 "已保存电脑。".into()
             }
             Ok(Reply::Configured(device)) => {
-                self.display_choice.clone_from(&device.display_id);
-                if let Some(entry) = self.saved.iter_mut().find(|entry| entry.id == device.id) {
-                    *entry = device.clone();
-                }
-                if let Some(entry) = self.visible.iter_mut().find(|entry| entry.id == device.id) {
-                    *entry = device;
-                }
+                self.update_configured_device(device);
                 "已保存该设备的连接设置。".into()
             }
             Ok(Reply::Removed) => {
@@ -1093,25 +1141,10 @@ impl Window {
                 format!("主机发布了 {} 个应用。", self.apps.len())
             }
             Ok(Reply::Displays(displays)) => {
-                self.displays = displays;
-                reset(self.controls.display, CB_RESETCONTENT);
-                append(self.controls.display, CB_ADDSTRING, "使用已保存或自动选择");
-                for display in &self.displays {
-                    append(self.controls.display, CB_ADDSTRING, &display.name);
-                }
-                let selected = self
-                    .display_choice
-                    .as_ref()
-                    .and_then(|id| {
-                        self.displays
-                            .iter()
-                            .position(|display| &display.device_id == id)
-                    })
-                    .map_or(0, |index| index + 1);
-                choose(self.controls.display, selected);
+                self.update_displays(displays);
                 format!("主机报告 {} 块显示器。", self.displays.len())
             }
-            Ok(Reply::StreamClosed) => "已断开串流。".into(),
+            Ok(Reply::StreamClosed | Reply::StreamReadyToReconfigure(_)) => "已断开串流。".into(),
             Ok(Reply::StreamInterrupted(_)) => "远端串流已中断。".into(),
             Ok(Reply::Woken) => "已发送唤醒请求。".into(),
             Ok(Reply::ClosedRemoteApp) => "远端应用已结束。".into(),
@@ -1119,6 +1152,60 @@ impl Window {
             Err(message) => message,
         };
         self.status(&status);
+    }
+
+    unsafe fn update_displays(&mut self, displays: Vec<Display>) {
+        self.display_choice = self.selected_display();
+        self.displays = displays;
+        self.rebuild_display_options();
+    }
+
+    unsafe fn selected_display(&self) -> Option<String> {
+        let index = selected(self.controls.display, CB_GETCURSEL)?.checked_sub(1)?;
+        self.displays
+            .get(index)
+            .map(|display| display.device_id.clone())
+            .or_else(|| self.display_choice.clone())
+    }
+
+    unsafe fn rebuild_display_options(&self) {
+        let display_combo = self.controls.display;
+        reset(display_combo, CB_RESETCONTENT);
+        append(display_combo, CB_ADDSTRING, "自动选择");
+        for display in &self.displays {
+            append(display_combo, CB_ADDSTRING, &display.name);
+        }
+        let selected = match self.display_choice.as_ref() {
+            None => 0,
+            Some(id) => match self
+                .displays
+                .iter()
+                .position(|display| &display.device_id == id)
+            {
+                Some(index) => index + 1,
+                None => {
+                    append(display_combo, CB_ADDSTRING, "上次选择的显示器");
+                    self.displays.len() + 1
+                }
+            },
+        };
+        choose(display_combo, selected);
+    }
+
+    unsafe fn update_configured_device(&mut self, device: Device) {
+        if self
+            .selected()
+            .is_some_and(|current| current.id == device.id)
+        {
+            self.display_choice.clone_from(&device.display_id);
+            self.rebuild_display_options();
+        }
+        if let Some(entry) = self.saved.iter_mut().find(|entry| entry.id == device.id) {
+            *entry = device.clone();
+        }
+        if let Some(entry) = self.visible.iter_mut().find(|entry| entry.id == device.id) {
+            *entry = device;
+        }
     }
 }
 
@@ -1314,7 +1401,7 @@ impl Controls {
             mode: combo(&["全屏", "窗口", "无边框全屏"]),
             codec: combo(&["自动", "H.264", "HEVC", "AV1"]),
             audio: combo(&["立体声", "5.1 声道", "7.1 声道"]),
-            display: combo(&["使用已保存或自动选择"]),
+            display: combo(&["自动选择"]),
             setting_labels: [
                 "分辨率",
                 "帧率",
@@ -1363,16 +1450,39 @@ impl Controls {
             self.wake,
             self.quit_remote,
             self.file_transfer,
-            self.save_settings,
-            self.advanced_profile,
             self.stream,
         ] {
             set_enabled(handle, !busy);
         }
-        for &handle in self.resolution_presets.iter().chain(&self.fps_presets) {
-            set_enabled(handle, !busy);
-        }
+        self.enable_profile_fields(!busy);
+        set_enabled(self.privacy, !busy);
         set_enabled(self.cancel, busy);
+    }
+
+    unsafe fn enable_profile_fields(&self, enabled: bool) {
+        for handle in [
+            self.save_settings,
+            self.advanced_profile,
+            self.resolution,
+            self.fps,
+            self.bitrate,
+            self.rate,
+            self.mode,
+            self.codec,
+            self.audio,
+            self.display,
+            self.hdr,
+            self.desktop_mouse,
+            self.play_audio_on_host,
+            self.vsync,
+            self.share_clipboard,
+        ]
+        .into_iter()
+        .chain(self.resolution_presets)
+        .chain(self.fps_presets)
+        {
+            set_enabled(handle, enabled);
+        }
     }
 
     unsafe fn set_fonts(&self, fonts: &Fonts) {

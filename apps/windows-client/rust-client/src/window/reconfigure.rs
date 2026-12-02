@@ -1,0 +1,307 @@
+use super::*;
+use crate::stream::{ReconfigureControl, RecoveryPeer};
+
+pub(super) const STREAM_SETTINGS_TIMER: usize = 1;
+
+pub(super) struct ActiveStream {
+    target: String,
+    app: String,
+    privacy: bool,
+    control: Arc<ReconfigureControl>,
+}
+
+impl ActiveStream {
+    fn matches_profile(&self, selected_id: Option<&str>) -> bool {
+        selected_id == Some(self.target.as_str())
+    }
+}
+
+pub(super) enum PendingReconfigure {
+    Saving {
+        target: String,
+        stream: Arc<ReconfigureControl>,
+        cancel: Arc<AtomicBool>,
+    },
+    Stopping(StreamSettings, Option<String>),
+}
+
+impl PendingReconfigure {
+    fn take_restart(pending: &mut Option<Self>) -> Option<(StreamSettings, Option<String>)> {
+        match pending.take_if(|phase| matches!(phase, Self::Stopping(..))) {
+            Some(Self::Stopping(settings, display)) => Some((settings, display)),
+            _ => None,
+        }
+    }
+}
+
+impl Window {
+    pub(super) fn is_busy(&self) -> bool {
+        self.cancel.is_some() || self.reconfigure.is_some()
+    }
+
+    pub(super) fn cancel_jobs(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        match &self.reconfigure {
+            Some(PendingReconfigure::Saving { cancel, .. }) => {
+                cancel.store(true, Ordering::Release)
+            }
+            Some(PendingReconfigure::Stopping(..)) => self.reconfigure = None,
+            None => {}
+        }
+    }
+
+    unsafe fn selected_profile(&self) -> Option<&str> {
+        self.selected().and_then(|device| device.id.as_deref())
+    }
+
+    fn cancelling_stream(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub(super) unsafe fn can_apply_running_settings(&self) -> bool {
+        !self.closing
+            && self.reconfigure.is_none()
+            && !self.cancelling_stream()
+            && self.stream.as_ref().is_some_and(|stream| {
+                stream.matches_profile(self.selected_profile()) && stream.control.is_ready()
+            })
+    }
+
+    pub(super) unsafe fn refresh_stream_settings(&mut self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        let Some(stream) = &self.stream else {
+            return;
+        };
+        let editable = self.can_apply_running_settings();
+        if (IsWindowEnabled(self.controls.save_settings) != 0) != editable {
+            self.controls.enable_profile_fields(editable);
+        }
+        if editable {
+            if let Some(displays) = stream.control.take_displays() {
+                self.update_displays(displays);
+                self.status("串流已连接。可在「连接设置」中应用新设置并重连。");
+            }
+        }
+    }
+
+    pub(super) unsafe fn sync_worker_ui(&mut self) {
+        self.controls.set_busy(self.is_busy());
+        set_text(
+            self.controls.save_settings,
+            if self.stream.is_some() || self.reconfigure.is_some() {
+                "应用并重连"
+            } else {
+                "保存设置"
+            },
+        );
+        if self.stream.is_some() && !self.closing {
+            set_enabled(self.controls.home, true);
+            set_enabled(self.controls.settings, true);
+        }
+        self.refresh_stream_settings();
+        if self.cancelling_stream()
+            || matches!(&self.reconfigure, Some(PendingReconfigure::Saving { cancel, .. }) if cancel.load(Ordering::Acquire))
+        {
+            set_enabled(self.controls.cancel, false);
+        }
+    }
+
+    pub(super) unsafe fn begin_stream(
+        &mut self,
+        target: String,
+        app: String,
+        privacy: bool,
+        settings: StreamSettings,
+        display: Option<String>,
+        previous: Option<RecoveryPeer>,
+    ) {
+        if self.is_busy() || self.closing {
+            return;
+        }
+        let control = Arc::new(ReconfigureControl::default());
+        self.stream = Some(ActiveStream {
+            target: target.clone(),
+            app: app.clone(),
+            privacy,
+            control: control.clone(),
+        });
+        let message = if previous.is_some() {
+            "正在用新设置重新连接…"
+        } else {
+            "正在连接。关闭串流窗口或点击取消即可断开。"
+        };
+        self.start(
+            Action::Stream {
+                target,
+                app,
+                display,
+                settings,
+                privacy,
+                reconfigure_from: previous,
+                reconfigure: control,
+            },
+            message,
+        );
+        SetTimer(self.root, STREAM_SETTINGS_TIMER, 150, None);
+    }
+
+    pub(super) unsafe fn apply_running_settings(&mut self) {
+        let Some(stream) = self
+            .stream
+            .as_ref()
+            .filter(|_| self.can_apply_running_settings())
+        else {
+            return;
+        };
+        let (settings, display) = match self.stream_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.status(&error);
+                return;
+            }
+        };
+        let target = stream.target.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.reconfigure = Some(PendingReconfigure::Saving {
+            target: target.clone(),
+            stream: stream.control.clone(),
+            cancel: cancel.clone(),
+        });
+        self.sync_worker_ui();
+        self.status("正在保存连接设置…");
+        let sender = self.sender.clone();
+        let window = self.root as usize;
+        thread::spawn(move || {
+            let result =
+                crate::devices::handle(Action::Configure(target, settings, display), &cancel);
+            if sender.send(WorkerMessage::ReconfigureSaved(result)).is_ok() {
+                PostMessageW(window as HWND, COMPLETE, 0, 0);
+            }
+        });
+    }
+
+    pub(super) unsafe fn finish_reconfigure_save(&mut self, result: Result<Reply, String>) {
+        let Some(PendingReconfigure::Saving {
+            target,
+            stream,
+            cancel,
+        }) = self
+            .reconfigure
+            .take_if(|phase| matches!(phase, PendingReconfigure::Saving { .. }))
+        else {
+            return;
+        };
+        if self.closing {
+            if !self.is_busy() {
+                DestroyWindow(self.root);
+            }
+            return;
+        }
+        let message = match result {
+            Ok(Reply::Configured(device)) if device.id.as_deref() == Some(target.as_str()) => {
+                let settings = device.stream_settings.clone();
+                let display = device.display_id.clone();
+                self.update_configured_device(device);
+                if let Some(settings) = settings.filter(|_| {
+                    !cancel.load(Ordering::Acquire)
+                        && !self.cancelling_stream()
+                        && self.stream.as_ref().is_some_and(|active| {
+                            active.matches_profile(self.selected_profile())
+                                && Arc::ptr_eq(&active.control, &stream)
+                        })
+                        && stream.request_stop()
+                }) {
+                    self.reconfigure = Some(PendingReconfigure::Stopping(settings, display));
+                    "已保存设置，正在关闭当前串流并等待主机恢复…"
+                } else {
+                    "已保存设置，下次手动连接时生效。"
+                }
+            }
+            Ok(Reply::Cancelled) => "已取消应用设置。",
+            Err(ref error) => error.as_str(),
+            _ => "未收到该设备的设置保存确认。",
+        };
+        self.sync_worker_ui();
+        self.status(message);
+    }
+
+    pub(super) unsafe fn finish_stream(
+        &mut self,
+        cancelled: bool,
+        result: Result<Reply, String>,
+    ) -> Option<Result<Reply, String>> {
+        let Some(stream) = self.stream.take() else {
+            return Some(result);
+        };
+        KillTimer(self.root, STREAM_SETTINGS_TIMER);
+        let restart = PendingReconfigure::take_restart(&mut self.reconfigure);
+        let peer = match result {
+            Ok(Reply::StreamReadyToReconfigure(peer)) => peer,
+            result => return Some(result),
+        };
+        if let Some((settings, display)) = restart.filter(|_| {
+            !cancelled && !self.closing && stream.matches_profile(self.selected_profile())
+        }) {
+            self.begin_stream(
+                stream.target,
+                stream.app,
+                stream.privacy,
+                settings,
+                display,
+                Some(peer),
+            );
+            None
+        } else {
+            Some(Ok(Reply::StreamClosed))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_active_saved_device_matches_the_handoff() {
+        let stream = ActiveStream {
+            target: "original-device".into(),
+            app: "Desktop".into(),
+            privacy: true,
+            control: Arc::new(ReconfigureControl::default()),
+        };
+        assert!(stream.matches_profile(Some("original-device")));
+        assert!(!stream.matches_profile(Some("different-device")));
+        assert!(!stream.matches_profile(None));
+    }
+
+    #[test]
+    fn a_saved_profile_snapshot_is_consumed_at_most_once() {
+        let mut pending = Some(PendingReconfigure::Saving {
+            target: "original-device".into(),
+            stream: Arc::new(ReconfigureControl::default()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(PendingReconfigure::take_restart(&mut pending).is_none());
+        assert!(matches!(pending, Some(PendingReconfigure::Saving { .. })));
+
+        let settings = StreamSettings {
+            resolution: "2560x1440".into(),
+            frames_per_second: 90,
+            ..StreamSettings::default()
+        };
+        pending = Some(PendingReconfigure::Stopping(
+            settings,
+            Some("display-2".into()),
+        ));
+        let (settings, display) = PendingReconfigure::take_restart(&mut pending).unwrap();
+        assert_eq!(settings.resolution, "2560x1440");
+        assert_eq!(settings.frames_per_second, 90);
+        assert_eq!(display.as_deref(), Some("display-2"));
+        assert!(PendingReconfigure::take_restart(&mut pending).is_none());
+    }
+}
