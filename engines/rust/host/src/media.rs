@@ -966,10 +966,24 @@ impl Refresh {
         if !matches!(active.source, DesktopSource::Native { .. }) {
             self.request(mode, active);
         } else if self.can_request() {
-            self.attempted = Some(Instant::now());
             if let Some(pipe) = active.child.stdin.as_mut() {
-                let _ = writeln!(pipe, "idr");
+                self.request_native_idr(pipe);
             }
+        }
+    }
+    fn request_native_idr(&mut self, pipe: &mut impl Write) {
+        self.attempted = Some(Instant::now());
+        let _ = writeln!(pipe, "idr");
+    }
+    fn recover_native_queue(
+        &mut self,
+        frames: &crate::capture_queue::Receiver,
+        pipe: &mut impl Write,
+    ) {
+        // After overflow the queue discards every interframe until an IDR arrives.
+        // Request it once per gap. The native encoder already coalesces close IDRs.
+        if frames.take_keyframe_request() {
+            self.request_native_idr(pipe);
         }
     }
     fn can_request(&self) -> bool {
@@ -1479,8 +1493,12 @@ pub fn stream(
             refresh.poll(capture);
             capture.sync_cursor();
             refresh.apply_range(mode, capture);
-            if refresh.can_request() && capture.frames.take_keyframe_request() {
-                refresh.client_request(mode, capture);
+            if capture.native_rate() {
+                if let Some(pipe) = capture.child.stdin.as_mut() {
+                    refresh.recover_native_queue(&capture.frames, pipe);
+                }
+            } else if refresh.can_request() && capture.frames.take_keyframe_request() {
+                refresh.request(mode, capture);
             }
             match capture
                 .first
@@ -1560,6 +1578,33 @@ pub(crate) const TEST_STEREO_SDP: &str = "a=x-nv-audio.surround.channelMask:3\r\
 #[cfg(test)]
 mod tests {
     use super::{TEST_STEREO_SDP as SDP, *};
+
+    #[test]
+    fn native_queue_overflow_requests_one_idr_during_client_cooldown() {
+        let (producer, frames) = crate::capture_queue::channel(1);
+        let frame = |key| EncodedFrame {
+            data: vec![0],
+            key,
+            recovered: false,
+            native_index: None,
+            skipped_before: 0,
+            pts: None,
+            rate_ack: None,
+            target_update: None,
+        };
+        let mut control = vec![];
+        let mut refresh = Refresh::default();
+        refresh.request_native_idr(&mut control);
+        producer.push(frame(true));
+        producer.push(frame(false));
+        assert!(!refresh.can_request());
+        refresh.recover_native_queue(&frames, &mut control);
+        producer.push(frame(false));
+        refresh.recover_native_queue(&frames, &mut control);
+        assert_eq!(control, b"idr\nidr\n");
+        producer.push(frame(true));
+        assert_eq!(frames.try_recv().unwrap().skipped_before, 3);
+    }
 
     #[test]
     fn video_payload_matches_contiguous_frame_at_shard_boundaries() {
