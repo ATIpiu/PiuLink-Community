@@ -597,7 +597,7 @@ public sealed partial class MainWindow : Window
             "PasswordRejected" => "密码不正确，可重试或请求主机授权。",
             "ApprovalTimedOut" => "等待主机确认已超时。可输入连接密码继续，也可以再次请求主机授权。",
             "ApprovalInterrupted" => "未收到主机的授权回复。可输入连接密码继续，也可以再次请求主机授权。",
-            _ => "输入连接密码，或请电脑主人授权。"
+            _ => "输入连接密码，或点击「请求主机授权」，让电脑主人在 Host 上确认本次连接。"
         };
         dialog.Content = new Border { Classes = { "dialog" }, Child = new StackPanel { Spacing = 14, Children =
         {
@@ -628,7 +628,7 @@ public sealed partial class MainWindow : Window
         if (target.CompareOnHost && !await ConfirmPeer(false, target.Fingerprint[..16]))
             throw new OperationCanceledException();
         bool canRequestOwner = host.InviteLink == null || !IsTunnelEndpoint(endpoint.Host);
-        status.Text = canRequestOwner ? "正在向主机申请连接，请留意被控电脑上的确认窗口…" : "正在验证连接身份…";
+        status.Text = "正在验证连接身份…";
         if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Starting device authorization for {endpoint.MoonlightTarget}");
         var result = await target.AuthorizeAsync(null, false, lifetime.Token);
         bool initialDecline = OperatingSystem.IsMacOS() && result.Status == "Declined";
@@ -637,8 +637,12 @@ public sealed partial class MainWindow : Window
             initialDecline = false;
             var decision = await ChooseAccess(target, result.Status, canRequestOwner);
             if (decision == null) throw new OperationCanceledException();
-            status.Text = decision.Value.Once ? "正在等待电脑主人确认连接…" : "正在核验连接密码…";
+            status.Text = decision.Value.Once ? "正在请求本次连接授权，请在被控电脑的 PiuLink Host 上确认。" : "正在核验连接密码…";
+            if (OperatingSystem.IsMacOS() && decision.Value.Once)
+                await LocalLog.WriteAsync($"Requesting one-time owner approval from {endpoint.MoonlightTarget}");
             result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, lifetime.Token);
+            if (OperatingSystem.IsMacOS() && decision.Value.Once)
+                await LocalLog.WriteAsync($"One-time owner approval result for {endpoint.MoonlightTarget}: {result.Status}");
         }
         if (result.Status != "Authorized" || result.LaunchPermit == null)
             throw new IOException(result.Status == "Declined" ? "主机没有允许本次连接。" : "主机未授权此设备。");

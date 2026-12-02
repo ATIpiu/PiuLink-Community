@@ -20,10 +20,16 @@ public sealed partial class MainWindow
             ? await PairedFileSender.GetInviteRouteAsync(endpoint, host.InviteLink, lifetime.Token)
             : null;
         string target = route == null ? endpoint.MoonlightTarget : $"{host.Name}（P2P）";
+        status.Text = "请选择要发送的文件。";
         var selectedFiles = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions {
             Title = "选择要发送的文件", AllowMultiple = true
         });
-        if (selectedFiles.Count == 0) return;
+        if (selectedFiles.Count == 0)
+        {
+            status.Text = "已取消选择文件。";
+            await LocalLog.WriteAsync("Client file picker cancelled.");
+            return;
+        }
         string[] paths;
         try
         {
@@ -37,7 +43,7 @@ public sealed partial class MainWindow
 
         var detail = new TextBlock {
             Classes = { "hint" }, TextWrapping = TextWrapping.Wrap,
-            Text = $"将 {paths.Length} 个文件发送到 {target}。待对方保存后，这里会显示回执。"
+            Text = $"已选择 {paths.Length} 个文件。确认后将使用已有配对发送到 {target}，并等待对方的保存回执。"
         };
         var progress = new ProgressBar { Minimum = 0, Maximum = 1, IsVisible = false };
         var start = new Button { Content = "确认发送", Classes = { "connect" } };
@@ -53,6 +59,8 @@ public sealed partial class MainWindow
         };
         CancellationTokenSource? operation = null;
         int confirmed = 0;
+        bool attempted = false;
+        void SetTransferStatus(string message) => status.Text = detail.Text = message;
         void StopOrClose()
         {
             if (operation == null) window.Close();
@@ -71,48 +79,72 @@ public sealed partial class MainWindow
             if (operation != null || confirmed == paths.Length) return;
             using var current = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             operation = current;
+            attempted = true;
             start.IsEnabled = false;
             localNetworkSettings.IsVisible = false;
             cancel.Content = "停止发送";
-            detail.Text = "正在连接并验证主机授权…";
-            string phase = "authorization";
+            SetTransferStatus("已确认发送，正在验证已有配对…");
+            string phase = "pairing";
+            bool reportProgress = true;
             try
             {
+                await LocalLog.WriteAsync($"Client file transfer confirmed; {paths.Length - confirmed} pending.");
                 using var sender = route == null
                     ? await PairedFileSender.ConnectAsync(endpoint, Environment.MachineName, current.Token)
                     : await route.ConnectAsync(Environment.MachineName, current.Token);
-                phase = "send/save";
                 for (; confirmed < paths.Length; confirmed++)
                 {
                     string filename = Path.GetFileName(paths[confirmed]);
                     int number = confirmed + 1;
-                    detail.Text = $"正在发送 {number}/{paths.Length} · {filename}";
+                    phase = "transfer";
+                    detail.Text = $"正在打开文件并建立传输 {number}/{paths.Length} · {filename}";
                     progress.Value = 0;
                     progress.IsVisible = true;
                     await sender.SendAsync(paths[confirmed], new Progress<(long Sent, long Total)>(bytes =>
                     {
-                        if (operation != current || confirmed + 1 != number) return;
+                        if (!reportProgress || operation != current || confirmed + 1 != number) return;
                         progress.Value = bytes.Total == 0 ? 1 : (double)bytes.Sent / bytes.Total;
+                        if (bytes.Sent == bytes.Total)
+                        {
+                            phase = "receipt";
+                            detail.Text = $"等待对方确认保存 {number}/{paths.Length} · {filename}";
+                        }
+                        else detail.Text = $"正在发送文件 {number}/{paths.Length} · {filename}";
                     }), current.Token);
                 }
-                detail.Text = $"对方已确认保存全部 {paths.Length} 个文件。";
-                status.Text = detail.Text;
+                SetTransferStatus($"对方已确认保存全部 {paths.Length} 个文件。");
+                await LocalLog.WriteAsync($"Client file transfer completed; {confirmed}/{paths.Length} saved.");
             }
             catch (OperationCanceledException)
             {
-                string reason = current.IsCancellationRequested ? "已停止发送。" : "连接或发送超时。";
-                detail.Text = $"{reason} 已确认保存 {confirmed}/{paths.Length} 个文件。";
+                reportProgress = false;
+                string reason = current.IsCancellationRequested ? "已停止发送。" : phase switch
+                {
+                    "pairing" => "验证配对超时。",
+                    "receipt" => "等待保存回执超时。",
+                    _ => "文件传输超时。"
+                };
+                SetTransferStatus($"{reason} 已确认保存 {confirmed}/{paths.Length} 个文件。");
                 if (!current.IsCancellationRequested)
                     await LocalLog.WriteAsync($"Client file transfer timed out ({phase}); {confirmed}/{paths.Length} saved.");
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or HttpRequestException or
                 System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or TimeoutException)
             {
+                reportProgress = false;
                 bool routeError = route == null && OperatingSystem.IsMacOS() && IsNetworkRouteError(error);
                 localNetworkSettings.IsVisible = routeError;
-                string reason = routeError ? LocalNetworkGuidance : error.Message;
-                string stage = phase == "authorization" ? "主机授权未完成。" : "未收到保存回执。";
-                detail.Text = $"{stage} 已确认保存 {confirmed}/{paths.Length} 个文件。\n{reason}";
+                bool localReadError = phase == "transfer" &&
+                    error is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException or EndOfStreamException;
+                string reason = routeError ? LocalNetworkGuidance : localReadError
+                    ? "请检查文件是否已下载、仍在原位置且可读取。" : error.Message;
+                string stage = localReadError ? "无法读取本机文件。" : phase switch
+                {
+                    "pairing" => "主机配对验证未完成。",
+                    "receipt" => "未收到保存回执。",
+                    _ => "文件传输未完成。"
+                };
+                SetTransferStatus($"{stage} 已确认保存 {confirmed}/{paths.Length} 个文件。\n{reason}");
                 var failure = error.GetBaseException();
                 string category = failure is System.Net.Sockets.SocketException socket
                     ? socket.SocketErrorCode.ToString()
@@ -129,5 +161,10 @@ public sealed partial class MainWindow
             }
         };
         await window.ShowDialog(this);
+        if (!attempted)
+        {
+            status.Text = "已取消文件发送。";
+            await LocalLog.WriteAsync("Client file transfer confirmation cancelled.");
+        }
     }
 }
