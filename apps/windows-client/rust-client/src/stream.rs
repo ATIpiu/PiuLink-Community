@@ -27,6 +27,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub(crate) use access::remember_paired_host;
+pub(crate) use player::edit_key_mappings;
 use display::{Inventory, Lease, Mode, COMPANION_PORT};
 use pipe::{EnginePipe, ReadStatus};
 use player::Player;

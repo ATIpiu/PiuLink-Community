@@ -139,6 +139,25 @@ try {
     $report.LocalHostLanguageChoices = $count
     [void][NativeSuiteCheck]::PostMessage($settings, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 250
+    Click-NativeButton $controller 116
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        $mapping = [NativeSuiteCheck]::FindWindow('#32770', 'PiuLink keyboard mappings')
+        if ($mapping -eq [IntPtr]::Zero) {
+            $mapping = [NativeSuiteCheck]::FindWindow('#32770', 'PiuLink 键盘按键映射')
+        }
+        if ($mapping -ne [IntPtr]::Zero -and [NativeSuiteCheck]::IsWindowVisible($mapping)) { break }
+        Start-Sleep -Milliseconds 150
+    } until ((Get-Date) -ge $deadline)
+    if ($mapping -eq [IntPtr]::Zero -or ![NativeSuiteCheck]::IsWindowVisible($mapping)) {
+        throw 'The native controller did not open keyboard mappings.'
+    }
+    [uint32]$mappingPid = 0
+    [void][NativeSuiteCheck]::GetWindowThreadProcessId($mapping, [ref]$mappingPid)
+    $player = Join-Path $root 'PiuLink Client/PiuLink-Stream-Rust.exe'
+    if ((Get-Process -Id $mappingPid).Path -ine $player) { throw 'Keyboard mappings did not open in the installed Rust player.' }
+    $report.NativeKeyboardMappings = $true
+    [void][NativeSuiteCheck]::PostMessage($mapping, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     [void][NativeSuiteCheck]::PostMessage($controller, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     $report.Status = 'Passed'
 } catch {

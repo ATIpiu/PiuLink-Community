@@ -753,22 +753,9 @@ impl Window {
                 }
             }
             (KEY_MAPPINGS, BN_CLICKED) => {
-                let engine = self.executable.with_file_name("PiuLink-Stream-Rust.exe");
-                let player = ["PiuLink-Stream.exe", "PiuLink-Moonlight.exe"]
-                    .into_iter()
-                    .map(|name| engine.join(name))
-                    .find(|path| path.is_file());
-                let Some(player) = player else {
-                    self.status("找不到包内串流引擎。");
-                    return;
-                };
-                match std::process::Command::new(player)
-                    .current_dir(engine)
-                    .arg("--piulink-key-mappings")
-                    .spawn()
-                {
+                match crate::stream::edit_key_mappings() {
                     Ok(_) => self.status("已打开按键映射。"),
-                    Err(error) => self.status(&format!("无法打开按键映射（{error}）。")),
+                    Err(error) => self.status(&error),
                 }
             }
             (COMPATIBILITY, BN_CLICKED) => {

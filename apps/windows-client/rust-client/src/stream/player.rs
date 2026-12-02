@@ -20,6 +20,15 @@ use super::{cancelled, launch::NegotiatedLaunch, pipe::EnginePipe, wait, CANCELL
 
 pub(super) struct Player(PathBuf);
 
+pub(crate) fn edit_key_mappings() -> Result<(), String> {
+    Player::find()?
+        .command()
+        .arg("--piulink-key-mappings")
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开按键映射（{error}）。"))
+}
+
 impl Player {
     pub fn find() -> Result<Self, String> {
         let executable = env::current_exe().map_err(|_| "无法定位当前客户端。")?;
@@ -29,6 +38,14 @@ impl Player {
         } else {
             Err("找不到整合端播放器。请修复 PiuLink 安装。".into())
         }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.0);
+        if let Some(parent) = self.0.parent() {
+            command.current_dir(parent);
+        }
+        command
     }
 
     pub fn launch(
@@ -41,10 +58,7 @@ impl Player {
         let payload = Zeroizing::new(
             serde_json::to_vec(parameters).map_err(|_| "无法编码串流会话画面参数。")?,
         );
-        let mut command = Command::new(&self.0);
-        if let Some(parent) = self.0.parent() {
-            command.current_dir(parent);
-        }
+        let mut command = self.command();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
