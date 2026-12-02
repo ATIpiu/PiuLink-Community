@@ -7,14 +7,14 @@ display selection, codec/bitrate controls, clean disconnect, and abnormal-sessio
 The MSI and portable distributions include `piulink.exe` for discovery, pairing, streaming,
 and automation. See the [Windows CLI guide](../../docs/CLI.md) for usage and examples.
 
-Open `PiuLink.Client.Rust.exe` to use the Rust control window. It uses the same saved device list
-and paired identity as the regular client. You can discover, save, pair and wake devices, read
-remote apps and displays, save per-device stream settings, start a private or normal stream,
-and open file transfer and keyboard mappings. The window prompts for the Host fingerprint and
-supports both a password and one-time approval where required. **完整设置** opens the existing desktop shell for advanced
-features such as diagnostics and update management.
+Install through the [Windows suite](../windows-suite/README.md) and open **PiuLink** from Start
+or the desktop. The Rust control window shares the saved device list and paired identity with
+existing installations. Choose a device to enter its desktop, connect to a published application,
+or transfer files. Use **连接设置** for per-device video, audio, and input settings. **允许连接本机**
+opens the Host access and invitation panel. **连接设置 → 整合端设置** opens the suite settings for
+the local service, diagnostics, and updates.
 
-Open **设置 → 窗口模式** to start streaming in a movable window, full screen, or borderless full
+Choose **连接设置 → 窗口模式** to start streaming in a movable window, full screen, or borderless full
 screen. During playback, open **串流控制** at the top of the video or press `Ctrl+Alt+Shift+O`.
 The menu controls full screen, minimize, stream audio mute, performance statistics, and the local
 cursor in desktop mouse mode. **断开串流** is available in the menu and on the bar. In relative mouse
@@ -31,9 +31,10 @@ and **桌面分辨率** changes the captured screen and encoded video together. 
 the Host's confirmed state. On Hosts that expose stable output IDs, identical monitor names can
 still be selected individually. The session needs the usual paired access and an active capture.
 
-Open **文件传输** on a saved, paired device to send files and receive files from the Host. Transfers
-use mutual TLS with the existing Host pin and a separate receiver port when the new endpoint
-negotiates one. A received file is acknowledged after it is saved.
+Open **文件传输** on a paired device to send files or receive files from the Host. Direct transfers
+use mutual TLS with the existing Host pin. A received file is acknowledged after it is saved
+under the Windows Downloads folder in `PiuLink`. Invite routes open the suite's compatible file
+transfer window.
 
 **键盘与鼠标 → 共享文本剪贴板** enables normal copy and paste of newly copied Unicode text
 between the Windows client and an updated Windows Host. The choice is saved per Host for the next
@@ -42,12 +43,14 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
 
 ## Architecture
 
-- `PiuLink.Client.Rust.exe` owns the Win32 control window, action state and child cancellation.
-  It uses the bundled `piulink.exe` command adapter for saved profiles, discovery, authorization,
-  and launch preparation. The WPF desktop shell provides compatible settings and file-transfer UI.
+- `PiuLink.Client.Rust.exe` owns the native control window, profile storage, discovery, Wake-on-LAN,
+  direct app and display lists, remote app shutdown, and the direct file transfer protocol.
+  The bundled `piulink.exe` adapter still prepares streaming sessions and handles invitation
+  routes. The suite's WPF settings include local service, diagnostic, and update controls.
 - The bundled `PiuLink-Stream.exe` uses the same Rust GameStream PIN state machine as Android,
-  with Qt handling the HTTP and certificate storage adapters. The Host-side PIN confirmation
-  remains manual. Existing pairings continue to use their saved certificate pins.
+  with Qt handling the HTTP and certificate storage adapters. The direct Rust controller
+  passes each PIN on a private pipe. The Host confirms the PIN and existing pairings
+  continue to use their saved certificate pins.
 - `GameStreamHttpClient` follows the same split as the Android client: it owns the persistent client
   certificate, pins the Host certificate, executes the five-stage GameStream pairing exchange, reads
   `serverinfo`/`applist`, and performs authenticated `launch`/`resume` negotiation.

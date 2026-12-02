@@ -6,7 +6,15 @@ mod auth_dialog;
 mod clipboard;
 mod commands;
 #[cfg(windows)]
+mod devices;
+#[cfg(windows)]
+mod native_files;
+#[cfg(windows)]
+mod native_session;
+#[cfg(windows)]
 mod window;
+#[cfg(windows)]
+mod window_style;
 
 #[cfg(windows)]
 fn main() {

@@ -1,0 +1,49 @@
+diff --git a/app/cli/commandlineparser.cpp b/app/cli/commandlineparser.cpp
+--- a/app/cli/commandlineparser.cpp
++++ b/app/cli/commandlineparser.cpp
+@@ -270,6 +270,9 @@ void PairCommandLineParser::parse(const QStringList &args)
+     parser.addPositionalArgument("pair", "pair host");
+     parser.addPositionalArgument("host", "Host computer name, UUID, or IP address", "<host>");
+     parser.addValueOption("pin", "4 digit pairing PIN");
++#if defined(Q_OS_WIN)
++    parser.addOption(QCommandLineOption("pin-stdin", "Read four PIN digits from the inherited standard input pipe"));
++#endif
+ 
+     if (!parser.parse(args)) {
+         parser.showError(parser.errorText());
+@@ -289,6 +292,35 @@ void PairCommandLineParser::parse(const QStringList &args)
+     }
+     m_Host = parser.positionalArguments().at(1);
+     m_PredefinedPin = parser.value("pin");
++#if defined(Q_OS_WIN)
++    if (parser.isSet("pin-stdin")) {
++        if (parser.isSet("pin") || !qEnvironmentVariableIsSet("PIULINK_QT_HEADLESS")) {
++            parser.showError("Private PIN input requires headless pairing without --pin");
++        }
++        HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
++        if (input == nullptr || input == INVALID_HANDLE_VALUE || GetFileType(input) != FILE_TYPE_PIPE) {
++            parser.showError("Private PIN input requires an inherited input pipe");
++        }
++        char digits[4] = {};
++        DWORD position = 0;
++        while (position < sizeof(digits)) {
++            DWORD read = 0;
++            if (!ReadFile(input, digits + position, DWORD(sizeof(digits) - position), &read, nullptr) || read == 0) {
++                break;
++            }
++            position += read;
++        }
++        if (position == sizeof(digits) && digits[0] >= '0' && digits[0] <= '9' &&
++            digits[1] >= '0' && digits[1] <= '9' && digits[2] >= '0' && digits[2] <= '9' &&
++            digits[3] >= '0' && digits[3] <= '9') {
++            m_PredefinedPin = QString::fromLatin1(digits, sizeof(digits));
++        }
++        SecureZeroMemory(digits, sizeof(digits));
++        if (m_PredefinedPin.isEmpty()) {
++            parser.showError("Private PIN input must contain four digits");
++        }
++    }
++#endif
+     if (!m_PredefinedPin.isEmpty() && m_PredefinedPin.length() != 4) {
+         parser.showError("PIN must be 4 digits");
+     }

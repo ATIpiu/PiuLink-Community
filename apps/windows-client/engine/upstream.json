@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 63,
+  "piulinkRevision": 64,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [
@@ -41,7 +41,8 @@
     "patches/0031-rust-stream-controls.patch",
     "patches/0032-rust-headless-player.patch",
     "patches/0033-rust-windows-pairing.patch",
-    "patches/0034-headless-windows-engine-build.patch"
+    "patches/0034-headless-windows-engine-build.patch",
+    "patches/0035-windows-pair-pin-stdin.patch"
   ],
   "dependencyPatches": [
     {

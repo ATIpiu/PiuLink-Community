@@ -82,6 +82,8 @@ pub enum Action {
     LoadDevices,
     Discover,
     Save(String, String),
+    #[cfg(windows)]
+    Edit(String, String, String),
     Configure(String, StreamSettings, Option<String>),
     Remove(String),
     Pair(String, String),
@@ -161,6 +163,67 @@ impl Backend {
         cancelled: &AtomicBool,
         prompt: impl Fn(Prompt, mpsc::Sender<Answer>) + Send,
     ) -> Result<Reply, String> {
+        #[cfg(windows)]
+        {
+            use crate::{devices, native_session};
+            match &action {
+                Action::LoadDevices
+                | Action::Discover
+                | Action::Configure(..)
+                | Action::Remove(..)
+                | Action::Wake(..) => return devices::handle(action, cancelled),
+                Action::Edit(id, name, address) => {
+                    return devices::edit(id, name, address, cancelled)
+                }
+                Action::Save(name, address) => match devices::save(name, address, cancelled) {
+                    Ok(result) => return Ok(result),
+                    Err(devices::SaveError::InviteRouteUnavailable) => {}
+                    Err(error) => return Err(error.message()),
+                },
+                Action::Pair(target, pin) => {
+                    let metadata = devices::target_metadata(target)?;
+                    if metadata.invite_link.is_none() {
+                        let target =
+                            devices::Endpoint::parse(&metadata.raw_address)?.moonlight_target();
+                        match native_session::pair(&target, pin, cancelled)? {
+                            native_session::NativePair::Paired => return Ok(Reply::Paired),
+                            native_session::NativePair::Cancelled => return Ok(Reply::Cancelled),
+                            native_session::NativePair::Unsupported => {}
+                        }
+                    }
+                }
+                Action::Apps(target) | Action::Displays(target) | Action::Quit(target) => {
+                    let metadata = devices::target_metadata(target)?;
+                    if metadata.invite_link.is_none() {
+                        let address =
+                            devices::Endpoint::parse(&metadata.raw_address)?.moonlight_target();
+                        let result = match &action {
+                            Action::Apps(_) => native_session::apps(&address).map(Reply::Apps),
+                            Action::Displays(_) => {
+                                native_session::displays(&address).map(|displays| {
+                                    Reply::Displays(
+                                        displays
+                                            .into_iter()
+                                            .map(|display| Display {
+                                                device_id: display.id,
+                                                name: display.name,
+                                            })
+                                            .collect(),
+                                    )
+                                })
+                            }
+                            _ => native_session::quit(&address).map(|()| Reply::ClosedRemoteApp),
+                        };
+                        return if cancelled.load(Ordering::Relaxed) {
+                            Ok(Reply::Cancelled)
+                        } else {
+                            result
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
         let (args, input) = action.arguments()?;
         let native_stream = matches!(&action, Action::Stream { .. });
         let raw = run(
@@ -184,6 +247,8 @@ impl Backend {
             Action::Save(..) => serde_json::from_slice(&raw.stdout)
                 .map(Reply::Saved)
                 .map_err(parse_error),
+            #[cfg(windows)]
+            Action::Edit(..) => unreachable!("native profile editing is handled by Rust"),
             Action::Configure(..) => serde_json::from_slice(&raw.stdout)
                 .map(Reply::Configured)
                 .map_err(parse_error),
@@ -211,6 +276,8 @@ impl Action {
                 vec!["save-host", label, "--target-stdin", "--json"],
                 Some(target.as_str()),
             ),
+            #[cfg(windows)]
+            Self::Edit(..) => return Err("设备编辑由本机控制端处理。".into()),
             Self::Remove(id) => (vec!["remove-host", id, "--json"], None),
             Self::Configure(id, settings, display) => {
                 let mut arguments = vec!["configure-host".into(), id.clone()];

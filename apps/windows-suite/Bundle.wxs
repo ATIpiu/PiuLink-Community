@@ -7,7 +7,7 @@
       <Payload SourceFile="$(var.ResumeDll)" bal:BAFunctions="yes" />
       <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
           LicenseUrl="https://github.com/ATIpiu/PiuLink-Community/blob/main/LICENSE.md"
-          LaunchTarget="[InstallFolder]\PiuLink Client\PiuLink.Client.exe" />
+          LaunchTarget="[InstallFolder]\PiuLink Client\PiuLink.Client.Rust.exe" />
     </BootstrapperApplication>
     <bal:Condition Condition="WixBundleInstalled OR (VersionNT64 AND WindowsBuildNumber &gt;= 17763)"
                    Message="PiuLink requires 64-bit Windows 10 version 1809 (build 17763) or later." />

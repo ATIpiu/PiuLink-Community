@@ -34,9 +34,31 @@ try {
     if ($suite.Count -ne 1 -or $suite[0].DisplayVersion -ne $expected) { throw "Expected suite $expected." }
     $report.SuiteVersion = $suite[0].DisplayVersion
     $root = Join-Path $env:ProgramFiles 'ATIPiu Labs'
-    foreach ($path in 'PiuLink Host/engine/piulink-stream-host.exe', 'PiuLink Client/moonlight-qt/PiuLink-Stream.exe') {
+    foreach ($path in 'PiuLink Host/engine/piulink-stream-host.exe', 'PiuLink Client/PiuLink.Client.Rust.exe', 'PiuLink Client/moonlight-qt/PiuLink-Stream.exe') {
         if (!(Test-Path -LiteralPath (Join-Path $root $path) -PathType Leaf)) { throw "Missing installed component $path." }
     }
+    $client = Join-Path $root 'PiuLink Client/PiuLink.Client.Rust.exe'
+    $shell = New-Object -ComObject WScript.Shell
+    $desktop = $shell.SpecialFolders.Item('AllUsersDesktop')
+    $menu = $shell.SpecialFolders.Item('AllUsersPrograms')
+    foreach ($path in (Join-Path $desktop 'PiuLink.lnk'), (Join-Path $menu 'PiuLink/PiuLink.lnk')) {
+        if (!(Test-Path -LiteralPath $path) -or $shell.CreateShortcut($path).TargetPath -ine $client) {
+            throw "The integrated shortcut does not launch the Rust client: $path."
+        }
+    }
+    $process = Start-Process -FilePath (Join-Path $desktop 'PiuLink.lnk') -PassThru
+    if (!$process.WaitForInputIdle(10000)) { throw 'The native controller did not enter its event loop.' }
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        $process.Refresh()
+        if (!$process.HasExited -and $process.MainWindowHandle.ToInt64() -ne 0) { break }
+        Start-Sleep -Milliseconds 200
+    } until ($process.HasExited -or (Get-Date) -ge $deadline)
+    if ($process.HasExited -or $process.MainWindowHandle.ToInt64() -eq 0) {
+        throw 'The native controller did not open a window.'
+    }
+    $report.NativeClient = $process.Path
+    $null = $process.CloseMainWindow()
     if ((Get-Service -Name SunshineService -ErrorAction SilentlyContinue) -or
         (Test-Path -LiteralPath (Join-Path $root 'PiuLink Host/engine/sunshine.exe'))) {
         throw 'The clean installation deployed a legacy Sunshine executable or service.'

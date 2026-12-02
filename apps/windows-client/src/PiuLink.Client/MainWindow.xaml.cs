@@ -1423,6 +1423,12 @@ public partial class MainWindow : Window, PiuLink.Desktop.ISuiteNavigation
         else SelectSettingsTab(section);
     }
     private void OpenDevices_Click(object sender, RoutedEventArgs e) => OpenSection("Devices");
+    private void OpenNativeController_Click(object sender, RoutedEventArgs e)
+    {
+        var client = Path.Combine(Path.GetDirectoryName(GetType().Assembly.Location)!, "PiuLink.Client.Rust.exe");
+        if (File.Exists(client))
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(client) { UseShellExecute = false });
+    }
     private void OpenLocalAccess_Click(object sender, RoutedEventArgs e) => OpenSection("Access");
 
     private async void Address_KeyDown(object sender, KeyEventArgs e)

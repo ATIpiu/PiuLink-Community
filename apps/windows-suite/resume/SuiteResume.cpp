@@ -24,7 +24,7 @@ struct Role {
     bool resume = false;
 };
 
-Role roles[] = {{L"Host", L"PiuLink.Host.exe", L"--silent"}, {L"Client", L"PiuLink.Client.exe", L""}};
+Role roles[] = {{L"Host", L"PiuLink.Host.exe", L"--silent"}, {L"Client", L"PiuLink.Client.Rust.exe", L""}};
 ComPtr<IBootstrapperEngine> engine;
 bool removingHost = false;
 bool interactive = false;
@@ -172,13 +172,15 @@ DWORD RunningInThisSession(const Role& role) {
     DWORD found = 0;
     for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
         DWORD otherSession = 0;
-        if (_wcsicmp(entry.szExeFile, role.executable) != 0 ||
+        const bool legacyClient = &role == &roles[1] && _wcsicmp(entry.szExeFile, L"PiuLink.Client.exe") == 0;
+        if ((!legacyClient && _wcsicmp(entry.szExeFile, role.executable) != 0) ||
             !ProcessIdToSessionId(entry.th32ProcessID, &otherSession) || otherSession != session) continue;
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
         if (!process) continue;
         wchar_t path[32768];
         DWORD length = ARRAYSIZE(path);
-        if (QueryFullProcessImageNameW(process, 0, path, &length) && !_wcsicmp(role.path.c_str(), path))
+        const auto installedPath = legacyClient ? InstalledRoleFolder(role) + L"\\PiuLink.Client.exe" : role.path;
+        if (QueryFullProcessImageNameW(process, 0, path, &length) && !_wcsicmp(installedPath.c_str(), path))
             found = entry.th32ProcessID;
         CloseHandle(process);
         if (found) break;

@@ -26,6 +26,13 @@ public partial class App : System.Windows.Application
             }
             return;
         }
+        var nativeClient = System.IO.Path.Combine(AppContext.BaseDirectory, "PiuLink.Client.Rust.exe");
+        if (System.IO.File.Exists(nativeClient))
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(nativeClient) { UseShellExecute = false });
+            Shutdown();
+            return;
+        }
         var host = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "PiuLink Host", "PiuLink.Host.exe"));
         if (System.IO.File.Exists(host) &&
             Version.TryParse(System.Diagnostics.FileVersionInfo.GetVersionInfo(host).FileVersion, out var version) &&

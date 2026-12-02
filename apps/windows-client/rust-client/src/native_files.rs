@@ -1,0 +1,853 @@
+use crate::native_session::PairedHost;
+use piulink_file_transfer::{Header, Inbox, HEADER_BYTES, MAXIMUM_BYTES, MAXIMUM_CHUNK};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::{
+    cell::Cell,
+    env,
+    fmt::Write as _,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+const COMPANION_PORT: u16 = 48011;
+const STANDARD_PORT: u16 = 48012;
+const DESKTOP_PORT: u16 = 48013;
+const GAMESTREAM_PORT: u16 = 47989;
+const TRANSFER_MODE: &str = "tls-v2";
+const MAX_RECEIVERS: usize = 4;
+const POLL_INTERVAL: Duration = Duration::from_millis(400);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const TRANSFER_IDLE: Duration = Duration::from_secs(120);
+const TRANSFER_LIMIT: Duration = Duration::from_secs(3600);
+
+#[derive(Clone, Copy)]
+pub(crate) struct FileRoute {
+    pub port: u16,
+    pub can_receive: bool,
+}
+
+pub(crate) struct FileSession {
+    host: PairedHost,
+    device_id: Arc<str>,
+    tunnel: Option<FileRoute>,
+    prepare: Mutex<()>,
+}
+
+pub(crate) struct FileSendProgress {
+    pub number: usize,
+    pub total_files: usize,
+    pub name: String,
+    pub bytes_sent: u64,
+    pub size: u64,
+    pub saved: bool,
+}
+
+pub(crate) struct FileReceiver {
+    port: u16,
+    stopping: Arc<AtomicBool>,
+    listener: Option<JoinHandle<()>>,
+}
+
+impl FileReceiver {
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for FileReceiver {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BindRequest<'a> {
+    device_id: &'a str,
+    device_name: &'a str,
+    refresh_only: bool,
+    transport: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receiver_port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BindReply {
+    token: String,
+    port: u16,
+    transport: String,
+    receiver_port: Option<u16>,
+}
+
+struct Authorization {
+    token: Zeroizing<String>,
+    port: u16,
+    receiver_port: Option<u16>,
+}
+
+impl Authorization {
+    fn from_reply(bytes: &[u8]) -> Result<Self, String> {
+        let invalid = || "主机未返回有效的加密文件传输授权。".to_owned();
+        let reply: BindReply = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let token = Zeroizing::new(reply.token);
+        if reply.transport != TRANSFER_MODE
+            || reply.port == 0
+            || !(32..=128).contains(&token.len())
+            || !matches!(
+                reply.receiver_port,
+                None | Some(STANDARD_PORT | DESKTOP_PORT)
+            )
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            token,
+            port: reply.port,
+            receiver_port: reply.receiver_port,
+        })
+    }
+}
+
+impl FileSession {
+    pub(crate) fn open(endpoint: &str, tunnel: Option<FileRoute>) -> Result<Self, String> {
+        let host = PairedHost::discover(endpoint)?;
+        let loopback = host
+            .host()
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+        match (loopback, tunnel) {
+            (true, Some(route))
+                if host.endpoint_port() == GAMESTREAM_PORT
+                    && route.port >= 1024
+                    && !matches!(route.port, STANDARD_PORT | DESKTOP_PORT) => {}
+            (false, None) => {}
+            _ => {
+                return Err(
+                    "当前 P2P 通道未提供文件接口，请重新打开邀请或使用主机的局域网地址。".into(),
+                )
+            }
+        }
+        let fingerprint = Sha256::digest(host.client_cert());
+        let mut device_id = String::with_capacity(72);
+        device_id.push_str("windows-");
+        for byte in fingerprint {
+            write!(device_id, "{byte:02X}").expect("writing to String cannot fail");
+        }
+        Ok(Self {
+            host,
+            device_id: device_id.into(),
+            tunnel,
+            prepare: Mutex::new(()),
+        })
+    }
+
+    fn bind(&self, receiver_port: Option<u16>) -> Result<Authorization, String> {
+        let machine_name = env::var("COMPUTERNAME").unwrap_or_else(|_| "PiuLink Windows".into());
+        let payload = serde_json::to_vec(&BindRequest {
+            device_id: &self.device_id,
+            device_name: &machine_name,
+            refresh_only: true,
+            transport: TRANSFER_MODE,
+            receiver_port,
+        })
+        .map_err(|error| error.to_string())?;
+        let response = self.host.request(
+            COMPANION_PORT,
+            "POST",
+            "/v1/transfer/pair",
+            &[("Content-Type", "application/json")],
+            &payload,
+            8192,
+        )?;
+        let body = Zeroizing::new(response.body);
+        match response.status {
+            200..=299 => Authorization::from_reply(&body),
+            403 => Err("主机拒绝文件传输，请确认此电脑的串流配对仍有效。".into()),
+            status => Err(format!("主机文件传输服务不可用（HTTP {status}）。")),
+        }
+    }
+
+    pub(crate) fn send(
+        &self,
+        paths: &[PathBuf],
+        cancelled: &AtomicBool,
+        mut progress: impl FnMut(FileSendProgress),
+    ) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let _preparing = self.prepare.lock().map_err(|_| "文件传输会话已关闭。")?;
+        check_cancelled(cancelled)?;
+        let peer = self.bind(None)?;
+        let port = match self.tunnel {
+            Some(route) if peer.port == STANDARD_PORT => route.port,
+            Some(_) => return Err("主机的文件传输端口与当前邀请通道不兼容。".into()),
+            None => peer.port,
+        };
+        for (index, path) in paths.iter().enumerate() {
+            check_cancelled(cancelled)?;
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("文件名无效。")?;
+            let (mut input, size) = open_selected_file(path)
+                .map_err(|error| format!("无法读取 {name}（{error}）。"))?;
+            let header = encode_header(&self.device_id, &peer.token, name, size)?;
+            let tls = self.host.open_tls(port)?;
+            configure_socket(&tls.sock).map_err(|error| error.to_string())?;
+            let timing = TransferTiming::new(cancelled, TRANSFER_IDLE, None);
+            let tls = StreamOwned::new(tls.conn, timing.wrap(tls.sock));
+            send_file(
+                tls,
+                &mut input,
+                &header,
+                size,
+                &timing,
+                |bytes_sent, saved| {
+                    progress(FileSendProgress {
+                        number: index + 1,
+                        total_files: paths.len(),
+                        name: name.to_owned(),
+                        bytes_sent,
+                        size,
+                        saved,
+                    });
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start_receiver(
+        &self,
+        inbox: &Path,
+        saved: impl Fn(PathBuf) + Send + Sync + 'static,
+    ) -> Result<FileReceiver, String> {
+        if self.tunnel.is_some_and(|tunnel| !tunnel.can_receive) {
+            return Err(
+                "当前 P2P 通道支持向主机发送文件。要接收文件，请更新主机或使用局域网地址。".into(),
+            );
+        }
+        let _preparing = self.prepare.lock().map_err(|_| "文件传输会话已关闭。")?;
+        fs::create_dir_all(inbox).map_err(|error| format!("无法创建接收文件夹（{error}）。"))?;
+        let inbox =
+            fs::canonicalize(inbox).map_err(|error| format!("无法打开接收文件夹（{error}）。"))?;
+        let tls = self.host.server_config()?;
+        let listener = listen_receiver(self.tunnel.is_some())
+            .map_err(|error| format!("无法开启文件接收（{error}）。"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let peer = self.bind(Some(port))?;
+        if self.tunnel.is_none() && peer.receiver_port.unwrap_or(STANDARD_PORT) != port {
+            return Err(
+                "标准接收端口正在使用，请更新对方的 PiuLink Host 以启用 Windows 文件接收。".into(),
+            );
+        }
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker = ReceiverWorker {
+            tls,
+            stopping: Arc::clone(&stopping),
+            inbox,
+            device_id: Arc::clone(&self.device_id),
+            token: peer.token,
+            saved,
+        };
+        let listener = thread::Builder::new()
+            .name("piulink-file-listener".into())
+            .spawn(move || worker.listen(listener))
+            .map_err(|error| format!("无法开启文件接收（{error}）。"))?;
+        Ok(FileReceiver {
+            port,
+            stopping,
+            listener: Some(listener),
+        })
+    }
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        Err("文件传输已取消。".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn open_selected_file(path: &Path) -> io::Result<(File, u64)> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    let input = options.open(path)?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok((input, metadata.len()))
+}
+
+fn encode_header(
+    device: &str,
+    token: &str,
+    name: &str,
+    size: u64,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if size > MAXIMUM_BYTES {
+        return Err("每个文件最大为 2 GiB。".into());
+    }
+    let invalid = || "文件名或传输授权无效。".to_owned();
+    let mut fixed = [0; HEADER_BYTES];
+    let header = Header {
+        device: device.len().try_into().map_err(|_| invalid())?,
+        token: token.len().try_into().map_err(|_| invalid())?,
+        name: name.len().try_into().map_err(|_| invalid())?,
+        size,
+    };
+    if !header.encode(&mut fixed) {
+        return Err(invalid());
+    }
+    let mut encoded = Zeroizing::new(Vec::with_capacity(
+        fixed.len() + device.len() + token.len() + name.len(),
+    ));
+    encoded.extend_from_slice(&fixed);
+    encoded.extend_from_slice(device.as_bytes());
+    encoded.extend_from_slice(token.as_bytes());
+    encoded.extend_from_slice(name.as_bytes());
+    Ok(encoded)
+}
+
+fn read_header(input: &mut impl Read, device: &str, token: &str) -> io::Result<(String, u64)> {
+    let mut fixed = [0; HEADER_BYTES];
+    input.read_exact(&mut fixed)?;
+    let header = Header::decode(&fixed).ok_or(io::ErrorKind::InvalidData)?;
+    let device_end = usize::from(header.device);
+    let token_end = device_end + usize::from(header.token);
+    let mut fields = Zeroizing::new(vec![0; token_end + usize::from(header.name)]);
+    input.read_exact(&mut fields)?;
+    if &fields[..device_end] != device.as_bytes()
+        || !bool::from(fields[device_end..token_end].ct_eq(token.as_bytes()))
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let name = std::str::from_utf8(&fields[token_end..]).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok((name.to_owned(), header.size))
+}
+
+fn send_file(
+    mut output: impl Read + Write,
+    input: &mut impl Read,
+    header: &[u8],
+    size: u64,
+    timing: &TransferTiming<'_>,
+    mut progress: impl FnMut(u64, bool),
+) -> Result<(), String> {
+    let transfer = (|| -> io::Result<()> {
+        timing.check_alive()?;
+        output.write_all(header)?;
+        progress(0, false);
+        let mut block = [0; MAXIMUM_CHUNK];
+        let mut sent = 0;
+        let mut last_report = Instant::now();
+        while sent < size {
+            timing.set_idle(TRANSFER_IDLE);
+            timing.check_alive()?;
+            let length = (size - sent).min(block.len() as u64) as usize;
+            let received = input.read(&mut block[..length])?;
+            if received == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            output.write_all(&block[..received])?;
+            sent += received as u64;
+            if sent == size || last_report.elapsed() >= Duration::from_millis(200) {
+                progress(sent, false);
+                last_report = Instant::now();
+            }
+        }
+        timing.set_idle(TRANSFER_IDLE);
+        output.flush()
+    })();
+    transfer.map_err(|error| match error.kind() {
+        _ if timing.stopped.load(Ordering::Acquire) => "文件传输已取消。".into(),
+        io::ErrorKind::TimedOut => "传输连续两分钟没有进展，连接已中止。".into(),
+        _ => format!("文件传输中断（{error}）。"),
+    })?;
+
+    let mut ack = [0];
+    timing.set_idle(Duration::from_secs(180));
+    if output.read_exact(&mut ack).is_err() {
+        if timing.stopped.load(Ordering::Acquire) {
+            return Err("文件传输已取消。".into());
+        }
+        return Err("主机未确认保存，请检查主机的下载文件夹后再决定是否重试。".into());
+    }
+    if ack[0] != 1 {
+        return Err("主机拒绝或未能保存该文件。".into());
+    }
+    progress(size, true);
+    Ok(())
+}
+
+fn receive_file(
+    mut input: impl Read + Write,
+    inbox: &Path,
+    device: &str,
+    token: &str,
+    timing: &TransferTiming<'_>,
+    saved: impl FnOnce(PathBuf),
+) -> io::Result<()> {
+    let received = (|| {
+        timing.check_alive()?;
+        let (name, mut remaining) = read_header(&mut input, device, token)?;
+        let mut file = Inbox::new(inbox.to_path_buf(), &name, remaining)?;
+        let mut block = [0; MAXIMUM_CHUNK];
+        while remaining > 0 {
+            timing.set_idle(TRANSFER_IDLE);
+            let length = remaining.min(block.len() as u64) as usize;
+            let count = input.read(&mut block[..length])?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            file.write(&block[..count])?;
+            remaining -= count as u64;
+        }
+        timing.set_idle(TRANSFER_IDLE);
+        timing.check_alive()?;
+        file.commit(|| timing.check_alive().is_ok())
+    })();
+    match received {
+        Ok(name) => {
+            timing.set_idle(Duration::from_secs(5));
+            let ack = input.write_all(&[1]).and_then(|()| input.flush());
+            saved(inbox.join(name));
+            ack
+        }
+        Err(error) => {
+            if !timing.stopped.load(Ordering::Acquire) {
+                timing.set_idle(Duration::from_secs(2));
+                let _ = input.write_all(&[0]).and_then(|()| input.flush());
+            }
+            Err(error)
+        }
+    }
+}
+
+struct ReceiverWorker<F> {
+    tls: Arc<ServerConfig>,
+    stopping: Arc<AtomicBool>,
+    inbox: PathBuf,
+    device_id: Arc<str>,
+    token: Zeroizing<String>,
+    saved: F,
+}
+
+impl<F: Fn(PathBuf) + Send + Sync + 'static> ReceiverWorker<F> {
+    fn listen(self, listener: TcpListener) {
+        let worker = Arc::new(self);
+        let mut active = Vec::<JoinHandle<()>>::with_capacity(MAX_RECEIVERS);
+        while !worker.stopping.load(Ordering::Acquire) {
+            active.retain(|task| !task.is_finished());
+            if active.len() >= MAX_RECEIVERS {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    let receiver = Arc::clone(&worker);
+                    if let Ok(task) = thread::Builder::new()
+                        .name("piulink-file-receiver".into())
+                        .spawn(move || receiver.receive(socket))
+                    {
+                        active.push(task);
+                    }
+                }
+                Err(error) if is_poll_timeout(&error) => thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        worker.stopping.store(true, Ordering::Release);
+    }
+
+    fn receive(&self, socket: TcpStream) {
+        let timing = TransferTiming::new(&self.stopping, HANDSHAKE_TIMEOUT, Some(TRANSFER_LIMIT));
+        let Ok(tls) = accept_tls(socket, Arc::clone(&self.tls), &timing) else {
+            return;
+        };
+        timing.set_idle(HANDSHAKE_TIMEOUT);
+        let _ = receive_file(
+            tls,
+            &self.inbox,
+            &self.device_id,
+            &self.token,
+            &timing,
+            &self.saved,
+        );
+    }
+}
+
+fn accept_tls<'timing, 'stop>(
+    socket: TcpStream,
+    config: Arc<ServerConfig>,
+    timing: &'timing TransferTiming<'stop>,
+) -> io::Result<StreamOwned<ServerConnection, TransferIo<'timing, 'stop, TcpStream>>> {
+    configure_socket(&socket)?;
+    let mut tls = StreamOwned::new(
+        ServerConnection::new(config).map_err(io::Error::other)?,
+        timing.wrap(socket),
+    );
+    while tls.conn.is_handshaking() {
+        tls.conn.complete_io(&mut tls.sock)?;
+    }
+    Ok(tls)
+}
+
+fn configure_socket(socket: &TcpStream) -> io::Result<()> {
+    socket.set_nonblocking(false)?;
+    socket.set_nodelay(true)?;
+    socket.set_read_timeout(Some(POLL_INTERVAL))?;
+    socket.set_write_timeout(Some(POLL_INTERVAL))
+}
+
+fn listen_receiver(tunnel: bool) -> io::Result<TcpListener> {
+    if tunnel {
+        return listen(Ipv4Addr::LOCALHOST.into(), DESKTOP_PORT);
+    }
+    match listen(Ipv6Addr::UNSPECIFIED.into(), STANDARD_PORT) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            listen(Ipv6Addr::UNSPECIFIED.into(), DESKTOP_PORT)
+        }
+        result => result,
+    }
+}
+
+fn listen(address: IpAddr, port: u16) -> io::Result<TcpListener> {
+    let endpoint = SocketAddr::new(address, port);
+    let socket = Socket::new(
+        Domain::for_address(endpoint),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    if address.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            setsockopt, WSAGetLastError, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+        };
+        let exclusive = 1_i32.to_ne_bytes();
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                exclusive.as_ptr(),
+                exclusive.len() as i32,
+            )
+        };
+        if result == SOCKET_ERROR {
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+    }
+    socket.bind(&endpoint.into())?;
+    socket.listen(MAX_RECEIVERS as i32)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+fn is_poll_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+struct TransferTiming<'a> {
+    stopped: &'a AtomicBool,
+    deadline: Cell<Instant>,
+    end: Option<Instant>,
+}
+
+impl<'a> TransferTiming<'a> {
+    fn new(stopped: &'a AtomicBool, idle: Duration, limit: Option<Duration>) -> Self {
+        let now = Instant::now();
+        Self {
+            stopped,
+            deadline: Cell::new(now + idle),
+            end: limit.map(|duration| now + duration),
+        }
+    }
+
+    fn wrap<S>(&self, stream: S) -> TransferIo<'_, 'a, S> {
+        TransferIo {
+            stream,
+            timing: self,
+        }
+    }
+
+    fn set_idle(&self, idle: Duration) {
+        let deadline = Instant::now() + idle;
+        self.deadline
+            .set(deadline.min(self.end.unwrap_or(deadline)));
+    }
+
+    fn check_alive(&self) -> io::Result<()> {
+        if self.stopped.load(Ordering::Acquire) {
+            // read_exact and write_all retry Interrupted automatically.
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        if Instant::now() >= self.deadline.get() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
+
+struct TransferIo<'timing, 'stop, S> {
+    stream: S,
+    timing: &'timing TransferTiming<'stop>,
+}
+
+impl<S> TransferIo<'_, '_, S> {
+    fn poll<T>(&mut self, mut operation: impl FnMut(&mut S) -> io::Result<T>) -> io::Result<T> {
+        loop {
+            self.timing.check_alive()?;
+            match operation(&mut self.stream) {
+                Err(error) if is_poll_timeout(&error) => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
+impl<S: Read> Read for TransferIo<'_, '_, S> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.poll(|stream| stream.read(buffer))
+    }
+}
+
+impl<S: Write> Write for TransferIo<'_, '_, S> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.poll(|stream| stream.write(buffer))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.poll(Write::flush)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const DEVICE: &str = "windows-test";
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[derive(Default)]
+    struct MemoryConnection {
+        read: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl Read for MemoryConnection {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.read.read(bytes)
+        }
+    }
+
+    impl Write for MemoryConnection {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.written.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn negotiates_legacy_and_desktop_ports_and_requires_tls_v2() {
+        let reply = |receiver| {
+            serde_json::to_vec(&serde_json::json!({
+                "token": TOKEN, "port": 48012, "transport": "tls-v2", "receiverPort": receiver
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            Authorization::from_reply(&reply(None)).unwrap().port,
+            STANDARD_PORT
+        );
+        assert_eq!(
+            Authorization::from_reply(&reply(Some(DESKTOP_PORT)))
+                .unwrap()
+                .receiver_port,
+            Some(DESKTOP_PORT)
+        );
+        assert!(Authorization::from_reply(&reply(Some(22))).is_err());
+        assert!(
+            Authorization::from_reply(br#"{"token":"123","port":48012,"transport":"tcp"}"#)
+                .is_err()
+        );
+
+        let request = BindRequest {
+            device_id: DEVICE,
+            device_name: "桌面电脑",
+            refresh_only: true,
+            transport: TRANSFER_MODE,
+            receiver_port: None,
+        };
+        let json = serde_json::to_value(request).unwrap();
+        assert_eq!(json.get("deviceName").unwrap(), "桌面电脑");
+        assert_eq!(json.get("refreshOnly").unwrap(), true);
+        assert!(json.get("receiverPort").is_none());
+    }
+
+    #[test]
+    fn upload_requires_a_saved_ack_and_writes_the_android_compatible_frame() {
+        let stopped = AtomicBool::new(false);
+        let timing = TransferTiming::new(&stopped, TRANSFER_IDLE, None);
+        let body = b"payload";
+        let header = encode_header(DEVICE, TOKEN, "共享.txt", body.len() as u64).unwrap();
+        for ack in [vec![1], vec![0], vec![]] {
+            let mut connection = MemoryConnection {
+                read: Cursor::new(ack.clone()),
+                ..Default::default()
+            };
+            let mut events = Vec::new();
+            let completed = send_file(
+                &mut connection,
+                &mut body.as_slice(),
+                &header,
+                body.len() as u64,
+                &timing,
+                |sent, saved| events.push((sent, saved)),
+            )
+            .is_ok();
+            assert_eq!(completed, ack == [1]);
+            assert_eq!(events.last(), Some(&(body.len() as u64, ack == [1])));
+            let mut frame = connection.written.as_slice();
+            assert_eq!(&frame[..8], b"PIULINK1");
+            assert_eq!(
+                read_header(&mut frame, DEVICE, TOKEN).unwrap(),
+                ("共享.txt".to_owned(), 7)
+            );
+            assert_eq!(frame, body);
+        }
+        stopped.store(true, Ordering::Release);
+        let result = send_file(
+            MemoryConnection::default(),
+            &mut body.as_slice(),
+            &header,
+            body.len() as u64,
+            &timing,
+            |_, _| panic!("cancelled transfer sent progress"),
+        );
+        assert_eq!(result.unwrap_err(), "文件传输已取消。");
+    }
+
+    #[test]
+    fn receive_acks_only_complete_authorized_files_and_deduplicates() {
+        struct TempInbox(PathBuf);
+        impl Drop for TempInbox {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let inbox = TempInbox(
+            env::temp_dir().join(format!("piulink-rust-files-{:016x}", rand::random::<u64>())),
+        );
+        fs::create_dir(&inbox.0).unwrap();
+        let stopped = AtomicBool::new(false);
+        let timing = TransferTiming::new(&stopped, HANDSHAKE_TIMEOUT, Some(TRANSFER_LIMIT));
+
+        let file = "../报告.txt";
+        let feed = |token: &str, body: &[u8], size| {
+            let header = encode_header(DEVICE, token, file, size).unwrap();
+            let mut wire = header.to_vec();
+            wire.extend_from_slice(body);
+            MemoryConnection {
+                read: Cursor::new(wire),
+                ..Default::default()
+            }
+        };
+        for mut invalid in [
+            feed(TOKEN, b"short", 10),
+            feed("abcdef0123456789abcdef0123456789", b"payload", 7),
+        ] {
+            assert!(
+                receive_file(&mut invalid, &inbox.0, DEVICE, TOKEN, &timing, |_| panic!(
+                    "invalid transfer reported as saved"
+                ))
+                .is_err()
+            );
+            assert_eq!(invalid.written, [0]);
+            assert_eq!(fs::read_dir(&inbox.0).unwrap().count(), 0);
+        }
+
+        let mut saved = Vec::new();
+        for payload in [b"first".as_slice(), b"first", b"second"] {
+            let mut connection = feed(TOKEN, payload, payload.len() as u64);
+            receive_file(&mut connection, &inbox.0, DEVICE, TOKEN, &timing, |path| {
+                assert_eq!(fs::read(&path).unwrap(), payload);
+                assert_eq!(path.parent(), Some(inbox.0.as_path()));
+                saved.push(path);
+            })
+            .unwrap();
+            assert_eq!(connection.written, [1]);
+        }
+        assert_eq!(saved[0], saved[1]);
+        assert_ne!(saved[0], saved[2]);
+        assert_eq!(fs::read_dir(&inbox.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn direct_listener_accepts_ipv4_and_ipv6() {
+        let listener = listen(Ipv6Addr::UNSPECIFIED.into(), 0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
+            let target = SocketAddr::new(ip, port);
+            let _connected = TcpStream::connect_timeout(&target, Duration::from_secs(2)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match listener.accept() {
+                    Ok(_) => break,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("cannot accept {target}: {error}"),
+                }
+            }
+        }
+    }
+}

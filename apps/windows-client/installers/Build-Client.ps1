@@ -87,6 +87,8 @@ $rustManifest = Join-Path $clientRoot 'rust-client\Cargo.toml'
 if ($LASTEXITCODE) { throw "PiuLink Rust Client build failed with exit code $LASTEXITCODE." }
 Copy-Item -LiteralPath (Join-Path $rustStage "$rustTarget\release\piulink-windows-client.exe") `
     -Destination (Join-Path $resolvedOutput 'PiuLink.Client.Rust.exe')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'assets\brand\exports\windows\piulink-host.ico') `
+    -Destination (Join-Path $resolvedOutput 'PiuLink.ico')
 & (Join-Path $clientRoot 'file-transfer\Build-FileTransfer.ps1') -OutputDirectory $resolvedOutput -Runtime $Runtime
 
 # The self-contained runtime publishes its optional crash-dump helper by default.

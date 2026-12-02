@@ -103,6 +103,8 @@
           </StackPanel>
         </StackPanel>
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><Grid VerticalAlignment="Top"><StackPanel>
+          <Button Content="打开 Rust 控制端" HorizontalAlignment="Stretch" Margin="3,0,3,8"
+                  Click="OpenNativeController_Click"/>
           <RadioButton x:Name="HomeNav" Content="远程连接" GroupName="Destination" IsChecked="True" Tag="{x:Static art:HostSymbol.Overview}" Style="{StaticResource HostNavigation}" Checked="HomeNav_Checked"/>
           <RadioButton x:Name="DevicesTab" Tag="{x:Static art:HostSymbol.Overview}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="我的设备" Checked="SettingsTab_Checked"/>
           <RadioButton x:Name="AccessTab" Tag="{x:Static art:HostSymbol.Invitation}" GroupName="Destination" Style="{StaticResource HostNavigation}" Content="允许连接本机" Checked="SettingsTab_Checked"/>

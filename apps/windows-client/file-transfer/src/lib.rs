@@ -14,18 +14,18 @@ use std::os::windows::{
 };
 
 const MAGIC: &[u8; 8] = b"PIULINK1";
-const HEADER_BYTES: usize = 22;
-const MAXIMUM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const MAXIMUM_CHUNK: usize = 65536;
+pub const HEADER_BYTES: usize = 22;
+pub const MAXIMUM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAXIMUM_CHUNK: usize = 65536;
 const MAXIMUM_SAVED_NAME: usize = 1024;
 type Continue = unsafe extern "C" fn() -> i32;
 
 #[derive(Debug, PartialEq, Eq)]
-struct Header {
-    device: u16,
-    token: u16,
-    name: u16,
-    size: u64,
+pub struct Header {
+    pub device: u16,
+    pub token: u16,
+    pub name: u16,
+    pub size: u64,
 }
 
 impl Header {
@@ -36,7 +36,7 @@ impl Header {
             && self.size <= MAXIMUM_BYTES
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != HEADER_BYTES || !bytes.starts_with(MAGIC) {
             return None;
         }
@@ -49,12 +49,16 @@ impl Header {
         header.valid().then_some(header)
     }
 
-    fn encode(&self, bytes: &mut [u8]) {
+    pub fn encode(&self, bytes: &mut [u8; HEADER_BYTES]) -> bool {
+        if !self.valid() {
+            return false;
+        }
         bytes[..8].copy_from_slice(MAGIC);
         bytes[8..10].copy_from_slice(&self.device.to_be_bytes());
         bytes[10..12].copy_from_slice(&self.token.to_be_bytes());
         bytes[12..14].copy_from_slice(&self.name.to_be_bytes());
         bytes[14..22].copy_from_slice(&self.size.to_be_bytes());
+        true
     }
 }
 
@@ -94,11 +98,10 @@ pub unsafe extern "C" fn pl_file_transfer_write_header(
         name,
         size,
     };
-    if output.is_null() || capacity < HEADER_BYTES || !header.valid() {
+    if output.is_null() || capacity < HEADER_BYTES {
         return 0;
     }
-    header.encode(slice::from_raw_parts_mut(output, HEADER_BYTES));
-    1
+    i32::from(header.encode(&mut *(output.cast::<[u8; HEADER_BYTES]>())))
 }
 
 fn safe_name(input: &str) -> String {
@@ -153,7 +156,10 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    fn new(folder: PathBuf, name: &str, expected: u64) -> io::Result<Self> {
+    pub fn new(folder: PathBuf, name: &str, expected: u64) -> io::Result<Self> {
+        if !(1..=512).contains(&name.len()) || expected > MAXIMUM_BYTES {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let folder = fs::canonicalize(folder)?;
         let temporary = folder.join(format!(".piulink-{}.tmp", Uuid::new_v4().simple()));
         let mut open = OpenOptions::new();
@@ -172,7 +178,7 @@ impl Inbox {
         })
     }
 
-    fn write(&mut self, block: &[u8]) -> io::Result<()> {
+    pub fn write(&mut self, block: &[u8]) -> io::Result<()> {
         if (block.len() as u64) > self.expected.saturating_sub(self.received) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -186,7 +192,7 @@ impl Inbox {
         Ok(())
     }
 
-    fn commit(&mut self, alive: impl Fn() -> bool) -> io::Result<String> {
+    pub fn commit(&mut self, alive: impl Fn() -> bool) -> io::Result<String> {
         if self.received != self.expected {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
