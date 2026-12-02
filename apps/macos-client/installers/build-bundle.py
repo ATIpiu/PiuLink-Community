@@ -135,6 +135,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile):
     capture = binaries / "PiuLinkCapture"
     audio = binaries / "PiuLinkAudioCapture"
     clipboard = binaries / "PiuLinkClipboard"
+    microphone = binaries / "PiuLinkMicrophone"
     shutil.copy2(cargo_output / target / "release/PiuLinkHost", host)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
         "-parse-as-library", "-O", HOST / "Capture.swift", "-o", capture)
@@ -142,14 +143,17 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile):
         "-parse-as-library", "-O", HOST / "AudioCapture.swift", "-o", audio)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
         "-parse-as-library", "-O", HOST / "Clipboard.swift", "-o", clipboard)
+    run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
+        "-parse-as-library", "-O", HOST / "Microphone.swift", "-o", microphone)
     app_info(bundle, "PiuLinkHost", HOST_ID, "PiuLink Host", version, "13.0",
              LSBackgroundOnly=True,
              NSLocalNetworkUsageDescription="Stream this Mac to a paired device on your network.")
-    for executable in (host, capture, audio, clipboard):
+    for executable in (host, capture, audio, clipboard, microphone):
         run("xcrun", "lipo", executable, "-verify_arch", arch)
     sign(capture, identity, "--identifier", "labs.atipiu.piulink.mac.capture")
     sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture")
     sign(clipboard, identity, "--identifier", "labs.atipiu.piulink.mac.clipboard")
+    sign(microphone, identity, "--identifier", "labs.atipiu.piulink.mac.microphone")
     # Give macOS a stable bundle identifier for the Host's privacy permissions.
     sign_host(bundle, identity, gamepad_profile)
     run("codesign", "--verify", "--strict", bundle)
@@ -157,6 +161,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile):
         run(host, "--help")
         run(capture, "--help")
         run(clipboard, "--help")
+        run(microphone, "--help")
 
 
 def main():

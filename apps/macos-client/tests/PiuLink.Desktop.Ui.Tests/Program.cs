@@ -98,6 +98,10 @@ internal static class Program
                     "navigation opens the local Mac host page");
                 Check(!Control<Button>("停止主机").IsEnabled && !Control<Button>("确认配对").IsEnabled,
                     "opening the app leaves Mac hosting and pairing stopped");
+                Check(Control<CheckBox>("允许客户端回传麦克风").IsChecked == false &&
+                      window.GetVisualDescendants().OfType<ComboBox>().Any(combo =>
+                          combo.PlaceholderText == "选择虚拟音频设备" && combo.SelectedItem is null && !combo.IsEnabled),
+                    "Mac Host microphone return is off and does not select a device by default");
                 Check(!Control<Button>("选择文件并发送").IsEnabled && !Control<Button>("刷新收件设备").IsEnabled &&
                       !Control<Button>("停止发送").IsVisible,
                     "Mac Host file sending remains unavailable until a running Host verifies a file recipient");

@@ -11,7 +11,7 @@ use crate::{
     enrollment_transport::{self, AUTHENTICATE, DISCOVER, TLS_HANDSHAKE},
     identity::Identity,
     input::Input,
-    paired_clients,
+    microphone, paired_clients,
     session::{LaunchApplication, Preparation, Sessions},
     transfer::{self, Receiver, SendTarget, TransferIdentity},
 };
@@ -48,7 +48,7 @@ mod transfer_peers;
 use transfer_peers::{PairRequest, TransferPeers};
 
 const HELP: &str =
-    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--file-inbox DIR]";
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--file-inbox DIR] [--microphone-device UID]";
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
 const MAX_ACCESS_CLIENTS: usize = 8;
@@ -64,6 +64,10 @@ const COMPANION_HEADER_LIMIT: usize = 8192;
 const COMPANION_BODY_LIMIT: usize = 4096;
 const INPUT_STATUS_PATH: &str = "/v1/displays/input-status";
 const INPUT_STATUS_BODY_LIMIT: usize = 512;
+const MICROPHONE_PATH: &str = "/v1/microphone";
+const MICROPHONE_UPGRADE: &str = "piulink-microphone-v1";
+const MICROPHONE_POLL: Duration = Duration::from_millis(200);
+const MICROPHONE_USE_TTL: Duration = Duration::from_secs(1);
 const DISPLAY_LEASE_LIFETIME: Duration = Duration::from_secs(45);
 static INPUT_ACCESS_PROMPT: AtomicBool = AtomicBool::new(false);
 
@@ -76,6 +80,7 @@ struct Options {
     display: Option<u32>,
     clipboard: bool,
     file_inbox: Option<PathBuf>,
+    microphone_device: Option<String>,
 }
 
 impl Options {
@@ -89,6 +94,7 @@ impl Options {
         let mut display = None;
         let mut clipboard = false;
         let mut file_inbox = None;
+        let mut microphone_device = None;
         while let Some(flag) = args.next() {
             let value = args
                 .next()
@@ -99,6 +105,7 @@ impl Options {
                 "--bind" => bind = value.parse()?,
                 "--port" => port = value.parse()?,
                 "--name" => name = value,
+                "--microphone-device" => microphone_device = Some(value),
                 "--file-inbox" => {
                     let inbox = PathBuf::from(value);
                     ensure!(inbox.is_absolute(), "File inbox must be an absolute path");
@@ -142,6 +149,7 @@ impl Options {
             display,
             clipboard,
             file_inbox,
+            microphone_device,
         })
     }
 }
@@ -183,6 +191,23 @@ pub(crate) fn run() -> Result<()> {
         .clipboard
         .then(|| clipboard::helper(&options.capture))
         .flatten();
+    let microphone = options.microphone_device.as_deref().and_then(|uid| {
+        let helper = options.capture.with_file_name("PiuLinkMicrophone");
+        match microphone::device(&helper, uid) {
+            Ok(Some(name)) => Some(RemoteMicrophone {
+                helper,
+                uid: uid.to_owned(),
+                name,
+                claimed: AtomicBool::new(false),
+                active: AtomicBool::new(false),
+                use_probe: Mutex::new(None),
+            }),
+            _ => {
+                eprintln!("Remote microphone device is unavailable.");
+                None
+            }
+        }
+    });
     let files = options.file_inbox.as_ref().and_then(|_| {
         match FileTransfers::open(&options.profile, options.port) {
             Ok(files) => Some(files),
@@ -201,6 +226,7 @@ pub(crate) fn run() -> Result<()> {
         access: Mutex::new(AccessState::default()),
         sessions: Sessions::new(options.capture, options.port, codecs, options.display),
         clipboard,
+        microphone,
         files,
         name: options.name,
         bind: options.bind,
@@ -435,6 +461,7 @@ struct Host {
     access: Mutex<AccessState>,
     sessions: Sessions,
     clipboard: Option<PathBuf>,
+    microphone: Option<RemoteMicrophone>,
     files: Option<FileTransfers>,
     name: String,
     bind: Ipv4Addr,
@@ -443,6 +470,42 @@ struct Host {
     access_connections: AtomicUsize,
     local_display_switch: AtomicBool,
     stopped: AtomicBool,
+}
+
+struct RemoteMicrophone {
+    helper: PathBuf,
+    uid: String,
+    name: String,
+    claimed: AtomicBool,
+    active: AtomicBool,
+    use_probe: Mutex<Option<(Instant, bool)>>,
+}
+
+impl RemoteMicrophone {
+    fn claim(&self) -> Option<MicrophoneConnection<'_>> {
+        (!self.claimed.swap(true, Ordering::AcqRel)).then(|| MicrophoneConnection(self))
+    }
+
+    fn in_use(&self) -> bool {
+        let mut cached = self.use_probe.lock().unwrap();
+        if let Some((time, active)) = *cached {
+            if time.elapsed() < MICROPHONE_USE_TTL {
+                return active;
+            }
+        }
+        let active = microphone::in_use(&self.helper, &self.uid).unwrap_or(false);
+        *cached = Some((Instant::now(), active));
+        active
+    }
+}
+
+struct MicrophoneConnection<'a>(&'a RemoteMicrophone);
+
+impl Drop for MicrophoneConnection<'_> {
+    fn drop(&mut self) {
+        self.0.active.store(false, Ordering::Release);
+        self.0.claimed.store(false, Ordering::Release);
+    }
 }
 
 struct FileTransfers {
@@ -510,8 +573,7 @@ impl InputStatusAction {
                 let position = |(x, y)| json!({"x": x, "y": y});
                 Some(json!({"pointer": pointer.map(position), "caret": caret.map(position)}))
             }
-            // macOS has no virtual microphone for this session.
-            Self::VirtualMicrophoneUse => Some(json!({"active": false})),
+            Self::VirtualMicrophoneUse => None,
         }
     }
 }
@@ -757,6 +819,16 @@ impl Host {
                         self.switch_display_command(request, parts);
                     }
                 }
+                Some("microphone-status") => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let reply = if parts.next().is_none() {
+                            self.microphone_status()
+                        } else {
+                            json!({"ok": false, "error": "invalid_request"})
+                        };
+                        println!("Microphone status reply {request} {reply}");
+                    }
+                }
                 Some(command @ ("input-access" | "input-access-request")) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         if parts.next().is_some() {
@@ -831,6 +903,17 @@ impl Host {
             }
         }
         self.stopped.store(true, Ordering::Release);
+    }
+
+    fn microphone_status(&self) -> Value {
+        let device = self.microphone.as_ref();
+        json!({
+            "ok": true,
+            "enabled": device.is_some(),
+            "deviceId": device.map(|device| device.uid.as_str()),
+            "deviceName": device.map(|device| device.name.as_str()),
+            "active": device.is_some_and(|device| device.active.load(Ordering::Acquire)),
+        })
     }
 
     fn start_file_receiver(
@@ -1599,13 +1682,78 @@ impl Host {
                     )
                 }
             };
+        if let Some(session) = request.microphone_session {
+            return self.microphone_request(stream, channel, certificate, session);
+        }
         let (status, body) = self.companion_response(&request, channel, certificate)?;
-        let allow = (status == 405).then_some(if request.path == "/v1/displays" {
-            "GET"
-        } else {
-            "POST"
-        });
+        let allow = (status == 405).then_some(
+            if matches!(request.path.as_str(), "/v1/displays" | MICROPHONE_PATH) {
+                "GET"
+            } else {
+                "POST"
+            },
+        );
         companion_reply(stream, status, body, allow)
+    }
+
+    fn microphone_token(
+        &self,
+        certificate: &[u8],
+        channel: Channel,
+        session: Uuid,
+    ) -> Option<Arc<AtomicBool>> {
+        let _access = self.access.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire)
+            || !self.admitted(certificate).unwrap_or(false)
+            || (channel.route == ChannelRoute::Tunnel && !self.authority.route_enabled(channel))
+        {
+            return None;
+        }
+        self.sessions
+            .prepared_session_token(certificate, channel, session)
+    }
+
+    fn microphone_request(
+        &self,
+        stream: &mut StreamOwned<ServerConnection, TcpStream>,
+        channel: Channel,
+        certificate: &[u8],
+        session: Uuid,
+    ) -> Result<()> {
+        let reject = |stream: &mut StreamOwned<ServerConnection, TcpStream>, status, error| {
+            companion_reply(stream, status, json!({"error": error}), None)
+        };
+        let Some(token) = self.microphone_token(certificate, channel, session) else {
+            return reject(stream, 403, "microphone_session_inactive");
+        };
+        let Some(device) = &self.microphone else {
+            return reject(stream, 503, "virtual_microphone_unavailable");
+        };
+        let Some(_connection) = device.claim() else {
+            return reject(stream, 409, "microphone_busy");
+        };
+        let mut output = match microphone::Output::open(&device.helper, &device.uid, &device.name) {
+            Ok(output) => output,
+            Err(_) => return reject(stream, 503, "virtual_microphone_unavailable"),
+        };
+        let current = || {
+            !token.load(Ordering::Acquire)
+                && self
+                    .microphone_token(certificate, channel, session)
+                    .is_some_and(|current| Arc::ptr_eq(&token, &current))
+        };
+        if !current() {
+            return reject(stream, 403, "microphone_session_inactive");
+        }
+        stream.sock.set_nodelay(true)?;
+        stream.sock.set_read_timeout(Some(MICROPHONE_POLL))?;
+        stream.sock.set_write_timeout(Some(MICROPHONE_POLL))?;
+        microphone_upgrade(stream, output.name())?;
+        device.active.store(true, Ordering::Release);
+        // Errors after the 101 must close the upgraded channel without
+        // writing a JSON response into the PCM transport.
+        let _ = microphone::stream(stream, &mut output, current);
+        Ok(())
     }
 
     fn companion_response(
@@ -1625,7 +1773,9 @@ impl Host {
         let fallback = self.sessions.configured_display();
         let response = match (request.method.as_str(), request.path.as_str()) {
             ("POST", transfer_peers::PAIR_PATH) => self.file_pair(request, channel, certificate),
-            ("POST", INPUT_STATUS_PATH) => self.input_status(&request.body, channel, certificate),
+            ("POST", INPUT_STATUS_PATH) => {
+                return Ok(self.input_status(&request.body, channel, certificate, access));
+            }
             ("POST", displays::SESSION_PATH) => {
                 return self.session_displays(&request.body, channel, certificate, access);
             }
@@ -1706,6 +1856,7 @@ impl Host {
                 | clipboard::PATH
                 | INPUT_STATUS_PATH
                 | displays::SESSION_PATH
+                | MICROPHONE_PATH
                 | transfer_peers::PAIR_PATH,
             ) => (405, json!({"error": "method_not_allowed"})),
             _ => (404, json!({"error": "unsupported"})),
@@ -1713,10 +1864,37 @@ impl Host {
         Ok(response)
     }
 
-    fn input_status(&self, body: &[u8], channel: Channel, certificate: &[u8]) -> (u16, Value) {
+    fn input_status(
+        &self,
+        body: &[u8],
+        channel: Channel,
+        certificate: &[u8],
+        access: MutexGuard<'_, AccessState>,
+    ) -> (u16, Value) {
         let Some((id, action)) = InputStatusRequest::parse(body) else {
             return (400, json!({"error": "invalid_request"}));
         };
+        if matches!(action, InputStatusAction::VirtualMicrophoneUse) {
+            let Some(token) = self
+                .sessions
+                .prepared_session_token(certificate, channel, id)
+            else {
+                return (403, json!({"error": "session_required"}));
+            };
+            drop(access);
+            let active = self
+                .microphone
+                .as_ref()
+                .is_some_and(RemoteMicrophone::in_use);
+            return if self
+                .microphone_token(certificate, channel, id)
+                .is_some_and(|current| Arc::ptr_eq(&token, &current))
+            {
+                (200, json!({"active": active}))
+            } else {
+                (403, json!({"error": "session_required"}))
+            };
+        }
         match self
             .sessions
             .with_prepared_session(certificate, channel, id, |display, _| action.probe(display))
@@ -2154,6 +2332,7 @@ struct CompanionRequest {
     method: String,
     path: String,
     body: Zeroizing<Vec<u8>>,
+    microphone_session: Option<Uuid>,
 }
 
 struct RequestRejection {
@@ -2203,6 +2382,20 @@ fn read_companion_request(
     }
     let method = request.method.ok_or_else(bad_request)?.to_owned();
     let path = request.path.ok_or_else(bad_request)?.to_owned();
+    if method == "GET" && path == MICROPHONE_PATH {
+        let microphone_session =
+            parse_microphone_upgrade(request.version, request.headers, wire.len() == head_end)
+                .ok_or(RequestRejection {
+                    status: 400,
+                    code: "invalid_microphone_request",
+                })?;
+        return Ok(CompanionRequest {
+            method,
+            path,
+            body: Zeroizing::new(Vec::new()),
+            microphone_session: Some(microphone_session),
+        });
+    }
     let mut content_length = None;
     for header in request.headers {
         if header.name.eq_ignore_ascii_case("Transfer-Encoding") {
@@ -2262,7 +2455,55 @@ fn read_companion_request(
         let count = read_companion_bytes(stream, &mut buffer[..capacity], deadline)?;
         body.extend_from_slice(&buffer[..count]);
     }
-    Ok(CompanionRequest { method, path, body })
+    Ok(CompanionRequest {
+        method,
+        path,
+        body,
+        microphone_session: None,
+    })
+}
+
+fn parse_microphone_upgrade(
+    version: Option<u8>,
+    headers: &[httparse::Header<'_>],
+    no_body: bool,
+) -> Option<Uuid> {
+    if version != Some(1) || !no_body {
+        return None;
+    }
+    let matching = |name: &'static str| {
+        headers
+            .iter()
+            .filter(move |header| header.name.eq_ignore_ascii_case(name))
+            .map(|header| header.value)
+    };
+    let is_unique = |name| {
+        let mut values = matching(name);
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    let mut length = matching("Content-Length");
+    if matching("Transfer-Encoding").next().is_some()
+        || length.next().is_some_and(|size| size != b"0")
+        || length.next().is_some()
+        || is_unique("Upgrade")? != MICROPHONE_UPGRADE.as_bytes()
+        || !is_unique("Connection")?.eq_ignore_ascii_case(b"Upgrade")
+    {
+        return None;
+    }
+    let session = std::str::from_utf8(is_unique("X-PiuLink-Session")?).ok()?;
+    (session.len() == 36)
+        .then(|| Uuid::parse_str(session).ok())
+        .flatten()
+}
+
+fn microphone_upgrade(stream: &mut impl Write, name: &str) -> io::Result<()> {
+    let input = BASE64.encode(name.as_bytes());
+    write!(
+        stream,
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {MICROPHONE_UPGRADE}\r\nX-PiuLink-Input: {input}\r\n\r\n"
+    )?;
+    stream.flush()
 }
 
 fn read_companion_bytes(
@@ -2395,6 +2636,281 @@ mod tests {
     use super::*;
 
     #[test]
+    fn microphone_requires_the_windows_upgrade_and_single_exact_session_header() {
+        let session = Uuid::new_v4();
+        let headers = format!("Upgrade: {MICROPHONE_UPGRADE}\r\nConnection: UpGrAdE\r\nX-PiuLink-Session: {session}\r\n");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let request = |version: &str, headers: &str, body: &str| {
+            let request = format!("GET {MICROPHONE_PATH} HTTP/{version}\r\n{headers}\r\n{body}");
+            read_companion_request(&mut request.as_bytes(), deadline)
+        };
+        let parsed = request("1.1", &headers, "").ok().unwrap();
+        assert_eq!(parsed.microphone_session, Some(session));
+        assert!(parsed.body.is_empty());
+        assert_eq!(
+            request("1.1", &format!("{headers}Content-Length: 0\r\n"), "")
+                .ok()
+                .unwrap()
+                .microphone_session,
+            Some(session),
+        );
+        for (version, headers, body) in [
+            ("1.0", headers.clone(), ""),
+            ("1.1", headers.replace(MICROPHONE_UPGRADE, "unknown"), ""),
+            ("1.1", headers.replace("UpGrAdE", "keep-alive, Upgrade"), ""),
+            (
+                "1.1",
+                headers.replace(&session.to_string(), &session.simple().to_string()),
+                "",
+            ),
+            (
+                "1.1",
+                format!("{headers}X-PiuLink-Session: {session}\r\n"),
+                "",
+            ),
+            (
+                "1.1",
+                format!("{headers}Upgrade: {MICROPHONE_UPGRADE}\r\n"),
+                "",
+            ),
+            (
+                "1.1",
+                format!("{headers}Transfer-Encoding: chunked\r\n"),
+                "",
+            ),
+            (
+                "1.1",
+                format!("{headers}Content-Length: 0\r\nContent-Length: 0\r\n"),
+                "",
+            ),
+            ("1.1", headers, "early PCM"),
+        ] {
+            let rejection = request(version, &headers, body).err().unwrap();
+            assert_eq!(
+                (rejection.status, rejection.code),
+                (400, "invalid_microphone_request")
+            );
+        }
+        let mut reply = Vec::new();
+        microphone_upgrade(&mut reply, "测试").unwrap();
+        assert_eq!(
+            reply,
+            format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {MICROPHONE_UPGRADE}\r\nX-PiuLink-Input: 5rWL6K+V\r\n\r\n").as_bytes(),
+        );
+    }
+
+    #[test]
+    fn microphone_claim_stays_exclusive_until_its_transport_closes() {
+        let device = RemoteMicrophone {
+            helper: PathBuf::new(),
+            uid: "test".into(),
+            name: "Virtual input fixture".into(),
+            claimed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            use_probe: Mutex::new(None),
+        };
+        let connection = device.claim().unwrap();
+        assert!(device.claim().is_none());
+        device.active.store(true, Ordering::Release);
+        assert!(device.claim().is_none());
+        assert!(device.active.load(Ordering::Acquire));
+        drop(connection);
+        assert!(!device.active.load(Ordering::Acquire));
+        assert!(device.claim().is_some());
+    }
+
+    #[test]
+    fn microphone_tls_upgrade_accepts_pcm_only_for_the_live_owner_and_closes_after_revocation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let certificate_config = fixture.path().join("fixture.cnf");
+        fs::write(
+            &certificate_config,
+            concat!(
+                "[req]\ndistinguished_name=subject\nx509_extensions=extensions\n",
+                "[subject]\n[extensions]\nbasicConstraints=critical,CA:FALSE\n",
+                "keyUsage=critical,digitalSignature,keyEncipherment\n",
+                "extendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:localhost\n",
+            ),
+        )
+        .unwrap();
+        let make_profile = |name: &str| {
+            let path = fixture.path().join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            assert!(Command::new("/usr/bin/openssl")
+                .args([
+                    "req",
+                    "-new",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=localhost",
+                    "-config"
+                ])
+                .arg(&certificate_config)
+                .arg("-out")
+                .arg(path.join("host.pem"))
+                .arg("-keyout")
+                .arg(path.join("host-key.pem"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+            path
+        };
+        let host_profile = make_profile("host");
+        let client_profile = make_profile("client");
+        let client_pem = fs::read(client_profile.join("host.pem")).unwrap();
+        let client_cert = crate::identity::certificate(&client_pem).unwrap();
+        let identity = Identity::open(&host_profile).unwrap();
+        let server_cert = crate::identity::certificate(&identity.public_pem).unwrap();
+        identity
+            .authorize_named(
+                std::str::from_utf8(&client_pem).unwrap(),
+                "Microphone fixture",
+            )
+            .unwrap();
+
+        let helper = fixture.path().join("fake-microphone");
+        fs::write(&helper, concat!(
+            "#!/bin/sh\ncase \"$1\" in\n",
+            "--list) printf '%s\\n' '[{\"id\":\"BlackHole2ch_UID\",\"name\":\"Fixture loopback\"}]' ;;\n",
+            "--in-use) printf 'true\\n' ;;\n",
+            "--device) printf 'READY\\n'; exec /bin/cat > \"${0%/*}/frames\" ;;\n",
+            "*) exit 1 ;;\nesac\n",
+        )).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host = fixture_host(identity, &host_profile);
+        let uid = microphone::SUPPORTED_UID;
+        host.microphone = Some(RemoteMicrophone {
+            name: microphone::device(&helper, uid).unwrap().unwrap(),
+            helper,
+            uid: uid.into(),
+            claimed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            use_probe: Mutex::new(None),
+        });
+        let host = Arc::new(host);
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let channel = observed_channel(client_cert.as_ref(), address, address, Protocol::Companion);
+        let session = Uuid::new_v4();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(server_cert).unwrap();
+        let pem = fs::read(client_profile.join("host-key.pem")).unwrap();
+        let key = rustls_pemfile::private_key(&mut pem.as_slice())
+            .unwrap()
+            .unwrap();
+        let client = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_client_auth_cert(vec![client_cert.clone()], key)
+                .unwrap(),
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let request = |id| {
+            let socket = TcpStream::connect(endpoint).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut stream = StreamOwned::new(
+                rustls::ClientConnection::new(client.clone(), "localhost".try_into().unwrap())
+                    .unwrap(),
+                socket,
+            );
+            write!(stream, "GET {MICROPHONE_PATH} HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: {MICROPHONE_UPGRADE}\r\nX-PiuLink-Session: {id}\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+            let mut response = io::BufReader::new(stream);
+            let mut headers = String::new();
+            loop {
+                let start = headers.len();
+                assert!(response.read_line(&mut headers).unwrap() != 0);
+                if &headers[start..] == "\r\n" {
+                    break;
+                }
+            }
+            (headers, response)
+        };
+
+        let drained = crate::session::tests::start_prepared_fixture(
+            &host.sessions,
+            client_cert.as_ref(),
+            Preparation {
+                request: session,
+                channel,
+                display: 12,
+            },
+        );
+        let state = host.microphone_status();
+        assert_eq!(
+            state,
+            json!({"ok":true,"enabled":true,"deviceId":uid,"deviceName":"Fixture loopback","active":false})
+        );
+        let use_status = CompanionRequest {
+            method: "POST".into(),
+            path: INPUT_STATUS_PATH.into(),
+            microphone_session: None,
+            body: Zeroizing::new(
+                serde_json::to_vec(
+                    &json!({"sessionId":session.to_string(),"action":"virtualMicrophoneUse"}),
+                )
+                .unwrap(),
+            ),
+        };
+        assert_eq!(
+            host.companion_response(&use_status, channel, client_cert.as_ref())
+                .unwrap(),
+            (200, json!({"active":true}))
+        );
+        let server_host = host.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().unwrap();
+                server_host.serve(socket, Protocol::Companion).unwrap();
+            }
+        });
+        let (denied, mut stale) = request(Uuid::new_v4());
+        assert!(denied.starts_with("HTTP/1.1 403 Forbidden"));
+        let mut denial = String::new();
+        stale.read_to_string(&mut denial).unwrap();
+        assert_eq!(denial, r#"{"error":"microphone_session_inactive"}"#);
+
+        let (accepted, mut active) = request(session);
+        assert!(accepted.starts_with("HTTP/1.1 101 Switching Protocols"));
+        assert!(accepted.contains(&format!(
+            "X-PiuLink-Input: {}\r\n",
+            BASE64.encode("Fixture loopback")
+        )));
+        let frame = [0x65; microphone::FRAME_BYTES];
+        active.get_mut().write_all(&frame).unwrap();
+        active.get_mut().flush().unwrap();
+        let mut acknowledgement = [0; 1];
+        active.read_exact(&mut acknowledgement).unwrap();
+        assert_eq!(acknowledgement, [1]);
+        assert_eq!(host.microphone_status()["active"], true);
+
+        let paired = host.paired_devices().unwrap();
+        host.change_client(paired_clients::Change::Enable(
+            paired[0]["id"].as_str().unwrap(),
+            false,
+        ))
+        .unwrap();
+        assert_eq!(drained.recv_timeout(Duration::from_secs(1)), Ok(()));
+        assert_eq!(active.read(&mut acknowledgement).unwrap(), 0);
+        server.join().unwrap();
+        assert_eq!(host.microphone_status()["active"], false);
+        assert_eq!(fs::read(fixture.path().join("frames")).unwrap(), frame);
+    }
+
+    #[test]
     fn input_status_parses_windows_actions_and_bounds_its_body() {
         let session = Uuid::new_v4();
         for action in [
@@ -2417,10 +2933,6 @@ mod tests {
         ] {
             assert!(InputStatusRequest::parse(&serde_json::to_vec(&body).unwrap()).is_none());
         }
-        assert_eq!(
-            InputStatusAction::VirtualMicrophoneUse.probe(12),
-            Some(json!({"active":false})),
-        );
         let deadline = Instant::now() + Duration::from_secs(1);
         for size in [
             "".to_owned(),
@@ -2668,30 +3180,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn disabling_a_device_preserves_its_id_but_revokes_tls_trust_until_enabled() {
-        let directory = tempfile::tempdir().unwrap();
-        let host_profile = directory.path().join("host");
-        let identity = prepare_profile(&host_profile).unwrap();
-        let client = prepare_profile(&directory.path().join("client")).unwrap();
-        let client_pem = std::str::from_utf8(&client.public_pem).unwrap();
-        let client_cert = crate::identity::certificate(&client.public_pem).unwrap();
-        identity.authorize_named(client_pem, "Test device").unwrap();
-        let test_host = |identity| Host {
+    fn fixture_host(identity: Identity, profile: &Path) -> Host {
+        Host {
             authority: Authority::open(
-                &host_profile,
+                profile,
                 &enrollment_transport::host_spki(&identity).unwrap(),
             )
             .unwrap(),
             enrollment_tls: enrollment_transport::tls(&identity).unwrap(),
             identity,
-            catalog: Catalog::new(&host_profile),
+            catalog: Catalog::new(profile),
             enrollment: Enrollment::default(),
             access: Mutex::new(AccessState::default()),
             sessions: Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None),
             clipboard: None,
+            microphone: None,
             files: Some({
-                let files = FileTransfers::open(&host_profile, DEFAULT_GAMESTREAM_PORT).unwrap();
+                let files = FileTransfers::open(profile, DEFAULT_GAMESTREAM_PORT).unwrap();
                 files.ready.store(true, Ordering::Release);
                 files
             }),
@@ -2702,9 +3207,25 @@ mod tests {
             access_connections: AtomicUsize::new(0),
             local_display_switch: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
-        };
+        }
+    }
 
-        let mut host = test_host(identity);
+    #[test]
+    fn disabling_a_device_preserves_its_id_but_revokes_tls_trust_until_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let host_profile = directory.path().join("host");
+        let identity = prepare_profile(&host_profile).unwrap();
+        let client = prepare_profile(&directory.path().join("client")).unwrap();
+        let client_pem = std::str::from_utf8(&client.public_pem).unwrap();
+        let client_cert = crate::identity::certificate(&client.public_pem).unwrap();
+        identity.authorize_named(client_pem, "Test device").unwrap();
+        let mut host = fixture_host(identity, &host_profile);
+        assert_eq!(
+            host.microphone_status(),
+            json!({
+                "ok":true,"enabled":false,"deviceId":null,"deviceName":null,"active":false
+            })
+        );
         let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let channel = observed_channel(client_cert.as_ref(), address, address, Protocol::Companion);
         let loopback = host.server_info(SocketAddr::new(address, 48000), address, true);
@@ -2720,6 +3241,7 @@ mod tests {
                 method: "POST".into(),
                 path: displays::SESSION_PATH.into(),
                 body: Zeroizing::new(serde_json::to_vec(&body).unwrap()),
+                microphone_session: None,
             };
             assert_eq!(
                 host.companion_response(&session_display, channel, client_cert.as_ref())
@@ -2762,6 +3284,7 @@ mod tests {
                     )
                     .unwrap(),
                 ),
+                microphone_session: None,
             };
             assert_eq!(
                 host.companion_response(&input_status, channel, client_cert.as_ref())
@@ -2775,6 +3298,7 @@ mod tests {
             body: Zeroizing::new(
                 serde_json::to_vec(&json!({"sessionId": Uuid::new_v4().to_string()})).unwrap(),
             ),
+            microphone_session: None,
         };
         assert_eq!(
             host.companion_response(&probe, channel, client_cert.as_ref())
@@ -2794,6 +3318,7 @@ mod tests {
             body: Zeroizing::new(
                 br#"{"deviceId":"android-12345678","deviceName":"Test phone"}"#.to_vec(),
             ),
+            microphone_session: None,
         };
         assert_eq!(
             host.companion_response(&file_request, channel, client_cert.as_ref())
@@ -2856,7 +3381,7 @@ mod tests {
 
         let identity = prepare_profile(&host_profile).unwrap();
         assert!(!identity.authorized(client_cert.as_ref()).unwrap());
-        let host = test_host(identity);
+        let host = fixture_host(identity, &host_profile);
         assert_eq!(
             host.device_command("devices", std::iter::empty()).unwrap(),
             disabled

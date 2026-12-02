@@ -310,7 +310,7 @@ impl Sessions {
         owner: &[u8],
         channel: Channel,
         request: Uuid,
-        operation: impl FnOnce(u32, &AtomicBool) -> T,
+        operation: impl FnOnce(u32, &Arc<AtomicBool>) -> T,
     ) -> Option<T> {
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
@@ -329,6 +329,15 @@ impl Sessions {
         }
         let result = operation(active.display.load(Ordering::Acquire), &active.stop);
         (!active.stop.load(Ordering::Acquire)).then_some(result)
+    }
+
+    pub(crate) fn prepared_session_token(
+        &self,
+        owner: &[u8],
+        channel: Channel,
+        request: Uuid,
+    ) -> Option<Arc<AtomicBool>> {
+        self.with_prepared_session(owner, channel, request, |_, stop| stop.clone())
     }
 
     pub(crate) fn display_session(
@@ -1285,7 +1294,7 @@ impl Drop for CaptureWorker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1588,6 +1597,25 @@ mod tests {
         )
     }
 
+    pub(crate) fn start_prepared_fixture(
+        sessions: &Sessions,
+        owner: &[u8],
+        preparation: Preparation,
+    ) -> mpsc::Receiver<()> {
+        let (mut active, drained) = test_active(Uuid::new_v4(), owner);
+        active.preparation = Some(preparation);
+        active.display.store(preparation.display, Ordering::Release);
+        *active.streaming.lock().unwrap() = true;
+        assert!(sessions
+            .registry
+            .lock()
+            .unwrap()
+            .active
+            .replace(active)
+            .is_none());
+        drained
+    }
+
     fn test_launch(owner: &[u8]) -> RetainedLaunch {
         RetainedLaunch {
             owner: owner.to_vec(),
@@ -1618,6 +1646,7 @@ mod tests {
 
         let (active, drained) = test_active(id, owner);
         let streaming = active.streaming.clone();
+        let instance = active.stop.clone();
         sessions.registry.lock().unwrap().active = Some(active);
         *streaming.lock().unwrap() = true;
         // A legacy stream without a consumed display request cannot opt in
@@ -1670,6 +1699,10 @@ mod tests {
             sessions.with_prepared_session(owner, channel, request, |display, _| display),
             Some(12)
         );
+        let lease = sessions
+            .prepared_session_token(owner, channel, request)
+            .unwrap();
+        assert!(Arc::ptr_eq(&lease, &instance));
         assert_eq!(
             sessions.with_prepared_session(owner, channel, request, |_, stop| {
                 stop.store(true, Ordering::Release);
@@ -1677,6 +1710,10 @@ mod tests {
             }),
             None
         );
+        assert!(lease.load(Ordering::Acquire));
+        assert!(sessions
+            .prepared_session_token(owner, channel, request)
+            .is_none());
         assert_eq!(drained.recv_timeout(Duration::from_secs(1)), Ok(()));
         sessions.shutdown();
     }

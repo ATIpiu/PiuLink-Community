@@ -36,6 +36,7 @@ public sealed partial class MainWindow
         var (accessCard, syncDeviceAccess, hasAccessPassword, refreshDeviceAccess, pollAccessApproval) = CreateHostAccessCard(host, SaveAccessAsync);
         var (inviteCard, syncInvites, refreshInvites, stopInviteAsync) = CreateHostInviteCard(host, syncDeviceAccess, hasAccessPassword, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
+        var microphone = new HostMicrophonePanel(host, lifetime.Token);
         stopExternalInviteAsync = stopInviteAsync;
         var state = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
@@ -110,6 +111,7 @@ public sealed partial class MainWindow
             syncInvites(optedInToAccess);
             pinCard.IsVisible = !optedInToAccess;
             bool running = host.IsRunning;
+            microphone.Sync(running, changing);
             syncFiles(running && !changing);
             string? request = host.PendingPairing;
             if (displayedRequest != request)
@@ -122,7 +124,7 @@ public sealed partial class MainWindow
             captureDisplay.IsEnabled = selectDisplay;
             refreshDisplays.IsEnabled = selectDisplay;
             shareClipboard.IsEnabled = !running && !changing && host.IsAvailable && host.CanShareClipboard;
-            launch.IsEnabled = !changing && !running && !refreshingDisplays && host.IsAvailable &&
+            launch.IsEnabled = !changing && !running && !refreshingDisplays && host.IsAvailable && microphone.CanStart &&
                 selectedDisplay is { Available: true };
             stop.IsEnabled = !changing && running;
             displayHint.Text = running ? "停止主机后可更改启动时的默认屏幕。"
@@ -437,7 +439,8 @@ public sealed partial class MainWindow
         {
             if (changing) return;
             var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
-            if (start && selectedDisplay is not { Available: true }) return;
+            if (start && (selectedDisplay is not { Available: true } || !microphone.CanStart)) return;
+            string? microphoneDeviceId = microphone.DeviceId;
             changing = true;
             ++hostPermissionsRevision;
             inputAccessAllowed = null;
@@ -453,7 +456,8 @@ public sealed partial class MainWindow
                 {
                     await stopExternalInviteAsync();
                     if (start)
-                        await host.StartAsync(selectedDisplay!.Id, lifetime.Token, shareClipboard.IsChecked == true);
+                        await host.StartAsync(selectedDisplay!.Id, lifetime.Token, shareClipboard.IsChecked == true,
+                            microphoneDeviceId: microphoneDeviceId);
                     else
                         await host.StopAsync(lifetime.Token);
                 }
@@ -479,6 +483,7 @@ public sealed partial class MainWindow
             {
                 await RefreshInputAccessAsync();
                 await RefreshGamepadSupportAsync();
+                await microphone.RefreshStatusAsync();
                 await refreshDeviceAccess();
                 await refreshInvites();
                 await UpdateSessionAsync();
@@ -486,7 +491,11 @@ public sealed partial class MainWindow
                 await refreshPublishedApps();
                 await refreshFiles();
             }
-            else await UpdateCaptureDisplaysAsync();
+            else
+            {
+                await UpdateCaptureDisplaysAsync();
+                await microphone.RefreshDevicesAsync();
+            }
         }
 
         async Task SubmitPinAsync()
@@ -527,6 +536,7 @@ public sealed partial class MainWindow
         }
 
         launch.Click += async (_, _) => await ChangeHostStateAsync(true);
+        microphone.ConfigurationChanged += RefreshHostState;
         stop.Click += async (_, _) => await ChangeHostStateAsync(false);
         refreshDisplays.Click += async (_, _) => await UpdateCaptureDisplaysAsync();
         refreshSessionDisplays.Click += async (_, _) =>
@@ -593,6 +603,7 @@ public sealed partial class MainWindow
 
         page.Children.Add(Card("主机状态", state, shareClipboard, Flow(launch, stop, viewLog)));
         page.Children.Add(Card("串流会话", sessionState, sessionPeer, sessionHint, sessionDisplayControls, Flow(disconnectSession)));
+        page.Children.Add(microphone.View);
         page.Children.Add(publishedAppsCard);
         page.Children.Add(Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)));
         page.Children.Add(Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")));
@@ -616,6 +627,7 @@ public sealed partial class MainWindow
                 await RefreshInputAccessAsync();
             if (hostPageVisible && Stopwatch.GetElapsedTime(lastSessionUpdate) >= TimeSpan.FromSeconds(2))
                 await UpdateSessionAsync();
+            if (hostPageVisible) await microphone.RefreshStatusAsync();
             await approval;
         };
         Opened += (_, _) => timer.Start();
@@ -623,6 +635,8 @@ public sealed partial class MainWindow
         {
             hostPageVisible = true;
             await UpdateCaptureDisplaysAsync();
+            await microphone.RefreshDevicesAsync();
+            await microphone.RefreshStatusAsync();
             await RefreshInputAccessAsync();
             await refreshDeviceAccess();
             await refreshInvites();

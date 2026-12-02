@@ -17,6 +17,8 @@ internal sealed record MacHostDevice(Guid Id, string Name, bool Enabled)
 internal sealed record MacHostDisplay(uint Id, int Width, int Height, bool Main, double X, double Y);
 internal sealed record MacHostSession(Guid Id, string Address, int Width, int Height, int Fps, string Phase, uint? DisplayId = null);
 internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, string? Error);
+internal sealed record MacHostMicrophoneDevice(string Id, string Name);
+internal sealed record MacHostMicrophoneStatus(bool Enabled, string? DeviceId, string? DeviceName, bool Active);
 internal sealed record MacHostAccessSettings(bool Enabled, bool HasPassword, string HostFingerprint);
 internal sealed record MacHostAccessApproval(Guid Id, string Name, string Address, string? Fingerprint, bool CanTrust);
 internal sealed record MacHostInvitation(Guid Id, Guid HostId, string HostFingerprint, string[] Addresses,
@@ -56,6 +58,7 @@ internal sealed class MacHostRuntime : IDisposable
     private const string AccessReplyPrefix = "Device access reply ";
     private const string InputAccessReplyPrefix = "Input access reply ";
     private const string GamepadStatusReplyPrefix = "Gamepad status reply ";
+    private const string MicrophoneStatusReplyPrefix = "Microphone status reply ";
     private const string InviteReplyPrefix = "Invite reply ";
     private const string FilePeersReplyPrefix = "File peers reply ";
     private const string FileSendReplyPrefix = "File send reply ";
@@ -72,6 +75,7 @@ internal sealed class MacHostRuntime : IDisposable
     private sealed record AccessReply(bool Ok, MacHostAccessSettings? Settings, string? Error);
     private sealed record InputAccessReply(bool Ok, bool? Allowed, string? Error);
     private sealed record GamepadStatusReply(bool Ok, bool? Authorized);
+    private sealed record MicrophoneStatusReply(bool Ok, bool Enabled, string? DeviceId, string? DeviceName, bool Active);
     private sealed record InviteReply(bool Ok, string[]? Addresses, MacHostInvitation? Invitation, string? Error);
     internal sealed record FilePeer(string Id, string Name, bool TransferReady);
     private sealed record FilePeersReply(bool Ok, FilePeer[]? Peers, string? Error);
@@ -101,6 +105,7 @@ internal sealed class MacHostRuntime : IDisposable
     private static string EngineDirectory => Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkHost.app", "Contents", "MacOS");
     private static string EnginePath => Path.Combine(EngineDirectory, "PiuLinkHost");
     private static string CapturePath => Path.Combine(EngineDirectory, "PiuLinkCapture");
+    private static string MicrophonePath => Path.Combine(EngineDirectory, "PiuLinkMicrophone");
     internal bool CanListDisplays => OperatingSystem.IsMacOSVersionAtLeast(13) && File.Exists(CapturePath);
     internal bool CanShareClipboard => File.Exists(Path.Combine(EngineDirectory, "PiuLinkClipboard"));
     internal bool IsAvailable => CanListDisplays && File.Exists(EnginePath);
@@ -177,7 +182,8 @@ internal sealed class MacHostRuntime : IDisposable
         }
     }
 
-    internal async Task StartAsync(uint? displayId, CancellationToken cancellationToken, bool shareClipboard = false)
+    internal async Task StartAsync(uint? displayId, CancellationToken cancellationToken, bool shareClipboard = false,
+        string? microphoneDeviceId = null)
     {
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -213,6 +219,12 @@ internal sealed class MacHostRuntime : IDisposable
             {
                 start.ArgumentList.Add("--display-id");
                 start.ArgumentList.Add(selectedDisplay.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            if (microphoneDeviceId is { } microphone)
+            {
+                if (!ValidMicrophoneId(microphone)) throw new ArgumentException("请选择兼容的虚拟麦克风。", nameof(microphoneDeviceId));
+                start.ArgumentList.Add("--microphone-device");
+                start.ArgumentList.Add(microphone);
             }
             var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var process = new Process { StartInfo = start };
@@ -542,6 +554,65 @@ internal sealed class MacHostRuntime : IDisposable
         return authorized;
     }
 
+    private static bool ValidMicrophoneId(string? value) =>
+        value is { Length: > 0 and <= 128 } && value.All(character => char.IsAsciiLetterOrDigit(character) || character is '_' or '-');
+
+    private static bool ValidMicrophoneName(string? value) =>
+        value is { Length: > 0 and <= 128 } && !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl);
+
+    internal async Task<IReadOnlyList<MacHostMicrophoneDevice>> ListMicrophonesAsync(CancellationToken cancellationToken)
+    {
+        if (!File.Exists(MicrophonePath)) return [];
+        var start = new ProcessStartInfo(MicrophonePath)
+        {
+            WorkingDirectory = EngineDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            ArgumentList = { "--list" }
+        };
+        using var process = Process.Start(start) ?? throw new IOException("无法启动虚拟麦克风查询组件。");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        try
+        {
+            var output = process.StandardOutput.ReadToEndAsync(deadline.Token);
+            var stderr = process.StandardError.ReadToEndAsync(deadline.Token);
+            await Task.WhenAll(output, stderr, process.WaitForExitAsync(deadline.Token)).ConfigureAwait(false);
+            if (process.ExitCode != 0) throw new IOException("无法枚举可用的虚拟麦克风。");
+            var devices = JsonSerializer.Deserialize<MacHostMicrophoneDevice[]>(await output.ConfigureAwait(false), ReplyJsonOptions);
+            if (devices == null || devices.Length > 16 ||
+                devices.Any(device => device is null || !ValidMicrophoneId(device.Id) || !ValidMicrophoneName(device.Name)) ||
+                devices.Select(device => device.Id).Distinct(StringComparer.Ordinal).Count() != devices.Length)
+                throw new IOException("虚拟麦克风组件返回了无效的设备列表。");
+            return devices;
+        }
+        catch (JsonException error)
+        {
+            throw new IOException("无法读取虚拟麦克风设备列表。", error);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                try { process.Kill(); }
+                catch (InvalidOperationException) when (process.HasExited) { }
+                await process.WaitForExitAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal async Task<MacHostMicrophoneStatus> ReadMicrophoneStatusAsync(CancellationToken cancellationToken)
+    {
+        var reply = await RequestAdminAsync<MicrophoneStatusReply>(MicrophoneStatusReplyPrefix,
+            request => $"microphone-status {request:D}", TimeSpan.FromSeconds(4), cancellationToken).ConfigureAwait(false);
+        if (!reply.Ok || (reply.Enabled
+            ? !ValidMicrophoneId(reply.DeviceId) || !ValidMicrophoneName(reply.DeviceName)
+            : reply.Active || reply.DeviceId != null || reply.DeviceName != null))
+            throw new IOException("主机未返回有效的麦克风状态。");
+        return new MacHostMicrophoneStatus(reply.Enabled, reply.DeviceId, reply.DeviceName, reply.Active);
+    }
+
     internal Task<MacHostInviteState> ListInvitesAsync(CancellationToken cancellationToken) =>
         UpdateInvitesAsync(request => $"invite-list {request:D}", false, cancellationToken);
 
@@ -754,6 +825,7 @@ internal sealed class MacHostRuntime : IDisposable
                 line.StartsWith(AccessReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(InputAccessReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(GamepadStatusReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(MicrophoneStatusReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(FilePeersReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(InviteReplyPrefix, StringComparison.Ordinal))
             {
