@@ -1,10 +1,12 @@
 use crate::{
     chrome::{self, Button, Chrome},
+    frame_pacing::FramePacer,
     ipc::{Bridge, MicrophoneState, MicrophoneStatus},
     mappings::{self, KeyMap},
     mouse::RelativeMouse,
     pads::Pads,
     stream_bar,
+    system_keys::{Policy as SystemKeyPolicy, SystemKeys, SYSTEM_KEY},
     virtual_pad::{VirtualPad, VirtualPadInput},
 };
 use piulink_windows_player::{
@@ -81,6 +83,10 @@ struct Config {
     show_performance_overlay: bool,
     #[serde(default)]
     show_virtual_gamepad: bool,
+    #[serde(default)]
+    capture_system_keys: String,
+    #[serde(default)]
+    frame_pacing: bool,
     #[serde(default)]
     color_range: String,
     #[serde(default)]
@@ -162,6 +168,9 @@ impl Config {
         };
         let mut version = [7, 1, 450, -1];
         if let Some(value) = &self.app_version {
+            if value.split('.').count() == 3 {
+                version[3] = 0;
+            }
             for (segment, component) in value.split('.').zip(&mut version) {
                 if let Ok(parsed) = segment.parse() {
                     *component = parsed;
@@ -243,6 +252,8 @@ struct State {
     surface_monitor: Cell<isize>,
     full_color_range: bool,
     enable_vsync: bool,
+    key_policy: SystemKeyPolicy,
+    system_keys: RefCell<Option<SystemKeys>>,
 }
 
 struct Controls {
@@ -267,6 +278,7 @@ struct Controls {
 struct Hooks {
     window: usize,
     frames: FrameSlot,
+    pacer: Option<FramePacer<Arc<Picture>>>,
     input: mpsc::Receiver<Input>,
     telemetry: Option<Bridge>,
     telemetry_name: Option<String>,
@@ -292,7 +304,13 @@ impl PlaybackHooks for Hooks {
     }
 
     fn frame(&mut self, frame: Nv12Frame) -> io::Result<()> {
-        self.publish_frame(frame.width, frame.height, frame.bytes, false)
+        self.publish_frame(
+            frame.width,
+            frame.height,
+            frame.bytes,
+            frame.timestamp,
+            false,
+        )
     }
 
     fn hdr_supported(&self) -> bool {
@@ -300,7 +318,13 @@ impl PlaybackHooks for Hooks {
     }
 
     fn hdr_frame(&mut self, frame: P010Frame) -> io::Result<()> {
-        self.publish_frame(frame.width, frame.height, frame.bytes, true)
+        self.publish_frame(
+            frame.width,
+            frame.height,
+            frame.bytes,
+            frame.timestamp,
+            true,
+        )
     }
 
     fn input(&mut self) -> Option<Input> {
@@ -410,23 +434,22 @@ impl Hooks {
         width: u32,
         height: u32,
         bytes: Vec<u8>,
+        timestamp: Option<i64>,
         hdr: bool,
     ) -> io::Result<()> {
         self.sequence += 1;
-        *self
-            .frames
-            .lock()
-            .map_err(|_| io::Error::other("Player frame queue unavailable"))? =
-            Some(Arc::new(Picture {
-                width,
-                height,
-                bytes,
-                serial: self.sequence,
-                hdr,
-                bitmap: OnceLock::new(),
-            }));
-        unsafe {
-            PostMessageW(self.window as HWND, NEW_FRAME, 0, 0);
+        let picture = Arc::new(Picture {
+            width,
+            height,
+            bytes,
+            serial: self.sequence,
+            hdr,
+            bitmap: OnceLock::new(),
+        });
+        if let Some(pacer) = &self.pacer {
+            pacer.submit(timestamp, picture);
+        } else {
+            show_picture(self.window, &self.frames, picture)?;
         }
         self.frame_count += 1;
         if let Some(name) = self.telemetry_name.take() {
@@ -474,6 +497,16 @@ impl Hooks {
         }
         Ok(())
     }
+}
+
+fn show_picture(window: usize, frames: &FrameSlot, picture: Arc<Picture>) -> io::Result<()> {
+    *frames
+        .lock()
+        .map_err(|_| io::Error::other("Player frame queue unavailable"))? = Some(picture);
+    unsafe {
+        PostMessageW(window as HWND, NEW_FRAME, 0, 0);
+    }
+    Ok(())
 }
 
 pub fn run() -> io::Result<()> {
@@ -536,6 +569,8 @@ pub fn run() -> io::Result<()> {
         surface_monitor: Cell::new(0),
         full_color_range: config.color_range == "full",
         enable_vsync: config.enable_vsync.unwrap_or(true),
+        key_policy: SystemKeyPolicy::from_setting(&config.capture_system_keys),
+        system_keys: RefCell::new(None),
         fullscreen_on_ready: Cell::new(matches!(
             config.display_mode.as_str(),
             "fullscreen" | "borderless"
@@ -623,9 +658,20 @@ pub fn run() -> io::Result<()> {
             false
         };
         let stop = state.stop.clone();
+        let pacer = if config.frame_pacing {
+            let frames = state.picture.clone();
+            let window = window as usize;
+            FramePacer::start(config.fps, move |picture| {
+                let _ = show_picture(window, &frames, picture);
+            })
+            .ok()
+        } else {
+            None
+        };
         let mut hooks = Hooks {
             window: window as usize,
             frames: state.picture.clone(),
+            pacer,
             input: inbox,
             telemetry: None,
             telemetry_name: name,
@@ -740,6 +786,7 @@ unsafe extern "system" fn wndproc(
                     .controls
                     .painting
                     .store(wparam != SIZE_MINIMIZED as usize, Ordering::Relaxed);
+                state.update_system_keys(window);
             }
             if let Some(video) = state
                 .video_bounds(window)
@@ -767,6 +814,7 @@ unsafe extern "system" fn wndproc(
                 if let Some(pad) = state.virtual_pad.borrow().as_ref() {
                     pad.set_enabled(true);
                 }
+                state.update_system_keys(window);
             }
             InvalidateRect(window, null(), 0);
         }
@@ -787,6 +835,7 @@ unsafe extern "system" fn wndproc(
         SESSION_ENDED if !state.playing.get() || wparam != 0 => {
             KillTimer(window, SPINNER);
             state.playing.set(false);
+            state.update_system_keys(window);
             if let Some(pad) = state.virtual_pad.borrow().as_ref() {
                 pad.set_enabled(false);
             }
@@ -810,14 +859,19 @@ unsafe extern "system" fn wndproc(
                 state.user_closed.set(true);
             }
             state.stop.store(true, Ordering::Release);
+            state.update_system_keys(window);
             state.release();
             state.surface.borrow_mut().take();
             DestroyWindow(window);
         }
         WM_DESTROY => PostQuitMessage(0),
-        WM_SETFOCUS => state.controls.focused.store(true, Ordering::Relaxed),
+        WM_SETFOCUS => {
+            state.controls.focused.store(true, Ordering::Relaxed);
+            state.update_system_keys(window);
+        }
         WM_KILLFOCUS => {
             state.controls.focused.store(false, Ordering::Relaxed);
+            state.update_system_keys(window);
             state.release();
         }
         WM_CAPTURECHANGED => state.pressed.set(Button::None),
@@ -842,10 +896,28 @@ unsafe extern "system" fn wndproc(
             }
             return DefWindowProcW(window, message, wparam, lparam);
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | SYSTEM_KEY => {
+            if message == SYSTEM_KEY && !state.controls.focused.load(Ordering::Relaxed) {
+                return 0;
+            }
             let code = wparam as u8;
-            let released = matches!(message, WM_KEYUP | WM_SYSKEYUP);
-            let modifiers = modifiers() | if lparam & (1 << 24) != 0 { 0x10 } else { 0 };
+            let released = if message == SYSTEM_KEY {
+                lparam & (1isize << 31) != 0
+            } else {
+                matches!(message, WM_KEYUP | WM_SYSKEYUP)
+            };
+            let mut modifiers = modifiers() | if lparam & (1 << 24) != 0 { 0x10 } else { 0 };
+            if message == SYSTEM_KEY && lparam & (1 << 29) != 0 {
+                modifiers |= 4;
+            }
+            if state
+                .keys
+                .borrow()
+                .iter()
+                .any(|&code| code == VK_LWIN as u8 || code == VK_RWIN as u8)
+            {
+                modifiers |= 8;
+            }
             if message == WM_SYSKEYDOWN && wparam == VK_F4 as usize {
                 return DefWindowProcW(window, message, wparam, lparam);
             }
@@ -1056,6 +1128,7 @@ impl State {
 
     unsafe fn open_menu(&self, window: HWND) {
         self.release();
+        self.suspend_system_keys();
         let controls = &self.controls;
         let bitrate_supported = controls.rate_supported.load(Ordering::Acquire);
         let state = stream_bar::MenuState {
@@ -1094,6 +1167,7 @@ impl State {
                 chrome.menu_anchor(area, self.windowed.get().is_some())
             });
         let action = stream_bar::native_menu(window, &state, anchor, microphone);
+        self.update_system_keys(window);
         match action.kind {
             1 => self.toggle_fullscreen(window),
             2 => {
@@ -1164,6 +1238,32 @@ impl State {
                 self.controls.microphone_intent.store(-1, Ordering::Release);
             }
             _ => {}
+        }
+    }
+
+    unsafe fn update_system_keys(&self, window: HWND) {
+        let target = if self.playing.get()
+            && !self.stop.load(Ordering::Relaxed)
+            && self.controls.focused.load(Ordering::Relaxed)
+            && IsIconic(window) == 0
+            && self.key_policy.captures(self.windowed.get().is_some())
+        {
+            window
+        } else {
+            null_mut()
+        };
+        let mut keys = self.system_keys.borrow_mut();
+        if keys.is_none() && !target.is_null() {
+            *keys = SystemKeys::start();
+        }
+        if let Some(keys) = keys.as_ref() {
+            keys.set_owner(target);
+        }
+    }
+
+    fn suspend_system_keys(&self) {
+        if let Some(keys) = self.system_keys.borrow().as_ref() {
+            keys.set_owner(null_mut());
         }
     }
 
@@ -1270,6 +1370,7 @@ impl State {
                 SWP_NOZORDER | SWP_FRAMECHANGED,
             );
         }
+        self.update_system_keys(window);
     }
 
     unsafe fn draw_surface(

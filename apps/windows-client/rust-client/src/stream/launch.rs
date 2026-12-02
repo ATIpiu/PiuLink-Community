@@ -6,7 +6,7 @@ use rand::{rngs::OsRng, RngCore};
 use roxmltree::{Document, Node};
 use serde::Serialize;
 use std::{
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -128,11 +128,13 @@ pub(super) fn negotiate<'a>(
     if node(root, result) != Some("1") {
         return Err("Host 未确认启动所选应用。".into());
     }
-    let rtsp_url = node(root, "sessionUrl0")
-        .filter(|url| valid_rtsp(url))
-        .ok_or("Host 没有返回有效的 RTSP 会话地址。")?
-        .to_owned();
     let peer = host.peer_addr();
+    let rtsp_url = session_url(
+        node(root, "sessionUrl0"),
+        status.app_version.as_deref(),
+        peer,
+    )
+    .ok_or("Host 没有返回有效的 RTSP 会话地址。")?;
     Ok(NegotiatedLaunch {
         endpoint,
         peer_address: match peer {
@@ -325,12 +327,34 @@ fn valid_rtsp(url: &str) -> bool {
     let Some((scheme, authority)) = url.split_once("://") else {
         return false;
     };
-    matches!(scheme, "rtsp" | "rtspenc")
+    matches!(scheme, "rtsp" | "rtspenc" | "rtspru")
         && !authority.is_empty()
         && authority.len() <= 4096
         && !authority
             .bytes()
             .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+}
+
+fn session_url(
+    advertised: Option<&str>,
+    version: Option<&str>,
+    mut peer: SocketAddr,
+) -> Option<String> {
+    if let Some(advertised) = advertised {
+        return valid_rtsp(advertised).then(|| advertised.to_owned());
+    }
+    let mut version = version?.split('.');
+    let major = version.next()?.parse::<u8>().ok()?;
+    version.next()?.parse::<u16>().ok()?;
+    let build = version.next()?.parse::<u16>().ok()?;
+    let platform = version
+        .next()
+        .map_or(Some(0), |value| value.parse::<i32>().ok())?;
+    if !(5..=7).contains(&major) || build >= 404 || platform < 0 {
+        return None;
+    }
+    peer.set_port(48010);
+    Some(format!("rtspru://{peer}"))
 }
 
 fn successful_xml(response: &HttpResponse) -> Result<Document<'_>, String> {
@@ -367,6 +391,28 @@ fn node<'a>(root: Node<'a, '_>, tag: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_legacy_game_stream_synthesizes_a_missing_rtsp_address() {
+        let peer = "[fe80::1%4]:47984".parse().unwrap();
+        assert_eq!(
+            session_url(None, Some("7.1.403.0"), peer).as_deref(),
+            Some("rtspru://[fe80::1%4]:48010")
+        );
+        for version in [
+            Some("7.1.404.0"),
+            Some("7.1.403.-1"),
+            Some("7.unknown"),
+            None,
+        ] {
+            assert!(session_url(None, version, peer).is_none());
+        }
+        assert!(session_url(Some("HTTPS://127.0.0.1"), Some("7.1.403.0"), peer).is_none());
+        assert_eq!(
+            session_url(Some("rtspru://127.0.0.1:48010"), Some("7.1.403.0"), peer).as_deref(),
+            Some("rtspru://127.0.0.1:48010")
+        );
+    }
 
     #[test]
     fn verified_peer_route_selects_the_shared_startup_budget_and_preserves_manual_mode() {

@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod chrome;
 #[cfg(windows)]
+mod frame_pacing;
+#[cfg(windows)]
 mod ipc;
 #[cfg(windows)]
 mod mappings;
@@ -13,6 +15,8 @@ mod pads;
 #[cfg(windows)]
 #[path = "../../portable/client_stream_bar.rs"]
 mod stream_bar;
+#[cfg(windows)]
+mod system_keys;
 #[cfg(windows)]
 mod virtual_pad;
 #[cfg(windows)]
