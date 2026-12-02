@@ -40,7 +40,7 @@ $requiredFiles = @('PiuLink.Engine.exe', 'PiuLink.Engine.Service.exe', 'dxgi-inf
 $rust = 'piulink-stream-service.exe' -in $files
 if ($RequireVendorCodecs -and !$rust) { throw 'Expected a native Rust Host for vendor codec verification.' }
 if ($PublicPreview) { $requiredFiles += 'piulink-device-access.required' }
-if ($RequireEngineRuntime -or $PublicPreview -or $WithVirtualDisplay) {
+if ($rust -or $RequireEngineRuntime -or $PublicPreview -or $WithVirtualDisplay) {
     $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
     $view.Execute()
     $locations = @{}
@@ -52,6 +52,9 @@ if ($RequireEngineRuntime -or $PublicPreview -or $WithVirtualDisplay) {
     $engineName = if ($rust) { 'piulink-stream-host.exe' } else { 'PiuLink.Engine.exe' }
     $engineDirectory = $locations[$engineName][-1]
     if ($PublicPreview -and $engineDirectory -notin @($locations['piulink-device-access.required'])) { throw 'Missing device access marker in the engine directory' }
+    if ($rust -and (!$engineDirectory -or $engineDirectory -notin @($locations['vcruntime140.dll']))) {
+        throw 'Missing Rust streaming service runtime in the engine directory: VCRUNTIME140.dll'
+    }
     if ($RequireEngineRuntime -and !$rust) {
         foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
             if ($engineDirectory -notin @($locations[$dll])) { throw "Missing engine-local runtime: $dll" }
@@ -187,6 +190,7 @@ if ($UseThisComputersMicrophone) {
 $view = $database.OpenView('SELECT `Action`, `Type`, `Target` FROM `CustomAction`')
 $view.Execute()
 $actions = @()
+$autoRegisterShare = $PublicPreview -and $packageVersion -ge [version]'0.2.229'
 $displayActions = @{
     InstallBundledVirtualDisplay = @{Type = 0xC22; Command = '--msi-install-display [ProductCode]'}
     RollbackBundledVirtualDisplay = @{Type = 0xD22; Command = '--msi-rollback-display [ProductCode]'}
@@ -204,8 +208,8 @@ while ($record = $view.Fetch()) {
         }
     }
     if ($packageVersion -ge [version]'0.2.102') {
-        if ($action -eq 'RegisterPiuLinkShareTarget' -and ($record.IntegerData(2) -band 64)) {
-            throw 'Share registration failures must be reported to Windows Installer.'
+        if ($action -eq 'RegisterPiuLinkShareTarget' -and [bool]($record.IntegerData(2) -band 64) -ne $autoRegisterShare) {
+            throw 'Unexpected ShareTarget registration failure policy.'
         }
         if ($action -in 'InstallBundledMicrophone','RollbackBundledMicrophone','CommitBundledMicrophone' -and
             !$record.StringData(3).Contains('[ProductCode]')) { throw "Missing microphone transaction identity: $action" }
@@ -217,10 +221,26 @@ if ($microphoneFree -and ($actions | Where-Object { $_ -in $micActions })) { thr
 if ($PublicPreview) {
     $view = $database.OpenView("SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action`='RegisterPiuLinkShareTarget'")
     $view.Execute()
-    if ($view.Fetch().StringData(1) -ne 'NOT (REMOVE~="ALL") AND PIULINK_REGISTER_SHARE=1') {
+    $expected = if ($autoRegisterShare) { 'NOT (REMOVE~="ALL") AND PIULINK_REGISTER_SHARE<>"0"' }
+        else { 'NOT (REMOVE~="ALL") AND PIULINK_REGISTER_SHARE=1' }
+    if ($view.Fetch().StringData(1) -ne $expected) {
         throw 'Unexpected ShareTarget registration condition for the public preview.'
     }
     $view.Close()
+}
+if ($packageVersion -ge [version]'0.2.229') {
+    $view = $database.OpenView('SELECT `Root`, `Key`, `Value` FROM `Registry`')
+    $view.Execute()
+    $shellEntry = $false
+    while ($record = $view.Fetch()) {
+        if ($record.IntegerData(1) -eq 2 -and
+            $record.StringData(2) -eq 'Software\Classes\*\shell\PiuLink.Send\command' -and
+            $record.StringData(3) -eq '"[INSTALLFOLDER]PiuLink.Host.exe" --send "%1"') {
+            $shellEntry = $true
+        }
+    }
+    $view.Close()
+    if (!$shellEntry) { throw 'The Host MSI must install the machine-wide Explorer file verb.' }
 }
 $requiredActions = @('RegisterPiuLinkShareTarget', 'UnregisterPiuLinkShareTarget')
 if ($nativeMicrophone) { $requiredActions += @('InstallBundledMicrophone','RollbackBundledMicrophone','CommitBundledMicrophone') }

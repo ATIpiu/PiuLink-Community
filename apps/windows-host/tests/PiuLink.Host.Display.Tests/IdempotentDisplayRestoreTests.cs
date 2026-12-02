@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Text.Json;
+using PiuLink.Host.Services;
 using static PiuLink.Host.Services.DisplayTopologyService;
 
 internal static class IdempotentDisplayRestoreTests
@@ -25,6 +26,16 @@ internal static class IdempotentDisplayRestoreTests
                 throw new Exception("Unexpected no-op recovery decision for " + condition);
         }
         Check(true, captured, "a journal snapshot already restored exactly");
+        var solePhysical = PhysicalDisplayRecoveryPolicy.RequiresDesktopRedrive(true, false, 1);
+        var multiplePhysical = PhysicalDisplayRecoveryPolicy.RequiresDesktopRedrive(true, false, 2);
+        var virtualPrivacy = PhysicalDisplayRecoveryPolicy.RequiresDesktopRedrive(true, true, 1);
+        var unresolved = PhysicalDisplayRecoveryPolicy.RequiresDesktopRedrive(true, null, 1);
+        if (!CanSkipRestore(saved, solePhysical, () => captured) ||
+            CanSkipRestore(saved, multiplePhysical, UnexpectedRead) ||
+            CanSkipRestore(saved, virtualPrivacy, UnexpectedRead) ||
+            CanSkipRestore(saved, unresolved, UnexpectedRead) ||
+            PhysicalDisplayRecoveryPolicy.RequiresDesktopRedrive(false, true, 2))
+            throw new Exception("An unchanged sole physical output should avoid redrive while exclusive topology changes remain protected.");
         var reordered = route;
         reordered.Source.ModeIndex = 1;
         reordered.Target.ModeIndex = 0;

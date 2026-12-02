@@ -1,4 +1,4 @@
-use super::{hdr, LiveCapture};
+use super::{cursor, hdr, LiveCapture};
 use crate::control_transport::Endpoint;
 use crate::video_control::{extension, Extension, RateRequest};
 use anyhow::{ensure, Context, Result};
@@ -22,12 +22,18 @@ impl RateControl {
         &mut self,
         operation: u32,
         value: u32,
+        cursor: &mut cursor::Session,
         endpoint: &Endpoint,
         key: &[u8; 16],
     ) -> Result<()> {
         match extension(operation, value) {
             Some(Extension::Reply(value)) => self.reply(operation, value, endpoint, key)?,
             Some(Extension::Capabilities) => self.capabilities_requested = true,
+            Some(Extension::CursorHidden(hidden)) => {
+                let ack = cursor.request(operation, hidden);
+                self.reply(operation, ack, endpoint, key)?;
+                eprintln!("Local cursor request: hidden={hidden}, acknowledgement={ack}");
+            }
             Some(Extension::CurrentBitrate) => self.bitrate_requested = true,
             Some(Extension::Change(request)) => {
                 if matches!(

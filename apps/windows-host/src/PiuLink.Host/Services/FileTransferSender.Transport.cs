@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Net.Security;
 using System.Security.Authentication;
@@ -12,10 +13,14 @@ internal static partial class FileTransferSender
 {
     internal static async Task SendToPeerAsync(Stream input, long size, string filename, string deviceId,
         string transferToken, string fingerprint, IEnumerable<string> addresses, X509Certificate2 identity,
-        Func<X509Certificate?, bool> isPaired, CancellationToken token, IProgress<(long Sent, long Total)>? progress = null)
+        Func<X509Certificate?, bool> isPaired, CancellationToken token, IProgress<(long Sent, long Total)>? progress = null,
+        IEnumerable<int>? tunnelPorts = null)
     {
         if (size is < 0 or > FileTransferServer.MaximumFileBytes) throw new IOException("文件不能超过 2 GiB。");
-        var connection = await ConnectToKnownAddressAsync(addresses, fingerprint, identity, isPaired, token).ConfigureAwait(false);
+        var endpoints = (tunnelPorts ?? []).Select(port => new IPEndPoint(IPAddress.Loopback, port))
+            .Concat(addresses.Where(address => IPAddress.TryParse(address, out _))
+                .Select(address => new IPEndPoint(IPAddress.Parse(address), FileTransferServer.Port)));
+        var connection = await ConnectToKnownAddressAsync(endpoints, fingerprint, identity, isPaired, token).ConfigureAwait(false);
         using var socket = connection.Client;
         await using var stream = connection.Stream;
         socket.NoDelay = true;
@@ -77,13 +82,11 @@ internal static partial class FileTransferSender
     }
 
     private static async Task<(TcpClient Client, SslStream Stream)> ConnectToKnownAddressAsync(
-        IEnumerable<string> knownAddresses, string fingerprint, X509Certificate2 identity,
+        IEnumerable<IPEndPoint> knownAddresses, string fingerprint, X509Certificate2 identity,
         Func<X509Certificate?, bool> isPaired, CancellationToken token)
     {
         Exception? lastError = null;
-        var addresses = new Queue<string>(knownAddresses
-            .Where(address => System.Net.IPAddress.TryParse(address, out _))
-            .Distinct(StringComparer.OrdinalIgnoreCase));
+        var addresses = new Queue<IPEndPoint>(knownAddresses.Distinct());
         using var race = CancellationTokenSource.CreateLinkedTokenSource(token);
         var attempts = new List<Task<(TcpClient Client, SslStream Stream)>>();
         Task nextAddress = Task.CompletedTask;
@@ -109,7 +112,7 @@ internal static partial class FileTransferSender
                     lastError = error;
                 }
             }
-            throw new IOException("所有已保存的收件设备地址均无法连接。请检查接收服务与网络，并在收件设备上打开这台主机以刷新地址。", lastError);
+            throw new IOException("无法通过当前 P2P 连接或已保存的网络地址连接手机。请确认手机上的 PiuLink 接收服务正在运行。", lastError);
         }
         finally
         {
@@ -126,9 +129,10 @@ internal static partial class FileTransferSender
     }
 
     private static async Task<(TcpClient Client, SslStream Stream)> ConnectAuthenticatedAsync(
-        string address, string fingerprint, X509Certificate2 identity, Func<X509Certificate?, bool> isPaired, CancellationToken token)
+        IPEndPoint endpoint, string fingerprint, X509Certificate2 identity,
+        Func<X509Certificate?, bool> isPaired, CancellationToken token)
     {
-        var ip = System.Net.IPAddress.Parse(address);
+        var ip = endpoint.Address;
         if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
         var socket = new TcpClient(ip.AddressFamily);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -136,10 +140,10 @@ internal static partial class FileTransferSender
         try
         {
             deadline.CancelAfter(TimeSpan.FromSeconds(4));
-            await socket.ConnectAsync(ip, FileTransferServer.Port, deadline.Token).ConfigureAwait(false);
+            await socket.ConnectAsync(ip, endpoint.Port, deadline.Token).ConfigureAwait(false);
             stream = FileTransferTls.Create(socket.GetStream(), fingerprint, isPaired);
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
-            await FileTransferTls.ConnectAsync(stream, identity, address, deadline.Token).ConfigureAwait(false);
+            await FileTransferTls.ConnectAsync(stream, identity, ip.ToString(), deadline.Token).ConfigureAwait(false);
             return (socket, stream);
         }
         catch

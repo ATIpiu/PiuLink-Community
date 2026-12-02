@@ -14,13 +14,11 @@ use std::{
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
-    },
+    sync::{atomic::Ordering, mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
+mod cursor;
 mod hdr;
 mod live_capture;
 mod rate_control;
@@ -50,8 +48,6 @@ pub(crate) fn announce_failure_code(error: &anyhow::Error) -> u16 {
         None => 461,
     }
 }
-
-static CURSOR_VISIBLE: AtomicBool = AtomicBool::new(true);
 
 #[derive(Clone, Copy)]
 pub struct Mode {
@@ -406,7 +402,7 @@ impl Drop for Capture {
 }
 impl Capture {
     fn sync_cursor(&mut self) {
-        let visible = CURSOR_VISIBLE.load(Ordering::Relaxed);
+        let visible = cursor::visible();
         if visible == self.cursor_visible {
             return;
         }
@@ -692,7 +688,7 @@ impl Capture {
         input: EncoderInput<'_>,
         deadline: Option<Instant>,
     ) -> Result<Self> {
-        let cursor_visible = CURSOR_VISIBLE.load(Ordering::Relaxed);
+        let cursor_visible = cursor::visible();
         if let DesktopSource::Native {
             method,
             index,
@@ -1251,6 +1247,7 @@ pub fn stream(
         cipher: VideoCipher::new(key).context("invalid video key")?,
     };
     let feeds = desktop.map(crate::session::DesktopLease::feeds);
+    let mut cursor = cursor::Session::begin();
     while !stop.load(Ordering::Acquire) && !last.expired() {
         while !stop.load(Ordering::Acquire) {
             let Some(event) = control.poll() else { break };
@@ -1266,7 +1263,7 @@ pub fn stream(
                     match input.receive(key, &packet)? {
                         Some(VideoRequest::Extension { operation, value }) => {
                             if mode.control_v13 {
-                                rates.receive(operation, value, &control, key)?;
+                                rates.receive(operation, value, &mut cursor, &control, key)?;
                             }
                         }
                         Some(VideoRequest::Invalidate { first, last }) => {
@@ -1291,8 +1288,11 @@ pub fn stream(
         ensure!(!control.is_aborted(), "control route aborted");
         input.flush_input()?;
         if input.take_cursor_toggle() {
-            let visible = !CURSOR_VISIBLE.fetch_xor(true, Ordering::Relaxed);
+            let visible = cursor::toggle_manually();
             eprintln!("Stream cursor visible: {visible}");
+        }
+        if let Some(operation) = cursor.take_revoked() {
+            rates.reply(operation, 2, &control, key)?;
         }
         if prepared_display {
             // A prepared route has its own authorized display control.

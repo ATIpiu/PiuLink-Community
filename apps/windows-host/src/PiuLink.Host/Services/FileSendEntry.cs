@@ -7,13 +7,26 @@ namespace PiuLink.Host.Services;
 internal static class FileSendEntry
 {
     private static string QueuePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiuLink", "send-queue");
-    public static void Register()
+    public static void RemoveLegacyRegistration()
     {
-        using var key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\*\shell\PiuLink.Send");
-        key.SetValue("", "发送到 PiuLink 手机");
-        key.SetValue("MultiSelectModel", "Single");
-        using var command = key.CreateSubKey("command");
-        command.SetValue("", $"\"{Environment.ProcessPath}\" --send \"%1\"");
+        const string verb = @"Software\Classes\*\shell\PiuLink.Send";
+        const string arguments = " --send \"%1\"";
+        try
+        {
+            using var installed = Registry.LocalMachine.OpenSubKey(verb + @"\command");
+            if (!string.Equals(installed?.GetValue(null) as string, $"\"{Environment.ProcessPath}\"{arguments}",
+                    StringComparison.OrdinalIgnoreCase))
+                return;
+
+            using var legacy = Registry.CurrentUser.OpenSubKey(verb + @"\command");
+            if (legacy?.GetValue(null) is string command &&
+                command.EndsWith("\\PiuLink.Host.exe\"" + arguments, StringComparison.OrdinalIgnoreCase))
+                Registry.CurrentUser.DeleteSubKeyTree(verb, throwOnMissingSubKey: false);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // The installed verb is still present if the user registry is read-only.
+        }
     }
     public static void Enqueue(string[] paths)
     {

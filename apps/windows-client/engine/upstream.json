@@ -7,7 +7,7 @@
   "qtVersion": "6.7.3",
   "qtArchitecture": "msvc2019_64",
   "msvcMinimumVersion": "14.40",
-  "piulinkRevision": 62,
+  "piulinkRevision": 63,
   "releaseReady": false,
   "license": "GPL-3.0-only",
   "patches": [
@@ -36,12 +36,17 @@
     "patches/0025-rust-virtual-gamepad-bridge.patch",
     "patches/0026-rust-host-selection.patch",
     "patches/0027-rust-decoder-fallback.patch",
-    "patches/0028-rust-decoder-capabilities.patch"
+    "patches/0028-rust-decoder-capabilities.patch",
+    "patches/0029-windows-local-cursor.patch"
   ],
   "dependencyPatches": [
     {
       "directory": "moonlight-common-c/moonlight-common-c",
       "patch": "patches/0002-integrated-control-protocol.patch"
+    },
+    {
+      "directory": "moonlight-common-c/moonlight-common-c",
+      "patch": "patches/0030-local-cursor-control-operation.patch"
     }
   ]
 }
