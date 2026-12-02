@@ -12,6 +12,7 @@ $receipt = Join-Path $results $(if ($SkipInstaller) { 'installed-suite-result.js
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class NativeSuiteCheck {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindow(string className, string title);
@@ -25,6 +26,16 @@ public static class NativeSuiteCheck {
     public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr capacity,
+        StringBuilder text, uint flags, uint timeout, out IntPtr result);
+    public static string ReadControlText(IntPtr window) {
+        if (window == IntPtr.Zero) return "";
+        var text = new StringBuilder(256);
+        IntPtr result;
+        return SendMessageTimeout(window, 0x000D, (IntPtr)text.Capacity, text, 3, 500, out result)
+            == IntPtr.Zero ? "" : text.ToString();
+    }
 }
 '@
 
@@ -121,6 +132,24 @@ try {
     [void][NativeSuiteCheck]::GetWindowThreadProcessId($access, [ref]$controllerPid)
     if ((Get-Process -Id $controllerPid).Path -ine $client) { throw 'Local access did not open the native controller.' }
     $report.NativeLocalAccess = $true
+    if ([version]$expected -ge [version]'0.2.244') {
+        Click-NativeButton $access 551
+        $deadline = (Get-Date).AddSeconds(18)
+        $listed = $null
+        do {
+            $status = [NativeSuiteCheck]::ReadControlText([NativeSuiteCheck]::GetDlgItem($access, 552))
+            if ($status -match '^已读取 (\d+) 台授权设备。$') {
+                $list = [NativeSuiteCheck]::GetDlgItem($access, 660)
+                if ($list -ne [IntPtr]::Zero -and [NativeSuiteCheck]::IsWindowVisible($list)) {
+                    $count = [NativeSuiteCheck]::SendMessage($list, 0x018B, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
+                    if ($count -eq [int]$Matches[1]) { $listed = $count; break }
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        } until ((Get-Date) -ge $deadline)
+        if ($null -eq $listed) { throw 'The native controller did not receive the installed Host authorized-device list.' }
+        $report.NativeAuthorizedDeviceCount = $listed
+    }
     $controller = Wait-NativeWindow 'PiuLinkRustClient' 'PiuLink 控制端' 10
     [void][NativeSuiteCheck]::PostMessage($access, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 250
