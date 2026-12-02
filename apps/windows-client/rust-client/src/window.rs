@@ -75,6 +75,7 @@ const FPS_PRESET: u16 = 135;
 const RESOLUTION_FIELD: u16 = 139;
 const FPS_FIELD: u16 = 140;
 const DEVICE_ROUTES: u16 = 141;
+const DEVICE_SSH: u16 = 142;
 const RESOLUTION_PRESETS: [(&str, &str); 4] = [
     ("720p", "1280x720"),
     ("1080p", "1920x1080"),
@@ -674,6 +675,7 @@ impl Window {
             }
             (HOST, BN_CLICKED) => self.open_local_access(),
             (DEVICE_ROUTES, BN_CLICKED) => self.open_device_routes(),
+            (DEVICE_SSH, BN_CLICKED) => self.open_ssh(),
             (LOAD, BN_CLICKED) => self.start(Action::LoadDevices, "正在刷新已保存的电脑…"),
             (DISCOVER, BN_CLICKED) => self.start(Action::Discover, "正在局域网搜索 PiuLink Host…"),
             (SAVE, BN_CLICKED) => {
@@ -799,6 +801,16 @@ impl Window {
             }
             Ok(None) => {}
             Err(error) => self.status(&error),
+        }
+    }
+
+    unsafe fn open_ssh(&self) {
+        let Some(profile) = self.selected().and_then(|device| device.id.as_deref()) else {
+            self.status("请先保存这台电脑，再设置 SSH。");
+            return;
+        };
+        if let Err(message) = settings::open_device_ssh(self.root, &self.executable, profile) {
+            self.status(&message);
         }
     }
 
@@ -1158,6 +1170,7 @@ struct Controls {
     host: HWND,
     edit_device: HWND,
     device_routes: HWND,
+    device_ssh: HWND,
     start_app: HWND,
     selected_detail: HWND,
     apps_title: HWND,
@@ -1256,6 +1269,7 @@ impl Controls {
             host: button(HOST, "允许连接本机"),
             edit_device: button(EDIT_DEVICE, "设备信息"),
             device_routes: button(DEVICE_ROUTES, "连接线路"),
+            device_ssh: button(DEVICE_SSH, "SSH/SFTP"),
             start_app: button(SELECTED_APP, "连接应用"),
             selected_detail: label(
                 SELECTED_DETAIL,
@@ -1334,6 +1348,7 @@ impl Controls {
             self.host,
             self.edit_device,
             self.device_routes,
+            self.device_ssh,
             self.start_app,
             self.discover,
             self.compatibility,
@@ -1490,6 +1505,7 @@ impl Controls {
         show(self.selected_detail, home, main + 27, 200, body - 190, 24);
         show(self.stream, home, main + 26, 250, 140, 44);
         show(self.file_transfer, home, main + 178, 250, 108, 44);
+        show(self.device_ssh, home, main + 298, 250, 100, 44);
         show(self.apps_title, home, main + 19, apps_y + 12, 110, 31);
         show(self.load_apps, home, width - 213, apps_y + 12, 84, 32);
         show(self.start_app, home, width - 119, apps_y + 12, 72, 32);

@@ -6,6 +6,8 @@ mod logs;
 mod profile;
 #[path = "settings/routes.rs"]
 mod routes;
+#[path = "settings/ssh.rs"]
+mod ssh;
 #[path = "settings/system.rs"]
 mod system;
 #[path = "settings/update.rs"]
@@ -38,6 +40,7 @@ use windows_sys::Win32::{
 
 pub(crate) use profile::edit_profile;
 pub(crate) use routes::edit_routes;
+pub(crate) use ssh::open_device_ssh;
 pub(crate) use system::{Appearance, Layout, Theme};
 pub(crate) const APPEARANCE_CHANGED: u32 = WM_APP + 20;
 
@@ -83,18 +86,24 @@ pub(crate) fn record_event(code: &str) {
 }
 
 pub(crate) unsafe fn open(owner: HWND, executable: &Path) -> Result<(), String> {
-    open_panel(owner, executable, Page::Appearance, None).map(|_| ())
+    open_panel(owner, executable, Page::Appearance, Context::Settings).map(|_| ())
 }
 
 pub(crate) unsafe fn open_local_access(owner: HWND, executable: &Path) -> Result<(), String> {
-    open_panel(owner, executable, Page::Access, None).map(|_| ())
+    open_panel(owner, executable, Page::Access, Context::Settings).map(|_| ())
+}
+
+enum Context {
+    Settings,
+    Routes(routes::Panel),
+    Ssh(Box<ssh::Panel>),
 }
 
 unsafe fn open_panel(
     owner: HWND,
     executable: &Path,
     page: Page,
-    routes: Option<routes::Panel>,
+    context: Context,
 ) -> Result<Option<Device>, String> {
     let class_name = wide("PiuLinkNativeSettings");
     let instance = GetModuleHandleW(null());
@@ -144,6 +153,7 @@ unsafe fn open_panel(
         wide(match page {
             Page::Access => "PiuLink · 允许连接本机",
             Page::Routes => "PiuLink · 连接线路",
+            Page::Ssh | Page::SshTerminal | Page::SshFiles => "PiuLink · SSH 与 SFTP",
             _ => "PiuLink · 应用设置",
         })
         .as_ptr(),
@@ -161,7 +171,7 @@ unsafe fn open_panel(
         return Err("无法打开 PiuLink 设置窗口。".into());
     }
     let state = Box::new(RefCell::new(Dialog::new(
-        hwnd, owner, executable, dpi, page, routes,
+        hwnd, owner, executable, dpi, page, context,
     )));
     SetWindowLongPtrW(
         hwnd,
@@ -177,6 +187,10 @@ unsafe fn open_panel(
                 SetTimer(hwnd, ACCESS_TIMER, 1800, None);
             }
             Page::Routes => state.load_routes(),
+            Page::Ssh => {
+                state.load_ssh_fields();
+                SetTimer(hwnd, ssh::TIMER, 50, None);
+            }
             _ => state.load_languages(),
         }
     }
@@ -187,6 +201,7 @@ unsafe fn open_panel(
         match page {
             Page::Access => ACCESS_NAME,
             Page::Routes => routes::LIST,
+            Page::Ssh => ssh::HOST,
             _ => APPEARANCE_TAB,
         } as i32,
     ));
@@ -202,7 +217,10 @@ unsafe fn open_panel(
             }
             break;
         }
-        if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize {
+        if message.message == WM_KEYDOWN
+            && message.wParam == VK_ESCAPE as usize
+            && GetDlgCtrlID(message.hwnd) != i32::from(ssh::TERMINAL)
+        {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
         } else if IsDialogMessageW(hwnd, &message) == 0 {
             TranslateMessage(&message);
@@ -230,6 +248,9 @@ enum Page {
     Access,
     InviteCode,
     Routes,
+    Ssh,
+    SshTerminal,
+    SshFiles,
 }
 
 struct Control {
@@ -243,6 +264,7 @@ struct Control {
 enum Typography {
     Body,
     Title,
+    Mono,
 }
 
 struct Palette {
@@ -288,6 +310,7 @@ enum Work {
     AccessUpdated(access::State, AccessReply),
     Languages(Option<access::Languages>, bool),
     Routes(routes::Outcome),
+    SshPublicKey(String),
 }
 
 #[derive(Clone, Copy)]
@@ -327,6 +350,7 @@ struct Dialog {
     languages: Option<access::Languages>,
     invite_code: Option<qrcode::QrCode>,
     routes: Option<routes::Panel>,
+    ssh: Option<Box<ssh::Panel>>,
     stage: UpdateStage,
     cancellation: Option<Arc<AtomicBool>>,
     send: mpsc::Sender<Result<Work, String>>,
@@ -340,10 +364,15 @@ impl Dialog {
         executable: &Path,
         dpi: i32,
         page: Page,
-        routes: Option<routes::Panel>,
+        context: Context,
     ) -> Self {
         let appearance = Appearance::load();
         let (send, receive) = mpsc::channel();
+        let (routes, ssh) = match context {
+            Context::Routes(routes) => (Some(routes), None),
+            Context::Ssh(ssh) => (None, Some(ssh)),
+            Context::Settings => (None, None),
+        };
         let mut dialog = Self {
             hwnd,
             owner,
@@ -359,7 +388,7 @@ impl Dialog {
             report_text: null_mut(),
             version_label: null_mut(),
             update_button: null_mut(),
-            installation: if matches!(page, Page::Access | Page::Routes) {
+            installation: if matches!(page, Page::Access | Page::Routes | Page::Ssh) {
                 None
             } else {
                 system::installation(executable)
@@ -369,6 +398,7 @@ impl Dialog {
             languages: None,
             invite_code: None,
             routes,
+            ssh,
             stage: UpdateStage::Ready,
             cancellation: None,
             send,
@@ -402,6 +432,7 @@ impl Dialog {
         match self.page {
             Page::Access => return self.initialize_access(),
             Page::Routes => return self.initialize_routes(),
+            Page::Ssh => return self.initialize_ssh(),
             _ => {}
         }
         for (index, (title, id)) in [
@@ -867,6 +898,9 @@ impl Dialog {
                 Page::Access => "允许连接本机",
                 Page::InviteCode => "邀请二维码",
                 Page::Routes => "连接线路",
+                Page::Ssh => "SSH 与 SFTP",
+                Page::SshTerminal => "SSH 终端",
+                Page::SshFiles => "SFTP 文件",
             },
         );
         self.layout();
@@ -886,6 +920,7 @@ impl Dialog {
             let font = match control.font {
                 Typography::Body => self.fonts.body,
                 Typography::Title => self.fonts.title,
+                Typography::Mono => GetStockObject(ANSI_FIXED_FONT) as HFONT,
             };
             SendMessageW(control.hwnd, WM_SETFONT, font as usize, 1);
             ShowWindow(
@@ -896,6 +931,9 @@ impl Dialog {
                     SW_HIDE
                 },
             );
+        }
+        if self.ssh.is_some() {
+            self.ssh_buttons();
         }
         InvalidateRect(self.hwnd, null(), 1);
     }
@@ -953,6 +991,9 @@ impl Dialog {
         }
         if self.page == Page::Routes {
             self.route_buttons();
+        }
+        if self.ssh.is_some() {
+            self.ssh_buttons();
         }
     }
 
@@ -1025,6 +1066,7 @@ impl Dialog {
             }
             Ok(Work::Uploaded(receipt)) => self.status(&format!("诊断已提交。报告编号 {receipt}")),
             Ok(Work::Routes(result)) => self.routes_complete(result),
+            Ok(Work::SshPublicKey(key)) => self.copy_ssh_key(&key),
             Ok(Work::Languages(list, saved)) => {
                 self.show_languages(list);
                 if saved {
@@ -1079,6 +1121,10 @@ impl Dialog {
     unsafe fn command(&mut self, id: u16) {
         if self.page == Page::Routes {
             self.route_command(id);
+            return;
+        }
+        if self.ssh.is_some() {
+            self.ssh_command(id);
             return;
         }
         match id {
@@ -1333,6 +1379,22 @@ unsafe extern "system" fn window_proc(
                     && matches!(dialog.page, Page::Access | Page::InviteCode) =>
             {
                 dialog.refresh_access(true);
+                return 0;
+            }
+            WM_TIMER if wparam == ssh::TIMER && dialog.ssh.is_some() => {
+                dialog.poll_ssh();
+                return 0;
+            }
+            WM_COMMAND
+                if wparam as u16 == ssh::FILE_LIST && (wparam >> 16) as u32 == LBN_SELCHANGE =>
+            {
+                dialog.ssh_buttons();
+                return 0;
+            }
+            WM_COMMAND
+                if wparam as u16 == ssh::FILE_LIST && (wparam >> 16) as u32 == LBN_DBLCLK =>
+            {
+                dialog.open_ssh_selection();
                 return 0;
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {

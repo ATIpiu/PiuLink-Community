@@ -28,6 +28,14 @@ impl Drop for ClipboardLock {
     }
 }
 
+pub(crate) unsafe fn read_text(owner: HWND) -> Option<String> {
+    if owner.is_null() || OpenClipboard(owner) == 0 {
+        return None;
+    }
+    let _locked = ClipboardLock;
+    read()
+}
+
 pub unsafe fn exchange(
     owner: HWND,
     expected: Option<u32>,

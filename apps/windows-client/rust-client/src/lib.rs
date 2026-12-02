@@ -10,6 +10,7 @@ mod native_files;
 mod native_session;
 mod profile_settings;
 mod settings;
+pub mod ssh;
 mod stream;
 mod window;
 mod window_style;

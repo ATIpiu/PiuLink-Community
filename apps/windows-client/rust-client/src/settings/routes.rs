@@ -1,4 +1,6 @@
-use super::{confirm, open_panel, set_text, wide, Bounds, Dialog, Page, Typography, Work, CLOSE};
+use super::{
+    confirm, open_panel, set_text, wide, Bounds, Context, Dialog, Page, Typography, Work, CLOSE,
+};
 use crate::{
     auth_dialog::field_text,
     commands::Device,
@@ -53,7 +55,7 @@ pub(crate) unsafe fn edit_routes(
         owner,
         executable,
         Page::Routes,
-        Some(Panel {
+        Context::Routes(Panel {
             profile: profile.to_owned(),
             applied: None,
             closing: false,
