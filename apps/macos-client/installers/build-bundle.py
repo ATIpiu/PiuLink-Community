@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import platform
 import plistlib
@@ -125,7 +126,7 @@ def give_apphost_build_uuid(executable):
     raise RuntimeError(f"Missing valid LC_UUID in {executable}")
 
 
-def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile):
+def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, preview_virtual_displays):
     target = f"{'aarch64' if arch == 'arm64' else arch}-apple-darwin"
     binaries = bundle / "Contents/MacOS"
     binaries.mkdir(parents=True)
@@ -154,6 +155,12 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile):
     sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture")
     sign(clipboard, identity, "--identifier", "labs.atipiu.piulink.mac.clipboard")
     sign(microphone, identity, "--identifier", "labs.atipiu.piulink.mac.microphone")
+    if preview_virtual_displays:
+        virtual_display = binaries / "PiuLinkVirtualDisplay"
+        run("xcrun", "clang", "-target", f"{arch}-apple-macos13.0", "-fobjc-arc", "-fblocks", "-O2",
+            "-framework", "CoreGraphics", "-framework", "Foundation", HOST / "VirtualDisplay.m", "-o", virtual_display)
+        run("xcrun", "lipo", virtual_display, "-verify_arch", arch)
+        sign(virtual_display, identity, "--identifier", "labs.atipiu.piulink.mac.virtual-display")
     # Give macOS a stable bundle identifier for the Host's privacy permissions.
     sign_host(bundle, identity, gamepad_profile)
     run("codesign", "--verify", "--strict", bundle)
@@ -162,6 +169,10 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile):
         run(capture, "--help")
         run(clipboard, "--help")
         run(microphone, "--help")
+        if preview_virtual_displays:
+            status = json.loads(subprocess.check_output([virtual_display, "--check"], timeout=5))
+            if not isinstance(status, dict) or not isinstance(status.get("available"), bool):
+                raise RuntimeError("The virtual display helper returned an invalid availability result.")
 
 
 def main():
@@ -175,6 +186,8 @@ def main():
                         help="local codesign identity (defaults to an ad hoc signature)")
     parser.add_argument("--host-gamepad-profile", type=Path,
                         help="Apple provisioning profile authorizing virtual HID for the Host executable")
+    parser.add_argument("--preview-virtual-displays", action="store_true",
+                        help="include the experimental virtual display helper for direct-distribution builds")
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("The native macOS Host and Client bundle must be built on macOS.")
@@ -241,7 +254,8 @@ def main():
             run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
                 "-parse-as-library", "-O", INSTALLERS / "DeviceSigner.swift", "-o", signer)
             sign(signer, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.device-signer")
-            build_host(helpers / "PiuLinkHost.app", version, arch, output / "rust-target", args.sign_identity, gamepad_profile)
+            build_host(helpers / "PiuLinkHost.app", version, arch, output / "rust-target", args.sign_identity,
+                       gamepad_profile, args.preview_virtual_displays)
             sign(bundle, args.sign_identity)
             run("codesign", "--verify", "--deep", "--strict", bundle)
             temporary_archive = stage / archive.name

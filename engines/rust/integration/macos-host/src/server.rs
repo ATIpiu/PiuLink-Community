@@ -14,6 +14,7 @@ use crate::{
     microphone, paired_clients,
     session::{LaunchApplication, Preparation, Sessions},
     transfer::{self, Receiver, SendTarget, TransferIdentity},
+    virtual_displays::VirtualDisplays,
 };
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -48,7 +49,7 @@ mod transfer_peers;
 use transfer_peers::{PairRequest, TransferPeers};
 
 const HELP: &str =
-    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--file-inbox DIR] [--microphone-device UID]";
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--file-inbox DIR] [--microphone-device UID] [--virtual-displays true|false]";
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
 const MAX_ACCESS_CLIENTS: usize = 8;
@@ -81,6 +82,7 @@ struct Options {
     clipboard: bool,
     file_inbox: Option<PathBuf>,
     microphone_device: Option<String>,
+    virtual_displays: bool,
 }
 
 impl Options {
@@ -95,6 +97,7 @@ impl Options {
         let mut clipboard = false;
         let mut file_inbox = None;
         let mut microphone_device = None;
+        let mut virtual_displays = false;
         while let Some(flag) = args.next() {
             let value = args
                 .next()
@@ -106,6 +109,11 @@ impl Options {
                 "--port" => port = value.parse()?,
                 "--name" => name = value,
                 "--microphone-device" => microphone_device = Some(value),
+                "--virtual-displays" => {
+                    virtual_displays = value
+                        .parse()
+                        .context("Virtual displays must be true or false")?
+                }
                 "--file-inbox" => {
                     let inbox = PathBuf::from(value);
                     ensure!(inbox.is_absolute(), "File inbox must be an absolute path");
@@ -150,6 +158,7 @@ impl Options {
             clipboard,
             file_inbox,
             microphone_device,
+            virtual_displays,
         })
     }
 }
@@ -217,6 +226,7 @@ pub(crate) fn run() -> Result<()> {
             }
         }
     });
+    let virtual_displays = VirtualDisplays::new(&options.capture, options.virtual_displays);
     let host = Arc::new(Host {
         enrollment_tls: enrollment_transport::tls(&identity)?,
         identity,
@@ -227,6 +237,7 @@ pub(crate) fn run() -> Result<()> {
         sessions: Sessions::new(options.capture, options.port, codecs, options.display),
         clipboard,
         microphone,
+        virtual_displays: Mutex::new(virtual_displays),
         files,
         name: options.name,
         bind: options.bind,
@@ -269,6 +280,7 @@ pub(crate) fn run() -> Result<()> {
         thread::sleep(Duration::from_millis(10));
     }
     host.sessions.shutdown();
+    host.virtual_displays.lock().unwrap().clear();
     Ok(())
 }
 
@@ -462,6 +474,7 @@ struct Host {
     sessions: Sessions,
     clipboard: Option<PathBuf>,
     microphone: Option<RemoteMicrophone>,
+    virtual_displays: Mutex<VirtualDisplays>,
     files: Option<FileTransfers>,
     name: String,
     bind: Ipv4Addr,
@@ -819,6 +832,12 @@ impl Host {
                         self.switch_display_command(request, parts);
                     }
                 }
+                Some(command @ ("virtual-list" | "virtual-create" | "virtual-remove")) => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let reply = self.virtual_display_command(command, parts);
+                        println!("Virtual displays reply {request} {reply}");
+                    }
+                }
                 Some("microphone-status") => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let reply = if parts.next().is_none() {
@@ -914,6 +933,71 @@ impl Host {
             "deviceName": device.map(|device| device.name.as_str()),
             "active": device.is_some_and(|device| device.active.load(Ordering::Acquire)),
         })
+    }
+
+    fn capture_inventory(&self) -> Result<Inventory> {
+        let mut inventory = Inventory::read(self.sessions.capture_path())?;
+        let owned: Vec<_> = self
+            .virtual_displays
+            .lock()
+            .unwrap()
+            .displays()
+            .into_iter()
+            .map(|display| display.id)
+            .collect();
+        inventory.mark_virtual(&owned);
+        Ok(inventory)
+    }
+
+    fn virtual_display_command<'a>(
+        &self,
+        command: &str,
+        mut parts: impl Iterator<Item = &'a str>,
+    ) -> Value {
+        let args = [parts.next(), parts.next(), parts.next()];
+        let extra = parts.next();
+        let number = |value: Option<&str>| value.and_then(|value| value.parse::<u32>().ok());
+        let result = match (command, args, extra) {
+            ("virtual-list", [None, None, None], None) => Ok(()),
+            ("virtual-create", args, None) => match args.map(number) {
+                [Some(width), Some(height), Some(fps)] => self
+                    .virtual_displays
+                    .lock()
+                    .unwrap()
+                    .create(width, height, fps),
+                _ => Err("invalid_request"),
+            },
+            ("virtual-remove", [Some(id), None, None], None) => {
+                match number(Some(id)).filter(|id| *id != 0) {
+                    Some(id) => self.remove_virtual_display(id),
+                    None => Err("invalid_request"),
+                }
+            }
+            _ => Err("invalid_request"),
+        };
+        let mut virtuals = self.virtual_displays.lock().unwrap();
+        let available = virtuals.available();
+        let displays = virtuals.displays();
+        match result {
+            Ok(()) => json!({"ok":true, "available":available, "displays":displays}),
+            Err(error) => {
+                json!({"ok":false, "available":available, "displays":displays, "error":error})
+            }
+        }
+    }
+
+    fn remove_virtual_display(&self, id: u32) -> std::result::Result<(), &'static str> {
+        let mut access = self.access.lock().unwrap();
+        access.expire();
+        if self.sessions.display_in_use(id)
+            || access
+                .pending_display
+                .as_ref()
+                .is_some_and(|lease| lease.display == id)
+        {
+            return Err("display_in_use");
+        }
+        self.virtual_displays.lock().unwrap().remove(id)
     }
 
     fn start_file_receiver(
@@ -1313,7 +1397,11 @@ impl Host {
         if thread::Builder::new()
             .name("piulink-display-switch".into())
             .spawn(move || {
-                let result = match host.sessions.switch_local_display(session, target) {
+                let ticket = {
+                    let _access = host.access.lock().unwrap();
+                    host.sessions.switch_local_display(session, target)
+                };
+                let result = match ticket {
                     Some(update) => update
                         .and_then(|ticket| ticket.wait())
                         .map(|display| (session, display.display))
@@ -1798,7 +1886,7 @@ impl Host {
                     Some(Err(_)) => (503, json!({"error": "clipboard_unavailable"})),
                 }
             }
-            ("GET", "/v1/displays") => match Inventory::read(self.sessions.capture_path()) {
+            ("GET", "/v1/displays") => match self.capture_inventory() {
                 Ok(inventory) => (200, inventory.response(fallback)),
                 Err(error) => {
                     eprintln!("Display inventory unavailable: {error}");
@@ -1809,7 +1897,7 @@ impl Host {
                 if self.sessions.busy() {
                     return Ok((409, json!({"error": "stream_active"})));
                 }
-                let inventory = match Inventory::read(self.sessions.capture_path()) {
+                let inventory = match self.capture_inventory() {
                     Ok(inventory) => inventory,
                     Err(error) => {
                         eprintln!("Display inventory unavailable: {error}");
@@ -1931,7 +2019,7 @@ impl Host {
         if let SessionAction::Unsupported(code) = action {
             return Ok(error(409, code));
         }
-        let inventory = match Inventory::read(self.sessions.capture_path()) {
+        let inventory = match self.capture_inventory() {
             Ok(inventory) => inventory,
             Err(_) => return Ok(error(503, "output_unavailable")),
         };
@@ -3195,6 +3283,7 @@ mod tests {
             sessions: Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None),
             clipboard: None,
             microphone: None,
+            virtual_displays: Mutex::new(VirtualDisplays::new(Path::new(""), false)),
             files: Some({
                 let files = FileTransfers::open(profile, DEFAULT_GAMESTREAM_PORT).unwrap();
                 files.ready.store(true, Ordering::Release);
@@ -3208,6 +3297,43 @@ mod tests {
             local_display_switch: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn owner_virtual_commands_refuse_removing_a_prepared_or_streaming_display() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let mut host = fixture_host(prepare_profile(&profile).unwrap(), &profile);
+        host.virtual_displays =
+            Mutex::new(crate::virtual_displays::tests::fixture(root.path(), true));
+        let list = || host.virtual_display_command("virtual-list", std::iter::empty());
+        assert_eq!(list(), json!({"ok":true,"available":true,"displays":[]}));
+        let created =
+            host.virtual_display_command("virtual-create", ["1280", "720", "60"].into_iter());
+        assert_eq!(
+            created,
+            json!({"ok":true,"available":true,"displays":[{"id":1280,"width":1280,"height":720,"fps":60}]})
+        );
+        let request = Uuid::new_v4();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let owner = b"virtual fixture";
+        let channel = observed_channel(owner, address, address, Protocol::Companion);
+        host.access.lock().unwrap().prepare(request, channel, 1280);
+        let remove = || host.virtual_display_command("virtual-remove", ["1280"].into_iter());
+        assert_eq!(remove()["error"], "display_in_use");
+        let preparation = host
+            .access
+            .lock()
+            .unwrap()
+            .consume(request, channel)
+            .unwrap();
+        let drained =
+            crate::session::tests::start_prepared_fixture(&host.sessions, owner, preparation);
+        assert_eq!(remove()["error"], "display_in_use");
+        host.sessions.shutdown();
+        assert_eq!(drained.try_recv(), Ok(()));
+        assert_eq!(remove(), json!({"ok":true,"available":true,"displays":[]}));
+        assert!(root.path().join("released-1280").exists());
     }
 
     #[test]

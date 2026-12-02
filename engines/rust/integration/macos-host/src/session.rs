@@ -262,6 +262,15 @@ impl Sessions {
         self.display
     }
 
+    /// The caller serializes display mutations with session admission.
+    pub(crate) fn display_in_use(&self, id: u32) -> bool {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        registry.active.as_ref().is_some_and(|active| {
+            active.switching.load(Ordering::Acquire) || active.display.load(Ordering::Acquire) == id
+        })
+    }
+
     pub(crate) fn codecs(&self) -> CodecSupport {
         self.codecs
     }

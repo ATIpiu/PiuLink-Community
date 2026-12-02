@@ -22,6 +22,8 @@ Mac Host 可将当前串流的手柄按键、方向键、摇杆和扳机映射�
 
 麦克风回传默认关闭。已安装 BlackHole 2ch 时，可在「本机被控 → 麦克风回传」开启并选择它，然后启动 Host。在需要录音的 Mac 应用里把输入设备选为 BlackHole 2ch，再在有麦克风回传功能的客户端开启麦克风。PiuLink 不会更改系统默认音频设备。macOS 14.2 或更新版本可让支持的客户端确认该虚拟麦克风是否正在被应用使用。
 
+在包含虚拟显示器助手的预览版中，解锁 Mac 并启动 Host 后，可从「本机被控 → 虚拟屏幕（预览）」创建额外屏幕。客户端可从屏幕列表选择它，或在串流中切到该屏。停止 Host 会移除由本次 Host 启动创建的虚拟屏幕。当前只有在本机界面才能创建或移除虚拟显示器。
+
 要在串流期间双向同步文字，在启动 Mac Host 前勾选「允许客户端共享文字剪贴板」，并在 Client 的「串流设置」勾选「串流时双向同步文字剪贴板」。Mac 默认关闭这项功能。共享仅在已认证的串流会话中生效，支持纯文本。
 
 同一网络中的已配对设备可用文件传输。手机或平板打开 PiuLink 并连接 Mac 后，在 Mac 的「本机被控 → 文件传输」刷新收件设备，选择文件发送。发到 Mac 的文件保存在「下载 → PiuLink」。第一次保存时如果 macOS 询问是否允许访问“下载”文件夹，请允许。文件接收使用 TCP 48012，单个文件最多 2 GiB。
@@ -63,6 +65,8 @@ python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64
 原生构建生成预览 ZIP。本机验证可在构建时传入 `--sign-identity <本机签名身份>`，使用 Apple Development 证书签名，再从「应用程序」启动。首次访问局域网时请允许 PiuLink。正式分发需要 Developer ID 签名和公证。Windows 交叉构建命令 `Build-Mac.ps1` 会生成客户端界面包。
 
 要打包 Host 的虚拟手柄支持，传入 Apple 为 `labs.atipiu.piulink.mac.host` 签发且带有 `com.apple.developer.hid.virtual.device` 授权的 `--host-gamepad-profile <配置文件>`，及该配置文件允许的 `--sign-identity`。默认预览包不含这项授权。
+
+为直接分发的开发预览包加入虚拟屏幕助手时，使用 `--preview-virtual-displays`。该助手依赖 macOS 未公开的接口，运行时会检查接口和桌面会话状态。
 
 打包参考：[Avalonia macOS 部署文档](https://docs.avaloniaui.net/docs/deployment/macos)。
 

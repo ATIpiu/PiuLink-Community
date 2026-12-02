@@ -49,6 +49,8 @@ mod server;
 mod session;
 #[cfg(target_os = "macos")]
 mod transfer;
+#[cfg(target_os = "macos")]
+mod virtual_displays;
 
 #[cfg(target_os = "macos")]
 #[path = "../../sunshine/announce.rs"]

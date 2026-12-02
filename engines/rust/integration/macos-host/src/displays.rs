@@ -17,6 +17,8 @@ struct Display {
     width: u32,
     height: u32,
     main: bool,
+    #[serde(skip)]
+    virtual_display: bool,
 }
 
 pub(crate) struct Inventory(Vec<Display>);
@@ -166,6 +168,12 @@ pub(crate) fn abort_request(body: &[u8]) -> Result<Uuid, SelectionError> {
 }
 
 impl Inventory {
+    pub(crate) fn mark_virtual(&mut self, ids: &[u32]) {
+        for display in &mut self.0 {
+            display.virtual_display = ids.contains(&display.id);
+        }
+    }
+
     pub fn read(capture: &Path) -> Result<Self> {
         let mut child = Command::new(capture)
             .arg("--list-displays")
@@ -224,15 +232,15 @@ impl Inventory {
             .enumerate()
             .map(|(index, display)| {
                 json!({
-                    "captureIndex": index,
-                    "deviceId": format!("macos:{}", display.id),
-                    "name": display_name(display, index),
-                    "isPrimary": display.main,
-                    "isVirtual": false,
-                    "width": display.width,
-                    "height": display.height,
-                    "isSelected": selected == Some(display.id),
-                })
+                        "captureIndex": index,
+                        "deviceId": format!("macos:{}", display.id),
+                        "name": display_name(display, index),
+                        "isPrimary": display.main,
+                "isVirtual": display.virtual_display,
+                        "width": display.width,
+                        "height": display.height,
+                        "isSelected": selected == Some(display.id),
+                    })
             })
             .collect();
         json!({
@@ -261,7 +269,7 @@ impl Inventory {
                     "key": format!("macos:{}", display.id),
                     "name": display_name(display, index),
                     "active": true,
-                    "virtual": false,
+                "virtual": display.virtual_display,
                     "capture": display.id == selected,
                 })
             })
@@ -311,7 +319,9 @@ impl Inventory {
 }
 
 fn display_name(display: &Display, index: usize) -> String {
-    if display.main {
+    if display.virtual_display {
+        format!("虚拟显示器 {}", index + 1)
+    } else if display.main {
         "主显示器".to_string()
     } else {
         format!("显示器 {}", index + 1)
@@ -359,6 +369,28 @@ mod tests {
                 .unwrap()
                 .display,
             1
+        );
+    }
+
+    #[test]
+    fn only_host_owned_displays_are_marked_virtual_and_remain_selectable() {
+        let mut inventory = inventory();
+        inventory.mark_virtual(&[2, 99]);
+        let inventory_json = inventory.response(Some(2));
+        assert_eq!(inventory_json["displays"].as_array().unwrap().len(), 2);
+        assert_eq!(inventory_json["displays"][0]["isVirtual"], false);
+        assert_eq!(inventory_json["displays"][1]["isVirtual"], true);
+        assert_eq!(inventory_json["supportsVirtualDesktopResize"], false);
+        let current = inventory.session_response(2, 1280, 720, 30);
+        assert_eq!(current["outputs"][1]["virtual"], true);
+        assert_eq!(current["outputs"][1]["capture"], true);
+        let selection = json!({"requestId": REQUEST, "deviceId": "macos:2"});
+        assert_eq!(
+            inventory
+                .selection(selection.to_string().as_bytes(), None)
+                .unwrap()
+                .display,
+            2
         );
     }
 

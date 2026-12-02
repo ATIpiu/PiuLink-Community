@@ -19,6 +19,8 @@ internal sealed record MacHostSession(Guid Id, string Address, int Width, int He
 internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, string? Error);
 internal sealed record MacHostMicrophoneDevice(string Id, string Name);
 internal sealed record MacHostMicrophoneStatus(bool Enabled, string? DeviceId, string? DeviceName, bool Active);
+internal sealed record MacHostVirtualDisplay(uint Id, int Width, int Height, int Fps);
+internal sealed record MacHostVirtualDisplayState(bool Ok, bool Available, MacHostVirtualDisplay[] Displays, string? Error);
 internal sealed record MacHostAccessSettings(bool Enabled, bool HasPassword, string HostFingerprint);
 internal sealed record MacHostAccessApproval(Guid Id, string Name, string Address, string? Fingerprint, bool CanTrust);
 internal sealed record MacHostInvitation(Guid Id, Guid HostId, string HostFingerprint, string[] Addresses,
@@ -59,6 +61,7 @@ internal sealed class MacHostRuntime : IDisposable
     private const string InputAccessReplyPrefix = "Input access reply ";
     private const string GamepadStatusReplyPrefix = "Gamepad status reply ";
     private const string MicrophoneStatusReplyPrefix = "Microphone status reply ";
+    private const string VirtualDisplaysReplyPrefix = "Virtual displays reply ";
     private const string InviteReplyPrefix = "Invite reply ";
     private const string FilePeersReplyPrefix = "File peers reply ";
     private const string FileSendReplyPrefix = "File send reply ";
@@ -106,6 +109,7 @@ internal sealed class MacHostRuntime : IDisposable
     private static string EnginePath => Path.Combine(EngineDirectory, "PiuLinkHost");
     private static string CapturePath => Path.Combine(EngineDirectory, "PiuLinkCapture");
     private static string MicrophonePath => Path.Combine(EngineDirectory, "PiuLinkMicrophone");
+    private static string VirtualDisplayPath => Path.Combine(EngineDirectory, "PiuLinkVirtualDisplay");
     internal bool CanListDisplays => OperatingSystem.IsMacOSVersionAtLeast(13) && File.Exists(CapturePath);
     internal bool CanShareClipboard => File.Exists(Path.Combine(EngineDirectory, "PiuLinkClipboard"));
     internal bool IsAvailable => CanListDisplays && File.Exists(EnginePath);
@@ -225,6 +229,11 @@ internal sealed class MacHostRuntime : IDisposable
                 if (!ValidMicrophoneId(microphone)) throw new ArgumentException("请选择兼容的虚拟麦克风。", nameof(microphoneDeviceId));
                 start.ArgumentList.Add("--microphone-device");
                 start.ArgumentList.Add(microphone);
+            }
+            if (File.Exists(VirtualDisplayPath))
+            {
+                start.ArgumentList.Add("--virtual-displays");
+                start.ArgumentList.Add("true");
             }
             var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var process = new Process { StartInfo = start };
@@ -613,6 +622,39 @@ internal sealed class MacHostRuntime : IDisposable
         return new MacHostMicrophoneStatus(reply.Enabled, reply.DeviceId, reply.DeviceName, reply.Active);
     }
 
+    internal Task<MacHostVirtualDisplayState> ListVirtualDisplaysAsync(CancellationToken cancellationToken) =>
+        RequestVirtualDisplaysAsync(request => $"virtual-list {request:D}", cancellationToken);
+
+    internal Task<MacHostVirtualDisplayState> CreateVirtualDisplayAsync(int width, int height, int fps,
+        CancellationToken cancellationToken)
+    {
+        if (width is < 320 or > 3840 || height is < 240 or > 2160 || width % 2 != 0 || height % 2 != 0 ||
+            fps is < 24 or > 120)
+            throw new ArgumentException("请选择支持的虚拟显示器模式。");
+        return RequestVirtualDisplaysAsync(request =>
+            FormattableString.Invariant($"virtual-create {request:D} {width} {height} {fps}"), cancellationToken);
+    }
+
+    internal Task<MacHostVirtualDisplayState> RemoveVirtualDisplayAsync(uint id, CancellationToken cancellationToken)
+    {
+        if (id == 0) throw new ArgumentException("请选择有效的虚拟显示器。", nameof(id));
+        return RequestVirtualDisplaysAsync(request => FormattableString.Invariant($"virtual-remove {request:D} {id}"),
+            cancellationToken);
+    }
+
+    private async Task<MacHostVirtualDisplayState> RequestVirtualDisplaysAsync(Func<Guid, string> command,
+        CancellationToken cancellationToken)
+    {
+        var reply = await RequestAdminAsync<MacHostVirtualDisplayState>(VirtualDisplaysReplyPrefix, command,
+            TimeSpan.FromSeconds(9), cancellationToken).ConfigureAwait(false);
+        if (reply.Displays is not { Length: <= 4 } screens ||
+            screens.Any(screen => screen is null || screen.Id == 0 || screen.Width is < 320 or > 3840 ||
+                screen.Height is < 240 or > 2160 || screen.Fps is < 24 or > 120) ||
+            screens.Select(screen => screen.Id).Distinct().Count() != screens.Length)
+            throw new IOException("主机返回了无效的虚拟显示器列表。");
+        return reply;
+    }
+
     internal Task<MacHostInviteState> ListInvitesAsync(CancellationToken cancellationToken) =>
         UpdateInvitesAsync(request => $"invite-list {request:D}", false, cancellationToken);
 
@@ -826,6 +868,7 @@ internal sealed class MacHostRuntime : IDisposable
                 line.StartsWith(InputAccessReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(GamepadStatusReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(MicrophoneStatusReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(VirtualDisplaysReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(FilePeersReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(InviteReplyPrefix, StringComparison.Ordinal))
             {

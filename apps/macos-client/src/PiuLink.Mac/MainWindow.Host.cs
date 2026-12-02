@@ -37,6 +37,7 @@ public sealed partial class MainWindow
         var (inviteCard, syncInvites, refreshInvites, stopInviteAsync) = CreateHostInviteCard(host, syncDeviceAccess, hasAccessPassword, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
         var microphone = new HostMicrophonePanel(host, lifetime.Token);
+        var virtualDisplays = new HostVirtualDisplayPanel(host, lifetime.Token);
         stopExternalInviteAsync = stopInviteAsync;
         var state = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
@@ -102,7 +103,8 @@ public sealed partial class MainWindow
         string? displayMessage = null;
         string? sessionMessage = null;
         string? switchDisplayMessage = null;
-        CaptureDisplayChoice[] physicalDisplays = [];
+        CaptureDisplayChoice[] availableDisplays = [];
+        Task? captureRefresh = null;
 
         void RefreshHostState()
         {
@@ -112,6 +114,7 @@ public sealed partial class MainWindow
             pinCard.IsVisible = !optedInToAccess;
             bool running = host.IsRunning;
             microphone.Sync(running, changing);
+            virtualDisplays.Sync(running && !changing, activeSession?.DisplayId);
             syncFiles(running && !changing);
             string? request = host.PendingPairing;
             if (displayedRequest != request)
@@ -188,10 +191,10 @@ public sealed partial class MainWindow
             bool canVisitDisplays = sessionDisplayControls.IsVisible && !changing && !readingSession &&
                 !confirmingDisconnect && !refreshingDisplays && host.CanListDisplays;
             currentDisplayHint.Text = activeDisplayId is { } currentId
-                ? "正在采集：" + (physicalDisplays.FirstOrDefault(display => display.Id == currentId)?.Label ?? $"屏幕 {currentId}")
+                ? "正在采集：" + (availableDisplays.FirstOrDefault(display => display.Id == currentId)?.Label ?? $"屏幕 {currentId}")
                 : null;
             refreshSessionDisplays.IsEnabled = canVisitDisplays;
-            sessionDisplay.IsEnabled = canVisitDisplays && physicalDisplays.Length > 0;
+            sessionDisplay.IsEnabled = canVisitDisplays && availableDisplays.Length > 0;
             switchDisplay.IsEnabled = sessionDisplay.IsEnabled &&
                 sessionDisplay.SelectedItem is CaptureDisplayChoice { Id: { } target } && target != activeDisplayId;
             switchDisplayHint.Text = switchDisplayMessage;
@@ -216,7 +219,16 @@ public sealed partial class MainWindow
             toggleDevice.Content = selected is { Enabled: false } ? "启用设备" : "停用设备";
         }
 
-        async Task UpdateCaptureDisplaysAsync()
+        Task UpdateCaptureDisplaysAsync() => captureRefresh is { IsCompleted: false } pending
+            ? pending : captureRefresh = ReadCaptureDisplaysAsync();
+
+        async Task RefreshCaptureInventoryAfterVirtualChangeAsync()
+        {
+            if (captureRefresh is { IsCompleted: false } pending) await pending;
+            await UpdateCaptureDisplaysAsync();
+        }
+
+        async Task ReadCaptureDisplaysAsync()
         {
             if (closed || changing || refreshingDisplays || !host.CanListDisplays) return;
             refreshingDisplays = true;
@@ -230,12 +242,13 @@ public sealed partial class MainWindow
                 var activeSelection = (sessionDisplay.SelectedItem as CaptureDisplayChoice)?.Id ?? activeSession?.DisplayId;
                 foreach (var display in displays.OrderByDescending(item => item.Main).ThenBy(item => item.Y).ThenBy(item => item.X))
                 {
-                    string name = display.Main ? "主屏幕" : $"屏幕 {choices.Count}";
+                    string name = virtualDisplays.Contains(display.Id) ? $"虚拟屏幕 {display.Id}"
+                        : display.Main ? "主屏幕" : $"屏幕 {choices.Count}";
                     choices.Add(new CaptureDisplayChoice(display.Id, $"{name} · {display.Width} × {display.Height}"));
                 }
-                physicalDisplays = choices.Skip(1).ToArray();
-                sessionDisplay.ItemsSource = physicalDisplays;
-                sessionDisplay.SelectedItem = physicalDisplays.FirstOrDefault(choice => choice.Id == activeSelection);
+                availableDisplays = choices.Skip(1).ToArray();
+                sessionDisplay.ItemsSource = availableDisplays;
+                sessionDisplay.SelectedItem = availableDisplays.FirstOrDefault(choice => choice.Id == activeSelection);
                 if (selected?.Id is { } selectedId && !choices.Any(choice => choice.Id == selectedId))
                     choices.Add(selected with { Available = false });
                 captureDisplay.ItemsSource = choices;
@@ -248,7 +261,7 @@ public sealed partial class MainWindow
                 if (!closed)
                 {
                     displayMessage = "读取屏幕失败：" + error.Message;
-                    physicalDisplays = [];
+                    availableDisplays = [];
                     sessionDisplay.ItemsSource = null;
                     if (activeSession is not null) switchDisplayMessage = "无法读取可用屏幕。请刷新后重试。";
                 }
@@ -348,7 +361,7 @@ public sealed partial class MainWindow
             activeSession = snapshot;
             if (previous?.Id != snapshot?.Id) switchDisplayMessage = null;
             if (previous?.Id != snapshot?.Id || previous?.DisplayId != snapshot?.DisplayId)
-                sessionDisplay.SelectedItem = physicalDisplays.FirstOrDefault(choice => choice.Id == snapshot?.DisplayId);
+                sessionDisplay.SelectedItem = availableDisplays.FirstOrDefault(choice => choice.Id == snapshot?.DisplayId);
         }
 
         async Task SwitchSessionDisplayAsync()
@@ -484,6 +497,7 @@ public sealed partial class MainWindow
                 await RefreshInputAccessAsync();
                 await RefreshGamepadSupportAsync();
                 await microphone.RefreshStatusAsync();
+                await virtualDisplays.RefreshAsync();
                 await refreshDeviceAccess();
                 await refreshInvites();
                 await UpdateSessionAsync();
@@ -537,6 +551,7 @@ public sealed partial class MainWindow
 
         launch.Click += async (_, _) => await ChangeHostStateAsync(true);
         microphone.ConfigurationChanged += RefreshHostState;
+        virtualDisplays.RefreshCaptureInventory = RefreshCaptureInventoryAfterVirtualChangeAsync;
         stop.Click += async (_, _) => await ChangeHostStateAsync(false);
         refreshDisplays.Click += async (_, _) => await UpdateCaptureDisplaysAsync();
         refreshSessionDisplays.Click += async (_, _) =>
@@ -606,6 +621,7 @@ public sealed partial class MainWindow
         page.Children.Add(microphone.View);
         page.Children.Add(publishedAppsCard);
         page.Children.Add(Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)));
+        page.Children.Add(virtualDisplays.View);
         page.Children.Add(Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")));
         page.Children.Add(CreateHostWakeCard());
         page.Children.Add(accessCard);
@@ -637,6 +653,7 @@ public sealed partial class MainWindow
             await UpdateCaptureDisplaysAsync();
             await microphone.RefreshDevicesAsync();
             await microphone.RefreshStatusAsync();
+            await virtualDisplays.RefreshAsync();
             await RefreshInputAccessAsync();
             await refreshDeviceAccess();
             await refreshInvites();
@@ -650,6 +667,7 @@ public sealed partial class MainWindow
             RefreshAddresses();
             RefreshHostState();
             await RefreshInputAccessAsync();
+            if (hostPageVisible) await virtualDisplays.RefreshAsync();
         };
         Closed += (_, _) =>
         {

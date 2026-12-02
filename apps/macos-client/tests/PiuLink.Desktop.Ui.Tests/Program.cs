@@ -122,6 +122,9 @@ internal static class Program
                     "Mac Host shows an overview and disables disconnect without a current session");
                 Check(!Control<Button>("切换串流屏幕").IsEffectivelyVisible && !Control<Button>("切换串流屏幕").IsEnabled,
                     "Mac Host only offers the live display switch for a verified active stream");
+                Check(!Control<Button>("创建虚拟屏幕").IsEnabled && !Control<Button>("移除虚拟屏幕").IsEnabled &&
+                      !Control<Button>("刷新虚拟屏幕").IsEnabled,
+                    "Mac virtual displays require a running and verified Host preview and do not start automatically");
                 Check(!Control<Button>("刷新发布列表").IsEnabled && !Control<Button>("发布应用").IsEnabled &&
                       !Control<Button>("取消发布").IsEnabled,
                     "Mac published-app management requires a running Host");
