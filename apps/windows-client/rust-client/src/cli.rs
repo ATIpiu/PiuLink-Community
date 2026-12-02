@@ -424,6 +424,7 @@ fn play(
             label: label.as_deref(),
             invite: route.tunnel.as_ref().map(stream::InviteAccess::from_route),
             auto_reconnect: false,
+            report_route_failure: false,
             reconnect_to: None,
             paired_route: route.paired_peer.as_ref(),
             reconfigure: None,

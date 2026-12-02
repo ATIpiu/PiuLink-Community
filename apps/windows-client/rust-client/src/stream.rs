@@ -11,7 +11,7 @@ mod tests;
 
 use crate::{
     commands::{Answer, Application, Display, Prompt, Reply, StreamSettings},
-    native_session::{stream_advertisement, PairedHost},
+    native_session::{stream_advertisement_cancellable, PairedHost},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -72,6 +72,7 @@ pub(crate) struct StreamRequest<'a> {
     pub label: Option<&'a str>,
     pub invite: Option<InviteAccess<'a>>,
     pub auto_reconnect: bool,
+    pub report_route_failure: bool,
     pub reconnect_to: Option<&'a RecoveryPeer>,
     pub paired_route: Option<&'a PairedHost>,
     pub reconfigure: Option<&'a ReconfigureControl>,
@@ -81,6 +82,7 @@ pub(crate) struct StreamRequest<'a> {
 
 enum PlaybackEnd {
     Closed,
+    RouteUnavailable(String),
     Interrupted(RecoveryPeer),
     Reconfigure(RecoveryPeer),
 }
@@ -243,6 +245,7 @@ pub(crate) fn run(
     }
     match result {
         Ok(PlaybackEnd::Closed) => Ok(Reply::StreamClosed),
+        Ok(PlaybackEnd::RouteUnavailable(error)) => Ok(Reply::StreamRouteUnavailable(error)),
         Ok(PlaybackEnd::Interrupted(peer)) => Ok(Reply::StreamInterrupted(peer)),
         Ok(PlaybackEnd::Reconfigure(peer)) => Ok(Reply::StreamReadyToReconfigure(peer)),
         Err(error) if error == CANCELLED => Ok(Reply::Cancelled),
@@ -286,9 +289,15 @@ fn run_stream(
     let label = request.label.unwrap_or(&address);
     let announcement = match request.paired_route {
         Some(peer) => peer.advertisement(),
-        None => {
-            stream_advertisement(&address).inspect_err(|_| log_failure(cancel, "connect.host"))?
-        }
+        None => match stream_advertisement_cancellable(&address, Some(cancel))
+            .inspect_err(|_| log_failure(cancel, "connect.host"))
+        {
+            Ok(announcement) => announcement,
+            Err(error) if request.report_route_failure => {
+                return Ok(PlaybackEnd::RouteUnavailable(error))
+            }
+            Err(error) => return Err(error),
+        },
     };
     let reconnected_host = if let Some(expected) = request
         .reconnect_to

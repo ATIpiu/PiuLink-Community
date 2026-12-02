@@ -106,6 +106,7 @@ pub enum Action {
         target: String,
         app: String,
         app_id: Option<u32>,
+        route_id: Option<uuid::Uuid>,
         display: Option<String>,
         settings: StreamSettings,
         privacy: bool,
@@ -126,6 +127,7 @@ pub enum Reply {
     Apps(Vec<Application>),
     Displays(Vec<Display>),
     StreamClosed,
+    StreamRouteUnavailable(String),
     StreamInterrupted(crate::stream::RecoveryPeer),
     StreamReadyToReconfigure(crate::stream::RecoveryPeer),
     Woken,
@@ -244,6 +246,7 @@ impl Backend {
                 target,
                 app,
                 app_id,
+                route_id,
                 display,
                 settings,
                 privacy,
@@ -252,6 +255,14 @@ impl Backend {
             } => {
                 let mut reconnect_to: Option<crate::stream::RecoveryPeer> = None;
                 let profile_id = target.parse().ok();
+                let offer_history =
+                    route_id.is_none() && profile_id.is_some() && reconfigure_from.is_none();
+                let resolve = || match route_id {
+                    Some(id) => {
+                        devices::routes::resolve_explicit_for_stream(target, *id, cancelled)
+                    }
+                    None => devices::routes::resolve_for_stream(target, cancelled),
+                };
                 for (attempt, delay) in [None, Some(2), Some(5), Some(10)].into_iter().enumerate() {
                     if cancelled.load(Ordering::Relaxed) {
                         return Ok(Reply::Cancelled);
@@ -264,17 +275,16 @@ impl Backend {
                             return Ok(Reply::Cancelled);
                         }
                     }
-                    let route = match devices::routes::resolve_for_stream(target, cancelled) {
+                    let route = match resolve() {
                         Ok(endpoint) => endpoint,
+                        Err(_) if cancelled.load(Ordering::Acquire) => return Ok(Reply::Cancelled),
                         Err(_) if delay.is_some() => continue,
+                        Err(error) if offer_history => {
+                            return Ok(Reply::StreamRouteUnavailable(error))
+                        }
                         Err(error) => return Err(error),
                     };
                     if delay.is_some() {
-                        if route.paired_peer.is_none()
-                            && native_session::stream_advertisement(&route.address).is_err()
-                        {
-                            continue;
-                        }
                         status(format!("正在重新连接远端桌面（{attempt}/3）…"));
                     }
                     let result = crate::stream::run(
@@ -294,6 +304,7 @@ impl Backend {
                                 .as_ref()
                                 .map(crate::stream::InviteAccess::from_route),
                             auto_reconnect: true,
+                            report_route_failure: offer_history || delay.is_some(),
                             reconnect_to: reconnect_to.as_ref().or(reconfigure_from.as_ref()),
                             paired_route: route.paired_peer.as_ref(),
                             reconfigure: Some(reconfigure),
@@ -320,11 +331,16 @@ impl Backend {
                     );
                     match result {
                         Ok(Reply::StreamInterrupted(peer)) => reconnect_to = Some(peer),
+                        Ok(Reply::StreamRouteUnavailable(_)) if delay.is_some() => continue,
                         result => return result,
                     }
                 }
                 return if cancelled.load(Ordering::Relaxed) {
                     Ok(Reply::Cancelled)
+                } else if offer_history {
+                    Ok(Reply::StreamRouteUnavailable(
+                        "自动重连已结束。请检查远端电脑和网络，或选择一条历史线路。".into(),
+                    ))
                 } else {
                     Err("自动重连已结束，请检查远端电脑和网络后重试。".into())
                 };

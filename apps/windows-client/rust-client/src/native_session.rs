@@ -60,7 +60,14 @@ pub(crate) struct StreamAdvertisement {
 }
 
 pub(crate) fn stream_advertisement(address: &str) -> Result<StreamAdvertisement, String> {
-    let (endpoint, peer, status) = discover_endpoint(address, None)?;
+    stream_advertisement_cancellable(address, None)
+}
+
+pub(crate) fn stream_advertisement_cancellable(
+    address: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<StreamAdvertisement, String> {
+    let (endpoint, peer, status) = discover_endpoint(address, cancel)?;
     Ok(StreamAdvertisement {
         host_id: status.id,
         host: endpoint.host,
