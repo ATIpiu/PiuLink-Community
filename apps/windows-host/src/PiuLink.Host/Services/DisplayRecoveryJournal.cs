@@ -373,9 +373,17 @@ internal static class DisplayRecoveryJournal
                     return false;
                 }
                 if (entry.ManagedVirtual is { InitiallyEnabled: false, DriverRestored: false } managed) {
-                    await RestoreManagedDriverAsync(api, credential!);
+                    try { await RestoreManagedDriverAsync(api, credential!); }
+                    catch (Exception error) when (error is IOException or System.Net.Http.HttpRequestException or
+                                                  System.ComponentModel.Win32Exception or TaskCanceledException)
+                    {
+                        // The desktop is already restored. Keep the transaction eligible for recovery
+                        // whenever the supervised adapter and its CCD state become reachable again.
+                        Save(entry with { Phase = "AwaitingEngine", Fault = error.Message });
+                        return false;
+                    }
                     entry = entry with { ManagedVirtual = managed with { DriverRestored = true } };
-                    Save(entry with { Phase = "AwaitingEngine" });
+                    Save(entry with { Phase = "AwaitingEngine", Fault = null });
                 }
                 var state = await api.GetOverviewAsync(credential!.Username, credential.Secret);
                 if (state.HasActiveStreams) throw new IOException("A stream became active during recovery.");
@@ -425,9 +433,21 @@ internal static class DisplayRecoveryJournal
         if (!DisplayTopologyService.CanDisableManagedVirtualDisplay(ManagedVirtualAdapterInstance))
             throw new IOException("Windows has not confirmed a physical desktop without the managed virtual display.");
         var status = await api.ManagedVirtualDisplayAsync("disable", credential.Username, credential.Secret, CancellationToken.None);
-        if (!status.Available || status.Enabled ||
-            !DisplayTopologyService.CanDisableManagedVirtualDisplay(ManagedVirtualAdapterInstance))
+        if (!status.Available || status.Enabled)
             throw new IOException("Windows did not confirm that the managed virtual display was disabled.");
+
+        // Windows can report the devnode disabled before the monitor departs CCD.
+        // Check connected paths as well as active paths so a detached tile is not a successful release.
+        var departure = Stopwatch.StartNew();
+        do
+        {
+            if (DisplayTopologyService.CanDisableManagedVirtualDisplay(ManagedVirtualAdapterInstance) &&
+                DisplayTopologyService.ManagedVirtualTargets(ManagedVirtualAdapterInstance).Length == 0)
+                return;
+            await Task.Delay(125);
+        }
+        while (departure.Elapsed < TimeSpan.FromSeconds(3));
+        throw new IOException("Windows did not confirm that the managed virtual monitor departed the desktop.");
     }
 
     internal const string ManagedVirtualAdapterInstance = @"ROOT\DISPLAY\PIULINK";
