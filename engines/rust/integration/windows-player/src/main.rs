@@ -7,6 +7,8 @@ mod frame_pacing;
 #[cfg(windows)]
 mod ipc;
 #[cfg(windows)]
+mod loading;
+#[cfg(windows)]
 mod mappings;
 #[cfg(windows)]
 mod mouse;
