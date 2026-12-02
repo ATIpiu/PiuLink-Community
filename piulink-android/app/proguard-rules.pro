@@ -13,14 +13,9 @@
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
 -dontwarn okio.**
 
-# BouncyCastle
--keep class org.bouncycastle.jcajce.provider.asymmetric.* {*;}
--keep class org.bouncycastle.jcajce.provider.asymmetric.util.* {*;}
--keep class org.bouncycastle.jcajce.provider.asymmetric.rsa.* {*;}
--keep class org.bouncycastle.jcajce.provider.digest.** {*;}
--keep class org.bouncycastle.jcajce.provider.symmetric.** {*;}
--keep class org.bouncycastle.jcajce.spec.* {*;}
--keep class org.bouncycastle.jce.** {*;}
+# GameStream client identity generation calls this JNI entry directly.
+-keepclasseswithmembernames class com.limelight.binding.crypto.AndroidCryptoProvider { native <methods>; }
+
 -dontwarn javax.naming.**
 
 # jMDNS

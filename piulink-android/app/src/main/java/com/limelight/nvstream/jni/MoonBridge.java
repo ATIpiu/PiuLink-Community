@@ -355,6 +355,15 @@ public class MoonBridge {
                                               int colorSpace, int colorRange);
 
     public static native void stopConnection();
+    public static native int rustViewportSize();
+    public static native boolean rustViewportUpdate(java.nio.ByteBuffer state, int operation,
+            float a, float b, float c, float d, float e, float f, boolean flag);
+    public static native float rustViewportApproach(float shown, float target, float elapsedMs, float responseMs);
+    public static native int rustPinchClassify(float change, double travel, int slop);
+    public static native long[] rustCrashFrames(byte[] tombstone);
+    public static native int rustDisplayRouteAction(boolean virtualTarget, boolean captured,
+            boolean exclusive, boolean superScreenProfile, boolean active, boolean liveSupported,
+            boolean protectedSession);
     public static native int[] rustStreamModeChoices(int width, int height, int fps, boolean frameRates);
     public static native int rustStreamBitrateStatus(int target, int ack, long elapsedMs);
     public static native int rustDecoderRecovery(int current, int exceptionKind);

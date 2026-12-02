@@ -55,39 +55,17 @@ public class RelativeTouchContext implements TouchContext {
         }
     };
 
-    // Indexed by MouseButtonPacket.BUTTON_XXX - 1
-    private final Runnable[] buttonUpRunnables = new Runnable[] {
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_MIDDLE);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_X1);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_X2);
-                }
-            }
-    };
+    private final Runnable releaseLeftTap = () -> releaseTap(MouseButtonPacket.BUTTON_LEFT);
+    private final Runnable releaseRightTap = () -> releaseTap(MouseButtonPacket.BUTTON_RIGHT);
+    private int pendingTapButtons;
+
+    private void releaseTap(byte button) {
+        int bit = 1 << button;
+        if ((pendingTapButtons & bit) != 0) {
+            pendingTapButtons &= ~bit;
+            conn.sendMouseButtonUp(button);
+        }
+    }
 
     private static final int MINIMUM_TAP_MOVEMENT_THRESHOLD = 20;
     private static final int TAP_TIME_THRESHOLD = 400;
@@ -193,6 +171,7 @@ public class RelativeTouchContext implements TouchContext {
         if (confirmedDrag) {
             // Raise the button after a drag
             conn.sendMouseButtonUp(getMouseButtonIndex());
+            confirmedDrag = false;
         }
         else
         {
@@ -214,7 +193,8 @@ public class RelativeTouchContext implements TouchContext {
 
             // Release the mouse button in 100ms to allow for apps that use polling
             // to detect mouse button presses.
-            Runnable buttonUpRunnable = buttonUpRunnables[buttonIndex - 1];
+            pendingTapButtons |= 1 << buttonIndex;
+            Runnable buttonUpRunnable = buttonIndex == MouseButtonPacket.BUTTON_LEFT ? releaseLeftTap : releaseRightTap;
             handler.removeCallbacks(buttonUpRunnable);
             handler.postDelayed(buttonUpRunnable, 100);
         }
@@ -297,12 +277,14 @@ public class RelativeTouchContext implements TouchContext {
     public void cancelTouch() {
         cancelled = true;
 
-        // Cancel the drag timer
         cancelDragTimer();
-
-        // If it was a confirmed drag, we'll need to raise the button now
+        handler.removeCallbacks(releaseLeftTap);
+        handler.removeCallbacks(releaseRightTap);
+        releaseTap(MouseButtonPacket.BUTTON_LEFT);
+        releaseTap(MouseButtonPacket.BUTTON_RIGHT);
         if (confirmedDrag) {
             conn.sendMouseButtonUp(getMouseButtonIndex());
+            confirmedDrag = false;
         }
     }
 

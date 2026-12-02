@@ -28,6 +28,14 @@ mod android_input_state;
 #[cfg(any(target_os = "android", test))]
 mod android_feedback;
 #[cfg(any(target_os = "android", test))]
+mod android_crash_frames;
+#[cfg(any(target_os = "android", test))]
+mod android_viewport;
+#[cfg(any(target_os = "android", test))]
+mod android_display_routes;
+#[cfg(target_os = "android")]
+mod android_client_identity;
+#[cfg(any(target_os = "android", test))]
 mod android_stream_settings;
 mod client_frame_feedback;
 #[cfg(any(target_os = "android", test))]

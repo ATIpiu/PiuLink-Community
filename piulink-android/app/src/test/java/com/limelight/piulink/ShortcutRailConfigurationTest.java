@@ -23,8 +23,7 @@ public class ShortcutRailConfigurationTest {
                         ShortcutRailConfiguration.COPY,
                         ShortcutRailConfiguration.PASTE,
                         ShortcutRailConfiguration.ESCAPE,
-                        ShortcutRailConfiguration.KEYBOARD,
-                        ShortcutRailConfiguration.VOICE_INPUT)),
+                        ShortcutRailConfiguration.KEYBOARD)),
                 ShortcutRailConfiguration.defaults());
     }
 
@@ -68,6 +67,15 @@ public class ShortcutRailConfigurationTest {
         HashSet<String> custom = new HashSet<>(Collections.singletonList(
                 ShortcutRailConfiguration.COPY));
         assertEquals(custom, ShortcutRailConfiguration.migrateLegacyDefaults(custom));
+    }
+
+    @Test
+    public void retiredDictationIsRemovedAndAnOnlyVoiceProfileGetsTheKeyboard() {
+        assertEquals(Collections.singleton(ShortcutRailConfiguration.COPY),
+                ShortcutRailConfiguration.migrateLegacyDefaults(new HashSet<>(Arrays.asList(
+                        ShortcutRailConfiguration.COPY, "voice_input"))));
+        assertEquals(Collections.singleton(ShortcutRailConfiguration.KEYBOARD),
+                ShortcutRailConfiguration.migrateLegacyDefaults(Collections.singleton("voice_input")));
     }
 
     @Test

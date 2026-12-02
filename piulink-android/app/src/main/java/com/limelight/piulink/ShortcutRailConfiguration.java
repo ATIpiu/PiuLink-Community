@@ -19,7 +19,7 @@ public final class ShortcutRailConfiguration {
     public static final String UNDO = "undo";
     public static final String ESCAPE = "escape";
     public static final String KEYBOARD = "keyboard";
-    public static final String VOICE_INPUT = "voice_input";
+    private static final String RETIRED_VOICE_INPUT = "voice_input";
 
     private static final List<String> ORDER = Collections.unmodifiableList(Arrays.asList(
             WINDOW_NEXT,
@@ -32,8 +32,7 @@ public final class ShortcutRailConfiguration {
             PASTE,
             UNDO,
             ESCAPE,
-            KEYBOARD,
-            VOICE_INPUT));
+            KEYBOARD));
 
     private static final Set<String> DEFAULTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             WINDOW_NEXT,
@@ -45,20 +44,7 @@ public final class ShortcutRailConfiguration {
             COPY,
             PASTE,
             ESCAPE,
-            KEYBOARD,
-            VOICE_INPUT)));
-    private static final Set<String> DEFAULTS_WITHOUT_VOICE_INPUT =
-            Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-                    WINDOW_NEXT,
-                    WINDOW_PREVIOUS,
-                    TASK_VIEW,
-                    SHOW_DESKTOP,
-                    CLOSE_WINDOW,
-                    TASK_MANAGER,
-                    COPY,
-                    PASTE,
-                    ESCAPE,
-                    KEYBOARD)));
+            KEYBOARD)));
     private static final Set<String> LEGACY_DEFAULTS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(WINDOW_NEXT, TASK_VIEW, SHOW_DESKTOP, KEYBOARD)));
 
@@ -71,9 +57,10 @@ public final class ShortcutRailConfiguration {
 
     /** Expands prior shipped defaults without overwriting a user's custom selection. */
     public static Set<String> migrateLegacyDefaults(Set<String> selected) {
-        if (selected != null && (selected.equals(LEGACY_DEFAULTS) ||
-                selected.equals(DEFAULTS_WITHOUT_VOICE_INPUT))) return defaults();
-        return selected == null ? defaults() : new HashSet<>(selected);
+        if (selected == null || selected.equals(LEGACY_DEFAULTS)) return defaults();
+        Set<String> migrated = new HashSet<>(selected);
+        if (migrated.remove(RETIRED_VOICE_INPUT) && migrated.isEmpty()) migrated.add(KEYBOARD);
+        return migrated;
     }
 
     public static List<String> orderedSelection(Set<String> selected) {

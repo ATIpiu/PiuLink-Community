@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="stream_super_screen">超級螢幕</string>
+    <string name="stream_super_screen_explained">關閉所有實體顯示器，用一個虛擬螢幕集中應用程式視窗。</string>
+    <string name="stream_enable_super_screen">開啟</string>
+    <string name="stream_disable_super_screen">關閉</string>
+    <string name="stream_super_screen_transition">開啟後，電腦會關閉所有實體顯示器，並把應用程式視窗集中到超級螢幕。切換時串流會短暫中斷。</string>
+    <string name="stream_only_display">只使用這台顯示器並集中視窗</string>
+    <string name="stream_only_display_transition">關閉其他顯示器，並把應用程式視窗集中到這台顯示器。切換時串流會短暫中斷。</string>
+    <string name="stream_restore_displays">恢復實體顯示器</string>
+    <string name="stream_restore_displays_transition">恢復電腦原來的顯示器配置。切換時串流會短暫中斷。</string>
+    <string name="stream_switch_display_now">切換</string>
+    <string name="stream_device_picture_quality">清晰度</string>
+    <string name="stream_device_picture_quality_explained">只改變本裝置收到的畫面解析度，Windows 桌面大小維持原樣。</string>
+    <string name="stream_device_frame_rate_explained">影格率越高，動作越流暢，對網路和裝置效能的要求也越高。</string>
+</resources>

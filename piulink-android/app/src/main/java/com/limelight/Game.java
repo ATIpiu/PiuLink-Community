@@ -77,7 +77,6 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.speech.RecognizerIntent;
 import android.util.Rational;
 import android.view.Display;
 import android.view.InputDevice;
@@ -111,7 +110,6 @@ import java.net.InetAddress;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -133,7 +131,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private static final int STYLUS_UP_DEAD_ZONE_DELAY = 150;
     private static final int STYLUS_UP_DEAD_ZONE_RADIUS = 50;
-    private static final int VOICE_INPUT_REQUEST = 0x5049;
 
     private ControllerHandler controllerHandler;
     private KeyboardTranslator keyboardTranslator;
@@ -213,15 +210,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     };
     private boolean pinching, pendingPinch;
     private float pinchSpan, pinchMidX, pinchMidY;
-    private double pinchWheelRemainder;
     private boolean softwareKeyboardVisible;
     private com.limelight.piulink.SessionInputHints inputHints;
     private boolean hostUsingMicrophone, demandMuted, demandCapture;
     private long mousePressedAt;
     private float mousePressedX, mousePressedY;
-    private boolean voiceInputCapturePaused;
-    private boolean voiceInputInFlight;
-    private String pendingDictation;
     private static final int REQUEST_REMOTE_MIC = 48013;
     private X509Certificate serverCert;
     private RemoteMicrophone remoteMic;
@@ -234,6 +227,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private boolean isHidingOverlays;
     private TextView notificationOverlayView;
     private int requestedNotificationOverlayVisibility = View.GONE;
+    private int lastConnectionStatus = MoonBridge.CONN_STATUS_OKAY;
+    private TextView touchModeMenuButton, touchpadSpeedMenuButton;
     private TextView performanceOverlayView;
     private ScrollView shortcutRail;
     private GridLayout shortcutRailItems;
@@ -838,17 +833,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         }
                     });
         }
-        // Initialize touch contexts
-        for (int i = 0; i < touchContextMap.length; i++) {
-            if (!prefConfig.touchscreenTrackpad) {
-                touchContextMap[i] = new AbsoluteTouchContext(conn, i, streamView, this::onRemoteTap, this::viewportAbsolute);
-            }
-            else {
-                touchContextMap[i] = new RelativeTouchContext(conn, i,
-                        REFERENCE_HORIZ_RES, REFERENCE_VERT_RES,
-                        streamView, prefConfig, this::onRemoteTap, this::moveTouchPointer);
-            }
-        }
+        initializeTouchContexts();
 
         if (prefConfig.onscreenController) {
             // create virtual onscreen controller
@@ -1129,7 +1114,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) { startGrantedMicrophone(); deliverDictation(); }
+        if (hasFocus) startGrantedMicrophone();
 
         // We can't guarantee the state of modifiers keys which may have
         // lifted while focus was not on us. Clear the modifier state.
@@ -1509,7 +1494,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         updateInputHints();
         startGrantedMicrophone();
         updateMicControls();
-        deliverDictation();
         activeInstance = this;
         backgroundTransitionRequested = false;
         streamPageStopped = false;
@@ -1555,13 +1539,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     @Override
     protected void onStop() {
         stopRemoteMicrophone();
-        if (voiceInputInFlight && (connecting || connected) && !leavingStream && !isFinishing()) {
-            // System speech recognizer opens over the stream Activity without PiP. Keep the
-            // session and connection alive so the dictated result can be delivered on return.
-            super.onStop();
-            return;
-        }
-        pendingDictation = null;
         com.limelight.piulink.MonitorSelection.cancel(this);
         com.limelight.piulink.MonitorSelection.release(this, getIntent().getStringExtra(EXTRA_HOST),
                 getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION));
@@ -2211,97 +2188,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (canSendRemoteText() && text != null) conn.sendUtf8Text(text.toString());
     }
 
-    private void startVoiceInput() {
-        if (conn == null) {
-            Toast.makeText(this, R.string.voice_input_stream_not_ready, Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        // Dictation returns text from the system recognizer. Live meeting audio has a separate control.
-        voiceInputCapturePaused = grabbedInput && !softwareKeyboardVisible;
-        if (voiceInputCapturePaused) {
-            inputCaptureProvider.disableCapture();
-        }
-
-        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
-        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.voice_input_prompt));
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
-        voiceInputInFlight = true;
-        suppressPipRefCount++;
-        updatePipAutoEnter();
-        try {
-            startActivityForResult(intent, VOICE_INPUT_REQUEST);
-        }
-        catch (android.content.ActivityNotFoundException e) {
-            voiceInputInFlight = false;
-            suppressPipRefCount = Math.max(0, suppressPipRefCount - 1);
-            updatePipAutoEnter();
-            restoreVoiceInputCapture();
-            Toast.makeText(this, R.string.voice_input_unavailable, Toast.LENGTH_LONG).show();
-        }
-    }
-
-    private void deliverDictation() {
-        if (pendingDictation == null || !canSendRemoteText()) return;
-        String text = pendingDictation;
-        pendingDictation = null;
-        conn.sendUtf8Text(text);
-        Toast.makeText(this, getString(R.string.voice_input_sent, text), Toast.LENGTH_SHORT).show();
-    }
-
-    private void restoreVoiceInputCapture() {
-        if (voiceInputCapturePaused && grabbedInput && !softwareKeyboardVisible) {
-            enableStreamInputCapture();
-        }
-        voiceInputCapturePaused = false;
-    }
-
-    @Override
-    @SuppressWarnings("deprecation")
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != VOICE_INPUT_REQUEST) {
-            return;
-        }
-
-        try {
-            if (resultCode != RESULT_OK || data == null) {
-                return;
-            }
-
-            ArrayList<String> results = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-            if (results == null || results.isEmpty()) {
-                Toast.makeText(this, R.string.voice_input_no_result, Toast.LENGTH_SHORT).show();
-                return;
-            }
-
-            String text = results.get(0).trim();
-            if (!text.isEmpty() && conn != null && connected) {
-                // Use the same UTF-8 path as an IME commit, so Chinese text and punctuation are
-                // delivered to the active field on the Windows desktop without keycode guessing.
-                pendingDictation = text;
-                deliverDictation();
-            }
-            else if (text.isEmpty()) {
-                Toast.makeText(this, R.string.voice_input_no_result, Toast.LENGTH_SHORT).show();
-            }
-            else {
-                Toast.makeText(this, R.string.voice_input_stream_not_ready, Toast.LENGTH_SHORT).show();
-            }
-        }
-        finally {
-            if (voiceInputInFlight) {
-                voiceInputInFlight = false;
-                suppressPipRefCount = Math.max(0, suppressPipRefCount - 1);
-                updatePipAutoEnter();
-            }
-            restoreVoiceInputCapture();
-        }
-    }
-
     private TouchContext getTouchContext(int actionIndex)
     {
         if (actionIndex < touchContextMap.length) {
@@ -2880,51 +2766,61 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (inputHints != null) updatePointerTracking();
     }
 
+    private void initializeTouchContexts() {
+        for (int i = 0; i < touchContextMap.length; i++) {
+            touchContextMap[i] = prefConfig.touchscreenTrackpad
+                    ? new RelativeTouchContext(conn, i, REFERENCE_HORIZ_RES, REFERENCE_VERT_RES,
+                            streamView, prefConfig, this::onRemoteTap, this::moveTouchPointer)
+                    : new AbsoluteTouchContext(conn, i, streamView, this::onRemoteTap, this::viewportAbsolute);
+        }
+    }
+
+    private void cancelActiveTouches() {
+        for (TouchContext context : touchContextMap) {
+            if (context == null) continue;
+            context.cancelTouch();
+            context.setPointerCount(0);
+        }
+        if (inputHints != null) inputHints.cancelTap();
+    }
+
     private boolean handlePinch(View view, MotionEvent e) {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) pendingPinch = pinching = false;
-        if (pinching && e.getPointerCount() != 2) return true;
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            boolean consumed = pendingPinch || pinching;
+            pendingPinch = pinching = false;
+            return consumed;
+        }
         if (e.getPointerCount() != 2 || e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER ||
-                e.getToolType(1) != MotionEvent.TOOL_TYPE_FINGER) { pendingPinch = false; return false; }
+                e.getToolType(1) != MotionEvent.TOOL_TYPE_FINGER) return pendingPinch || pinching;
+
         float ratio = view == streamView ? viewport.scale : 1f;
-        float span = (float)Math.hypot(e.getX(1)-e.getX(0), e.getY(1)-e.getY(0)) * ratio;
-        float mx = (e.getX(0)+e.getX(1))*0.5f*ratio, my = (e.getY(0)+e.getY(1))*0.5f*ratio;
-        mx += view.getX() - streamView.getLeft();
-        my += view.getY() - streamView.getTop();
+        float span = (float)Math.hypot(e.getX(1) - e.getX(0), e.getY(1) - e.getY(0)) * ratio;
+        float mx = (e.getX(0) + e.getX(1)) * 0.5f * ratio + view.getX() - streamView.getLeft();
+        float my = (e.getY(0) + e.getY(1)) * 0.5f * ratio + view.getY() - streamView.getTop();
         if (action == MotionEvent.ACTION_POINTER_DOWN) {
-            pinchWheelRemainder = 0;
-            pendingPinch = true; pinchSpan = span; pinchMidX = mx; pinchMidY = my;
+            cancelActiveTouches();
+            pendingPinch = true;
+            pinchSpan = span;
+            pinchMidX = mx;
+            pinchMidY = my;
         } else if (action == MotionEvent.ACTION_MOVE && (pendingPinch || pinching)) {
             if (pendingPinch) {
-                float change = Math.abs(span-pinchSpan);
-                double travel = Math.hypot(mx-pinchMidX, my-pinchMidY);
+                float change = Math.abs(span - pinchSpan);
+                double travel = Math.hypot(mx - pinchMidX, my - pinchMidY);
                 int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
-                if (Math.max(change, travel) < slop) return true;
+                if (MoonBridge.rustPinchClassify(change, travel, slop) != 2) return true;
                 pendingPinch = false;
-                if (change < slop || change < travel * 1.25) return false;
                 pinching = true;
-                if (inputHints != null) inputHints.cancelTap();
-                for (TouchContext ctx : touchContextMap) {
-                    ctx.cancelTouch(); ctx.setPointerCount(0);
-                }
             }
             if (pinchSpan > 0 && span > 0) {
-                if (prefConfig.remotePinchScroll) {
-                    // Six wheel detents per doubling. Retain small moves between touch events.
-                    pinchWheelRemainder += 6 * Math.log(span / pinchSpan) / Math.log(2);
-                    int whole = (int) pinchWheelRemainder;
-                    if (whole != 0) {
-                        conn.sendMouseScroll((byte) Math.max(-3, Math.min(3, whole)));
-                        pinchWheelRemainder -= whole;
-                    }
-                } else {
-                    viewport.pinch(span / pinchSpan, mx, my);
-                    applyViewport();
-                }
+                viewport.pinch(span / pinchSpan, mx, my);
+                applyViewport();
             }
             pinchSpan = span;
         }
-        return pinching;
+        return pendingPinch || pinching;
     }
 
     private int dpToPixels(float dp) {
@@ -2979,12 +2875,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                                 toggleKeyboard();
                                 setShortcutRailOpen(false, true);
                             }
-                            : ShortcutRailConfiguration.VOICE_INPUT.equals(action)
-                                    ? view -> {
-                                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                                        startVoiceInput();
-                                        setShortcutRailOpen(false, true);
-                                    }
                             : null,
                     false);
             ShortcutChord custom = keySettings.chord(action), original = ShortcutChord.forAction(action);
@@ -2993,8 +2883,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 button.setText(label);
                 button.setContentDescription(label);
             }
-            if (!ShortcutRailConfiguration.KEYBOARD.equals(action) &&
-                    !ShortcutRailConfiguration.VOICE_INPUT.equals(action)) {
+            if (!ShortcutRailConfiguration.KEYBOARD.equals(action)) {
                 button.setOnClickListener(view -> {
                     view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                     beginShortcutRailChord(action);
@@ -3216,8 +3105,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         TextView display = addStreamMenuButton(R.drawable.ic_computer, R.string.monitor_select_title,
                 view -> showMonitorSelectionFromStream());
         if (UiHelper.isTouchscreenClient(this)) installDisplaySwipe(display);
-        streamBitrateButton = addStreamMenuButton(R.drawable.ic_stream_stats, R.string.title_seekbar_bitrate,
-                view -> showStreamBitrateDialog());
         performanceMenuButton = addStreamSwitch(R.string.title_enable_perf_overlay, prefConfig.enablePerfOverlay);
         performanceMenuButton.setOnClickListener(v -> setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay));
 
@@ -3228,8 +3115,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             setStreamMenuOpen(false, false);
             toggleKeyboard();
         });
-        if (prefConfig.touchscreenTrackpad && getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
-            addStreamMenuButton(R.drawable.ic_stream_cursor, R.string.touchpad_pointer_speed, view -> showTouchpadSpeedDialog());
+        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
+            touchModeMenuButton = addStreamMenuButton(R.drawable.ic_settings_touch, R.string.stream_touch_mode,
+                    view -> showTouchModeDialog());
+            touchpadSpeedMenuButton = addStreamMenuButton(R.drawable.ic_stream_cursor, R.string.touchpad_pointer_speed,
+                    view -> showTouchpadSpeedDialog());
+            refreshTouchModeLabel();
         }
         if (usesBottomShortcuts()) {
             SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
@@ -3237,11 +3128,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     .setOnCheckedChangeListener((button, enabled) -> {
                         prefConfig.autoTextKeyboard = enabled;
                         settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
-                    });
-            addStreamSwitch(R.string.remote_pinch_title, prefConfig.remotePinchScroll)
-                    .setOnCheckedChangeListener((button, enabled) -> {
-                        prefConfig.remotePinchScroll = enabled;
-                        settings.edit().putBoolean("checkbox_remote_pinch_scroll", enabled).apply();
                     });
             setupBottomShortcuts();
         }
@@ -3264,15 +3150,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 setStreamMenuOpen(false, false);
                 com.limelight.piulink.DesktopCover.save(this, getIntent().getStringExtra(EXTRA_PC_UUID), streamView);
             });
-            addStreamMenuButton(R.drawable.ic_stream_mic, R.string.shortcut_action_voice_input, view -> {
-                setStreamMenuOpen(false, false);
-                startVoiceInput();
-            });
         }
         addStreamMenuButton(R.drawable.ic_stream_minimize, R.string.menu_enter_pip, view -> {
             setStreamMenuOpen(false, false);
             enterBackgroundFromMenu();
         });
+        setupAdvancedStreamSettings();
         addStreamMenuButton(R.drawable.ic_stream_disconnect, R.string.stream_disconnect, view -> {
             setStreamMenuOpen(false, false);
             if (television) confirmTvLeave();
@@ -3287,6 +3170,65 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             setStreamMenuOpen(false, true);
             streamView.requestFocus();
         });
+    }
+
+    private void setupAdvancedStreamSettings() {
+        TextView advanced = addStreamMenuButton(R.drawable.ic_settings, R.string.stream_advanced_settings, null);
+        streamBitrateButton = addStreamMenuButton(R.drawable.ic_stream_stats, R.string.title_seekbar_bitrate,
+                view -> showStreamBitrateDialog());
+        android.widget.Switch warnings = addStreamSwitch(R.string.stream_network_warnings, !prefConfig.disableWarnings);
+        warnings.setOnCheckedChangeListener((button, enabled) -> {
+            prefConfig.disableWarnings = !enabled;
+            layoutPrefs.edit().putBoolean("checkbox_disable_warnings", !enabled).apply();
+            updateConnectionWarning();
+        });
+        streamBitrateButton.setVisibility(View.GONE);
+        warnings.setVisibility(View.GONE);
+        advanced.setOnClickListener(view -> {
+            boolean expanded = !view.isSelected();
+            view.setSelected(expanded);
+            if (Build.VERSION.SDK_INT >= 30)
+                view.setStateDescription(getText(expanded ? R.string.stream_advanced_expanded : R.string.stream_advanced_collapsed));
+            streamBitrateButton.setVisibility(expanded ? View.VISIBLE : View.GONE);
+            warnings.setVisibility(expanded ? View.VISIBLE : View.GONE);
+            if (expanded) refreshStreamBitrateLabel();
+        });
+    }
+
+    private void showTouchModeDialog() {
+        CharSequence[] choices = {getText(R.string.stream_touch_trackpad_choice), getText(R.string.stream_touch_direct_choice)};
+        TouchDialog.positionOnStreamLeft(new TouchDialog(this)
+                .setTitle(R.string.stream_touch_mode)
+                .setSingleChoiceItems(choices, prefConfig.touchscreenTrackpad ? 0 : 1, (dialog, which) -> {
+                    setTouchMode(which == 0);
+                    dialog.dismiss();
+                }).setNegativeButton(android.R.string.cancel, null).show(), this);
+    }
+
+    private void setTouchMode(boolean trackpad) {
+        if (prefConfig.touchscreenTrackpad == trackpad) return;
+        cancelActiveTouches();
+        prefConfig.touchscreenTrackpad = trackpad;
+        layoutPrefs.edit().putBoolean("checkbox_touchscreen_trackpad", trackpad).apply();
+        if (conn != null) initializeTouchContexts();
+
+        pendingPinch = pinching = false;
+        hideTouchPointer();
+        touchCursorAck = trackpad && cursorVisible;
+        if (inputCaptureProvider != null && cursorVisible) {
+            if (trackpad) inputCaptureProvider.hideCursor();
+            else inputCaptureProvider.showCursor();
+        }
+        updatePointerTracking();
+        refreshTouchModeLabel();
+    }
+
+    private void refreshTouchModeLabel() {
+        String title = getString(R.string.stream_touch_mode_value,
+                getString(prefConfig.touchscreenTrackpad ? R.string.stream_touch_trackpad : R.string.stream_touch_direct));
+        touchModeMenuButton.setText(title);
+        touchModeMenuButton.setContentDescription(title);
+        touchpadSpeedMenuButton.setVisibility(prefConfig.touchscreenTrackpad ? View.VISIBLE : View.GONE);
     }
 
     private void addStreamMenuSection(int title) {
@@ -3486,13 +3428,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     if (!connected || isFinishing() || isDestroyed()) return;
                     displayedFailureDialog = true;
                     setInputGrabState(false);
-                    stopConnection(afterStopped, endApplication);
+                    stopConnection(afterStopped, endApplication, false);
                 };
-        com.limelight.piulink.MonitorSelection.Selected ready = (index, w, h, fps, id) -> replacePreparedStream(0, w, h, fps, id);
+        com.limelight.piulink.MonitorSelection.StreamDisplaySelected ready =
+                (index, w, h, fps, id, superScreen) -> replacePreparedStream(0, w, h, fps, id, superScreen);
         String profile = com.limelight.piulink.MonitorSelection.displayProfile(host, getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false));
         com.limelight.piulink.MonitorSelection.openStreamDisplays(this, profile, address,
                 getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION), quick, dx, dy,
-                this::onLiveCaptureChanged, decoderRenderer::supportsLiveSize, new com.limelight.piulink.MonitorSelection.StreamMode() {
+                this::onLiveCaptureChanged, new com.limelight.piulink.MonitorSelection.StreamMode() {
                     public boolean supports(int w, int h, int fps) { return decoderRenderer.supportsLiveMode(w, h, fps); }
                     public void applied(int fps) {
                         prefConfig.fps = fps;
@@ -3648,7 +3591,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void replacePreparedStream(int attempt, int width, int height, int fps, String requestId) {
+        replacePreparedStream(attempt, width, height, fps, requestId, getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false));
+    }
+
+    private void replacePreparedStream(int attempt, int width, int height, int fps, String requestId, boolean superScreen) {
         Intent replacement = new Intent(getIntent()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        replacement.putExtra(EXTRA_SUPER_SCREEN, superScreen);
         replacement.putExtra(EXTRA_STREAM_WIDTH, width);
         replacement.putExtra(EXTRA_STREAM_HEIGHT, height);
         replacement.putExtra(EXTRA_STREAM_FPS, fps);
@@ -4032,8 +3980,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 return "Esc";
             case ShortcutRailConfiguration.KEYBOARD:
                 return getString(R.string.shortcut_label_keyboard);
-            case ShortcutRailConfiguration.VOICE_INPUT:
-                return "🎙";
             default:
                 return "?";
         }
@@ -4063,8 +4009,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 return R.string.shortcut_action_escape;
             case ShortcutRailConfiguration.KEYBOARD:
                 return R.string.shortcut_action_keyboard;
-            case ShortcutRailConfiguration.VOICE_INPUT:
-                return R.string.shortcut_action_voice_input;
             default:
                 return R.string.title_shortcut_rail_actions;
         }
@@ -5000,11 +4944,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         }
 
-        if (handlePinch(view, event)) {
-            if (event.getActionMasked() == MotionEvent.ACTION_UP || event.getActionMasked() == MotionEvent.ACTION_CANCEL)
-                pinching = pendingPinch = false;
-            return true;
-        }
+        if (!prefConfig.touchscreenTrackpad && handlePinch(view, event)) return true;
         if (event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
                 (viewport.scale != 1f || viewport.x != 0f || viewport.y != 0f)) {
             // The trackpad needs stable physical deltas while the viewport pans. Direct
@@ -5208,7 +5148,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void stopConnection(Runnable afterStopped, boolean endSession) {
-        runOnUiThread(() -> { pendingDictation = null; stopRemoteMicrophone(); });
+        stopConnection(afterStopped, endSession, true);
+    }
+
+    private void stopConnection(Runnable afterStopped, boolean endSession, boolean reuseDisplayLease) {
+        runOnUiThread(this::stopRemoteMicrophone);
         if (connecting || connected) {
             final boolean quitOwnedSession = endSession;
             final String hostUuid = getIntent().getStringExtra(EXTRA_PC_UUID);
@@ -5233,7 +5177,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             new Thread() {
                 public void run() {
                     boolean switching = quitOwnedSession && afterStopped != null;
-                    boolean handoff = switching && com.limelight.piulink.MonitorSelection.beginSwitch(
+                    boolean handoff = switching && reuseDisplayLease && com.limelight.piulink.MonitorSelection.beginSwitch(
                             Game.this, getIntent().getStringExtra(EXTRA_HOST), getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION));
                     conn.stop(quitOwnedSession);
                     if (switching && !handoff) {
@@ -5442,35 +5386,26 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void connectionStatusUpdate(final int connectionStatus) {
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (prefConfig.disableWarnings) {
-                    return;
-                }
-
-                if (connectionStatus == MoonBridge.CONN_STATUS_POOR) {
-                    if (autoBitrateSession != null && conn != null && conn.getAppliedLiveBitrate() > 0) {
-                        notificationOverlayView.setText(R.string.auto_bitrate_poor_network);
-                        requestedNotificationOverlayVisibility = View.VISIBLE;
-                    } else if (prefConfig.bitrate > 5000) {
-                        notificationOverlayView.setText(getResources().getString(R.string.slow_connection_msg));
-                        requestedNotificationOverlayVisibility = View.VISIBLE;
-                    }
-                    else {
-                        notificationOverlayView.setText(getResources().getString(R.string.poor_connection_msg));
-                        requestedNotificationOverlayVisibility = View.VISIBLE;
-                    }
-                }
-                else if (connectionStatus == MoonBridge.CONN_STATUS_OKAY) {
-                    requestedNotificationOverlayVisibility = View.GONE;
-                }
-
-                if (!isHidingOverlays) {
-                    notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
-                }
-            }
+        runOnUiThread(() -> {
+            lastConnectionStatus = connectionStatus;
+            updateConnectionWarning();
         });
+    }
+
+    private void updateConnectionWarning() {
+        if (notificationOverlayView == null) return;
+        if (prefConfig.disableWarnings || lastConnectionStatus == MoonBridge.CONN_STATUS_OKAY) {
+            requestedNotificationOverlayVisibility = View.GONE;
+        } else if (lastConnectionStatus == MoonBridge.CONN_STATUS_POOR) {
+            if (autoBitrateSession != null && conn != null && conn.getAppliedLiveBitrate() > 0) {
+                notificationOverlayView.setText(R.string.auto_bitrate_poor_network);
+            } else {
+                notificationOverlayView.setText(prefConfig.bitrate > 5000
+                        ? R.string.slow_connection_msg : R.string.poor_connection_msg);
+            }
+            requestedNotificationOverlayVisibility = View.VISIBLE;
+        }
+        if (!isHidingOverlays) notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
     }
 
     @Override
