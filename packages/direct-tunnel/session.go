@@ -32,33 +32,35 @@ type Stats struct {
 }
 
 type Session struct {
-	fileTransferPort int
-	cfg              Config
-	peer             *net.UDPAddr
-	transport        *quic.Transport
-	connection       *quic.Conn
-	raw              *rawTunnel
-	cancel           context.CancelFunc
-	done             chan struct{}
-	errMu            sync.Mutex
-	err              error
-	closeOnce        sync.Once
-	tcpStreams       atomic.Uint64
-	closersMu        sync.Mutex
-	closers          []io.Closer
+	fileTransferPort    int
+	reverseFileTransfer bool
+	cfg                 Config
+	peer                *net.UDPAddr
+	transport           *quic.Transport
+	connection          *quic.Conn
+	raw                 *rawTunnel
+	cancel              context.CancelFunc
+	done                chan struct{}
+	errMu               sync.Mutex
+	err                 error
+	closeOnce           sync.Once
+	tcpStreams          atomic.Uint64
+	closersMu           sync.Mutex
+	closers             []io.Closer
 }
 
 // FileTransferLocalPort is the source-side listener for the remote file receiver.
 func (s *Session) FileTransferLocalPort() int { return s.fileTransferPort }
 
 type authMessage struct {
-	Version   int    `json:"version"`
-	Type      string `json:"type"`
-	LeaseID   string `json:"leaseId"`
-	ClientID  string `json:"clientId"`
-	Nonce     string `json:"nonce"`
-	PeerNonce string `json:"peerNonce,omitempty"`
-	Proof     string `json:"proof"`
+	Version      int    `json:"version"`
+	Type         string `json:"type"`
+	LeaseID      string `json:"leaseId"`
+	ClientID     string `json:"clientId"`
+	Nonce        string `json:"nonce"`
+	PeerNonce    string `json:"peerNonce,omitempty"`
+	Proof        string `json:"proof"`
+	ReceiveFiles bool   `json:"receiveFiles,omitempty"`
 }
 
 func Start(ctx context.Context, cfg Config) (*Session, error) {
@@ -121,9 +123,10 @@ func startWithRendezvous(ctx context.Context, cfg Config, discover func(context.
 		_ = transport.Close()
 		return nil, fmt.Errorf("establish QUIC tunnel: %w", err)
 	}
-	if err = authenticateConnection(
+	reverseFileTransfer, err := authenticateConnection(
 		startupCtx, connection, cfg, rendezvousPath.transportKey,
-		rendezvousPath.hostCertFingerprint); err != nil {
+		rendezvousPath.hostCertFingerprint)
+	if err != nil {
 		_ = connection.CloseWithError(applicationError, "authentication failed")
 		_ = transport.Close()
 		return nil, err
@@ -133,6 +136,7 @@ func startWithRendezvous(ctx context.Context, cfg Config, discover func(context.
 	session := &Session{
 		cfg: cfg, peer: rendezvousPath.peer, transport: transport,
 		connection: connection, cancel: cancel, done: make(chan struct{}),
+		reverseFileTransfer: reverseFileTransfer,
 	}
 	session.addCloser(rendezvousPath.socket)
 	owned = true
@@ -244,48 +248,51 @@ func authenticateConnection(
 	cfg Config,
 	key []byte,
 	hostFingerprint string,
-) error {
+) (bool, error) {
 	if cfg.Role == RoleSource {
 		stream, err := connection.OpenStreamSync(ctx)
 		if err != nil {
-			return fmt.Errorf("open authentication stream: %w", err)
+			return false, fmt.Errorf("open authentication stream: %w", err)
 		}
 		defer stream.Close()
 		request := makeAuthMessage(
 			"auth", cfg.Lease.LeaseID, cfg.ClientID, "", hostFingerprint, key)
+		// This opt-in stays inside the encrypted, authenticated QUIC stream.
+		request.ReceiveFiles = cfg.ReverseFileTransfer
 		if err := writeFramedJSON(stream, request); err != nil {
-			return err
+			return false, err
 		}
 		var response authMessage
 		if err := readFramedJSON(stream, &response); err != nil {
-			return err
+			return false, err
 		}
 		if response.Version != 1 || response.Type != "auth_ok" ||
 			response.LeaseID != cfg.Lease.LeaseID || response.ClientID != cfg.Lease.HostClientID ||
 			response.PeerNonce != request.Nonce ||
 			!verifyAuthMessage(response, hostFingerprint, key) {
-			return errors.New("host authentication response was invalid")
+			return false, errors.New("host authentication response was invalid")
 		}
-		return nil
+		return cfg.ReverseFileTransfer && response.ReceiveFiles, nil
 	}
 
 	stream, err := connection.AcceptStream(ctx)
 	if err != nil {
-		return fmt.Errorf("accept authentication stream: %w", err)
+		return false, fmt.Errorf("accept authentication stream: %w", err)
 	}
 	defer stream.Close()
 	var request authMessage
 	if err := readFramedJSON(stream, &request); err != nil {
-		return err
+		return false, err
 	}
 	if request.Version != 1 || request.Type != "auth" ||
 		request.LeaseID != cfg.Lease.LeaseID || request.ClientID != cfg.Lease.SourceClientID ||
 		request.PeerNonce != "" || !verifyAuthMessage(request, hostFingerprint, key) {
-		return errors.New("source authentication request was invalid")
+		return false, errors.New("source authentication request was invalid")
 	}
 	response := makeAuthMessage(
 		"auth_ok", cfg.Lease.LeaseID, cfg.ClientID, request.Nonce, hostFingerprint, key)
-	return writeFramedJSON(stream, response)
+	response.ReceiveFiles = cfg.ReverseFileTransfer && request.ReceiveFiles
+	return response.ReceiveFiles, writeFramedJSON(stream, response)
 }
 
 func makeAuthMessage(

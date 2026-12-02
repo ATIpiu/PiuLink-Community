@@ -51,18 +51,19 @@ func ServiceBase(value string) (string, error) {
 }
 
 type Config struct {
-	ICENetwork        transport.Net `json:"-"`
-	ICEInterface      string        `json:"-"`
-	Lease             Lease
-	ClientID          string
-	Role              Role
-	ListenHost        string
-	ForwardHost       string
-	EphemeralFilePort bool `json:"-"`
-	TCPPorts          []uint16
-	UDPPorts          []uint16
-	StartupTimeout    time.Duration
-	IdleTimeout       time.Duration
+	ICENetwork          transport.Net `json:"-"`
+	ICEInterface        string        `json:"-"`
+	Lease               Lease
+	ClientID            string
+	Role                Role
+	ListenHost          string
+	ForwardHost         string
+	EphemeralFilePort   bool `json:"-"`
+	ReverseFileTransfer bool `json:"-"`
+	TCPPorts            []uint16
+	UDPPorts            []uint16
+	StartupTimeout      time.Duration
+	IdleTimeout         time.Duration
 }
 
 func (c *Config) normalize() error {
