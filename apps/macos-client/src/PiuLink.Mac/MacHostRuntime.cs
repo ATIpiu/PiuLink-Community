@@ -15,7 +15,7 @@ internal sealed record MacHostDevice(Guid Id, string Name, bool Enabled)
 }
 
 internal sealed record MacHostDisplay(uint Id, int Width, int Height, bool Main, double X, double Y);
-internal sealed record MacHostSession(Guid Id, string Address, int Width, int Height, int Fps, string Phase);
+internal sealed record MacHostSession(Guid Id, string Address, int Width, int Height, int Fps, string Phase, uint? DisplayId = null);
 internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, string? Error);
 internal sealed record MacHostAccessSettings(bool Enabled, bool HasPassword, string HostFingerprint);
 internal sealed record MacHostAccessApproval(Guid Id, string Name, string Address, string? Fingerprint, bool CanTrust);
@@ -334,17 +334,28 @@ internal sealed class MacHostRuntime : IDisposable
         }
     }
 
-    internal async Task<MacHostSessionReply> UpdateSessionAsync(Guid? session, CancellationToken cancellationToken)
+    internal Task<MacHostSessionReply> UpdateSessionAsync(Guid? session, CancellationToken cancellationToken) =>
+        RequestSessionAsync(request => session is { } active ? $"disconnect-session {request:D} {active:D}" : $"session {request:D}",
+            TimeSpan.FromSeconds(session.HasValue ? 12 : 3), cancellationToken);
+
+    internal Task<MacHostSessionReply> SwitchSessionDisplayAsync(Guid sessionId, uint displayId, CancellationToken cancellationToken)
+    {
+        if (sessionId == Guid.Empty || displayId == 0) throw new ArgumentException("请选择活动串流和可用屏幕。");
+        return RequestSessionAsync(request => FormattableString.Invariant($"switch-display {request:D} {sessionId:D} {displayId}"),
+            TimeSpan.FromSeconds(12), cancellationToken);
+    }
+
+    private async Task<MacHostSessionReply> RequestSessionAsync(Func<Guid, string> command, TimeSpan timeout,
+        CancellationToken cancellationToken)
     {
         try
         {
-            var reply = await RequestAdminAsync<MacHostSessionReply>(SessionReplyPrefix,
-                request => session is { } active ? $"disconnect-session {request:D} {active:D}" : $"session {request:D}",
-                TimeSpan.FromSeconds(session.HasValue ? 12 : 3), cancellationToken).ConfigureAwait(false);
+            var reply = await RequestAdminAsync<MacHostSessionReply>(SessionReplyPrefix, command, timeout, cancellationToken)
+                .ConfigureAwait(false);
             if (reply.Session is { } snapshot &&
                 (snapshot.Id == Guid.Empty || !IPAddress.TryParse(snapshot.Address, out _) ||
                  snapshot.Width <= 0 || snapshot.Height <= 0 || snapshot.Fps <= 0 ||
-                 snapshot.Phase is not ("starting" or "streaming")))
+                 snapshot.Phase is not ("starting" or "streaming") || snapshot.DisplayId == 0))
                 throw new IOException("主机返回了无效的串流会话状态。");
             return reply;
         }

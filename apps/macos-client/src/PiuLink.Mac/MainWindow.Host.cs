@@ -61,6 +61,16 @@ public sealed partial class MainWindow
         var sessionPeer = new SelectableTextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         var sessionHint = HostHint(string.Empty);
         var disconnectSession = new Button { Content = "断开串流", MinHeight = 40 };
+        var sessionDisplay = new ComboBox { PlaceholderText = "选择要切换到的屏幕" };
+        var currentDisplayHint = HostHint(string.Empty);
+        var switchDisplayHint = HostHint(string.Empty);
+        Avalonia.Automation.AutomationProperties.SetLiveSetting(switchDisplayHint, Avalonia.Automation.AutomationLiveSetting.Polite);
+        var switchDisplay = new Button { Content = "切换串流屏幕", MinHeight = 40 };
+        var refreshSessionDisplays = new Button { Content = "刷新可用屏幕", MinHeight = 40 };
+        var sessionDisplayControls = new StackPanel { Spacing = 8, Children =
+        {
+            currentDisplayHint, Label("串流屏幕", sessionDisplay), switchDisplayHint, Flow(switchDisplay, refreshSessionDisplays)
+        } };
         var recording = new Button { Content = "屏幕与系统录音设置", MinHeight = 40 };
         var accessibility = new Button { Content = "辅助功能设置", MinHeight = 40 };
         var requestInputAccess = new Button { Content = "请求辅助功能权限", MinHeight = 40 };
@@ -87,6 +97,8 @@ public sealed partial class MainWindow
         string? actionMessage = null;
         string? displayMessage = null;
         string? sessionMessage = null;
+        string? switchDisplayMessage = null;
+        CaptureDisplayChoice[] physicalDisplays = [];
 
         void RefreshHostState()
         {
@@ -110,7 +122,7 @@ public sealed partial class MainWindow
             launch.IsEnabled = !changing && !running && !refreshingDisplays && host.IsAvailable &&
                 selectedDisplay is { Available: true };
             stop.IsEnabled = !changing && running;
-            displayHint.Text = running ? "停止主机后可更改采集屏幕。"
+            displayHint.Text = running ? "停止主机后可更改启动时的默认屏幕。"
                 : refreshingDisplays ? "正在读取屏幕…"
                 : selectedDisplay is { Available: false } ? "所选屏幕已断开。请选择另一块屏幕。"
                 : displayMessage ?? "启动主机时使用此屏幕。";
@@ -132,6 +144,7 @@ public sealed partial class MainWindow
                 activeSession = null;
                 haveSessionState = false;
                 sessionMessage = null;
+                switchDisplayMessage = null;
                 inputAccessAllowed = null;
                 inputAccessMessage = null;
             }
@@ -156,6 +169,19 @@ public sealed partial class MainWindow
             sessionHint.IsVisible = !string.IsNullOrEmpty(sessionMessage);
             disconnectSession.IsEnabled = running && !changing && !readingSession && !confirmingDisconnect &&
                 !updatingDevices && !submitting && activeSession is not null;
+            var activeDisplayId = activeSession is { Phase: "streaming" } ? activeSession.DisplayId : null;
+            sessionDisplayControls.IsVisible = running && activeDisplayId.HasValue;
+            bool canVisitDisplays = sessionDisplayControls.IsVisible && !changing && !readingSession &&
+                !confirmingDisconnect && !refreshingDisplays && host.CanListDisplays;
+            currentDisplayHint.Text = activeDisplayId is { } currentId
+                ? "正在采集：" + (physicalDisplays.FirstOrDefault(display => display.Id == currentId)?.Label ?? $"屏幕 {currentId}")
+                : null;
+            refreshSessionDisplays.IsEnabled = canVisitDisplays;
+            sessionDisplay.IsEnabled = canVisitDisplays && physicalDisplays.Length > 0;
+            switchDisplay.IsEnabled = sessionDisplay.IsEnabled &&
+                sessionDisplay.SelectedItem is CaptureDisplayChoice { Id: { } target } && target != activeDisplayId;
+            switchDisplayHint.Text = switchDisplayMessage;
+            switchDisplayHint.IsVisible = !string.IsNullOrEmpty(switchDisplayMessage);
             state.Text = actionMessage ?? host.LastError ?? (running
                 ? "主机正在运行。退出 PiuLink 会停止主机。"
                 : host.IsAvailable ? "主机已停止。"
@@ -178,7 +204,7 @@ public sealed partial class MainWindow
 
         async Task UpdateCaptureDisplaysAsync()
         {
-            if (closed || !refreshDisplays.IsEnabled) return;
+            if (closed || changing || refreshingDisplays || !host.CanListDisplays) return;
             refreshingDisplays = true;
             var selected = captureDisplay.SelectedItem as CaptureDisplayChoice;
             RefreshHostState();
@@ -187,11 +213,15 @@ public sealed partial class MainWindow
                 var displays = await host.ListDisplaysAsync(lifetime.Token);
                 if (closed) return;
                 var choices = new List<CaptureDisplayChoice> { automaticDisplay };
+                var activeSelection = (sessionDisplay.SelectedItem as CaptureDisplayChoice)?.Id ?? activeSession?.DisplayId;
                 foreach (var display in displays.OrderByDescending(item => item.Main).ThenBy(item => item.Y).ThenBy(item => item.X))
                 {
                     string name = display.Main ? "主屏幕" : $"屏幕 {choices.Count}";
                     choices.Add(new CaptureDisplayChoice(display.Id, $"{name} · {display.Width} × {display.Height}"));
                 }
+                physicalDisplays = choices.Skip(1).ToArray();
+                sessionDisplay.ItemsSource = physicalDisplays;
+                sessionDisplay.SelectedItem = physicalDisplays.FirstOrDefault(choice => choice.Id == activeSelection);
                 if (selected?.Id is { } selectedId && !choices.Any(choice => choice.Id == selectedId))
                     choices.Add(selected with { Available = false });
                 captureDisplay.ItemsSource = choices;
@@ -201,7 +231,13 @@ public sealed partial class MainWindow
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             catch (Exception error)
             {
-                if (!closed) displayMessage = "读取屏幕失败：" + error.Message;
+                if (!closed)
+                {
+                    displayMessage = "读取屏幕失败：" + error.Message;
+                    physicalDisplays = [];
+                    sessionDisplay.ItemsSource = null;
+                    if (activeSession is not null) switchDisplayMessage = "无法读取可用屏幕。请刷新后重试。";
+                }
             }
             finally
             {
@@ -266,11 +302,14 @@ public sealed partial class MainWindow
             {
                 var reply = await host.UpdateSessionAsync(disconnect, lifetime.Token);
                 if (closed) return;
-                activeSession = reply.Session;
+                bool enteredStream = reply.Session is { Phase: "streaming", DisplayId: not null } next &&
+                    (activeSession is not { Phase: "streaming", DisplayId: not null } current || current.Id != next.Id);
+                ApplySession(reply.Session);
                 haveSessionState = true;
                 sessionMessage = reply.Ok ? disconnect.HasValue ? "已断开这次串流。" : null
                     : reply.Error == "Session is no longer active" ? "该会话已结束。当前会话未受影响。"
                     : reply.Error ?? "主机未接受会话操作。";
+                if (enteredStream) await UpdateCaptureDisplaysAsync();
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             catch (Exception error)
@@ -278,13 +317,55 @@ public sealed partial class MainWindow
                 if (!closed)
                 {
                     haveSessionState = false;
-                    activeSession = null;
+                    ApplySession(null);
                     sessionMessage = (disconnect.HasValue ? "断开会话失败：" : "读取会话状态失败：") + error.Message;
                 }
             }
             finally
             {
                 readingSession = false;
+                if (!closed) RefreshHostState();
+            }
+        }
+
+        void ApplySession(MacHostSession? snapshot)
+        {
+            var previous = activeSession;
+            activeSession = snapshot;
+            if (previous?.Id != snapshot?.Id) switchDisplayMessage = null;
+            if (previous?.Id != snapshot?.Id || previous?.DisplayId != snapshot?.DisplayId)
+                sessionDisplay.SelectedItem = physicalDisplays.FirstOrDefault(choice => choice.Id == snapshot?.DisplayId);
+        }
+
+        async Task SwitchSessionDisplayAsync()
+        {
+            if (closed || !switchDisplay.IsEnabled || activeSession is not { } session ||
+                sessionDisplay.SelectedItem is not CaptureDisplayChoice { Id: { } id } target) return;
+            readingSession = true;
+            switchDisplayMessage = $"正在切换到「{target.Label}」…";
+            RefreshHostState();
+            try
+            {
+                var reply = await host.SwitchSessionDisplayAsync(session.Id, id, lifetime.Token);
+                if (closed || changing || !host.IsRunning) return;
+                ApplySession(reply.Session);
+                if (reply is { Ok: true, Session: { Phase: "streaming" } confirmed } && confirmed.Id == session.Id && confirmed.DisplayId == id)
+                    switchDisplayMessage = $"已切换到「{target.Label}」。";
+                else if (reply.Session?.Id != session.Id)
+                    sessionMessage = "原会话已结束。";
+                else
+                    switchDisplayMessage = "主机未确认切换。请刷新可用屏幕后重试。";
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception)
+            {
+                if (!closed && !changing && host.IsRunning)
+                    switchDisplayMessage = "无法确认这次切换。请查看当前采集屏幕。";
+            }
+            finally
+            {
+                readingSession = false;
+                lastSessionUpdate = 0;
                 if (!closed) RefreshHostState();
             }
         }
@@ -414,7 +495,15 @@ public sealed partial class MainWindow
         launch.Click += async (_, _) => await ChangeHostStateAsync(true);
         stop.Click += async (_, _) => await ChangeHostStateAsync(false);
         refreshDisplays.Click += async (_, _) => await UpdateCaptureDisplaysAsync();
+        refreshSessionDisplays.Click += async (_, _) =>
+        {
+            if (!refreshSessionDisplays.IsEnabled) return;
+            switchDisplayMessage = null;
+            await UpdateCaptureDisplaysAsync();
+        };
         captureDisplay.SelectionChanged += (_, _) => RefreshHostState();
+        sessionDisplay.SelectionChanged += (_, _) => RefreshHostState();
+        switchDisplay.Click += async (_, _) => await SwitchSessionDisplayAsync();
         pairDevice.Click += async (_, _) => await SubmitPinAsync();
         refreshDevices.Click += async (_, _) => await UpdateDeviceListAsync();
         pairedDevices.SelectionChanged += (_, _) => RefreshDeviceSelection();
@@ -469,7 +558,7 @@ public sealed partial class MainWindow
         requestInputAccess.Click += async (_, _) => await RefreshInputAccessAsync(prompt: true);
 
         page.Children.Add(Card("主机状态", state, shareClipboard, Flow(launch, stop, viewLog)));
-        page.Children.Add(Card("串流会话", sessionState, sessionPeer, sessionHint, Flow(disconnectSession)));
+        page.Children.Add(Card("串流会话", sessionState, sessionPeer, sessionHint, sessionDisplayControls, Flow(disconnectSession)));
         page.Children.Add(publishedAppsCard);
         page.Children.Add(Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)));
         page.Children.Add(Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")));

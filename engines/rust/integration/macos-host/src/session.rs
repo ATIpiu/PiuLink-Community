@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -40,6 +40,7 @@ use zeroize::Zeroizing;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
+const DISPLAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_RTSP_PAYLOAD: u32 = 65_536;
 
 pub(crate) struct Sessions {
@@ -84,25 +85,141 @@ struct Active {
     application: i32,
     mode: Mode,
     preparation: Option<Preparation>,
+    display: Arc<AtomicU32>,
+    switches: mpsc::SyncSender<SwitchRequest>,
+    switching: Arc<AtomicBool>,
     streaming: Arc<Mutex<bool>>,
     stop: Arc<AtomicBool>,
     worker: JoinHandle<()>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SessionInfo {
-    id: String,
+    pub(crate) id: String,
     address: String,
     width: u32,
     height: u32,
     fps: u32,
+    pub(crate) display_id: Option<u32>,
     phase: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SessionDisplay {
+    pub display: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DisplaySwitchError {
+    OutputsChanged,
+    OutputUnavailable,
+    Busy,
+}
+
+impl DisplaySwitchError {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::OutputsChanged => "outputs_changed",
+            Self::OutputUnavailable => "output_unavailable",
+            Self::Busy => "display_switching",
+        }
+    }
+}
+
+type DisplayResult = Result<SessionDisplay, DisplaySwitchError>;
+
+pub(crate) enum DisplayUpdate {
+    Immediate(SessionDisplay),
+    Pending(mpsc::Receiver<DisplayResult>),
+}
+
+impl DisplayUpdate {
+    pub(crate) fn wait(self) -> DisplayResult {
+        match self {
+            Self::Immediate(display) => Ok(display),
+            Self::Pending(reply) => reply
+                .recv_timeout(DISPLAY_SWITCH_TIMEOUT + Duration::from_millis(500))
+                .unwrap_or(Err(DisplaySwitchError::OutputUnavailable)),
+        }
+    }
+}
+
+struct SwitchReservation(Arc<AtomicBool>);
+
+impl Drop for SwitchReservation {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct SwitchRequest {
+    target: SessionDisplay,
+    deadline: Instant,
+    reply: mpsc::SyncSender<DisplayResult>,
+    reservation: SwitchReservation,
+}
+
+impl SwitchRequest {
+    fn finish(self, result: DisplayResult) {
+        let Self {
+            reply, reservation, ..
+        } = self;
+        drop(reservation);
+        let _ = reply.send(result);
+    }
 }
 
 impl Active {
     fn stop(self) {
         self.stop.store(true, Ordering::Release);
         let _ = self.worker.join();
+    }
+
+    fn display_update(
+        &self,
+        target: Option<u32>,
+    ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
+        if !*self.streaming.lock().unwrap() || self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let current = self.display.load(Ordering::Acquire);
+        let snapshot = self.mode.session_display(current);
+        let Some(target) = target else {
+            return Some(Ok(DisplayUpdate::Immediate(snapshot)));
+        };
+        if self.switching.load(Ordering::Acquire) {
+            return Some(Err(DisplaySwitchError::Busy));
+        }
+        if !Input::display_active(target) {
+            return Some(Err(DisplaySwitchError::OutputsChanged));
+        }
+        if target == current {
+            return Some(Ok(DisplayUpdate::Immediate(snapshot)));
+        }
+        if self
+            .switching
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Some(Err(DisplaySwitchError::Busy));
+        }
+        let (send, reply) = mpsc::sync_channel(1);
+        let request = SwitchRequest {
+            target: self.mode.session_display(target),
+            deadline: Instant::now() + DISPLAY_SWITCH_TIMEOUT,
+            reply: send,
+            reservation: SwitchReservation(self.switching.clone()),
+        };
+        Some(
+            self.switches
+                .try_send(request)
+                .map(|()| DisplayUpdate::Pending(reply))
+                .map_err(|_| DisplaySwitchError::OutputUnavailable),
+        )
     }
 }
 
@@ -178,6 +295,8 @@ impl Sessions {
             width: active.mode.width,
             height: active.mode.height,
             fps: active.mode.fps,
+            display_id: Some(active.display.load(Ordering::Acquire))
+                .filter(|display| *display != 0),
             phase: if *active.streaming.lock().unwrap() {
                 "streaming"
             } else {
@@ -199,7 +318,7 @@ impl Sessions {
             .active
             .as_ref()
             .filter(|active| active.owner == owner)?;
-        let prepared = active
+        active
             .preparation
             .filter(|prepared| prepared.request == request && prepared.channel == channel)?;
         // Serialize against session teardown and discard a result if the
@@ -208,8 +327,41 @@ impl Sessions {
         if !*streaming || active.stop.load(Ordering::Acquire) {
             return None;
         }
-        let result = operation(prepared.display, &active.stop);
+        let result = operation(active.display.load(Ordering::Acquire), &active.stop);
         (!active.stop.load(Ordering::Acquire)).then_some(result)
+    }
+
+    pub(crate) fn display_session(
+        &self,
+        owner: &[u8],
+        channel: Channel,
+        request: Uuid,
+        target: Option<u32>,
+    ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        let active = registry
+            .active
+            .as_ref()
+            .filter(|active| active.owner == owner)?;
+        active
+            .preparation
+            .filter(|prepared| prepared.request == request && prepared.channel == channel)?;
+        active.display_update(target)
+    }
+
+    pub(crate) fn switch_local_display(
+        &self,
+        id: Uuid,
+        target: u32,
+    ) -> Option<Result<DisplayUpdate, DisplaySwitchError>> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        registry
+            .active
+            .as_ref()
+            .filter(|active| active.id == id)?
+            .display_update(Some(target))
     }
 
     pub(crate) fn disconnect(&self, id: Uuid) -> bool {
@@ -239,13 +391,14 @@ impl Sessions {
         application: LaunchApplication,
         preparation: Option<Preparation>,
     ) -> Result<u16> {
-        let display = preparation.map(|lease| lease.display).or(self.display);
-        if let Some(display) = display {
-            ensure!(
-                Input::display_active(display),
-                "Selected display is unavailable"
-            );
-        }
+        let display = preparation
+            .map(|lease| lease.display)
+            .or(self.display)
+            .unwrap_or_else(Input::main_display);
+        ensure!(
+            Input::display_active(display),
+            "Selected display is unavailable"
+        );
         let mode = Mode::parse(query.get("mode").context("missing video mode")?)?;
         let key = Zeroizing::new(parse_key(&query)?);
         let key_id: i64 = query
@@ -310,7 +463,7 @@ impl Sessions {
             remote,
             token,
             *key,
-            display,
+            Some(display),
             [mode.width, mode.height],
             stop.clone(),
         )?;
@@ -319,6 +472,8 @@ impl Sessions {
             application.is_none() || application_id == DESKTOP,
         ));
         let streaming = Arc::new(Mutex::new(false));
+        let display = Arc::new(AtomicU32::new(display));
+        let (switches, switch_requests) = mpsc::sync_channel(1);
         let session = Session {
             rtsp,
             audio: Some(audio),
@@ -328,7 +483,8 @@ impl Sessions {
             resumable: resumable.clone(),
             mode,
             codecs: self.codecs,
-            display,
+            display: display.clone(),
+            switch_requests,
             key,
             key_id,
             remote,
@@ -358,6 +514,9 @@ impl Sessions {
             application: application_id,
             mode,
             preparation,
+            display,
+            switches,
+            switching: Arc::new(AtomicBool::new(false)),
             streaming,
             stop,
             worker,
@@ -447,6 +606,15 @@ struct Mode {
 }
 
 impl Mode {
+    fn session_display(&self, display: u32) -> SessionDisplay {
+        SessionDisplay {
+            display,
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+        }
+    }
+
     fn parse(value: &str) -> Result<Self> {
         let [width, height, fps]: [&str; 3] = value
             .split('x')
@@ -519,7 +687,8 @@ struct Session {
     resumable: Arc<AtomicBool>,
     mode: Mode,
     codecs: CodecSupport,
-    display: Option<u32>,
+    display: Arc<AtomicU32>,
+    switch_requests: mpsc::Receiver<SwitchRequest>,
     key: Zeroizing<[u8; 16]>,
     key_id: u32,
     remote: IpAddr,
@@ -700,13 +869,40 @@ impl Session {
                 break target;
             }
         };
-        let capture = CaptureWorker::start(&self.capture, self.mode, offer.codec, self.display)?;
+        let mut capture = CaptureWorker::start(
+            &self.capture,
+            self.mode,
+            offer.codec,
+            self.display.load(Ordering::Acquire),
+            true,
+        )?;
         let mut packetizer =
             Packetizer::with_codec(&self.key, offer.packet_size, 20, offer.min_fec, offer.codec)?;
         let _streaming_scope = StreamingScope(&self.streaming);
         let epoch = Instant::now();
         let mut first_frame = true;
+        let mut candidate = None;
         while !self.stop.load(Ordering::Acquire) {
+            if candidate.is_none() {
+                if let Ok(request) = self.switch_requests.try_recv() {
+                    candidate = self.stage_display(request, offer.codec);
+                }
+            }
+            if let Some(result) = candidate
+                .as_ref()
+                .and_then(|candidate| candidate.poll(offer.codec))
+            {
+                let staged = candidate.take().unwrap();
+                let result = result.and_then(|frame| {
+                    self.publish_display(&staged.request, &frame, &mut packetizer, epoch, target)
+                });
+                if result.is_err() {
+                    // The incumbent stays live. Refresh its NAL chain if the
+                    // candidate used packet counters before losing its socket write.
+                    capture.request_keyframe();
+                }
+                staged.finish(&mut capture, result);
+            }
             if self.control.take_keyframe_request() && !first_frame {
                 capture.request_keyframe();
             }
@@ -715,22 +911,9 @@ impl Session {
                     let frame = frame?;
                     let timestamp = (epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u32;
                     let packets = packetizer.packetize(&frame, timestamp)?;
-                    let mut sent = false;
-                    for batch in packets.chunks(32) {
-                        if self.stop.load(Ordering::Acquire) {
-                            return Ok(());
-                        }
-                        for packet in batch {
-                            match self.video.socket().send_to(packet, target) {
-                                Ok(_) => sent = true,
-                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
-                                Err(error) => return Err(error.into()),
-                            }
-                        }
-                        if packets.len() > 32 {
-                            thread::sleep(Duration::from_micros(150));
-                        }
-                    }
+                    let sent = send_video(&packets, &self.stop, false, |packet| {
+                        self.video.socket().send_to(packet, target)
+                    })?;
                     if first_frame && sent {
                         *self.streaming.lock().unwrap() = true;
                         println!("Streaming to {target}");
@@ -751,6 +934,94 @@ impl Session {
         }
         Ok(())
     }
+
+    fn stage_display(&self, request: SwitchRequest, codec: Codec) -> Option<CaptureSwitch> {
+        if self.stop.load(Ordering::Acquire) || Instant::now() >= request.deadline {
+            request.finish(Err(DisplaySwitchError::OutputUnavailable));
+            return None;
+        }
+        if !Input::display_active(request.target.display) {
+            request.finish(Err(DisplaySwitchError::OutputsChanged));
+            return None;
+        }
+        CaptureSwitch::start(&self.capture, self.mode, codec, request)
+    }
+
+    fn publish_display(
+        &self,
+        request: &SwitchRequest,
+        frame: &[u8],
+        packetizer: &mut Packetizer,
+        epoch: Instant,
+        target: SocketAddr,
+    ) -> Result<(), DisplaySwitchError> {
+        let display = request.target.display;
+        let can_commit = || {
+            if self.stop.load(Ordering::Acquire) || Instant::now() >= request.deadline {
+                return Err(DisplaySwitchError::OutputUnavailable);
+            }
+            if !Input::display_active(display) {
+                return Err(DisplaySwitchError::OutputsChanged);
+            }
+            Ok(())
+        };
+        can_commit()?;
+        let timestamp = (epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u32;
+        let packets = packetizer
+            .packetize(frame, timestamp)
+            .map_err(|_| DisplaySwitchError::OutputUnavailable)?;
+        let _session_operation = self.streaming.lock().unwrap();
+        let published = self.control.publish_display(display, || {
+            can_commit()?;
+            let sent = send_video(&packets, &self.stop, true, |packet| {
+                self.video.socket().send_to(packet, target)
+            })
+            .map_err(|_| DisplaySwitchError::OutputUnavailable)?;
+            let committed = sent && !self.stop.load(Ordering::Acquire);
+            if committed {
+                self.display.store(display, Ordering::Release);
+            }
+            Ok(committed)
+        })?;
+        published
+            .then_some(())
+            .ok_or(DisplaySwitchError::OutputUnavailable)
+    }
+}
+
+fn send_video(
+    packets: &[Vec<u8>],
+    stop: &AtomicBool,
+    require_complete: bool,
+    mut send: impl FnMut(&[u8]) -> io::Result<usize>,
+) -> io::Result<bool> {
+    let mut sent = false;
+    for batch in packets.chunks(32) {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        for packet in batch {
+            match send(packet) {
+                Ok(bytes) if bytes == packet.len() => sent = true,
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "partial video datagram",
+                    ))
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if require_complete {
+                        return Ok(false);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if packets.len() > 32 {
+            thread::sleep(Duration::from_micros(150));
+        }
+    }
+    Ok(sent)
 }
 
 struct Request<'a> {
@@ -875,19 +1146,97 @@ fn send_record(
     Ok(())
 }
 
+struct CaptureSwitch {
+    request: SwitchRequest,
+    capture: CaptureWorker,
+}
+
+impl CaptureSwitch {
+    fn start(path: &Path, mode: Mode, codec: Codec, request: SwitchRequest) -> Option<Self> {
+        match CaptureWorker::start(path, mode, codec, request.target.display, false) {
+            Ok(capture) => Some(Self { request, capture }),
+            Err(error) => {
+                eprintln!("Display switch capture failed: {error}");
+                request.finish(Err(DisplaySwitchError::OutputUnavailable));
+                None
+            }
+        }
+    }
+
+    fn poll(&self, codec: Codec) -> Option<Result<Vec<u8>, DisplaySwitchError>> {
+        if Instant::now() >= self.request.deadline {
+            return Some(Err(DisplaySwitchError::OutputUnavailable));
+        }
+        match self.capture.frames.try_recv() {
+            Ok(Ok(frame)) if decoder_start(codec, &frame) => Some(Ok(frame)),
+            Ok(Ok(_)) | Err(mpsc::TryRecvError::Empty) => None,
+            Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err(DisplaySwitchError::OutputUnavailable))
+            }
+        }
+    }
+
+    fn finish(self, incumbent: &mut CaptureWorker, result: Result<(), DisplaySwitchError>) {
+        let Self { request, capture } = self;
+        let target = request.target;
+        if result.is_ok() {
+            *incumbent = capture;
+        }
+        request.finish(result.map(|()| target));
+    }
+}
+
+fn decoder_start(codec: Codec, frame: &[u8]) -> bool {
+    if !frame.starts_with(&[0, 0, 1]) && !frame.starts_with(&[0, 0, 0, 1]) {
+        return false;
+    }
+    // Keep the same decoder start contract used by the packetizer and by the
+    // ScreenCaptureKit helper. An isolated parameter set is not a ready source.
+    let mut kinds = frame.windows(3).enumerate().filter_map(|(offset, prefix)| {
+        (prefix == [0, 0, 1])
+            .then(|| frame.get(offset + 3))
+            .flatten()
+            .map(|&header| {
+                if codec == Codec::Hevc {
+                    (header >> 1) & 63
+                } else {
+                    header & 31
+                }
+            })
+    });
+    match codec {
+        Codec::Avc => {
+            kinds.next() == Some(7) && kinds.next() == Some(8) && kinds.any(|kind| kind == 5)
+        }
+        Codec::Hevc => {
+            kinds.next() == Some(32)
+                && kinds.next() == Some(33)
+                && kinds.next() == Some(34)
+                && kinds.any(|kind| (16..=21).contains(&kind))
+        }
+    }
+}
+
 struct CaptureWorker {
     child: Child,
     frames: mpsc::Receiver<io::Result<Vec<u8>>>,
 }
 
 impl CaptureWorker {
-    fn start(executable: &Path, mode: Mode, codec: Codec, display: Option<u32>) -> Result<Self> {
+    fn start(
+        executable: &Path,
+        mode: Mode,
+        codec: Codec,
+        display: u32,
+        request_access: bool,
+    ) -> Result<Self> {
         let mut command = Command::new(executable);
         if codec != Codec::Avc {
             command.args(["--codec", codec.capture_arg()]);
         }
-        if let Some(display) = display {
-            command.arg("--display-id").arg(display.to_string());
+        command.arg("--display-id").arg(display.to_string());
+        if request_access {
+            command.arg("--request-access");
         }
         let mut child = command
             .args([
@@ -898,7 +1247,6 @@ impl CaptureWorker {
                 &mode.height.to_string(),
                 "--fps",
                 &mode.fps.to_string(),
-                "--request-access",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -939,6 +1287,180 @@ impl Drop for CaptureWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_start_requires_parameter_sets_and_a_random_access_picture() {
+        let avc = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3];
+        let hevc = [
+            0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1,
+        ];
+        assert!(decoder_start(Codec::Avc, &avc));
+        assert!(decoder_start(Codec::Hevc, &hevc));
+        assert!(!decoder_start(Codec::Hevc, &hevc[..16]));
+        assert!(!decoder_start(Codec::Avc, &avc[..11]));
+        assert!(!decoder_start(Codec::Avc, &hevc));
+    }
+
+    #[test]
+    fn staged_capture_subprocesses_rollback_and_share_one_udp_and_rtp_stream() {
+        use aes_gcm::{
+            aead::{AeadInPlace, KeyInit},
+            Aes128Gcm, Nonce, Tag,
+        };
+        use std::{fmt::Write as _, fs, net::UdpSocket, os::unix::fs::PermissionsExt};
+
+        fn access_unit(marker: u8) -> Vec<u8> {
+            let mut frame = Vec::new();
+            for header in [0x67, 0x68, 0x65] {
+                frame.extend([0, 0, 0, 1, header, marker]);
+            }
+            frame.resize(1518, marker);
+            frame
+        }
+
+        fn print_frame(frame: &[u8]) -> String {
+            let mut command = String::from("printf '");
+            for byte in (frame.len() as u32).to_be_bytes().iter().chain(frame) {
+                write!(command, "\\{byte:03o}").unwrap();
+            }
+            command.push('\'');
+            command
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let helper = fixture.path().join("capture-fixture");
+        let old_frame = access_unit(b'A');
+        let new_frame = access_unit(b'B');
+        let commands = format!(
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\ncase \"$1\" in\n--display-id) display=\"$2\"; shift;;\n--request-access) prompt=1;;\nesac\nshift\ndone\ncase \"$display\" in\n10) frame=old;;\n20) [ -z \"$prompt\" ] || exit 1; frame=new;;\n*) exit 1;;\nesac\nfor f in 1 2 3; do\ncase \"$frame\" in\nold) {};;\nnew) {};;\nesac\ndone\nexec /bin/sleep 5\n",
+            print_frame(&old_frame), print_frame(&new_frame),
+        );
+        fs::write(&helper, commands).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mode = Mode::parse("1280x720x30").unwrap();
+        let mut incumbent = CaptureWorker::start(&helper, mode, Codec::Avc, 10, true).unwrap();
+        let old_pid = incumbent.child.id();
+        let receive_frame = |worker: &CaptureWorker| {
+            worker
+                .frames
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap()
+        };
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let address = receiver.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        let key = [3; 16];
+        let aes = Aes128Gcm::new_from_slice(&key).unwrap();
+        let mut packets = Packetizer::new(&key, 1024, 0, 0).unwrap();
+        let send_and_check =
+            |packetizer: &mut Packetizer, frame: &[u8], timestamp, sequence, index| {
+                let shards = packetizer.packetize(frame, timestamp).unwrap();
+                assert_eq!(shards.len(), 2);
+                assert!(send_video(&shards, &stop, true, |packet| sender
+                    .send_to(packet, address))
+                .unwrap());
+                for i in 0..shards.len() {
+                    let mut packet = [0; 2048];
+                    let (length, source) = receiver.recv_from(&mut packet).unwrap();
+                    assert_eq!(source, sender.local_addr().unwrap());
+                    let (header, body) = packet[..length].split_at_mut(32);
+                    assert_eq!(
+                        u64::from_le_bytes(header[..8].try_into().unwrap()),
+                        sequence + i as u64
+                    );
+                    assert_eq!(
+                        u32::from_le_bytes(header[12..16].try_into().unwrap()),
+                        index
+                    );
+                    aes.decrypt_in_place_detached(
+                        Nonce::from_slice(&header[..12]),
+                        b"",
+                        body,
+                        Tag::from_slice(&header[16..]),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        u16::from_be_bytes(body[2..4].try_into().unwrap()),
+                        (sequence as usize + i) as u16
+                    );
+                    assert_eq!(
+                        u32::from_be_bytes(body[4..8].try_into().unwrap()),
+                        timestamp
+                    );
+                    if i == 0 {
+                        assert_eq!(&body[40..58], &frame[..18]);
+                    }
+                }
+            };
+        let reserve = || {
+            let (reply, response) = mpsc::sync_channel(1);
+            let busy = Arc::new(AtomicBool::new(true));
+            (
+                SwitchRequest {
+                    target: mode.session_display(20),
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reply,
+                    reservation: SwitchReservation(busy.clone()),
+                },
+                response,
+                busy,
+            )
+        };
+        let await_ready = |candidate: &CaptureSwitch| loop {
+            if let Some(result) = candidate.poll(Codec::Avc) {
+                break result.unwrap();
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+
+        let first = receive_frame(&incumbent);
+        assert_eq!(first, old_frame);
+        send_and_check(&mut packets, &first, 9000, 0, 1);
+
+        let (request, reply, busy) = reserve();
+        let candidate = CaptureSwitch::start(&helper, mode, Codec::Avc, request).unwrap();
+        let replacement = await_ready(&candidate);
+        assert_eq!(replacement, new_frame);
+        let shards = packets.packetize(&replacement, 12000).unwrap();
+        let mut calls = 0;
+        assert!(!send_video(&shards, &stop, true, |packet| {
+            calls += 1;
+            if calls == 1 {
+                Ok(packet.len())
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        })
+        .unwrap());
+        candidate.finish(&mut incumbent, Err(DisplaySwitchError::OutputUnavailable));
+        assert_eq!(
+            reply.recv().unwrap(),
+            Err(DisplaySwitchError::OutputUnavailable)
+        );
+        assert!(!busy.load(Ordering::Acquire));
+        assert_eq!(incumbent.child.id(), old_pid);
+        let retained = receive_frame(&incumbent);
+        assert_eq!(retained, old_frame);
+        send_and_check(&mut packets, &retained, 15000, 4, 3);
+
+        let (request, reply, busy) = reserve();
+        let candidate = CaptureSwitch::start(&helper, mode, Codec::Avc, request).unwrap();
+        let replacement = await_ready(&candidate);
+        send_and_check(&mut packets, &replacement, 18000, 6, 4);
+        candidate.finish(&mut incumbent, Ok(()));
+        assert_eq!(reply.recv().unwrap(), Ok(mode.session_display(20)));
+        assert!(!busy.load(Ordering::Acquire));
+        assert_ne!(incumbent.child.id(), old_pid);
+        let next = receive_frame(&incumbent);
+        assert_eq!(next, new_frame);
+        send_and_check(&mut packets, &next, 21000, 8, 5);
+    }
 
     #[test]
     fn inactive_selected_display_rejects_launch_before_opening_session() {
@@ -1019,7 +1541,7 @@ mod tests {
             serde_json::to_value(sessions.overview()).unwrap(),
             serde_json::json!({
                 "id": id.to_string(), "address": "127.0.0.1",
-                "width": 1280, "height": 720, "fps": 30, "phase": "starting",
+                "width": 1280, "height": 720, "fps": 30, "displayId": null, "phase": "starting",
             })
         );
         assert!(!sessions.disconnect(Uuid::new_v4()));
@@ -1055,6 +1577,9 @@ mod tests {
                 application: DESKTOP,
                 mode: Mode::parse("1280x720x30").unwrap(),
                 preparation: None,
+                display: Arc::new(AtomicU32::new(0)),
+                switches: mpsc::sync_channel(1).0,
+                switching: Arc::new(AtomicBool::new(false)),
                 streaming: Arc::new(Mutex::new(false)),
                 stop,
                 worker,
@@ -1101,18 +1626,16 @@ mod tests {
             sessions.with_prepared_session(owner, channel, id, |_, _| rejected()),
             None::<()>
         );
-        sessions
-            .registry
-            .lock()
-            .unwrap()
-            .active
-            .as_mut()
-            .unwrap()
-            .preparation = Some(Preparation {
-            request,
-            channel,
-            display: 12,
-        });
+        {
+            let mut registry = sessions.registry.lock().unwrap();
+            let active = registry.active.as_mut().unwrap();
+            active.preparation = Some(Preparation {
+                request,
+                channel,
+                display: 12,
+            });
+            active.display.store(12, Ordering::Release);
+        }
         *streaming.lock().unwrap() = false;
         assert_eq!(
             sessions.with_prepared_session(owner, channel, request, |_, _| rejected()),

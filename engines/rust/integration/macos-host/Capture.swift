@@ -120,7 +120,9 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     private var session: VTCompressionSession?
     private var submitted = 0
     private var failure: CaptureFailure?
-    private var needsKeyframe = false
+    // A new source must begin with a decodable frame, including when the host
+    // stages it before switching the source of an established stream.
+    private var needsKeyframe = true
 
     init(
         width: Int, height: Int, fps: Int, frameLimit: Int?, framed: Bool, codec: Codec,

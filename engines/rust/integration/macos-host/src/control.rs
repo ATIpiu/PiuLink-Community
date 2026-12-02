@@ -8,7 +8,7 @@ use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -30,6 +30,7 @@ const REQUEST_IDR: u16 = 0x0302;
 pub struct Control {
     address: SocketAddr,
     signals: Arc<Signals>,
+    display: Arc<Mutex<Option<u32>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -54,16 +55,28 @@ impl Control {
         video: [u32; 2],
         stopped: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        Self::start_with_input(local, allowed_remote, token, key, stopped, move || {
-            Ok(permission_gated_input(
-                Input::has_access,
-                move || {
-                    let mut input = Input::new(display, video)?;
-                    Ok(move |packet: &[u8]| input.handle_packet(packet))
-                },
-                Instant::now,
-            ))
-        })
+        let selected = Arc::new(Mutex::new(display));
+        let routing = selected.clone();
+        Self::start_with_input(
+            local,
+            allowed_remote,
+            token,
+            key,
+            stopped,
+            selected,
+            move || {
+                Ok(input_on_display(routing, move |display| {
+                    permission_gated_input(
+                        Input::has_access,
+                        move || {
+                            let mut input = Input::new(display, video)?;
+                            Ok(move |packet: &[u8]| input.handle_packet(packet))
+                        },
+                        Instant::now,
+                    )
+                }))
+            },
+        )
     }
 
     fn start_with_input<F, I>(
@@ -72,6 +85,7 @@ impl Control {
         token: u32,
         key: [u8; 16],
         stopped: Arc<AtomicBool>,
+        display: Arc<Mutex<Option<u32>>>,
         make_input: F,
     ) -> io::Result<Self>
     where
@@ -132,6 +146,7 @@ impl Control {
         Ok(Self {
             address,
             signals,
+            display,
             worker: Some(worker),
         })
     }
@@ -156,6 +171,53 @@ impl Control {
     /// Coalesces multiple encrypted keyframe requests between encoder ticks.
     pub fn take_keyframe_request(&self) -> bool {
         self.signals.keyframe.swap(false, Ordering::AcqRel)
+    }
+
+    /// Excludes input dispatch while the first replacement frame is sent.
+    /// A failed frame publication leaves the previous input target in place.
+    pub fn publish_display<E>(
+        &self,
+        display: u32,
+        publish: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        publish_display(&self.display, display, publish)
+    }
+}
+
+fn publish_display<E>(
+    selected: &Mutex<Option<u32>>,
+    display: u32,
+    publish: impl FnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
+    let mut selected = selected.lock().unwrap();
+    let published = publish()?;
+    if published {
+        *selected = Some(display);
+    }
+    Ok(published)
+}
+
+fn input_on_display<I>(
+    selected: Arc<Mutex<Option<u32>>>,
+    mut connect: impl FnMut(Option<u32>) -> I,
+) -> impl FnMut(&[u8]) -> io::Result<bool>
+where
+    I: FnMut(&[u8]) -> io::Result<bool>,
+{
+    let mut input: Option<(Option<u32>, I)> = None;
+    move |packet| {
+        let display = selected.lock().unwrap();
+        if input
+            .as_ref()
+            .is_none_or(|(current, _)| *current != *display)
+        {
+            // Drop the former sink first so it releases any held keys/buttons at
+            // their original location before consuming reports on the new display.
+            drop(input.take());
+            input = Some((*display, connect(*display)));
+        }
+        let (_, receiver) = input.as_mut().unwrap();
+        receiver(packet)
     }
 }
 
@@ -199,7 +261,18 @@ where
             return Ok(false);
         }
         match &mut input {
-            Some(receiver) => receiver(packet),
+            Some(receiver) => match receiver(packet) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    input = None;
+                    Ok(false)
+                }
+                result => result,
+            },
             None => Ok(false),
         }
     }
@@ -396,7 +469,85 @@ mod tests {
     use super::*;
     use crate::input::{decode_packet, InputReport};
     use rusty_enet::{Event, Packet};
-    use std::{cell::Cell, sync::mpsc};
+    use std::{
+        cell::{Cell, RefCell},
+        sync::mpsc,
+    };
+
+    #[test]
+    fn mapping_changes_only_when_the_replacement_frame_is_published() -> io::Result<()> {
+        struct Receiver<'a>(u32, &'a RefCell<Vec<(u32, bool)>>);
+        impl Receiver<'_> {
+            fn record(&self) {
+                self.1.borrow_mut().push((self.0, true));
+            }
+        }
+        impl Drop for Receiver<'_> {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push((self.0, false));
+            }
+        }
+        let actions = RefCell::new(Vec::new());
+        let selected = Arc::new(Mutex::new(Some(10)));
+        let mut input = input_on_display(selected.clone(), |display| {
+            let sink = Receiver(display.unwrap(), &actions);
+            move |_: &[u8]| {
+                sink.record();
+                Ok(true)
+            }
+        });
+        assert!(input(b"before")?);
+        assert!(!publish_display(&selected, 20, || Ok::<_, io::Error>(
+            false
+        ))?);
+        assert!(
+            publish_display(&selected, 20, || Err::<bool, _>(io::Error::other(
+                "encoder failed"
+            )))
+            .is_err()
+        );
+        assert!(input(b"after rollback")?);
+        assert!(publish_display(&selected, 20, || {
+            assert!(matches!(
+                selected.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            Ok::<_, io::Error>(true)
+        })?);
+        assert!(input(b"after commit")?);
+        assert_eq!(
+            *actions.borrow(),
+            [(10, true), (10, true), (10, false), (20, true)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_screen_does_not_permanently_disable_authenticated_input() -> io::Result<()> {
+        let clock = Cell::new(Instant::now());
+        let count = Cell::new(0);
+        let mut receive = permission_gated_input(
+            || true,
+            || {
+                count.set(count.get() + 1);
+                let attempt = count.get();
+                Ok(move |_: &[u8]| {
+                    if attempt == 1 {
+                        Err(ErrorKind::NotFound.into())
+                    } else {
+                        Ok(true)
+                    }
+                })
+            },
+            || clock.get(),
+        );
+        assert!(!receive(b"disconnected")?);
+        assert!(!receive(b"before retry")?);
+        clock.set(clock.get() + INPUT_PERMISSION_INTERVAL);
+        assert!(receive(b"after retry")?);
+        assert_eq!(count.get(), 2);
+        Ok(())
+    }
 
     #[test]
     fn session_input_acquires_releases_and_recovers_without_restarting() -> io::Result<()> {
@@ -555,15 +706,23 @@ mod tests {
         let token = 38;
         let stopped = Arc::new(AtomicBool::new(false));
         let (send, events) = mpsc::channel();
-        let control = Control::start_with_input(address, address.ip(), token, key, stopped, || {
-            Ok(move |body: &[u8]| {
-                let Some(report) = decode_packet(body) else {
-                    return Ok(false);
-                };
-                send.send(report).map_err(io::Error::other)?;
-                Ok(true)
-            })
-        })
+        let control = Control::start_with_input(
+            address,
+            address.ip(),
+            token,
+            key,
+            stopped,
+            Default::default(),
+            || {
+                Ok(move |body: &[u8]| {
+                    let Some(report) = decode_packet(body) else {
+                        return Ok(false);
+                    };
+                    send.send(report).map_err(io::Error::other)?;
+                    Ok(true)
+                })
+            },
+        )
         .unwrap();
         control.activate();
 

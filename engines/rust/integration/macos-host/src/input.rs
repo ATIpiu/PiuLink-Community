@@ -498,7 +498,7 @@ impl Input {
                 "Allow Accessibility access for PiuLink in System Settings to enable remote input",
             ));
         }
-        let display = display.unwrap_or_else(|| unsafe { CGMainDisplayID() });
+        let display = display.unwrap_or_else(Self::main_display);
         if !Self::display_active(display) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -518,6 +518,10 @@ impl Input {
     pub fn display_active(display: u32) -> bool {
         // CoreGraphics can return an error value for an unknown display ID.
         unsafe { CGDisplayIsActive(display) == 1 }
+    }
+
+    pub fn main_display() -> u32 {
+        unsafe { CGMainDisplayID() }
     }
 
     /// Normalized pointer and optional caret geometry for the captured display.

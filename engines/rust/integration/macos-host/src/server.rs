@@ -6,7 +6,7 @@ use crate::{
         read_frame, write_frame, Approval, Authority, ChallengeResponse, Channel, ChannelRoute,
         Decision, Outcome, Proof, Reply, INVITATION_LIFETIME,
     },
-    displays::{self, Inventory},
+    displays::{self, Inventory, SessionAction},
     enrollment::{Enrollment, Query},
     enrollment_transport::{self, AUTHENTICATE, DISCOVER, TLS_HANDSHAKE},
     identity::Identity,
@@ -35,7 +35,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, MutexGuard,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -200,6 +200,7 @@ pub(crate) fn run() -> Result<()> {
         port: options.port,
         connections: AtomicUsize::new(0),
         access_connections: AtomicUsize::new(0),
+        local_display_switch: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
     });
     let _receiver = options.file_inbox.and_then(|inbox| {
@@ -433,6 +434,7 @@ struct Host {
     port: u16,
     connections: AtomicUsize,
     access_connections: AtomicUsize,
+    local_display_switch: AtomicBool,
     stopped: AtomicBool,
 }
 
@@ -741,6 +743,11 @@ impl Host {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let reply = self.session_command(command, parts);
                         println!("Session reply {request} {reply}");
+                    }
+                }
+                Some("switch-display") => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        self.switch_display_command(request, parts);
                     }
                 }
                 Some(command @ ("input-access" | "input-access-request")) => {
@@ -1183,6 +1190,71 @@ impl Host {
         }
     }
 
+    fn switch_display_command<'a>(
+        self: &Arc<Self>,
+        request: &str,
+        mut arguments: impl Iterator<Item = &'a str>,
+    ) {
+        let session = arguments
+            .next()
+            .filter(|id| valid_command_id(id))
+            .and_then(|id| Uuid::parse_str(id).ok());
+        let target = arguments
+            .next()
+            .and_then(|display| display.parse::<u32>().ok())
+            .filter(|display| *display != 0);
+        let (Some(session), Some(target), None) = (session, target, arguments.next()) else {
+            self.reply_display_switch(request, Err("invalid_request"));
+            return;
+        };
+        if self.local_display_switch.swap(true, Ordering::AcqRel) {
+            self.reply_display_switch(request, Err("display_switching"));
+            return;
+        }
+        let host = self.clone();
+        let id = request.to_owned();
+        if thread::Builder::new()
+            .name("piulink-display-switch".into())
+            .spawn(move || {
+                let result = match host.sessions.switch_local_display(session, target) {
+                    Some(update) => update
+                        .and_then(|ticket| ticket.wait())
+                        .map(|display| (session, display.display))
+                        .map_err(|error| error.code()),
+                    None => Err("session_required"),
+                };
+                host.reply_display_switch(&id, result);
+                host.local_display_switch.store(false, Ordering::Release);
+            })
+            .is_err()
+        {
+            self.local_display_switch.store(false, Ordering::Release);
+            self.reply_display_switch(request, Err("output_unavailable"));
+        }
+    }
+
+    fn reply_display_switch(
+        &self,
+        request: &str,
+        result: std::result::Result<(Uuid, u32), &'static str>,
+    ) {
+        let session = self.sessions.overview();
+        let result = result.and_then(|(id, display)| {
+            let active = session
+                .as_ref()
+                .filter(|active| active.id == id.to_string())
+                .ok_or("session_required")?;
+            (active.display_id == Some(display))
+                .then_some(())
+                .ok_or("outputs_changed")
+        });
+        let reply = match result {
+            Ok(()) => json!({"ok": true, "session": session}),
+            Err(error) => json!({"ok": false, "error": error, "session": session}),
+        };
+        println!("Session reply {request} {reply}");
+    }
+
     fn device_command<'a>(
         &self,
         command: &str,
@@ -1540,6 +1612,9 @@ impl Host {
         let response = match (request.method.as_str(), request.path.as_str()) {
             ("POST", transfer_peers::PAIR_PATH) => self.file_pair(request, channel, certificate),
             ("POST", INPUT_STATUS_PATH) => self.input_status(&request.body, channel, certificate),
+            ("POST", displays::SESSION_PATH) => {
+                return self.session_displays(&request.body, channel, certificate, access);
+            }
             ("POST", clipboard::PATH) => {
                 let Some(helper) = &self.clipboard else {
                     return Ok((404, json!({"error": "unsupported"})));
@@ -1616,6 +1691,7 @@ impl Host {
                 | "/v1/displays/lease"
                 | clipboard::PATH
                 | INPUT_STATUS_PATH
+                | displays::SESSION_PATH
                 | transfer_peers::PAIR_PATH,
             ) => (405, json!({"error": "method_not_allowed"})),
             _ => (404, json!({"error": "unsupported"})),
@@ -1635,6 +1711,78 @@ impl Host {
             Some(None) => (503, json!({"error": "input_unavailable"})),
             None => (403, json!({"error": "session_required"})),
         }
+    }
+
+    fn session_displays(
+        &self,
+        body: &[u8],
+        channel: Channel,
+        certificate: &[u8],
+        access: MutexGuard<'_, AccessState>,
+    ) -> Result<(u16, Value)> {
+        let error = |status, code| (status, json!({"error": code}));
+        let (id, action) = match displays::session_request(body) {
+            Ok(command) => command,
+            Err(rejection) => return Ok(error(rejection.status, rejection.code)),
+        };
+        let current = match self
+            .sessions
+            .display_session(certificate, channel, id, None)
+        {
+            Some(Ok(update)) => match update.wait() {
+                Ok(current) => current,
+                Err(failure) => return Ok(error(409, failure.code())),
+            },
+            Some(Err(failure)) => return Ok(error(409, failure.code())),
+            None => return Ok(error(403, "session_required")),
+        };
+        if let SessionAction::Unsupported(code) = action {
+            return Ok(error(409, code));
+        }
+        let inventory = match Inventory::read(self.sessions.capture_path()) {
+            Ok(inventory) => inventory,
+            Err(_) => return Ok(error(503, "output_unavailable")),
+        };
+        let current = if let SessionAction::Capture(target) = action {
+            if !inventory.contains(target) {
+                return Ok(error(409, "outputs_changed"));
+            }
+            let update = match self
+                .sessions
+                .display_session(certificate, channel, id, Some(target))
+            {
+                Some(Ok(update)) => update,
+                Some(Err(failure)) => return Ok(error(409, failure.code())),
+                None => return Ok(error(403, "session_required")),
+            };
+            drop(access);
+            let result = update.wait();
+            let _access = self.access.lock().unwrap();
+            if !self.admitted(certificate)?
+                || (channel.route == ChannelRoute::Tunnel && !self.authority.route_enabled(channel))
+            {
+                return Ok(error(403, "session_required"));
+            }
+            let confirmed = match self
+                .sessions
+                .display_session(certificate, channel, id, None)
+            {
+                Some(Ok(update)) => update.wait(),
+                Some(Err(failure)) => Err(failure),
+                None => return Ok(error(403, "session_required")),
+            };
+            match (result, confirmed) {
+                (Err(failure), _) | (_, Err(failure)) => return Ok(error(409, failure.code())),
+                (_, Ok(current)) if current.display == target => current,
+                _ => return Ok(error(409, "outputs_changed")),
+            }
+        } else {
+            current
+        };
+        Ok((
+            200,
+            inventory.session_response(current.display, current.width, current.height, current.fps),
+        ))
     }
 
     fn file_pair(
@@ -2060,11 +2208,15 @@ fn read_companion_request(
         }
     }
     let clipboard_post = method == "POST" && path == clipboard::PATH;
-    if method == "POST"
-        && path == INPUT_STATUS_PATH
-        && !content_length.is_some_and(|size| (2..=INPUT_STATUS_BODY_LIMIT).contains(&size))
-    {
-        return Err(bad_request());
+    if method == "POST" {
+        let limit = match path.as_str() {
+            INPUT_STATUS_PATH => Some(INPUT_STATUS_BODY_LIMIT),
+            displays::SESSION_PATH => Some(displays::SESSION_BODY_LIMIT),
+            _ => None,
+        };
+        if limit.is_some_and(|max| !content_length.is_some_and(|size| (2..=max).contains(&size))) {
+            return Err(bad_request());
+        }
     }
     if clipboard_post
         && !content_length.is_some_and(|size| (2..=clipboard::MAX_JSON).contains(&size))
@@ -2267,6 +2419,30 @@ mod tests {
                 .unwrap();
             assert_eq!((rejection.status, rejection.code), (400, "invalid_request"));
         }
+    }
+
+    #[test]
+    fn session_display_http_requires_a_bounded_content_length() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for header in ["", "Content-Length: 1\r\n", "Content-Length: 1025\r\n"] {
+            let wire = format!("POST {} HTTP/1.1\r\n{header}\r\n", displays::SESSION_PATH);
+            let error = read_companion_request(&mut wire.as_bytes(), deadline)
+                .err()
+                .unwrap();
+            assert_eq!((error.status, error.code), (400, "invalid_request"));
+        }
+        let body = format!(r#"{{"sessionId":"{}","action":"list"}}"#, Uuid::new_v4());
+        let wire = format!(
+            "POST {} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            displays::SESSION_PATH,
+            body.len()
+        );
+        let request = match read_companion_request(&mut wire.as_bytes(), deadline) {
+            Ok(request) => request,
+            Err(error) => panic!("valid session-display request rejected: {}", error.code),
+        };
+        assert_eq!(request.path, displays::SESSION_PATH);
+        assert_eq!(request.body.as_slice(), body.as_bytes());
     }
 
     #[test]
@@ -2510,6 +2686,7 @@ mod tests {
             port: 47989,
             connections: AtomicUsize::new(0),
             access_connections: AtomicUsize::new(0),
+            local_display_switch: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         };
 
@@ -2519,6 +2696,23 @@ mod tests {
         let loopback = host.server_info(SocketAddr::new(address, 48000), address, true);
         assert!(loopback.contains("<PairStatus>1</PairStatus>"));
         assert!(loopback.contains("<mac>00:00:00:00:00:00</mac>"));
+        for body in [
+            json!({"sessionId":Uuid::new_v4().to_string(),"action":"list"}),
+            json!({"sessionId":Uuid::new_v4().to_string(),"action":"capture","key":"macos:12"}),
+            json!({"sessionId":Uuid::new_v4().to_string(),"action":"capture","key":"macos:12","exclusive":true}),
+            json!({"sessionId":Uuid::new_v4().to_string(),"action":"create","expectedCount":0}),
+        ] {
+            let session_display = CompanionRequest {
+                method: "POST".into(),
+                path: displays::SESSION_PATH.into(),
+                body: Zeroizing::new(serde_json::to_vec(&body).unwrap()),
+            };
+            assert_eq!(
+                host.companion_response(&session_display, channel, client_cert.as_ref())
+                    .unwrap(),
+                (403, json!({"error": "session_required"})),
+            );
+        }
         let asset = |host: &Host, suffix: &str, owner: Option<&[u8]>| {
             let bytes = format!("GET /appasset{suffix} HTTP/1.1\r\n\r\n").into_bytes();
             let request_len = bytes.len();

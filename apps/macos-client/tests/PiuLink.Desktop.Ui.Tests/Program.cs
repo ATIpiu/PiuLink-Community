@@ -116,6 +116,8 @@ internal static class Program
                 Check(!Control<Button>("断开串流").IsEnabled &&
                       window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "串流会话"),
                     "Mac Host shows an overview and disables disconnect without a current session");
+                Check(!Control<Button>("切换串流屏幕").IsEffectivelyVisible && !Control<Button>("切换串流屏幕").IsEnabled,
+                    "Mac Host only offers the live display switch for a verified active stream");
                 Check(!Control<Button>("刷新发布列表").IsEnabled && !Control<Button>("发布应用").IsEnabled &&
                       !Control<Button>("取消发布").IsEnabled,
                     "Mac published-app management requires a running Host");

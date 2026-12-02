@@ -27,6 +27,88 @@ pub(crate) struct PreparedDisplay {
     pub permit: Option<Zeroizing<String>>,
 }
 
+pub(crate) const SESSION_PATH: &str = "/v1/displays/session";
+pub(crate) const SESSION_BODY_LIMIT: usize = 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SessionAction {
+    List,
+    Capture(u32),
+    Unsupported(&'static str),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionCommand {
+    session_id: String,
+    action: String,
+    key: Option<String>,
+    expected_count: Option<i32>,
+    width: Option<i32>,
+    height: Option<i32>,
+    fps: Option<i32>,
+    exclusive: Option<bool>,
+}
+
+pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), SelectionError> {
+    let command: SessionCommand = serde_json::from_slice(body).map_err(|_| INVALID)?;
+    let session = request_id(&command.session_id)?;
+    let key = command.key.as_deref();
+    let output_key = key.is_some_and(|key| {
+        display_id(key).is_some() || key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    let action = command.action.as_str();
+    if (action != "stream-mode" && command.fps.is_some())
+        || (!matches!(
+            action,
+            "stream-mode" | "resize" | "resize-stream" | "resize-display-stream"
+        ) && (command.width.is_some() || command.height.is_some()))
+        || (action != "create" && command.expected_count.is_some())
+    {
+        return Err(INVALID);
+    }
+    let dimensions = command.width.zip(command.height);
+    let action = match action {
+        "list" if key.is_none() => SessionAction::List,
+        "capture" => SessionAction::Capture(key.and_then(display_id).ok_or(INVALID)?),
+        "enable" | "disable" if output_key => SessionAction::Unsupported("output_protected"),
+        "create"
+            if key.is_none() && command.expected_count.is_some_and(|n| (0..16).contains(&n)) =>
+        {
+            SessionAction::Unsupported("output_unavailable")
+        }
+        "resize" | "resize-stream" | "resize-display-stream"
+            if output_key && dimensions.is_some_and(|(w, h)| w > 0 && h > 0) =>
+        {
+            SessionAction::Unsupported("display_mode_unavailable")
+        }
+        "stream-mode"
+            if output_key
+                && command.fps.is_some_and(|fps| (15..=240).contains(&fps))
+                && dimensions.is_some_and(|(w, h)| {
+                    (320..=8192).contains(&w)
+                        && (240..=8192).contains(&h)
+                        && w % 2 == 0
+                        && h % 2 == 0
+                }) =>
+        {
+            SessionAction::Unsupported("display_mode_unavailable")
+        }
+        _ => return Err(INVALID),
+    };
+    let action = if command.exclusive == Some(true) {
+        SessionAction::Unsupported("output_protected")
+    } else {
+        action
+    };
+    Ok((session, action))
+}
+
+fn display_id(device: &str) -> Option<u32> {
+    let id = device.strip_prefix("macos:")?.parse().ok()?;
+    (id != 0).then_some(id)
+}
+
 #[derive(Debug)]
 pub(crate) struct SelectionError {
     pub status: u16,
@@ -136,16 +218,23 @@ impl Inventory {
     pub fn response(&self, selected: Option<u32>) -> Value {
         let selected =
             selected.or_else(|| self.0.iter().find(|display| display.main).map(|d| d.id));
-        let displays: Vec<_> = self.0.iter().enumerate().map(|(index, display)| json!({
-            "captureIndex": index,
-            "deviceId": format!("macos:{}", display.id),
-            "name": if display.main { "主显示器".to_string() } else { format!("显示器 {}", index + 1) },
-            "isPrimary": display.main,
-            "isVirtual": false,
-            "width": display.width,
-            "height": display.height,
-            "isSelected": selected == Some(display.id),
-        })).collect();
+        let displays: Vec<_> = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(index, display)| {
+                json!({
+                    "captureIndex": index,
+                    "deviceId": format!("macos:{}", display.id),
+                    "name": display_name(display, index),
+                    "isPrimary": display.main,
+                    "isVirtual": false,
+                    "width": display.width,
+                    "height": display.height,
+                    "isSelected": selected == Some(display.id),
+                })
+            })
+            .collect();
         json!({
             "exclusiveDisplay": false,
             "displays": displays,
@@ -153,7 +242,37 @@ impl Inventory {
             "virtualRefreshRates": [],
             "supportsWindowGathering": false,
             "supportsDisplayScaling": false,
+            "supportsSessionDisplays": true,
             "supportsVirtualDesktopResize": false,
+        })
+    }
+
+    pub fn contains(&self, id: u32) -> bool {
+        self.0.iter().any(|display| display.id == id)
+    }
+
+    pub fn session_response(&self, selected: u32, width: u32, height: u32, fps: u32) -> Value {
+        let outputs: Vec<_> = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(index, display)| {
+                json!({
+                    "key": format!("macos:{}", display.id),
+                    "name": display_name(display, index),
+                    "active": true,
+                    "virtual": false,
+                    "capture": display.id == selected,
+                })
+            })
+            .collect();
+        json!({
+            "outputs": outputs,
+            "virtualCount": null,
+            "createStatus": "unsupported",
+            "virtualDesktop": null,
+            "captureDesktop": null,
+            "encodedVideo": {"width": width, "height": height, "fps": fps},
         })
     }
 
@@ -174,13 +293,7 @@ impl Inventory {
             return Err(UNSUPPORTED);
         }
         let target = match request.device_id {
-            Some(device) => Some(
-                device
-                    .strip_prefix("macos:")
-                    .ok_or(INVALID)?
-                    .parse()
-                    .map_err(|_| INVALID)?,
-            ),
+            Some(device) => Some(display_id(&device).ok_or(INVALID)?),
             None => fallback.or_else(|| {
                 self.0
                     .iter()
@@ -188,14 +301,20 @@ impl Inventory {
                     .map(|display| display.id)
             }),
         };
-        let target = target
-            .filter(|id| self.0.iter().any(|display| display.id == *id))
-            .ok_or(UNSUPPORTED)?;
+        let target = target.filter(|id| self.contains(*id)).ok_or(UNSUPPORTED)?;
         Ok(PreparedDisplay {
             request: id,
             display: target,
             permit: request.access_permit.map(Zeroizing::new),
         })
+    }
+}
+
+fn display_name(display: &Display, index: usize) -> String {
+    if display.main {
+        "主显示器".to_string()
+    } else {
+        format!("显示器 {}", index + 1)
     }
 }
 
@@ -216,6 +335,8 @@ mod tests {
         assert_eq!(response["displays"][1]["deviceId"], "macos:2");
         assert_eq!(response["displays"][1]["isSelected"], true);
         assert_eq!(response["displays"][0]["isPrimary"], true);
+        assert_eq!(response["supportsSessionDisplays"], true);
+        assert_eq!(response["supportsVirtualDesktopResize"], false);
         let body = json!({"requestId": REQUEST, "deviceId": "macos:2", "exclusive": false});
         assert_eq!(
             inventory
@@ -239,6 +360,77 @@ mod tests {
                 .display,
             1
         );
+    }
+
+    #[test]
+    fn live_display_state_identifies_captured_physical_output_and_encoder() {
+        let response = inventory().session_response(2, 1600, 900, 60);
+        assert_eq!(
+            response,
+            json!({
+                "outputs": [
+                    {"key":"macos:1", "name":"主显示器", "active":true, "virtual":false, "capture":false},
+                    {"key":"macos:2", "name":"显示器 2", "active":true, "virtual":false, "capture":true},
+                ],
+                "virtualCount":null,
+                "createStatus":"unsupported",
+                "virtualDesktop":null,
+                "captureDesktop":null,
+                "encodedVideo":{"width":1600,"height":900,"fps":60},
+            })
+        );
+    }
+
+    #[test]
+    fn live_commands_check_identifiers_and_windows_action_shapes() {
+        let parse = |action: Value| {
+            let mut body = json!({"sessionId": REQUEST});
+            body.as_object_mut()
+                .unwrap()
+                .extend(action.as_object().unwrap().clone());
+            session_request(&serde_json::to_vec(&body).unwrap()).map(|(_, action)| action)
+        };
+        for (command, expected) in [
+            (json!({"action":"list"}), SessionAction::List),
+            (
+                json!({"action":"capture","key":"macos:2"}),
+                SessionAction::Capture(2),
+            ),
+            (
+                json!({"action":"disable","key":"macos:2"}),
+                SessionAction::Unsupported("output_protected"),
+            ),
+            (
+                json!({"action":"capture","key":"macos:2","exclusive":true}),
+                SessionAction::Unsupported("output_protected"),
+            ),
+            (
+                json!({"action":"create","expectedCount":0}),
+                SessionAction::Unsupported("output_unavailable"),
+            ),
+            (
+                json!({"action":"resize","key":"a".repeat(64),"width":1,"height":1}),
+                SessionAction::Unsupported("display_mode_unavailable"),
+            ),
+            (
+                json!({"action":"stream-mode","key":"macos:2","width":1920,"height":1080,"fps":60}),
+                SessionAction::Unsupported("display_mode_unavailable"),
+            ),
+        ] {
+            assert_eq!(parse(command).unwrap(), expected);
+        }
+        for command in [
+            json!({"action":"list","key":"macos:2"}),
+            json!({"action":"capture","key":"macos:0"}),
+            json!({"action":"capture","key":"macos:2","expectedCount":0}),
+            json!({"action":"enable","key":"wrong"}),
+            json!({"action":"create","expectedCount":16}),
+            json!({"action":"resize","key":"macos:2","width":0,"height":300}),
+            json!({"action":"stream-mode","key":"macos:2","width":1921,"height":1080,"fps":60}),
+            json!({"action":"exclusive","key":"macos:2"}),
+        ] {
+            assert_eq!(parse(command).unwrap_err().status, 400);
+        }
     }
 
     #[test]
