@@ -1,14 +1,16 @@
 use crate::loading;
 use std::ptr::null_mut;
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{ERROR_SUCCESS, HWND, RECT},
     Graphics::{
         Dwm::{
-            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE,
+            DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND, DWMWCP_ROUNDSMALL,
         },
         Gdi::*,
     },
+    System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
     UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
 
@@ -37,6 +39,7 @@ pub struct Chrome {
     title: HFONT,
     body: HFONT,
     heading: HFONT,
+    waiting: loading::Palette,
 }
 
 impl Chrome {
@@ -66,6 +69,7 @@ impl Chrome {
             title: font(14, 650),
             body: font(14, 400),
             heading: font(25, 700),
+            waiting: loading::Palette::new(dark_appearance()),
         }
     }
 
@@ -93,11 +97,14 @@ impl Chrome {
         let corners = if fullscreen {
             DWMWCP_DONOTROUND
         } else {
-            DWMWCP_ROUND
+            DWMWCP_ROUNDSMALL
         };
         for (property, value) in [
             (DWMWA_WINDOW_CORNER_PREFERENCE, corners as u32),
             (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE),
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
+            (DWMWA_CAPTION_COLOR, TITLE),
+            (DWMWA_TEXT_COLOR, FG),
         ] {
             let _ =
                 DwmSetWindowAttribute(window, property as u32, (&value as *const u32).cast(), 4);
@@ -196,19 +203,10 @@ impl Chrome {
         let s = |n| self.s(n);
         let bottom = s(TITLE_HEIGHT);
         fill(dc, RECT { bottom, ..area }, TITLE);
-        fill(
-            dc,
-            RECT {
-                top: bottom - 1,
-                bottom,
-                ..area
-            },
-            BORDER,
-        );
-        monitor(dc, rect(s(14), s(11), s(22), s(22)), s(7));
+        monitor(dc, rect(s(16), s(12), s(20), s(20)), s(6));
         text(
             dc,
-            rect(s(46), 0, s(60), bottom),
+            rect(s(45), 0, s(63), bottom),
             self.title,
             "PiuLink",
             FG,
@@ -220,11 +218,10 @@ impl Chrome {
         } else {
             self.title_button(area, Button::Minimize).left
         };
-        if content_right >= s(200) {
-            line(dc, (s(115), s(15)), (s(115), s(30)), BORDER);
+        if content_right >= s(186) {
             text(
                 dc,
-                rect(s(128), 0, s(68), bottom),
+                rect(s(113), 0, s(68), bottom),
                 self.body,
                 "远程桌面",
                 MUTED,
@@ -423,7 +420,7 @@ impl Chrome {
         &self,
         dc: HDC,
         viewport: RECT,
-        phase: &str,
+        phase: loading::Phase,
         failure: Option<&str>,
         tick: u8,
         hovered: Button,
@@ -435,6 +432,7 @@ impl Chrome {
             self.heading,
             self.body,
             self.title,
+            self.waiting,
             phase,
             failure,
             tick,
@@ -464,6 +462,39 @@ impl Chrome {
     fn s(&self, logical: i32) -> i32 {
         scale(self.dpi, logical)
     }
+}
+
+fn dark_appearance() -> bool {
+    match std::env::var("PIULINK_PLAYER_APPEARANCE").as_deref() {
+        Ok("dark") => return true,
+        Ok("light") => return false,
+        _ => {}
+    }
+    let mut light = 1u32;
+    let mut size = std::mem::size_of_val(&light) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows_sys::core::w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            windows_sys::core::w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut light as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    result == ERROR_SUCCESS && light == 0
+}
+
+pub(super) unsafe fn animations_enabled() -> bool {
+    let mut enabled = 1i32;
+    let _ = SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        (&mut enabled as *mut i32).cast(),
+        0,
+    );
+    enabled != 0
 }
 
 impl Drop for Chrome {
@@ -606,6 +637,7 @@ mod tests {
                 title: null_mut(),
                 body: null_mut(),
                 heading: null_mut(),
+                waiting: loading::Palette::new(false),
             };
             let s = |value| scale(dpi, value);
             let area = rect(0, 0, s(330), s(370));

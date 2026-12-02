@@ -2,13 +2,67 @@ use crate::chrome::{fill, inside, monitor, rect, rgb, rounded, scale, text};
 use std::ptr::null_mut;
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
 
-const CANVAS: u32 = rgb(19, 32, 34);
-const CARD: u32 = rgb(24, 61, 59);
-const BORDER: u32 = rgb(58, 100, 92);
 const ACCENT: u32 = rgb(151, 238, 195);
 const INK: u32 = rgb(21, 48, 48);
-const TEXT: u32 = rgb(244, 253, 248);
-const MUTED: u32 = rgb(187, 215, 208);
+
+#[derive(Clone, Copy)]
+pub(super) struct Palette {
+    canvas: u32,
+    card: u32,
+    border: u32,
+    selected: u32,
+    ink: u32,
+    muted: u32,
+    progress: u32,
+}
+
+impl Palette {
+    pub(super) fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                canvas: rgb(19, 32, 34),
+                card: rgb(27, 47, 47),
+                border: rgb(64, 92, 90),
+                selected: rgb(45, 76, 71),
+                ink: rgb(228, 245, 240),
+                muted: rgb(172, 200, 193),
+                progress: ACCENT,
+            }
+        } else {
+            Self {
+                canvas: rgb(241, 245, 244),
+                card: rgb(255, 255, 255),
+                border: rgb(216, 227, 224),
+                selected: rgb(223, 242, 233),
+                ink: INK,
+                muted: rgb(84, 108, 108),
+                progress: rgb(38, 112, 86),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Phase {
+    Preparing,
+    Negotiating,
+    WaitingForFrame,
+    Reconnecting,
+}
+
+impl Phase {
+    fn copy(self, failure: Option<&str>) -> (&str, &str) {
+        if let Some(detail) = failure {
+            return ("连接未完成", detail);
+        }
+        match self {
+            Self::Preparing => ("正在连接", "正在准备远程桌面…"),
+            Self::Negotiating => ("正在连接", "正在协商串流参数…"),
+            Self::WaitingForFrame => ("等待远端画面", "已连接到远端，正在接收首帧…"),
+            Self::Reconnecting => ("正在重新连接", "与远端的连接已中断，正在重试…"),
+        }
+    }
+}
 
 struct Layout {
     card: RECT,
@@ -22,8 +76,8 @@ struct Layout {
 impl Layout {
     fn new(viewport: RECT, dpi: i32) -> Option<Self> {
         let s = |n| scale(dpi, n);
-        let width = s(436).min(viewport.right - viewport.left - s(24));
-        let height = s(216).min(viewport.bottom - viewport.top - s(16));
+        let width = s(440).min(viewport.right - viewport.left - s(24));
+        let height = s(226).min(viewport.bottom - viewport.top - s(16));
         if width < s(248) || height < s(206) {
             return None;
         }
@@ -32,16 +86,21 @@ impl Layout {
         let padding = s(26);
         let content = width - 2 * padding;
         let x = left + padding;
-        let badge_top = top + s(19);
-        let progress_top = top + height - s(77);
-        let phase_top = badge_top + s(50);
+        let badge_top = top + s(23);
+        let progress_top = top + height - s(78);
+        let phase_top = badge_top + s(53);
         Some(Self {
             card: rect(left, top, width, height),
-            badge: rect(x, badge_top, s(42), s(42)),
-            heading: rect(x + s(56), badge_top - s(4), content - s(56), s(50)),
+            badge: rect(x, badge_top, s(40), s(40)),
+            heading: rect(x + s(54), badge_top - s(5), content - s(54), s(50)),
             phase: rect(x, phase_top, content, progress_top - phase_top - s(4)),
             progress: rect(x, progress_top, content, s(4)),
-            leave: rect(x, top + height - s(57), s(120), s(36)),
+            leave: rect(
+                left + width - padding - s(112),
+                top + height - s(56),
+                s(112),
+                s(34),
+            ),
         })
     }
 }
@@ -57,37 +116,27 @@ pub(super) unsafe fn paint(
     heading: HFONT,
     body: HFONT,
     action: HFONT,
-    phase: &str,
+    colors: Palette,
+    phase: Phase,
     failure: Option<&str>,
     tick: u8,
     hovered: bool,
 ) {
     let Some(layout) = Layout::new(viewport, dpi) else {
-        fill(dc, viewport, CANVAS);
+        fill(dc, viewport, colors.canvas);
         return;
     };
     let s = |n| scale(dpi, n);
     let draw = |dc| {
-        fill(dc, layout.card, CANVAS);
-        rounded(dc, layout.card, s(26), CARD, Some(BORDER));
-        monitor(dc, layout.badge, s(14));
-        let (title, button) = if failure.is_some() {
-            ("连接未完成", "返回设备")
-        } else {
-            ("正在连接远程桌面", "取消连接")
-        };
-        paragraph(dc, layout.heading, heading, title, TEXT, true);
-        paragraph(
-            dc,
-            layout.phase,
-            body,
-            failure.unwrap_or(phase),
-            MUTED,
-            false,
-        );
+        fill(dc, layout.card, colors.canvas);
+        rounded(dc, layout.card, s(25), colors.card, Some(colors.border));
+        monitor(dc, layout.badge, s(13));
+        let (title, detail) = phase.copy(failure);
+        paragraph(dc, layout.heading, heading, title, colors.ink, true);
+        paragraph(dc, layout.phase, body, detail, colors.muted, false);
         if failure.is_none() {
             let track = layout.progress;
-            rounded(dc, track, s(4), BORDER, None);
+            rounded(dc, track, s(4), colors.selected, None);
             let width = track.right - track.left;
             let indicator = width / 4;
             let step = i32::from(tick) % 16;
@@ -96,24 +145,36 @@ pub(super) unsafe fn paint(
                 dc,
                 rect(track.left + offset, track.top, indicator, s(4)),
                 s(4),
-                ACCENT,
+                colors.progress,
                 None,
             );
         }
-        let primary = failure.is_some() || hovered;
+        let primary = failure.is_some();
         rounded(
             dc,
             layout.leave,
-            s(12),
-            if primary { ACCENT } else { CARD },
-            Some(if primary { ACCENT } else { BORDER }),
+            s(10),
+            if primary {
+                ACCENT
+            } else if hovered {
+                colors.selected
+            } else {
+                colors.card
+            },
+            Some(if primary { ACCENT } else { colors.border }),
         );
         text(
             dc,
             layout.leave,
             action,
-            button,
-            if primary { INK } else { TEXT },
+            if primary {
+                "返回设备"
+            } else if matches!(phase, Phase::Reconnecting) {
+                "取消重连"
+            } else {
+                "取消连接"
+            },
+            if primary { INK } else { colors.ink },
             DT_CENTER,
         );
     };
@@ -129,7 +190,7 @@ pub(super) unsafe fn paint(
             layout.card.bottom,
         );
     }
-    fill(dc, viewport, CANVAS);
+    fill(dc, viewport, colors.canvas);
     if saved != 0 {
         RestoreDC(dc, saved);
     }

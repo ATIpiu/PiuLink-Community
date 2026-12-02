@@ -28,11 +28,26 @@ fn action_and_card_fit_at_minimum_width_and_high_dpi() {
 
 #[test]
 fn buffered_wait_and_failure_replace_the_surface_without_leaving_unpainted_pixels() {
-    for (dpi, filename, failure) in [
-        (96, "player-wait-frame-100.bmp", None),
+    for (dpi, dark, filename, phase, failure) in [
+        (
+            96,
+            false,
+            "player-wait-frame-100.bmp",
+            Phase::WaitingForFrame,
+            None,
+        ),
         (
             144,
+            true,
+            "player-reconnecting-150.bmp",
+            Phase::Reconnecting,
+            None,
+        ),
+        (
+            144,
+            false,
             "player-connection-error-150.bmp",
+            Phase::Negotiating,
             Some("当前主机或 Windows 解码器无法使用 4:4:4。可选择 HEVC、AV1 或关闭 4:4:4 后重试。"),
         ),
     ] {
@@ -44,35 +59,31 @@ fn buffered_wait_and_failure_replace_the_surface_without_leaving_unpainted_pixel
             let heading = test_font(s(25), 700);
             let body = test_font(s(14), 400);
             let action = test_font(s(14), 650);
+            let colors = Palette::new(dark);
 
             let sentinel = rgb(216, 0, 191);
             fill(surface.dc, viewport, sentinel);
             paint(
-                surface.dc,
-                viewport,
-                dpi,
-                heading,
-                body,
-                action,
-                "已连接，正在等待远端画面…",
-                failure,
-                4,
-                false,
+                surface.dc, viewport, dpi, heading, body, action, colors, phase, failure, 4, false,
             );
-            assert_eq!(GetPixel(surface.dc, 0, 0), CANVAS);
+            assert_eq!(GetPixel(surface.dc, 0, 0), colors.canvas);
             assert_eq!(
                 GetPixel(
                     surface.dc,
                     layout.card.right - s(12),
                     layout.card.top + s(30)
                 ),
-                CARD
+                colors.card
             );
             let track = layout.progress;
             let mid = (track.left + track.right) / 2;
             assert_eq!(
                 GetPixel(surface.dc, mid, track.top + s(2)),
-                if failure.is_none() { ACCENT } else { CARD }
+                if failure.is_none() {
+                    colors.progress
+                } else {
+                    colors.card
+                }
             );
             assert!(surface
                 .bytes()

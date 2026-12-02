@@ -3,6 +3,7 @@ use crate::{
     compact::CompactWindow,
     frame_pacing::FramePacer,
     ipc::{Bridge, MicrophoneState, MicrophoneStatus},
+    loading::Phase as WaitPhase,
     mappings::{self, KeyMap},
     mouse::{AbsoluteClip, RelativeMouse},
     pads::Pads,
@@ -289,7 +290,7 @@ struct State {
     show_toolbar: Cell<bool>,
     hovered: Cell<Button>,
     pressed: Cell<Button>,
-    phase: Cell<&'static str>,
+    phase: Cell<WaitPhase>,
     failure: Cell<Option<&'static str>>,
     tick: Cell<u8>,
     playing: Cell<bool>,
@@ -678,9 +679,9 @@ fn new_state(
         show_toolbar: Cell::new(false),
         hovered: Cell::new(Button::None),
         pressed: Cell::new(Button::None),
-        phase: Cell::new("正在准备播放器…"),
+        phase: Cell::new(WaitPhase::Preparing),
         failure: Cell::new(None),
-        tick: Cell::new(0),
+        tick: Cell::new(4),
         playing: Cell::new(false),
         auto_reconnect: std::env::var_os("PIULINK_SESSION_RECONNECT")
             .is_some_and(|value| value == "1"),
@@ -777,7 +778,7 @@ pub fn run() -> io::Result<()> {
         state.chrome.replace(Some(Chrome::new(window)));
         SetWindowLongPtrW(window, GWLP_USERDATA, (&*state as *const State) as isize);
         Chrome::apply(window);
-        SetTimer(window, SPINNER, 140, None);
+        start_wait_animation(window);
         ShowWindow(window, SW_SHOWNORMAL);
         UpdateWindow(window);
         let hdr_ready = if config.hdr {
@@ -1017,9 +1018,9 @@ unsafe extern "system" fn wndproc(
             state
                 .phase
                 .set(if wparam == StartupPhase::Negotiating as usize {
-                    "正在协商串流参数…"
+                    WaitPhase::Negotiating
                 } else {
-                    "已连接，正在等待远端画面…"
+                    WaitPhase::WaitingForFrame
                 });
             InvalidateRect(window, null(), 0);
         }
@@ -1043,14 +1044,8 @@ unsafe extern "system" fn wndproc(
             if let Some(pad) = state.virtual_pad.borrow().as_ref() {
                 pad.set_enabled(false);
             }
-            state
-                .phase
-                .set(if state.controls.first_presented.load(Ordering::Acquire) {
-                    "远端画面中断，正在准备重连…"
-                } else {
-                    "连接在显示首帧前中断，正在准备重连…"
-                });
-            SetTimer(window, SPINNER, 140, None);
+            state.phase.set(WaitPhase::Reconnecting);
+            start_wait_animation(window);
             if SetTimer(window, FINISH_FOR_RECONNECT, 650, None) == 0 {
                 DestroyWindow(window);
             } else {
@@ -1996,6 +1991,12 @@ impl State {
         if print_dc.is_null() {
             EndPaint(window, &update);
         }
+    }
+}
+
+unsafe fn start_wait_animation(window: HWND) {
+    if chrome::animations_enabled() {
+        SetTimer(window, SPINNER, 100, None);
     }
 }
 
