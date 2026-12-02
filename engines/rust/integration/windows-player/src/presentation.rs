@@ -16,6 +16,9 @@ pub enum VideoColor {
     Bt709Limited,
     Bt709Full,
     Hdr10,
+    Bt709Limited444,
+    Bt709Full444,
+    Hdr10444,
 }
 
 impl VideoColor {
@@ -28,20 +31,32 @@ impl VideoColor {
         DXGI_COLOR_SPACE_TYPE,
     ) {
         match self {
-            Self::Bt709Limited => (
-                DXGI_FORMAT_NV12,
+            Self::Bt709Limited | Self::Bt709Limited444 => (
+                if self.packed_444() {
+                    DXGI_FORMAT_AYUV
+                } else {
+                    DXGI_FORMAT_NV12
+                },
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
             ),
-            Self::Bt709Full => (
-                DXGI_FORMAT_NV12,
+            Self::Bt709Full | Self::Bt709Full444 => (
+                if self.packed_444() {
+                    DXGI_FORMAT_AYUV
+                } else {
+                    DXGI_FORMAT_NV12
+                },
                 DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
             ),
-            Self::Hdr10 => (
-                DXGI_FORMAT_P010,
+            Self::Hdr10 | Self::Hdr10444 => (
+                if self.packed_444() {
+                    DXGI_FORMAT_Y410
+                } else {
+                    DXGI_FORMAT_P010
+                },
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
                 DXGI_FORMAT_R10G10B10A2_UNORM,
                 DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
@@ -50,11 +65,24 @@ impl VideoColor {
     }
 
     fn bytes_per_sample(self) -> u32 {
-        if self == Self::Hdr10 {
+        if self.packed_444() {
+            4
+        } else if self.hdr() {
             2
         } else {
             1
         }
+    }
+
+    fn packed_444(self) -> bool {
+        matches!(
+            self,
+            Self::Bt709Limited444 | Self::Bt709Full444 | Self::Hdr10444
+        )
+    }
+
+    fn hdr(self) -> bool {
+        matches!(self, Self::Hdr10 | Self::Hdr10444)
     }
 }
 
@@ -147,7 +175,7 @@ impl D3dPresenter {
     pub fn configure_color_space(&self) -> Result<()> {
         let (_, _, _, space) = self.renderer.color.format();
         unsafe {
-            if self.renderer.color == VideoColor::Hdr10 {
+            if self.renderer.color.hdr() {
                 let output = self.chain.GetContainingOutput()?.cast::<IDXGIOutput6>()?;
                 if output.GetDesc1()?.ColorSpace != space {
                     return Err(Error::new(
@@ -207,7 +235,12 @@ impl VideoProcessor {
     ) -> Result<()> {
         validate_size(source)?;
         let stride = source.0 * self.color.bytes_per_sample();
-        let size = stride * (source.1 + source.1 / 2);
+        let rows = if self.color.packed_444() {
+            source.1
+        } else {
+            source.1 + source.1 / 2
+        };
+        let size = stride * rows;
         if source.0 % 2 != 0 || source.1 % 2 != 0 || data.len() != size as usize {
             return Err(Error::from(E_INVALIDARG));
         }
@@ -404,6 +437,59 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires HEVC RExt decoding and AYUV/Y410 video processing on the graphics adapter"]
+    fn decoded_ayuv_and_y410_keep_adjacent_chroma_in_gpu_output() {
+        use crate::{Codec, Decoder444, Packed444Format};
+
+        let size = (640, 360);
+        for (format, clip, color) in [
+            (
+                Packed444Format::Ayuv,
+                &include_bytes!("../test-data/chroma444-8.hevc")[..],
+                VideoColor::Bt709Limited444,
+            ),
+            (
+                Packed444Format::Y410,
+                &include_bytes!("../test-data/chroma444-10.hevc")[..],
+                VideoColor::Hdr10444,
+            ),
+        ] {
+            let mut decoder = Decoder444::open(Codec::Hevc, format, size.0, size.1, 30).unwrap();
+            let mut frames = decoder.push(clip, 33_333).unwrap();
+            frames.extend(decoder.finish().unwrap());
+            assert_eq!(frames.len(), 1);
+            let pixels = gpu_pixels(
+                color,
+                &frames[0].bytes,
+                size,
+                size,
+                [(32, 32), (33, 32), (32, 33), (33, 33)],
+            );
+            let (blue, red, delta) = match format {
+                Packed444Format::Ayuv => (0, 16, 80),
+                Packed444Format::Y410 => (20, 0, 320),
+            };
+            let mask = if color.hdr() { 1023 } else { 255 };
+            assert!(
+                ((pixels[1] >> blue) & mask) > ((pixels[0] >> blue) & mask) + delta,
+                "{format:?}: {pixels:08x?}"
+            );
+            assert!(
+                ((pixels[2] >> red) & mask) > ((pixels[0] >> red) & mask) + delta,
+                "{format:?}: {pixels:08x?}"
+            );
+            assert!(
+                ((pixels[3] >> blue) & mask) > ((pixels[2] >> blue) & mask) + delta,
+                "{format:?}: {pixels:08x?}"
+            );
+            assert!(
+                ((pixels[3] >> red) & mask) > ((pixels[1] >> red) & mask) + delta,
+                "{format:?}: {pixels:08x?}"
+            );
+        }
+    }
+
     fn gpu_colors(color: VideoColor, dark: u16, light: u16, neutral: u16) -> (u32, u32) {
         const SOURCE: (u32, u32) = (128, 72);
         const TARGET: (u32, u32) = (192, 108);
@@ -423,6 +509,26 @@ mod tests {
                 data.push(value as u8);
             }
         }
+        let [dark, light] = gpu_pixels(
+            color,
+            &data,
+            SOURCE,
+            TARGET,
+            [
+                (TARGET.0 / 4, TARGET.1 / 2),
+                (TARGET.0 / 4 * 3, TARGET.1 / 2),
+            ],
+        );
+        (dark, light)
+    }
+
+    fn gpu_pixels<const COUNT: usize>(
+        color: VideoColor,
+        data: &[u8],
+        source: (u32, u32),
+        target: (u32, u32),
+        points: [(u32, u32); COUNT],
+    ) -> [u32; COUNT] {
         unsafe {
             let mut gpu = VideoProcessor::new(color).unwrap();
             let (_, _, format, _) = color.format();
@@ -431,14 +537,14 @@ mod tests {
                 .CreateTexture2D(
                     &D3D11_TEXTURE2D_DESC {
                         BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                        ..texture_desc(TARGET, format)
+                        ..texture_desc(target, format)
                     },
                     None,
                     Some(&mut texture),
                 )
                 .unwrap();
             let texture = texture.unwrap();
-            gpu.blit(&data, SOURCE, TARGET, &texture).unwrap();
+            gpu.blit(data, source, target, &texture).unwrap();
 
             let mut staging = None;
             gpu.device
@@ -446,7 +552,7 @@ mod tests {
                     &D3D11_TEXTURE2D_DESC {
                         CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
                         Usage: D3D11_USAGE_STAGING,
-                        ..texture_desc(TARGET, format)
+                        ..texture_desc(target, format)
                     },
                     None,
                     Some(&mut staging),
@@ -458,14 +564,13 @@ mod tests {
             gpu.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .unwrap();
-            let pixel = |x: u32| {
+            let result = points.map(|(x, y)| {
                 let address = mapped
                     .pData
                     .cast::<u8>()
-                    .add((mapped.RowPitch * (TARGET.1 / 2) + x * 4) as usize);
+                    .add((mapped.RowPitch * y + x * 4) as usize);
                 u32::from_le(address.cast::<u32>().read_unaligned())
-            };
-            let result = (pixel(TARGET.0 / 4), pixel(TARGET.0 / 4 * 3));
+            });
             gpu.context.Unmap(&staging, 0);
             result
         }

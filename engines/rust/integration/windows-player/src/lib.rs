@@ -38,7 +38,9 @@ mod pointer;
 #[path = "../../wire/video_sender.rs"]
 mod video_sender;
 
-pub use decode::{Codec, Decoder, Nv12Frame, P010Decoder, P010Frame};
+pub use decode::{
+    Codec, Decoder, Decoder444, Nv12Frame, P010Decoder, P010Frame, Packed444Format, Packed444Frame,
+};
 pub use bitrate::{BitrateController, BitrateSample, BitrateTelemetry};
 pub use input::Input;
 pub use playback::{play, PlaybackHooks, StartupPhase};

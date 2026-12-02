@@ -1,8 +1,9 @@
 use crate::{
     audio::Audio,
     control::{wildcard, Control, NegotiatedControl},
-    negotiate, BitrateSample, Channel, Decoder, Input, Nv12Frame, P010Decoder, P010Frame,
-    ReceiveEvent, SetupRequest, VideoProfile, VideoReceiver,
+    negotiate, BitrateSample, Channel, Decoder, Decoder444, Input, Nv12Frame, P010Decoder,
+    P010Frame, Packed444Format, Packed444Frame, ReceiveEvent, SetupRequest, VideoProfile,
+    VideoReceiver,
 };
 use std::{
     io,
@@ -27,6 +28,17 @@ pub enum StartupPhase {
 
 pub trait PlaybackHooks {
     fn frame(&mut self, frame: Nv12Frame) -> io::Result<()>;
+
+    fn yuv444_supported(&self) -> bool {
+        false
+    }
+
+    fn yuv444_frame(&mut self, _frame: Packed444Frame) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "YUV 4:4:4 presentation is unavailable",
+        ))
+    }
 
     fn hdr_supported(&self) -> bool {
         false
@@ -61,13 +73,28 @@ pub fn play(
     hooks: &mut impl PlaybackHooks,
 ) -> io::Result<()> {
     let profile = request.video_profile()?;
+    if profile.packed_444().is_some() && !hooks.yuv444_supported() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The local player cannot present YUV 4:4:4",
+        ));
+    }
     if request.hdr && !hooks.hdr_supported() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "The local display cannot present the requested HDR stream",
         ));
     }
-    let mut decoder = SessionDecoder::open(profile, request, true).map_err(io::Error::other)?;
+    let mut decoder = SessionDecoder::open(profile, request, true).map_err(|error| {
+        if profile.packed_444().is_some() {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("No compatible Windows 4:4:4 decoder: {error}"),
+            )
+        } else {
+            io::Error::other(error)
+        }
+    })?;
     hooks.startup(StartupPhase::Negotiating);
     let setup = negotiate(request, stopped)?;
     let hdr = setup.video_profile.bit_depth() == 10;
@@ -179,6 +206,11 @@ pub fn play(
                             decode_count += 1;
                             decoded
                         }
+                        Err(error) if profile.packed_444().is_some()
+                            && error.code() == windows::Win32::Media::MediaFoundation::MF_E_UNSUPPORTED_FORMAT =>
+                        {
+                            return Err(io::Error::new(io::ErrorKind::Unsupported, error));
+                        }
                         Err(_) if decoder.uses_d3d11() => {
                             // A stream profile or device state can fail after MFT setup.
                             decoder = SessionDecoder::open(profile, request, false)
@@ -217,6 +249,7 @@ pub fn play(
 enum SessionDecoder {
     Sdr(Decoder),
     Hdr(P010Decoder),
+    Yuv444(Decoder444),
 }
 
 impl SessionDecoder {
@@ -227,7 +260,14 @@ impl SessionDecoder {
     ) -> windows::core::Result<Self> {
         let codec = profile.codec();
         let (width, height, fps) = (request.width, request.height, request.fps);
-        if profile.bit_depth() == 10 {
+        if let Some(format) = profile.packed_444() {
+            let open = if prefer_gpu {
+                Decoder444::open
+            } else {
+                Decoder444::open_software
+            };
+            open(codec, format, width, height, fps).map(Self::Yuv444)
+        } else if profile.bit_depth() == 10 {
             let open = if prefer_gpu {
                 P010Decoder::open
             } else {
@@ -248,6 +288,7 @@ impl SessionDecoder {
         match self {
             Self::Sdr(decoder) => decoder.uses_d3d11(),
             Self::Hdr(decoder) => decoder.uses_d3d11(),
+            Self::Yuv444(decoder) => decoder.uses_d3d11(),
         }
     }
 
@@ -255,6 +296,7 @@ impl SessionDecoder {
         match self {
             Self::Sdr(decoder) => decoder.push(sample, timestamp).map(DecodedFrames::Sdr),
             Self::Hdr(decoder) => decoder.push(sample, timestamp).map(DecodedFrames::Hdr),
+            Self::Yuv444(decoder) => decoder.push(sample, timestamp).map(DecodedFrames::Yuv444),
         }
     }
 }
@@ -263,6 +305,7 @@ enum DecodedFrames {
     None,
     Sdr(Vec<Nv12Frame>),
     Hdr(Vec<P010Frame>),
+    Yuv444(Vec<Packed444Frame>),
 }
 
 impl DecodedFrames {
@@ -270,7 +313,15 @@ impl DecodedFrames {
         match self {
             Self::Sdr(frames) => deliver(frames, |frame| hooks.frame(frame)),
             Self::Hdr(frames) if host_hdr => deliver(frames, |frame| hooks.hdr_frame(frame)),
-            Self::Hdr(_) | Self::None => Ok(false),
+            Self::Yuv444(frames)
+                if host_hdr
+                    || frames
+                        .first()
+                        .is_some_and(|frame| frame.format == Packed444Format::Ayuv) =>
+            {
+                deliver(frames, |frame| hooks.yuv444_frame(frame))
+            }
+            Self::Yuv444(_) | Self::Hdr(_) | Self::None => Ok(false),
         }
     }
 }
@@ -384,6 +435,7 @@ mod tests {
             channels: 2,
             codec: Codec::Hevc,
             hdr: true,
+            yuv444: false,
             server_codec_modes: Some(0x0200),
             local: true,
             full_color_range: false,

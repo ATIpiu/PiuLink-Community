@@ -4,7 +4,9 @@ use windows::{
     core::{Error, Interface, Result, GUID},
     Win32::{
         Foundation::{E_INVALIDARG, E_UNEXPECTED},
-        Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010},
+        Graphics::Dxgi::Common::{
+            DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_Y410,
+        },
         Media::MediaFoundation::*,
         System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED},
     },
@@ -38,7 +40,7 @@ pub enum Nv12 {}
 pub enum P010 {}
 
 #[derive(Debug)]
-pub struct Yuv420Frame<Pixel> {
+pub struct DecodedFrame<Pixel> {
     pub width: u32,
     pub height: u32,
     pub timestamp: Option<i64>,
@@ -46,13 +48,18 @@ pub struct Yuv420Frame<Pixel> {
     _pixel: PhantomData<Pixel>,
 }
 
-pub type Nv12Frame = Yuv420Frame<Nv12>;
-pub type P010Frame = Yuv420Frame<P010>;
+pub type Nv12Frame = DecodedFrame<Nv12>;
+pub type P010Frame = DecodedFrame<P010>;
+
+mod chroma444;
+pub use chroma444::{Decoder444, Packed444Format, Packed444Frame};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PixelFormat {
     Nv12,
     P010,
+    Ayuv,
+    Y410,
 }
 
 impl PixelFormat {
@@ -60,6 +67,8 @@ impl PixelFormat {
         match self {
             Self::Nv12 => MFVideoFormat_NV12,
             Self::P010 => MFVideoFormat_P010,
+            Self::Ayuv => MFVideoFormat_AYUV,
+            Self::Y410 => MFVideoFormat_Y410,
         }
     }
 
@@ -67,6 +76,8 @@ impl PixelFormat {
         match self {
             Self::Nv12 => DXGI_FORMAT_NV12,
             Self::P010 => DXGI_FORMAT_P010,
+            Self::Ayuv => DXGI_FORMAT_AYUV,
+            Self::Y410 => DXGI_FORMAT_Y410,
         }
     }
 
@@ -74,7 +85,60 @@ impl PixelFormat {
         match self {
             Self::Nv12 => 1,
             Self::P010 => 2,
+            Self::Ayuv | Self::Y410 => 4,
         }
+    }
+
+    fn packed444(self) -> bool {
+        matches!(self, Self::Ayuv | Self::Y410)
+    }
+
+    pub(crate) fn rows(self, height: u32) -> u32 {
+        if self.packed444() {
+            height
+        } else {
+            height * 3 / 2
+        }
+    }
+
+    pub(crate) fn copy_pixels(
+        self,
+        aperture: Aperture,
+        data: &[u8],
+        pitch: usize,
+        height: u32,
+    ) -> Vec<u8> {
+        if !self.packed444() {
+            return aperture.copy_420(
+                data,
+                pitch,
+                height as usize,
+                self.bytes_per_sample() as usize,
+            );
+        }
+        let x = aperture.x as usize * 4;
+        let y = aperture.y as usize;
+        let width = aperture.width as usize * 4;
+        let height = aperture.height as usize;
+        let mut pixels = Vec::with_capacity(width * height);
+        for row in data[pitch * y..pitch * (y + height)].chunks_exact(pitch) {
+            pixels.extend_from_slice(&row[x..x + width]);
+        }
+        pixels
+    }
+
+    fn profile(self, codec: Codec) -> Result<Option<u32>> {
+        let profile = match (codec, self) {
+            (_, Self::Nv12) => return Ok(None),
+            (Codec::Hevc, Self::P010) => eAVEncH265VProfile_Main_420_10.0,
+            (Codec::Av1, Self::P010) => eAVEncAV1VProfile_Main_420_10.0,
+            (Codec::Hevc, Self::Ayuv) => eAVEncH265VProfile_Main_444_8.0,
+            (Codec::Hevc, Self::Y410) => eAVEncH265VProfile_Main_444_10.0,
+            (Codec::Av1, Self::Ayuv) => eAVEncAV1VProfile_High_444_8.0,
+            (Codec::Av1, Self::Y410) => eAVEncAV1VProfile_High_444_10.0,
+            (Codec::H264, _) => return Err(Error::from(MF_E_INVALIDMEDIATYPE)),
+        };
+        Ok(Some(profile as u32))
     }
 }
 
@@ -190,11 +254,18 @@ impl Decoder {
             return Err(Error::from(E_INVALIDARG));
         }
 
+        let profile = pixel.profile(codec)?;
         let runtime = Runtime::start()?;
         let format = codec.subtype();
         // The decoder and all its samples stay on this thread, along with the COM apartment.
         unsafe {
-            let transform = find_decoder(format, pixel.subtype())?;
+            let transform = find_decoder(format, Some(pixel.subtype())).or_else(|error| {
+                if pixel.packed444() && error.code() == MF_E_TOPO_CODEC_NOT_FOUND {
+                    find_decoder(format, None)
+                } else {
+                    Err(error)
+                }
+            })?;
             let gpu = if hardware {
                 Some(D3dVideo::attach(&transform, codec, pixel, width, height)?)
             } else {
@@ -206,13 +277,8 @@ impl Decoder {
             input.SetUINT64(&MF_MT_FRAME_SIZE, pair(width, height))?;
             input.SetUINT64(&MF_MT_FRAME_RATE, pair(u32::from(fps), 1))?;
             input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            if pixel == PixelFormat::P010 {
-                let profile = match codec {
-                    Codec::Hevc => eAVEncH265VProfile_Main_420_10.0,
-                    Codec::Av1 => eAVEncAV1VProfile_Main_420_10.0,
-                    Codec::H264 => return Err(Error::from(MF_E_INVALIDMEDIATYPE)),
-                };
-                input.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
+            if let Some(profile) = profile {
+                input.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
             }
             if let Ok(attributes) = transform.GetAttributes() {
                 let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
@@ -251,7 +317,7 @@ impl Decoder {
         &mut self,
         access_unit: &[u8],
         timestamp: i64,
-    ) -> Result<Vec<Yuv420Frame<Pixel>>> {
+    ) -> Result<Vec<DecodedFrame<Pixel>>> {
         if access_unit.is_empty() || access_unit.len() > MAX_ACCESS_UNIT {
             return Err(Error::from(E_INVALIDARG));
         }
@@ -282,7 +348,7 @@ impl Decoder {
         self.finish_as()
     }
 
-    fn finish_as<Pixel>(&mut self) -> Result<Vec<Yuv420Frame<Pixel>>> {
+    fn finish_as<Pixel>(&mut self) -> Result<Vec<DecodedFrame<Pixel>>> {
         unsafe {
             self.transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
@@ -295,47 +361,70 @@ impl Decoder {
     }
 
     unsafe fn configure_output(&mut self) -> Result<()> {
+        let subtype = self.pixel.subtype();
+        let mut output_type = None;
         for index in 0..64 {
             let output = match self.transform.GetOutputAvailableType(0, index) {
                 Ok(output) => output,
                 Err(error) if error.code() == MF_E_NO_MORE_TYPES => break,
                 Err(error) => return Err(error),
             };
-            if output.GetGUID(&MF_MT_SUBTYPE)? != self.pixel.subtype() {
-                continue;
+            if output.GetGUID(&MF_MT_SUBTYPE)? == subtype {
+                output_type = Some(output);
+                break;
             }
-            self.transform.SetOutputType(0, &output, 0)?;
-            if let Ok(size) = output.GetUINT64(&MF_MT_FRAME_SIZE) {
-                self.width = (size >> 32) as u32;
-                self.height = size as u32;
-            }
-            if self.width == 0
-                || self.height == 0
-                || self.width % 2 != 0
-                || self.height % 2 != 0
-                || self.width > MAX_DIMENSION
-                || self.height > MAX_DIMENSION
-            {
-                return Err(Error::from(E_INVALIDARG));
-            }
-            let row_bytes = self.width * self.pixel.bytes_per_sample();
-            self.stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(row_bytes);
-            if self.stride < row_bytes
-                || self.stride > MAX_DIMENSION * 2 * self.pixel.bytes_per_sample()
-            {
-                return Err(Error::from(E_INVALIDARG));
-            }
-            self.aperture = display_aperture(&output, self.width, self.height);
-            self.output = self.transform.GetOutputStreamInfo(0)?;
-            return Ok(());
         }
-        Err(Error::from(MF_E_INVALIDMEDIATYPE))
+        let output = match output_type {
+            Some(output) => output,
+            None if self.pixel.packed444() => {
+                // Some MFTs accept an exact packed output before announcing it
+                // in the available types for the first sequence header.
+                let output = self.transform.GetOutputAvailableType(0, 0)?;
+                output.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+                output
+            }
+            None => return Err(Error::from(MF_E_INVALIDMEDIATYPE)),
+        };
+        self.transform.SetOutputType(0, &output, 0)?;
+        if let Ok(size) = output.GetUINT64(&MF_MT_FRAME_SIZE) {
+            self.width = (size >> 32) as u32;
+            self.height = size as u32;
+        }
+        if self.width == 0
+            || self.height == 0
+            || self.width % 2 != 0
+            || self.height % 2 != 0
+            || self.width > MAX_DIMENSION
+            || self.height > MAX_DIMENSION
+        {
+            return Err(Error::from(E_INVALIDARG));
+        }
+        let row_bytes = self.width * self.pixel.bytes_per_sample();
+        let stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(row_bytes);
+        // DXVA returns the physical pitch when the packed texture is mapped.
+        // A provisional media type may still contain the corresponding planar pitch.
+        self.stride = if self.pixel.packed444() {
+            stride.max(row_bytes)
+        } else {
+            stride
+        };
+        if self.stride < row_bytes
+            || self.stride > MAX_DIMENSION * 2 * self.pixel.bytes_per_sample()
+        {
+            return Err(Error::from(E_INVALIDARG));
+        }
+        self.aperture = display_aperture(&output, self.width, self.height);
+        self.output = self.transform.GetOutputStreamInfo(0)?;
+        Ok(())
     }
 
-    unsafe fn collect<Pixel>(&mut self, frames: &mut Vec<Yuv420Frame<Pixel>>) -> Result<()> {
+    unsafe fn collect<Pixel>(&mut self, frames: &mut Vec<DecodedFrame<Pixel>>) -> Result<()> {
         for _ in 0..MAX_OUTPUT_FRAMES {
-            let size = (self.stride * self.height * 3 / 2).max(self.output.cbSize);
+            let size = (self.stride * self.pixel.rows(self.height)).max(self.output.cbSize);
             let sample = if self.output.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0
+                || (self.gpu.is_some()
+                    && self.pixel.packed444()
+                    && self.output.dwFlags & MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32 != 0)
             {
                 None
             } else {
@@ -363,16 +452,16 @@ impl Decoder {
         Err(Error::from(E_UNEXPECTED))
     }
 
-    unsafe fn copy_frame<Pixel>(&mut self, sample: &IMFSample) -> Result<Yuv420Frame<Pixel>> {
+    unsafe fn copy_frame<Pixel>(&mut self, sample: &IMFSample) -> Result<DecodedFrame<Pixel>> {
         let area = self.aperture;
         if let Some(gpu) = &mut self.gpu {
             if let Ok(surface) = sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>() {
-                let bytes = gpu.read_420(&surface, area)?;
+                let bytes = gpu.read_frame(&surface, area)?;
                 #[cfg(test)]
                 {
                     self.hardware_frame = true;
                 }
-                return Ok(Yuv420Frame {
+                return Ok(DecodedFrame {
                     width: area.width,
                     height: area.height,
                     timestamp: sample.GetSampleTime().ok(),
@@ -384,31 +473,30 @@ impl Decoder {
         let buffer = sample.ConvertToContiguousBuffer()?;
         let bytes_per_sample = self.pixel.bytes_per_sample() as usize;
         let row_bytes = self.width as usize * bytes_per_sample;
-        let height = self.height as usize;
+        let rows = self.pixel.rows(self.height) as usize;
         let bytes = if let Ok(surface) = buffer.cast::<IMF2DBuffer>() {
-            let mut bytes = vec![0u8; row_bytes * height * 3 / 2];
+            let mut bytes = vec![0u8; row_bytes * rows];
             surface.ContiguousCopyTo(&mut bytes)?;
             if area == Aperture::full(self.width, self.height) {
                 bytes
             } else {
-                area.copy_420(&bytes, row_bytes, height, bytes_per_sample)
+                self.pixel.copy_pixels(area, &bytes, row_bytes, self.height)
             }
         } else {
             let mut pointer = ptr::null_mut();
             let mut length = 0;
             buffer.Lock(&mut pointer, None, Some(&mut length))?;
             let stride = self.stride as usize;
-            let rows = height * 3 / 2;
             let copied = if (length as usize) < stride * rows || pointer.is_null() {
                 Err(Error::from(E_UNEXPECTED))
             } else {
                 let source = slice::from_raw_parts(pointer, stride * rows);
-                Ok(area.copy_420(source, stride, height, bytes_per_sample))
+                Ok(self.pixel.copy_pixels(area, source, stride, self.height))
             };
             buffer.Unlock()?;
             copied?
         };
-        Ok(Yuv420Frame {
+        Ok(DecodedFrame {
             width: area.width,
             height: area.height,
             timestamp: sample.GetSampleTime().ok(),
@@ -524,22 +612,22 @@ unsafe fn sample_with_capacity(capacity: u32, alignment: u32) -> Result<IMFSampl
     Ok(sample)
 }
 
-unsafe fn find_decoder(format: GUID, pixel: GUID) -> Result<IMFTransform> {
+unsafe fn find_decoder(format: GUID, pixel: Option<GUID>) -> Result<IMFTransform> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: format,
     };
-    let output = MFT_REGISTER_TYPE_INFO {
+    let output = pixel.map(|subtype| MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: pixel,
-    };
+        guidSubtype: subtype,
+    });
     let mut activations = ptr::null_mut();
     let mut count = 0;
     MFTEnumEx(
         MFT_CATEGORY_VIDEO_DECODER,
         MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
         Some(&input),
-        Some(&output),
+        output.as_ref().map(|info| info as *const _),
         &mut activations,
         &mut count,
     )?;

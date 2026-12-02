@@ -7,6 +7,7 @@ use windows::{
         Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*},
         Media::MediaFoundation::{
             IMFDXGIBuffer, IMFDXGIDeviceManager, IMFTransform, MFCreateDXGIDeviceManager,
+            D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_444, D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444,
             MFT_MESSAGE_SET_D3D_MANAGER, MF_E_UNSUPPORTED_D3D_TYPE, MF_SA_D3D11_AWARE,
         },
     },
@@ -75,8 +76,15 @@ impl D3dVideo {
             ][..],
             (Codec::Hevc, PixelFormat::Nv12) => &[D3D11_DECODER_PROFILE_HEVC_VLD_MAIN][..],
             (Codec::Hevc, PixelFormat::P010) => &[D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10][..],
-            (Codec::Av1, _) => &[D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0][..],
-            (Codec::H264, PixelFormat::P010) => &[],
+            (Codec::Hevc, PixelFormat::Ayuv) => &[D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444][..],
+            (Codec::Hevc, PixelFormat::Y410) => &[D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_444][..],
+            (Codec::Av1, PixelFormat::Ayuv | PixelFormat::Y410) => {
+                &[D3D11_DECODER_PROFILE_AV1_VLD_PROFILE1][..]
+            }
+            (Codec::Av1, PixelFormat::Nv12 | PixelFormat::P010) => {
+                &[D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0][..]
+            }
+            (Codec::H264, _) => &[],
         };
         let format = pixel.dxgi();
         let supported = (0..video.GetVideoDecoderProfileCount()).any(|index| {
@@ -118,7 +126,7 @@ impl D3dVideo {
         })
     }
 
-    pub(crate) unsafe fn read_420(
+    pub(crate) unsafe fn read_frame(
         &mut self,
         buffer: &IMFDXGIBuffer,
         aperture: Aperture,
@@ -178,12 +186,11 @@ impl D3dVideo {
             Err(Error::from(E_UNEXPECTED))
         } else {
             let pitch = mapped.RowPitch as usize;
-            let storage_height = desc.Height as usize;
             let data = slice::from_raw_parts(
                 mapped.pData.cast::<u8>(),
-                pitch * (storage_height + storage_height / 2),
+                pitch * self.pixel.rows(desc.Height) as usize,
             );
-            Ok(aperture.copy_420(data, pitch, storage_height, bytes_per_sample as usize))
+            Ok(self.pixel.copy_pixels(aperture, data, pitch, desc.Height))
         };
         self.context.Unmap(staging, 0);
         result

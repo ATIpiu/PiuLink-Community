@@ -1,4 +1,4 @@
-use crate::{rtsp_record, sdp, Codec};
+use crate::{rtsp_record, sdp, Codec, Packed444Format};
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
@@ -27,6 +27,7 @@ pub struct SetupRequest<'a> {
     pub channels: u8,
     pub codec: Codec,
     pub hdr: bool,
+    pub yuv444: bool,
     pub server_codec_modes: Option<u32>,
     pub local: bool,
     pub full_color_range: bool,
@@ -39,22 +40,50 @@ pub enum VideoProfile {
     HevcMain10,
     Av1Main,
     Av1Main10,
+    Hevc444,
+    Hevc44410,
+    Av1444,
+    Av144410,
 }
 
 impl VideoProfile {
     pub fn codec(self) -> Codec {
         match self {
             Self::H264 => Codec::H264,
-            Self::HevcMain | Self::HevcMain10 => Codec::Hevc,
-            Self::Av1Main | Self::Av1Main10 => Codec::Av1,
+            Self::HevcMain | Self::HevcMain10 | Self::Hevc444 | Self::Hevc44410 => Codec::Hevc,
+            Self::Av1Main | Self::Av1Main10 | Self::Av1444 | Self::Av144410 => Codec::Av1,
         }
     }
 
     pub fn bit_depth(self) -> u8 {
         match self {
-            Self::HevcMain10 | Self::Av1Main10 => 10,
-            Self::H264 | Self::HevcMain | Self::Av1Main => 8,
+            Self::HevcMain10 | Self::Av1Main10 | Self::Hevc44410 | Self::Av144410 => 10,
+            _ => 8,
         }
+    }
+
+    pub fn packed_444(self) -> Option<Packed444Format> {
+        match self {
+            Self::Hevc444 | Self::Av1444 => Some(Packed444Format::Ayuv),
+            Self::Hevc44410 | Self::Av144410 => Some(Packed444Format::Y410),
+            _ => None,
+        }
+    }
+
+    pub fn preferred_444_codec(server_modes: u32, hdr: bool) -> Option<Codec> {
+        let profiles = if hdr {
+            [Self::Hevc44410, Self::Av144410]
+        } else {
+            [Self::Hevc444, Self::Av1444]
+        };
+        profiles
+            .into_iter()
+            .find(|profile| {
+                profile
+                    .host_capability()
+                    .is_some_and(|(mask, _)| server_modes & mask != 0)
+            })
+            .map(Self::codec)
     }
 
     fn client_format(self) -> u32 {
@@ -64,24 +93,32 @@ impl VideoProfile {
             Self::HevcMain10 => 0x0200,
             Self::Av1Main => 0x1000,
             Self::Av1Main10 => 0x2000,
+            Self::Hevc444 => 0x0400,
+            Self::Hevc44410 => 0x0800,
+            Self::Av1444 => 0x4000,
+            Self::Av144410 => 0x8000,
         }
     }
 
-    fn hdr_capability(self) -> Option<(u32, &'static str)> {
+    fn host_capability(self) -> Option<(u32, &'static str)> {
         match self {
             Self::HevcMain10 => Some((0x0200, "sprop-parameter-sets=AAAAAU")),
             Self::Av1Main10 => Some((0x020000, "AV1/90000")),
+            Self::Hevc444 => Some((0x080000, "sprop-parameter-sets=AAAAAU")),
+            Self::Hevc44410 => Some((0x100000, "sprop-parameter-sets=AAAAAU")),
+            Self::Av1444 => Some((0x200000, "AV1/90000")),
+            Self::Av144410 => Some((0x400000, "AV1/90000")),
             _ => None,
         }
     }
 
     fn validate_description(self, description: &str) -> io::Result<()> {
         if self
-            .hdr_capability()
+            .host_capability()
             .is_some_and(|(_, marker)| !description.contains(marker))
         {
             return Err(unsupported(
-                "The RTSP peer did not confirm the requested HDR codec",
+                "The RTSP peer did not confirm the requested video codec",
             ));
         }
         Ok(())
@@ -90,30 +127,41 @@ impl VideoProfile {
 
 impl SetupRequest<'_> {
     pub(crate) fn video_profile(&self) -> io::Result<VideoProfile> {
-        let profile = match (self.codec, self.hdr) {
-            (Codec::H264, false) => VideoProfile::H264,
-            (Codec::Hevc, false) => VideoProfile::HevcMain,
-            (Codec::Hevc, true) => VideoProfile::HevcMain10,
-            (Codec::Av1, false) => VideoProfile::Av1Main,
-            (Codec::Av1, true) => VideoProfile::Av1Main10,
-            (Codec::H264, true) => {
+        let profile = match (self.codec, self.hdr, self.yuv444) {
+            (Codec::H264, false, false) => VideoProfile::H264,
+            (Codec::Hevc, false, false) => VideoProfile::HevcMain,
+            (Codec::Hevc, true, false) => VideoProfile::HevcMain10,
+            (Codec::Av1, false, false) => VideoProfile::Av1Main,
+            (Codec::Av1, true, false) => VideoProfile::Av1Main10,
+            (Codec::Hevc, false, true) => VideoProfile::Hevc444,
+            (Codec::Hevc, true, true) => VideoProfile::Hevc44410,
+            (Codec::Av1, false, true) => VideoProfile::Av1444,
+            (Codec::Av1, true, true) => VideoProfile::Av144410,
+            (Codec::H264, _, true) => {
+                return Err(unsupported("Windows 4:4:4 requires HEVC RExt or AV1 High"))
+            }
+            (Codec::H264, true, false) => {
                 return Err(unsupported("HDR requires HEVC Main 10 or AV1 Main 10"))
             }
         };
-        if let Some((capability, _)) = profile.hdr_capability() {
-            let [major, minor, patch, _] = self.version;
-            if (major, minor, patch) < (7, 1, 431) {
-                return Err(unsupported(
-                    "The host version cannot confirm the HDR display state",
-                ));
+        if let Some((capability, _)) = profile.host_capability() {
+            let [major, minor, patch, build] = self.version;
+            if (major, minor, patch) < (7, 1, 431) || (self.yuv444 && build >= 0) {
+                return Err(unsupported(if self.yuv444 {
+                    "This host cannot negotiate YUV 4:4:4"
+                } else {
+                    "The host version cannot confirm the HDR display state"
+                }));
             }
             if !self
                 .server_codec_modes
                 .is_some_and(|modes| modes & capability != 0)
             {
-                return Err(unsupported(
-                    "The host did not advertise the selected Main 10 codec",
-                ));
+                return Err(unsupported(if self.yuv444 {
+                    "The host did not advertise the selected 4:4:4 video profile"
+                } else {
+                    "The host did not advertise the selected Main 10 codec"
+                }));
             }
         }
         Ok(profile)
@@ -690,6 +738,57 @@ mod tests {
         encrypted_setup(VideoProfile::Av1Main10, 2, 1, 4);
     }
 
+    #[test]
+    fn encrypted_sdp_announces_exact_hevc_and_av1_444_profiles() {
+        for (profile, codec, hdr, csc) in [
+            (VideoProfile::Hevc444, 1, 0, 3),
+            (VideoProfile::Hevc44410, 1, 1, 4),
+            (VideoProfile::Av1444, 2, 0, 3),
+            (VideoProfile::Av144410, 2, 1, 4),
+        ] {
+            encrypted_setup(profile, codec, hdr, csc);
+        }
+    }
+
+    #[test]
+    fn yuv444_uses_only_the_exact_host_codec_depth_and_wire_dialect() {
+        let peer = (Ipv4Addr::LOCALHOST, 9).into();
+        let mut request = fixture_request(
+            peer,
+            "rtspenc://127.0.0.1:9",
+            &[0; 16],
+            VideoProfile::Hevc444,
+        );
+        for host_modes in [None, Some(0x0200), Some(0x100000), Some(0x200000)] {
+            request.server_codec_modes = host_modes;
+            assert_eq!(
+                request.video_profile().unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+        request.server_codec_modes = Some(0x080000);
+        request.version[3] = 0;
+        assert_eq!(
+            request.video_profile().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        request.version[3] = -1;
+        request.codec = Codec::H264;
+        assert_eq!(
+            request.video_profile().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            VideoProfile::preferred_444_codec(0x280000, false),
+            Some(Codec::Hevc)
+        );
+        assert_eq!(
+            VideoProfile::preferred_444_codec(0x480000, true),
+            Some(Codec::Av1)
+        );
+        assert_eq!(VideoProfile::preferred_444_codec(0x280000, true), None);
+    }
+
     fn fixture_request<'a>(
         address: SocketAddr,
         url: &'a str,
@@ -709,7 +808,8 @@ mod tests {
             channels: 2,
             codec: profile.codec(),
             hdr: profile.bit_depth() == 10,
-            server_codec_modes: profile.hdr_capability().map(|(mask, _)| mask),
+            yuv444: profile.packed_444().is_some(),
+            server_codec_modes: profile.host_capability().map(|(mask, _)| mask),
             local: true,
             full_color_range: true,
         }
@@ -813,6 +913,10 @@ mod tests {
                     assert_eq!(
                         sdp_value(offer, "x-nv-vqos[0].bitStreamFormat"),
                         Some(format)
+                    );
+                    assert_eq!(
+                        sdp_value(offer, "x-ss-video[0].chromaSamplingType"),
+                        Some(u32::from(profile.packed_444().is_some()))
                     );
                 }
                 let mut record = vec![0; rtsp_record::HEADER];

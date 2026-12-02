@@ -10,8 +10,9 @@ use crate::{
     virtual_pad::{VirtualPad, VirtualPadInput},
 };
 use piulink_windows_player::{
-    play, BitrateController, BitrateSample, Codec, Input, Nv12Frame, P010Frame, PlaybackHooks,
-    SetupRequest, StartupPhase, VideoColor, VideoSurface,
+    play, BitrateController, BitrateSample, Codec, Input, Nv12Frame, P010Frame, Packed444Format,
+    Packed444Frame, PlaybackHooks, SetupRequest, StartupPhase, VideoColor, VideoProfile,
+    VideoSurface,
 };
 use serde::Deserialize;
 use std::{
@@ -81,6 +82,8 @@ struct Config {
     app_version: Option<String>,
     hdr: bool,
     #[serde(default)]
+    enable_yuv444: bool,
+    #[serde(default)]
     show_performance_overlay: bool,
     #[serde(default)]
     show_virtual_gamepad: bool,
@@ -148,6 +151,15 @@ impl Config {
 
     fn setup(&self) -> io::Result<SetupRequest<'_>> {
         let codec = match self.codec.as_str() {
+            "auto" if self.enable_yuv444 => self
+                .server_codec_modes
+                .and_then(|modes| VideoProfile::preferred_444_codec(modes, self.hdr))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "The host did not advertise a compatible 4:4:4 codec",
+                    )
+                })?,
             "auto"
                 if self.hdr
                     && self
@@ -200,6 +212,7 @@ impl Config {
             local,
             full_color_range: self.color_range == "full",
             hdr: self.hdr,
+            yuv444: self.enable_yuv444,
             server_codec_modes: self.server_codec_modes,
         })
     }
@@ -220,8 +233,32 @@ struct Picture {
     height: u32,
     serial: u64,
     bytes: Vec<u8>,
-    hdr: bool,
+    format: PictureFormat,
     bitmap: OnceLock<Bitmap>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PictureFormat {
+    Nv12,
+    P010,
+    Chroma444(Packed444Format),
+}
+
+impl PictureFormat {
+    fn hdr(self) -> bool {
+        matches!(self, Self::P010 | Self::Chroma444(Packed444Format::Y410))
+    }
+
+    fn color(self, full: bool) -> VideoColor {
+        match (self, full) {
+            (Self::Nv12, false) => VideoColor::Bt709Limited,
+            (Self::Nv12, true) => VideoColor::Bt709Full,
+            (Self::P010, _) => VideoColor::Hdr10,
+            (Self::Chroma444(Packed444Format::Ayuv), false) => VideoColor::Bt709Limited444,
+            (Self::Chroma444(Packed444Format::Ayuv), true) => VideoColor::Bt709Full444,
+            (Self::Chroma444(Packed444Format::Y410), _) => VideoColor::Hdr10444,
+        }
+    }
 }
 
 struct State {
@@ -311,12 +348,26 @@ impl PlaybackHooks for Hooks {
             frame.height,
             frame.bytes,
             frame.timestamp,
-            false,
+            PictureFormat::Nv12,
         )
     }
 
     fn hdr_supported(&self) -> bool {
         self.hdr_ready
+    }
+
+    fn yuv444_supported(&self) -> bool {
+        true
+    }
+
+    fn yuv444_frame(&mut self, frame: Packed444Frame) -> io::Result<()> {
+        self.publish_frame(
+            frame.width,
+            frame.height,
+            frame.bytes,
+            frame.timestamp,
+            PictureFormat::Chroma444(frame.format),
+        )
     }
 
     fn hdr_frame(&mut self, frame: P010Frame) -> io::Result<()> {
@@ -325,7 +376,7 @@ impl PlaybackHooks for Hooks {
             frame.height,
             frame.bytes,
             frame.timestamp,
-            true,
+            PictureFormat::P010,
         )
     }
 
@@ -437,7 +488,7 @@ impl Hooks {
         height: u32,
         bytes: Vec<u8>,
         timestamp: Option<i64>,
-        hdr: bool,
+        format: PictureFormat,
     ) -> io::Result<()> {
         self.sequence += 1;
         let picture = Arc::new(Picture {
@@ -445,7 +496,7 @@ impl Hooks {
             height,
             bytes,
             serial: self.sequence,
-            hdr,
+            format,
             bitmap: OnceLock::new(),
         });
         if let Some(pacer) = &self.pacer {
@@ -649,7 +700,12 @@ pub fn run() -> io::Result<()> {
                 config.width.clamp(1, 8192) as i32,
                 config.height.clamp(1, 8192) as i32,
             );
-            if let Ok(surface) = VideoSurface::new(window, frame, VideoColor::Hdr10) {
+            let color = if config.enable_yuv444 {
+                VideoColor::Hdr10444
+            } else {
+                VideoColor::Hdr10
+            };
+            if let Ok(surface) = VideoSurface::new(window, frame, color) {
                 state.surface.replace(Some(surface));
                 true
             } else {
@@ -713,6 +769,7 @@ pub fn run() -> io::Result<()> {
             let detail = match result.as_ref().map_err(io::Error::kind) {
                 Ok(()) => 0,
                 Err(kind) if retryable(kind) => 1,
+                Err(io::ErrorKind::Unsupported) if config.enable_yuv444 => 4,
                 Err(io::ErrorKind::Unsupported) => 2,
                 Err(_) => 3,
             };
@@ -873,6 +930,7 @@ unsafe extern "system" fn wndproc(
             let description = match wparam {
                 1 => "远端画面响应超时，请稍后重试。",
                 2 => "当前画质或串流模式无法启动。",
+                4 => "当前主机或 Windows 解码器无法使用 4:4:4。可选择 HEVC、AV1 或关闭 4:4:4 后重试。",
                 _ => "串流连接已结束，请返回设备页重试。",
             };
             if state.failure.get().is_none() {
@@ -1427,13 +1485,7 @@ impl State {
         }
         let mut surface = self.surface.borrow_mut();
         if surface.is_none() {
-            let color = if picture.hdr {
-                VideoColor::Hdr10
-            } else if self.full_color_range {
-                VideoColor::Bt709Full
-            } else {
-                VideoColor::Bt709Limited
-            };
+            let color = picture.format.color(self.full_color_range);
             *surface = VideoSurface::new(window, area, color).ok();
         }
         let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) as isize;
@@ -1486,7 +1538,7 @@ impl State {
             _ => false,
         };
         if !on_gpu
-            && frame.as_ref().is_some_and(|frame| frame.hdr)
+            && frame.as_ref().is_some_and(|frame| frame.format.hdr())
             && self.controls.painting.load(Ordering::Relaxed)
         {
             self.failure.set(Some(
@@ -1519,7 +1571,7 @@ impl State {
                 FillRect(dc, &viewport, GetStockObject(BLACK_BRUSH) as HBRUSH);
             }
             let painted = on_gpu
-                || (!frame.hdr
+                || (!frame.format.hdr()
                     && frame
                         .bitmap
                         .get_or_init(|| Bitmap::from_frame(&frame, self.full_color_range))
@@ -1645,27 +1697,41 @@ impl Bitmap {
     fn from_frame(frame: &Picture, full_range: bool) -> Self {
         let width = frame.width as usize;
         let height = frame.height as usize;
-        let (y, uv) = frame.bytes.split_at(width * height);
-        let mut pixels = Vec::with_capacity(y.len());
+        let mut pixels = Vec::with_capacity(width * height);
         let (offset, gain, red, green_cb, green_cr, blue) = if full_range {
             (0, 256, 403, 48, 120, 475)
         } else {
             (16, 298, 459, 55, 136, 541)
         };
-        for (row, luma) in y.chunks_exact(width).enumerate() {
-            let chroma = &uv[(row / 2) * width..(row / 2 + 1) * width];
-            for (pair, uv) in luma.chunks_exact(2).zip(chroma.chunks_exact(2)) {
-                let cb = i32::from(uv[0]) - 128;
-                let cr = i32::from(uv[1]) - 128;
-                for &sample in pair {
-                    let luma = gain * (i32::from(sample) - offset).max(0);
-                    let clamp = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u32;
-                    let r = clamp(luma + red * cr);
-                    let g = clamp(luma - green_cb * cb - green_cr * cr);
-                    let b = clamp(luma + blue * cb);
-                    pixels.push(b | g << 8 | r << 16);
+        let convert = |y: u8, u: u8, v: u8| {
+            let cb = i32::from(u) - 128;
+            let cr = i32::from(v) - 128;
+            let luma = gain * (i32::from(y) - offset).max(0);
+            let clamp = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u32;
+            let r = clamp(luma + red * cr);
+            let g = clamp(luma - green_cb * cb - green_cr * cr);
+            let b = clamp(luma + blue * cb);
+            b | g << 8 | r << 16
+        };
+        match frame.format {
+            PictureFormat::Nv12 => {
+                let (y, uv) = frame.bytes.split_at(width * height);
+                for (row, luma) in y.chunks_exact(width).enumerate() {
+                    let chroma = &uv[(row / 2) * width..(row / 2 + 1) * width];
+                    for (pair, uv) in luma.chunks_exact(2).zip(chroma.chunks_exact(2)) {
+                        pixels.extend(pair.iter().map(|&y| convert(y, uv[0], uv[1])));
+                    }
                 }
             }
+            PictureFormat::Chroma444(Packed444Format::Ayuv) => {
+                pixels.extend(
+                    frame
+                        .bytes
+                        .chunks_exact(4)
+                        .map(|ayuv| convert(ayuv[2], ayuv[1], ayuv[0])),
+                );
+            }
+            _ => unreachable!("HDR frames are drawn with D3D11"),
         }
         Self {
             width: frame.width as i32,
