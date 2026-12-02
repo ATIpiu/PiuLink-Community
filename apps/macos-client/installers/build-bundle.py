@@ -1,6 +1,7 @@
 """Build the native macOS PiuLink bundle with independent Rust Host and Client helpers."""
 
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path
 import platform
 import plistlib
@@ -16,6 +17,8 @@ ROOT = INSTALLERS.parents[2]
 HOST = ROOT / "engines/rust/integration/macos-host"
 PROJECT = INSTALLERS.parent / "src/PiuLink.Mac/PiuLink.Mac.csproj"
 RUNTIMES = {"osx-arm64": "arm64", "osx-x64": "x86_64"}
+HOST_ID = "labs.atipiu.piulink.mac.host"
+VIRTUAL_HID = "com.apple.developer.hid.virtual.device"
 CLIENT_SYMBOLS = {
     "_pl_audio_recover", "_pl_block_readiness", "_pl_frame_stage",
     "_pl_nal_fragment_policy", "_pl_rtsp_parse", "_pl_video_recover",
@@ -28,6 +31,50 @@ def run(*args):
 
 def sign(path, identity, *options):
     run("codesign", "--force", "--timestamp=none", "--sign", identity, *options, path)
+
+
+def gamepad_profile_entitlements(profile):
+    if not isinstance(profile, dict) or not isinstance(profile.get("Entitlements"), dict):
+        raise ValueError("The Host provisioning profile has no valid entitlements dictionary.")
+    entitlements = profile.get("Entitlements", {})
+    app_id = entitlements.get("com.apple.application-identifier")
+    teams = profile.get("TeamIdentifier", [])
+    prefixes = profile.get("AppIdentifierPrefix", teams)
+    expires = profile.get("ExpirationDate")
+    certificates = profile.get("DeveloperCertificates")
+    if (entitlements.get(VIRTUAL_HID) is not True
+            or not isinstance(app_id, str)
+            or not isinstance(prefixes, list)
+            or not any(isinstance(prefix, str) and app_id == f"{prefix}.{HOST_ID}" for prefix in prefixes)
+            or not isinstance(expires, datetime)
+            or expires.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
+            or not isinstance(certificates, list)
+            or not certificates
+            or not all(isinstance(certificate, bytes) for certificate in certificates)):
+        raise ValueError(f"Expected an unexpired provisioning profile for {HOST_ID} with the virtual HID entitlement.")
+    result = {VIRTUAL_HID: True, "com.apple.application-identifier": app_id}
+    if (team := entitlements.get("com.apple.developer.team-identifier")) is not None:
+        if not isinstance(teams, list) or team not in teams:
+            raise ValueError("The Host provisioning profile has conflicting team identifiers.")
+        result["com.apple.developer.team-identifier"] = team
+    return result
+
+
+def sign_host(bundle, identity, gamepad_profile):
+    if gamepad_profile is None:
+        sign(bundle, identity)
+        return
+    profile_path, profile, entitlements = gamepad_profile
+    shutil.copy2(profile_path, bundle / "Contents/embedded.provisionprofile")
+    with tempfile.TemporaryDirectory(prefix="piulink-host-sign-") as staging:
+        staging = Path(staging)
+        entitlement_file = staging / "host.entitlements"
+        entitlement_file.write_bytes(plistlib.dumps(entitlements))
+        sign(bundle, identity, "--entitlements", entitlement_file)
+        certificate_prefix = staging / "signing-cert"
+        run("codesign", "-d", f"--extract-certificates={certificate_prefix}", bundle)
+        if (staging / "signing-cert0").read_bytes() not in profile["DeveloperCertificates"]:
+            raise ValueError("The Host provisioning profile does not authorize the selected signing identity.")
 
 
 def app_info(bundle, executable, identifier, name, version, minimum, **extra):
@@ -78,7 +125,7 @@ def give_apphost_build_uuid(executable):
     raise RuntimeError(f"Missing valid LC_UUID in {executable}")
 
 
-def build_host(bundle, version, arch, cargo_output, identity):
+def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile):
     target = f"{'aarch64' if arch == 'arm64' else arch}-apple-darwin"
     binaries = bundle / "Contents/MacOS"
     binaries.mkdir(parents=True)
@@ -95,7 +142,7 @@ def build_host(bundle, version, arch, cargo_output, identity):
         "-parse-as-library", "-O", HOST / "AudioCapture.swift", "-o", audio)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
         "-parse-as-library", "-O", HOST / "Clipboard.swift", "-o", clipboard)
-    app_info(bundle, "PiuLinkHost", "labs.atipiu.piulink.mac.host", "PiuLink Host", version, "13.0",
+    app_info(bundle, "PiuLinkHost", HOST_ID, "PiuLink Host", version, "13.0",
              LSBackgroundOnly=True,
              NSLocalNetworkUsageDescription="Stream this Mac to a paired device on your network.")
     for executable in (host, capture, audio, clipboard):
@@ -104,7 +151,7 @@ def build_host(bundle, version, arch, cargo_output, identity):
     sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture")
     sign(clipboard, identity, "--identifier", "labs.atipiu.piulink.mac.clipboard")
     # Give macOS a stable bundle identifier for the Host's privacy permissions.
-    sign(bundle, identity)
+    sign_host(bundle, identity, gamepad_profile)
     run("codesign", "--verify", "--strict", bundle)
     if platform.machine() == arch:
         run(host, "--help")
@@ -121,9 +168,21 @@ def main():
                         help="reuse a previously built PiuLinkStream.app with the required Rust symbols")
     parser.add_argument("--sign-identity", default="-",
                         help="local codesign identity (defaults to an ad hoc signature)")
+    parser.add_argument("--host-gamepad-profile", type=Path,
+                        help="Apple provisioning profile authorizing virtual HID for the Host executable")
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("The native macOS Host and Client bundle must be built on macOS.")
+    gamepad_profile = None
+    if args.host_gamepad_profile is not None:
+        if args.sign_identity == "-":
+            parser.error("--host-gamepad-profile requires its approved --sign-identity.")
+        profile_path = args.host_gamepad_profile.resolve()
+        try:
+            profile = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", profile_path]))
+            gamepad_profile = profile_path, profile, gamepad_profile_entitlements(profile)
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            parser.error(str(error))
     output = args.output.resolve()
     runtimes = list(dict.fromkeys(args.runtime or RUNTIMES))
     for rid in runtimes:
@@ -177,7 +236,7 @@ def main():
             run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
                 "-parse-as-library", "-O", INSTALLERS / "DeviceSigner.swift", "-o", signer)
             sign(signer, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.device-signer")
-            build_host(helpers / "PiuLinkHost.app", version, arch, output / "rust-target", args.sign_identity)
+            build_host(helpers / "PiuLinkHost.app", version, arch, output / "rust-target", args.sign_identity, gamepad_profile)
             sign(bundle, args.sign_identity)
             run("codesign", "--verify", "--deep", "--strict", bundle)
             temporary_archive = stage / archive.name

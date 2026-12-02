@@ -156,6 +156,13 @@ pub(crate) fn run() -> Result<()> {
         println!("PiuLinkHost {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if args == ["--gamepad-status"] {
+        println!(
+            "{}",
+            json!({"authorized": crate::gamepad_native::authorized()})
+        );
+        return Ok(());
+    }
     let options = Options::parse(args)?;
     let identity = prepare_profile(&options.profile)?;
     let authority = Authority::open(
@@ -762,6 +769,13 @@ impl Host {
                         } else {
                             reply_input_access(request, false);
                         }
+                    }
+                }
+                Some("gamepad-status") => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let valid = parts.next().is_none();
+                        let reply = json!({"ok": valid, "authorized": valid && crate::gamepad_native::authorized()});
+                        println!("Gamepad status reply {request} {reply}");
                     }
                 }
                 Some(command @ ("apps" | "publish-app" | "unpublish-app")) => {

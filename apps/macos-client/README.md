@@ -18,6 +18,8 @@ Host 使用 Rust 处理配对、串流会话和封包，使用 ScreenCaptureKit 
 
 已发布应用的封面使用应用图标生成。在支持输入状态的客户端里，活跃会话可查询当前采集屏幕的指针位置。授予 Mac Host 辅助功能权限后，也可查询文字输入焦点和可用的插入光标位置。
 
+Mac Host 可将当前串流的手柄按键、方向键、摇杆和扳机映射为系统虚拟 HID 手柄。需为 Host 的签名申请 Apple 的虚拟 HID 授权。可在「本机被控 → macOS 权限」查看签名状态。游戏对通用 HID 手柄的兼容性因应用而异。
+
 要在串流期间双向同步文字，在启动 Mac Host 前勾选「允许客户端共享文字剪贴板」，并在 Client 的「串流设置」勾选「串流时双向同步文字剪贴板」。Mac 默认关闭这项功能。共享仅在已认证的串流会话中生效，支持纯文本。
 
 同一网络中的已配对设备可用文件传输。手机或平板打开 PiuLink 并连接 Mac 后，在 Mac 的「本机被控 → 文件传输」刷新收件设备，选择文件发送。发到 Mac 的文件保存在「下载 → PiuLink」。第一次保存时如果 macOS 询问是否允许访问“下载”文件夹，请允许。文件接收使用 TCP 48012，单个文件最多 2 GiB。
@@ -57,6 +59,8 @@ python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64
 ```
 
 原生构建生成预览 ZIP。本机验证可在构建时传入 `--sign-identity <本机签名身份>`，使用 Apple Development 证书签名，再从「应用程序」启动。首次访问局域网时请允许 PiuLink。正式分发需要 Developer ID 签名和公证。Windows 交叉构建命令 `Build-Mac.ps1` 会生成客户端界面包。
+
+要打包 Host 的虚拟手柄支持，传入 Apple 为 `labs.atipiu.piulink.mac.host` 签发且带有 `com.apple.developer.hid.virtual.device` 授权的 `--host-gamepad-profile <配置文件>`，及该配置文件允许的 `--sign-identity`。默认预览包不含这项授权。
 
 打包参考：[Avalonia macOS 部署文档](https://docs.avaloniaui.net/docs/deployment/macos)。
 

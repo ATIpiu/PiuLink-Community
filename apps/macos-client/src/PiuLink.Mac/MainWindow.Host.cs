@@ -75,6 +75,7 @@ public sealed partial class MainWindow
         var accessibility = new Button { Content = "辅助功能设置", MinHeight = 40 };
         var requestInputAccess = new Button { Content = "请求辅助功能权限", MinHeight = 40 };
         var inputAccessHint = HostHint(string.Empty);
+        var gamepadHint = HostHint(string.Empty);
         Avalonia.Automation.AutomationProperties.SetLiveSetting(inputAccessHint, Avalonia.Automation.AutomationLiveSetting.Polite);
 
         bool changing = false;
@@ -86,8 +87,10 @@ public sealed partial class MainWindow
         bool hostPageVisible = false;
         bool checkingInputAccess = false;
         bool? inputAccessAllowed = null;
+        bool checkedGamepadSupport = false;
+        bool? gamepadEntitled = null;
         string? inputAccessMessage = null;
-        long inputAccessRevision = 0;
+        long hostPermissionsRevision = 0;
         long lastInputAccessUpdate = 0;
         long observedPairingRevision = 0;
         long lastSessionUpdate = 0;
@@ -147,6 +150,8 @@ public sealed partial class MainWindow
                 switchDisplayMessage = null;
                 inputAccessAllowed = null;
                 inputAccessMessage = null;
+                checkedGamepadSupport = false;
+                gamepadEntitled = null;
             }
             requestInputAccess.IsEnabled = running && !changing && !checkingInputAccess && inputAccessAllowed != true;
             inputAccessHint.Text = !running ? "启动主机后可检查远程键盘和鼠标权限。"
@@ -156,6 +161,13 @@ public sealed partial class MainWindow
                     false => "远程键盘和鼠标尚未获辅助功能授权。",
                     null => "等待主机返回辅助功能授权状态。"
                 });
+            gamepadHint.IsVisible = running && gamepadEntitled.HasValue;
+            gamepadHint.Text = gamepadEntitled switch
+            {
+                true => "主机签名包含虚拟手柄权限。",
+                false => "主机签名缺少虚拟手柄权限。",
+                null => null
+            };
             sessionState.Text = !running ? "主机停止时没有串流。"
                 : activeSession is { Phase: "streaming" } ? "正在串流"
                 : activeSession is not null ? "正在启动串流"
@@ -375,21 +387,21 @@ public sealed partial class MainWindow
             if (closed || changing || checkingInputAccess || !host.IsRunning) return;
             if (prompt && !requestInputAccess.IsEnabled) return;
             checkingInputAccess = true;
-            long revision = inputAccessRevision;
+            long revision = hostPermissionsRevision;
             lastInputAccessUpdate = Stopwatch.GetTimestamp();
             if (prompt) inputAccessMessage = "正在请求 macOS 辅助功能授权…";
             RefreshHostState();
             try
             {
                 bool allowed = await host.ReadInputAccessAsync(prompt, lifetime.Token);
-                if (closed || changing || !host.IsRunning || revision != inputAccessRevision) return;
+                if (closed || changing || !host.IsRunning || revision != hostPermissionsRevision) return;
                 inputAccessAllowed = allowed;
                 inputAccessMessage = prompt && !allowed ? "当前尚未授权。可在辅助功能设置中允许主机使用远程键盘和鼠标。" : null;
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             catch (Exception)
             {
-                if (!closed && !changing && host.IsRunning && revision == inputAccessRevision)
+                if (!closed && !changing && host.IsRunning && revision == hostPermissionsRevision)
                 {
                     inputAccessAllowed = null;
                     inputAccessMessage = "暂时无法读取主机的辅助功能授权状态。";
@@ -402,15 +414,36 @@ public sealed partial class MainWindow
             }
         }
 
+        async Task RefreshGamepadSupportAsync()
+        {
+            if (closed || changing || !host.IsRunning || checkedGamepadSupport) return;
+            checkedGamepadSupport = true;
+            long revision = hostPermissionsRevision;
+            try
+            {
+                bool entitled = await host.ReadGamepadSupportAsync(lifetime.Token);
+                if (closed || changing || !host.IsRunning || revision != hostPermissionsRevision) return;
+                gamepadEntitled = entitled;
+                RefreshHostState();
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                await LocalLog.WriteAsync($"Could not read Host virtual gamepad permission: {error.GetType().Name}");
+            }
+        }
+
         async Task ChangeHostStateAsync(bool start)
         {
             if (changing) return;
             var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
             if (start && selectedDisplay is not { Available: true }) return;
             changing = true;
-            ++inputAccessRevision;
+            ++hostPermissionsRevision;
             inputAccessAllowed = null;
             inputAccessMessage = null;
+            checkedGamepadSupport = false;
+            gamepadEntitled = null;
             actionMessage = start ? "正在启动主机…" : "正在停止主机…";
             RefreshHostState();
             try
@@ -445,6 +478,7 @@ public sealed partial class MainWindow
             if (start)
             {
                 await RefreshInputAccessAsync();
+                await RefreshGamepadSupportAsync();
                 await refreshDeviceAccess();
                 await refreshInvites();
                 await UpdateSessionAsync();
@@ -570,7 +604,7 @@ public sealed partial class MainWindow
         page.Children.Add(filesCard);
         page.Children.Add(Card("macOS 权限",
             HostHint("第一次串流时，macOS 可能提示允许屏幕与系统录音。当前串流会随远程键鼠操作重新检查辅助功能权限。"),
-            inputAccessHint, Flow(requestInputAccess, accessibility, recording)));
+            inputAccessHint, gamepadHint, Flow(requestInputAccess, accessibility, recording)));
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += async (_, _) =>

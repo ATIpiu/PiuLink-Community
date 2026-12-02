@@ -55,6 +55,7 @@ internal sealed class MacHostRuntime : IDisposable
     private const string AppReplyPrefix = "App reply ";
     private const string AccessReplyPrefix = "Device access reply ";
     private const string InputAccessReplyPrefix = "Input access reply ";
+    private const string GamepadStatusReplyPrefix = "Gamepad status reply ";
     private const string InviteReplyPrefix = "Invite reply ";
     private const string FilePeersReplyPrefix = "File peers reply ";
     private const string FileSendReplyPrefix = "File send reply ";
@@ -70,6 +71,7 @@ internal sealed class MacHostRuntime : IDisposable
     private sealed record AppReply(bool Ok, MacHostApp[]? Apps, string? Error);
     private sealed record AccessReply(bool Ok, MacHostAccessSettings? Settings, string? Error);
     private sealed record InputAccessReply(bool Ok, bool? Allowed, string? Error);
+    private sealed record GamepadStatusReply(bool Ok, bool? Authorized);
     private sealed record InviteReply(bool Ok, string[]? Addresses, MacHostInvitation? Invitation, string? Error);
     internal sealed record FilePeer(string Id, string Name, bool TransferReady);
     private sealed record FilePeersReply(bool Ok, FilePeer[]? Peers, string? Error);
@@ -531,6 +533,15 @@ internal sealed class MacHostRuntime : IDisposable
         return allowed;
     }
 
+    internal async Task<bool> ReadGamepadSupportAsync(CancellationToken cancellationToken)
+    {
+        var reply = await RequestAdminAsync<GamepadStatusReply>(GamepadStatusReplyPrefix,
+            request => $"gamepad-status {request:D}", TimeSpan.FromSeconds(4), cancellationToken).ConfigureAwait(false);
+        if (!reply.Ok || reply.Authorized is not { } authorized)
+            throw new IOException("主机未返回有效的手柄授权状态。");
+        return authorized;
+    }
+
     internal Task<MacHostInviteState> ListInvitesAsync(CancellationToken cancellationToken) =>
         UpdateInvitesAsync(request => $"invite-list {request:D}", false, cancellationToken);
 
@@ -742,6 +753,7 @@ internal sealed class MacHostRuntime : IDisposable
                 line.StartsWith(AppReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(AccessReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(InputAccessReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(GamepadStatusReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(FilePeersReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(InviteReplyPrefix, StringComparison.Ordinal))
             {

@@ -21,6 +21,10 @@ mod displays;
 #[cfg(target_os = "macos")]
 mod enrollment_transport;
 #[cfg(target_os = "macos")]
+mod gamepad_input;
+#[cfg(target_os = "macos")]
+mod gamepad_native;
+#[cfg(target_os = "macos")]
 use piulink_macos_capture::input;
 #[cfg(target_os = "macos")]
 #[path = "../../../host/src/enrollment.rs"]

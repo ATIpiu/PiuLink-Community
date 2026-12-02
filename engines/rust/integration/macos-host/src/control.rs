@@ -1,6 +1,6 @@
 //! Session-scoped GameStream control over ENet. Only authenticated records from
 //! the RTSP peer may dispatch local input.
-use crate::input::Input;
+use crate::{gamepad_input::GamepadInput, gamepad_native::NativeGamepad, input::Input};
 use rusty_enet::{EventNoRef, Host, HostSettings, PacketReceived, Socket, SocketOptions, MTU_MAX};
 use std::{
     collections::BTreeSet,
@@ -65,7 +65,7 @@ impl Control {
             stopped,
             selected,
             move || {
-                Ok(input_on_display(routing, move |display| {
+                let keyboard = input_on_display(routing, move |display| {
                     permission_gated_input(
                         Input::has_access,
                         move || {
@@ -74,6 +74,10 @@ impl Control {
                         },
                         Instant::now,
                     )
+                });
+                let gamepads = NativeGamepad::new().ok().map(GamepadInput::new);
+                Ok(route_input(gamepads, keyboard, |error| {
+                    eprintln!("Remote controller unavailable: {error}");
                 }))
             },
         )
@@ -90,7 +94,7 @@ impl Control {
     ) -> io::Result<Self>
     where
         F: FnOnce() -> io::Result<I> + Send + 'static,
-        I: FnMut(&[u8]) -> io::Result<bool>,
+        I: FnMut(u32, &[u8]) -> io::Result<bool>,
     {
         if stopped.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -181,6 +185,30 @@ impl Control {
         publish: impl FnOnce() -> Result<bool, E>,
     ) -> Result<bool, E> {
         publish_display(&self.display, display, publish)
+    }
+}
+
+fn route_input<S: crate::gamepad_input::GamepadSink>(
+    mut gamepads: Option<GamepadInput<S>>,
+    mut keyboard: impl FnMut(&[u8]) -> io::Result<bool>,
+    mut report_error: impl FnMut(io::Error),
+) -> impl FnMut(u32, &[u8]) -> io::Result<bool> {
+    let mut reported_error = false;
+    move |sequence, body| {
+        if let Some(gamepads) = &mut gamepads {
+            match gamepads.handle_packet(sequence, body) {
+                Ok(true) => return Ok(true),
+                Ok(false) => (),
+                Err(error) => {
+                    if !reported_error {
+                        report_error(error);
+                        reported_error = true;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        keyboard(body)
     }
 }
 
@@ -376,7 +404,7 @@ fn authenticate<'a>(
     key: &[u8; 16],
     record: &'a mut [u8],
     received: &mut Sequences,
-) -> Option<(u16, &'a [u8])> {
+) -> Option<(u32, u16, &'a [u8])> {
     if !(RECORD_HEADER..=RECORD_MAX).contains(&record.len())
         || !media_crypto::control(key, false, false, 0, record)
     {
@@ -387,14 +415,14 @@ fn authenticate<'a>(
         return None;
     }
     let kind = u16::from_le_bytes(record[24..26].try_into().ok()?);
-    Some((kind, &record[RECORD_HEADER..]))
+    Some((sequence, kind, &record[RECORD_HEADER..]))
 }
 
 fn serve(
     host: &mut Host<PeerSocket>,
     token: u32,
     key: &[u8; 16],
-    mut input: Option<impl FnMut(&[u8]) -> io::Result<bool>>,
+    mut input: Option<impl FnMut(u32, &[u8]) -> io::Result<bool>>,
     signals: &Signals,
 ) -> io::Result<()> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
@@ -438,11 +466,12 @@ fn serve(
                 if selected.is_some_and(|(selected, _)| selected == peer) =>
             {
                 let mut record = packet.data().to_vec();
-                if let Some((kind, body)) = authenticate(key, &mut record, &mut received) {
+                if let Some((sequence, kind, body)) = authenticate(key, &mut record, &mut received)
+                {
                     match kind {
                         INPUT_DATA => {
                             if let Some(receiver) = &mut input {
-                                if let Err(error) = receiver(body) {
+                                if let Err(error) = receiver(sequence, body) {
                                     eprintln!("Remote input disabled for this session: {error}");
                                     input = None;
                                 }
@@ -473,6 +502,54 @@ mod tests {
         cell::{Cell, RefCell},
         sync::mpsc,
     };
+
+    #[test]
+    fn authenticated_controller_failure_leaves_keyboard_input_available() -> io::Result<()> {
+        struct Unavailable;
+        impl crate::gamepad_input::GamepadSink for Unavailable {
+            fn attach(&mut self, _: usize) -> io::Result<()> {
+                Err(ErrorKind::PermissionDenied.into())
+            }
+            fn report(
+                &mut self,
+                _: usize,
+                _: &crate::gamepad_input::GamepadReport,
+            ) -> io::Result<()> {
+                unreachable!("an unattached controller cannot receive a report")
+            }
+            fn detach(&mut self, _: usize) {}
+        }
+        let errors = Cell::new(0);
+        let key = [18; 16];
+        let mut seen = Sequences::default();
+        let mut input = route_input(
+            Some(GamepadInput::new(Unavailable)),
+            |report| {
+                assert_eq!(report, b"keyboard");
+                Ok(true)
+            },
+            |error| {
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+                errors.set(errors.get() + 1);
+            },
+        );
+        let arrive = [0, 0, 0, 12, 4, 0, 0, 0x55, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut wrong_key = record(&[0; 16], false, 1, INPUT_DATA, &arrive);
+        assert!(authenticate(&key, &mut wrong_key, &mut seen).is_none());
+        let mut handle = |sequence, body| {
+            let mut encrypted = record(&key, false, sequence, INPUT_DATA, body);
+            let (sequence, kind, body) = authenticate(&key, &mut encrypted, &mut seen).unwrap();
+            assert_eq!(kind, INPUT_DATA);
+            input(sequence, body)
+        };
+        assert!(handle(1, &arrive)?);
+        let mut second = arrive;
+        second[8] = 1;
+        assert!(handle(2, &second)?);
+        assert!(handle(3, b"keyboard")?);
+        assert_eq!(errors.get(), 1);
+        Ok(())
+    }
 
     #[test]
     fn mapping_changes_only_when_the_replacement_frame_is_published() -> io::Result<()> {
@@ -615,7 +692,7 @@ mod tests {
         let wire = record(&key, false, 2048, INPUT_DATA, b"packet");
         assert_eq!(
             authenticate(&key, &mut wire.clone(), &mut received),
-            Some((INPUT_DATA, &b"packet"[..]))
+            Some((2048, INPUT_DATA, &b"packet"[..]))
         );
         assert_eq!(authenticate(&key, &mut wire.clone(), &mut received), None);
 
@@ -623,7 +700,7 @@ mod tests {
         let mut stale = record(&key, false, 1024, REQUEST_IDR, b"");
         assert_eq!(
             authenticate(&key, &mut reordered, &mut received),
-            Some((REQUEST_IDR, &b""[..]))
+            Some((2047, REQUEST_IDR, &b""[..]))
         );
         assert_eq!(authenticate(&key, &mut stale, &mut received), None);
     }
@@ -714,7 +791,7 @@ mod tests {
             stopped,
             Default::default(),
             || {
-                Ok(move |body: &[u8]| {
+                Ok(move |_: u32, body: &[u8]| {
                     let Some(report) = decode_packet(body) else {
                         return Ok(false);
                     };
