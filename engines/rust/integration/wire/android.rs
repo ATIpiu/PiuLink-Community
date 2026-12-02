@@ -33,6 +33,10 @@ mod android_crash_frames;
 mod android_viewport;
 #[cfg(any(target_os = "android", test))]
 mod android_display_routes;
+#[cfg(any(target_os = "android", test))]
+mod android_host_xml;
+#[cfg(any(target_os = "android", test))]
+mod android_trackpad;
 #[cfg(target_os = "android")]
 mod android_client_identity;
 #[cfg(any(target_os = "android", test))]

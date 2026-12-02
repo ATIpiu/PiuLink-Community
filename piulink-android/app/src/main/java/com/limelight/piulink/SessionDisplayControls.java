@@ -19,6 +19,7 @@ import android.widget.Switch;
 import android.widget.TextView;
 
 import com.limelight.R;
+import com.limelight.nvstream.jni.AndroidSessionDisplayPolicy;
 import com.limelight.nvstream.jni.MoonBridge;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -460,27 +461,35 @@ public final class SessionDisplayControls {
 
         int displayHz = current.optInt("fps"), videoFps = video.optInt("fps");
         int currentWidth = current.optInt("width"), currentHeight = current.optInt("height");
-        int videoWidth = video.optInt("width"), videoHeight = video.optInt("height");
-        java.util.List<DisplayInventoryClient.Mode> choices = new java.util.ArrayList<>();
-        java.util.List<String> labels = new java.util.ArrayList<>();
-        int selected = -1;
-        for (int i = 0; i < modes.length(); i++) {
-            JSONObject item = modes.optJSONObject(i);
-            if (item == null || item.optInt("fps") != displayHz) continue;
-            int w = item.optInt("width"), h = item.optInt("height");
-            if (w <= 0 || h <= 0 || (w & 1) != 0 || (h & 1) != 0) continue;
-            String label = w + " × " + h;
-            if (labels.contains(label) || !streamMode.supports(w, h, videoFps)) continue;
-            if (w == currentWidth && h == currentHeight && w == videoWidth && h == videoHeight)
-                selected = choices.size();
-            choices.add(new DisplayInventoryClient.Mode(w, h, displayHz));
-            labels.add(label);
-        }
-        if (choices.isEmpty()) {
+        if (modes.length() == 0) {
             label(activity.getString(R.string.screen_video_resize_decoder));
             return;
         }
-        final int checked = selected;
+        int[] candidates = new int[4 * modes.length()];
+        for (int i = 0; i < modes.length(); i++) {
+            JSONObject item = modes.optJSONObject(i);
+            if (item == null) continue;
+            int width = item.optInt("width"), height = item.optInt("height"), hz = item.optInt("fps");
+            int offset = 4 * i;
+            candidates[offset] = width;
+            candidates[offset + 1] = height;
+            candidates[offset + 2] = hz;
+            if (width > 0 && height > 0 && hz == displayHz && streamMode.supports(width, height, videoFps)) {
+                candidates[offset + 3] = 1;
+            }
+        }
+        int[] choices = AndroidSessionDisplayPolicy.resolutions(currentWidth, currentHeight, displayHz,
+                video.optInt("width"), video.optInt("height"), candidates);
+        if (choices.length == 1) {
+            label(activity.getString(R.string.screen_video_resize_decoder));
+            return;
+        }
+        int checked = choices[0];
+        String[] labels = new String[(choices.length - 1) / 2];
+        for (int i = 0; i < labels.length; i++) {
+            int offset = 2 * i + 1;
+            labels[i] = choices[offset] + " × " + choices[offset + 1];
+        }
         Button resolution = new Button(activity);
         styleAction(resolution, R.drawable.ic_computer);
         resolution.setText(checked < 0 ? activity.getString(R.string.stream_session_resolution)
@@ -489,10 +498,13 @@ public final class SessionDisplayControls {
             if (requesting) return;
             TouchDialog.positionOnStreamLeft(new TouchDialog(activity)
                     .setTitle(R.string.stream_session_resolution)
-                    .setSingleChoiceItems(labels.toArray(new String[0]), checked, (picker, which) -> {
+                    .setSingleChoiceItems(labels, checked, (picker, which) -> {
                         picker.dismiss();
-                        if (which != checked) request(action, key, -1,
-                                activity.getString(R.string.stream_session_resolution_changing), choices.get(which));
+                        if (which != checked) {
+                            int offset = 2 * which + 1;
+                            request(action, key, -1, activity.getString(R.string.stream_session_resolution_changing),
+                                    new DisplayInventoryClient.Mode(choices[offset], choices[offset + 1], displayHz));
+                        }
                     }).setNegativeButton(android.R.string.cancel, null).show(), activity);
         });
         content.addView(resolution);

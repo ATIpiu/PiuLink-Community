@@ -45,6 +45,9 @@ LOCAL_SRC_FILES := moonlight-common-c/src/AudioStream.c \
                    simplejni.c \
                    callbacks.c \
                    client_identity_jni.c \
+                   host_xml_jni.c \
+                   session_display_jni.c \
+                   trackpad_jni.c \
                    minisdl.c \
 
 

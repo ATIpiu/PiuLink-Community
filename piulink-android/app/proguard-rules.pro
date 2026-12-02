@@ -15,6 +15,9 @@
 
 # GameStream client identity generation calls this JNI entry directly.
 -keepclasseswithmembernames class com.limelight.binding.crypto.AndroidCryptoProvider { native <methods>; }
+-keepclasseswithmembernames class com.limelight.binding.input.touch.RelativeTouchContext { native <methods>; }
+-keepclasseswithmembernames class com.limelight.nvstream.http.HostXml { native <methods>; }
+-keepclasseswithmembernames class com.limelight.nvstream.jni.AndroidSessionDisplayPolicy { native <methods>; }
 
 -dontwarn javax.naming.**
 
