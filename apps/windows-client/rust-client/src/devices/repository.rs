@@ -93,7 +93,7 @@ impl Profile {
         self.0.get(key).unwrap_or(&Value::Null)
     }
 
-    pub(super) fn configure(&mut self, settings: &StreamSettings, display: Option<String>) {
+    pub(super) fn configure(&mut self, settings: &StreamSettings) {
         let mut stream = match self.0.remove("streamSettings") {
             Some(Value::Object(stream)) => stream,
             _ => Map::new(),
@@ -121,9 +121,10 @@ impl Profile {
         }
         self.0
             .insert("streamSettings".into(), Value::Object(stream));
-        if let Some(display) = display {
-            self.0.insert("displayId".into(), Value::String(display));
-        }
+    }
+
+    pub(super) fn set_display(&mut self, display: Option<String>) {
+        self.0.insert("displayId".into(), json!(display));
     }
 
     pub(super) fn edit(&mut self, name: &str, address: &str, host_changed: bool) {
@@ -220,7 +221,10 @@ impl Repository {
         cancelled: &AtomicBool,
         change: impl FnOnce(&mut Vec<Profile>) -> Result<T, E>,
     ) -> Result<T, E> {
-        let parent = self.0.parent().ok_or_else(|| "无法找到设备列表创建目录。".to_owned())?;
+        let parent = self
+            .0
+            .parent()
+            .ok_or_else(|| "无法找到设备列表创建目录。".to_owned())?;
         fs::create_dir_all(parent).map_err(storage_error)?;
         let _writer = self.lock(cancelled)?;
         let mut profiles = self.load()?;
@@ -363,7 +367,7 @@ mod tests {
                 assert_eq!(settings.frames_per_second, 120);
                 assert!(settings.extras.enable_yuv444);
                 settings.frames_per_second = 90;
-                profiles[0].configure(&settings, None);
+                profiles[0].configure(&settings);
                 Ok(())
             })
             .unwrap();
@@ -386,6 +390,16 @@ mod tests {
         assert_eq!(saved["streamSettings"]["framesPerSecond"], 90);
         assert_eq!(saved["streamSettings"]["enableYuv444"], true);
         assert_eq!(saved["streamSettings"]["extraSetting"], "custom");
+
+        repository
+            .mutate(&AtomicBool::new(false), |profiles| {
+                profiles[0].set_display(None);
+                Ok(())
+            })
+            .unwrap();
+        let reloaded = repository.load().unwrap();
+        assert!(reloaded[0].device().unwrap().display_id.is_none());
+        assert_eq!(reloaded[0].string("inviteLink"), Some("fixture-invite"));
     }
 
     #[test]

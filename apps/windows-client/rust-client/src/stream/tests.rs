@@ -13,6 +13,95 @@ const DISPLAY_ID: &str = "dbff70b4-7c55-4310-b81c-74257b1352c2";
 const RTSP: &str = "rtspenc://advertised.invalid:48010";
 
 #[test]
+fn display_reconfiguration_can_stop_only_a_ready_stream_and_only_once() {
+    let control = ReconfigureControl::default();
+    assert!(!control.request_stop());
+    control.publish_displays(vec![Display {
+        device_id: DISPLAY_ID.into(),
+        name: "测试屏幕".into(),
+    }]);
+    assert!(control.take_displays().is_none());
+    control.set_ready(true);
+    assert!(control.is_ready());
+    assert_eq!(control.take_displays().unwrap()[0].device_id, DISPLAY_ID);
+    assert!(control.take_displays().is_none());
+    assert!(control.request_stop());
+    assert!(control.is_requested());
+    assert!(!control.request_stop());
+    control.set_ready(false);
+    assert!(!control.is_requested());
+    assert!(!control.request_stop());
+    control.set_ready(true);
+    assert!(control.is_ready());
+}
+
+#[test]
+fn reconfiguring_a_retained_display_requires_consent_and_the_same_remote_app() {
+    fn server_info(app: u32) -> String {
+        let state = if app == 0 { "FREE" } else { "BUSY" };
+        format!("<root status_code=\"200\"><uniqueid>{HOST_ID}</uniqueid><PairStatus>1</PairStatus><currentgame>{app}</currentgame><state>SUNSHINE_SERVER_{state}</state></root>")
+    }
+    for (decision, current_after_prompt) in [
+        ("cancel", None),
+        ("approve", Some(8)),
+        ("approve", Some(7)),
+        ("approve", Some(0)),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (host, tls) = crate::native_session::paired_fixture(address, HOST_ID);
+        let server = thread::spawn(move || {
+            let info = |current| {
+                response(&listener, &tls, |method, url, _| {
+                    assert_eq!(method, "GET");
+                    assert!(url.starts_with("/serverinfo?uniqueid="));
+                    (200, server_info(current))
+                })
+            };
+            info(7);
+            if let Some(current) = current_after_prompt {
+                info(current);
+                if current == 7 {
+                    response(&listener, &tls, |method, url, _| {
+                        assert_eq!(method, "GET");
+                        assert!(url.starts_with("/cancel?uniqueid="));
+                        (
+                            200,
+                            "<root status_code=\"200\"><cancel>1</cancel></root>".into(),
+                        )
+                    });
+                    info(0);
+                }
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let prompts = PromptBridge {
+            send: &|question, answer| {
+                assert_eq!(question.kind, "streamReconfigure");
+                answer
+                    .send(Answer {
+                        id: question.id,
+                        decision,
+                        password: None,
+                        sequence: None,
+                        text: None,
+                        applied: false,
+                    })
+                    .unwrap();
+            },
+            sequence: AtomicU64::new(1),
+        };
+        let result = launch::release_retained_app(&host, 7, "Desktop", &prompts, &cancel);
+        match current_after_prompt {
+            None => assert!(result.unwrap_err().contains("已保留原应用")),
+            Some(8) => assert!(result.unwrap_err().contains("远端应用在重新连接前发生变化")),
+            _ => assert_eq!(result, Ok(())),
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn reconnect_requires_the_original_host_id_and_pinned_certificate() {
     let address = "127.0.0.1:47989".parse().unwrap();
     let (original, _) = crate::native_session::paired_fixture(address, HOST_ID);
@@ -38,7 +127,7 @@ fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() 
     let (host, tls) = crate::native_session::paired_fixture(peer, HOST_ID);
     let server = thread::spawn(move || {
         let mut lease = None;
-        for phase in 0..7 {
+        for phase in 0..8 {
             match phase {
                 0 => response(&listener, &tls, |method, url, _| {
                     assert_eq!((method, url), ("GET", "/v1/displays"));
@@ -53,7 +142,7 @@ fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() 
                         }).to_string(),
                     )
                 }),
-                1 => response(&listener, &tls, |method, url, body| {
+                1 | 2 => response(&listener, &tls, |method, url, body| {
                     assert_eq!((method, url), ("POST", "/v1/displays/select"));
                     let body: Value = serde_json::from_slice(body).unwrap();
                     assert_eq!(body["exclusive"], true);
@@ -64,20 +153,29 @@ fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() 
                     assert_eq!(body["accessPermit"], "mock-permit");
                     let id = body["requestId"].as_str().unwrap();
                     assert!(Uuid::parse_str(id).is_ok());
-                    lease = Some(id.to_owned());
-                    (200, json!({"status":"ready"}).to_string())
+                    if phase == 1 {
+                        lease = Some(id.to_owned());
+                        (
+                            409,
+                            json!({"error":"display_recovering", "retrySamePermit":true})
+                                .to_string(),
+                        )
+                    } else {
+                        assert_eq!(Some(id), lease.as_deref());
+                        (200, json!({"status":"ready"}).to_string())
+                    }
                 }),
-                2 => response(&listener, &tls, |method, url, _| {
+                3 => response(&listener, &tls, |method, url, _| {
                     assert_eq!(method, "GET");
                     assert!(url.starts_with("/applist?uniqueid="));
                     (200, "<root status_code=\"200\"><App><ID>7</ID><AppTitle>Desktop</AppTitle></App></root>".into())
                 }),
-                3 => response(&listener, &tls, |method, url, _| {
+                4 => response(&listener, &tls, |method, url, _| {
                     assert_eq!(method, "GET");
                     assert!(url.starts_with("/serverinfo?uniqueid="));
                     (200, format!("<root status_code=\"200\"><uniqueid>{HOST_ID}</uniqueid><PairStatus>1</PairStatus><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state><appversion>7.1.431.-1</appversion><ServerCodecModeSupport>255</ServerCodecModeSupport></root>"))
                 }),
-                4 => response(&listener, &tls, |method, url, _| {
+                5 => response(&listener, &tls, |method, url, _| {
                     assert_eq!(method, "GET");
                     assert!(url.starts_with("/launch?uniqueid="));
                     let args: std::collections::BTreeMap<_, _> = url
@@ -96,14 +194,14 @@ fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() 
                     assert_eq!(args["surroundAudioInfo"], "196610");
                     (200, format!("<root status_code=\"200\"><gamesession>1</gamesession><sessionUrl0>{RTSP}</sessionUrl0></root>"))
                 }),
-                5 => response(&listener, &tls, |method, url, body| {
+                6 => response(&listener, &tls, |method, url, body| {
                     assert_eq!((method, url), ("POST", "/v1/displays/input-status"));
                     let body: Value = serde_json::from_slice(body).unwrap();
                     assert_eq!(body["sessionId"], lease.as_deref().unwrap());
                     assert_eq!(body["action"], "virtualMicrophoneUse");
                     (200, "{\"active\":true}".into())
                 }),
-                6 => response(&listener, &tls, |method, url, body| {
+                7 => response(&listener, &tls, |method, url, body| {
                     assert_eq!((method, url), ("POST", "/v1/displays/lease"));
                     let body: Value = serde_json::from_slice(body).unwrap();
                     assert_eq!(body["requestId"], lease.as_deref().unwrap());
@@ -149,6 +247,7 @@ fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() 
         "Desktop",
         &prompts,
         &cancel,
+        None,
     )
     .unwrap();
     assert_eq!(launched.rtsp_url, RTSP);

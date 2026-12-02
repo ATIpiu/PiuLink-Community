@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc,
+    mpsc, Arc,
 };
 use zeroize::Zeroize;
 
@@ -86,6 +86,8 @@ pub enum Action {
         display: Option<String>,
         settings: StreamSettings,
         privacy: bool,
+        reconfigure_from: Option<crate::stream::RecoveryPeer>,
+        reconfigure: Arc<crate::stream::ReconfigureControl>,
     },
     Wake(String),
     Quit(String),
@@ -102,6 +104,7 @@ pub enum Reply {
     Displays(Vec<Display>),
     StreamClosed,
     StreamInterrupted(crate::stream::RecoveryPeer),
+    StreamReadyToReconfigure(crate::stream::RecoveryPeer),
     Woken,
     ClosedRemoteApp,
     Cancelled,
@@ -208,6 +211,8 @@ impl Backend {
                 display,
                 settings,
                 privacy,
+                reconfigure_from,
+                reconfigure,
             } => {
                 let mut reconnect_to = None;
                 for (attempt, delay) in [None, Some(2), Some(5), Some(10)].into_iter().enumerate() {
@@ -243,7 +248,12 @@ impl Backend {
                             label: None,
                             invite: route.as_ref().map(crate::stream::InviteAccess::from_route),
                             auto_reconnect: true,
-                            reconnect_to: reconnect_to.as_ref(),
+                            reconnect_to: reconnect_to.as_ref().or(reconfigure_from.as_ref()),
+                            reconfigure: Some(reconfigure),
+                            reconfigure_app_id: reconfigure_from
+                                .as_ref()
+                                .filter(|_| delay.is_none())
+                                .and_then(crate::stream::RecoveryPeer::app_id),
                         },
                         cancelled,
                         &prompt,

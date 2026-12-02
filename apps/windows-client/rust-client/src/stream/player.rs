@@ -134,28 +134,33 @@ impl Session {
             .map_err(|_| "无法读取播放器的退出状态。".into())
     }
 
-    pub fn stop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(None)) {
-            return;
-        }
-        unsafe {
-            EnumWindows(Some(close_process_window), self.child.id() as LPARAM);
-        }
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                return;
+    pub fn stop(&mut self) -> Result<(), String> {
+        let mut status = self.poll()?;
+        if status.is_none() {
+            unsafe {
+                EnumWindows(Some(close_process_window), self.child.id() as LPARAM);
             }
-            thread::sleep(Duration::from_millis(50));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while status.is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+                status = self.poll()?;
+            }
+        }
+        if let Some(status) = status {
+            return status
+                .success()
+                .then_some(())
+                .ok_or_else(|| format!("播放器退出异常（{status}）。"));
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        Err("播放器未在时间内正常退出，请手动重连。".into())
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 }
 

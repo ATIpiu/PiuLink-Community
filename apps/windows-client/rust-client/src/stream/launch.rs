@@ -21,9 +21,13 @@ use super::{
 #[path = "../../../../../engines/rust/integration/portable/client_auto_bitrate.rs"]
 mod bitrate_policy;
 
+const APPLICATION_CHANGED: &str = "远端应用在重新连接前发生变化。请从应用列表重新选择。";
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NegotiatedLaunch<'a> {
+    #[serde(skip)]
+    pub(super) app_id: u32,
     pub endpoint: &'a str,
     pub peer_address: String,
     pub rtsp_url: String,
@@ -69,11 +73,18 @@ pub(super) fn negotiate<'a>(
     label: &str,
     bridge: &PromptBridge<'_>,
     cancel: &AtomicBool,
+    expected_app: Option<u32>,
 ) -> Result<NegotiatedLaunch<'a>, String> {
     let host = lease.host;
     let app_id = app_id(host, app, cancel)?;
+    if expected_app.is_some_and(|expected| expected != app_id) {
+        return Err(APPLICATION_CHANGED.into());
+    }
     let mut status = server_info(host, cancel)?;
     if status.current != 0 && status.current != app_id {
+        if expected_app.is_some() {
+            return Err(APPLICATION_CHANGED.into());
+        }
         let answer = bridge.ask("streamReplace", label, "", "", None, None, cancel, None)?;
         if answer.decision != "approve" {
             return Err("已取消启动。远端应用仍保留。".into());
@@ -136,6 +147,7 @@ pub(super) fn negotiate<'a>(
     )
     .ok_or("Host 没有返回有效的 RTSP 会话地址。")?;
     Ok(NegotiatedLaunch {
+        app_id,
         endpoint,
         peer_address: match peer {
             std::net::SocketAddr::V6(addr) if addr.scope_id() != 0 => addr.to_string(),
@@ -165,6 +177,33 @@ pub(super) fn negotiate<'a>(
         display_id: &lease.display_id,
         exclusive_display: lease.exclusive,
     })
+}
+
+pub(super) fn release_retained_app(
+    host: &PairedHost,
+    expected_app: u32,
+    label: &str,
+    bridge: &PromptBridge<'_>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let confirm_app = || -> Result<bool, String> {
+        match server_info(host, cancel)?.current {
+            0 => Ok(false),
+            id if id == expected_app => Ok(true),
+            _ => Err(APPLICATION_CHANGED.into()),
+        }
+    };
+    if !confirm_app()? {
+        return Ok(());
+    }
+    let answer = bridge.ask("streamReconfigure", label, "", "", None, None, cancel, None)?;
+    if answer.decision != "approve" {
+        return Err("已保留原应用。选择之前的屏幕后可以恢复串流。".into());
+    }
+    if confirm_app()? {
+        end_other_app(host, cancel)?;
+    }
+    Ok(())
 }
 
 fn startup_bitrate(settings: &StreamSettings, mode: Mode, peer: IpAddr) -> u32 {

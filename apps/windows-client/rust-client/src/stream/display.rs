@@ -308,6 +308,35 @@ pub(super) struct Lease<'a> {
     armed: bool,
 }
 
+#[derive(Debug)]
+pub(super) enum PrepareError {
+    RetainedApplication,
+    Other(String),
+}
+
+impl PrepareError {
+    pub fn message(self) -> String {
+        match self {
+            Self::RetainedApplication => {
+                "电脑仍保留原应用。可用原屏幕恢复，或先结束应用再更换屏幕。".into()
+            }
+            Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for PrepareError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for PrepareError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
 impl<'a> Lease<'a> {
     pub fn prepare(
         host: &'a PairedHost,
@@ -319,7 +348,7 @@ impl<'a> Lease<'a> {
         privacy: bool,
         permit: Option<&str>,
         cancel: &AtomicBool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PrepareError> {
         let display = inventory.select(selected, mode, privacy)?;
         let gather = !display.is_virtual && settings.extras.gather_windows;
         if gather && !inventory.supports_window_gathering {
@@ -380,18 +409,14 @@ impl<'a> Lease<'a> {
                     "display_recovery_failed" => {
                         return Err("请在 Host 的显示设置中点击“修复桌面布局”，再重新连接。".into())
                     }
-                    "retained_application" => {
-                        return Err(
-                            "电脑仍保留原应用。可用原屏幕恢复，或先结束应用再更换屏幕。".into()
-                        )
-                    }
+                    "retained_application" => return Err(PrepareError::RetainedApplication),
                     "display_mode_unavailable" => {
                         return Err("Host 屏幕不支持当前分辨率、帧率或显示模式。".into())
                     }
                     "" | "stream_active" | "display_recovering" => {}
                     _ => return Err("Host 无法准备屏幕。".into()),
                 }
-                if permit.is_some() {
+                if permit.is_some() && error["retrySamePermit"].as_bool() != Some(true) {
                     return Err("主机正在使用或恢复桌面。请稍后重新连接。".into());
                 }
                 if attempt == 39 {

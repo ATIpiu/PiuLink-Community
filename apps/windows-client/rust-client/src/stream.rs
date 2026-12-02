@@ -10,15 +10,15 @@ mod player;
 mod tests;
 
 use crate::{
-    commands::{Answer, Prompt, Reply, StreamSettings},
+    commands::{Answer, Display, Prompt, Reply, StreamSettings},
     native_session::{stream_advertisement, PairedHost},
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -27,7 +27,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub(crate) use access::remember_paired_host;
-use display::{Inventory, Lease, Mode, COMPANION_PORT};
+use display::{Inventory, Lease, Mode, PrepareError, COMPANION_PORT};
 use pipe::{EnginePipe, ReadStatus};
 pub(crate) use player::edit_key_mappings;
 use player::Player;
@@ -72,17 +72,73 @@ pub(crate) struct StreamRequest<'a> {
     pub invite: Option<InviteAccess<'a>>,
     pub auto_reconnect: bool,
     pub reconnect_to: Option<&'a RecoveryPeer>,
+    pub reconfigure: Option<&'a ReconfigureControl>,
+    pub reconfigure_app_id: Option<u32>,
 }
 
 enum PlaybackEnd {
     Closed,
     Interrupted(RecoveryPeer),
+    Reconfigure(RecoveryPeer),
+}
+
+/// The controller can request a single handoff after the first frame of each attempt.
+#[derive(Default)]
+pub struct ReconfigureControl {
+    state: AtomicU8,
+    displays: Mutex<Option<Vec<Display>>>,
+}
+
+impl ReconfigureControl {
+    const IDLE: u8 = 0;
+    const READY: u8 = 1;
+    const REQUESTED: u8 = 2;
+
+    pub fn is_ready(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::READY
+    }
+
+    pub fn request_stop(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::READY,
+                Self::REQUESTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub fn take_displays(&self) -> Option<Vec<Display>> {
+        if !self.is_ready() {
+            return None;
+        }
+        self.displays.lock().ok()?.take()
+    }
+
+    fn publish_displays(&self, displays: Vec<Display>) {
+        if let Ok(mut slot) = self.displays.lock() {
+            *slot = Some(displays);
+        }
+    }
+
+    fn is_requested(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::REQUESTED
+    }
+
+    fn set_ready(&self, ready: bool) {
+        self.state.store(
+            if ready { Self::READY } else { Self::IDLE },
+            Ordering::Release,
+        );
+    }
 }
 
 #[derive(PartialEq, Eq)]
 pub struct RecoveryPeer {
     host_id: String,
     fingerprint: [u8; 32],
+    app_id: Option<u32>,
 }
 
 impl RecoveryPeer {
@@ -90,7 +146,12 @@ impl RecoveryPeer {
         Self {
             host_id: host.host_id().to_string(),
             fingerprint: host.pinned_host_fingerprint(),
+            app_id: None,
         }
+    }
+
+    pub(crate) fn app_id(&self) -> Option<u32> {
+        self.app_id
     }
 
     fn verify(&self, host: &PairedHost) -> Result<(), String> {
@@ -171,6 +232,7 @@ pub(crate) fn run(
     match result {
         Ok(PlaybackEnd::Closed) => Ok(Reply::StreamClosed),
         Ok(PlaybackEnd::Interrupted(peer)) => Ok(Reply::StreamInterrupted(peer)),
+        Ok(PlaybackEnd::Reconfigure(peer)) => Ok(Reply::StreamReadyToReconfigure(peer)),
         Err(error) if error == CANCELLED => Ok(Reply::Cancelled),
         Err(error) => Err(error),
     }
@@ -226,8 +288,11 @@ fn run_stream(
         .invite
         .and_then(|invite| invite.companion_port)
         .unwrap_or(COMPANION_PORT);
-    let permit = access::authorize(&announcement, port, request.invite, label, prompts, cancel)
-        .inspect_err(|_| log_failure(cancel, "connect.auth"))?;
+    let authorize = || {
+        access::authorize(&announcement, port, request.invite, label, prompts, cancel)
+            .inspect_err(|_| log_failure(cancel, "connect.auth"))
+    };
+    let permit = authorize()?;
     cancelled(cancel)?;
     let host = verified_reconnect
         .map(Ok)
@@ -240,19 +305,46 @@ fn run_stream(
         cancel,
     )
     .inspect_err(|_| log_failure(cancel, "connect.control"))?;
-    let lease = Lease::prepare(
-        &host,
-        port,
-        &inventory,
-        request.display,
-        mode,
-        request.settings,
-        request.privacy,
-        permit.as_deref().map(String::as_str),
-        cancel,
-    )
-    .inspect_err(|_| log_failure(cancel, "connect.control"))?;
+    let prepare = |permit: Option<&str>| {
+        Lease::prepare(
+            &host,
+            port,
+            &inventory,
+            request.display,
+            mode,
+            request.settings,
+            request.privacy,
+            permit,
+            cancel,
+        )
+    };
+    let prepared = match (
+        prepare(permit.as_deref().map(String::as_str)),
+        request.reconfigure_app_id,
+    ) {
+        (Err(PrepareError::RetainedApplication), Some(expected_app)) => {
+            launch::release_retained_app(&host, expected_app, label, prompts, cancel)?;
+            let renewed = authorize()?;
+            prepare(renewed.as_deref().map(String::as_str))
+        }
+        (result, _) => result,
+    };
     drop(permit);
+    let lease = prepared
+        .map_err(PrepareError::message)
+        .inspect_err(|_| log_failure(cancel, "connect.control"))?;
+    if let Some(control) = request.reconfigure {
+        control.publish_displays(
+            inventory
+                .displays
+                .iter()
+                .map(|display| Display {
+                    device_id: display.device_id.clone(),
+                    name: display.name.clone(),
+                })
+                .collect(),
+        );
+    }
     let outcome = playback(
         &player,
         &lease,
@@ -265,10 +357,12 @@ fn run_stream(
         prompts,
         cancel,
         request.auto_reconnect,
+        request.reconfigure,
+        request.reconfigure_app_id,
     );
     let released = lease.finish();
     match (outcome, released) {
-        (Ok(PlaybackEnd::Closed), Err(_)) => {
+        (Ok(PlaybackEnd::Closed | PlaybackEnd::Reconfigure(_)), Err(_)) => {
             log_failure(cancel, "connect.control");
             Err("串流已结束，未能确认主机恢复了显示器设置。".into())
         }
@@ -289,11 +383,23 @@ fn playback(
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
     auto_reconnect: bool,
+    reconfigure: Option<&ReconfigureControl>,
+    expected_app: Option<u32>,
 ) -> Result<PlaybackEnd, String> {
     let pipe = EnginePipe::new()?;
-    let parameters =
-        launch::negotiate(lease, endpoint, app, settings, mode, label, prompts, cancel)
-            .inspect_err(|_| log_failure(cancel, "connect.rtsp"))?;
+    let parameters = launch::negotiate(
+        lease,
+        endpoint,
+        app,
+        settings,
+        mode,
+        label,
+        prompts,
+        cancel,
+        expected_app,
+    )
+    .inspect_err(|_| log_failure(cancel, "connect.rtsp"))?;
+    let app_id = parameters.app_id;
     cancelled(cancel)?;
     let mut session = player.launch(&parameters, &pipe, live, auto_reconnect)?;
     drop(parameters);
@@ -301,6 +407,9 @@ fn playback(
         .startup(&pipe, cancel)
         .inspect_err(|_| log_failure(cancel, "connect.frame"))?;
     crate::settings::record_event("app.event");
+    if let Some(control) = reconfigure {
+        control.set_ready(true);
+    }
 
     let stopped = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -311,7 +420,7 @@ fn playback(
         let control_thread = scope.spawn(move || control(pipe, lease, live, settings, stop));
         let result = loop {
             if cancel.load(Ordering::Acquire) {
-                session.stop();
+                let _ = session.stop();
                 break Err(CANCELLED.into());
             }
             match session.poll() {
@@ -325,10 +434,22 @@ fn playback(
                     log_failure(cancel, "connect.ended");
                     break Err(format!("播放器异常退出（{exit}）。"));
                 }
-                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Ok(None) => {
+                    if reconfigure.is_some_and(ReconfigureControl::is_requested) {
+                        break session.stop().map(|()| {
+                            let mut peer = RecoveryPeer::from_host(lease.host);
+                            peer.app_id = Some(app_id);
+                            PlaybackEnd::Reconfigure(peer)
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
                 Err(error) => break Err(error),
             }
         };
+        if let Some(control) = reconfigure {
+            control.set_ready(false);
+        }
         stopped.store(true, Ordering::Release);
         let _ = control_thread.join();
         if let Some(clipboard_thread) = clipboard_thread {

@@ -220,7 +220,8 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
                     .iter_mut()
                     .find(|profile| profile.id() == Some(id))
                     .ok_or(repository::MISSING)?;
-                profile.configure(&settings, display);
+                profile.configure(&settings);
+                profile.set_display(display);
                 profile.device().map(Reply::Configured)
             })
         }

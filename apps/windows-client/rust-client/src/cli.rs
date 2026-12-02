@@ -407,6 +407,8 @@ fn play(
             invite: route.as_ref().map(stream::InviteAccess::from_route),
             auto_reconnect: false,
             reconnect_to: None,
+            reconfigure: None,
+            reconfigure_app_id: None,
         },
         cancel,
         |prompt, sender| terminal_answer(prompt, sender, &one_time_requested),

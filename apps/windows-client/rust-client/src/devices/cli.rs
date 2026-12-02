@@ -123,7 +123,10 @@ pub(crate) fn configure(
             .find(|profile| profile.id() == Some(id))
             .ok_or_else(missing)?;
         let (settings, display) = options(&profile.device()?).map_err(Error::Usage)?;
-        profile.configure(&settings, display);
+        profile.configure(&settings);
+        if let Some(display) = display {
+            profile.set_display(Some(display));
+        }
         Ok(profile.device()?)
     })
 }
