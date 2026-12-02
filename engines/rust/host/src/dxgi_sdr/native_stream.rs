@@ -421,9 +421,13 @@ pub fn stream(args: &[String]) -> Result<()> {
     );
     let timer = super::windows_timer::Timer::open().context("creating native encode deadline timer")?;
     let mut due = Instant::now();
+    // Back-to-back IDRs can exhaust the encoder's low-latency bitrate budget.
+    // Keep recovery pending until any IDR is emitted, allowing about 80 ms between IDRs.
+    let minimum_idr_gap =
+        (80 * u64::from(settings.numerator)).div_ceil(1000 * u64::from(settings.denominator));
+    let mut pending_idr = false;
     loop {
         crate::capture_topology::ensure_current(&output.factory)?;
-        let mut idr = frame == 1;
         let mut recovered = false;
         loop {
             let cmd = match commands.try_recv() {
@@ -438,14 +442,14 @@ pub fn stream(args: &[String]) -> Result<()> {
                     capture.source.set_cursor_visible(visible);
                 }
             } else if cmd == "idr" {
-                idr = true;
+                pending_idr = true;
             } else if let Some(range) = cmd.strip_prefix("invalidate ") {
                 let parsed = range
                     .split_once(' ')
                     .and_then(|(f, l)| Some((f.parse().ok()?, l.parse().ok()?)));
                 apply_invalidation_result(
                     parsed.and_then(|(f, l)| encoder.invalidate(f, l)),
-                    &mut idr,
+                    &mut pending_idr,
                     &mut recovered,
                 );
             } else if matches!(cmd.as_str(), "adaptive 0" | "adaptive 1") {
@@ -472,7 +476,11 @@ pub fn stream(args: &[String]) -> Result<()> {
             }
         }
         let pts = epoch.elapsed().as_micros();
+        let idr = frame == 1 || (pending_idr && encoder.can_force_idr(frame, minimum_idr_gap));
         let (data, key, qp) = encoder.encode(frame, idr)?;
+        if key {
+            pending_idr = false;
+        }
         if let Some(target) = encoder.observe(data.len(), qp, key) {
             eprintln!("PLAUTORATE {target}");
         }

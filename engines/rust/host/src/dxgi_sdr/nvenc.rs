@@ -426,6 +426,10 @@ impl Encoder {
         self.config.rcParams.averageBitRate / 1000
     }
 
+    pub fn can_force_idr(&self, frame: u64, minimum_gap: u64) -> bool {
+        self.last_key == 0 || frame.saturating_sub(self.last_key) >= minimum_gap
+    }
+
     pub fn supports_invalidation(&self) -> bool {
         self.reference_buffer > 1
     }
