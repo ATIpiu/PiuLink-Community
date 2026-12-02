@@ -49,6 +49,11 @@ impl Identity {
         self.key.cert[0].as_ref()
     }
 
+    pub fn pinned_host_fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.pin.as_ref()).into()
+    }
+
     pub fn client_config(&self) -> Arc<ClientConfig> {
         let verifier = Arc::new(self.verifier());
         let resolver = Arc::new(SingleCertAndKey::from(self.key.clone()));

@@ -132,6 +132,10 @@ impl PairedHost {
         &self.status.id
     }
 
+    pub(crate) fn pinned_host_fingerprint(&self) -> [u8; 32] {
+        self.identity.pinned_host_fingerprint()
+    }
+
     pub(crate) fn peer_addr(&self) -> SocketAddr {
         self.peer
     }
@@ -301,11 +305,8 @@ pub(crate) fn paired_fixture(
 
 pub(crate) fn apps(address: &str, cancel: &AtomicBool) -> Result<Vec<String>, String> {
     let host = PairedHost::discover_cancellable(address, Some(cancel))?;
-    let response = host.game_request_cancellable(
-        "applist",
-        Instant::now() + HTTP_TIMEOUT,
-        Some(cancel),
-    )?;
+    let response =
+        host.game_request_cancellable("applist", Instant::now() + HTTP_TIMEOUT, Some(cancel))?;
     require_success(&response)?;
     let xml = parse_xml(&response.body)?;
     let root = success_root(&xml)?;

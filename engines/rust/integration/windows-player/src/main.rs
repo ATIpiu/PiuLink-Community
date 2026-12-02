@@ -43,7 +43,11 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("PiuLink player: {error}");
-            std::process::ExitCode::FAILURE
+            if window::retryable(error.kind()) {
+                std::process::ExitCode::from(10)
+            } else {
+                std::process::ExitCode::FAILURE
+            }
         }
     }
 }

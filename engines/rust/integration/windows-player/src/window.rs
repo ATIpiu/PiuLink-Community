@@ -51,6 +51,7 @@ const NEW_FRAME: u32 = WM_APP + 1;
 const SESSION_ENDED: u32 = WM_APP + 2;
 const STARTUP_PHASE: u32 = WM_APP + 3;
 const SPINNER: usize = 1;
+const FINISH_FOR_RECONNECT: usize = 2;
 const MOUSE_LEAVE: u32 = 0x02a3;
 const MAX_CONFIG: u64 = 16 * 1024;
 
@@ -243,6 +244,7 @@ struct State {
     failure: Cell<Option<&'static str>>,
     tick: Cell<u8>,
     playing: Cell<bool>,
+    auto_reconnect: bool,
     presented: Cell<u64>,
     user_closed: Cell<bool>,
     fullscreen_on_ready: Cell<bool>,
@@ -561,6 +563,8 @@ pub fn run() -> io::Result<()> {
         failure: Cell::new(None),
         tick: Cell::new(0),
         playing: Cell::new(false),
+        auto_reconnect: std::env::var_os("PIULINK_SESSION_RECONNECT")
+            .is_some_and(|value| value == "1"),
         presented: Cell::new(0),
         user_closed: Cell::new(false),
         virtual_pad: RefCell::new(None),
@@ -708,7 +712,7 @@ pub fn run() -> io::Result<()> {
                 .and_then(|request| play(&request, &stop, &mut hooks));
             let detail = match result.as_ref().map_err(io::Error::kind) {
                 Ok(()) => 0,
-                Err(io::ErrorKind::TimedOut) => 1,
+                Err(kind) if retryable(kind) => 1,
                 Err(io::ErrorKind::Unsupported) => 2,
                 Err(_) => 3,
             };
@@ -831,6 +835,30 @@ unsafe extern "system" fn wndproc(
         WM_TIMER if wparam == SPINNER => {
             state.tick.set(state.tick.get().wrapping_add(1));
             InvalidateRect(window, null(), 0);
+        }
+        WM_TIMER if wparam == FINISH_FOR_RECONNECT => {
+            KillTimer(window, FINISH_FOR_RECONNECT);
+            state.stop.store(true, Ordering::Release);
+            DestroyWindow(window);
+        }
+        SESSION_ENDED if wparam == 1 && state.auto_reconnect && state.playing.get() => {
+            state.playing.set(false);
+            state.update_system_keys(window);
+            state.release();
+            state.surface.borrow_mut().take();
+            if let Ok(mut picture) = state.picture.lock() {
+                *picture = None;
+            }
+            if let Some(pad) = state.virtual_pad.borrow().as_ref() {
+                pad.set_enabled(false);
+            }
+            state.phase.set("远端画面中断，正在准备重连…");
+            SetTimer(window, SPINNER, 140, None);
+            if SetTimer(window, FINISH_FOR_RECONNECT, 650, None) == 0 {
+                DestroyWindow(window);
+            } else {
+                InvalidateRect(window, null(), 0);
+            }
         }
         SESSION_ENDED if !state.playing.get() || wparam != 0 => {
             KillTimer(window, SPINNER);
@@ -1052,6 +1080,20 @@ unsafe extern "system" fn wndproc(
         _ => return DefWindowProcW(window, message, wparam, lparam),
     }
     0
+}
+
+pub fn retryable(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        kind,
+        TimedOut
+            | BrokenPipe
+            | ConnectionReset
+            | ConnectionAborted
+            | NotConnected
+            | NetworkUnreachable
+            | HostUnreachable
+    )
 }
 
 impl State {

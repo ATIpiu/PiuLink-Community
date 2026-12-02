@@ -374,6 +374,7 @@ struct Window {
 enum WorkerMessage {
     Completed(Result<Reply, String>),
     NeedsInput(Prompt, mpsc::Sender<Answer>),
+    Status(String),
     FileStatus(String),
     FileFinished(Result<FileOutcome, String>),
 }
@@ -404,7 +405,9 @@ unsafe fn complete_worker(hwnd: HWND, state: &RefCell<Window>) {
                 view.complete(result);
                 return;
             }
-            Ok(WorkerMessage::FileStatus(message)) => view.status(&message),
+            Ok(WorkerMessage::Status(message) | WorkerMessage::FileStatus(message)) => {
+                view.status(&message)
+            }
             Ok(WorkerMessage::FileFinished(result)) => {
                 view.finish_files(result);
                 return;
@@ -587,14 +590,23 @@ impl Window {
         let window = self.root as usize;
         thread::spawn(move || {
             let input_sender = sender.clone();
-            let result = Backend::call(action, &cancel, move |prompt, answer| {
-                if input_sender
-                    .send(WorkerMessage::NeedsInput(prompt, answer))
-                    .is_ok()
-                {
-                    PostMessageW(window as HWND, COMPLETE, 0, 0);
-                }
-            });
+            let result = Backend::call_with_status(
+                action,
+                &cancel,
+                move |prompt, answer| {
+                    if input_sender
+                        .send(WorkerMessage::NeedsInput(prompt, answer))
+                        .is_ok()
+                    {
+                        PostMessageW(window as HWND, COMPLETE, 0, 0);
+                    }
+                },
+                |status| {
+                    if sender.send(WorkerMessage::Status(status)).is_ok() {
+                        PostMessageW(window as HWND, COMPLETE, 0, 0);
+                    }
+                },
+            );
             settings::record_event(if result.is_err() {
                 "app.error"
             } else {
@@ -1091,6 +1103,7 @@ impl Window {
                 format!("主机报告 {} 块显示器。", self.displays.len())
             }
             Ok(Reply::StreamClosed) => "已断开串流。".into(),
+            Ok(Reply::StreamInterrupted(_)) => "远端串流已中断。".into(),
             Ok(Reply::Woken) => "已发送唤醒请求。".into(),
             Ok(Reply::ClosedRemoteApp) => "远端应用已结束。".into(),
             Ok(Reply::Cancelled) => "已取消。".into(),

@@ -69,8 +69,29 @@ pub(crate) struct StreamRequest<'a> {
     pub privacy: bool,
     pub label: Option<&'a str>,
     pub invite: Option<InviteAccess<'a>>,
+    pub auto_reconnect: bool,
+    pub reconnect_to: Option<&'a RecoveryPeer>,
 }
 
+enum PlaybackEnd {
+    Closed,
+    Interrupted(RecoveryPeer),
+}
+
+#[derive(PartialEq, Eq)]
+pub struct RecoveryPeer {
+    host_id: String,
+    fingerprint: [u8; 32],
+}
+
+impl RecoveryPeer {
+    fn from_host(host: &PairedHost) -> Self {
+        Self {
+            host_id: host.host_id().to_string(),
+            fingerprint: host.pinned_host_fingerprint(),
+        }
+    }
+}
 type PromptSender<'a> = dyn Fn(Prompt, mpsc::Sender<Answer>) + Send + Sync + 'a;
 
 struct PromptBridge<'a> {
@@ -136,14 +157,19 @@ pub(crate) fn run(
     if cancel.load(Ordering::Acquire) {
         return Ok(Reply::Cancelled);
     }
-    result.map(|()| Reply::StreamClosed)
+    match result {
+        Ok(PlaybackEnd::Closed) => Ok(Reply::StreamClosed),
+        Ok(PlaybackEnd::Interrupted(peer)) => Ok(Reply::StreamInterrupted(peer)),
+        Err(error) if error == CANCELLED => Ok(Reply::Cancelled),
+        Err(error) => Err(error),
+    }
 }
 
 fn run_stream(
     request: StreamRequest<'_>,
     cancel: &AtomicBool,
     prompts: &PromptBridge<'_>,
-) -> Result<(), String> {
+) -> Result<PlaybackEnd, String> {
     cancelled(cancel)?;
     let app = request.app.trim();
     if app.is_empty()
@@ -175,6 +201,18 @@ fn run_stream(
     let label = request.label.unwrap_or(&address);
     let announcement =
         stream_advertisement(&address).inspect_err(|_| log_failure(cancel, "connect.host"))?;
+    let verified_reconnect = if let Some(expected) = request.reconnect_to {
+        if announcement.host_id != expected.host_id {
+            return Err("保存的线路指向其他主机，已停止自动重连。".into());
+        }
+        let host = PairedHost::from_advertisement(&announcement)?;
+        if RecoveryPeer::from_host(&host) != *expected {
+            return Err("主机配对证书已更改，请手动重新连接。".into());
+        }
+        Some(host)
+    } else {
+        None
+    };
     let port = request
         .invite
         .and_then(|invite| invite.companion_port)
@@ -182,7 +220,9 @@ fn run_stream(
     let permit = access::authorize(&announcement, port, request.invite, label, prompts, cancel)
         .inspect_err(|_| log_failure(cancel, "connect.auth"))?;
     cancelled(cancel)?;
-    let host = PairedHost::from_advertisement(&announcement)
+    let host = verified_reconnect
+        .map(Ok)
+        .unwrap_or_else(|| PairedHost::from_advertisement(&announcement))
         .inspect_err(|_| log_failure(cancel, "connect.pair"))?;
     let inventory = Inventory::read(
         &host,
@@ -215,10 +255,11 @@ fn run_stream(
         inventory.live(),
         prompts,
         cancel,
+        request.auto_reconnect,
     );
     let released = lease.finish();
     match (outcome, released) {
-        (Ok(()), Err(_)) => {
+        (Ok(PlaybackEnd::Closed), Err(_)) => {
             log_failure(cancel, "connect.control");
             Err("串流已结束，未能确认主机恢复了显示器设置。".into())
         }
@@ -238,13 +279,14 @@ fn playback(
     live: bool,
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+    auto_reconnect: bool,
+) -> Result<PlaybackEnd, String> {
     let pipe = EnginePipe::new()?;
     let parameters =
         launch::negotiate(lease, endpoint, app, settings, mode, label, prompts, cancel)
             .inspect_err(|_| log_failure(cancel, "connect.rtsp"))?;
     cancelled(cancel)?;
-    let mut session = player.launch(&parameters, &pipe, live)?;
+    let mut session = player.launch(&parameters, &pipe, live, auto_reconnect)?;
     drop(parameters);
     session
         .startup(&pipe, cancel)
@@ -264,7 +306,12 @@ fn playback(
                 break Err(CANCELLED.into());
             }
             match session.poll() {
-                Ok(Some(exit)) if exit.success() => break Ok(()),
+                Ok(Some(exit)) if exit.success() => break Ok(PlaybackEnd::Closed),
+                Ok(Some(exit)) if auto_reconnect && exit.code() == Some(10) => {
+                    break Ok(PlaybackEnd::Interrupted(RecoveryPeer::from_host(
+                        lease.host,
+                    )));
+                }
                 Ok(Some(exit)) => {
                     log_failure(cancel, "connect.ended");
                     break Err(format!("播放器异常退出（{exit}）。"));
@@ -418,7 +465,7 @@ fn log_failure(cancel: &AtomicBool, code: &str) {
     }
 }
 
-fn wait(cancel: &AtomicBool, duration: Duration) -> Result<(), String> {
+pub(crate) fn wait(cancel: &AtomicBool, duration: Duration) -> Result<(), String> {
     let end = Instant::now() + duration;
     loop {
         cancelled(cancel)?;

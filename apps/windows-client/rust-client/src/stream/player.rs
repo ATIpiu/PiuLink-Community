@@ -36,6 +36,7 @@ impl Player {
         parameters: &NegotiatedLaunch<'_>,
         pipe: &EnginePipe,
         live: bool,
+        auto_reconnect: bool,
     ) -> Result<Session, String> {
         let payload = Zeroizing::new(
             serde_json::to_vec(parameters).map_err(|_| "无法编码串流会话画面参数。")?,
@@ -49,6 +50,10 @@ impl Player {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .env("PIULINK_ENGINE_PIPE", &pipe.name)
+            .env(
+                "PIULINK_SESSION_RECONNECT",
+                if auto_reconnect { "1" } else { "0" },
+            )
             .env(
                 "PIULINK_SESSION_MICROPHONE",
                 if parameters.lease_id.is_empty() {

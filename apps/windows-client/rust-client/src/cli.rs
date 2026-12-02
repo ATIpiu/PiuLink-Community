@@ -405,6 +405,8 @@ fn play(
             privacy,
             label: label.as_deref(),
             invite: route.as_ref().map(stream::InviteAccess::from_route),
+            auto_reconnect: false,
+            reconnect_to: None,
         },
         cancel,
         |prompt, sender| terminal_answer(prompt, sender, &one_time_requested),

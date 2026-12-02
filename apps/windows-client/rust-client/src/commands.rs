@@ -101,6 +101,7 @@ pub enum Reply {
     Apps(Vec<String>),
     Displays(Vec<Display>),
     StreamClosed,
+    StreamInterrupted(crate::stream::RecoveryPeer),
     Woken,
     ClosedRemoteApp,
     Cancelled,
@@ -144,6 +145,15 @@ impl Backend {
         action: Action,
         cancelled: &AtomicBool,
         prompt: impl Fn(Prompt, mpsc::Sender<Answer>) + Send + Sync,
+    ) -> Result<Reply, String> {
+        Self::call_with_status(action, cancelled, prompt, |_| {})
+    }
+
+    pub fn call_with_status(
+        action: Action,
+        cancelled: &AtomicBool,
+        prompt: impl Fn(Prompt, mpsc::Sender<Answer>) + Send + Sync,
+        status: impl Fn(String),
     ) -> Result<Reply, String> {
         use crate::{devices, invite, native_session};
         match &action {
@@ -199,21 +209,55 @@ impl Backend {
                 settings,
                 privacy,
             } => {
-                let (address, route) = Self::resolve(target, cancelled)?;
-                let invite = route.as_ref().map(crate::stream::InviteAccess::from_route);
-                return crate::stream::run(
-                    crate::stream::StreamRequest {
-                        address: &address,
-                        app,
-                        display: display.as_deref(),
-                        settings,
-                        privacy: *privacy,
-                        label: None,
-                        invite,
-                    },
-                    cancelled,
-                    prompt,
-                );
+                let mut reconnect_to = None;
+                for (attempt, delay) in [None, Some(2), Some(5), Some(10)].into_iter().enumerate() {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Ok(Reply::Cancelled);
+                    }
+                    if let Some(delay) = delay {
+                        status(format!("连接中断，{delay} 秒后重新连接（{attempt}/3）…"));
+                        if crate::stream::wait(cancelled, std::time::Duration::from_secs(delay))
+                            .is_err()
+                        {
+                            return Ok(Reply::Cancelled);
+                        }
+                    }
+                    let (address, route) = match Self::resolve(target, cancelled) {
+                        Ok(endpoint) => endpoint,
+                        Err(_) if delay.is_some() => continue,
+                        Err(error) => return Err(error),
+                    };
+                    if delay.is_some() {
+                        if native_session::stream_advertisement(&address).is_err() {
+                            continue;
+                        }
+                        status(format!("正在重新连接远端桌面（{attempt}/3）…"));
+                    }
+                    let result = crate::stream::run(
+                        crate::stream::StreamRequest {
+                            address: &address,
+                            app,
+                            display: display.as_deref(),
+                            settings,
+                            privacy: *privacy,
+                            label: None,
+                            invite: route.as_ref().map(crate::stream::InviteAccess::from_route),
+                            auto_reconnect: true,
+                            reconnect_to: reconnect_to.as_ref(),
+                        },
+                        cancelled,
+                        &prompt,
+                    );
+                    match result {
+                        Ok(Reply::StreamInterrupted(peer)) => reconnect_to = Some(peer),
+                        result => return result,
+                    }
+                }
+                return if cancelled.load(Ordering::Relaxed) {
+                    Ok(Reply::Cancelled)
+                } else {
+                    Err("自动重连已结束，请检查远端电脑和网络后重试。".into())
+                };
             }
         }
     }
