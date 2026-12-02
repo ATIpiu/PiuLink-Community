@@ -4,6 +4,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -125,7 +126,47 @@ static BOOL host_pipe_open(void) {
     return poll(&pipe, 1, 0) >= 0 && (pipe.revents & (POLLHUP | POLLERR | POLLNVAL)) == 0;
 }
 
-static id<PreviewDisplay> create_display(PreviewClasses classes, unsigned width, unsigned height, unsigned fps) {
+typedef struct {
+    unsigned width;
+    unsigned height;
+} Geometry;
+
+enum { kModeCapacity = 8 };
+
+static BOOL parse_geometry(const char *width, const char *height, const char *fps,
+                           Geometry *geometry, unsigned *refresh) {
+    return parse_decimal(width, 3840, &geometry->width) && geometry->width >= 320 && geometry->width % 2 == 0
+        && parse_decimal(height, 2160, &geometry->height) && geometry->height >= 240 && geometry->height % 2 == 0
+        && parse_decimal(fps, 120, refresh) && *refresh >= 24;
+}
+
+static BOOL same_geometry(Geometry first, Geometry second) {
+    return first.width == second.width && first.height == second.height;
+}
+
+static BOOL same_aspect_ratio(Geometry first, Geometry second) {
+    return (uint64_t)first.width * second.height == (uint64_t)second.width * first.height;
+}
+
+static size_t display_modes(Geometry initial, BOOL multi, Geometry modes[kModeCapacity]) {
+    modes[0] = initial;
+    if (!multi) return 1;
+    static const Geometry choices[] = {
+        {640, 360}, {960, 540}, {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160},
+        {640, 400}, {1280, 800}, {1440, 900}, {1920, 1200}, {2560, 1600},
+        {640, 480}, {800, 600}, {1024, 768}, {1440, 1080}, {1920, 1440},
+    };
+    size_t count = 1;
+    for (size_t i = 0; i < sizeof(choices) / sizeof(*choices) && count < kModeCapacity; ++i) {
+        if (!same_geometry(initial, choices[i]) && same_aspect_ratio(initial, choices[i])) {
+            modes[count++] = choices[i];
+        }
+    }
+    return count;
+}
+
+static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry *geometries,
+                                        size_t count, unsigned fps) {
     id<PreviewDescriptor> descriptor = [[classes.descriptor alloc] init];
     if (descriptor == nil) return nil;
     [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0)];
@@ -138,19 +179,31 @@ static id<PreviewDisplay> create_display(PreviewClasses classes, unsigned width,
     if (class_getInstanceMethod(classes.descriptor, @selector(setSerialNumber:)) != NULL) {
         [descriptor setSerialNumber:serial];
     }
-    [descriptor setMaxPixelsWide:width];
-    [descriptor setMaxPixelsHigh:height];
-    [descriptor setSizeInMillimeters:CGSizeMake(width * 25.4 / 110.0, height * 25.4 / 110.0)];
+    Geometry maximum = geometries[0];
+    for (size_t i = 1; i < count; ++i) {
+        if (geometries[i].width > maximum.width) maximum.width = geometries[i].width;
+        if (geometries[i].height > maximum.height) maximum.height = geometries[i].height;
+    }
+    [descriptor setMaxPixelsWide:maximum.width];
+    [descriptor setMaxPixelsHigh:maximum.height];
+    [descriptor setSizeInMillimeters:CGSizeMake(geometries[0].width * 25.4 / 110.0,
+                                                 geometries[0].height * 25.4 / 110.0)];
     [descriptor setWhitePoint:CGPointMake(0.3127, 0.3290)];
     [descriptor setRedPrimary:CGPointMake(0.6400, 0.3300)];
     [descriptor setGreenPrimary:CGPointMake(0.3000, 0.6000)];
     [descriptor setBluePrimary:CGPointMake(0.1500, 0.0600)];
 
     id<PreviewSettings> settings = [[classes.settings alloc] init];
-    id<PreviewMode> mode = [(id<PreviewMode>)[classes.mode alloc] initWithWidth:width height:height refreshRate:fps];
-    if (settings == nil || mode == nil) return nil;
+    if (settings == nil) return nil;
+    NSMutableArray *modes = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i = 0; i < count; ++i) {
+        id<PreviewMode> mode = [(id<PreviewMode>)[classes.mode alloc] initWithWidth:geometries[i].width
+                                                                         height:geometries[i].height refreshRate:fps];
+        if (mode == nil) return nil;
+        [modes addObject:mode];
+    }
     [settings setHiDPI:0];
-    [settings setModes:@[mode]];
+    [settings setModes:modes];
     if (!desktop_available() || !host_pipe_open()) return nil;
     id<PreviewDisplay> display = [(id<PreviewDisplay>)[classes.display alloc] initWithDescriptor:descriptor];
     if (display == nil || ![display applySettings:settings]) return nil;
@@ -162,7 +215,82 @@ static int fail(const char *message) {
     return 1;
 }
 
-static int hold_display(CGDirectDisplayID display) {
+static BOOL matches_mode(CGDisplayModeRef mode, Geometry geometry, unsigned fps) {
+    return mode != NULL && CGDisplayModeIsUsableForDesktopGUI(mode)
+        && CGDisplayModeGetWidth(mode) == geometry.width && CGDisplayModeGetHeight(mode) == geometry.height
+        && CGDisplayModeGetPixelWidth(mode) == geometry.width && CGDisplayModeGetPixelHeight(mode) == geometry.height
+        && fabs(CGDisplayModeGetRefreshRate(mode) - fps) <= 0.01;
+}
+
+static BOOL mode_id_matches(CFArrayRef modes, int32_t id, Geometry geometry, unsigned fps) {
+    BOOL found = NO;
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+        CGDisplayModeRef entry = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (CGDisplayModeGetIODisplayModeID(entry) != id) continue;
+        if (!matches_mode(entry, geometry, fps)) return NO;
+        found = YES;
+    }
+    return found;
+}
+
+static BOOL verified_catalog(CGDirectDisplayID display, Geometry initial, unsigned fps) {
+    if (!desktop_available() || !CGDisplayIsActive(display) || CGDisplayIsInMirrorSet(display)) return NO;
+    CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+    if (current == NULL) return NO;
+    BOOL matches = matches_mode(current, initial, fps);
+    int32_t current_id = CGDisplayModeGetIODisplayModeID(current);
+    CGDisplayModeRelease(current);
+    if (!matches) return NO;
+
+    CFArrayRef observed = CGDisplayCopyAllDisplayModes(display, NULL);
+    if (observed == NULL) return NO;
+    if (CFArrayGetCount(observed) > 128 || !mode_id_matches(observed, current_id, initial, fps)) {
+        CFRelease(observed);
+        return NO;
+    }
+    Geometry choices[kModeCapacity];
+    size_t count = display_modes(initial, YES, choices);
+    BOOL alternate = NO;
+    for (CFIndex i = 0; i < CFArrayGetCount(observed) && !alternate; ++i) {
+        CGDisplayModeRef candidate = (CGDisplayModeRef)CFArrayGetValueAtIndex(observed, i);
+        int32_t candidate_id = CGDisplayModeGetIODisplayModeID(candidate);
+        if (candidate_id == current_id) continue;
+        for (size_t j = 1; j < count; ++j) {
+            if (matches_mode(candidate, choices[j], fps) && mode_id_matches(observed, candidate_id, choices[j], fps)) {
+                alternate = YES;
+                break;
+            }
+        }
+    }
+    CFRelease(observed);
+    return alternate;
+}
+
+static BOOL check_from_observer(CGDirectDisplayID display, Geometry initial, unsigned fps) {
+    // The creating process can have a stale Quartz mode cache for its new
+    // display. An independent process verifies the actual WindowServer modes.
+    NSURL *executable = NSBundle.mainBundle.executableURL;
+    if (executable == nil) return NO;
+    NSTask *observer = [[NSTask alloc] init];
+    observer.executableURL = executable;
+    observer.arguments = @[@"--verify-multi", @(display).stringValue, @(initial.width).stringValue,
+                           @(initial.height).stringValue, @(fps).stringValue];
+    observer.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    observer.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    observer.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![observer launchAndReturnError:NULL]) return NO;
+    for (unsigned attempt = 0; attempt < 30; ++attempt) {
+        if (!host_pipe_open() || !desktop_available()) break;
+        if (!observer.running) return observer.terminationStatus == 0;
+        const struct timespec delay = {.tv_sec = 0, .tv_nsec = 25000000};
+        nanosleep(&delay, NULL);
+    }
+    if (observer.running) kill(observer.processIdentifier, SIGKILL);
+    return NO;
+}
+
+static int hold_display(CGDirectDisplayID display, BOOL multi) {
+    uint64_t inactive_since = 0;
     for (;;) {
         @autoreleasepool {
             struct pollfd pipe = {.fd = STDIN_FILENO, .events = POLLIN};
@@ -175,8 +303,17 @@ static int hold_display(CGDirectDisplayID display) {
                 if (count == 0) return 0;
                 if (count < 0 && errno != EINTR) return fail("Host pipe failed.");
             }
-            if (!desktop_available() || !CGDisplayIsActive(display)) {
+            if (!desktop_available() || (multi && CGDisplayIsInMirrorSet(display))) {
                 return fail("The interactive desktop is no longer available.");
+            }
+            if (CGDisplayIsActive(display)) {
+                inactive_since = 0;
+            } else {
+                uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+                if (inactive_since == 0) inactive_since = now;
+                if (!multi || now - inactive_since >= 500000000) {
+                    return fail("The virtual display is no longer active.");
+                }
             }
         }
     }
@@ -190,13 +327,27 @@ static int run(int argc, const char **argv) {
         printf("{\"available\":%s}\n", available ? "true" : "false");
         return 0;
     }
-    unsigned width, height, fps;
-    if (argc != 5 || strcmp(argv[1], "--create") != 0 ||
-        !parse_decimal(argv[2], 3840, &width) || width < 320 || width % 2 != 0 ||
-        !parse_decimal(argv[3], 2160, &height) || height < 240 || height % 2 != 0 ||
-        !parse_decimal(argv[4], 120, &fps) || fps < 24) {
-        return fail("Usage: PiuLinkVirtualDisplay --check | --create WIDTH HEIGHT FPS");
+    Geometry initial;
+    unsigned fps;
+    if (argc == 6 && strcmp(argv[1], "--verify-multi") == 0) {
+        unsigned display;
+        if (!parse_decimal(argv[2], UINT32_MAX, &display) || display == 0 ||
+            !parse_geometry(argv[3], argv[4], argv[5], &initial, &fps)) return 1;
+        for (unsigned attempt = 0; attempt < 20 && desktop_available(); ++attempt) {
+            if (verified_catalog(display, initial, fps)) return 0;
+            const struct timespec delay = {.tv_sec = 0, .tv_nsec = 25000000};
+            nanosleep(&delay, NULL);
+        }
+        return 1;
     }
+    BOOL multi = argc == 5 && strcmp(argv[1], "--create-multi") == 0;
+    if (argc != 5 || (!multi && strcmp(argv[1], "--create") != 0) ||
+        !parse_geometry(argv[2], argv[3], argv[4], &initial, &fps)) {
+        return fail("Usage: PiuLinkVirtualDisplay --check | --create WIDTH HEIGHT FPS | --create-multi WIDTH HEIGHT FPS");
+    }
+    Geometry geometries[kModeCapacity];
+    size_t mode_count = display_modes(initial, multi, geometries);
+    if (multi && mode_count < 2) return fail("No compatible alternate display mode.");
     if (!host_pipe_open()) return fail("A live Host stdin pipe is required.");
     if (!desktop_available() || !load_classes(&classes)) return fail("Virtual display preview is unavailable.");
 
@@ -206,7 +357,7 @@ static int run(int argc, const char **argv) {
         return fail("The existing display topology could not be read.");
     }
     __attribute__((objc_precise_lifetime))
-    id<PreviewDisplay> display = create_display(classes, width, height, fps);
+    id<PreviewDisplay> display = create_display(classes, geometries, mode_count, fps);
     if (display == nil) return fail("The system rejected the virtual display.");
     CGDirectDisplayID id = [display displayID];
     if (id == 0) return fail("The system did not assign a display ID.");
@@ -217,11 +368,21 @@ static int run(int argc, const char **argv) {
         @autoreleasepool {
             if (!host_pipe_open()) return 0;
             if (!desktop_available()) return fail("The interactive desktop is no longer available.");
-            if (CGDisplayIsActive(id) && CGDisplayPixelsWide(id) == width && CGDisplayPixelsHigh(id) == height) {
+            if (CGDisplayIsActive(id) && CGDisplayPixelsWide(id) == initial.width &&
+                CGDisplayPixelsHigh(id) == initial.height) {
+                if (multi && !check_from_observer(id, initial, fps)) {
+                    return fail("The system could not verify the current and alternate virtual display modes.");
+                }
+                if (!host_pipe_open()) return 0;
+                if (multi && (!desktop_available() || !CGDisplayIsActive(id) ||
+                              CGDisplayIsInMirrorSet(id) || CGDisplayPixelsWide(id) != initial.width ||
+                              CGDisplayPixelsHigh(id) != initial.height)) {
+                    return fail("The verified virtual display changed before it was ready.");
+                }
                 if (printf("READY %u\n", id) < 0 || fflush(stdout) != 0) {
                     return fail("The Host closed its status pipe.");
                 }
-                return hold_display(id);
+                return hold_display(id, multi);
             }
             struct timespec delay = {.tv_sec = 0, .tv_nsec = 25000000};
             nanosleep(&delay, NULL);
