@@ -366,6 +366,12 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Android 后台保活与界面更新",
+    tag: "android-0.3.357",
+    date: "2026-12-02",
+    changes: ["切换应用期间定期确认原 P2P 隧道仍可用，返回时更新在线状态。新增小米系统省电设置提示。", "改进手动添加电脑、系统分享、日志界面和入门指南，公告随应用语言显示。"],
+  },
+  {
     title: "Android 后台直连和串流诊断更新",
     tag: "android-0.3.353",
     date: "2026-12-02",
