@@ -4087,7 +4087,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         int ack = session.getHostCursorMode();
         if (ack == (enabled ? 1 : 2)) {
             cursorVisible = enabled;
-            LimeLog.info("PiuLink local cursor " + (enabled ? "enabled" : "disabled"));
+            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
+                    "PiuLink local cursor " + (enabled ? "enabled" : "disabled"), ack);
             if (enabled) {
                 touchCursorAck = prefConfig.touchscreenTrackpad;
                 touchCursorActive = touchCursorAck;
@@ -4098,6 +4099,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return;
         }
         if (ack == 0 || poll >= 24) {
+            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
+                    "PiuLink local cursor did not receive confirmation", 0);
             // An unacknowledged hide may have taken effect. Restore the remote cursor explicitly.
             if (enabled) session.setHostCursorHidden(false);
             return;
@@ -4109,7 +4112,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (generation != cursorUpdateGeneration || !connected || session != conn) return;
         if (session.getHostCursorMode() != 1) {
             // The Host restores its captured cursor if another streaming client joins.
-            LimeLog.info("PiuLink local cursor released by Host");
+            DiagnosticReport.playbackEvent("stream.android.cursor_mode",
+                    "PiuLink local cursor released by Host", 2);
             touchCursorAck = false;
             hideTouchPointer();
             updatePointerTracking();
@@ -5507,7 +5511,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void setHdrMode(boolean enabled, byte[] hdrMetadata) {
-        LimeLog.info("Display HDR mode: " + (enabled ? "enabled" : "disabled"));
+        DiagnosticReport.playbackEvent("stream.android.hdr_mode",
+                "Display HDR mode: " + (enabled ? "enabled" : "disabled"), enabled ? 1 : 0);
         decoderRenderer.setHdrMode(enabled, hdrMetadata);
     }
 
@@ -5545,6 +5550,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         float desiredFrameRate;
 
         surfaceCreated = true;
+        DiagnosticReport.playbackEvent("stream.android.surface_state", "Video surface created", 1);
 
         // Android will pick the lowest matching refresh rate for a given frame rate value, so we want
         // to report the true FPS value if refresh rate reduction is enabled. We also report the true
@@ -5581,6 +5587,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (!surfaceCreated) {
             throw new IllegalStateException("Surface destroyed before creation!");
         }
+        DiagnosticReport.playbackEvent("stream.android.surface_state", "Video surface destroyed", 0);
 
         if (attemptedConnection) {
             // Let the decoder know immediately that the surface is gone

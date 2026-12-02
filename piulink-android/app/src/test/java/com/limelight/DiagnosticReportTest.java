@@ -56,6 +56,27 @@ public class DiagnosticReportTest {
                 new com.limelight.nvstream.http.HostHttpResponseException(403, null)));
     }
 
+    @Test public void playbackReportKeepsOnlyBoundedStateValues() throws Exception {
+        File file = logs.newFile("piulink-android-20261126-00.jsonl");
+        String[] events = {"video_format", "video_transfer", "decoder_recovery",
+                "cursor_mode", "hdr_mode", "surface_state", "decoder_recovery", "cursor_mode"};
+        Object[] values = {0x100, -1, 2, 0, 1, 0, 12, "1"};
+        List<String> lines = new ArrayList<>();
+        for (int i = 0; i < events.length; i++) {
+            lines.add(new JSONObject(line("stream.android." + events[i], i))
+                    .put("fields", new JSONObject().put("state", values[i])
+                            .put("private_field", "private data")).toString());
+        }
+        Files.write(file.toPath(), lines, StandardCharsets.UTF_8);
+        JSONArray rows = new JSONArray();
+        DiagnosticReport.recentEvents(new File[]{file}, rows);
+        assertEquals(events.length, rows.length());
+        for (int i = 0; i < 6; i++) assertEquals(values[i], rows.getJSONObject(i).get("value"));
+        assertFalse(rows.getJSONObject(6).has("value"));
+        assertFalse(rows.getJSONObject(7).has("value"));
+        assertFalse(rows.toString().contains("private"));
+    }
+
     @Test public void pollingBurstAfterRestartPreservesLastStallAndStart() throws Exception {
         File previous = logs.newFile("piulink-android-20261126-00.jsonl");
         Files.write(previous.toPath(), java.util.Arrays.asList(line("stream.android.video_stalled", 0),

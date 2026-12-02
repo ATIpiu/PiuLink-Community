@@ -52,6 +52,24 @@ public final class DiagnosticReport {
         return new JSONObject().put("time", time).put("code", code);
     }
 
+    public static void playbackEvent(String code, String message, int value) {
+        LimeLog.infoEvent(code, "stream", message, null, LimeLog.fields("state", value));
+    }
+
+    private static Integer playbackState(String code, JSONObject fields) {
+        if (fields == null || !(fields.opt("state") instanceof Integer)) return null;
+        int value = fields.optInt("state");
+        boolean valid = switch (code) {
+            case "stream.android.video_format" -> value > 0 && value <= 0xffff;
+            case "stream.android.video_transfer" -> value >= -1 && value <= 7;
+            case "stream.android.decoder_recovery" -> value >= 1 && value <= 4;
+            case "stream.android.cursor_mode" -> value >= 0 && value <= 2;
+            case "stream.android.hdr_mode", "stream.android.surface_state" -> value == 0 || value == 1;
+            default -> false;
+        };
+        return valid ? value : null;
+    }
+
     private static synchronized void saveCrash(Context ctx, Throwable error) throws Exception {
         long time = System.currentTimeMillis() / 1000;
         JSONArray rows = new JSONArray();
@@ -112,6 +130,9 @@ public final class DiagnosticReport {
                                         (fields.optBoolean("render_stalled") ? 2 : 0);
                                 if (stall != 0) event.put("value", stall);
                             }
+                        } else {
+                            Integer state = playbackState(code, local.optJSONObject("fields"));
+                            if (state != null) event.put("value", state);
                         }
                         recent.add(event);
                     } catch (Exception ignored) { /* A partial line may be visible during rotation. */ }

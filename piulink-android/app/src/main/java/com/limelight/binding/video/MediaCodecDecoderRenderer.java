@@ -14,6 +14,7 @@ import org.jcodec.codecs.h264.io.model.SeqParameterSet;
 import org.jcodec.codecs.h264.io.model.VUIParameters;
 
 import com.limelight.BuildConfig;
+import com.limelight.DiagnosticReport;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
@@ -100,8 +101,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             int standard = outputFormatInteger(MediaFormat.KEY_COLOR_STANDARD);
             int range = outputFormatInteger(MediaFormat.KEY_COLOR_RANGE);
             outputTransfer = outputFormatInteger(MediaFormat.KEY_COLOR_TRANSFER);
-            LimeLog.info("PiuLink decoder output " + nextOutputSize + ", color-standard=" + standard +
-                    ", color-range=" + range + ", color-transfer=" + outputTransfer);
+            DiagnosticReport.playbackEvent("stream.android.video_transfer",
+                    "PiuLink decoder output " + nextOutputSize + ", color-standard=" + standard +
+                            ", color-range=" + range + ", color-transfer=" + outputTransfer, outputTransfer);
         } else {
             LimeLog.info("PiuLink decoder output " + nextOutputSize);
         }
@@ -796,8 +798,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.refreshRate = redrawRate;
         this.outputTransfer = -1;
 
-        LimeLog.info("PiuLink negotiated video format=0x" + Integer.toHexString(format) +
-                ", requested decode size=" + width + "x" + height + "@" + redrawRate);
+        DiagnosticReport.playbackEvent("stream.android.video_format",
+                "PiuLink negotiated video format=0x" + Integer.toHexString(format) +
+                        ", requested decode size=" + width + "x" + height + "@" + redrawRate, format);
 
         return initializeDecoder(false);
     }
@@ -836,6 +839,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                             return 0;
                         }
                         try {
+                            DiagnosticReport.playbackEvent("stream.android.decoder_recovery",
+                                    "Decoder recovery step " + stage, stage);
                             switch (stage) {
                                 case 1: videoDecoder.flush(); break;
                                 case 2: videoDecoder.stop(); configureAndStartDecoder(configuredFormat); break;

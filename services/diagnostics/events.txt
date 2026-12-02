@@ -32,8 +32,14 @@ legacy.error
 legacy.message
 legacy.severe
 legacy.warning
+stream.android.cursor_mode
+stream.android.decoder_recovery
+stream.android.hdr_mode
+stream.android.surface_state
+stream.android.video_format
 stream.android.video_resumed
 stream.android.video_stalled
+stream.android.video_transfer
 transfer.android.authorized
 transfer.android.batch_completed
 transfer.android.batch_failed
