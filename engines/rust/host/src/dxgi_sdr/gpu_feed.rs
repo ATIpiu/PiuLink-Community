@@ -1,6 +1,7 @@
 //! Same-adapter desktop snapshots shared by independent D3D11 devices.
 
 use anyhow::{bail, ensure, Context, Result};
+use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::{
@@ -260,6 +261,7 @@ impl Published {
 pub(crate) struct Reader {
     publisher: OwnedHandle,
     latest: Latest,
+    last_read: Cell<u64>,
     textures: Vec<ID3D11Texture2D>,
     mutexes: Vec<IDXGIKeyedMutex>,
 }
@@ -316,7 +318,13 @@ impl Reader {
             mutexes.push(texture.cast()?);
             textures.push(texture);
         }
-        let reader = Self { publisher, latest, textures, mutexes };
+        let reader = Self {
+            publisher,
+            latest,
+            last_read: Cell::new(0),
+            textures,
+            mutexes,
+        };
         reader.ensure_publisher()?;
         Ok(reader)
     }
@@ -340,9 +348,18 @@ impl Reader {
     ) -> Result<Option<T>> {
         self.ensure_publisher()?;
         let token = self.latest.token().load(Ordering::Acquire);
-        if token == 0 {
+        if token <= self.last_read.get() {
             return Ok(None);
         }
+        self.read_candidate(token, wait_ms, read)
+    }
+
+    fn read_candidate<T>(
+        &self,
+        token: u64,
+        wait_ms: u32,
+        read: impl FnOnce(usize) -> Result<T>,
+    ) -> Result<Option<T>> {
         let slot = (token & 3) as usize;
         let mutex = self.mutexes.get(slot).context("invalid latest capture slot")?;
         let result = access(mutex, wait_ms, || {
@@ -352,7 +369,12 @@ impl Reader {
             }
             read(slot).map(Some)
         })?;
-        Ok(result.flatten())
+        let result = result.flatten();
+        // A busy or superseded slot can be retried without consuming its token.
+        if result.is_some() {
+            self.last_read.set(token);
+        }
+        Ok(result)
     }
 }
 
@@ -451,6 +473,9 @@ mod tests {
                     })?,
                     Some(red)
                 );
+                assert!(fast
+                    .read::<()>(0, |_| panic!("already read this generation"))?
+                    .is_none());
             }
             assert_eq!(sample(&slow.textures()[locked])?, 1);
             Ok(locked)
@@ -472,7 +497,25 @@ mod tests {
         assert_eq!(held, Some(()));
         paint(35);
         assert!(publisher.publish(&source, 0)?);
+        let latest_slot = (fast.latest.token().load(Ordering::Acquire) & 3) as usize;
+        access(&slow.mutexes[latest_slot], 100, || {
+            assert!(fast
+                .read::<()>(0, |_| panic!("busy slot was read"))?
+                .is_none());
+            Ok(())
+        })?
+        .context("latest slot not locked")?;
         assert_eq!(fast.read(100, |slot| sample(&fast.textures()[slot]))?, Some(35));
+
+        paint(36);
+        assert!(publisher.publish(&source, 0)?);
+        let superseded = fast.latest.token().load(Ordering::Acquire);
+        paint(37);
+        assert!(publisher.publish(&source, 0)?);
+        assert!(fast
+            .read_candidate::<()>(superseded, 100, |_| panic!("superseded slot was read"))?
+            .is_none());
+        assert_eq!(fast.read(100, |slot| sample(&fast.textures()[slot]))?, Some(37));
         Ok(())
     }
 }

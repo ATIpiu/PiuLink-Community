@@ -89,12 +89,14 @@ fn run() -> Result<()> {
     let args = &args[..args.len() - usize::from(chroma444)];
     let main10 = args.last().is_some_and(|arg| arg == "--main10");
     let args = &args[..args.len() - usize::from(main10)];
-    let (values, wgc, scrgb, pq) = match args.last().map(String::as_str) {
-        Some("--wgc-pq") => (&args[..args.len() - 1], true, false, true),
-        Some("--wgc") => (&args[..args.len() - 1], true, false, false),
-        Some("--scrgb-pq") => (&args[..args.len() - 1], false, true, true),
-        Some("--bgra") => (&args[..args.len() - 1], false, false, false),
-        _ => (args, false, true, false),
+    use colorspace::WgcMode;
+    let option = args.last().and_then(|arg| arg.strip_prefix("--"));
+    let wgc_mode = option.and_then(WgcMode::from_method);
+    let (values, scrgb, pq) = match (option, wgc_mode) {
+        (_, Some(mode)) => (&args[..args.len() - 1], mode.captures_linear(), mode == WgcMode::Pq),
+        (Some("scrgb-pq"), None) => (&args[..args.len() - 1], true, true),
+        (Some("bgra"), None) => (&args[..args.len() - 1], false, false),
+        _ => (args, true, false),
     };
     let [index, width, height, rate, csc, monitor] = values else {
         anyhow::bail!("expected output, width, height, refresh fraction, CSC mode and monitor")
@@ -115,7 +117,7 @@ fn run() -> Result<()> {
             && (0..=if main10 { 5 } else { 3 }).contains(&csc),
         "unsupported capture parameters"
     );
-    let _apartment = wgc.then(wgc::Apartment::initialize).transpose()?;
+    let _apartment = wgc_mode.is_some().then(wgc::Apartment::initialize).transpose()?;
     let capture_topology::CaptureOutput { factory, adapter, output, desc, .. } =
         capture_topology::open_checked(index, monitor.parse()?)?;
     let _display_awake = display_power::DisplayAwake::acquire();
@@ -124,7 +126,7 @@ fn run() -> Result<()> {
     } else {
         1.0
     };
-    let rotation = if wgc {
+    let rotation = if wgc_mode.is_some() {
         0
     } else {
         (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32
@@ -134,8 +136,10 @@ fn run() -> Result<()> {
     let (mut desktop, first_frame) = capture::open_with_first(
         || {
             capture_topology::ensure_current(&factory)?;
-            if wgc {
-                Ok(capture::Source::Graphics(wgc::Capture::open(&adapter, desc.Monitor, pq, current_cursor)?))
+            if let Some(mode) = wgc_mode {
+                Ok(capture::Source::Graphics(wgc::Capture::open(
+                    &adapter, desc.Monitor, mode.captures_linear(), current_cursor,
+                )?))
             } else {
                 let mut source = capture::Source::Duplication(capture::Desktop::open(&adapter, &output, scrgb, pq)?);
                 source.set_cursor_visible(current_cursor);

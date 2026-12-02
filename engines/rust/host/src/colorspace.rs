@@ -1,5 +1,40 @@
 //! Color negotiation and RGB-to-YUV coefficients from Sunshine's video_colorspace.cpp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WgcMode {
+    Sdr,
+    ScRgbToSdr,
+    Pq,
+}
+
+impl WgcMode {
+    pub fn for_output(hdr_display: bool, main10: bool) -> Self {
+        match (hdr_display, main10) {
+            (false, _) => Self::Sdr,
+            (true, false) => Self::ScRgbToSdr,
+            (true, true) => Self::Pq,
+        }
+    }
+
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Sdr => "wgc",
+            Self::ScRgbToSdr => "wgc-scrgb",
+            Self::Pq => "wgc-pq",
+        }
+    }
+
+    pub fn from_method(method: &str) -> Option<Self> {
+        [Self::Sdr, Self::ScRgbToSdr, Self::Pq]
+            .into_iter()
+            .find(|mode| mode.method() == method)
+    }
+
+    pub fn captures_linear(self) -> bool {
+        self != Self::Sdr
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standard {
     Rec601,
     Rec709,
@@ -127,4 +162,27 @@ pub struct CodecColor {
     pub matrix: u8,
     pub range: u8,
     pub swscale: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgc_capture_precision_is_independent_of_sdr_stream_depth() {
+        for (hdr_display, main10, method, linear, pq) in [
+            (false, false, "wgc", false, false),
+            (false, true, "wgc", false, false),
+            (true, false, "wgc-scrgb", true, false),
+            (true, true, "wgc-pq", true, true),
+        ] {
+            let mode = WgcMode::for_output(hdr_display, main10);
+            assert_eq!(mode.method(), method);
+            assert_eq!(WgcMode::from_method(method), Some(mode));
+            assert_eq!(mode.captures_linear(), linear);
+            let encoded = Colorspace::from_client(2, i32::from(main10), mode == WgcMode::Pq);
+            assert_eq!(encoded.is_hdr(), pq);
+            assert_eq!(encoded.bit_depth, if main10 { 10 } else { 8 });
+        }
+    }
 }

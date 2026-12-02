@@ -1,6 +1,6 @@
 use super::{
     capture::{Desktop, Source},
-    colorspace::Colorspace,
+    colorspace::{Colorspace, WgcMode},
     gpu::{surface_format, Converter},
     gpu_feed::{Published, Reader},
     nvenc::{Encoder, Settings},
@@ -144,18 +144,23 @@ impl LocalCapture {
         output: &crate::capture_topology::CaptureOutput,
         cursor_visible: bool,
     ) -> Result<Self> {
-        let apartment = matches!(method, "wgc" | "wgc-pq")
+        let wgc_mode = WgcMode::from_method(method);
+        let apartment = wgc_mode.is_some()
             .then(wgc::Apartment::initialize)
             .transpose()?;
         let display = crate::display_power::DisplayAwake::acquire();
-        let mut source = match method {
-            "wgc" | "wgc-pq" => Source::Graphics(wgc::Capture::open(
-                &output.adapter, output.desc.Monitor, method == "wgc-pq", cursor_visible,
-            )?),
-            "scrgb-pq" | "scrgb" | "ddx" => Source::Duplication(Desktop::open(
+        let mut source = if let Some(mode) = wgc_mode {
+            Source::Graphics(wgc::Capture::open(
+                &output.adapter,
+                output.desc.Monitor,
+                mode.captures_linear(),
+                cursor_visible,
+            )?)
+        } else {
+            ensure!(matches!(method, "scrgb-pq" | "scrgb" | "ddx"), "unsupported native capture method");
+            Source::Duplication(Desktop::open(
                 &output.adapter, &output.output, method != "ddx", method == "scrgb-pq",
-            )?),
-            _ => anyhow::bail!("unsupported native capture method"),
+            )?)
         };
         if matches!(source, Source::Duplication(_)) {
             source.set_cursor_visible(cursor_visible);
@@ -165,12 +170,13 @@ impl LocalCapture {
 }
 
 fn conversion_input(method: &str, desc: &DXGI_OUTPUT_DESC) -> Result<(f32, u32)> {
-    let rotation = if matches!(method, "wgc" | "wgc-pq") {
+    let wgc_mode = WgcMode::from_method(method);
+    let rotation = if wgc_mode.is_some() {
         0
     } else {
         (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32
     };
-    let white = if method == "scrgb" {
+    let white = if method == "scrgb" || wgc_mode == Some(WgcMode::ScRgbToSdr) {
         white::white_scale(&desc.DeviceName).context("SDR white unavailable")?
     } else {
         1.0
@@ -256,6 +262,25 @@ impl Input {
             Self::Shared(_) => Ok(None),
         }
     }
+}
+
+fn sample_shared_frame(
+    due: Instant,
+    mut wait_until: impl FnMut(Instant) -> Result<Instant>,
+    mut read: impl FnMut() -> Result<Option<()>>,
+) -> Result<()> {
+    // Sample at the normal conversion lead time. If the output has not
+    // published a fresh image or a slot was busy, check once more without
+    // blocking on the keyed mutex. Keep time for conversion before encoding.
+    for lead in [2, 1] {
+        if wait_until(due - Duration::from_millis(lead))?
+            >= due - Duration::from_micros(500)
+            || read()?.is_some()
+        {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub fn stream(args: &[String]) -> Result<()> {
@@ -480,8 +505,14 @@ pub fn stream(args: &[String]) -> Result<()> {
                 }
             }
             Input::Shared(reader) => {
-                timer.wait_until(due - Duration::from_millis(2))?;
-                reader.read(1, |slot| converter.render_shared(slot))?;
+                sample_shared_frame(
+                    due,
+                    |sample_at| {
+                        timer.wait_until(sample_at)?;
+                        Ok(Instant::now())
+                    },
+                    || reader.read(0, |slot| converter.render_shared(slot)),
+                )?;
             }
         }
         let now = Instant::now();
@@ -494,7 +525,55 @@ pub fn stream(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_invalidation_result;
+    use super::{apply_invalidation_result, sample_shared_frame};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn shared_sampling_retries_once_for_an_image_published_late() {
+        let due = Instant::now() + Duration::from_millis(4);
+        let mut waits = Vec::new();
+        let mut reads = [None, Some(())].into_iter();
+        sample_shared_frame(
+            due,
+            |at| {
+                waits.push(at);
+                Ok(at)
+            },
+            || Ok(reads.next().expect("unexpected attempt")),
+        )
+        .unwrap();
+        assert_eq!(
+            waits,
+            [due - Duration::from_millis(2), due - Duration::from_millis(1)]
+        );
+        assert_eq!(reads.next(), None);
+    }
+
+    #[test]
+    fn shared_sampling_preserves_encode_time_on_first_success_or_timer_overrun() {
+        let due = Instant::now() + Duration::from_millis(4);
+        let mut attempts = 0;
+        sample_shared_frame(due, Ok, || {
+            attempts += 1;
+            Ok(Some(()))
+        })
+        .unwrap();
+        assert_eq!(attempts, 1);
+
+        sample_shared_frame(due, |_| Ok(due), || panic!("late read")).unwrap();
+    }
+
+    #[test]
+    fn shared_sampling_reuses_the_previous_image_after_two_misses() {
+        let due = Instant::now() + Duration::from_millis(4);
+        let mut attempts = 0;
+        sample_shared_frame(due, Ok, || {
+            attempts += 1;
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     fn declined_or_unavailable_reference_invalidation_forces_idr() {
