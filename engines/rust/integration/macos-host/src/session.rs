@@ -1303,6 +1303,9 @@ impl Drop for CaptureWorker {
 }
 
 #[cfg(test)]
+mod headless_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 

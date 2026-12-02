@@ -69,6 +69,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Verifies HTTP XML status, quit, fast 409 failure, bounded discovery, and identity disposal", CompanionTests.VerifyBugfixContracts),
     ("Direct GameStream cancel keeps the paired HTTPS route and confirms idle", CompanionTests.VerifyGameStreamShutdown),
     ("Direct GameStream app list uses the paired HTTPS route", CompanionTests.VerifyGameStreamAppList),
+    ("Headless GameStream probe reads only the existing paired identity and HTTPS app list", GameStreamHostProbeTests.Run),
     ("Qt child receives the selected codec policy", TestQtCodecEnvironment),
     ("Local protected device signer is used only when the established Qt signer fails", TestProtectedDeviceSigner),
     ("External Qt receives only the lease selected for its exact endpoint", TestExternalDisplayLease),

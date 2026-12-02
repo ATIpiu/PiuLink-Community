@@ -49,6 +49,15 @@ public sealed class GameStreamSessionControl : IDisposable
 
     public async Task<string?> ReadWakeAddressAsync(CancellationToken token)
     {
+        var root = await ReadServerInfoAsync(token).ConfigureAwait(false);
+        if (root.Element("PairStatus")?.Value != "1" ||
+            !string.Equals(root.Element("uniqueid")?.Value, _hostId, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Host 没有确认当前配对身份。");
+        return root.Element("mac")?.Value;
+    }
+
+    internal async Task<XElement> ReadServerInfoAsync(CancellationToken token)
+    {
         int port = _httpsPort ?? (Endpoint.Port == HostEndpoint.DefaultSunshineHttpPort
             ? HostEndpoint.DefaultSunshineHttpPort - 5
             : throw new IOException("Host 未公布有效的 HTTPS 控制端口。"));
@@ -56,11 +65,7 @@ public sealed class GameStreamSessionControl : IDisposable
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         using var response = await SendRequestAsync(port, "serverinfo", deadline.Token).ConfigureAwait(false);
         var xml = await ReadSuccessXmlAsync(response, deadline.Token).ConfigureAwait(false);
-        var root = XDocument.Parse(xml).Root;
-        if (root?.Element("PairStatus")?.Value != "1" ||
-            !string.Equals(root.Element("uniqueid")?.Value, _hostId, StringComparison.OrdinalIgnoreCase))
-            throw new IOException("Host 没有确认当前配对身份。");
-        return root.Element("mac")?.Value;
+        return XDocument.Parse(xml).Root ?? throw new IOException("Host 没有返回有效的串流状态。");
     }
 
     public async Task QuitAsync(CancellationToken token)

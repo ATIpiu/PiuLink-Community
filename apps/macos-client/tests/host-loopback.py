@@ -116,6 +116,17 @@ def main():
     helpers = args.bundle.resolve() / "Contents/Helpers"
     host = helpers / "PiuLinkHost.app/Contents/MacOS"
     client = helpers / "PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
+    try:
+        displays = json.loads(subprocess.check_output(
+            [host / "PiuLinkCapture", "--list-displays"], timeout=8))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        parser.error("Cannot enumerate the bundle's active displays.")
+    if not isinstance(displays, list) or not displays:
+        parser.error("No active desktop display. Unlock the Mac or run the headless Rust tests.")
+    if args.display_id is not None and not any(
+        isinstance(display, dict) and display.get("id") == args.display_id for display in displays
+    ):
+        parser.error("The requested display is not active.")
     endpoint = "127.0.0.1" if args.port == 47989 else f"127.0.0.1:{args.port}"
     processes = []
     with tempfile.TemporaryDirectory(prefix="piulink-loopback-") as temporary:

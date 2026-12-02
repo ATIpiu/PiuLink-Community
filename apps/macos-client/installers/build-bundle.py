@@ -260,6 +260,18 @@ def main():
             run("codesign", "--verify", "--deep", "--strict", bundle)
             temporary_archive = stage / archive.name
             run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", bundle, temporary_archive)
+            # Check the distributable after extraction, including framework
+            # symlinks and nested code signatures retained by the archive.
+            archive_check = stage / "archive-check"
+            run("ditto", "-x", "-k", temporary_archive, archive_check)
+            recovered = archive_check / bundle.name
+            run("codesign", "--verify", "--deep", "--strict", recovered)
+            if platform.machine() == arch:
+                probe = subprocess.run([recovered / "Contents/MacOS/PiuLink.Mac", "--probe-host"],
+                                       capture_output=True, timeout=8)
+                result = json.loads(probe.stdout)
+                if probe.returncode != 2 or not isinstance(result, dict) or result.get("error") != "invalid_arguments":
+                    raise RuntimeError("The extracted frontend did not start in headless probe mode.")
             (output / rid).mkdir(parents=True, exist_ok=True)
             bundle.rename(output / rid / bundle.name)
             temporary_archive.rename(archive)

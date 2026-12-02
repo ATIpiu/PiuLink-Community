@@ -83,7 +83,7 @@ impl Control {
         )
     }
 
-    fn start_with_input<F, I>(
+    pub(crate) fn start_with_input<F, I>(
         local: SocketAddr,
         allowed_remote: IpAddr,
         token: u32,

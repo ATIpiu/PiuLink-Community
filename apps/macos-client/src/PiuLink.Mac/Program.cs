@@ -8,13 +8,19 @@ namespace PiuLink.Mac;
 internal static class Program
 {
     [STAThread]
-    public static void Main(string[] args)
+    public static int Main(string[] args)
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            if (args.FirstOrDefault() == "--probe-host")
+                return MacClientProbe.RunAsync(args, Console.Out).GetAwaiter().GetResult();
+            MacDesktopStartup.WaitForDisplay();
+        }
         var builder = AppBuilder.Configure<App>().UsePlatformDetect().LogToTrace();
         // Xvfb and some remote desktops share a D-Bus session with the physical display.
         // Keep the file chooser in the same display as the sending window.
         if (OperatingSystem.IsLinux()) builder.UseManagedSystemDialogs();
-        builder.StartWithClassicDesktopLifetime(args);
+        return builder.StartWithClassicDesktopLifetime(args);
     }
 }
 

@@ -1,0 +1,368 @@
+use super::*;
+use crate::{
+    control::media_crypto,
+    input::{decode_packet, InputReport},
+};
+use aes_gcm::{
+    aead::{AeadInPlace, KeyInit},
+    Aes128Gcm, Nonce, Tag,
+};
+use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use rusty_enet::{Event, Host, HostSettings, Packet};
+use std::{
+    fmt::Write as _,
+    fs,
+    net::{Shutdown, UdpSocket},
+    os::unix::fs::PermissionsExt,
+};
+
+const KEY: [u8; 16] = [0x35; 16];
+const KEY_ID: u32 = 0xa41c7780;
+const COOKIE: &[u8; 16] = b"MAC_FIXTURE_2026";
+const SESSION_ID: &str = "02345678901234567890123456789012";
+const ACCESS_UNIT: &[u8] = b"\0\0\0\x01\x67\x42\0\0\0\x01\x68\xce\0\0\0\x01\x65BASE";
+const RECOVERY_UNIT: &[u8] = b"\0\0\0\x01\x67\x42\0\0\0\x01\x68\xce\0\0\0\x01\x65NEXT";
+const OPUS_PACKET: [u8; 80] = [0xa5; 80];
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn headless_encrypted_session_streams_media_and_routes_paired_control() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let capture = fixture.path().join("PiuLinkCapture");
+    write_helper(
+        &capture,
+        &format!(
+            "[ \"$*\" = '--display-id 123 --request-access --framed --width 1280 --height 720 --fps 30' ] || exit 1\n\
+             emit_recovery() {{ {} ; }}\ntrap emit_recovery USR1\n{}\nwhile :; do /bin/sleep 0.05; done\n",
+            emit_frame(RECOVERY_UNIT),
+            emit_frame(ACCESS_UNIT)
+        ),
+    )?;
+    write_helper(
+        &capture.with_file_name("PiuLinkAudioCapture"),
+        &format!(
+            "[ \"$*\" = '--packet-ms 5' ] || exit 1\n{}\nexec /bin/sleep 10\n",
+            emit_frame(&OPUS_PACKET)
+        ),
+    )?;
+
+    let bind: SocketAddr = "127.0.0.1:0".parse()?;
+    let remote = bind.ip();
+    let rtsp = listen(bind)?;
+    rtsp.set_nonblocking(true)?;
+    let address = rtsp.local_addr()?;
+    let media = MediaUdp::default();
+    let video = media.subscribe(bind, bind.into(), *COOKIE, true)?;
+    let audio = media.subscribe(bind, bind.into(), *COOKIE, false)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let streaming = Arc::new(Mutex::new(false));
+    let (input, input_events) = mpsc::channel();
+    let (completion, finished) = mpsc::channel();
+    let token = 0x73126184;
+    let display = Arc::new(AtomicU32::new(123));
+    let control = Control::start_with_input(
+        bind,
+        remote,
+        token,
+        KEY,
+        stop.clone(),
+        Arc::new(Mutex::new(Some(123))),
+        || {
+            Ok(move |_, packet: &[u8]| {
+                let Some(event) = decode_packet(packet) else {
+                    return Ok(false);
+                };
+                input.send(event).map_err(io::Error::other)?;
+                Ok(true)
+            })
+        },
+    )?;
+    let (_switches, switch_requests) = mpsc::sync_channel(1);
+    let session = Session {
+        rtsp,
+        audio: Some(audio),
+        video,
+        control,
+        application: None,
+        resumable: Arc::new(AtomicBool::new(true)),
+        mode: Mode::parse("1280x720x30")?,
+        codecs: CodecSupport::AVC_ONLY,
+        display,
+        switch_requests,
+        key: Zeroizing::new(KEY),
+        key_id: KEY_ID,
+        remote,
+        token,
+        ping: std::str::from_utf8(COOKIE)?.into(),
+        id: SESSION_ID.into(),
+        streaming: streaming.clone(),
+        stop: stop.clone(),
+        capture,
+    };
+
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = completion.send(session.run());
+        });
+        // Signal stop before the scope joins when any client assertion fails.
+        struct StopOnExit(Arc<AtomicBool>);
+        impl Drop for StopOnExit {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _cleanup = StopOnExit(stop.clone());
+
+        let mut unauthorized = TcpStream::connect(address)?;
+        unauthorized.set_read_timeout(Some(TIMEOUT))?;
+        unauthorized.write_all(&rtsp_request(&[0x99; 16], 1, "OPTIONS", "/", ""))?;
+        unauthorized.shutdown(Shutdown::Write)?;
+        assert_eq!(
+            unauthorized.read(&mut [0])?,
+            0,
+            "wrong RTSP key was answered"
+        );
+
+        let mut client = RtspClient { address, seq: 0 };
+        client.request("OPTIONS", "/", "", 200)?;
+        client.request("PLAY", "/", "", 455)?;
+        let description = client.request("DESCRIBE", "/", "", 200)?;
+        assert!(description.contains("a=x-ss-general.encryptionRequested:7"));
+        let audio = client.request("SETUP", "streamid=audio/0", "", 200)?;
+        let video = client.request("SETUP", "streamid=video/0", "", 200)?;
+        let control = client.request("SETUP", "streamid=control/13", "", 200)?;
+        let connect_data = field(&control, "X-SS-Connect-Data")?.parse::<u32>()?;
+        assert_eq!(connect_data, token);
+        assert!(!*streaming.lock().unwrap());
+        client.request("ANNOUNCE", "/", OFFER, 200)?;
+        client.request("PLAY", "/", "", 200)?;
+
+        let wrong_cookie = UdpSocket::bind(bind)?;
+        wrong_cookie.connect(media_address(bind, &video)?)?;
+        wrong_cookie.set_read_timeout(Some(Duration::from_millis(75)))?;
+        wrong_cookie.send(&[0; 20])?;
+        let error = wrong_cookie.recv(&mut [0; 2048]).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+
+        let audio_udp = media_receiver(bind, &audio)?;
+        let video_udp = media_receiver(bind, &video)?;
+        let first_video = video_packet(&video_udp, 1, ACCESS_UNIT)?;
+        compare_audio(&audio_udp)?;
+        assert!(
+            *streaming.lock().unwrap(),
+            "the first video packet did not activate the session"
+        );
+
+        let mut enet = Host::new(
+            UdpSocket::bind(bind)?,
+            HostSettings {
+                peer_limit: 1,
+                ..HostSettings::default()
+            },
+        )?;
+        let peer = enet
+            .connect(media_address(bind, &control)?, 1, connect_data)
+            .map_err(|error| anyhow!("control connect: {error}"))?
+            .id();
+        let key_down = [0, 0, 0, 10, 3, 0, 0, 0, 0, b'A', 0x80, 1, 0, 0];
+        let accepted = control_record(&KEY, 0, 0x0206, &key_down);
+        let rejected = control_record(&[0xff; 16], 1, 0x0206, &key_down);
+        let idr = control_record(&KEY, 2, 0x0302, b"");
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            ensure!(Instant::now() < deadline, "ENet handshake timed out");
+            if let Some(Event::Connect { peer, .. }) = enet.service()? {
+                for record in [&rejected, &accepted, &accepted, &idr] {
+                    peer.send(0, &Packet::reliable(record.as_slice()))
+                        .map_err(|error| anyhow!("control send: {error}"))?;
+                }
+                enet.flush();
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let recovery_video = video_packet(&video_udp, 2, RECOVERY_UNIT)?;
+        assert!(
+            recovery_video > first_video,
+            "IDR recovery reused a video nonce"
+        );
+        assert_eq!(
+            input_events.try_iter().collect::<Vec<_>>(),
+            [InputReport::Key {
+                code: 0,
+                modifiers: 1,
+                pressed: true
+            }]
+        );
+
+        enet.peer_mut(peer).disconnect_now(0);
+        finished
+            .recv_timeout(TIMEOUT)
+            .context("authenticated disconnect did not stop the session")??;
+        assert!(stop.load(Ordering::Acquire));
+        assert!(!*streaming.lock().unwrap());
+        Ok(())
+    })
+}
+
+const OFFER: &str = concat!(
+    "a=x-nv-audio.surround.numChannels:2\n",
+    "a=x-nv-audio.surround.channelMask:3\n",
+    "a=x-nv-audio.surround.AudioQuality:0\n",
+    "a=x-nv-general.useReliableUdp:13\n",
+    "a=x-nv-video[0].packetSize:1024\n",
+    "a=x-ss-general.encryptionEnabled:7\n",
+    "a=x-nv-video[0].clientViewportWd:1280\n",
+    "a=x-nv-video[0].clientViewportHt:720\n",
+    "a=x-nv-video[0].maxFPS:30\n",
+    "a=x-nv-vqos[0].bw.maximumBitrateKbps:4500\n",
+    "a=x-nv-video[0].videoEncoderSlicesPerFrame:1\n",
+    "a=x-nv-video[0].maxNumReferenceFrames:1\n",
+);
+
+fn write_helper(path: &Path, script: &str) -> io::Result<()> {
+    fs::write(path, format!("#!/bin/sh\n{script}"))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+fn emit_frame(payload: &[u8]) -> String {
+    let mut command = String::from("printf '");
+    for byte in (payload.len() as u32).to_be_bytes().iter().chain(payload) {
+        write!(command, "\\{byte:03o}").unwrap();
+    }
+    command.push('\'');
+    command
+}
+
+fn field<'a>(response: &'a str, name: &str) -> Result<&'a str> {
+    response
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.trim())
+        .with_context(|| format!("missing {name} in RTSP reply"))
+}
+
+struct RtspClient {
+    address: SocketAddr,
+    seq: u32,
+}
+
+impl RtspClient {
+    fn request(&mut self, method: &str, target: &str, body: &str, expected: u16) -> Result<String> {
+        self.seq += 1;
+        let mut socket = TcpStream::connect(self.address)?;
+        socket.set_read_timeout(Some(TIMEOUT))?;
+        socket.write_all(&rtsp_request(&KEY, self.seq, method, target, body))?;
+        let mut response = Vec::new();
+        socket
+            .read_to_end(&mut response)
+            .with_context(|| format!("RTSP {method}"))?;
+        ensure!(
+            rtsp_record::open(&KEY, true, &mut response),
+            "invalid encrypted RTSP {method} reply"
+        );
+        assert_eq!(&response[4..8], &self.seq.to_be_bytes());
+        let plaintext = String::from_utf8(response.split_off(rtsp_record::HEADER))?;
+        assert!(
+            plaintext.starts_with(&format!("RTSP/1.0 {expected} ")),
+            "{method}: {plaintext}"
+        );
+        assert_eq!(field(&plaintext, "CSeq")?.parse::<u32>()?, self.seq);
+        Ok(plaintext)
+    }
+}
+
+fn rtsp_request(key: &[u8; 16], seq: u32, method: &str, target: &str, body: &str) -> Vec<u8> {
+    let mut record = vec![0; rtsp_record::HEADER];
+    write!(
+        record,
+        "{method} {target} RTSP/1.0\r\nCSeq: {seq}\r\nSession: {SESSION_ID}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len(),
+    )
+    .unwrap();
+    assert!(rtsp_record::seal(key, false, seq, &mut record));
+    record
+}
+
+fn media_address(mut bind: SocketAddr, setup: &str) -> Result<SocketAddr> {
+    let server_port = field(setup, "Transport")?
+        .strip_prefix("server_port=")
+        .context("missing server port")?;
+    bind.set_port(server_port.parse()?);
+    Ok(bind)
+}
+
+fn media_receiver(bind: SocketAddr, setup: &str) -> Result<UdpSocket> {
+    let socket = UdpSocket::bind(bind)?;
+    socket.connect(media_address(bind, setup)?)?;
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    let mut ping = [0; 20];
+    let cookie = field(setup, "X-SS-Ping-Payload")?.as_bytes();
+    assert_eq!(cookie, COOKIE);
+    ping[..16].copy_from_slice(cookie);
+    socket.send(&ping)?;
+    Ok(socket)
+}
+
+fn video_packet(socket: &UdpSocket, frame_id: u32, expected: &[u8]) -> Result<u64> {
+    let cipher = Aes128Gcm::new_from_slice(&KEY).unwrap();
+    let mut buffer = [0; 2048];
+    // A one-packet frame also emits a repair shard. Skip the incumbent repair
+    // while checking the next frame, opening both kinds with AES-GCM.
+    for _ in 0..3 {
+        let length = socket
+            .recv(&mut buffer)
+            .context("encrypted video datagram")?;
+        ensure!(length >= 72, "video datagram too short");
+        let (header, body) = buffer[..length].split_at_mut(32);
+        assert_eq!(header[11], b'V');
+        cipher
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&header[..12]),
+                b"",
+                body,
+                Tag::from_slice(&header[16..]),
+            )
+            .map_err(|_| anyhow!("video packet did not authenticate"))?;
+        if u32::from_le_bytes(header[12..16].try_into()?) == frame_id
+            && body[40..].starts_with(expected)
+        {
+            let nonce = u64::from_le_bytes(header[..8].try_into()?);
+            assert_eq!(u16::from_be_bytes(body[2..4].try_into()?), nonce as u16);
+            return Ok(nonce);
+        }
+    }
+    bail!("video frame {frame_id} did not carry the expected capture payload")
+}
+
+fn compare_audio(socket: &UdpSocket) -> Result<()> {
+    let mut packet = [0; 2048];
+    let length = socket
+        .recv(&mut packet)
+        .context("encrypted audio datagram")?;
+    ensure!(length > 12, "audio datagram too short");
+    assert_eq!(&packet[..8], &[128, 97, 0, 0, 0, 0, 0, 0]);
+    let mut iv = [0; 16];
+    iv[..4].copy_from_slice(&KEY_ID.to_be_bytes());
+    let clear = cbc::Decryptor::<aes_gcm::aes::Aes128>::new(&KEY.into(), &iv.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut packet[12..length])
+        .map_err(|_| anyhow!("audio packet did not decrypt"))?;
+    assert_eq!(clear, OPUS_PACKET);
+    Ok(())
+}
+
+fn control_record(key: &[u8; 16], seq: u32, kind: u16, body: &[u8]) -> Vec<u8> {
+    let mut record = vec![0; 24];
+    record.extend_from_slice(&kind.to_le_bytes());
+    record.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    record.extend_from_slice(body);
+    assert!(media_crypto::control(key, false, true, seq, &mut record));
+    record
+}

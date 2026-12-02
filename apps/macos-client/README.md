@@ -62,6 +62,14 @@ python3 apps/macos-client/installers/build-bundle.py ./artifacts/mac-build --run
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app
 ```
 
+锁屏时，桌面应用会等待可用的显示器再初始化界面。可以先运行 `PiuLink.app/Contents/MacOS/PiuLink.Mac --probe-host <主机地址>`，使用已有配对读取主机应用列表并输出 JSON。
+
+无活动显示器时，可运行 Rust Host 的无界面测试。测试使用临时配置和本机回环。
+
+```sh
+cargo test --locked --manifest-path engines/rust/integration/macos-host/Cargo.toml -- --test-threads=1
+```
+
 原生构建生成预览 ZIP。本机验证可在构建时传入 `--sign-identity <本机签名身份>`，使用 Apple Development 证书签名，再从「应用程序」启动。首次访问局域网时请允许 PiuLink。正式分发需要 Developer ID 签名和公证。Windows 交叉构建命令 `Build-Mac.ps1` 会生成客户端界面包。
 
 要打包 Host 的虚拟手柄支持，传入 Apple 为 `labs.atipiu.piulink.mac.host` 签发且带有 `com.apple.developer.hid.virtual.device` 授权的 `--host-gamepad-profile <配置文件>`，及该配置文件允许的 `--sign-identity`。默认预览包不含这项授权。
