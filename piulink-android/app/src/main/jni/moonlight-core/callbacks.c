@@ -118,6 +118,30 @@ JNIEXPORT jint JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustCodec(
     return pl_codec_run(kind, arg, option, &ctx, codec_step);
 }
 
+typedef struct { int32_t width, height, fps; } PlStreamMode;
+extern int32_t pl_android_stream_mode_choices(int32_t, int32_t, int32_t, bool, PlStreamMode (*)[8]);
+extern int32_t pl_android_stream_bitrate_status(int32_t, int32_t, int64_t);
+
+JNIEXPORT jintArray JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustStreamModeChoices(
+        JNIEnv *env, jclass klass, jint width, jint height, jint fps, jboolean frameRates) {
+    PlStreamMode modes[8];
+    jint values[8 * 3];
+    int count = pl_android_stream_mode_choices(width, height, fps, frameRates, &modes);
+    for (int i = 0; i < count; i++) {
+        values[i * 3] = modes[i].width;
+        values[i * 3 + 1] = modes[i].height;
+        values[i * 3 + 2] = modes[i].fps;
+    }
+    jintArray result = (*env)->NewIntArray(env, count * 3);
+    if (result != NULL && count > 0) (*env)->SetIntArrayRegion(env, result, 0, count * 3, values);
+    return result;
+}
+
+JNIEXPORT jint JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustStreamBitrateStatus(
+        JNIEnv *env, jclass klass, jint target, jint ack, jlong elapsedMs) {
+    return pl_android_stream_bitrate_status(target, ack, elapsedMs);
+}
+
 static void initOutputMethods(JNIEnv *env) {
     initCodecMethod(env);
     jclass codec=(*env)->FindClass(env,"android/media/MediaCodec");

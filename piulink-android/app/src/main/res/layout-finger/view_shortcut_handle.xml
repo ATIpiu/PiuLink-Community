@@ -19,10 +19,4 @@
         android:tooltipText="@string/shortcut_rail_open"
         android:nextFocusLeft="@id/surfaceView"
         android:contentDescription="@string/shortcut_rail_open" />
-    <ImageButton
-        android:id="@+id/quickStreamDisplay"
-        style="@style/LunarDockAction"
-        android:src="@drawable/ic_computer"
-        android:tooltipText="@string/screen_dock_help"
-        android:contentDescription="@string/screen_dock_help" />
 </LinearLayout>

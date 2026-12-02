@@ -9,7 +9,6 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.view.Gravity;
 import android.view.Window;
-import android.view.WindowManager;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -19,6 +18,7 @@ import android.widget.Switch;
 import android.widget.TextView;
 
 import com.limelight.R;
+import com.limelight.nvstream.jni.MoonBridge;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -141,21 +141,9 @@ public final class SessionDisplayControls {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(activity.getColorStateList(R.color.display_action_text));
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setAllCaps(false);
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(activity.getColor(R.color.home_ink));
+            TouchDialog.positionOnStreamLeft(dialog, activity);
             Window window = dialog.getWindow();
-            if (window != null) {
-                window.setBackgroundDrawableResource(R.drawable.bg_display_window);
-                int available = activity.getWindow().getDecorView().getWidth();
-                if (available <= 0) available = activity.getResources().getDisplayMetrics().widthPixels;
-                boolean side = activity.getResources().getConfiguration().orientation ==
-                        android.content.res.Configuration.ORIENTATION_LANDSCAPE && available >= dp(560);
-                WindowManager.LayoutParams bounds = window.getAttributes();
-                bounds.width = side ? Math.min(dp(420), Math.max(dp(300), Math.round(available * 0.38f)))
-                        : Math.min(dp(440), Math.max(1, available - dp(24)));
-                bounds.gravity = side ? Gravity.END | Gravity.CENTER_VERTICAL : Gravity.CENTER;
-                bounds.x = side ? dp(24) : 0;
-                bounds.dimAmount = side ? 0.18f : 0.35f;
-                window.setAttributes(bounds);
-            }
+            if (window != null) window.setBackgroundDrawableResource(R.drawable.bg_display_window);
         });
         dialog.setOnDismissListener(d -> {
             scroll.removeCallbacks(poll);
@@ -476,19 +464,19 @@ public final class SessionDisplayControls {
         if (video == null || video.optInt("fps") <= 0) return;
         int w = video.optInt("width"), h = video.optInt("height"), rate = video.optInt("fps");
         if (w <= 0 || h <= 0 || key.length() != 64) return;
-        java.util.List<DisplayInventoryClient.Mode> sizes = new java.util.ArrayList<>();
-        java.util.SortedSet<Integer> edges = new java.util.TreeSet<>(java.util.Arrays.asList(1280, 1920, 2560, 3840, Math.max(w,h)));
-        for (int edge : edges) {
-            float scale = edge / (float)Math.max(w,h);
-            int width = 2 * Math.round(w * scale / 2), height = 2 * Math.round(h * scale / 2);
-            if (width == w && height == h || streamMode.supports(width, height, rate))
-                sizes.add(new DisplayInventoryClient.Mode(width, height, rate));
+        streamPicker(key, video, supportedStreamModes(w, h, rate, false), false);
+        streamPicker(key, video, supportedStreamModes(w, h, rate, true), true);
+    }
+
+    private java.util.List<DisplayInventoryClient.Mode> supportedStreamModes(int w, int h, int rate, boolean frameRates) {
+        int[] modes = MoonBridge.rustStreamModeChoices(w, h, rate, frameRates);
+        java.util.List<DisplayInventoryClient.Mode> supported = new java.util.ArrayList<>();
+        for (int i = 0; i < modes.length; i += 3) {
+            int width = modes[i], height = modes[i + 1], fps = modes[i + 2];
+            if (width == w && height == h && fps == rate || streamMode.supports(width, height, fps))
+                supported.add(new DisplayInventoryClient.Mode(width, height, fps));
         }
-        streamPicker(key, video, sizes, false);
-        java.util.List<DisplayInventoryClient.Mode> rates = new java.util.ArrayList<>();
-        for (int fps : new java.util.TreeSet<>(java.util.Arrays.asList(24, 30, 45, 60, 90, 120, 144, rate)))
-            if (fps == rate || streamMode.supports(w, h, fps)) rates.add(new DisplayInventoryClient.Mode(w, h, fps));
-        streamPicker(key, video, rates, true);
+        return supported;
     }
 
     private void streamPicker(String key, JSONObject video, java.util.List<DisplayInventoryClient.Mode> modes, boolean fps) {
@@ -572,11 +560,11 @@ public final class SessionDisplayControls {
         final int checked = selected;
         resize.setOnClickListener(v -> {
             if (requesting) return;
-            new TouchDialog(activity).setTitle(R.string.screen_virtual_resolution_title)
+            TouchDialog.positionOnStreamLeft(new TouchDialog(activity).setTitle(R.string.screen_virtual_resolution_title)
                     .setSingleChoiceItems(labels.toArray(new String[0]), checked, (picker, which) -> {
                         picker.dismiss();
                         if (which != checked) request(action, key, -1, activity.getString(R.string.screen_resizing), choices.get(which));
-                    }).setNegativeButton(android.R.string.cancel, null).show();
+                    }).setNegativeButton(android.R.string.cancel, null).show(), activity);
         });
         content.addView(resize);
     }

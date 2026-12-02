@@ -121,7 +121,7 @@
         android:id="@+id/streamMenuPanel"
         android:layout_width="@dimen/stream_menu_fallback_width"
         android:layout_height="match_parent"
-        android:layout_gravity="start|center_vertical"
+        android:layout_gravity="left|center_vertical"
         android:layout_marginTop="12dp"
         android:layout_marginBottom="12dp"
         android:background="@drawable/bg_stream_menu_panel"
@@ -150,15 +150,14 @@
                 android:textSize="22sp"
                 android:textStyle="bold" />
             <Button
-                android:id="@+id/streamSessionActions"
+                android:id="@+id/streamMenuClose"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
                 android:background="@drawable/bg_stream_action"
-                android:contentDescription="@string/session_actions"
-                android:text="⋯"
+                android:contentDescription="@string/screen_close_panel"
+                android:text="×"
                 android:textColor="#FFFFFF"
-                android:textSize="20sp"
-                android:visibility="gone" />
+                android:textSize="20sp" />
         </LinearLayout>
 
         <TextView
@@ -220,7 +219,7 @@
         android:id="@+id/streamMenuHandle"
         android:layout_width="@dimen/stream_edge_handle_width"
         android:layout_height="@dimen/stream_edge_handle_height"
-        android:layout_gravity="start|center_vertical"
+        android:layout_gravity="left|center_vertical"
         android:background="@drawable/stream_menu_handle_touch"
         android:clickable="true"
         android:contentDescription="@string/stream_menu_open"
