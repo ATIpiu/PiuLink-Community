@@ -35,6 +35,19 @@ impl SentPictures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_requests_do_not_consume_the_bitrate_query() {
+        assert_eq!(extension(2, 2), Some(Extension::CurrentBitrate));
+        for operation in [2, 4] {
+            assert_eq!(
+                extension(operation, 0),
+                Some(Extension::CursorHidden(false))
+            );
+            assert_eq!(extension(operation, 1), Some(Extension::CursorHidden(true)));
+        }
+        assert_eq!(extension(4, 2), None);
+    }
     #[test]
     fn lost_ranges_cannot_cross_encoder_generations_or_unsent_pictures() {
         let first = SentPictures::record(None, 101, 4);
@@ -61,6 +74,7 @@ pub enum Extension {
     Reply(u32),
     Capabilities,
     CurrentBitrate,
+    CursorHidden(bool),
     Change(RateRequest),
 }
 
@@ -91,7 +105,10 @@ pub fn extension(operation: u32, value: u32) -> Option<Extension> {
         (1, 500..=150_000) => Some(Extension::Change(RateRequest::Manual(value))),
         (3, 0 | 1) => Some(Extension::Change(RateRequest::Adaptive(value == 1))),
         (2, 2) => Some(Extension::CurrentBitrate),
-        (1, _) | (2, 0 | 1) => Some(Extension::Reply(0)),
+        // Qt uses a separate operation because it queries the bitrate on 2
+        // while its cursor negotiation can be active.
+        (2 | 4, 0 | 1) => Some(Extension::CursorHidden(value == 1)),
+        (1, _) => Some(Extension::Reply(0)),
         _ => None,
     }
 }
