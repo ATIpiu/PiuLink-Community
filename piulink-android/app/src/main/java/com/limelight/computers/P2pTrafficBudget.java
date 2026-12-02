@@ -9,6 +9,7 @@ final class P2pTrafficBudget {
     private final long[] minutes = new long[61];
     private long lastBytes = -1;
     private boolean lastCapped;
+    private boolean exhausted;
 
     P2pTrafficBudget() {
         java.util.Arrays.fill(minutes, -1);
@@ -16,7 +17,7 @@ final class P2pTrafficBudget {
 
     boolean sample(long nowMs, long bytes, boolean capped) {
         long minute = nowMs / MINUTE_MS;
-        if (bytes >= 0 && lastBytes >= 0 && bytes >= lastBytes && (capped || lastCapped)) {
+        if (bytes >= 0 && lastBytes >= 0 && bytes >= lastBytes && lastCapped) {
             int index = (int) (minute % totals.length);
             if (minutes[index] != minute) {
                 minutes[index] = minute;
@@ -27,13 +28,16 @@ final class P2pTrafficBudget {
         boolean trusted = bytes >= 0 && (lastBytes < 0 || bytes >= lastBytes);
         lastBytes = bytes;
         lastCapped = capped;
-        if (!capped) return true;
-        if (!trusted) return false;
         long total = 0;
         for (int index = 0; index < totals.length; index++) {
             long age = minute - minutes[index];
             if (age >= 0 && age <= 60) total += totals[index];
         }
-        return total < PAUSE_AT_BYTES;
+        exhausted = total >= PAUSE_AT_BYTES;
+        return !capped || (trusted && !exhausted);
+    }
+
+    boolean isExhausted() {
+        return exhausted;
     }
 }

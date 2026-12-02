@@ -458,10 +458,14 @@ public final class DirectInviteTunnel {
 
     static boolean hasRetainedPaths() { return !retained.isEmpty(); }
 
-    static void pauseRetainedPaths() {
+    static void pauseRetainedPaths(ConnectivityManager manager, P2pKeepAliveService.Bearer defaultBearer) {
         retained.values().forEach(entry -> {
             Path path = entry.path;
-            stopPath(path.key, path);
+            P2pKeepAliveService.Bearer bearer = path.boundNetwork == null ? defaultBearer
+                    : P2pKeepAliveService.Bearer.classify(manager.getNetworkCapabilities(path.boundNetwork));
+            if (bearer == P2pKeepAliveService.Bearer.NON_WIFI && stopPath(path.key, path)) {
+                LimeLog.info("PiuLink paused a non-Wi-Fi P2P path at its background traffic limit");
+            }
         });
     }
 
@@ -522,7 +526,7 @@ public final class DirectInviteTunnel {
         }
     }
 
-    private static void stopPath(String key, Path path) {
+    private static boolean stopPath(String key, Path path) {
         if (sessions.remove(key, path)) {
             preferredPaths.remove(path.hostId, path);
             try {
@@ -530,7 +534,9 @@ public final class DirectInviteTunnel {
             } finally {
                 sessionSlots.release();
             }
+            return true;
         }
+        return false;
     }
 
     private static void monitor(String id, Path path) {

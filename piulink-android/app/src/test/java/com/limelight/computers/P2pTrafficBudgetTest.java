@@ -7,20 +7,24 @@ public class P2pTrafficBudgetTest {
     @Test public void trafficLimitSurvivesSwitchingNetworksUntilTheRollingWindowExpires() {
         P2pTrafficBudget budget = new P2pTrafficBudget();
         assertTrue(budget.sample(0, 1000, false));
-        assertTrue(budget.sample(2000, 1_001_000, true));
-        assertFalse(budget.sample(4000, 8_001_000, true));
-        assertTrue(budget.sample(6000, 8_001_000, false));
-        assertTrue(budget.sample(8000, 88_001_000, false));
-        assertFalse(budget.sample(10_000, 88_001_000, true));
-        assertFalse(budget.sample(3_600_000, 88_001_000, true));
-        assertTrue(budget.sample(3_660_000, 88_001_000, true));
+        assertTrue(budget.sample(2000, 12_001_000, true));
+        assertFalse(budget.isExhausted());
+        assertFalse(budget.sample(4000, 20_001_000, true));
+        assertTrue(budget.isExhausted());
+        assertTrue(budget.sample(6000, 20_001_000, false));
+        assertTrue(budget.sample(8000, 820_001_000, false));
+        assertFalse(budget.sample(10_000, 820_001_000, true));
+        assertFalse(budget.sample(3_600_000, 820_001_000, true));
+        assertTrue(budget.sample(3_660_000, 820_001_000, true));
     }
 
     @Test public void unavailableOrResetCountersPauseNonWifiMaintenance() {
         P2pTrafficBudget budget = new P2pTrafficBudget();
         assertFalse(budget.sample(0, -1, true));
+        assertFalse(budget.isExhausted());
         assertTrue(budget.sample(2000, 400, true));
         assertFalse(budget.sample(4000, 1, true));
+        assertFalse(budget.isExhausted());
         assertTrue(budget.sample(6000, -1, false));
     }
 

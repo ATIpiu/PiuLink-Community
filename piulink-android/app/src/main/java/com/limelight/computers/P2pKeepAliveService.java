@@ -40,6 +40,17 @@ public final class P2pKeepAliveService extends Service {
     private static volatile P2pKeepAliveService instance;
     private static long nextNonWifiReconnectAt;
 
+    enum Bearer {
+        UNKNOWN, WIFI, NON_WIFI;
+
+        static Bearer classify(NetworkCapabilities capabilities) {
+            if (capabilities == null) return UNKNOWN;
+            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return NON_WIFI;
+            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return WIFI;
+            return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ? UNKNOWN : NON_WIFI;
+        }
+    }
+
     public static void setAppVisible(boolean visible) {
         appVisible = visible;
         P2pKeepAliveService service = instance;
@@ -128,19 +139,21 @@ public final class P2pKeepAliveService extends Service {
         ConnectivityManager manager = getSystemService(ConnectivityManager.class);
         Network active = manager.getActiveNetwork();
         NetworkCapabilities capabilities = active == null ? null : manager.getNetworkCapabilities(active);
-        boolean wifi = capabilities != null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+        Bearer bearer = Bearer.classify(capabilities);
+        boolean uncappedReconnect = bearer == Bearer.WIFI &&
+                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
         long received = TrafficStats.getUidRxBytes(Process.myUid());
         long sent = TrafficStats.getUidTxBytes(Process.myUid());
         long bytes = received < 0 || sent < 0 ? -1 : received + sent;
         long now = SystemClock.elapsedRealtime();
-        limitTraffic = idle && !wifi;
+        limitTraffic = idle && capabilities != null && !uncappedReconnect;
         boolean allowed = budget.sample(now, bytes, limitTraffic);
-        canReconnect = idle && active != null && (wifi || allowed && now >= nextNonWifiReconnectAt);
-        if (idle && !wifi && !allowed) {
-            DirectInviteTunnel.pauseRetainedPaths();
-        } else if (canReconnect && !workerBusy) {
+        canReconnect = idle && capabilities != null &&
+                (uncappedReconnect || allowed && now >= nextNonWifiReconnectAt);
+        if (idle && budget.isExhausted()) {
+            DirectInviteTunnel.pauseRetainedPaths(manager, bearer);
+        }
+        if (canReconnect && !workerBusy) {
             workerBusy = true;
             maintenance.execute(() -> {
                 boolean attempted = false;
@@ -148,7 +161,7 @@ public final class P2pKeepAliveService extends Service {
                     attempted = DirectInviteTunnel.maintainRetainedPaths(this,
                             () -> canReconnect && !appVisible && Game.activeInstance == null);
                 } finally {
-                    boolean chargeAttempt = attempted && (!wifi || limitTraffic);
+                    boolean chargeAttempt = attempted && (!uncappedReconnect || limitTraffic);
                     main.post(() -> {
                         if (chargeAttempt) nextNonWifiReconnectAt =
                                 SystemClock.elapsedRealtime() + NON_WIFI_RETRY_INTERVAL_MS;

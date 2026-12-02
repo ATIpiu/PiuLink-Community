@@ -87,6 +87,11 @@ public final class P2pBackgroundDeviceTest {
             device.waitForIdle(3_000);
             assertFalse(context.getPackageName().equals(device.getCurrentPackageName()));
             assertEquals(null, Game.activeInstance);
+            ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+            DirectInviteTunnel.pauseRetainedPaths(manager, P2pKeepAliveService.Bearer.classify(null));
+            assertTrue("Missing bearer information must leave the original tunnel connected", session.alive());
+            DirectInviteTunnel.pauseRetainedPaths(manager, P2pKeepAliveService.Bearer.WIFI);
+            assertTrue("The non-Wi-Fi budget must leave Wi-Fi tunnels connected", session.alive());
             SystemClock.sleep(65_000);
 
             assertTrue("The same authenticated QUIC session stayed alive past its 45-second idle timeout",
@@ -97,6 +102,8 @@ public final class P2pBackgroundDeviceTest {
             assertFalse(context.getPackageName().equals(device.getCurrentPackageName()));
             assertEquals(null, Game.activeInstance);
             assertTrue(waitForService(device, context, true));
+            DirectInviteTunnel.pauseRetainedPaths(manager, P2pKeepAliveService.Bearer.NON_WIFI);
+            assertFalse("A confirmed non-Wi-Fi tunnel must close at the traffic limit", session.alive());
             DirectInviteTunnel.close(hostId);
             registered = false;
             assertTrue("Closing the last tunnel should stop its foreground service",
