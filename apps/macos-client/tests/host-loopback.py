@@ -54,7 +54,11 @@ class Process:
         except OSError:
             return []
 
-    def expect(self, expression, timeout):
+    def expect(self, expression, timeout, include_seen=False):
+        if include_seen:
+            for line in self.tail.copy():
+                if match := re.search(expression, line):
+                    return match
         deadline = time.monotonic() + timeout
         while (remaining := deadline - time.monotonic()) > 0:
             try:
@@ -125,7 +129,8 @@ def main():
     parser.add_argument("--headless", action="store_true", help="decode synthetic video without a desktop display")
     parser.add_argument("--codec", choices=("h264", "hevc"), default="h264")
     parser.add_argument("--display-id", type=int, help="capture a specific active macOS display")
-    parser.add_argument("--verify-audio", action="store_true", help="play a brief quiet test tone")
+    parser.add_argument("--verify-audio", action="store_true",
+                        help="verify decoded synthetic stereo audio in headless mode, or play a brief quiet system test tone")
     parser.add_argument("--verify-device-management", action="store_true",
                         help="disable, re-enable, and revoke the temporary paired client")
     parser.add_argument("--verify-session-management", action="store_true",
@@ -134,8 +139,8 @@ def main():
     helpers = args.bundle.resolve() / "Contents/Helpers"
     host = helpers / "PiuLinkHost.app/Contents/MacOS"
     client = helpers / "PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
-    if args.headless and (args.verify_audio or args.display_id is not None or args.port == 47989):
-        parser.error("Headless loopback uses synthetic video, silent audio, and a nondefault port.")
+    if args.headless and (args.display_id is not None or args.port == 47989):
+        parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
     port = args.port if args.port is not None else available_loopback_port() if args.headless else 47989
     if not 1024 <= port <= 65500:
         parser.error("The Host port must be between 1024 and 65500.")
@@ -211,7 +216,8 @@ def main():
 
             codec, expected_slice = ("HEVC", "HEVC") if args.codec == "hevc" else ("H.264", "AVC")
             def start_desktop():
-                decoder = ["--video-decoder", "software", "--no-vsync", "--no-frame-pacing"] if args.headless else []
+                decoder = ["--video-decoder", "software", "--no-vsync", "--no-frame-pacing",
+                           "--audio-config", "stereo"] if args.headless else []
                 process = launch(client, "stream", endpoint, "Desktop", "--720", "--fps", "30",
                                  "--video-codec", codec, "--display-mode", "windowed", "--no-quit-after",
                                  *decoder, qt_command=True)
@@ -222,15 +228,19 @@ def main():
                 process.expect(f"Rust Annex B first reference slice: {expected_slice}", 20)
                 if args.headless:
                     server.expect(r"^PIULINK_TEST_HEADLESS_INPUT_RECEIVED$", 12)
+                    if args.verify_audio:
+                        process.expect(r"^PIULINK_TEST_HEADLESS_AUDIO_DECODED$", 12, include_seen=True)
                 return process
 
             playback = start_desktop()
             if args.headless:
                 print(f"Loopback Client decoded synthetic {codec} video from the packaged Rust Host", flush=True)
                 print("Host received the Client's authenticated synthetic mouse movement", flush=True)
+                if args.verify_audio:
+                    print("Loopback Client decoded the Host's distinct synthetic stereo tones without audio output", flush=True)
             else:
                 print(f"Loopback Client received and parsed the bundled Rust Host's {codec} desktop stream", flush=True)
-            if args.verify_audio:
+            if args.verify_audio and not args.headless:
                 tone = home / "loopback-tone.wav"
                 frames = array("h", (
                     int(500 * math.sin(2 * math.pi * frequency * sample / 48000))

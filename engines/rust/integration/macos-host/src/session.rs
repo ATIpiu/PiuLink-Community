@@ -1,7 +1,7 @@
 use crate::{
     announce,
     applications::{Application, DESKTOP},
-    audio::Audio,
+    audio::{Audio, AudioInput},
     codec_support::CodecSupport,
     control::Control,
     device_access::Channel,
@@ -848,12 +848,13 @@ impl Session {
             application.open(&self.stop)?;
             self.resumable.store(true, Ordering::Release);
         }
-        if self.headless {
-            return self.stream(offer, &display_active);
-        }
-        let helper = self.capture.with_file_name("PiuLinkAudioCapture");
+        let input = if self.headless {
+            AudioInput::HeadlessTone
+        } else {
+            AudioInput::SystemCapture(self.capture.with_file_name("PiuLinkAudioCapture"))
+        };
         let _audio = match Audio::start(
-            &helper,
+            input,
             self.audio.take().expect("audio endpoint"),
             *self.key,
             self.key_id,

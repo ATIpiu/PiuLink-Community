@@ -100,7 +100,7 @@ diff --git a/app/main.cpp b/app/main.cpp
  #include "settings/streamingpreferences.h"
  #include "gui/sdlgamepadkeynavigation.h"
 
-@@ -291,9 +295,117 @@
+@@ -291,9 +295,119 @@
 
  #endif
 
@@ -130,6 +130,8 @@ diff --git a/app/main.cpp b/app/main.cpp
 +        preferences->windowMode = StreamingPreferences::WM_WINDOWED;
 +        preferences->enableVsync = false;
 +        preferences->framePacing = false;
++        preferences->audioConfig = StreamingPreferences::AC_STEREO;
++        preferences->muteOnFocusLoss = false;
 +    }
 +    else if (action == GlobalCommandLineParser::PairRequested) {
 +        PairCommandLineParser parser;
@@ -218,7 +220,7 @@ diff --git a/app/main.cpp b/app/main.cpp
 
      // Set the app version for the QCommandLineParser's showVersion() command
      QCoreApplication::setApplicationVersion(VERSION_STR);
-@@ -712,8 +824,11 @@
+@@ -712,8 +826,11 @@
                                                         return StreamingPreferences::get(qmlEngine);
                                                     });
 
@@ -230,6 +232,135 @@ diff --git a/app/main.cpp b/app/main.cpp
 
      // We require the Material theme
      QQuickStyle::setStyle("Material");
+diff --git a/app/streaming/audio/audio.cpp b/app/streaming/audio/audio.cpp
+--- a/app/streaming/audio/audio.cpp
++++ b/app/streaming/audio/audio.cpp
+@@ -1,5 +1,10 @@
+ #include "../session.h"
+ #include "renderers/renderer.h"
++#include "../video/decoder.h"
++
++#include <array>
++#include <cmath>
++#include <cstdio>
+
+ #ifdef HAVE_SOUNDIO
+ #include "renderers/soundioaudiorenderer.h"
+@@ -12,6 +17,90 @@
+ #include "renderers/sdl.h"
+
+ #include <Limelight.h>
++
++namespace {
++constexpr int LoopbackAudioRate = 48000;
++constexpr int LoopbackAudioWindow = LoopbackAudioRate / 10;
++constexpr int LoopbackAudioChannels = 2;
++constexpr int LoopbackAudioMaxPacket = LoopbackAudioRate / 50;
++
++class LoopbackTone
++{
++public:
++    explicit LoopbackTone(double hertz)
++        : m_Coefficient(2 * std::cos(2 * std::acos(-1.0) * hertz / LoopbackAudioRate))
++    {
++    }
++
++    void addSample(short sample)
++    {
++        const double current = sample + m_Coefficient * m_Previous - m_Older;
++        m_Older = m_Previous;
++        m_Previous = current;
++        m_Energy += static_cast<double>(sample) * sample;
++    }
++
++    bool matchesAndReset()
++    {
++        // Goertzel power for the expected tone over this complete 100 ms window.
++        const double power = m_Previous * m_Previous + m_Older * m_Older -
++            m_Coefficient * m_Previous * m_Older;
++        const bool matches = m_Energy > 512.0 * 512.0 * LoopbackAudioWindow &&
++            2 * power > 0.65 * LoopbackAudioWindow * m_Energy;
++        m_Previous = m_Older = m_Energy = 0;
++        return matches;
++    }
++
++private:
++    const double m_Coefficient;
++    double m_Previous = 0;
++    double m_Older = 0;
++    double m_Energy = 0;
++};
++
++class HeadlessLoopbackAudioRenderer final : public IAudioRenderer
++{
++public:
++    bool prepareForPlayback(const OPUS_MULTISTREAM_CONFIGURATION* config) override
++    {
++        return config->channelCount == LoopbackAudioChannels && config->sampleRate == LoopbackAudioRate &&
++            config->samplesPerFrame > 0 && config->samplesPerFrame <= LoopbackAudioMaxPacket;
++    }
++
++    void* getAudioBuffer(int*) override { return m_Buffer.data(); }
++    int getCapabilities() override { return CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION; }
++    AudioFormat getAudioBufferFormat() override { return AudioFormat::Sint16NE; }
++
++    bool submitAudio(int bytesWritten) override
++    {
++        static SDL_atomic_t reported = {};
++        if (SDL_AtomicGet(&reported)) return true;
++
++        const int samples = bytesWritten / sizeof(short);
++        for (int i = 0; i + 1 < samples; i += LoopbackAudioChannels) {
++            m_Left.addSample(m_Buffer[i]);
++            m_Right.addSample(m_Buffer[i + 1]);
++            if (++m_Frames == LoopbackAudioWindow) {
++                const bool left = m_Left.matchesAndReset();
++                const bool right = m_Right.matchesAndReset();
++                m_Frames = 0;
++                if (left && right && SDL_AtomicCAS(&reported, 0, 1)) {
++                    std::fputs("PIULINK_TEST_HEADLESS_AUDIO_DECODED\n", stdout);
++                    std::fflush(stdout);
++                    break;
++                }
++            }
++        }
++        return true;
++    }
++
++private:
++    std::array<short, LoopbackAudioMaxPacket * LoopbackAudioChannels> m_Buffer;
++    LoopbackTone m_Left{440};
++    LoopbackTone m_Right{660};
++    int m_Frames = 0;
++};
++}
+
+ #define TRY_INIT_RENDERER(renderer, opusConfig)        \
+ {                                                      \
+@@ -23,6 +112,11 @@
+
+ IAudioRenderer* Session::createAudioRenderer(const POPUS_MULTISTREAM_CONFIGURATION opusConfig)
+ {
++    if (piulinkHeadlessLoopback()) {
++        TRY_INIT_RENDERER(HeadlessLoopbackAudioRenderer, opusConfig)
++        return nullptr;
++    }
++
+     // Handle explicit ML_AUDIO setting and fail if the requested backend fails
+     QString mlAudio = qgetenv("ML_AUDIO").toLower();
+     if (mlAudio == "sdl") {
+@@ -239,6 +333,11 @@
+             desiredBufferSize = 0;
+         }
+
++        // Test evidence must come from successfully decoded packet data, not Opus concealment.
++        if (piulinkHeadlessLoopback() && (sampleData == nullptr || sampleLength <= 0)) {
++            return;
++        }
++
+         if (!s_ActiveSession->m_AudioRenderer->submitAudio(desiredBufferSize)) {
+             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                         "Reinitializing audio renderer after failure");
 diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
 --- a/app/streaming/session.cpp
 +++ b/app/streaming/session.cpp

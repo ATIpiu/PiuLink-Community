@@ -3,9 +3,10 @@ use crate::{control::media_crypto, media_udp::Endpoint};
 use anyhow::{ensure, Context, Result};
 use piulink_macos_capture::pl_audio_encode;
 use std::{
+    borrow::Cow,
     io::{self, BufReader, Read},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -18,6 +19,7 @@ use zeroize::Zeroizing;
 
 #[path = "../../wire/audio_sender.rs"]
 mod audio_sender;
+mod headless_tone;
 
 const AUDIO_BITRATE: u32 = 128_000;
 const DATAGRAM_BYTES: usize = 1400;
@@ -31,21 +33,27 @@ pub(crate) struct Audio {
     worker: Option<JoinHandle<()>>,
 }
 
+pub(crate) enum AudioInput {
+    SystemCapture(PathBuf),
+    HeadlessTone,
+}
+
 impl Audio {
     pub(crate) fn start(
-        helper: &Path,
+        input: AudioInput,
         endpoint: Endpoint,
         key: [u8; 16],
         key_id: u32,
         packet_ms: u32,
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
-        ensure!(
-            helper.is_file(),
-            "macOS system audio capture helper is missing"
-        );
+        if let AudioInput::SystemCapture(helper) = &input {
+            ensure!(
+                helper.is_file(),
+                "macOS system audio capture helper is missing"
+            );
+        }
         let mut packetizer = Packetizer::new(key, key_id, packet_ms)?;
-        let helper = helper.to_owned();
         let cancelled = Arc::new(AtomicBool::new(false));
         let running = cancelled.clone();
         let worker = thread::Builder::new()
@@ -56,14 +64,14 @@ impl Audio {
                     let deadline = Instant::now() + ENDPOINT_TIMEOUT;
                     while active() {
                         if let Some(target) = endpoint.wait(Duration::from_millis(40))? {
-                            return transmit(&helper, &endpoint, target, &mut packetizer, &active);
+                            return transmit(input, &endpoint, target, &mut packetizer, &active);
                         }
                         ensure!(Instant::now() < deadline, "no authenticated audio endpoint");
                     }
                     Ok(())
                 })();
                 if let Err(error) = result {
-                    eprintln!("System audio stopped: {error:#}");
+                    eprintln!("Stream audio stopped: {error:#}");
                 }
             })?;
         Ok(Self {
@@ -84,34 +92,28 @@ impl Drop for Audio {
 }
 
 fn transmit(
-    helper: &Path,
+    input: AudioInput,
     endpoint: &Endpoint,
     target: SocketAddr,
     packetizer: &mut Packetizer,
     active: &impl Fn() -> bool,
 ) -> Result<()> {
-    let mut source = Source::start(helper, packetizer.milliseconds, packetizer.opus_bytes)?;
+    let mut source = match input {
+        AudioInput::SystemCapture(helper) => Source::Capture(Capture::start(
+            &helper,
+            packetizer.milliseconds,
+            packetizer.opus_bytes,
+        )?),
+        AudioInput::HeadlessTone => Source::Tone(headless_tone::Tone::new(
+            packetizer.milliseconds,
+            packetizer.opus_bytes,
+        )?),
+    };
     let period = Duration::from_millis(u64::from(packetizer.milliseconds));
     let mut next = Instant::now();
     while active() {
-        let packet = match source
-            .frames
-            .as_ref()
-            .unwrap()
-            .recv_timeout(Duration::from_millis(40))
-        {
-            Ok(packet) => packet?,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                // A failed helper normally exits before streaming any bytes.
-                let status = source.child.try_wait()?;
-                anyhow::bail!(
-                    "audio capture ended{}",
-                    status
-                        .map(|status| format!(" with {status}"))
-                        .unwrap_or_default()
-                );
-            }
+        let Some(packet) = source.packet()? else {
+            continue;
         };
         while active() {
             let delay = next.saturating_duration_since(Instant::now());
@@ -139,13 +141,27 @@ fn transmit(
     Ok(())
 }
 
-struct Source {
+enum Source {
+    Capture(Capture),
+    Tone(headless_tone::Tone),
+}
+
+impl Source {
+    fn packet(&mut self) -> Result<Option<Cow<'_, [u8]>>> {
+        match self {
+            Self::Capture(capture) => capture.packet().map(|packet| packet.map(Cow::Owned)),
+            Self::Tone(tone) => Ok(Some(Cow::Borrowed(tone.packet()))),
+        }
+    }
+}
+
+struct Capture {
     child: Child,
     frames: Option<mpsc::Receiver<Result<Vec<u8>>>>,
     reader: Option<JoinHandle<()>>,
 }
 
-impl Source {
+impl Capture {
     fn start(helper: &Path, packet_ms: u32, bytes: usize) -> Result<Self> {
         let mut child = Command::new(helper)
             .arg("--packet-ms")
@@ -182,9 +198,30 @@ impl Source {
             reader: Some(reader),
         })
     }
+
+    fn packet(&mut self) -> Result<Option<Vec<u8>>> {
+        match self
+            .frames
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_millis(40))
+        {
+            Ok(packet) => packet.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let status = self.child.try_wait()?;
+                anyhow::bail!(
+                    "audio capture ended{}",
+                    status
+                        .map(|status| format!(" with {status}"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
 }
 
-impl Drop for Source {
+impl Drop for Capture {
     fn drop(&mut self) {
         // Close both sides before joining, whether capture waits for the next
         // PCM buffer or its reader is blocked by a full queue.
@@ -305,6 +342,71 @@ impl Packetizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_tone_uses_the_same_authenticated_udp_audio_path() -> Result<()> {
+        use crate::media_udp::MediaUdp;
+        use std::net::UdpSocket;
+
+        let bind: SocketAddr = "127.0.0.1:0".parse()?;
+        let receiver = UdpSocket::bind(bind)?;
+        receiver.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let cookie = b"audio-fixture-01";
+        let endpoint = MediaUdp::default().subscribe(bind, bind.into(), *cookie, false)?;
+        let host = endpoint.socket().local_addr()?;
+        let key = [7; 16];
+        let key_id = 13;
+        let duration = 5;
+        let _audio = Audio::start(
+            AudioInput::HeadlessTone,
+            endpoint,
+            key,
+            key_id,
+            duration,
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        let mut ping = [0; 20];
+        ping[..cookie.len()].copy_from_slice(cookie);
+        receiver.send_to(&ping, host)?;
+        let mut fixture = headless_tone::Tone::new(duration, 80)?;
+        let mut buffer = [0; DATAGRAM_BYTES];
+        for sequence in 0..4u16 {
+            let (size, from) = receiver.recv_from(&mut buffer)?;
+            assert_eq!(from, host);
+            assert_eq!(&buffer[..2], &[0x80, 97]);
+            assert_eq!(&buffer[2..4], &sequence.to_be_bytes());
+            assert_eq!(
+                &buffer[4..8],
+                &(u32::from(sequence) * duration).to_be_bytes()
+            );
+            let encrypted = &buffer[RTP_BYTES..size];
+            let mut iv = [0; 16];
+            audio_sender::pl_audio_iv(&mut iv, key_id, sequence);
+            let mut clear = [0; CIPHER_BYTES];
+            let bytes = unsafe {
+                media_crypto::pl_opus_crypt(
+                    key.as_ptr(),
+                    key.len(),
+                    iv.as_ptr(),
+                    false,
+                    encrypted.as_ptr(),
+                    encrypted.len(),
+                    clear.as_mut_ptr(),
+                    clear.len(),
+                )
+            };
+            assert_eq!(bytes, 80);
+            assert_eq!(&clear[..bytes as usize], fixture.packet());
+        }
+        for repair in 0..2 {
+            let (size, from) = receiver.recv_from(&mut buffer)?;
+            assert_eq!(from, host);
+            assert_eq!(&buffer[..2], &[0x80, 127]);
+            assert_eq!(&buffer[12..16], &[repair, 97, 0, 0]);
+            assert_eq!(size, REPAIR_BYTES + 96);
+        }
+        Ok(())
+    }
 
     #[test]
     fn encrypted_opus_data_and_repair_use_matching_shard_sizes() {
