@@ -273,10 +273,10 @@ fn sample_shared_frame(
     // published a fresh image or a slot was busy, check once more without
     // blocking on the keyed mutex. Keep time for conversion before encoding.
     for lead in [2, 1] {
-        if wait_until(due - Duration::from_millis(lead))?
-            >= due - Duration::from_micros(500)
-            || read()?.is_some()
-        {
+        let now = wait_until(due - Duration::from_millis(lead))?;
+        // A late encoder still needs the latest desktop image. The read uses
+        // a zero-timeout mutex, so only skip the retry when time runs out.
+        if read()?.is_some() || now >= due - Duration::from_micros(500) {
             break;
         }
     }
@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_sampling_preserves_encode_time_on_first_success_or_timer_overrun() {
+    fn shared_sampling_stops_on_first_success() {
         let due = Instant::now() + Duration::from_millis(4);
         let mut attempts = 0;
         sample_shared_frame(due, Ok, || {
@@ -567,8 +567,25 @@ mod tests {
         })
         .unwrap();
         assert_eq!(attempts, 1);
+    }
 
-        sample_shared_frame(due, |_| Ok(due), || panic!("late read")).unwrap();
+    #[test]
+    fn late_shared_sampling_reads_once_even_after_consecutive_overruns() {
+        let start = Instant::now();
+        let mut samples = Vec::new();
+        for frame in 1..=120 {
+            let due = start + Duration::from_nanos(frame * 1_000_000_000 / 120);
+            sample_shared_frame(
+                due,
+                |_| Ok(due + Duration::from_millis(1)),
+                || {
+                    samples.push(frame);
+                    Ok((frame % 2 == 0).then_some(()))
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(samples, (1..=120).collect::<Vec<_>>());
     }
 
     #[test]
