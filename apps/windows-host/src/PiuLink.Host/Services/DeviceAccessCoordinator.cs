@@ -100,25 +100,27 @@ internal sealed class DeviceAccessCoordinator
         finally { _changes.Release(); }
     }
 
-    public async Task<bool> ChangeTrustAsync(string key, bool trusted, CancellationToken token)
+    public async Task<bool> ChangeTrustAsync(string key, bool trusted, CancellationToken token, bool? expectedTrust = null)
     {
         await _changes.WaitAsync(token);
         try
         {
             var device = Authority.GetDevices().FirstOrDefault(row => row.KeyFingerprint == key);
-            if (device is null || !await EngineAsync("revoke", device.StreamCertificate, token)) return false;
+            if (device is null || (expectedTrust is bool expected && device.Trusted != expected) ||
+                !await EngineAsync("revoke", device.StreamCertificate, token)) return false;
             return Authority.SetTrustFromLocalOwner(key, trusted);
         }
         finally { _changes.Release(); }
     }
 
-    public async Task<bool> RemoveAsync(string key, CancellationToken token)
+    public async Task<bool> RemoveAsync(string key, CancellationToken token, bool? expectedTrust = null)
     {
         await _changes.WaitAsync(token);
         try
         {
             var device = Authority.GetDevices().FirstOrDefault(row => row.KeyFingerprint == key);
-            if (device is null || !await EngineAsync("revoke", device.StreamCertificate, token)) return false;
+            if (device is null || (expectedTrust is bool expected && device.Trusted != expected) ||
+                !await EngineAsync("revoke", device.StreamCertificate, token)) return false;
             if (_credentials() is not { } auth) return false;
             foreach (var id in PairedDisplaySecurity.PairingIds(device.StreamCertificate))
                 await _engine.RevokePairingAsync(id, auth.Username, auth.Secret);

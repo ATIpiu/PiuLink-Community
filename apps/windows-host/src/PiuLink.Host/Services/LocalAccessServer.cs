@@ -9,6 +9,7 @@ using System.Windows.Threading;
 using Microsoft.Win32.SafeHandles;
 using PiuLink.Host.Core.Sunshine;
 using PiuLink.Host.Localization;
+using PiuLink.Rendezvous;
 
 namespace PiuLink.Host.Services;
 
@@ -17,15 +18,19 @@ internal sealed class LocalAccessServer : IDisposable
 {
     private const string PipeName = "ATIPiuLabs.PiuLink.Host.LocalAccess.v1";
     private const int FrameLimit = 4096;
+    private const int DeviceFrameLimit = 96 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
 
-    private sealed record Request(int Version, string Command, string? Pin, string? Name, string? Approval, string? LanguageCode);
+    private sealed record Request(int Version, string Command, string? Pin, string? Name, string? Approval,
+        string? LanguageCode, string? DeviceFingerprint);
     private sealed record Approval(Guid Id, string Label);
     private sealed record Languages(string Selected, IReadOnlyList<LanguageOption> Options);
-    private sealed record State(bool Ready, bool Enabled, string? Link, Approval? Approval, ulong InvitationPresentations, Languages? Languages = null);
+    private sealed record Device(string Fingerprint, string Name, bool Trusted, DateTimeOffset LastConnected);
+    private sealed record State(bool Ready, bool Enabled, string? Link, Approval? Approval, ulong InvitationPresentations,
+        Languages? Languages = null, Device[]? Devices = null, string? DeviceOutcome = null);
     private sealed record Reply(int Version, State? State, string? Error);
 
     private readonly MainWindow _window;
@@ -74,13 +79,26 @@ internal sealed class LocalAccessServer : IDisposable
                 if (request is not { Version: 1 })
                     continue;
 
-                var action = await _window.Dispatcher.InvokeAsync(() => DispatchAsync(request, deadline.Token),
-                    DispatcherPriority.Normal, deadline.Token);
-                var reply = await action.WaitAsync(deadline.Token).ConfigureAwait(false);
+                var mutation = request.Command is "trustDevice" or "revokeDeviceTrust" or "removeDevice";
+                if (mutation) deadline.CancelAfter(TimeSpan.FromSeconds(100));
+                using var watchStop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+                Task monitor = mutation ? WatchRequesterAsync(pipe, deadline, watchStop.Token) : Task.CompletedTask;
+                Reply reply;
+                try
+                {
+                    var action = await _window.Dispatcher.InvokeAsync(() => DispatchAsync(request, deadline.Token),
+                        DispatcherPriority.Normal, deadline.Token);
+                    reply = await action.WaitAsync(deadline.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    watchStop.Cancel();
+                    await monitor.ConfigureAwait(false);
+                }
                 var response = JsonSerializer.SerializeToUtf8Bytes(reply, Json);
                 try
                 {
-                    if (response.Length > FrameLimit)
+                    if (response.Length > (mutation || request.Command == "devices" ? DeviceFrameLimit : FrameLimit))
                         continue;
                     BinaryPrimitives.WriteInt32LittleEndian(length, response.Length);
                     await pipe.WriteAsync(length, deadline.Token).ConfigureAwait(false);
@@ -97,6 +115,24 @@ internal sealed class LocalAccessServer : IDisposable
                     catch (OperationCanceledException) { }
                 }
             }
+        }
+    }
+
+    // Mutations wait for the same local owner confirmation as the Host UI. A closed
+    // controller connection must invalidate that pending confirmation.
+    private static async Task WatchRequesterAsync(
+        NamedPipeServerStream pipe, CancellationTokenSource operation, CancellationToken stop)
+    {
+        try
+        {
+            // This protocol allows exactly one request per pipe connection.
+            await pipe.ReadAsync(new byte[1], stop).ConfigureAwait(false);
+            if (!stop.IsCancellationRequested) operation.Cancel();
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (IOException)
+        {
+            if (!stop.IsCancellationRequested) operation.Cancel();
         }
     }
 
@@ -137,6 +173,27 @@ internal sealed class LocalAccessServer : IDisposable
                 }
                 return new(1, new(false, false, null, null, 0,
                     new(localization.SelectedCode, localization.SupportedLanguages)), null);
+            }
+            if (request.Command is "devices" or "trustDevice" or "revokeDeviceTrust" or "removeDevice")
+            {
+                string? outcome = null;
+                if (request.Command != "devices")
+                {
+                    if (request.DeviceFingerprint is not { } fingerprint || !DeviceProof.IsFingerprint(fingerprint))
+                        return new(1, null, "请选择有效的设备标识。");
+                    bool? trusted = request.Command switch {
+                        "trustDevice" => true,
+                        "revokeDeviceTrust" => false,
+                        _ => null
+                    };
+                    var changed = await _window.ChangeNativeDeviceAsync(fingerprint, trusted, stop);
+                    if (changed == MainWindow.NativeDeviceResult.Stale)
+                        return new(1, null, "设备状态已更改，或本机接收组件未完成操作。请刷新后重试。");
+                    outcome = changed == MainWindow.NativeDeviceResult.Changed ? "changed" : "declined";
+                }
+                var devices = _window.NativeAuthorizedDevices().Select(device =>
+                    new Device(device.KeyFingerprint, device.Name, device.Trusted, device.LastConnected)).ToArray();
+                return new(1, new(false, false, null, null, 0, Devices: devices, DeviceOutcome: outcome), null);
             }
             var initial = _window.NativeAccessState();
             switch (request.Command)

@@ -263,16 +263,49 @@ public partial class MainWindow
             (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31));
     }
 
-    private async Task<bool> ConfirmSettingsChangeAsync(string action, string description, bool warnBeforeHello = false)
+    internal enum NativeDeviceResult { Changed, Declined, Stale }
+
+    internal ConnectedDevice[] NativeAuthorizedDevices() => GetDeviceAccess().Authority.GetDevices();
+
+    internal async Task<NativeDeviceResult> ChangeNativeDeviceAsync(
+        string fingerprint, bool? trusted, CancellationToken token)
+    {
+        var access = GetDeviceAccess();
+        var device = access.Authority.GetDevices().FirstOrDefault(row => row.KeyFingerprint == fingerprint);
+        if (device is null || trusted == device.Trusted) return NativeDeviceResult.Stale;
+        var action = trusted switch { true => "设为信任", false => "取消信任", null => "移除设备" };
+        var effect = trusted switch {
+            true => "这台设备以后可以免密远控本机。只信任自己管理的设备。",
+            false => "这台设备下次连接需要重新授权。",
+            null => "这台设备的连接和文件传输配对会被移除。"
+        };
+        var displayName = new string(device.Name.Select(character =>
+            char.IsControl(character) || character is '\u061c' or '\u200e' or '\u200f' or
+            >= '\u202a' and <= '\u202e' or >= '\u2066' and <= '\u2069' ? ' ' : character).ToArray());
+        if (!await ConfirmSettingsChangeAsync(action, $"{displayName} · 设备标识 {fingerprint[..12]}。{effect}",
+            warnBeforeHello: true, cancellationToken: token))
+            return NativeDeviceResult.Declined;
+        token.ThrowIfCancellationRequested();
+        var changed = trusted is bool decision
+            ? await access.ChangeTrustAsync(fingerprint, decision, token, expectedTrust: device.Trusted)
+            : await access.RemoveAsync(fingerprint, token, expectedTrust: device.Trusted);
+        return changed ? NativeDeviceResult.Changed : NativeDeviceResult.Stale;
+    }
+
+    private async Task<bool> ConfirmSettingsChangeAsync(string action, string description, bool warnBeforeHello = false,
+        CancellationToken cancellationToken = default)
     {
         var mode = await OwnerConfirmation.GetModeAsync();
+        if (cancellationToken.IsCancellationRequested) return false;
         if (mode == OwnerConfirmationMode.Blocked) {
-            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "Windows 身份验证暂不可用。请稍后重试或检查系统策略。", action);
+            if (!cancellationToken.CanBeCanceled)
+                PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "Windows 身份验证暂不可用。请稍后重试或检查系统策略。", action);
             return false;
         }
         if ((mode == OwnerConfirmationMode.LocalClick || warnBeforeHello) &&
-            !ConfirmAccess(action, description, action, false, mode: mode)) return false;
-        return await CompleteOwnerConfirmationAsync(mode);
+            !ConfirmAccess(action, description, action, false, cancellationToken, mode: mode)) return false;
+        if (cancellationToken.IsCancellationRequested) return false;
+        return await CompleteOwnerConfirmationAsync(mode) && !cancellationToken.IsCancellationRequested;
     }
 
     private async Task<bool> CompleteOwnerConfirmationAsync(OwnerConfirmationMode mode)
