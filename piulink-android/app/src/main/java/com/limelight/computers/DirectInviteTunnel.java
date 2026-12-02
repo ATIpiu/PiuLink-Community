@@ -77,7 +77,9 @@ public final class DirectInviteTunnel {
         final Network defaultNetwork, boundNetwork;
         final boolean preferPhysical;
         private final Route route;
-        private volatile boolean retained;
+        private final String key;
+        private final HostInvite invitation;
+        private final X509Certificate peerCertificate;
         private final long establishedMs = SystemClock.elapsedRealtime();
 
         boolean retryForExplicitInvite(Context context) {
@@ -86,7 +88,8 @@ public final class DirectInviteTunnel {
             return NetHelper.allowedInviteNetwork(context) != null;
         }
 
-        private Path(Session session, String hostId, AddressTuple address, Network defaultNetwork, Network boundNetwork, boolean preferPhysical, Route route) {
+        private Path(Session session, String hostId, AddressTuple address, Network defaultNetwork, Network boundNetwork,
+                     boolean preferPhysical, Route route, String key, HostInvite invitation, X509Certificate peerCertificate) {
             this.session = session;
             this.hostId = hostId;
             this.address = address;
@@ -94,6 +97,9 @@ public final class DirectInviteTunnel {
             this.boundNetwork = boundNetwork;
             this.preferPhysical = preferPhysical;
             this.route = route;
+            this.key = key;
+            this.invitation = invitation;
+            this.peerCertificate = peerCertificate;
         }
 
         boolean current(Context ctx) {
@@ -110,6 +116,16 @@ public final class DirectInviteTunnel {
 
     private static final ConcurrentHashMap<String, Path> sessions = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Path> preferredPaths = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, RetainedPath> retained = new ConcurrentHashMap<>();
+    private static final long RECONNECT_BACKOFF_MS = 60_000;
+
+    private static final class RetainedPath {
+        volatile Path path;
+        long retryAt;
+
+        RetainedPath(Path path) { this.path = path; }
+    }
+
     private static final Semaphore sessionSlots = new Semaphore(4);
     private static final ReentrantLock[] connectionLocks = new ReentrantLock[64];
 
@@ -346,7 +362,8 @@ public final class DirectInviteTunnel {
                 session = startTransport(config, invite, cert, publicDirect);
             }
             if (Thread.currentThread().isInterrupted()) { session.stop(); throw new InterruptedException(); }
-            Path path = new Path(session, invite.uuid, address, defaultNetwork, network, preferPhysical, route);
+            Path path = new Path(session, invite.uuid, address, defaultNetwork, network, preferPhysical, route,
+                    inviteKey, invite, cert);
             sessions.put(inviteKey, path);
             preferredPaths.put(invite.uuid, path);
             reserved = false; // The registered path now owns the slot.
@@ -420,25 +437,61 @@ public final class DirectInviteTunnel {
         if (hostId == null || address == null) return;
         Path path = preferredPaths.get(hostId.toLowerCase(java.util.Locale.ROOT));
         if (path == null || !path.address.equals(address) || !path.session.alive()) return;
-        path.retained = true;
+        retained.put(path.hostId, new RetainedPath(path));
         P2pKeepAliveService.ensureRunning(context);
     }
 
-    static boolean hasRetainedPaths() {
-        for (Path path : sessions.values())
-            if (path.retained && path.session.alive()) return true;
+    static boolean hasRetainedPaths() { return !retained.isEmpty(); }
+
+    static void pauseRetainedPaths() {
+        retained.values().forEach(entry -> {
+            Path path = entry.path;
+            stopPath(path.key, path);
+        });
+    }
+
+    static boolean maintainRetainedPaths(Context context, java.util.function.BooleanSupplier mayReconnect) {
+        if (!recoveryNetworkReady(context)) return false;
+        for (RetainedPath entry : retained.values()) {
+            if (!mayReconnect.getAsBoolean() || Thread.currentThread().isInterrupted()) return false;
+            Path path = entry.path;
+            if (path.invitation == null || path.peerCertificate == null ||
+                    SystemClock.elapsedRealtime() < entry.retryAt) continue;
+            if (path.current(context) && (path.boundNetwork == null ||
+                    path.boundNetwork.equals(NetHelper.allowedInviteNetwork(context)))) continue;
+            if (retained.get(path.hostId) != entry) continue;
+            entry.retryAt = SystemClock.elapsedRealtime() + RECONNECT_BACKOFF_MS;
+            try {
+                Path replacement = connect(context, path.invitation, path.peerCertificate, path);
+                if (retained.get(path.hostId) == entry) {
+                    entry.path = replacement;
+                    entry.retryAt = 0;
+                }
+                else if (retained.get(path.hostId) == null) stopPath(replacement.key, replacement);
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+            } catch (IOException failure) {
+                LimeLog.warning("PiuLink background P2P reconnect failed: " + failure.getClass().getSimpleName());
+            }
+            // A later maintenance pass checks the traffic budget again before starting another attempt.
+            return true;
+        }
         return false;
     }
 
     static void disconnectRetainedPaths() {
-        sessions.forEach((key, path) -> {
-            if (path.retained) stopPath(key, path);
+        retained.forEach((hostId, entry) -> {
+            if (retained.remove(hostId, entry)) {
+                Path path = entry.path;
+                stopPath(path.key, path);
+            }
         });
     }
 
     static void close(String uuid) {
         if (uuid == null) return;
         String id = uuid.toLowerCase(java.util.Locale.ROOT);
+        retained.remove(id);
         ReentrantLock lock = connectionLock(id);
         lock.lock();
         try {

@@ -138,11 +138,12 @@ public final class P2pBackgroundDeviceTest {
             throws Exception {
         Class<?> route = Class.forName(DirectInviteTunnel.class.getName() + "$Route");
         Constructor<DirectInviteTunnel.Path> constructor = DirectInviteTunnel.Path.class.getDeclaredConstructor(
-                Session.class, String.class, AddressTuple.class, Network.class, Network.class, boolean.class, route);
+                Session.class, String.class, AddressTuple.class, Network.class, Network.class, boolean.class, route,
+                String.class, HostInvite.class, java.security.cert.X509Certificate.class);
         constructor.setAccessible(true);
         Network network = context.getSystemService(ConnectivityManager.class).getActiveNetwork();
         var path = constructor.newInstance(session, hostId, address, network, null,
-                NetHelper.preferPhysicalInviteNetwork(context), Enum.valueOf((Class) route, "SYSTEM"));
+                NetHelper.preferPhysicalInviteNetwork(context), Enum.valueOf((Class) route, "SYSTEM"), hostId, null, null);
         Field slots = DirectInviteTunnel.class.getDeclaredField("sessionSlots");
         slots.setAccessible(true);
         assertTrue(((Semaphore) slots.get(null)).tryAcquire());

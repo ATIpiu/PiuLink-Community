@@ -8,14 +8,23 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.TrafficStats;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.Process;
+import android.os.SystemClock;
 
+import com.limelight.Game;
 import com.limelight.LimeLog;
 import com.limelight.R;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Keeps already verified peer connections available while the app has no visible Activity. */
@@ -23,11 +32,37 @@ public final class P2pKeepAliveService extends Service {
     private static final String CHANNEL = "piulink_p2p";
     private static final String DISCONNECT = "com.limelight.action.DISCONNECT_P2P";
     private static final int NOTIFICATION_ID = 48015;
-    private static final long CHECK_PERIOD_MS = 5_000;
+    private static final long CHECK_PERIOD_MS = 2_000;
+    private static final long NON_WIFI_RETRY_INTERVAL_MS = 60_000;
     private static final AtomicBoolean requested = new AtomicBoolean();
+    private static final P2pTrafficBudget budget = new P2pTrafficBudget();
+    private static volatile boolean appVisible;
+    private static volatile P2pKeepAliveService instance;
+    private static long nextNonWifiReconnectAt;
+
+    public static void setAppVisible(boolean visible) {
+        appVisible = visible;
+        P2pKeepAliveService service = instance;
+        if (service != null) service.scheduleCheck();
+    }
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable checkRoutes = this::checkRoutes;
+    private final ExecutorService maintenance = Executors.newSingleThreadExecutor();
+    private volatile boolean canReconnect;
+    private volatile boolean limitTraffic;
+    private boolean workerBusy;
+    private boolean watchingNetwork;
+    private final ConnectivityManager.NetworkCallback networks = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network network) { scheduleCheck(); }
+        @Override public void onLost(Network network) { scheduleCheck(); }
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) { scheduleCheck(); }
+    };
+
+    private void scheduleCheck() {
+        main.removeCallbacks(checkRoutes);
+        main.post(checkRoutes);
+    }
 
     public static void ensureRunning(Context context) {
         if (!DirectInviteTunnel.hasRetainedPaths() || !requested.compareAndSet(false, true)) return;
@@ -41,6 +76,13 @@ public final class P2pKeepAliveService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        instance = this;
+        try {
+            getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(networks, main);
+            watchingNetwork = true;
+        } catch (RuntimeException unavailable) {
+            LimeLog.warning("PiuLink will check background P2P networks by polling");
+        }
         getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(
                 CHANNEL, getString(R.string.p2p_keepalive_channel), NotificationManager.IMPORTANCE_LOW));
     }
@@ -73,17 +115,57 @@ public final class P2pKeepAliveService extends Service {
     }
 
     private void checkRoutes() {
-        if (DirectInviteTunnel.hasRetainedPaths()) {
-            main.postDelayed(checkRoutes, CHECK_PERIOD_MS);
-        } else {
+        if (instance != this) return;
+        main.removeCallbacks(checkRoutes);
+        if (!DirectInviteTunnel.hasRetainedPaths()) {
             requested.set(false);
             if (DirectInviteTunnel.hasRetainedPaths()) ensureRunning(this);
             else stopSelf();
+            return;
         }
+
+        boolean idle = !appVisible && Game.activeInstance == null;
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        Network active = manager.getActiveNetwork();
+        NetworkCapabilities capabilities = active == null ? null : manager.getNetworkCapabilities(active);
+        boolean wifi = capabilities != null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+        long received = TrafficStats.getUidRxBytes(Process.myUid());
+        long sent = TrafficStats.getUidTxBytes(Process.myUid());
+        long bytes = received < 0 || sent < 0 ? -1 : received + sent;
+        long now = SystemClock.elapsedRealtime();
+        limitTraffic = idle && !wifi;
+        boolean allowed = budget.sample(now, bytes, limitTraffic);
+        canReconnect = idle && active != null && (wifi || allowed && now >= nextNonWifiReconnectAt);
+        if (idle && !wifi && !allowed) {
+            DirectInviteTunnel.pauseRetainedPaths();
+        } else if (canReconnect && !workerBusy) {
+            workerBusy = true;
+            maintenance.execute(() -> {
+                boolean attempted = false;
+                try {
+                    attempted = DirectInviteTunnel.maintainRetainedPaths(this,
+                            () -> canReconnect && !appVisible && Game.activeInstance == null);
+                } finally {
+                    boolean chargeAttempt = attempted && (!wifi || limitTraffic);
+                    main.post(() -> {
+                        if (chargeAttempt) nextNonWifiReconnectAt =
+                                SystemClock.elapsedRealtime() + NON_WIFI_RETRY_INTERVAL_MS;
+                        workerBusy = false;
+                    });
+                }
+            });
+        }
+        main.postDelayed(checkRoutes, CHECK_PERIOD_MS);
     }
 
     @Override public void onDestroy() {
+        instance = null;
+        canReconnect = false;
+        if (watchingNetwork) getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networks);
         main.removeCallbacks(checkRoutes);
+        maintenance.shutdownNow();
         requested.set(false);
         super.onDestroy();
     }
