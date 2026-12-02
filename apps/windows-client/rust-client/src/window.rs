@@ -38,14 +38,17 @@ use windows_sys::Win32::{
     },
 };
 
+mod connection_history;
 mod files;
 mod history;
 mod presentation;
 mod qr_import;
 mod reconfigure;
 
+use connection_history::{HistoryRequest, OPEN_CONNECTION_HISTORY};
 use history::{AppView, RECENT_DEVICE_COUNT};
-use reconfigure::{ActiveStream, PendingReconfigure, STREAM_SETTINGS_TIMER};
+use reconfigure::{ActiveStream, PendingReconfigure, StreamDestination, STREAM_SETTINGS_TIMER};
+use uuid::Uuid;
 
 const COMPLETE: u32 = WM_APP + 1;
 const DEVICES: u16 = 100;
@@ -89,6 +92,7 @@ const RECENT_DEVICES_LABEL: u16 = 144;
 const RECENT_DEVICE_FIRST: u16 = 145;
 const APPS_ALL: u16 = 148;
 const APPS_RECENT: u16 = 149;
+const CONNECTION_HISTORY: u16 = 150;
 const RESOLUTION_PRESETS: [(&str, &str); 4] = [
     ("720p", "1280x720"),
     ("1080p", "1920x1080"),
@@ -282,6 +286,10 @@ unsafe extern "system" fn window_proc(
             complete_worker(hwnd, &state.model);
             return 0;
         }
+        if message == OPEN_CONNECTION_HISTORY {
+            connection_history::show_pending_history(hwnd, &state.model);
+            return 0;
+        }
         if matches!(
             message,
             settings::APPEARANCE_CHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED
@@ -401,6 +409,8 @@ struct Window {
     cancel: Option<Arc<AtomicBool>>,
     stream: Option<ActiveStream>,
     reconfigure: Option<PendingReconfigure>,
+    history_request: Option<HistoryRequest>,
+    history_open: bool,
     closing: bool,
     prompt_open: bool,
 }
@@ -584,6 +594,8 @@ impl Window {
             cancel: None,
             stream: None,
             reconfigure: None,
+            history_request: None,
+            history_open: false,
             closing: false,
             prompt_open: false,
         }
@@ -696,7 +708,10 @@ impl Window {
     }
 
     unsafe fn command(&mut self, id: u16, notification: u16) {
-        if self.closing {
+        if self.closing || self.history_open {
+            return;
+        }
+        if self.history_request.is_some() && !self.is_busy() {
             return;
         }
         if id == CANCEL {
@@ -755,6 +770,7 @@ impl Window {
             (DEVICES, LBN_DBLCLK) | (STREAM, BN_CLICKED) => self.enter_desktop(),
             (APPLICATIONS, LBN_DBLCLK) | (SELECTED_APP, BN_CLICKED) => self.start_stream(),
             (HOME, BN_CLICKED) => self.show_page(Page::Home, self.controls.home),
+            (CONNECTION_HISTORY, BN_CLICKED) => self.queue_history(HistoryRequest::Global),
             (SETTINGS, BN_CLICKED) => self.show_page(Page::Settings, self.controls.settings),
             (ADD, BN_CLICKED) => {
                 self.editing_device = None;
@@ -1037,15 +1053,24 @@ impl Window {
     }
 
     unsafe fn enter_desktop(&mut self) {
+        self.enter_desktop_via(None);
+    }
+
+    unsafe fn enter_desktop_via(&mut self, route_id: Option<Uuid>) {
         if self.selected().is_none() {
             self.show_page(Page::Add, self.controls.add_name);
             return;
         }
+        let privacy = checked(self.controls.privacy);
         let Some(apps) = &self.apps else {
-            self.launch_app(Application {
-                id: None,
-                name: "Desktop".into(),
-            });
+            self.launch_app_via(
+                Application {
+                    id: None,
+                    name: "Desktop".into(),
+                },
+                route_id,
+                privacy,
+            );
             return;
         };
         let desktop = apps.iter().find(|app| {
@@ -1053,7 +1078,7 @@ impl Window {
                 || matches!(app.name.as_str(), "桌面" | "远程桌面")
         });
         if let Some(app) = desktop.cloned() {
-            self.launch_app(app);
+            self.launch_app_via(app, route_id, privacy);
         } else {
             self.set_app_view(AppView::All);
             self.status("主机没有发布桌面，请在下方选择一个应用后连接。");
@@ -1072,6 +1097,10 @@ impl Window {
     }
 
     unsafe fn launch_app(&mut self, app: Application) {
+        self.launch_app_via(app, None, checked(self.controls.privacy));
+    }
+
+    unsafe fn launch_app_via(&mut self, app: Application, route_id: Option<Uuid>, privacy: bool) {
         let Some(device) = self.selected() else {
             self.status("请先选择一台电脑。");
             return;
@@ -1084,9 +1113,12 @@ impl Window {
             }
         };
         self.begin_stream(
-            device.target().to_owned(),
-            app,
-            checked(self.controls.privacy),
+            StreamDestination {
+                target: device.target().to_owned(),
+                app,
+                privacy,
+                route_id,
+            },
             settings,
             display,
             None,
@@ -1195,6 +1227,7 @@ impl Window {
             }
             Ok(Reply::StreamClosed | Reply::StreamReadyToReconfigure(_)) => "已断开串流。".into(),
             Ok(Reply::StreamInterrupted(_)) => "远端串流已中断。".into(),
+            Ok(Reply::StreamRouteUnavailable(reason)) => reason,
             Ok(Reply::Woken) => "已发送唤醒请求。".into(),
             Ok(Reply::ClosedRemoteApp) => "远端应用已结束。".into(),
             Ok(Reply::Cancelled) => "已取消。".into(),
@@ -1300,6 +1333,7 @@ struct Controls {
     home: HWND,
     settings: HWND,
     add: HWND,
+    connection_history: HWND,
     host: HWND,
     edit_device: HWND,
     device_routes: HWND,
@@ -1404,6 +1438,7 @@ impl Controls {
             home: button(HOME, "设备与连接"),
             settings: button(SETTINGS, "连接设置"),
             add: button(ADD, "＋ 添加设备"),
+            connection_history: button(CONNECTION_HISTORY, "连接历史"),
             host: button(HOST, "允许连接本机"),
             edit_device: button(EDIT_DEVICE, "设备信息"),
             device_routes: button(DEVICE_ROUTES, "连接线路"),
@@ -1488,6 +1523,7 @@ impl Controls {
             self.home,
             self.settings,
             self.add,
+            self.connection_history,
             self.host,
             self.edit_device,
             self.device_routes,
@@ -1678,8 +1714,18 @@ impl Controls {
         );
         show(self.discover, true, 16, height - 170, rail - 32, 37);
         show(self.host, true, 16, height - 95, rail - 32, 40);
-        show(self.title, true, main, 27, body - 150, 42);
+        let show_history = home || (add && !editing);
+        let title_width = body - if show_history { 282 } else { 150 };
+        show(self.title, true, main, 27, title_width, 42);
         show(self.subtitle, true, main, 76, body - 145, 24);
+        show(
+            self.connection_history,
+            show_history,
+            width - 287,
+            34,
+            114,
+            39,
+        );
         show(self.add, true, width - 164, 34, 134, 39);
         show(self.status, true, main + 5, height - 45, body - 94, 27);
         show(self.cancel, true, width - 99, height - 49, 69, 35);

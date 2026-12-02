@@ -1,5 +1,9 @@
 #[path = "settings/access.rs"]
 mod access;
+#[path = "settings/connection_history.rs"]
+mod connection_history;
+#[path = "settings/dialog_template.rs"]
+mod dialog_template;
 #[path = "settings/logs.rs"]
 mod logs;
 #[path = "settings/profile.rs"]
@@ -38,6 +42,7 @@ use windows_sys::Win32::{
     },
 };
 
+pub(crate) use connection_history::{choose_connection_history, Selection as HistorySelection};
 pub(crate) use profile::edit_profile;
 pub(crate) use routes::edit_routes;
 pub(crate) use ssh::open_device_ssh;

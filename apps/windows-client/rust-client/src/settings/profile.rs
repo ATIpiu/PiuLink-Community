@@ -1,12 +1,15 @@
 use crate::profile_settings::StreamExtras;
-use std::{mem, ptr::null};
+use std::ptr::null;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::{Controls::BST_CHECKED, WindowsAndMessaging::*},
 };
 
-use super::system::wide;
+use super::{
+    dialog_template::{self, Control},
+    system::wide,
+};
 
 const KEYS: u16 = 611;
 const COLOR: u16 = 612;
@@ -180,14 +183,6 @@ unsafe fn apply(dialog: HWND, profile: &mut StreamExtras) {
     profile.auto_microphone_on_demand = checked(AUTO_MICROPHONE);
 }
 
-struct Control {
-    class: u16,
-    id: u16,
-    style: u32,
-    position: [u16; 4],
-    text: &'static str,
-}
-
 fn template() -> Vec<u32> {
     const BUTTON: u16 = 0x80;
     const STATIC: u16 = 0x82;
@@ -254,43 +249,5 @@ fn template() -> Vec<u32> {
             text: "取消",
         },
     ];
-    let dword =
-        |words: &mut Vec<u16>, value: u32| words.extend([value as u16, (value >> 16) as u16]);
-    let mut words = Vec::new();
-    dword(
-        &mut words,
-        WS_POPUP
-            | WS_CAPTION
-            | WS_SYSMENU
-            | DS_MODALFRAME as u32
-            | DS_SETFONT as u32
-            | DS_CENTER as u32,
-    );
-    dword(&mut words, 0);
-    words.extend([controls.len() as u16, 0, 0, width, 310, 0, 0]);
-    words.extend(wide("PiuLink · 高级连接设置"));
-    words.push(9);
-    words.extend(wide("Segoe UI"));
-    for control in controls {
-        if words.len() % 2 != 0 {
-            words.push(0);
-        }
-        dword(&mut words, WS_CHILD | WS_VISIBLE | control.style);
-        dword(&mut words, 0);
-        words.extend(control.position);
-        words.extend([control.id, u16::MAX, control.class]);
-        words.extend(wide(control.text));
-        words.push(0);
-    }
-    if words.len() % 2 != 0 {
-        words.push(0);
-    }
-    let mut bytes = Vec::with_capacity(words.len() * mem::size_of::<u16>());
-    for word in words {
-        bytes.extend(word.to_le_bytes());
-    }
-    bytes
-        .chunks_exact(4)
-        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
-        .collect()
+    dialog_template::build("PiuLink · 高级连接设置", width, 310, &controls)
 }

@@ -3,16 +3,21 @@ use crate::stream::{ReconfigureControl, RecoveryPeer};
 
 pub(super) const STREAM_SETTINGS_TIMER: usize = 1;
 
+pub(super) struct StreamDestination {
+    pub target: String,
+    pub app: Application,
+    pub privacy: bool,
+    pub route_id: Option<Uuid>,
+}
+
 pub(super) struct ActiveStream {
-    target: String,
-    app: Application,
-    privacy: bool,
+    destination: StreamDestination,
     control: Arc<ReconfigureControl>,
 }
 
 impl ActiveStream {
     fn matches_profile(&self, selected_id: Option<&str>) -> bool {
-        selected_id == Some(self.target.as_str())
+        selected_id == Some(self.destination.target.as_str())
     }
 }
 
@@ -40,6 +45,7 @@ impl Window {
     }
 
     pub(super) fn cancel_jobs(&mut self) {
+        self.history_request = None;
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Release);
         }
@@ -113,9 +119,7 @@ impl Window {
 
     pub(super) unsafe fn begin_stream(
         &mut self,
-        target: String,
-        app: Application,
-        privacy: bool,
+        destination: StreamDestination,
         settings: StreamSettings,
         display: Option<String>,
         previous: Option<RecoveryPeer>,
@@ -124,30 +128,27 @@ impl Window {
             return;
         }
         let control = Arc::new(ReconfigureControl::default());
-        self.stream = Some(ActiveStream {
-            target: target.clone(),
-            app: app.clone(),
-            privacy,
-            control: control.clone(),
-        });
         let message = if previous.is_some() {
             "正在用新设置重新连接…"
         } else {
             "正在连接。关闭串流窗口或点击取消即可断开。"
         };
-        self.start(
-            Action::Stream {
-                target,
-                app: app.name,
-                app_id: app.id,
-                display,
-                settings,
-                privacy,
-                reconfigure_from: previous,
-                reconfigure: control,
-            },
-            message,
-        );
+        let action = Action::Stream {
+            target: destination.target.clone(),
+            app: destination.app.name.clone(),
+            app_id: destination.app.id,
+            display,
+            settings,
+            privacy: destination.privacy,
+            route_id: destination.route_id,
+            reconfigure_from: previous,
+            reconfigure: control.clone(),
+        };
+        self.stream = Some(ActiveStream {
+            destination,
+            control,
+        });
+        self.start(action, message);
         SetTimer(self.root, STREAM_SETTINGS_TIMER, 150, None);
     }
 
@@ -166,7 +167,7 @@ impl Window {
                 return;
             }
         };
-        let target = stream.target.clone();
+        let target = stream.destination.target.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.reconfigure = Some(PendingReconfigure::Saving {
             target: target.clone(),
@@ -229,6 +230,7 @@ impl Window {
         };
         self.sync_worker_ui();
         self.status(message);
+        self.wake_history();
     }
 
     pub(super) unsafe fn finish_stream(
@@ -243,21 +245,31 @@ impl Window {
         let restart = PendingReconfigure::take_restart(&mut self.reconfigure);
         let peer = match result {
             Ok(Reply::StreamReadyToReconfigure(peer)) => peer,
+            Ok(Reply::StreamRouteUnavailable(reason)) => {
+                if !cancelled
+                    && !self.closing
+                    && stream.destination.route_id.is_none()
+                    && stream.matches_profile(self.selected_profile())
+                {
+                    if let Ok(profile_id) = stream.destination.target.parse::<Uuid>() {
+                        self.queue_history(HistoryRequest::Retry {
+                            profile_id,
+                            app: stream.destination.app,
+                            privacy: stream.destination.privacy,
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                return Some(Ok(Reply::StreamRouteUnavailable(reason)));
+            }
             result => return Some(result),
         };
         if let Some((settings, display)) = restart.filter(|_| {
             !cancelled && !self.closing && stream.matches_profile(self.selected_profile())
         }) {
-            let mut app = stream.app;
-            app.id = peer.app_id().or(app.id);
-            self.begin_stream(
-                stream.target,
-                app,
-                stream.privacy,
-                settings,
-                display,
-                Some(peer),
-            );
+            let mut destination = stream.destination;
+            destination.app.id = peer.app_id().or(destination.app.id);
+            self.begin_stream(destination, settings, display, Some(peer));
             None
         } else {
             Some(Ok(Reply::StreamClosed))
@@ -272,12 +284,15 @@ mod tests {
     #[test]
     fn only_the_active_saved_device_matches_the_handoff() {
         let stream = ActiveStream {
-            target: "original-device".into(),
-            app: Application {
-                id: Some(1),
-                name: "Desktop".into(),
+            destination: StreamDestination {
+                target: "original-device".into(),
+                app: Application {
+                    id: Some(1),
+                    name: "Desktop".into(),
+                },
+                privacy: true,
+                route_id: None,
             },
-            privacy: true,
             control: Arc::new(ReconfigureControl::default()),
         };
         assert!(stream.matches_profile(Some("original-device")));
@@ -338,12 +353,15 @@ mod tests {
                 window.rebuild_devices(Some(selected_id));
                 assert_eq!(window.selected_profile(), Some(selected_id));
                 window.stream = Some(ActiveStream {
-                    target: ACTIVE.into(),
-                    app: Application {
-                        id: Some(1),
-                        name: "Desktop".into(),
+                    destination: StreamDestination {
+                        target: ACTIVE.into(),
+                        app: Application {
+                            id: Some(1),
+                            name: "Desktop".into(),
+                        },
+                        privacy: true,
+                        route_id: None,
                     },
-                    privacy: true,
                     control: Arc::new(ReconfigureControl::default()),
                 });
                 window.reconfigure = Some(PendingReconfigure::Stopping(

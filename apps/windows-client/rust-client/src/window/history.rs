@@ -124,21 +124,26 @@ impl Window {
     }
 
     pub(super) unsafe fn connect_recent_device(&mut self, slot: usize) {
-        let Some(target) = self.recent_targets.get(slot) else {
-            return;
-        };
+        if let Some(target) = self.recent_targets.get(slot).cloned() {
+            if self.select_device_target(&target) {
+                self.enter_desktop();
+            }
+        }
+    }
+
+    pub(super) unsafe fn select_device_target(&mut self, target: &str) -> bool {
         let Some(index) = self
             .visible
             .iter()
             .position(|device| device.target() == target)
         else {
-            return;
+            return false;
         };
         if selected(self.controls.devices, LB_GETCURSEL) != Some(index) {
             SendMessageW(self.controls.devices, LB_SETCURSEL, index, 0);
             self.device_changed();
         }
-        self.enter_desktop();
+        true
     }
 
     pub(super) unsafe fn device_activity(&mut self, updated: Device) {
