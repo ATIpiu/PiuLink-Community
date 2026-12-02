@@ -161,8 +161,8 @@ pub(crate) enum ChannelRoute {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Channel {
     pub owner: [u8; 32],
-    pub local: IpAddr,
-    pub remote: IpAddr,
+    pub local: crate::listener::HostAddress,
+    pub remote: crate::listener::HostAddress,
     pub route: ChannelRoute,
 }
 
@@ -361,11 +361,13 @@ enum InvitationRoute {
 impl InvitationRoute {
     fn allows(self, channel: Channel) -> bool {
         match self {
-            Self::Direct(address) => channel.route == ChannelRoute::Lan && channel.local == address,
+            Self::Direct(address) => {
+                channel.route == ChannelRoute::Lan && channel.local.ip() == address
+            }
             Self::Tunnel => {
                 channel.route == ChannelRoute::Tunnel
-                    && channel.local.is_loopback()
-                    && channel.remote.is_loopback()
+                    && channel.local.ip().is_loopback()
+                    && channel.remote.ip().is_loopback()
             }
         }
     }
@@ -1421,10 +1423,10 @@ mod tests {
         let host = Authority::open(profile.path(), b"invitation host").unwrap();
         let client = channel(10, "127.0.0.1");
         let signer = Signer::new();
-        assert!(host.mint_invitation(client.local).is_err());
+        assert!(host.mint_invitation(client.local.ip()).is_err());
         host.configure(true, None).unwrap();
         assert!(host.mint_invitation("0.0.0.0".parse().unwrap()).is_err());
-        let secret = host.mint_invitation(client.local).unwrap();
+        let secret = host.mint_invitation(client.local.ip()).unwrap();
         assert!(host.invitation_active());
 
         let mut different = client;
@@ -1473,7 +1475,7 @@ mod tests {
         host.configure(true, None).unwrap();
         let client = channel(12, "127.0.0.1");
         let signer = Signer::new();
-        let expired = host.mint_invitation(client.local).unwrap();
+        let expired = host.mint_invitation(client.local.ip()).unwrap();
         host.state
             .lock()
             .unwrap()
@@ -1485,10 +1487,10 @@ mod tests {
         let (challenge, proof) = invitation_proof(&host, &signer, client, &*expired, true);
         rejected(host.evaluate(&challenge, proof).unwrap(), "InviteRequired");
 
-        let invitation = host.mint_invitation(client.local).unwrap();
+        let invitation = host.mint_invitation(client.local.ip()).unwrap();
         let (challenge, proof) = invitation_proof(&host, &signer, client, &*invitation, true);
         let request = approval(host.evaluate(&challenge, proof).unwrap());
-        let replacement = host.mint_invitation(client.local).unwrap();
+        let replacement = host.mint_invitation(client.local.ip()).unwrap();
         rejected(
             host.decide(request, Decision::Once).unwrap(),
             "InviteRequired",
@@ -1505,7 +1507,7 @@ mod tests {
         assert_eq!(reply.status, "InviteRequired");
         assert!(reply.launch_permit.is_none());
 
-        let _secret = host.mint_invitation(client.local).unwrap();
+        let _secret = host.mint_invitation(client.local.ip()).unwrap();
         assert!(
             !Authority::open(profile.path(), b"rotating invitation host")
                 .unwrap()

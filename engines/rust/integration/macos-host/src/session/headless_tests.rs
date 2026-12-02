@@ -28,6 +28,15 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
 fn headless_encrypted_session_switches_mode_without_restarting_media_or_control() -> Result<()> {
+    encrypted_session_switches_mode("127.0.0.1:0".parse()?)
+}
+
+#[test]
+fn ipv6_encrypted_session_carries_rtsp_media_and_control_on_loopback() -> Result<()> {
+    encrypted_session_switches_mode("[::1]:0".parse()?)
+}
+
+fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let capture = fixture.path().join("PiuLinkCapture");
     write_helper(
@@ -54,9 +63,8 @@ fn headless_encrypted_session_switches_mode_without_restarting_media_or_control(
         ),
     )?;
 
-    let bind: SocketAddr = "127.0.0.1:0".parse()?;
-    let remote = bind.ip();
-    let rtsp = listen(bind)?;
+    let remote = HostAddress::from(bind);
+    let rtsp = network::listen(bind, true)?;
     rtsp.set_nonblocking(true)?;
     let address = rtsp.local_addr()?;
     let media = MediaUdp::default();

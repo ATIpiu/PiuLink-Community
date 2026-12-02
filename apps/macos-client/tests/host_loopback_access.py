@@ -19,7 +19,6 @@ import uuid
 import xml.etree.ElementTree as ET
 
 
-LOOPBACK = "127.0.0.1"
 TOKEN = re.compile(r"[A-F0-9]{64}")
 APPROVAL_EVENT = r"^Device access approval (\{.+\})$"
 MAX_ACCESS_FRAME = 4096
@@ -62,15 +61,16 @@ def _read_frame(stream):
 
 
 class ProtectedAccess:
-    def __init__(self, server, home, port, display_id):
+    def __init__(self, server, home, port, display_id, address):
         home = Path(home).resolve(strict=True)
         scratch = Path(tempfile.gettempdir()).resolve(strict=True)
         metadata = home.stat()
         if (scratch not in home.parents or not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid()
                 or metadata.st_mode & 0o077 or not (home / "portable.dat").is_file()
-                or not 1024 <= port <= 65500 or port == 47989):
+                or not 1024 <= port <= 65500 or port == 47989 or address not in ("127.0.0.1", "::1")):
             raise ValueError("Device access requires a private portable profile and isolated loopback port.")
         self.server = server
+        self.address = address
         self.https_port = port - 5
         self.companion_port = port + 22
         self.display_id = display_id
@@ -170,7 +170,7 @@ class ProtectedAccess:
             raise RuntimeError("The fixture Host TLS certificate did not match the native Qt pin.")
 
     def _authorize(self, choice):
-        with socket.create_connection((LOOPBACK, self.companion_port), timeout=8) as raw:
+        with socket.create_connection((self.address, self.companion_port), timeout=8) as raw:
             raw.sendall(b"\x01")
             with self.tls.wrap_socket(raw, server_hostname="piulink-device-access") as tls:
                 self._check_peer(tls)
@@ -208,7 +208,7 @@ class ProtectedAccess:
         return status, json.loads(body)
 
     def _request(self, port, method, path, payload=None):
-        connection = http.client.HTTPSConnection(LOOPBACK, port, context=self.tls, timeout=5)
+        connection = http.client.HTTPSConnection(self.address, port, context=self.tls, timeout=5)
         try:
             connection.connect()
             self._check_peer(connection.sock)

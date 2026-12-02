@@ -1,11 +1,13 @@
 //! Session-scoped GameStream control over ENet. Only authenticated records from
 //! the RTSP peer may dispatch local input.
-use crate::{gamepad_input::GamepadInput, gamepad_native::NativeGamepad, input::Input};
+use crate::{
+    gamepad_input::GamepadInput, gamepad_native::NativeGamepad, input::Input, listener::HostAddress,
+};
 use rusty_enet::{EventNoRef, Host, HostSettings, PacketReceived, Socket, SocketOptions, MTU_MAX};
 use std::{
     collections::BTreeSet,
     io::{self, ErrorKind},
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -54,7 +56,7 @@ impl Control {
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         local: SocketAddr,
-        allowed_remote: IpAddr,
+        allowed_remote: HostAddress,
         token: u32,
         key: [u8; 16],
         display: Option<u32>,
@@ -91,7 +93,7 @@ impl Control {
 
     pub(crate) fn start_with_input<F, I>(
         local: SocketAddr,
-        allowed_remote: IpAddr,
+        allowed_remote: HostAddress,
         token: u32,
         key: [u8; 16],
         stopped: Arc<AtomicBool>,
@@ -114,7 +116,7 @@ impl Control {
             peer_limit: 4,
             ..HostSettings::default()
         };
-        let mut host = Host::new(PeerSocket(socket, normalize_ip(allowed_remote)), settings)
+        let mut host = Host::new(PeerSocket(socket, allowed_remote), settings)
             .map_err(|error| io::Error::other(format!("ENet control initialization: {error}")))?;
         host.set_maximum_packet_size(RECORD_MAX)
             .map_err(io::Error::other)?;
@@ -339,14 +341,7 @@ impl Drop for Finished {
     }
 }
 
-fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    }
-}
-
-struct PeerSocket(UdpSocket, IpAddr);
+struct PeerSocket(UdpSocket, HostAddress);
 
 impl Socket for PeerSocket {
     type Address = SocketAddr;
@@ -369,7 +364,7 @@ impl Socket for PeerSocket {
         let mut datagram = [0; MTU_MAX + 1];
         for _ in 0..32 {
             match self.0.recv_from(&mut datagram) {
-                Ok((size, peer)) if size <= MTU_MAX && normalize_ip(peer.ip()) == self.1 => {
+                Ok((size, peer)) if size <= MTU_MAX && HostAddress::from(peer) == self.1 => {
                     buffer[..size].copy_from_slice(&datagram[..size]);
                     return Ok(Some((peer, PacketReceived::Complete(size))));
                 }
@@ -741,7 +736,7 @@ mod tests {
         // Empty video geometry keeps this test entirely separate from CoreGraphics input.
         let control = Control::start(
             localhost,
-            localhost.ip(),
+            localhost.into(),
             17,
             key,
             None,
@@ -813,7 +808,7 @@ mod tests {
         let (send, events) = mpsc::channel();
         let control = Control::start_with_input(
             address,
-            address.ip(),
+            address.into(),
             token,
             key,
             stopped,

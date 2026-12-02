@@ -1,4 +1,7 @@
-use crate::identity::{certificate, Identity};
+use crate::{
+    identity::{certificate, Identity},
+    listener::HostAddress,
+};
 use anyhow::{anyhow, Result};
 use rustls::{
     crypto::{ring, verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms},
@@ -12,7 +15,7 @@ use rustls::{
 };
 use std::{
     ffi::CStr,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ptr,
     sync::Arc,
 };
@@ -92,26 +95,44 @@ impl ClientCertVerifier for CandidateCert {
     }
 }
 
-pub(crate) fn local_route(local: IpAddr, remote: IpAddr) -> bool {
-    let (IpAddr::V4(local), IpAddr::V4(remote)) = (local, remote) else {
-        return false;
-    };
-    if local.is_loopback() && remote.is_loopback() {
-        return true;
+pub(crate) fn local_route(local: HostAddress, remote: HostAddress) -> bool {
+    match (local.with_port(0), remote.with_port(0)) {
+        (SocketAddr::V4(local), SocketAddr::V4(remote)) => {
+            let (local, remote) = (*local.ip(), *remote.ip());
+            (local.is_loopback() && remote.is_loopback())
+                || (local.is_private()
+                    && remote.is_private()
+                    && private_ipv4_interfaces()
+                        .into_iter()
+                        .any(|(address, mask)| {
+                            address == local && same_subnet(local, remote, mask)
+                        }))
+        }
+        (SocketAddr::V6(local), SocketAddr::V6(remote)) => {
+            (local.ip().is_loopback() && remote.ip().is_loopback())
+                || (private_ipv6(*local.ip())
+                    && private_ipv6(*remote.ip())
+                    && InterfaceList::open().is_some_and(|interfaces| {
+                        interfaces.iter().any(|interface| {
+                            ipv6_interface(interface).is_some_and(|(address, mask, index)| {
+                                address == *local.ip()
+                                    && (!address.is_unicast_link_local()
+                                        || (local.scope_id() == index
+                                            && remote.scope_id() == index))
+                                    && same_ipv6_subnet(address, *remote.ip(), mask)
+                            })
+                        })
+                    }))
+        }
+        _ => false,
     }
-    if !local.is_private() || !remote.is_private() {
-        return false;
-    }
-    private_ipv4_interfaces()
-        .into_iter()
-        .any(|(address, mask)| address == local && same_subnet(local, remote, mask))
 }
 
-pub(crate) fn invitation_addresses(bind: Ipv4Addr) -> Vec<Ipv4Addr> {
+pub(crate) fn invitation_addresses(bind: IpAddr) -> Vec<Ipv4Addr> {
     let mut addresses: Vec<_> = private_ipv4_interfaces()
         .into_iter()
         .map(|(address, _)| address)
-        .filter(|&address| bind.is_unspecified() || bind == address)
+        .filter(|&address| bind.is_unspecified() || bind == IpAddr::V4(address))
         .collect();
     addresses.sort_unstable();
     addresses.dedup();
@@ -138,6 +159,30 @@ fn private_ipv4_interface(interface: &libc::ifaddrs) -> Option<(Ipv4Addr, Ipv4Ad
     let address = unsafe { ipv4_address(interface.ifa_addr) }?;
     let mask = unsafe { ipv4_netmask(interface.ifa_netmask) }?;
     address.is_private().then_some((address, mask))
+}
+
+fn private_ipv6(address: Ipv6Addr) -> bool {
+    address.is_unique_local() || address.is_unicast_link_local()
+}
+
+fn ipv6_interface(interface: &libc::ifaddrs) -> Option<(Ipv6Addr, u128, u32)> {
+    let flags = interface.ifa_flags;
+    if flags & libc::IFF_UP as u32 == 0
+        || flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32 != 0
+        || interface.ifa_name.is_null()
+    {
+        return None;
+    }
+    // Darwin can trim the trailing zero bytes of an IPv6 netmask.
+    let index = unsafe { libc::if_nametoindex(interface.ifa_name) };
+    let mut address = unsafe { ipv6_bytes(interface.ifa_addr, false) }?;
+    let mask = u128::from_be_bytes(unsafe { ipv6_bytes(interface.ifa_netmask, true) }?);
+    if Ipv6Addr::from(address).is_unicast_link_local()
+        && u16::from_be_bytes([address[2], address[3]]) as u32 == index
+    {
+        address[2..4].fill(0);
+    }
+    (index != 0).then_some((Ipv6Addr::from(address), mask, index))
 }
 
 /// Only advertise the address of the physical route used by the paired LAN peer.
@@ -247,6 +292,33 @@ unsafe fn ipv4_netmask(address: *const libc::sockaddr) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(mask))
 }
 
+unsafe fn ipv6_bytes(address: *const libc::sockaddr, netmask: bool) -> Option<[u8; 16]> {
+    let bytes = address.cast::<u8>();
+    if bytes.is_null() {
+        return None;
+    }
+    let length = usize::from(bytes.read());
+    let offset = std::mem::offset_of!(libc::sockaddr_in6, sin6_addr);
+    if length <= offset || (!netmask && length < offset + 16) {
+        return None;
+    }
+    let family = i32::from(bytes.add(1).read());
+    if family != libc::AF_INET6 && !(netmask && family == libc::AF_UNSPEC) {
+        return None;
+    }
+    let count = (length - offset).min(16);
+    let mut value = [0; 16];
+    value[..count].copy_from_slice(std::slice::from_raw_parts(bytes.add(offset), count));
+    Some(value)
+}
+
+fn same_ipv6_subnet(local: Ipv6Addr, remote: Ipv6Addr, mask: u128) -> bool {
+    let host_bits = !mask;
+    mask != 0
+        && host_bits & host_bits.wrapping_add(1) == 0
+        && (u128::from(local) & mask) == (u128::from(remote) & mask)
+}
+
 fn same_subnet(local: Ipv4Addr, remote: Ipv4Addr, mask: Ipv4Addr) -> bool {
     let mask = u32::from(mask);
     let host_bits = !mask;
@@ -274,6 +346,48 @@ mod tests {
             Ipv4Addr::new(10, 17, 18, 35),
             Ipv4Addr::UNSPECIFIED
         ));
+    }
+
+    #[test]
+    fn ipv6_private_routes_require_matching_network_and_preserve_loopback_families() {
+        let host = |value: &str| value.parse().unwrap();
+        assert!(local_route(host("::1"), host("::1")));
+        assert!(local_route(host("::ffff:127.0.0.1"), host("127.0.0.1")));
+        assert!(!local_route(host("::1"), host("127.0.0.1")));
+        assert!(!local_route(host("::1"), host("fe80::1%2")));
+        assert!(private_ipv6("fe80::1".parse().unwrap()));
+        assert!(private_ipv6("fd12::1".parse().unwrap()));
+        assert!(!private_ipv6("2001:db8::1".parse().unwrap()));
+        let mask = u128::from(u64::MAX) << 64;
+        let local = "fd12:3456:789a:1::1".parse().unwrap();
+        let same_link = "fd12:3456:789a:1::2".parse().unwrap();
+        let other_link = "fd12:3456:789a:2::2".parse().unwrap();
+        assert!(same_ipv6_subnet(local, same_link, mask));
+        assert!(!same_ipv6_subnet(local, other_link, mask));
+        assert!(!same_ipv6_subnet(local, same_link, 0));
+        assert!(!same_ipv6_subnet(local, same_link, mask | 1));
+        let bytes = [
+            16,
+            libc::AF_INET6 as u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            255,
+            255,
+            255,
+            255,
+            255,
+            255,
+            255,
+            255,
+        ];
+        assert_eq!(
+            unsafe { ipv6_bytes(bytes.as_ptr().cast(), true) }.map(u128::from_be_bytes),
+            Some(mask)
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::{
     enrollment::Query,
     listener::HostAddress,
     media_udp::{Endpoint, MediaUdp},
-    rtsp_record,
+    network, rtsp_record,
     rtsp_setup_target::SetupChannel,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -20,7 +20,6 @@ use piulink_macos_capture::{
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::HashSet,
     io::{self, BufReader, Read, Write},
@@ -474,8 +473,8 @@ impl Sessions {
     pub(crate) fn launch(
         &self,
         owner: &[u8],
-        local: SocketAddr,
-        remote: IpAddr,
+        local: HostAddress,
+        remote: HostAddress,
         query: Query,
         application: LaunchApplication,
         preparation: Option<Preparation>,
@@ -537,14 +536,14 @@ impl Sessions {
             "session requires a fresh key"
         );
         let stop = Arc::new(AtomicBool::new(false));
-        let local_address = |offset| SocketAddr::new(local.ip(), self.base_port + offset);
-        let rtsp = listen(local_address(21)).context("RTSP listener")?;
+        let local_address = |offset| local.with_port(self.base_port + offset);
+        let rtsp = network::listen(local_address(21), true).context("RTSP listener")?;
         rtsp.set_nonblocking(true)?;
         let rtsp_port = rtsp.local_addr()?.port();
         let token = OsRng.next_u32();
         let ping = format!("{:016X}", OsRng.next_u64());
         let cookie: [u8; 16] = ping.as_bytes().try_into()?;
-        let client = HostAddress::from(SocketAddr::new(remote, 0));
+        let client = remote;
         let video = self
             .media
             .subscribe(local_address(9), client, cookie, true)?;
@@ -628,7 +627,7 @@ impl Sessions {
         registry.active = Some(Active {
             id,
             owner: owner.to_vec(),
-            address: remote,
+            address: remote.ip(),
             application: application_id,
             preparation,
             capture_state,
@@ -702,18 +701,6 @@ fn display_active(display: u32, headless: bool) -> bool {
     } else {
         Input::display_active(display)
     }
-}
-
-fn listen(address: SocketAddr) -> io::Result<TcpListener> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
-    socket.set_reuse_address(true)?;
-    socket.bind(&address.into())?;
-    socket.listen(16)?;
-    Ok(socket.into())
 }
 
 fn parse_key(args: &Query) -> Result<[u8; 16]> {
@@ -825,7 +812,7 @@ struct Session {
     switch_requests: mpsc::Receiver<SwitchRequest>,
     key: Zeroizing<[u8; 16]>,
     key_id: u32,
-    remote: IpAddr,
+    remote: HostAddress,
     token: u32,
     ping: String,
     id: String,
@@ -887,7 +874,7 @@ impl Session {
                 }
                 Err(error) => return Err(error.into()),
             };
-            if peer.ip() != self.remote {
+            if HostAddress::from(peer) != self.remote {
                 continue;
             }
             socket.set_nonblocking(false)?;
@@ -1639,8 +1626,8 @@ pub(crate) mod tests {
         let local = "127.0.0.1:47989".parse::<SocketAddr>().unwrap();
         let result = sessions.launch(
             b"paired",
-            local,
-            local.ip(),
+            local.into(),
+            local.into(),
             Query::new(),
             LaunchApplication::Open(Application::desktop()),
             None,

@@ -11,7 +11,8 @@ use crate::{
     enrollment_transport::{self, AUTHENTICATE, DISCOVER, TLS_HANDSHAKE},
     identity::Identity,
     input::Input,
-    microphone, paired_clients,
+    listener::HostAddress,
+    microphone, network, paired_clients,
     session::{DisplaySwitchError, LaunchApplication, Preparation, SessionDisplay, Sessions},
     transfer::{self, Receiver, SendEndpoint, SendTarget, TransferIdentity},
     virtual_displays::VirtualDisplays,
@@ -76,7 +77,7 @@ static INPUT_ACCESS_PROMPT: AtomicBool = AtomicBool::new(false);
 struct Options {
     profile: PathBuf,
     capture: PathBuf,
-    bind: Ipv4Addr,
+    bind: HostAddress,
     port: u16,
     name: String,
     display: Option<u32>,
@@ -112,7 +113,7 @@ impl Options {
             match flag.as_str() {
                 "--profile" => profile = Some(PathBuf::from(value)),
                 "--capture" => capture = Some(PathBuf::from(value)),
-                "--bind" => bind = Some(value.parse()?),
+                "--bind" => bind = Some(value.parse().context("Invalid Host bind address")?),
                 "--port" => port = value.parse()?,
                 "--name" => name = value,
                 "--microphone-device" => microphone_device = Some(value),
@@ -158,8 +159,12 @@ impl Options {
         let profile = profile.context(HELP)?;
         if headless_capture {
             ensure!(
-                bind == Some(Ipv4Addr::LOCALHOST) && port != DEFAULT_GAMESTREAM_PORT,
-                "Headless capture requires --bind 127.0.0.1 and a nondefault Host port"
+                bind.is_some_and(|address: HostAddress| {
+                    address == network::loopback_v4()
+                        || address.with_port(0)
+                            == SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))
+                }) && port != DEFAULT_GAMESTREAM_PORT,
+                "Headless capture requires --bind 127.0.0.1 or ::1 and a nondefault Host port"
             );
             ensure!(
                 display.is_none_or(|id| id == crate::session::HEADLESS_DISPLAY)
@@ -174,7 +179,7 @@ impl Options {
         Ok(Self {
             profile,
             capture,
-            bind: bind.unwrap_or(Ipv4Addr::LOCALHOST),
+            bind: bind.unwrap_or_else(network::loopback_v4),
             port,
             name,
             display,
@@ -240,12 +245,15 @@ pub(crate) fn run() -> Result<()> {
         &options.profile,
         &enrollment_transport::host_spki(&identity)?,
     )?;
-    let http =
-        TcpListener::bind((options.bind, options.port)).context("GameStream HTTP listener")?;
-    let https =
-        TcpListener::bind((options.bind, options.port - 5)).context("GameStream TLS listener")?;
-    let companion = TcpListener::bind((options.bind, options.port + COMPANION_OFFSET))
-        .context("Host Companion TLS listener")?;
+    let http = network::listen(options.bind.with_port(options.port), false)
+        .context("GameStream HTTP listener")?;
+    let https = network::listen(options.bind.with_port(options.port - 5), false)
+        .context("GameStream TLS listener")?;
+    let companion = network::listen(
+        options.bind.with_port(options.port + COMPANION_OFFSET),
+        false,
+    )
+    .context("Host Companion TLS listener")?;
     for listener in [&http, &https, &companion] {
         listener.set_nonblocking(true)?;
     }
@@ -334,7 +342,7 @@ pub(crate) fn run() -> Result<()> {
     if let Some(id) = diagnostics.host_id {
         println!("Host identity {id}");
     }
-    println!("Host ready: {}:{}", options.bind, options.port);
+    println!("Host ready: {}", options.bind.with_port(options.port));
     let command_host = host.clone();
     thread::spawn(move || command_host.commands(diagnostics));
     while !host.stopped.load(Ordering::Acquire) {
@@ -511,10 +519,10 @@ impl Drop for Advertisement {
     }
 }
 
-fn advertise(bind: Ipv4Addr, name: &str, port: u16) -> Option<Advertisement> {
+fn advertise(bind: HostAddress, name: &str, port: u16) -> Option<Advertisement> {
     // Bonjour advertises on all interfaces. A specific address offers manual
     // connections so discovery cannot advertise a listener on the wrong interface.
-    if !bind.is_unspecified() {
+    if !bind.ip().is_unspecified() {
         return None;
     }
     let mut service = ptr::null_mut();
@@ -557,7 +565,7 @@ struct Host {
     virtual_displays: Mutex<VirtualDisplays>,
     files: Option<FileTransfers>,
     name: String,
-    bind: Ipv4Addr,
+    bind: HostAddress,
     port: u16,
     connections: AtomicUsize,
     access_connections: AtomicUsize,
@@ -739,15 +747,15 @@ struct PendingApproval {
 struct DisplayLease {
     request: Uuid,
     owner: [u8; 32],
-    address: IpAddr,
-    local: IpAddr,
+    address: HostAddress,
+    local: HostAddress,
     route: ChannelRoute,
     display: u32,
     expires: Instant,
 }
 
 impl DisplayLease {
-    fn same_peer(&self, owner: [u8; 32], remote: IpAddr, local: IpAddr) -> bool {
+    fn same_peer(&self, owner: [u8; 32], remote: HostAddress, local: HostAddress) -> bool {
         self.owner == owner && self.address == remote && self.local == local
     }
 
@@ -875,12 +883,14 @@ fn certificate_owner(certificate: &[u8]) -> [u8; 32] {
 
 fn observed_channel(
     certificate: &[u8],
-    local: IpAddr,
-    remote: IpAddr,
+    local: HostAddress,
+    remote: HostAddress,
     protocol: Protocol,
 ) -> Channel {
     let route = if protocol == Protocol::TunnelCompanion {
-        if local.is_loopback() && remote.is_loopback() {
+        if matches!(local.ip(), IpAddr::V4(ip) if ip.is_loopback())
+            && matches!(remote.ip(), IpAddr::V4(ip) if ip.is_loopback())
+        {
             ChannelRoute::Tunnel
         } else {
             ChannelRoute::Unavailable
@@ -1192,7 +1202,7 @@ impl Host {
         let tls_host = self.clone();
         let auth_host = self.clone();
         Receiver::start(
-            SocketAddr::from((self.bind, files.port)),
+            self.bind.with_port(files.port),
             files.inbox.clone(),
             move || tls_host.identity.tls_for_mode(tls_host.authority.enabled()),
             move |certificate, id, token| {
@@ -1459,7 +1469,8 @@ impl Host {
             endpoints.extend(
                 peer.addresses
                     .iter()
-                    .map(|ip| SendEndpoint::lan(SocketAddr::new(*ip, transfer::PORT))),
+                    .filter_map(|address| address.parse::<HostAddress>().ok())
+                    .map(|address| SendEndpoint::lan(address.with_port(transfer::PORT))),
             );
             if endpoints.is_empty() {
                 return Err("peer_unreachable");
@@ -1582,7 +1593,7 @@ impl Host {
     fn invitation_command(&self, command: &str, payload: &str) -> Result<Value> {
         let mut access = self.access.lock().unwrap();
         let addresses = if self.port == DEFAULT_GAMESTREAM_PORT {
-            enrollment_transport::invitation_addresses(self.bind)
+            enrollment_transport::invitation_addresses(self.bind.ip())
         } else {
             Vec::new()
         };
@@ -1614,7 +1625,7 @@ impl Host {
                 let expires_at_unix_seconds = invitations_expiry()?;
                 let (address, secret) = if payload == "p2p" {
                     ensure!(
-                        self.bind.is_unspecified() || self.bind == Ipv4Addr::LOCALHOST,
+                        self.bind.ip().is_unspecified() || self.bind == network::loopback_v4(),
                         "P2P invitations require the Host to listen on 127.0.0.1"
                     );
                     let listener = if access.tunnel_listener.is_none() {
@@ -1924,15 +1935,15 @@ impl Host {
 
     fn serve(&self, mut socket: TcpStream, protocol: Protocol) -> Result<()> {
         socket.set_nonblocking(false)?;
-        let local = socket.local_addr()?;
-        let remote = socket.peer_addr()?.ip();
+        let local = HostAddress::from(socket.local_addr()?);
+        let remote = HostAddress::from(socket.peer_addr()?);
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(3)))?;
         if protocol == Protocol::Http {
             return self.request(&mut socket, local, remote, None, deadline);
         }
-        let route = observed_channel(&[], local.ip(), remote, protocol).route;
+        let route = observed_channel(&[], local, remote, protocol).route;
         if protocol == Protocol::TunnelCompanion && !self.authority.tunnel_active() {
             return Ok(());
         }
@@ -1949,13 +1960,7 @@ impl Host {
                 }
                 AUTHENTICATE if self.authority.enabled() && route != ChannelRoute::Unavailable => {
                     socket.read_exact(&mut prefix)?;
-                    return self.serve_device_access(
-                        socket,
-                        local.ip(),
-                        remote,
-                        protocol,
-                        deadline,
-                    );
+                    return self.serve_device_access(socket, local, remote, protocol, deadline);
                 }
                 TLS_HANDSHAKE => (),
                 _ => return Ok(()),
@@ -1969,7 +1974,7 @@ impl Host {
             "client certificate is not paired"
         );
         if protocol.is_companion() {
-            let channel = observed_channel(&owner, local.ip(), remote, protocol);
+            let channel = observed_channel(&owner, local, remote, protocol);
             self.companion_request(&mut stream, channel, &owner, deadline)?;
         } else {
             self.request(&mut stream, local, remote, Some(&owner), deadline)?;
@@ -1982,8 +1987,8 @@ impl Host {
     fn serve_device_access(
         &self,
         socket: TcpStream,
-        local: IpAddr,
-        remote: IpAddr,
+        local: HostAddress,
+        remote: HostAddress,
         protocol: Protocol,
         deadline: Instant,
     ) -> Result<()> {
@@ -2073,7 +2078,7 @@ impl Host {
             let event = json!({
                 "id": id.to_string(),
                 "name": approval.name,
-                "address": channel.remote.to_string(),
+                "address": network::address_text(channel.remote),
                 "fingerprint": approval.can_trust.then_some(approval.fingerprint.as_str()),
                 "canTrust": approval.can_trust,
             });
@@ -2531,8 +2536,8 @@ impl Host {
     fn request(
         &self,
         stream: &mut (impl Read + Write),
-        local: SocketAddr,
-        remote: IpAddr,
+        local: HostAddress,
+        remote: HostAddress,
         owner: Option<&[u8]>,
         deadline: Instant,
     ) -> Result<()> {
@@ -2571,7 +2576,7 @@ impl Host {
                     && paired.is_some_and(|cert| self.admitted(cert).unwrap_or(false));
                 (200, self.server_info(local, remote, paired))
             }
-            ("/pair", None) if owner.is_none() => self.legacy_pair(remote, &args),
+            ("/pair", None) if owner.is_none() => self.legacy_pair(remote.ip(), &args),
             ("/pair", Some(_)) if args.get("phrase").is_some_and(|v| v == "pairchallenge") => {
                 (200, "<paired>1</paired>".into())
             }
@@ -2620,7 +2625,7 @@ impl Host {
         );
         reply(stream, "text/xml; charset=utf-8", xml.as_bytes())?;
         if code == 200 && path == "/pair" && paired.is_some() {
-            println!("Client pairing verified: {remote}");
+            println!("Client pairing verified: {}", network::address_text(remote));
         }
         Ok(())
     }
@@ -2675,8 +2680,8 @@ impl Host {
     fn launch(
         &self,
         cert: &[u8],
-        local: SocketAddr,
-        remote: IpAddr,
+        local: HostAddress,
+        remote: HostAddress,
         args: Query,
         resume: bool,
     ) -> Result<(u16, String)> {
@@ -2688,7 +2693,7 @@ impl Host {
         }
         let protected = self.authority.enabled();
         let prepared_request = args.get("piulinkprepared").map(String::as_str);
-        let mut channel = observed_channel(cert, local.ip(), remote, Protocol::GameStreamTls);
+        let mut channel = observed_channel(cert, local, remote, Protocol::GameStreamTls);
         // The dedicated companion relay proves authorization. GameStream still
         // arrives on its standard port and must present that exact bound lease.
         if access.is_tunnel_launch(prepared_request, channel) {
@@ -2731,8 +2736,8 @@ impl Host {
             Ok(port) => Ok((
                 200,
                 format!(
-                    "<sessionUrl0>rtspenc://{}:{port}</sessionUrl0><{tag}>1</{tag}>",
-                    local.ip(),
+                    "<sessionUrl0>rtspenc://{}</sessionUrl0><{tag}>1</{tag}>",
+                    network::rtsp_authority(local, port),
                 ),
             )),
             Err(error) => {
@@ -2742,11 +2747,11 @@ impl Host {
         }
     }
 
-    fn server_info(&self, local: SocketAddr, remote: IpAddr, paired: bool) -> String {
+    fn server_info(&self, local: HostAddress, remote: HostAddress, paired: bool) -> String {
         let app = self.sessions.current_application().unwrap_or(0);
         let codecs = self.sessions.codecs();
         let mac = paired
-            .then(|| enrollment_transport::wake_mac(local.ip(), remote))
+            .then(|| enrollment_transport::wake_mac(local.ip(), remote.ip()))
             .flatten();
         let state = if app == 0 {
             "SUNSHINE_SERVER_FREE"
@@ -2761,7 +2766,7 @@ impl Host {
             "<PiuLinkSessionClipboard>{}</PiuLinkSessionClipboard>",
             "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
             "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
-        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.ip(), u8::from(self.authority.enabled()), mac.as_deref().unwrap_or("00:00:00:00:00:00"), u8::from(self.clipboard.is_some()), u8::from(paired), app, state,
+        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.advertised_ipv4(), u8::from(self.authority.enabled()), mac.as_deref().unwrap_or("00:00:00:00:00:00"), u8::from(self.clipboard.is_some()), u8::from(paired), app, state,
         codecs.flags(), codecs.max_hevc_luma())
     }
 }
@@ -3318,7 +3323,7 @@ mod tests {
             use_probe: Mutex::new(None),
         });
         let host = Arc::new(host);
-        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let address = network::loopback_v4();
         let channel = observed_channel(client_cert.as_ref(), address, address, Protocol::Companion);
         let session = Uuid::new_v4();
 
@@ -3496,8 +3501,8 @@ mod tests {
 
     #[test]
     fn display_lease_binds_owner_ip_nonce_and_expires_once() {
-        let address: IpAddr = "127.0.0.1".parse().unwrap();
-        let other_address: IpAddr = "127.0.0.2".parse().unwrap();
+        let address: HostAddress = "127.0.0.1".parse().unwrap();
+        let other_address: HostAddress = "127.0.0.2".parse().unwrap();
         let channel = Channel {
             owner: [5; 32],
             local: address,
@@ -3561,7 +3566,7 @@ mod tests {
 
     #[test]
     fn tunnel_preparation_requires_exact_launch_lease_and_cannot_be_reused() {
-        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let address = network::loopback_v4();
         let lan = observed_channel(b"certificate", address, address, Protocol::GameStreamTls);
         let tunnel = observed_channel(b"certificate", address, address, Protocol::TunnelCompanion);
         assert_ne!(lan.route, tunnel.route);
@@ -3727,7 +3732,7 @@ mod tests {
                 files
             }),
             name: "Test host".into(),
-            bind: Ipv4Addr::LOCALHOST,
+            bind: network::loopback_v4(),
             port: 47989,
             connections: AtomicUsize::new(0),
             access_connections: AtomicUsize::new(0),
@@ -3796,8 +3801,8 @@ mod tests {
         let channel = |cert| {
             observed_channel(
                 cert,
-                Ipv4Addr::LOCALHOST.into(),
-                Ipv4Addr::LOCALHOST.into(),
+                network::loopback_v4(),
+                network::loopback_v4(),
                 Protocol::TunnelCompanion,
             )
         };
@@ -3978,7 +3983,7 @@ mod tests {
             None,
         );
         let session = Uuid::new_v4();
-        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let address = network::loopback_v4();
         let channel = observed_channel(peer.as_ref(), address, address, Protocol::Companion);
         let drained = crate::session::tests::start_prepared_fixture(
             &host.sessions,
@@ -4080,7 +4085,7 @@ mod tests {
             json!({"ok":true,"available":true,"displays":[{"id":1280,"width":1280,"height":720,"fps":60}]})
         );
         let request = Uuid::new_v4();
-        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let address = network::loopback_v4();
         let owner = b"virtual fixture";
         let channel = observed_channel(owner, address, address, Protocol::Companion);
         host.access.lock().unwrap().prepare(request, channel, 1280);
@@ -4117,9 +4122,9 @@ mod tests {
                 "ok":true,"enabled":false,"deviceId":null,"deviceName":null,"active":false
             })
         );
-        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let address = network::loopback_v4();
         let channel = observed_channel(client_cert.as_ref(), address, address, Protocol::Companion);
-        let loopback = host.server_info(SocketAddr::new(address, 48000), address, true);
+        let loopback = host.server_info(address, address, true);
         assert!(loopback.contains("<PairStatus>1</PairStatus>"));
         assert!(loopback.contains("<mac>00:00:00:00:00:00</mac>"));
         for body in [
@@ -4146,7 +4151,7 @@ mod tests {
             let mut stream = io::Cursor::new(bytes);
             host.request(
                 &mut stream,
-                SocketAddr::new(address, 48000),
+                address,
                 address,
                 owner,
                 Instant::now() + REQUEST_TIMEOUT,
@@ -4389,6 +4394,13 @@ mod tests {
                 .unwrap()
                 .headless_capture
         );
+        assert!(
+            parse(Some("::1"), "49180", &profile, &[])
+                .unwrap()
+                .headless_capture
+        );
+        assert!(parse(Some("::"), "49180", &profile, &[]).is_err());
+        assert!(parse(Some("::1%1"), "49180", &profile, &[]).is_err());
         assert!(parse(None, "49180", &profile, &[]).is_err());
         assert!(parse(Some("0.0.0.0"), "49180", &profile, &[]).is_err());
         assert!(parse(localhost, "47989", &profile, &[]).is_err());

@@ -37,6 +37,8 @@ mod identity;
 #[cfg(target_os = "macos")]
 mod microphone;
 #[cfg(target_os = "macos")]
+mod network;
+#[cfg(target_os = "macos")]
 #[path = "../../../host/src/paired_clients.rs"]
 #[allow(dead_code)]
 mod paired_clients;

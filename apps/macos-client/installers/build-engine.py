@@ -70,6 +70,7 @@ def main():
     run(sys.executable, ROOT / "packages/client-core/key-mapping/prepare-qt.py", source)
     brand_engine(source, out / "PiuLink.iconset")
     run("git", "apply", Path(__file__).with_name("receiver-headless-loopback.patch").resolve(), cwd=source)
+    run("git", "apply", Path(__file__).with_name("receiver-ipv6.patch").resolve(), cwd=source)
     lib = source / "PiuLinkCore"
     run(sys.executable, CORE / "apple.py", "macos", lib)
     with (source / "app/app.pro").open("a") as f:

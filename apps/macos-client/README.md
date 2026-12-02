@@ -34,6 +34,8 @@ Mac Host 可将当前串流的手柄按键、方向键、摇杆和扳机映射�
 
 「本机被控 → 远程唤醒」显示当前供电状态的网络访问唤醒设置，以及活动 IPv4 网卡的 MAC 地址。Mac 的网络访问唤醒取决于电源、网卡和网络环境，可在 macOS 的「电池」或「节能」设置中调整。
 
+Mac Host 同时监听 IPv4 和 IPv6。另一台 Mac 可以通过「我的设备 → 发现设备」找到它，也可以手动输入「本机被控」列出的地址。使用链路本地 IPv6 地址时，Bonjour 会使用接收端的网络接口确定地址范围。
+
 在「设备授权」打开保护后，客户端可通过连接密码或主机主人批准连接。首次连接时，从这台 Mac 的「主机标识」核对客户端显示的标识。选择「仅允许本次」签发单次连接许可，选择「信任此设备」还需完成 macOS 的本机身份验证。关闭保护时恢复 PIN 配对。
 
 启用设备授权后，在「直连邀请」选择客户端可访问的局域网 IPv4 地址，生成两分钟有效的链接。复制链接后，客户端可通过「我的设备」添加这台 Mac。受邀设备仍需通过密码或主机确认。重新生成或撤销会让旧链接失效。
@@ -77,6 +79,7 @@ python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64
 ```sh
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --verify-audio --verify-session-management --verify-device-management
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --codec hevc --verify-audio
+python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --ipv6 --verify-audio --verify-protected-access
 ```
 
 加入 `--verify-protected-access` 可验证受保护设备授权。测试在临时配置里批准一次，使用许可启动实际串流，并在断开后确认同一启动租约无法重用。

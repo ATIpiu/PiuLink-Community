@@ -1,3 +1,4 @@
+use crate::{listener::HostAddress, network::address_text};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use rand::{rngs::OsRng, RngCore};
@@ -7,7 +8,6 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Read, Write},
-    net::IpAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -38,7 +38,7 @@ pub(super) struct Peer {
     pub(super) device_id: String,
     name: String,
     pub(super) token: String,
-    pub(super) addresses: Vec<IpAddr>,
+    pub(super) addresses: Vec<String>,
 }
 
 impl Peer {
@@ -110,10 +110,12 @@ impl TransferPeers {
                                     .decode(&peer.token)
                                     .is_ok_and(|bytes| Zeroizing::new(bytes).len() == 32)
                                 && peer.addresses.len() <= MAX_ADDRESSES
-                                && peer
-                                    .addresses
-                                    .iter()
-                                    .all(|address| receiver_address(*address) == Some(*address))
+                                && peer.addresses.iter().all(|address| {
+                                    address.parse::<HostAddress>().is_ok_and(|parsed| {
+                                        receiver_address(parsed).as_deref()
+                                            == Some(address.as_str())
+                                    })
+                                })
                         }),
                     "Invalid file-transfer peer registry entry"
                 );
@@ -132,7 +134,7 @@ impl TransferPeers {
         &self,
         certificate: &[u8],
         request: PairRequest,
-        observed_address: Option<IpAddr>,
+        observed_address: Option<HostAddress>,
     ) -> Result<Option<Zeroizing<String>>> {
         let Some(device_id) = request.device_id else {
             return Ok(None);
@@ -156,7 +158,7 @@ impl TransferPeers {
             .chain(
                 previous
                     .into_iter()
-                    .flat_map(|peer| peer.addresses.iter().copied()),
+                    .flat_map(|peer| peer.addresses.iter().cloned()),
             )
             .fold(Vec::new(), |mut addresses, address| {
                 if addresses.len() < MAX_ADDRESSES && !addresses.contains(&address) {
@@ -305,6 +307,26 @@ mod tests {
     }
 
     #[test]
+    fn persists_scoped_ipv6_alongside_existing_ipv4_peer_routes() {
+        let profile = tempfile::tempdir().unwrap();
+        let cert = b"current pairing";
+        let peers = TransferPeers::open(profile.path()).unwrap();
+        for address in ["192.168.18.2", "fe80::1%7", "fe80::1%8"] {
+            peers
+                .bind(
+                    cert,
+                    request("paired-client", "Client"),
+                    Some(address.parse().unwrap()),
+                )
+                .unwrap();
+        }
+        drop(peers);
+        let peers = TransferPeers::open(profile.path()).unwrap();
+        let peer = peers.get(&peer_id(cert)).unwrap();
+        assert_eq!(peer.addresses, ["fe80::1%8", "fe80::1%7", "192.168.18.2"]);
+    }
+
+    #[test]
     fn coalesces_observed_lan_addresses_and_excludes_loopback() {
         let profile = tempfile::tempdir().unwrap();
         let peers = TransferPeers::open(profile.path()).unwrap();
@@ -314,7 +336,7 @@ mod tests {
                 .bind(
                     cert,
                     request("android-12345678", "Phone"),
-                    Some(IpAddr::from([192, 168, 18, last])),
+                    Some(format!("192.168.18.{last}").parse().unwrap()),
                 )
                 .unwrap();
         }
@@ -331,7 +353,7 @@ mod tests {
             peers.get(&peer_id(cert)).unwrap().addresses,
             (3..=10)
                 .rev()
-                .map(|last| IpAddr::from([192, 168, 18, last]))
+                .map(|last| format!("192.168.18.{last}"))
                 .collect::<Vec<_>>()
         );
         assert!(peers
@@ -374,7 +396,6 @@ fn valid_name(name: &str) -> bool {
     (1..=80).contains(&name.encode_utf16().count()) && !name.chars().any(char::is_control)
 }
 
-fn receiver_address(address: IpAddr) -> Option<IpAddr> {
-    let address = address.to_canonical();
-    (!address.is_loopback() && !address.is_unspecified()).then_some(address)
+fn receiver_address(address: HostAddress) -> Option<String> {
+    (!address.ip().is_loopback() && !address.ip().is_unspecified()).then(|| address_text(address))
 }

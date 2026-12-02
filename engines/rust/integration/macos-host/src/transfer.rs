@@ -1,5 +1,5 @@
 //! The paired TLS-v2 file transport shared with the Windows and mobile endpoints.
-use crate::enrollment_transport::local_route;
+use crate::{enrollment_transport::local_route, listener::HostAddress, network};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
@@ -453,11 +453,11 @@ fn connect_peer<'a>(
         check_active(closed, total)?;
     }
     let socket = TcpStream::connect_timeout(&address, CONNECT)?;
-    let local = socket.local_addr()?.ip();
+    let local = HostAddress::from(socket.local_addr()?);
     let eligible = if route_closed.is_some() {
-        local.is_loopback() && address.ip().is_loopback()
+        local.ip().is_loopback() && address.ip().is_loopback()
     } else {
-        local_route(local, address.ip())
+        local_route(local, HostAddress::from(address))
     };
     ensure!(eligible, "file transfer requires an authorized route");
     let mut socket = TransferSocket::new(socket, canceled, route_closed, total)?;
@@ -490,7 +490,7 @@ impl Receiver {
         tls: impl Fn() -> Result<ServerTls> + Send + Sync + 'static,
         authorize: impl Fn(&[u8], &str, &str) -> bool + Send + Sync + 'static,
     ) -> Result<Self> {
-        let listener = TcpListener::bind(bind).context("file transfer listener")?;
+        let listener = network::listen(bind, false).context("file transfer listener")?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
         let stopped = Arc::new(AtomicBool::new(false));
@@ -499,7 +499,7 @@ impl Receiver {
         let worker = thread::Builder::new()
             .name("piulink-files".into())
             .spawn(move || {
-                let mut clients: Vec<(std::net::IpAddr, JoinHandle<()>)> = Vec::new();
+                let mut clients: Vec<(HostAddress, JoinHandle<()>)> = Vec::new();
                 while !worker_stopped.load(Ordering::Acquire) {
                     let mut index = 0;
                     while index < clients.len() {
@@ -510,14 +510,15 @@ impl Receiver {
                         }
                     }
                     if let Ok((socket, peer)) = listener.accept() {
+                        let peer = HostAddress::from(peer);
                         let allowed = socket
                             .local_addr()
-                            .is_ok_and(|local| local_route(local.ip(), peer.ip()));
+                            .is_ok_and(|local| local_route(HostAddress::from(local), peer));
                         if allowed
                             && clients.len() < 8
                             && clients
                                 .iter()
-                                .filter(|(address, _)| *address == peer.ip())
+                                .filter(|(address, _)| *address == peer)
                                 .count()
                                 < 2
                         {
@@ -530,7 +531,7 @@ impl Receiver {
                                     let _ = handle_receive(socket, inbox, tls, authorize, &stopped);
                                 })
                             {
-                                clients.push((peer.ip(), worker));
+                                clients.push((peer, worker));
                             }
                         }
                     } else {
@@ -836,6 +837,15 @@ mod tests {
 
     #[test]
     fn pinned_mutual_tls_commits_without_overwriting_and_rejects_unpaired_or_partial_files() {
+        pinned_transfer("127.0.0.1:0", "127.0.0.1");
+    }
+
+    #[test]
+    fn dual_stack_receiver_negotiates_pinned_mutual_tls_on_ipv6() {
+        pinned_transfer("[::]:0", "::1");
+    }
+
+    fn pinned_transfer(bind: &str, client_target: &str) {
         let fixtures = tempfile::tempdir().unwrap();
         let root = fixtures.path();
         let receiver_profile = profile(root, "receiver");
@@ -861,7 +871,7 @@ mod tests {
         let valid = Arc::new(AtomicBool::new(true));
         let receiver_valid = valid.clone();
         let listener = Receiver::start(
-            "127.0.0.1:0".parse().unwrap(),
+            bind.parse().unwrap(),
             inbox.clone(),
             move || receiver.tls(),
             move |cert, id, secret| {
@@ -872,7 +882,8 @@ mod tests {
             },
         )
         .unwrap();
-        let endpoints = [SendEndpoint::lan(listener.local_addr())];
+        let address = SocketAddr::new(client_target.parse().unwrap(), listener.local_addr().port());
+        let endpoints = [SendEndpoint::lan(address)];
         let stopped = AtomicBool::new(false);
         let send = |fingerprint, token: &str, canceled: &AtomicBool| {
             send_file(

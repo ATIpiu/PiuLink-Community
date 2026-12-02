@@ -107,15 +107,15 @@ class Process:
                 self.process.wait()
 
 
-def available_loopback_port():
+def available_loopback_port(address, family):
     for _ in range(32):
         port = 41000 + secrets.randbelow(5000)
         try:
             with ExitStack() as stack:
                 for transport, offsets in ((socket.SOCK_STREAM, (-5, 0, 21, 22)), (socket.SOCK_DGRAM, (9, 10, 11))):
                     for offset in offsets:
-                        listener = stack.enter_context(socket.socket(socket.AF_INET, transport))
-                        listener.bind(("127.0.0.1", port + offset))
+                        listener = stack.enter_context(socket.socket(family, transport))
+                        listener.bind((address, port + offset))
             return port
         except OSError:
             continue
@@ -127,6 +127,7 @@ def main():
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--port", type=int, help="port for the temporary Host (headless tests choose an isolated port)")
     parser.add_argument("--headless", action="store_true", help="decode synthetic video without a desktop display")
+    parser.add_argument("--ipv6", action="store_true", help="run the Host and Client over IPv6 loopback")
     parser.add_argument("--codec", choices=("h264", "hevc"), default="h264")
     parser.add_argument("--display-id", type=int, help="capture a specific active macOS display")
     parser.add_argument("--verify-audio", action="store_true",
@@ -145,10 +146,13 @@ def main():
         parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
     if args.verify_protected_access and not args.headless:
         parser.error("Protected-access verification requires --headless and a temporary profile.")
-    port = args.port if args.port is not None else available_loopback_port() if args.headless else 47989
+    address, family = ("::1", socket.AF_INET6) if args.ipv6 else ("127.0.0.1", socket.AF_INET)
+    port = args.port if args.port is not None else available_loopback_port(address, family) if args.headless else 47989
     if not 1024 <= port <= 65500:
         parser.error("The Host port must be between 1024 and 65500.")
-    endpoint = "127.0.0.1" if port == 47989 else f"127.0.0.1:{port}"
+    endpoint = f"[{address}]" if args.ipv6 else address
+    if port != 47989:
+        endpoint = f"{endpoint}:{port}"
     processes = []
     with tempfile.TemporaryDirectory(prefix="piulink-loopback-") as temporary:
         home = Path(temporary)
@@ -192,7 +196,7 @@ def main():
         display = ["--display-id", str(args.display_id)] if args.display_id is not None else []
         test_mode = ["--headless-capture"] if args.headless else []
         server = launch(host / "PiuLinkHost", "--profile", home / "host", "--capture", capture,
-                        "--bind", "127.0.0.1", "--port", str(port),
+                        "--bind", address, "--port", str(port),
                         "--name", f"PiuLink Loopback {secrets.token_hex(4)}", *display, *test_mode)
         try:
             server.expect(r"^Host ready: ", 30)
@@ -202,7 +206,7 @@ def main():
             pairing.process.stdin.close()
             nonce = server.expect(r"Pairing request ([0-9A-Fa-f-]{36})\.", 35)[1]
             server.send(f"{nonce} {pin}")
-            server.expect(r"^Client pairing verified: 127\.0\.0\.1", 20)
+            server.expect(rf"^Client pairing verified: {re.escape(address)}(?:\s|$)", 20)
             if args.headless:
                 pairing.success(15)
             else:
@@ -226,7 +230,7 @@ def main():
             if args.verify_protected_access:
                 from host_loopback_access import ProtectedAccess
                 display_id = displays[0]["id"]
-                protected_access = ProtectedAccess(server, home, port, display_id)
+                protected_access = ProtectedAccess(server, home, port, display_id, address)
                 first_lease = protected_access.verify_and_prepare()
                 print("Protected Host rejected denied or reused approval and accepted a one-time permit", flush=True)
 
@@ -314,7 +318,7 @@ def main():
                     return response["devices"]
 
                 def require_idle():
-                    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    connection = http.client.HTTPConnection(address, port, timeout=5)
                     try:
                         connection.request("GET", "/serverinfo")
                         info = ET.fromstring(connection.getresponse().read())

@@ -290,7 +290,7 @@ internal sealed class MacHostRuntime : IDisposable
                 UseShellExecute = false,
                 ArgumentList =
                 {
-                    "--profile", profile, "--capture", CapturePath, "--bind", "0.0.0.0",
+                    "--profile", profile, "--capture", CapturePath, "--bind", "::",
                     "--port", Port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--name", Dns.GetHostName(),
                     "--file-inbox", FileInbox
                 }
@@ -1123,8 +1123,10 @@ internal sealed class MacHostRuntime : IDisposable
                 .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
                 .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
                 .Select(entry => entry.Address)
-                .Where(address => address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address))
-                .Distinct();
+                .Where(address => !IPAddress.IsLoopback(address) && (address.AddressFamily == AddressFamily.InterNetwork ||
+                    address.AddressFamily == AddressFamily.InterNetworkV6 && !address.IsIPv6LinkLocal && !address.IsIPv6Multicast))
+                .Distinct()
+                .OrderBy(address => address.AddressFamily == AddressFamily.InterNetworkV6);
             return string.Join("、", addresses);
         }
         catch (NetworkInformationException) { return string.Empty; }
