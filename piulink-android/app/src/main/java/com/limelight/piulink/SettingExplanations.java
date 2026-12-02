@@ -30,7 +30,6 @@ final class SettingExplanations {
             case "checkbox_gamepad_touchpad_as_mouse": return R.string.why_checkbox_gamepad_touchpad_as_mouse;
             case "checkbox_gamepad_motion_sensors": return R.string.why_checkbox_gamepad_motion_sensors;
             case "checkbox_gamepad_motion_fallback": return R.string.why_checkbox_gamepad_motion_fallback;
-            case "checkbox_remote_pinch_scroll": return R.string.remote_pinch_help;
             case "checkbox_touchscreen_trackpad": return R.string.why_checkbox_touchscreen_trackpad;
             case "list_touchpad_pointer_speed": return R.string.why_list_touchpad_pointer_speed;
             case "checkbox_auto_text_keyboard": return R.string.why_checkbox_auto_text_keyboard;
