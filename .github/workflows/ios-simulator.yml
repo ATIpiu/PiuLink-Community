@@ -5,7 +5,10 @@ on:
     branches: [main, codex/ios-download, codex/ios-simulator-validation, codex/ios-peer-qa]
     paths:
       - 'apps/ios-client/**'
+      - 'engines/rust/integration/**'
       - 'packages/client-core/key-mapping/**'
+      - 'packages/client-core/qt-access/PLAppleDeviceKey.*'
+      - 'packages/client-security/**'
       - 'packages/direct-tunnel/**'
       - '.github/workflows/ios-simulator.yml'
 permissions:
@@ -24,10 +27,10 @@ jobs:
           cache-dependency-path: packages/direct-tunnel/go.sum
       - name: Cache simulator application across UI test revisions
         id: sim-app
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/piulink-simulator-app.zip
-          key: ios-sim-macos15-v1-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.png', 'packages/direct-tunnel/**') }}
+          key: ios-sim-macos15-v2-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.png', 'engines/rust/integration/**', 'packages/client-core/key-mapping/**', 'packages/client-core/qt-access/PLAppleDeviceKey.*', 'packages/client-security/**', 'packages/direct-tunnel/**') }}
       - name: Prepare pinned PiuLink sources
         if: steps.sim-app.outputs.cache-hit != 'true'
         run: |
@@ -54,13 +57,16 @@ jobs:
           xcrun simctl bootstatus "$device" -b
           if [[ ! -f "$HOME/piulink-simulator-app.zip" ]]; then
             cd "$RUNNER_TEMP/iphone"
-            xcodebuild -quiet -project Moonlight.xcodeproj -scheme Moonlight -configuration Debug -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/derived" CODE_SIGNING_ALLOWED=NO build
+            xcodebuild -quiet -project Moonlight.xcodeproj -scheme Moonlight -configuration Debug -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/derived" CODE_SIGNING_ALLOWED=NO ENABLE_DEBUG_DYLIB=NO build
             app=("$RUNNER_TEMP"/derived/Build/Products/Debug-iphonesimulator/*.app)
             ditto -c -k --keepParent "${app[0]}" "$HOME/piulink-simulator-app.zip"
           fi
           mkdir -p "$RUNNER_TEMP/installed"
           ditto -x -k "$HOME/piulink-simulator-app.zip" "$RUNNER_TEMP/installed"
-          xcrun simctl install "$device" "$RUNNER_TEMP"/installed/*.app
+          apps=("$RUNNER_TEMP"/installed/*.app)
+          [[ ${#apps[@]} = 1 && -d "${apps[0]}" ]]
+          bash "$GITHUB_WORKSPACE/apps/ios-client/verify-rust-link.sh" "${apps[0]}"
+          xcrun simctl install "$device" "${apps[0]}"
           xcrun simctl launch "$device" labs.atipiu.piulink.ios
           sleep 8
           xcrun simctl spawn "$device" launchctl list | awk '/labs[.]atipiu[.]piulink[.]ios/ && $1 ~ /^[0-9]+$/ {alive=1} END{exit !alive}'
@@ -70,7 +76,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/piulink-simulator-app.zip
-          key: ios-sim-macos15-v1-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.png', 'packages/direct-tunnel/**') }}
+          key: ${{ steps.sim-app.outputs.cache-primary-key }}
       - name: Exercise native controls with XCTest
         working-directory: apps/ios-client/simulator-tests
         run: |

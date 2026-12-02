@@ -75,7 +75,7 @@ mod client_video_final_gate;
 #[cfg(any(target_os = "windows", test))]
 #[path = "../wire/android_video_reassembly.rs"]
 mod client_video_reassembly;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "ios", test))]
 mod client_opus_sdp;
 #[cfg(any(target_os = "windows", test))]
 mod client_pacer;

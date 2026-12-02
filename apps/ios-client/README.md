@@ -1,12 +1,15 @@
-# PiuLink iPhone / iPad 控制端 0.1.9
+# PiuLink iPhone / iPad 控制端 0.1.12
 
 公开预览附带未签名的 ARM64 IPA，适用于 iOS / iPadOS 15 及以上。在设备上安装时需自行签名。尚未在 iPhone 或 iPad 真机上验收。
 
 以固定提交的 [Moonlight iOS](https://github.com/moonlight-stream/moonlight-ios/tree/02dc9780496eeeac6d01c8bbdccb8b6fe71ef28a) 为基础，复用原生发现、证书配对、应用库、视频解码和触控输入。PiuLink 补丁提供独立的 iOS 应用标识、主屏图标、Windows/Linux 配对指引和手动添加主机的错误反馈。首次联调在同一局域网进行。
 
-在 Mac 上从仓库根目录运行：
+iOS 控制端静态链接 `PiuLinkCore.xcframework`。Rust 核心负责 RTP 分片丢失恢复、视频帧组装、NAL 解析、RTSP 消息解析和 Opus 声道协商。设备和模拟器构建会检查最终程序中的 Rust 符号。
+
+在安装了 Xcode、Go 和 Rust 的 Mac 上从仓库根目录运行：
 
 ```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
 python3 apps/ios-client/prepare.py work/piulink-iphone
 open work/piulink-iphone/Moonlight.xcodeproj
 ```
