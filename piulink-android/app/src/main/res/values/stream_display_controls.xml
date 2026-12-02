@@ -16,4 +16,14 @@
     <string name="stream_session_resolution_explained">Changes the Windows desktop and streamed video resolution together.</string>
     <string name="stream_session_resolution_changing">Changing resolution…</string>
     <string name="stream_device_frame_rate_changing">Changing frame rate…</string>
+    <string name="stream_virtual_extension">Extra virtual display</string>
+    <string name="stream_virtual_extension_explained">Adds a Windows display for this stream and keeps the physical displays active.</string>
+    <string name="stream_virtual_extension_move_to_physical">Switch to a physical display before closing this one.</string>
+    <string name="stream_virtual_extension_open">Add</string>
+    <string name="stream_virtual_extension_close">Close</string>
+    <string name="stream_virtual_extension_opening">Adding virtual display…</string>
+    <string name="stream_virtual_extension_closing">Closing virtual display…</string>
+    <string name="stream_virtual_extension_switch">Switch to the virtual display</string>
+    <string name="stream_device_frame_rate_value">Frame rate · %1$d FPS</string>
+    <string name="stream_mode_fps">%1$d FPS</string>
 </resources>

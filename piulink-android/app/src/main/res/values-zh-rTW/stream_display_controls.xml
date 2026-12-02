@@ -16,4 +16,14 @@
     <string name="stream_session_resolution_explained">同時調整 Windows 桌面和串流畫面的解析度。</string>
     <string name="stream_session_resolution_changing">正在切換解析度…</string>
     <string name="stream_device_frame_rate_changing">正在切換影格率…</string>
+    <string name="stream_virtual_extension">額外虛擬螢幕</string>
+    <string name="stream_virtual_extension_explained">在這次串流中新增一個螢幕，實體螢幕繼續顯示。</string>
+    <string name="stream_virtual_extension_move_to_physical">先切回實體螢幕，再關閉這個虛擬螢幕。</string>
+    <string name="stream_virtual_extension_open">新增</string>
+    <string name="stream_virtual_extension_close">關閉</string>
+    <string name="stream_virtual_extension_opening">正在新增虛擬螢幕…</string>
+    <string name="stream_virtual_extension_closing">正在關閉虛擬螢幕…</string>
+    <string name="stream_virtual_extension_switch">切換到額外虛擬螢幕</string>
+    <string name="stream_device_frame_rate_value">幀率 · %1$d FPS</string>
+    <string name="stream_mode_fps">%1$d FPS</string>
 </resources>

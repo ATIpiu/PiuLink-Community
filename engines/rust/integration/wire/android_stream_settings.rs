@@ -6,7 +6,7 @@ pub struct StreamMode {
     fps: i32,
 }
 
-const MAX_CHOICES: usize = 8;
+const MAX_CHOICES: usize = 12;
 
 fn choices(
     current: StreamMode,
@@ -18,9 +18,9 @@ fn choices(
     }
     let long_edge = current.width.max(current.height);
     let (mut values, count) = if frame_rates {
-        ([24, 30, 45, 60, 90, 120, 144, current.fps], 8)
+        ([24, 30, 45, 60, 90, 120, 144, 165, 180, 200, 240, current.fps], MAX_CHOICES)
     } else {
-        ([1280, 1920, 2560, 3840, long_edge, 0, 0, 0], 5)
+        ([1280, 1920, 2560, 3840, long_edge, 0, 0, 0, 0, 0, 0, 0], 5)
     };
     let values = &mut values[..count];
     values.sort_unstable();
@@ -52,7 +52,7 @@ fn choices(
 }
 
 /// # Safety
-/// Output points to space for eight writable, aligned StreamMode values.
+/// Output points to space for twelve writable, aligned StreamMode values.
 #[no_mangle]
 pub unsafe extern "C" fn pl_android_stream_mode_choices(
     width: i32,
@@ -102,9 +102,9 @@ mod tests {
             }
         );
         assert_eq!(out[2], current);
-        assert_eq!(choices(current, true, &mut out), 7);
+        assert_eq!(choices(current, true, &mut out), 11);
         assert_eq!(out[5], current);
-        assert_eq!(out[6].fps, 144);
+        assert_eq!(out.map(|mode| mode.fps)[6..11], [144, 165, 180, 200, 240]);
     }
 
     #[test]
@@ -118,7 +118,7 @@ mod tests {
         assert_eq!(choices(current, false, &mut out), 5);
         assert_eq!((out[0].width, out[0].height), (576, 1280));
         assert_eq!(out[2], current);
-        assert_eq!(choices(current, true, &mut out), 8);
+        assert_eq!(choices(current, true, &mut out), 12);
         assert_eq!(out[3].fps, 50);
         assert_eq!(choices(StreamMode::default(), false, &mut out), 0);
     }

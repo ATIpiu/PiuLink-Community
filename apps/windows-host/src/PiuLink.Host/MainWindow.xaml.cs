@@ -168,6 +168,7 @@ public partial class MainWindow : Window
         _displayCompanion.MicrophoneInUse = DisplayRecoveryJournal.ProbeVirtualMicrophone;
         _displayCompanion.EnsureMicrophone = DisplayRecoveryJournal.EnsureSessionMicrophone;
         _displayCompanion.SessionDisplays = HandleSessionDisplaysAsync;
+        _displayCompanion.ManagedVirtualDisplay = GetManagedVirtualDisplayInventoryAsync;
         _displayCompanion.SessionClipboard = async (owner, sessionId, sequence, text, token) =>
         {
             var credential = ReadSunshineCredential();
@@ -1979,6 +1980,8 @@ public partial class MainWindow : Window
                     }
                     _bundledIdleLayoutChecked = current.Layout;
                 }
+                if (!overview.HasActiveStreams && !overview.HasCurrentApplication)
+                    await NormalizeIdleManagedDisplayAsync(credential);
                 if (!_virtualApplicationsRegistered && !overview.HasActiveStreams) {
                     await _sunshineApi.RemoveManagedVirtualApplicationsAsync(credential.Username, credential.Secret);
                     _virtualApplicationsRegistered = true;
@@ -2662,13 +2665,23 @@ public partial class MainWindow : Window
             if (entry == null || !DisplayRecoveryJournal.OwnsStream(owner, command.SessionId) ||
                 status.Streams != 1) throw new UnauthorizedAccessException();
             var key = entry.CaptureKey;
+            var managedStatus = await ProbeManagedDisplayAsync(credential, token);
             SunshineApiClient.VideoSize? encoded = null;
             Task<SunshineApiClient.VideoSize> VideoMode(SunshineApiClient.VideoSize? size) =>
                 _sunshineApi.LiveVideoModeAsync(command.SessionId, owner, credential.Username, credential.Secret, size, CancellationToken.None);
             if (command.Action != "list")
             {
                 if (key == null) throw new InvalidOperationException("output_protected");
-                if (command.Action == "capture") {
+                if (entry.ManagedVirtual?.SuperScreen == true && command.Action is "capture" or "enable")
+                    throw new InvalidOperationException("output_protected");
+                if (command.Action is "extend-virtual" or "close-virtual-extension") {
+                    if (!await _sunshineApi.MatchesLiveSessionAsync(command.SessionId, owner, credential.Username, credential.Secret, token))
+                        throw new UnauthorizedAccessException();
+                    entry = command.Action == "extend-virtual"
+                        ? await OpenManagedVirtualExtensionAsync(entry, key, credential, token)
+                        : await CloseManagedVirtualExtensionAsync(entry, key, credential);
+                }
+                else if (command.Action == "capture") {
                     var state = await _sunshineApi.GetDisplayStateAsync(credential.Username, credential.Secret, token);
                     var target = state.Displays.SingleOrDefault(d => d.Bounds != null &&
                         string.Equals(d.DeviceId, command.Key, StringComparison.OrdinalIgnoreCase));
@@ -2718,11 +2731,24 @@ public partial class MainWindow : Window
                         throw new InvalidOperationException("display_mode_unavailable", resizeError);
                     }
                 }
-                else if (command.Action == "create") await _virtualDisplayControl.CreateOutputAsync(key, command.ExpectedCount!.Value, token);
-                else DisplayTopologyService.SetSessionOutput(key, command.Key!, command.Action == "enable", original: entry.Desktop);
+                else if (command.Action == "create")
+                {
+                    if (managedStatus.Available) throw new InvalidOperationException("output_protected");
+                    await _virtualDisplayControl.CreateOutputAsync(key, command.ExpectedCount!.Value, token);
+                }
+                else
+                {
+                    if ((managedStatus.Available || entry.ManagedVirtual != null) &&
+                        DisplayTopologyService.ManagedVirtualTargets(DisplayRecoveryJournal.ManagedVirtualAdapterInstance)
+                            .Any(target => target.Key == command.Key))
+                        throw new InvalidOperationException("output_protected");
+                    DisplayTopologyService.SetSessionOutput(key, command.Key!, command.Action == "enable", original: entry.Desktop);
+                }
             }
             var outputs = DisplayTopologyService.SessionOutputs(key);
-            var capability = _virtualDisplayControl.GetCreationCapability(outputs);
+            var capability = managedStatus.Available
+                ? (Count: (int?)null, Status: "managed")
+                : _virtualDisplayControl.GetCreationCapability(outputs);
             var capture = outputs.SingleOrDefault(o => o.Capture && o.Active);
             var desktop = capture != null && (status.LiveVideoResize || capture.Virtual)
                 ? DisplayTopologyService.GetCaptureDesktopMode(key) : null;
@@ -2731,7 +2757,9 @@ public partial class MainWindow : Window
                 try { encoded = await VideoMode(null); }
                 catch (HttpRequestException) { /* The first encoded keyframe may still be pending. */ }
             }
-            return new(outputs, capability.Count, capability.Status, virtualDesktop, encoded, status.LiveVideoResize ? desktop : null);
+            var extension = ReadManagedVirtualExtension(entry, outputs, managedStatus.Available);
+            return new(outputs, capability.Count, capability.Status, virtualDesktop, encoded,
+                status.LiveVideoResize ? desktop : null, extension);
         }
         finally { _remoteDisplayApplyGate.Release(); }
     }
@@ -2813,13 +2841,16 @@ public partial class MainWindow : Window
             if (preparation.ActiveStreams != 0) return false;
             var retained = preparation.CurrentApplicationId != 0;
             var state = preparation.State;
-            var target = string.IsNullOrWhiteSpace(deviceId)
+            var managedSuperScreen = string.Equals(deviceId, DisplayCompanionServer.ManagedVirtualDisplayId, StringComparison.OrdinalIgnoreCase);
+            var target = string.IsNullOrWhiteSpace(deviceId) || managedSuperScreen
                 ? null
                 : state.Displays.FirstOrDefault(display => string.Equals(
                     display.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
-            if (deviceId is not null && target is null)
+            if (deviceId is not null && target is null && !managedSuperScreen)
                 throw new InvalidOperationException("The requested display is no longer available.");
-            if (width.HasValue && target?.IsVirtual != true)
+            if (managedSuperScreen && (!exclusive || !preparation.SupportsSessionOutput))
+                throw new InvalidOperationException("This engine cannot prepare a managed Super Screen.");
+            if (width.HasValue && target?.IsVirtual != true && !managedSuperScreen)
                 throw new InvalidOperationException("Custom display dimensions require a virtual display.");
             if (gatherWindows && (target is null || target.IsVirtual || exclusive ||
                 !System.Windows.Forms.Screen.AllScreens.Any(screen =>
@@ -2841,13 +2872,24 @@ public partial class MainWindow : Window
                 DisplayRecoveryJournal.WakeGuardianIfMissing();
                 throw new DisplayRecoveryInProgressException();
             }
-            var sameRetainedRoute = pending?.PreparedDeviceId is { } previousDevice
-                ? string.Equals(previousDevice, deviceId, StringComparison.OrdinalIgnoreCase) && pending.Exclusive == exclusive
-                : settingsMatch;
+            var extensionWasCapture = pending is { Phase: "AwaitingApplication", ManagedVirtual: { SuperScreen: false,
+                TargetDeviceId: not null } managed } &&
+                string.Equals(pending.PreparedDeviceId, managed.TargetDeviceId, StringComparison.OrdinalIgnoreCase);
+            // The guardian has retired the extension. Its previous runtime CCD identity
+            // is no longer a valid route for resuming the retained application.
+            var sameRetainedRoute = managedSuperScreen
+                ? pending?.ManagedVirtual?.SuperScreen == true && pending.Exclusive
+                : extensionWasCapture && !exclusive && target?.IsVirtual != true ||
+                    (pending?.PreparedDeviceId is { } previousDevice
+                        ? string.Equals(previousDevice, deviceId, StringComparison.OrdinalIgnoreCase) && pending.Exclusive == exclusive
+                        : settingsMatch);
             if (retained && !sameRetainedRoute) throw new RetainedDisplayRouteException();
             var before = DisplayTopologyService.CaptureDesktop();
             if (before.Paths.Length == 0) throw new InvalidOperationException("No recoverable desktop is available.");
-            if (width.HasValue && !DisplayTopologyService.ValidateDisplayMode(
+            if (managedSuperScreen && pending?.ManagedVirtual?.SuperScreen != true &&
+                !DisplayTopologyService.HasKnownPhysicalDisplay())
+                throw new InvalidOperationException("A verified physical display is required before opening Super Screen.");
+            if (width.HasValue && !managedSuperScreen && !DisplayTopologyService.ValidateDisplayMode(
                 DisplayTopologyService.ResolveDisplaySource(target!.DisplayName, target.FriendlyName),
                 width.Value, height!.Value, DisplayRequestContext.FramesPerSecond.Value ?? 60))
                 throw new InvalidOperationException("The selected target does not support this resolution and refresh rate.");
@@ -2871,6 +2913,11 @@ public partial class MainWindow : Window
             transactionStarted = true;
             await _sunshineApi.RegisterPreparedDisplayLeaseAsync(DisplayRequestContext.RequestId.Value!, DisplayRequestContext.Owner.Value!,
                 credential.Username, credential.Secret, cancellationToken, ready: false, mode: DisplayRequestContext.Mode.Value ?? "");
+            if (managedSuperScreen)
+            {
+                await PrepareManagedSuperScreenAsync(credential, width, height, scalePercent, idleDesktop, cancellationToken);
+                return true;
+            }
             if (!retained && pending == null && exclusive && target?.IsVirtual == true)
                 await DisplayRecoveryJournal.RetireObsoleteSuperScreenStateAsync(_sunshineApi, credential, target.DeviceId,
                     state.Displays.ToArray(), cancellationToken);
@@ -3319,7 +3366,7 @@ public partial class MainWindow : Window
 
     private async void CreateVirtualDisplay_Click(object sender, RoutedEventArgs e)
     {
-        if (_virtualDisplayBusy || _remoteDisplaySettingsBusy)
+        if (_virtualDisplayBusy || _remoteDisplaySettingsBusy || DisplayRecoveryJournal.Read()?.ManagedVirtual != null)
         {
             return;
         }
@@ -3369,7 +3416,7 @@ public partial class MainWindow : Window
 
     private async void DisableVirtualDisplay_Click(object sender, RoutedEventArgs e)
     {
-        if (_virtualDisplayBusy || _remoteDisplaySettingsBusy)
+        if (_virtualDisplayBusy || _remoteDisplaySettingsBusy || DisplayRecoveryJournal.Read()?.ManagedVirtual != null)
         {
             return;
         }

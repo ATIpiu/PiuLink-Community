@@ -57,6 +57,8 @@ final class DisplayInventoryClient {
         final int width;
         final int height;
         DesktopLayout.Bounds bounds;
+        boolean managedVirtual;
+        int refreshRate;
         final boolean selected;
         final int scalePercent;
         final List<Integer> scaleOptions;
@@ -93,6 +95,7 @@ final class DisplayInventoryClient {
         boolean supportsSessionDisplays;
         boolean supportsWindowGathering;
         boolean supportsDisplayScaling;
+        String managedVirtualDisplayId = "";
 
         Inventory(boolean exclusive, List<Display> displays, List<Resolution> virtualResolutions,
                   List<Integer> virtualRefreshRates) {
@@ -125,6 +128,11 @@ final class DisplayInventoryClient {
     }
 
     static Display defaultDisplay(Inventory inventory, String saved, boolean virtualApp) {
+        if (virtualApp && !inventory.managedVirtualDisplayId.isEmpty()) {
+            for (Display display : inventory.displays)
+                if (display.virtual && display.deviceId.equalsIgnoreCase(inventory.managedVirtualDisplayId))
+                    return display;
+        }
         if (!saved.isEmpty()) {
             for (Display display : inventory.displays)
                 if (display.deviceId.equalsIgnoreCase(saved) && (!virtualApp || display.virtual)) {
@@ -292,6 +300,7 @@ final class DisplayInventoryClient {
                 if (rect != null && rect.has("x") && rect.has("y") && rect.optInt("width") > 0 && rect.optInt("height") > 0)
                     displays.get(displays.size() - 1).bounds = new DesktopLayout.Bounds(
                             rect.getInt("x"), rect.getInt("y"), rect.getInt("width"), rect.getInt("height"));
+                displays.get(displays.size() - 1).refreshRate = (int) Math.round(value.optDouble("refreshRate", 0));
                 JSONArray actualModes = value.optJSONArray("modes");
                 if (actualModes != null) for (int index = 0; index < actualModes.length(); index++) {
                     JSONObject mode = actualModes.getJSONObject(index);
@@ -326,6 +335,16 @@ final class DisplayInventoryClient {
             inventory.supportsSessionDisplays = root.optBoolean("supportsSessionDisplays");
             inventory.supportsWindowGathering = root.optBoolean("supportsWindowGathering", false);
             inventory.supportsDisplayScaling = root.optBoolean("supportsDisplayScaling", false);
+            JSONObject managed = root.optJSONObject("managedVirtualDisplay");
+            if (managed != null) {
+                inventory.managedVirtualDisplayId = managed.optString("deviceId");
+                if (!inventory.managedVirtualDisplayId.isEmpty()) {
+                    for (Display display : displays) {
+                        display.managedVirtual = display.virtual
+                                && display.deviceId.equalsIgnoreCase(inventory.managedVirtualDisplayId);
+                    }
+                }
+            }
             return inventory;
     }
 
@@ -337,6 +356,20 @@ final class DisplayInventoryClient {
 
     static JSONObject buildSelection(String deviceId, boolean exclusive, int width, int height) throws Exception {
         return buildSelection(deviceId, exclusive, width, height, 0);
+    }
+
+    static Mode preparedManagedMode(Context context, String host, String deviceId) throws Exception {
+        Inventory inventory = fetch(context, host);
+        if (inventory.exclusive) {
+            for (Display display : inventory.displays) {
+                if (display.managedVirtual && display.selected && display.isActive()
+                        && display.deviceId.equalsIgnoreCase(deviceId)) {
+                    int fps = display.refreshRate > 0 ? Math.min(display.refreshRate, 240) : 60;
+                    return new Mode(display.width, display.height, fps);
+                }
+            }
+        }
+        throw new IOException("Host did not confirm the active Super Screen mode");
     }
 
     static JSONObject buildSelection(String deviceId, boolean exclusive, int width, int height,
@@ -468,8 +501,9 @@ final class DisplayInventoryClient {
         if (expectedCount >= 0) request.put("expectedCount", expectedCount);
         if (mode != null) request.put("width", mode.width).put("height", mode.height);
         if ("stream-mode".equals(action)) request.put("fps", mode.fps);
-        JSONObject result = postSession(context, host, "/v1/displays/session", request,
-                automaticRead ? PEER_CONNECT_TIMEOUT_MS : 15000, null);
+        boolean changesVirtualDevice = "extend-virtual".equals(action) || "close-virtual-extension".equals(action);
+        int timeout = automaticRead ? PEER_CONNECT_TIMEOUT_MS : changesVirtualDevice ? 30_000 : 15_000;
+        JSONObject result = postSession(context, host, "/v1/displays/session", request, timeout, null);
         invalidate(host);
         return result;
     }

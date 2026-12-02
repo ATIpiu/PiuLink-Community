@@ -13,6 +13,7 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 
@@ -22,6 +23,9 @@ import com.limelight.nvstream.jni.MoonBridge;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.IntConsumer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -48,6 +52,7 @@ public final class SessionDisplayControls {
     private int inventoryGeneration;
     private DisplayInventoryClient.Inventory inventory;
     private JSONArray liveOutputs;
+    private JSONObject virtualExtension;
     private final java.util.Set<String> shownKeys = new java.util.HashSet<>();
 
     interface CaptureOptions {
@@ -243,6 +248,36 @@ public final class SessionDisplayControls {
         String detail = activity.getString(available ? R.string.stream_super_screen_explained : R.string.super_screen_missing);
         addScreenRow(title, detail, null, active,
                 active ? R.string.stream_disable_super_screen : R.string.stream_enable_super_screen, select, false);
+    }
+
+    void addVirtualExtension(DisplayInventoryClient.Inventory inventory,
+            java.util.function.Consumer<DisplayInventoryClient.Display> onCapture) {
+        if (virtualExtension == null) return;
+        boolean active = virtualExtension.optBoolean("active");
+        if (!active && !virtualExtension.optBoolean("available")) return;
+
+        boolean capture = virtualExtension.optBoolean("capture");
+        String title = activity.getString(R.string.stream_virtual_extension);
+        String detail = activity.getString(capture ? R.string.stream_virtual_extension_move_to_physical
+                : R.string.stream_virtual_extension_explained);
+        Runnable toggle = capture ? null : () -> request(active ? "close-virtual-extension" : "extend-virtual", null, -1,
+                activity.getString(active ? R.string.stream_virtual_extension_closing
+                        : R.string.stream_virtual_extension_opening));
+        addScreenRow(title, detail, null, capture, active ? R.string.stream_virtual_extension_close
+                : R.string.stream_virtual_extension_open, toggle, false);
+
+        if (!active || capture) return;
+        String deviceId = virtualExtension.optString("deviceId");
+        if (deviceId.isEmpty()) return;
+        for (DisplayInventoryClient.Display display : inventory.displays) {
+            if (!display.virtual || !display.isActive() || !display.deviceId.equalsIgnoreCase(deviceId)) continue;
+            Button captureButton = new Button(activity);
+            styleAction(captureButton, R.drawable.ic_computer);
+            captureButton.setText(R.string.stream_virtual_extension_switch);
+            captureButton.setOnClickListener(v -> runTarget(() -> onCapture.accept(display)));
+            targets.addView(captureButton, new LinearLayout.LayoutParams(-1, -2));
+            break;
+        }
     }
 
     void addSingleDisplayOption(boolean checked, Runnable select) {
@@ -468,6 +503,7 @@ public final class SessionDisplayControls {
         status.setVisibility(View.GONE);
         content.removeAllViews();
         liveOutputs = outputs;
+        virtualExtension = state.optJSONObject("virtualExtension");
         boolean captured = canManageOutputs();
         if (inventory != null) renderTargets(inventory);
         if (!captured) label(activity.getString(R.string.screen_capture_unknown));
@@ -525,70 +561,122 @@ public final class SessionDisplayControls {
             return;
         }
         int checked = choices[0];
-        String[] labels = new String[(choices.length - 1) / 2];
-        for (int i = 0; i < labels.length; i++) {
-            int offset = 2 * i + 1;
-            labels[i] = choices[offset] + " × " + choices[offset + 1];
+        List<String> labels = new ArrayList<>();
+        for (int offset = choices.length - 2; offset > 0; offset -= 2) {
+            labels.add(choices[offset] + " × " + choices[offset + 1]);
         }
-        Button resolution = new Button(activity);
-        styleAction(resolution, R.drawable.ic_computer);
-        resolution.setText(checked < 0 ? activity.getString(R.string.stream_session_resolution)
-                : activity.getString(R.string.stream_session_resolution_value, currentWidth, currentHeight));
-        resolution.setOnClickListener(v -> {
-            if (!visible() || requesting || (picker != null && picker.isShowing())) return;
-            picker = new TouchDialog(activity)
-                    .setTitle(R.string.stream_session_resolution)
-                    .setSingleChoiceItems(labels, checked, (picker, which) -> {
-                        picker.dismiss();
-                        if (which != checked) {
-                            int offset = 2 * which + 1;
-                            request(action, key, -1, activity.getString(R.string.stream_session_resolution_changing),
-                                    new DisplayInventoryClient.Mode(choices[offset], choices[offset + 1], displayHz));
-                        }
-                    }).setNegativeButton(android.R.string.cancel, null).show();
-            TouchDialog.positionOnStreamLeft(picker, activity);
-        });
-        content.addView(resolution);
-        label(activity.getString(R.string.stream_session_resolution_explained));
+        String value = checked < 0 ? activity.getString(R.string.stream_session_resolution)
+                : activity.getString(R.string.stream_session_resolution_value, currentWidth, currentHeight);
+        addModePicker(R.string.stream_session_resolution, value, R.string.stream_session_resolution_explained,
+                R.drawable.ic_computer, labels, checked < 0 ? -1 : labels.size() - 1 - checked, which -> {
+                    int offset = choices.length - 2 - 2 * which;
+                    request(action, key, -1, activity.getString(R.string.stream_session_resolution_changing),
+                            new DisplayInventoryClient.Mode(choices[offset], choices[offset + 1], displayHz));
+                });
     }
 
     private void addFrameRates(String key, JSONObject video) {
         if (video == null || key.length() != 64) return;
-        int w = video.optInt("width"), h = video.optInt("height"), rate = video.optInt("fps");
-        if (w <= 0 || h <= 0 || rate <= 0) return;
-        int[] modes = MoonBridge.rustStreamModeChoices(w, h, rate, true);
-        if (modes.length == 0) return;
-        String title = activity.getString(R.string.session_fps);
-        heading(content, title);
-        label(activity.getString(R.string.stream_device_frame_rate_explained));
-        int columns = 3;
-        int shown = 0;
-        LinearLayout row = null;
-        for (int i = 0; i < modes.length; i += 3) {
-            int fps = modes[i + 2];
-            if (fps != rate && !streamMode.supports(w, h, fps)) continue;
-            if (shown % columns == 0) {
-                row = new LinearLayout(activity);
-                content.addView(row);
+        int width = video.optInt("width"), height = video.optInt("height"), current = video.optInt("fps");
+        if (width <= 0 || height <= 0 || current <= 0) return;
+        int[] modes = MoonBridge.rustStreamModeChoices(width, height, current, true);
+        List<Integer> rates = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        for (int offset = 2; offset < modes.length; offset += 3) {
+            int fps = modes[offset];
+            if (fps == current || streamMode.supports(width, height, fps)) {
+                rates.add(fps);
+                labels.add(activity.getString(R.string.stream_mode_fps, fps));
             }
-            String value = fps + " FPS";
-            Button button = choice(value, fps == rate);
-            button.setContentDescription(title + " · " + value);
-            button.setOnClickListener(v -> {
-                if (fps != rate && !requesting) request("stream-mode", key, -1,
-                        activity.getString(R.string.stream_device_frame_rate_changing),
-                        new DisplayInventoryClient.Mode(w, h, fps));
-            });
-            row.addView(button, equalCell());
-            shown++;
         }
-        for (int i = shown; i % columns != 0; i++) row.addView(new View(activity), equalCell());
+        if (rates.isEmpty()) return;
+        addModePicker(R.string.session_fps, activity.getString(R.string.stream_device_frame_rate_value, current),
+                R.string.stream_device_frame_rate_explained, R.drawable.ic_stream_clock, labels, rates.indexOf(current),
+                which -> request("stream-mode", key, -1, activity.getString(R.string.stream_device_frame_rate_changing),
+                        new DisplayInventoryClient.Mode(width, height, rates.get(which))));
     }
 
-    private LinearLayout.LayoutParams equalCell() {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
-        params.setMargins(dp(2), dp(2), dp(2), dp(2));
-        return params;
+    private void addModePicker(int title, String value, int description, int icon, List<String> labels,
+                               int selected, IntConsumer apply) {
+        Button action = new Button(activity);
+        styleAction(action, icon);
+        action.setText(value);
+        Drawable arrow = activity.getDrawable(R.drawable.ic_section_next).mutate();
+        arrow.setTint(activity.getColor(R.color.home_muted));
+        action.setCompoundDrawablesRelativeWithIntrinsicBounds(action.getCompoundDrawablesRelative()[0], null, arrow, null);
+        action.setOnClickListener(v -> runTarget(() -> showModePicker(title, description, labels, selected, apply)));
+        LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(-1, -2);
+        spacing.bottomMargin = dp(6);
+        content.addView(action, spacing);
+    }
+
+    private void showModePicker(int title, int description, List<String> labels, int selected, IntConsumer apply) {
+        LinearLayout body = new LinearLayout(activity);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPaddingRelative(dp(16), 0, dp(16), dp(14));
+
+        TextView explanation = new TextView(activity);
+        explanation.setText(description);
+        explanation.setTextColor(activity.getColor(R.color.home_muted));
+        explanation.setTextSize(14);
+        explanation.setPaddingRelative(dp(4), 0, dp(4), dp(10));
+        body.addView(explanation, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView scroll = new ScrollView(activity);
+        LinearLayout options = new LinearLayout(activity);
+        options.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(options, new ScrollView.LayoutParams(-1, -2));
+        int availableHeight = activity.getWindow().getDecorView().getHeight();
+        if (availableHeight <= 0) availableHeight = activity.getResources().getDisplayMetrics().heightPixels;
+        int listHeight = Math.min(dp(Math.min(labels.size(), 6) * 48),
+                Math.max(dp(96), availableHeight - dp(160)));
+        body.addView(scroll, new LinearLayout.LayoutParams(-1, listHeight));
+
+        TouchDialog builder = new TouchDialog(activity).setTitle(title);
+        builder.setView(body);
+        if (!com.limelight.utils.UiHelper.isTouchscreenClient(activity)) {
+            builder.setNegativeButton(android.R.string.cancel, null);
+        }
+        AlertDialog dialog = builder.create();
+        for (int position = 0; position < labels.size(); position++) {
+            final int index = position;
+            boolean current = index == selected;
+            Button option = new Button(activity);
+            option.setAllCaps(false);
+            option.setText(labels.get(index));
+            option.setTextSize(16);
+            option.setTextColor(activity.getColor(R.color.home_ink));
+            option.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            option.setMinHeight(dp(48));
+            option.setPaddingRelative(dp(14), dp(6), dp(14), dp(6));
+            option.setStateListAnimator(null);
+            option.setBackgroundResource(R.drawable.bg_stream_mode_choice);
+            option.setBackgroundTintList(null);
+            option.setSelected(current);
+            if (current) {
+                option.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.detail_checked_mark, 0);
+            }
+            option.setOnClickListener(view -> {
+                dialog.dismiss();
+                if (!current) apply.accept(index);
+            });
+            options.addView(option, new LinearLayout.LayoutParams(-1, -2));
+        }
+        dialog.setOnDismissListener(dismissed -> {
+            if (picker == dialog) picker = null;
+        });
+        picker = dialog;
+        dialog.show();
+        dialog.getWindow().setBackgroundDrawableResource(R.drawable.bg_detail_sheet);
+        TouchDialog.positionOnStreamLeft(dialog, activity);
+        View initial = options.getChildAt(Math.max(selected, 0));
+        if (initial != null) {
+            if (!initial.isInTouchMode()) initial.requestFocus();
+            else if (selected >= 0) initial.post(() -> {
+                if (initial.getBottom() > scroll.getHeight())
+                    scroll.scrollTo(0, initial.getBottom() - scroll.getHeight());
+            });
+        }
     }
 
     private Button choice(String text, boolean selected) {
@@ -618,6 +706,7 @@ public final class SessionDisplayControls {
         renderedState = null;
         content.removeAllViews();
         liveOutputs = null;
+        virtualExtension = null;
         if (inventory != null) renderTargets(inventory);
         int message;
         switch (reason) {

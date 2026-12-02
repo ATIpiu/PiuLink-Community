@@ -197,12 +197,17 @@ public final class MonitorSelection {
                 int width = 0, height = 0, fps = 0;
                 if (virtualApp && target.virtual) {
                     DisplayInventoryClient.Mode mode = preferredMode(activity, host, supportedModes(activity, target));
-                    if (mode == null) {
+                    if (mode == null && !target.managedVirtual) {
                         loading.dismiss();
                         showVirtualResolution(activity, host, address, selected, target,
-                            inventory.virtualResolutions, inventory.virtualRefreshRates, true); return;
+                            inventory.virtualResolutions, inventory.virtualRefreshRates, true);
+                        return;
                     }
-                    width = mode.width; height = mode.height; fps = mode.fps;
+                    if (mode != null) {
+                        width = mode.width;
+                        height = mode.height;
+                        fps = mode.fps;
+                    }
                 } else {
                     // A previously selected virtual mode must not dictate the stream size
                     // when returning to a physical monitor. Keep its Windows mode intact.
@@ -409,6 +414,11 @@ public final class MonitorSelection {
 
     private static void switchTo(Activity activity, String host, GuardedSelection selection,
             DisplayInventoryClient.Display target, Runnable onCaptured) {
+        switchTo(activity, host, selection, target, onCaptured, true);
+    }
+
+    private static void switchTo(Activity activity, String host, GuardedSelection selection,
+            DisplayInventoryClient.Display target, Runnable onCaptured, boolean remember) {
         if (liveChanges.contains(activity)) return;
         liveChanges.add(activity);
         new Thread(() -> {
@@ -429,9 +439,11 @@ public final class MonitorSelection {
                     return;
                 }
                 selection.captureChanged.move(target.width, target.height);
-                preferences(activity).edit().putString(key(host) + DEVICE_SUFFIX, target.deviceId)
-                        .putBoolean(key(host) + ":virtual", target.virtual)
-                        .putBoolean(key(host) + EXCLUSIVE_SUFFIX, false).apply();
+                if (remember) {
+                    preferences(activity).edit().putString(key(host) + DEVICE_SUFFIX, target.deviceId)
+                            .putBoolean(key(host) + ":virtual", target.virtual)
+                            .putBoolean(key(host) + EXCLUSIVE_SUFFIX, false).apply();
+                }
                 android.widget.Toast.makeText(activity, target.name, android.widget.Toast.LENGTH_SHORT).show();
                 if (onCaptured != null) onCaptured.run();
             });
@@ -476,6 +488,7 @@ public final class MonitorSelection {
             if (canPrepare && superScreen)
                 useSuperScreen = () -> panel.trackConfirmation(changeStreamTopology(activity, host, selection, physical, false));
             panel.addSuperScreen(superScreen, virtual != null, useSuperScreen);
+            panel.addVirtualExtension(inventory, target -> switchTo(activity, host, selection, target, panel::refresh, false));
 
             for (DisplayInventoryClient.Display display : inventory.displays) {
                 if (display.virtual) continue;
@@ -762,7 +775,14 @@ public final class MonitorSelection {
             List<DisplayInventoryClient.Resolution> ignoredSizes, List<Integer> ignoredRates, boolean beforeConnection) {
         List<DisplayInventoryClient.Mode> modes = supportedModes(activity, display);
         if (modes.isEmpty()) {
-            com.limelight.utils.Dialog.displayTip(activity, R.string.reminder_screen, R.string.monitor_resolution_title, R.string.monitor_resolution_unavailable, () -> {});
+            // A powered-down managed adapter has no Windows mode list until it is attached.
+            if (display.managedVirtual) {
+                if (beforeConnection) prepareAndAccept(activity, hostId, hostAddress, selected, display, true, 0, 0, 0, 0);
+                else saveAndAccept(activity, hostId, selected, display, true, 0, 0, 0, 0);
+            } else {
+                com.limelight.utils.Dialog.displayTip(activity, R.string.reminder_screen,
+                        R.string.monitor_resolution_title, R.string.monitor_resolution_unavailable, () -> {});
+            }
             return;
         }
         final int[] chosen = {modes.indexOf(preferredMode(activity, hostId, modes))};
@@ -957,6 +977,7 @@ public final class MonitorSelection {
         new Thread(() -> {
             long preparationStarted = android.os.SystemClock.elapsedRealtime();
             Exception failure = null;
+            DisplayInventoryClient.Mode startupMode = new DisplayInventoryClient.Mode(width, height, fps);
             try {
                 if (!isCurrent(activity, selected)) throw new java.io.IOException("Display request cancelled");
                 if (display != null && !display.virtual && !exclusive && desiredGather(activity, hostId, selected) &&
@@ -1026,6 +1047,8 @@ public final class MonitorSelection {
                         Thread.sleep(busy.recovering && waiting < 1_200 ? 150 : 500);
                     }
                 }
+                if (display != null && display.managedVirtual && exclusive && width == 0)
+                    startupMode = DisplayInventoryClient.preparedManagedMode(activity, hostAddress, display.deviceId);
                 LimeLog.info("PiuLink display prepared in " +
                         (android.os.SystemClock.elapsedRealtime() - preparationStarted) + " ms");
             } catch (Exception exception) {
@@ -1034,6 +1057,7 @@ public final class MonitorSelection {
                 failure = exception;
             }
             Exception result = failure;
+            DisplayInventoryClient.Mode preparedMode = startupMode;
             activity.runOnUiThread(() -> {
                 preparing.dismiss();
                 synchronized (MonitorSelection.class) {
@@ -1045,7 +1069,7 @@ public final class MonitorSelection {
                 if (result == null) {
                     ((GuardedSelection) selected).preparedId = lease.requestId;
                     saveAndAccept(activity, hostId, selected, display, exclusive,
-                            width, height, fps, scalePercent);
+                            preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent);
                 } else if (result instanceof com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) {
                     String status = ((com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) result).status;
                     int prompt = com.limelight.piulink.access.DeviceAccessFlow.passwordPrompt(status);

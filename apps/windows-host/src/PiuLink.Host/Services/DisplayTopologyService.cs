@@ -116,16 +116,17 @@ internal static partial class DisplayTopologyService
 
         // Compare the complete adapter instance portion of the Windows interface name.
         // An identical monitor name or hardware ID cannot establish installer ownership.
-        var ownedInterface = @"\\?\" + instanceId.Replace('\\', '#');
         for (var index = 0; index < virtualPaths.Length; index++)
-        {
-            var path = adapterPaths[index];
-            var separator = path.LastIndexOf('#');
-            selected[index] = virtualPaths[index] && separator > 0 &&
-                path.AsSpan(0, separator).Equals(ownedInterface, StringComparison.OrdinalIgnoreCase) &&
-                Guid.TryParseExact(path.AsSpan(separator + 1), "B", out _);
-        }
+            selected[index] = virtualPaths[index] && IsAdapterInstance(adapterPaths[index], instanceId);
         return selected;
+    }
+
+    internal static bool IsAdapterInstance(string path, string instanceId)
+    {
+        var ownedInterface = @"\\?\" + instanceId.Replace('\\', '#');
+        var separator = path.LastIndexOf('#');
+        return separator > 0 && path.AsSpan(0, separator).Equals(ownedInterface, StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParseExact(path.AsSpan(separator + 1), "B", out _);
     }
 
     public static bool RestorePhysicalDesktop(Snapshot snapshot) => RestoreDesktop(snapshot, forceRedrive: false);
@@ -481,18 +482,18 @@ internal static partial class DisplayTopologyService
     {
         if (IsVirtualDesktopOnly(displayName, friendlyName)) return false;
         var (paths, _) = ReadTopology(AllPaths);
-        var virtualPaths = paths.Select(IsVirtual).ToArray();
-        var selectedPaths = paths.Select(path => MatchesRequestedDisplay(
-                GetSourceName(path), GetTargetName(path).FriendlyName, displayName, friendlyName))
-            .ToArray();
-        var availablePaths = paths.Select(path => path.Target.Available != 0).ToArray();
-        var targetGroups = paths.Select((path, index) => (path, index))
-            .Where(item => selectedPaths[item.index] && availablePaths[item.index] && virtualPaths[item.index])
-            .GroupBy(item => (item.path.Target.Adapter.Low, item.path.Target.Adapter.High, item.path.Target.Id)).ToArray();
+        return ActivateExclusiveTarget(paths, path => IsVirtual(path) && MatchesRequestedDisplay(
+            GetSourceName(path), GetTargetName(path).FriendlyName, displayName, friendlyName));
+    }
+
+    private static bool ActivateExclusiveTarget(DisplayPath[] paths, Func<DisplayPath, bool> select)
+    {
+        var targetGroups = paths.Where(path => path.Target.Available != 0 && select(path))
+            .GroupBy(path => (path.Target.Adapter.Low, path.Target.Adapter.High, path.Target.Id)).ToArray();
         if (targetGroups.Length != 1) throw new InvalidOperationException("The selected virtual target is ambiguous or missing.");
         DisplayPath[]? activated = null;
-        foreach (var candidate in targetGroups[0].OrderByDescending(item => (item.path.Flags & PathActive) != 0)) {
-            var path = candidate.path; path.Flags |= PathActive;
+        foreach (var candidate in targetGroups[0].OrderByDescending(path => (path.Flags & PathActive) != 0)) {
+            var path = candidate; path.Flags |= PathActive;
             path.Source.ModeIndex = InvalidModeIndex; path.Target.ModeIndex = InvalidModeIndex;
             DisplayPath[] route = [path];
             if (SetDisplayConfig(1, route, 0, null!, Supplied | Validate | AllowChanges) == 0) { activated = route; break; }

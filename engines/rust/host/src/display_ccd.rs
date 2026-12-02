@@ -102,3 +102,60 @@ pub(super) fn text(value: &[u16]) -> String {
         .unwrap_or(value.len());
     String::from_utf16_lossy(&value[..end])
 }
+
+fn is_owned_adapter_path(path: &str) -> bool {
+    path.rsplit_once('#').is_some_and(|(instance, class)| {
+        instance.eq_ignore_ascii_case(r"\\?\ROOT#DISPLAY#PIULINK")
+            && class.starts_with('{') && class.ends_with('}')
+            && uuid::Uuid::parse_str(&class[1..class.len() - 1]).is_ok()
+    })
+}
+
+pub(crate) fn safe_owned_monitor_detach() -> Result<bool> {
+    let (paths, _) = query(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
+    let mut physical = false;
+    for path in paths {
+        let mut name = DISPLAYCONFIG_ADAPTER_NAME::default();
+        name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: 0,
+        };
+        sdk(unsafe { DisplayConfigGetDeviceInfo(&mut name.header) })?;
+        if is_owned_adapter_path(&text(&name.adapterDevicePath)) {
+            return Ok(false); // The interactive topology recovery must detach it first.
+        }
+        physical |= matches!(
+            path.targetInfo.outputTechnology,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+        ) && !monitor_path(&path)?.trim().is_empty();
+    }
+    Ok(physical)
+}
+
+#[cfg(test)]
+mod owned_adapter_tests {
+    #[test]
+    fn compares_the_complete_owned_identity() {
+        let class = "{5b45201d-f2f2-4f3b-85bb-30ff1f953599}";
+        for (instance, expected) in [("piulink", true), ("piulink2", false), ("0002", false)] {
+            assert_eq!(super::is_owned_adapter_path(&format!(r"\\?\ROOT#DISPLAY#{instance}#{class}")), expected);
+        }
+        assert!(!super::is_owned_adapter_path(r"\\?\ROOT#DISPLAY#PIULINK#{}"));
+    }
+}

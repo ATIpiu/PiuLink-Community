@@ -254,6 +254,12 @@ internal sealed partial class VirtualDisplayControlService
         return deviceKey is not null && HasAllowedHardwareId(deviceKey);
     }
 
+    internal static bool HasBundledAdapterHardwareId()
+    {
+        using var device = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + VirtualDisplaySetup.InstanceId);
+        return device is not null && HasAllowedHardwareId(device);
+    }
+
     internal static bool IsBundledAdapter()
     {
         using var device = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + VirtualDisplaySetup.InstanceId);

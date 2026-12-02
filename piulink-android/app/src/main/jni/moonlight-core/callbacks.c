@@ -178,13 +178,15 @@ JNIEXPORT jint JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustDisplayRou
 }
 
 typedef struct { int32_t width, height, fps; } PlStreamMode;
-extern int32_t pl_android_stream_mode_choices(int32_t, int32_t, int32_t, bool, PlStreamMode (*)[8]);
+enum { PL_STREAM_MODE_LIMIT = 12 };
+extern int32_t pl_android_stream_mode_choices(int32_t, int32_t, int32_t, bool,
+        PlStreamMode (*)[PL_STREAM_MODE_LIMIT]);
 extern int32_t pl_android_stream_bitrate_status(int32_t, int32_t, int64_t);
 
 JNIEXPORT jintArray JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustStreamModeChoices(
         JNIEnv *env, jclass klass, jint width, jint height, jint fps, jboolean frameRates) {
-    PlStreamMode modes[8];
-    jint values[8 * 3];
+    PlStreamMode modes[PL_STREAM_MODE_LIMIT];
+    jint values[PL_STREAM_MODE_LIMIT * 3];
     int count = pl_android_stream_mode_choices(width, height, fps, frameRates, &modes);
     for (int i = 0; i < count; i++) {
         values[i * 3] = modes[i].width;

@@ -18,6 +18,10 @@ use windows_sys::Win32::{
     System::{Environment::*, JobObjects::*, RemoteDesktop::*, Services::*, Threading::*},
 };
 
+#[path = "../owned_vdd_broker.rs"]
+mod owned_vdd_broker;
+use owned_vdd_broker::{OwnedDisplayBroker, OwnedDisplayPipe};
+
 static STOP: AtomicBool = AtomicBool::new(false);
 static ALLOW_SINGLE_ACTIVE_WTS: AtomicBool = AtomicBool::new(false);
 
@@ -132,6 +136,7 @@ struct Worker {
     token: OwnedHandle,
     stop_event: OwnedHandle,
     child: Option<Child>,
+    display_broker: Option<OwnedDisplayBroker>,
 }
 
 struct Child {
@@ -215,12 +220,19 @@ impl Worker {
         if status == ERROR_ALREADY_EXISTS {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
+        // Create the first pipe instance before revealing the worker generation ID.
+        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
         let child = Child::start(&token, &format!("--installed --service-stop {id}"))?;
+        // A broker bind error disables device operations for this generation.
+        let display_broker = display_pipe
+            .and_then(|pipe| pipe.serve(&child.process))
+            .ok();
         Ok(Self {
             session,
             token,
             stop_event,
             child: Some(child),
+            display_broker,
         })
     }
 
@@ -244,6 +256,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        drop(self.display_broker.take());
         let Some(child) = self.child.take() else {
             return;
         };
