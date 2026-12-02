@@ -1,6 +1,21 @@
 use super::*;
 use crate::{devices, invite, native_files::FileSession};
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path};
+use windows::{
+    core::{w, HRESULT},
+    Win32::{
+        Foundation::{ERROR_CANCELLED, HWND as ShellWindow},
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        },
+        UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, IShellItem, FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT,
+            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+            SIGDN_FILESYSPATH,
+        },
+    },
+};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
     OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -51,11 +66,11 @@ impl Window {
             return;
         }
         if self.page != Page::Home {
-            self.status("在「远程控制」页选择接收设备后，可把文件拖入窗口。");
+            self.status("在「远程控制」页选择接收设备后，可把文件或文件夹拖入窗口。");
             return;
         }
         let Some(device) = self.selected() else {
-            self.status("请先选择要接收文件的电脑。");
+            self.status("请先选择接收设备。");
             return;
         };
         let paths = match drop.paths() {
@@ -69,12 +84,7 @@ impl Window {
         let target = device.target().to_owned();
         let destination = device.name.clone();
         std::mem::drop(drop);
-        if confirm(
-            self.root,
-            &format!("向「{destination}」发送选中的 {} 个文件？", paths.len()),
-        ) {
-            self.start_files(target, Some(paths));
-        }
+        self.confirm_paths(target, &destination, paths);
     }
 
     pub(super) unsafe fn file_menu(&mut self) {
@@ -83,16 +93,18 @@ impl Window {
             return;
         };
         let target = device.target().to_owned();
+        let destination = device.name.clone();
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
         }
         let add = |id, name| AppendMenuW(menu, MF_STRING, id, wide(name).as_ptr());
         add(1, "发送文件…");
+        add(5, "发送文件夹…");
         if self.file_receiver.is_some() {
             add(3, "停止接收");
         } else {
-            add(2, "接收这台设备的文件");
+            add(2, "接收这台设备的文件或文件夹");
         }
         add(4, "打开接收文件夹");
         let mut position = RECT::default();
@@ -113,10 +125,15 @@ impl Window {
                 Ok(paths) => self.start_files(target, Some(paths)),
                 Err(message) => self.status(&message),
             },
+            5 => match pick_folders(self.root) {
+                Ok(paths) if paths.is_empty() => {}
+                Ok(paths) => self.confirm_paths(target, &destination, paths),
+                Err(message) => self.status(&message),
+            },
             2 => self.start_files(target, None),
             3 => {
                 self.file_receiver = None;
-                self.status("已停止接收文件。");
+                self.status("已停止接收。");
             }
             4 => match inbox().and_then(|folder| {
                 std::fs::create_dir_all(&folder)
@@ -130,6 +147,21 @@ impl Window {
                 Err(message) => self.status(&message),
             },
             _ => {}
+        }
+    }
+
+    unsafe fn confirm_paths(&mut self, target: String, destination: &str, paths: Vec<PathBuf>) {
+        match selection_description(&paths) {
+            Ok(description)
+                if confirm(
+                    self.root,
+                    &format!("向「{destination}」发送 {description}？"),
+                ) =>
+            {
+                self.start_files(target, Some(paths))
+            }
+            Ok(_) => {}
+            Err(message) => self.status(&message),
         }
     }
 
@@ -159,19 +191,33 @@ impl Window {
                     return Ok(FileOutcome::Cancelled);
                 }
                 if let Some(paths) = files {
-                    let mut previous = (0, u64::MAX);
+                    let mut previous = None;
                     session.send(&paths, &cancel, |progress| {
+                        let preparing = progress.is_directory && progress.size == 0;
                         let percent = if progress.size == 0 {
                             100
                         } else {
                             progress.bytes_sent.saturating_mul(100) / progress.size
                         };
-                        let marker = (progress.number, percent / 10);
-                        if marker != previous || progress.saved {
-                            previous = marker;
+                        let marker = (progress.number, percent / 10, preparing);
+                        if Some(marker) != previous || progress.saved {
+                            previous = Some(marker);
+                            let kind = item_kind(progress.is_directory);
+                            let phase = if progress.saved {
+                                "远端已保存"
+                            } else if preparing {
+                                "正在整理"
+                            } else {
+                                "正在发送"
+                            };
+                            let percent = if preparing || progress.saved {
+                                String::new()
+                            } else {
+                                format!(" · {percent}%")
+                            };
                             report(format!(
-                                "发送 {}/{} · {} · {}%",
-                                progress.number, progress.total_files, progress.name, percent
+                                "{phase}{kind} {}/{} · {}{percent}",
+                                progress.number, progress.total_files, progress.name
                             ));
                         }
                     })?;
@@ -180,7 +226,8 @@ impl Window {
                     let receiver_sender = post.clone();
                     let receiver = session.start_receiver(&inbox()?, &cancel, move |path| {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        receiver_sender(WorkerMessage::FileStatus(format!("已接收 {name}")));
+                        let kind = item_kind(path.is_dir());
+                        receiver_sender(WorkerMessage::FileStatus(format!("已接收{kind} {name}")));
                     })?;
                     Ok(FileOutcome::Listening(ActiveFileReceiver {
                         listener: receiver,
@@ -206,11 +253,11 @@ impl Window {
         }
         self.controls.set_busy(false);
         match result {
-            Ok(FileOutcome::Sent) => self.status("远端已确认接收文件。"),
+            Ok(FileOutcome::Sent) => self.status("远端已确认保存本次传输。"),
             Ok(FileOutcome::Cancelled) => self.status("已取消文件传输。"),
             Ok(FileOutcome::Listening(receiver)) => {
                 self.status(&format!(
-                    "正在接收文件 · 端口 {} · 下载/PiuLink",
+                    "正在接收文件或文件夹 · 端口 {} · 下载/PiuLink",
                     receiver.listener.port()
                 ));
                 self.file_receiver = Some(receiver);
@@ -218,6 +265,99 @@ impl Window {
             Err(message) => self.status(&message),
         }
     }
+}
+
+fn item_kind(directory: bool) -> &'static str {
+    if directory {
+        "文件夹"
+    } else {
+        "文件"
+    }
+}
+
+fn selection_description(paths: &[PathBuf]) -> Result<String, String> {
+    let mut files = 0usize;
+    let mut folders = 0usize;
+    for path in paths {
+        let metadata = std::fs::metadata(path).map_err(|_| {
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            format!("无法读取「{name}」。")
+        })?;
+        if metadata.is_dir() {
+            folders += 1;
+        } else {
+            files += 1;
+        }
+    }
+    Ok(match (files, folders) {
+        (files, 0) => format!("{files} 个文件"),
+        (0, folders) => format!("{folders} 个文件夹及其内容"),
+        (files, folders) => format!("{files} 个文件和 {folders} 个文件夹及其内容"),
+    })
+}
+
+struct ShellApartment;
+
+impl ShellApartment {
+    unsafe fn new() -> windows::core::Result<Self> {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for ShellApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+unsafe fn folder_dialog() -> windows::core::Result<IFileOpenDialog> {
+    let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+    dialog.SetOptions(
+        dialog.GetOptions()?
+            | FOS_PICKFOLDERS
+            | FOS_FORCEFILESYSTEM
+            | FOS_PATHMUSTEXIST
+            | FOS_ALLOWMULTISELECT
+            | FOS_NOCHANGEDIR
+            | FOS_DONTADDTORECENT,
+    )?;
+    dialog.SetTitle(w!("PiuLink · 选择要发送的文件夹"))?;
+    dialog.SetOkButtonLabel(w!("选择文件夹"))?;
+    Ok(dialog)
+}
+
+unsafe fn shell_item_path(item: &IShellItem) -> windows::core::Result<PathBuf> {
+    let display = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+    if display.is_null() {
+        return Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        ));
+    }
+    let path = PathBuf::from(OsString::from_wide(display.as_wide()));
+    CoTaskMemFree(Some(display.0.cast()));
+    Ok(path)
+}
+
+unsafe fn pick_folders(owner: HWND) -> Result<Vec<PathBuf>, String> {
+    let run = || {
+        let _apartment = ShellApartment::new()?;
+        let dialog = folder_dialog()?;
+        match dialog.Show(Some(ShellWindow(owner))) {
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
+                return Ok(Vec::new());
+            }
+            result => result?,
+        }
+        let selection = dialog.GetResults()?;
+        (0..selection.GetCount()?)
+            .map(|index| shell_item_path(&selection.GetItemAt(index)?))
+            .collect::<windows::core::Result<_>>()
+    };
+    run().map_err(|error| format!("无法选择文件夹（{:#x}）。", error.code().0 as u32))
 }
 
 fn inbox() -> Result<PathBuf, String> {
@@ -285,6 +425,67 @@ mod tests {
         System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
         UI::Shell::DROPFILES,
     };
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let folder =
+                std::env::temp_dir().join(format!("piulink-folder-picker-{}", Uuid::new_v4()));
+            std::fs::create_dir(&folder).unwrap();
+            Self(folder)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn folder_dialog_uses_shell_multi_selection_and_returns_unicode_filesystem_paths() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{core::PCWSTR, Win32::UI::Shell::SHCreateItemFromParsingName};
+
+        let scratch = Scratch::new();
+        let folder = scratch.0.join("带空格的 文件夹");
+        std::fs::create_dir(&folder).unwrap();
+        let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+        unsafe {
+            let _apartment = ShellApartment::new().unwrap();
+            let dialog = folder_dialog().unwrap();
+            let options = dialog.GetOptions().unwrap();
+            let folder_options = FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT;
+            assert_eq!(options & folder_options, folder_options);
+            let item: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None).unwrap();
+            assert_eq!(shell_item_path(&item).unwrap(), folder);
+        }
+    }
+
+    #[test]
+    fn send_confirmation_names_files_folders_and_mixed_drops_without_flattening_selection() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("发送 文件.txt");
+        let folder = scratch.0.join("项目 文件夹");
+        std::fs::write(&file, b"file").unwrap();
+        std::fs::create_dir_all(folder.join("子目录")).unwrap();
+        assert_eq!(
+            selection_description(std::slice::from_ref(&file)).unwrap(),
+            "1 个文件"
+        );
+        assert_eq!(
+            selection_description(std::slice::from_ref(&folder)).unwrap(),
+            "1 个文件夹及其内容"
+        );
+        let selected = [file, folder];
+        assert_eq!(
+            selection_description(&selected).unwrap(),
+            "1 个文件和 1 个文件夹及其内容"
+        );
+        assert!(selection_description(&[scratch.0.join("已删除")]).is_err());
+    }
 
     #[test]
     fn windows_drop_preserves_multiple_unicode_paths() {
