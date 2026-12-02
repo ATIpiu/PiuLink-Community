@@ -42,6 +42,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import javax.crypto.Cipher;
 import javax.crypto.spec.OAEPParameterSpec;
 import javax.crypto.spec.PSource;
@@ -287,12 +288,25 @@ public final class DirectInviteTunnel {
     static Path connect(Context ctx, HostInvite invite, X509Certificate pinned, Path failedProbe,
                                      java.util.function.IntConsumer progress)
             throws IOException, InterruptedException {
+        return connect(ctx, invite, pinned, failedProbe, progress, null);
+    }
+
+    static Path reconnectInBackground(Context ctx, HostInvite invite, X509Certificate pinned, Path failedProbe,
+                                      BooleanSupplier mayReconnect) throws IOException, InterruptedException {
+        return connect(ctx, invite, pinned, failedProbe, null, mayReconnect);
+    }
+
+    private static Path connect(Context ctx, HostInvite invite, X509Certificate pinned, Path failedProbe,
+                                java.util.function.IntConsumer progress, BooleanSupplier mayReconnect)
+            throws IOException, InterruptedException {
         byte[] key = new byte[32];
         ReentrantLock lock = connectionLock(invite.uuid);
         lock.lockInterruptibly();
         boolean reserved = false;
-        long start = SystemClock.elapsedRealtime();
         try {
+            // A background worker may have waited for a foreground connection to release this lock.
+            if (mayReconnect != null && !mayReconnect.getAsBoolean()) return null;
+            long start = SystemClock.elapsedRealtime();
             String inviteKey = pathKey(invite);
             byte[] tag = MessageDigest.getInstance("SHA-256").digest(inviteKey.getBytes(StandardCharsets.US_ASCII));
             String listener = "127." + (1 + (tag[0] & 0xff) % 254) + "." + (tag[1] & 0xff) + "." + (1 + (tag[2] & 0xff) % 254);
@@ -301,6 +315,7 @@ public final class DirectInviteTunnel {
             if (existing != null) {
                 // A second caller may already have replaced the exact path we probed.
                 if (existing != failedProbe && existing.current(ctx)) return existing;
+                if (mayReconnect != null && !mayReconnect.getAsBoolean()) return null;
                 stopPath(inviteKey, existing);
                 LimeLog.info("PiuLink P2P reconnecting after Host discovery failed on the previous tunnel");
             }
@@ -450,7 +465,7 @@ public final class DirectInviteTunnel {
         });
     }
 
-    static boolean maintainRetainedPaths(Context context, java.util.function.BooleanSupplier mayReconnect) {
+    static boolean maintainRetainedPaths(Context context, BooleanSupplier mayReconnect) {
         if (!recoveryNetworkReady(context)) return false;
         for (RetainedPath entry : retained.values()) {
             if (!mayReconnect.getAsBoolean() || Thread.currentThread().isInterrupted()) return false;
@@ -460,17 +475,21 @@ public final class DirectInviteTunnel {
             if (path.current(context) && (path.boundNetwork == null ||
                     path.boundNetwork.equals(NetHelper.allowedInviteNetwork(context)))) continue;
             if (retained.get(path.hostId) != entry) continue;
-            entry.retryAt = SystemClock.elapsedRealtime() + RECONNECT_BACKOFF_MS;
             try {
-                Path replacement = connect(context, path.invitation, path.peerCertificate, path);
+                Path replacement = reconnectInBackground(context, path.invitation, path.peerCertificate, path,
+                        () -> mayReconnect.getAsBoolean() && retained.get(path.hostId) == entry && entry.path == path);
+                if (replacement == null) return false;
                 if (retained.get(path.hostId) == entry) {
                     entry.path = replacement;
                     entry.retryAt = 0;
+                } else if (retained.get(path.hostId) == null) {
+                    stopPath(replacement.key, replacement);
                 }
-                else if (retained.get(path.hostId) == null) stopPath(replacement.key, replacement);
             } catch (InterruptedException cancelled) {
                 Thread.currentThread().interrupt();
+                return false;
             } catch (IOException failure) {
+                entry.retryAt = SystemClock.elapsedRealtime() + RECONNECT_BACKOFF_MS;
                 LimeLog.warning("PiuLink background P2P reconnect failed: " + failure.getClass().getSimpleName());
             }
             // A later maintenance pass checks the traffic budget again before starting another attempt.
