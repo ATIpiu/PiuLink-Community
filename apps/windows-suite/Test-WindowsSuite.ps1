@@ -122,6 +122,10 @@ foreach ($pkg in $chain) {
     Assert-EqualFiles $original $restored "$role installation files"
     $app = Join-Path $work "bundle-$role/PFiles64/ATIPiu Labs/PiuLink $role/PiuLink.$role"
     $appRoot = Split-Path -Parent $app
+    if ($role -eq 'Host' -and [version]$pkg.Version -ge [version]'0.2.239' -and
+        !(Test-Path -LiteralPath (Join-Path $appRoot 'piulink_file_transfer.dll') -PathType Leaf)) {
+        throw 'Missing the native Host directory-transfer component.'
+    }
     if ($role -eq 'Client' -and (Test-Path -LiteralPath (Join-Path $appRoot 'PiuLink-Stream-Rust.exe'))) {
         foreach ($file in 'PiuLink.Client.Rust.exe', 'PiuLink-Stream-Rust.exe', 'piulink.exe', 'PiuLink.ico') {
             if (!(Test-Path -LiteralPath (Join-Path $appRoot $file) -PathType Leaf)) {

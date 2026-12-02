@@ -93,6 +93,13 @@ try {
         'PiuLink Client/PiuLink-Stream-Rust.exe', 'PiuLink Client/piulink.exe') {
         if (!(Test-Path -LiteralPath (Join-Path $root $path) -PathType Leaf)) { throw "Missing installed component $path." }
     }
+    if ([version]$expected -ge [version]'0.2.247') {
+        $directoryTransfer = Join-Path $root 'PiuLink Host/piulink_file_transfer.dll'
+        if (!(Test-Path -LiteralPath $directoryTransfer -PathType Leaf)) {
+            throw 'The installed Host is missing the native directory-transfer component.'
+        }
+        $report.NativeDirectoryTransferSha256 = (Get-FileHash -LiteralPath $directoryTransfer).Hash
+    }
     foreach ($path in 'PiuLink Client/PiuLink.Client.exe', 'PiuLink Client/coreclr.dll', 'PiuLink Client/moonlight-qt') {
         if (Test-Path -LiteralPath (Join-Path $root $path)) { throw "Unexpected legacy client component $path." }
     }

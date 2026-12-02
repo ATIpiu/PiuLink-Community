@@ -1,5 +1,7 @@
 use crate::native_session::PairedHost;
-use piulink_file_transfer::{Header, Inbox, HEADER_BYTES, MAXIMUM_BYTES, MAXIMUM_CHUNK};
+use piulink_file_transfer::{
+    unpack_directory, Header, Inbox, HEADER_BYTES, MAXIMUM_BYTES, MAXIMUM_CHUNK,
+};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +24,9 @@ use std::{
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+mod directory;
+use directory::{is_directory_header, Kind, TemporaryArchive};
+
 const COMPANION_PORT: u16 = 48011;
 const STANDARD_PORT: u16 = 48012;
 const DESKTOP_PORT: u16 = 48013;
@@ -32,6 +37,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(400);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(25);
 const TRANSFER_IDLE: Duration = Duration::from_secs(120);
+const DIRECTORY_COMMIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const TRANSFER_LIMIT: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Copy)]
@@ -51,6 +57,7 @@ pub(crate) struct FileSendProgress {
     pub number: usize,
     pub total_files: usize,
     pub name: String,
+    pub is_directory: bool,
     pub bytes_sent: u64,
     pub size: u64,
     pub saved: bool,
@@ -86,6 +93,8 @@ struct BindRequest<'a> {
     transport: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     receiver_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory_v1: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -95,12 +104,15 @@ struct BindReply {
     port: u16,
     transport: String,
     receiver_port: Option<u16>,
+    #[serde(default)]
+    directory_v1: bool,
 }
 
 struct Authorization {
     token: Zeroizing<String>,
     port: u16,
     receiver_port: Option<u16>,
+    directory_v1: bool,
 }
 
 impl Authorization {
@@ -122,6 +134,7 @@ impl Authorization {
             token,
             port: reply.port,
             receiver_port: reply.receiver_port,
+            directory_v1: reply.directory_v1,
         })
     }
 }
@@ -181,6 +194,7 @@ impl FileSession {
             refresh_only: true,
             transport: TRANSFER_MODE,
             receiver_port,
+            directory_v1: receiver_port.map(|_| true),
         })
         .map_err(|error| error.to_string())?;
         let response = self.host.request_cancellable(
@@ -230,15 +244,42 @@ impl FileSession {
             Some(_) => return Err("主机的文件传输端口与当前邀请通道不兼容。".into()),
             None => peer.port,
         };
-        for (index, path) in paths.iter().enumerate() {
+        let kinds = paths
+            .iter()
+            .map(|path| {
+                Kind::selected(path).map_err(|error| format!("无法读取所选项目（{error}）。"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !peer.directory_v1 && kinds.contains(&Kind::Directory) {
+            return Err("此主机尚不支持整目录传输。可更新主机，或将文件夹压缩后再发送。".into());
+        }
+        for (index, (path, kind)) in paths.iter().zip(kinds).enumerate() {
             check_cancelled(cancelled)?;
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or("文件名无效。")?;
-            let (mut input, size) = open_selected_file(path)
+            let is_directory = kind == Kind::Directory;
+            let archive = if is_directory {
+                progress(FileSendProgress {
+                    number: index + 1,
+                    total_files: paths.len(),
+                    name: name.to_owned(),
+                    is_directory,
+                    bytes_sent: 0,
+                    size: 0,
+                    saved: false,
+                });
+                Some(TemporaryArchive::pack(path, cancelled)?)
+            } else {
+                None
+            };
+            let payload = archive
+                .as_ref()
+                .map_or(path.as_path(), |archive| &archive.path);
+            let (mut input, size) = open_selected_file(payload)
                 .map_err(|error| format!("无法读取 {name}（{error}）。"))?;
-            let header = encode_header(&self.device_id, &peer.token, name, size)?;
+            let header = encode_payload_header(&self.device_id, &peer.token, name, size, kind)?;
             let tls =
                 self.host
                     .connect_tls(port, Instant::now() + HANDSHAKE_TIMEOUT, Some(cancelled));
@@ -259,6 +300,7 @@ impl FileSession {
                         number: index + 1,
                         total_files: paths.len(),
                         name: name.to_owned(),
+                        is_directory,
                         bytes_sent,
                         size,
                         saved,
@@ -354,13 +396,24 @@ fn open_selected_file(path: &Path) -> io::Result<(File, u64)> {
     Ok((input, metadata.len()))
 }
 
+#[cfg(test)]
 fn encode_header(
     device: &str,
     token: &str,
     name: &str,
     size: u64,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    if size > MAXIMUM_BYTES {
+    encode_payload_header(device, token, name, size, Kind::File)
+}
+
+fn encode_payload_header(
+    device: &str,
+    token: &str,
+    name: &str,
+    size: u64,
+    kind: Kind,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if kind == Kind::File && size > MAXIMUM_BYTES {
         return Err("每个文件最大为 2 GiB。".into());
     }
     let invalid = || "文件名或传输授权无效。".to_owned();
@@ -371,7 +424,7 @@ fn encode_header(
         name: name.len().try_into().map_err(|_| invalid())?,
         size,
     };
-    if !header.encode(&mut fixed) {
+    if !kind.write_header(header, &mut fixed) {
         return Err(invalid());
     }
     let mut encoded = Zeroizing::new(Vec::with_capacity(
@@ -388,10 +441,10 @@ fn read_header(
     input: &mut impl Read,
     device: &str,
     authenticate: impl FnOnce(&[u8]) -> io::Result<()>,
-) -> io::Result<(String, u64)> {
+) -> io::Result<(String, u64, Kind)> {
     let mut fixed = [0; HEADER_BYTES];
     input.read_exact(&mut fixed)?;
-    let header = Header::decode(&fixed).ok_or(io::ErrorKind::InvalidData)?;
+    let (kind, header) = Kind::read_header(fixed).ok_or(io::ErrorKind::InvalidData)?;
     let device_end = usize::from(header.device);
     let token_end = device_end + usize::from(header.token);
     let mut fields = Zeroizing::new(vec![0; token_end + usize::from(header.name)]);
@@ -401,7 +454,7 @@ fn read_header(
     }
     let name = std::str::from_utf8(&fields[token_end..]).map_err(|_| io::ErrorKind::InvalidData)?;
     authenticate(&fields[device_end..token_end])?;
-    Ok((name.to_owned(), header.size))
+    Ok((name.to_owned(), header.size, kind))
 }
 
 fn require_token(wire: &[u8], authorized: &str) -> io::Result<()> {
@@ -452,7 +505,11 @@ fn send_file(
     })?;
 
     let mut ack = [0];
-    timing.set_idle(Duration::from_secs(180));
+    timing.set_idle(if is_directory_header(header) {
+        DIRECTORY_COMMIT_TIMEOUT
+    } else {
+        Duration::from_secs(180)
+    });
     if output.read_exact(&mut ack).is_err() {
         if timing.stopped.load(Ordering::Acquire) {
             return Err("文件传输已取消。".into());
@@ -476,29 +533,38 @@ fn receive_file(
 ) -> io::Result<()> {
     let received = (|| {
         timing.check_alive()?;
-        let (name, mut remaining) = read_header(&mut input, device, authenticate)?;
+        let (name, size, kind) = read_header(&mut input, device, authenticate)?;
         timing.check_alive()?;
-        let mut file = Inbox::new(inbox.to_path_buf(), &name, remaining)?;
-        let mut block = [0; MAXIMUM_CHUNK];
-        while remaining > 0 {
-            timing.set_idle(TRANSFER_IDLE);
-            let length = remaining.min(block.len() as u64) as usize;
-            let count = input.read(&mut block[..length])?;
-            if count == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
+        match kind {
+            Kind::File => {
+                let mut file = Inbox::new(inbox.to_path_buf(), &name, size)?;
+                read_payload(&mut input, size, timing, |data| file.write(data))?;
+                timing.set_idle(TRANSFER_IDLE);
+                timing.check_alive()?;
+                file.commit(|| timing.check_alive().is_ok())
+                    .map(|name| inbox.join(name))
             }
-            file.write(&block[..count])?;
-            remaining -= count as u64;
+            Kind::Directory => {
+                let archive = TemporaryArchive::create(inbox)?;
+                {
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&archive.path)?;
+                    read_payload(&mut input, size, timing, |data| file.write_all(data))?;
+                    file.flush()?;
+                }
+                timing.set_idle(DIRECTORY_COMMIT_TIMEOUT);
+                timing.check_alive()?;
+                unpack_directory(&archive.path, inbox, &name, || timing.check_alive().is_ok())
+            }
         }
-        timing.set_idle(TRANSFER_IDLE);
-        timing.check_alive()?;
-        file.commit(|| timing.check_alive().is_ok())
     })();
     match received {
-        Ok(name) => {
+        Ok(path) => {
             timing.set_idle(Duration::from_secs(5));
             let ack = input.write_all(&[1]).and_then(|()| input.flush());
-            saved(inbox.join(name));
+            saved(path);
             ack
         }
         Err(error) => {
@@ -509,6 +575,27 @@ fn receive_file(
             Err(error)
         }
     }
+}
+
+fn read_payload(
+    input: &mut impl Read,
+    mut remaining: u64,
+    timing: &TransferTiming<'_>,
+    mut write: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut block = [0; MAXIMUM_CHUNK];
+    while remaining > 0 {
+        timing.set_idle(TRANSFER_IDLE);
+        timing.check_alive()?;
+        let length = remaining.min(block.len() as u64) as usize;
+        let count = input.read(&mut block[..length])?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        write(&block[..count])?;
+        remaining -= count as u64;
+    }
+    Ok(())
 }
 
 struct ReceiverWorker<F> {
@@ -892,8 +979,112 @@ mod tests {
         fixture.join().unwrap();
         let result = final_event.unwrap();
         assert!(result.saved);
+        assert!(!result.is_directory);
         assert_eq!(result.bytes_sent, bytes.len() as u64);
         assert_eq!(fs::read(inbox.join(name)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn negotiated_directory_upload_preserves_hierarchy_and_commits_before_the_save_ack() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("共享项目");
+        let inbox = scratch.0.join("inbox");
+        fs::create_dir_all(source.join("资料/空目录")).unwrap();
+        fs::create_dir(source.join("另外")).unwrap();
+        fs::create_dir_all(inbox.join("共享项目")).unwrap();
+        fs::write(inbox.join("共享项目/原文件"), b"retain").unwrap();
+        let content: Vec<_> = (0..170_119).map(|i| (i % 251) as u8).collect();
+        fs::write(source.join("资料/同名.bin"), &content).unwrap();
+        fs::write(source.join("另外/同名.bin"), b"second").unwrap();
+        let companion = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let receiver = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = companion.local_addr().unwrap();
+        let transfer_port = receiver.local_addr().unwrap().port();
+        let (peer, server) = crate::native_session::paired_fixture(address, FIXTURE_HOST);
+        let session = FileSession::from_paired(peer, None).unwrap();
+        let device = session.device_id.clone();
+        let destination = inbox.clone();
+        let host = thread::spawn(move || {
+            let (bind, request) = read_bind_request(&companion, server.clone());
+            assert!(request.get("directoryV1").is_none());
+            reply_to_bind(
+                bind,
+                serde_json::json!({
+                    "token":TOKEN, "port":transfer_port, "transport":"tls-v2", "directoryV1":true
+                }),
+            );
+            let stream = accept_tls_fixture(&receiver, server);
+            configure_socket(&stream.sock).unwrap();
+            let stopped = AtomicBool::new(false);
+            let timing = TransferTiming::new(&stopped, TRANSFER_IDLE, Some(Duration::from_secs(8)));
+            let stream = StreamOwned::new(stream.conn, timing.wrap(stream.sock));
+            receive_file(
+                stream,
+                &destination,
+                &device,
+                |wire| require_token(wire, TOKEN),
+                &timing,
+                |path| {
+                    assert_ne!(path, destination.join("共享项目"));
+                    assert_eq!(fs::read(path.join("资料/同名.bin")).unwrap(), content);
+                    assert_eq!(fs::read(path.join("另外/同名.bin")).unwrap(), b"second");
+                    assert!(path.join("资料/空目录").is_dir());
+                },
+            )
+            .unwrap();
+        });
+        let stopped = AtomicBool::new(false);
+        let mut events = Vec::new();
+        session
+            .send_via(address.port(), &[source], &stopped, |event| {
+                events.push(event)
+            })
+            .unwrap();
+        host.join().unwrap();
+        assert!(events.iter().all(|event| event.is_directory));
+        assert_eq!(events.first().unwrap().size, 0);
+        assert!(events.last().unwrap().saved);
+        assert_eq!(
+            events.last().unwrap().bytes_sent,
+            events.last().unwrap().size
+        );
+        assert_eq!(fs::read(inbox.join("共享项目/原文件")).unwrap(), b"retain");
+        assert_eq!(fs::read_dir(inbox).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn legacy_host_rejects_mixed_selection_without_uploading_any_part() {
+        let scratch = Scratch::new();
+        let folder = scratch.0.join("dir");
+        fs::create_dir_all(&folder).unwrap();
+        let file = scratch.0.join("plain.txt");
+        fs::write(&file, b"legacy").unwrap();
+        let companion = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let receiver = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let address = companion.local_addr().unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let (peer, server) = crate::native_session::paired_fixture(address, FIXTURE_HOST);
+        let session = FileSession::from_paired(peer, None).unwrap();
+        let host = thread::spawn(move || {
+            let (bind, _) = read_bind_request(&companion, server);
+            reply_to_bind(
+                bind,
+                serde_json::json!({"token":TOKEN,"port":port,"transport":"tls-v2"}),
+            );
+        });
+        let result = session.send_via(
+            address.port(),
+            &[file, folder],
+            &AtomicBool::new(false),
+            |_| panic!("legacy Host must not receive any part of a mixed transfer"),
+        );
+        host.join().unwrap();
+        assert!(result.unwrap_err().contains("尚不支持整目录传输"));
+        assert_eq!(
+            receiver.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
@@ -919,6 +1110,7 @@ mod tests {
                 assert_eq!(request["refreshOnly"], true);
                 assert_eq!(request["transport"], "tls-v2");
                 assert_eq!(request["receiverPort"], DESKTOP_PORT);
+                assert_eq!(request["directoryV1"], true);
                 bind_report.send(()).unwrap();
                 reply_to_bind(
                     stream,
@@ -1016,6 +1208,41 @@ mod tests {
         bind_events.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(callbacks.try_recv().is_err());
         assert_eq!(fs::read_dir(&inbox).unwrap().count(), 1);
+        let source = scratch.0.join("outgoing");
+        fs::create_dir_all(source.join("子目录/空")).unwrap();
+        fs::write(source.join("子目录/反向.bin"), b"from Host").unwrap();
+        let payload = scratch.0.join("directory.payload");
+        let size = piulink_file_transfer::pack_directory(&source, &payload, || true).unwrap();
+        let header = encode_payload_header(
+            &device,
+            ROTATED_TOKEN,
+            "主机发来的目录",
+            size,
+            Kind::Directory,
+        )
+        .unwrap();
+        let socket = TcpStream::connect_timeout(&receiver, Duration::from_secs(2)).unwrap();
+        configure_socket(&socket).unwrap();
+        let tls =
+            rustls::ClientConnection::new(incoming_tls, "localhost".try_into().unwrap()).unwrap();
+        let active = AtomicBool::new(false);
+        let timing = TransferTiming::new(&active, Duration::from_secs(5), None);
+        send_file(
+            StreamOwned::new(tls, timing.wrap(socket)),
+            &mut File::open(payload).unwrap(),
+            &header,
+            size,
+            &timing,
+            |_, _| {},
+        )
+        .unwrap();
+        let directory = callbacks.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(directory.join("子目录/空").is_dir());
+        assert_eq!(
+            fs::read(directory.join("子目录/反向.bin")).unwrap(),
+            b"from Host"
+        );
+        assert!(bind_events.try_recv().is_err());
         companion.join().unwrap();
     }
 
@@ -1098,11 +1325,13 @@ mod tests {
             refresh_only: true,
             transport: TRANSFER_MODE,
             receiver_port: None,
+            directory_v1: None,
         };
         let json = serde_json::to_value(request).unwrap();
         assert_eq!(json.get("deviceName").unwrap(), "桌面电脑");
         assert_eq!(json.get("refreshOnly").unwrap(), true);
         assert!(json.get("receiverPort").is_none());
+        assert!(json.get("directoryV1").is_none());
     }
 
     #[test]
@@ -1132,7 +1361,7 @@ mod tests {
             assert_eq!(&frame[..8], b"PIULINK1");
             assert_eq!(
                 read_header(&mut frame, DEVICE, |wire| require_token(wire, TOKEN)).unwrap(),
-                ("共享.txt".to_owned(), 7)
+                ("共享.txt".to_owned(), 7, Kind::File)
             );
             assert_eq!(frame, body);
         }
@@ -1146,6 +1375,35 @@ mod tests {
             |_, _| panic!("cancelled transfer sent progress"),
         );
         assert_eq!(result.unwrap_err(), "文件传输已取消。");
+    }
+
+    #[test]
+    fn interrupted_or_malformed_directory_never_leaves_a_visible_or_temporary_tree() {
+        let scratch = Scratch::new();
+        fs::create_dir_all(&scratch.0).unwrap();
+        let stopped = AtomicBool::new(false);
+        for (size, body) in [(40, b"incomplete".as_slice()), (8, b"bad-data".as_slice())] {
+            let header =
+                encode_payload_header(DEVICE, TOKEN, "项目", size, Kind::Directory).unwrap();
+            let mut bytes = header.to_vec();
+            bytes.extend_from_slice(body);
+            let mut stream = MemoryConnection {
+                read: Cursor::new(bytes),
+                ..Default::default()
+            };
+            let timing = TransferTiming::new(&stopped, TRANSFER_IDLE, None);
+            let result = receive_file(
+                &mut stream,
+                &scratch.0,
+                DEVICE,
+                |wire| require_token(wire, TOKEN),
+                &timing,
+                |_| panic!("an invalid directory must not be announced"),
+            );
+            assert!(result.is_err());
+            assert_eq!(stream.written, [0]);
+            assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+        }
     }
 
     #[test]
