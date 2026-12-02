@@ -273,6 +273,10 @@
     <string name="p2p_keepalive_channel">P2P 连接</string>
     <string name="p2p_keepalive_active">PiuLink P2P 通道已连接</string>
     <string name="p2p_keepalive_detail">在后台保持通道可用</string>
+    <string name="p2p_keepalive_battery_settings">省电设置</string>
+    <string name="p2p_keepalive_settings_title">P2P 后台保活</string>
+    <string name="p2p_keepalive_settings_summary">切换到其他应用后保持 P2P 在线，需要允许 PiuLink 在后台运行。小米（HyperOS）手机请点此进入应用信息，将「省电策略」设为「无限制」。</string>
+    <string name="p2p_keepalive_battery_settings_unavailable">请在系统设置中打开 PiuLink 的应用信息，再调整省电策略。</string>
     <string name="p2p_keepalive_disconnect">断开 P2P</string>
     <string name="background_stream_channel">后台串流</string>
     <string name="background_stream_channel_summary">打开其他应用时保留当前 PiuLink 会话</string>

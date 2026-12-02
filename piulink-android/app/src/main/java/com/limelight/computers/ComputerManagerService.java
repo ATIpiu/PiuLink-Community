@@ -328,7 +328,13 @@ public class ComputerManagerService extends Service {
             synchronized (pollingTuples) {
                 for (PollingTuple tuple : pollingTuples) {
                     // Enforce the poll data TTL
-                    if (SystemClock.elapsedRealtime() - tuple.lastSuccessfulPollMs > POLL_DATA_TTL_MS) {
+                    long verifiedAt = tuple.lastSuccessfulPollMs;
+                    ComputerDetails.AddressTuple address = tuple.computer.activeAddress;
+                    if (address != null && DirectInviteTunnel.isEndpoint(address.address)) {
+                        verifiedAt = DirectInviteTunnel.retainedVerificationTime(
+                                ComputerManagerService.this, tuple.computer.uuid, address);
+                    }
+                    if (verifiedAt == 0 || SystemClock.elapsedRealtime() - verifiedAt > POLL_DATA_TTL_MS) {
                         LimeLog.info("Timing out polled state for "+tuple.computer.name);
                         tuple.computer.state = ComputerDetails.State.UNKNOWN;
                     }
@@ -506,7 +512,8 @@ public class ComputerManagerService extends Service {
                 if (link != null) rememberAcceptedInvitation(found.uuid, link);
                 com.limelight.piulink.access.DeviceAccessFlow.remember(ComputerManagerService.this,
                         found.uuid, pin, found.activeAddress.address, access.launchPermit, access.method);
-                DirectInviteTunnel.retainVerified(ComputerManagerService.this, found.uuid, found.activeAddress);
+                DirectInviteTunnel.retainVerified(ComputerManagerService.this, found.uuid, found.activeAddress,
+                        idManager.getUniqueId());
                 return true;
             } catch (InterruptedException | IOException failure) { throw failure; }
             catch (Exception failure) { throw new IOException("Device authentication unavailable", failure); }
@@ -643,7 +650,8 @@ public class ComputerManagerService extends Service {
                 if (!saved.uuid.equalsIgnoreCase(peer.uuid) || peer.pairState != PairingManager.PairState.PAIRED) return null;
                 peer.activeAddress = address;
                 peer.serverCert = saved.serverCert;
-                DirectInviteTunnel.retainVerified(ComputerManagerService.this, saved.uuid, address);
+                DirectInviteTunnel.retainVerified(ComputerManagerService.this, saved.uuid, address,
+                        idManager.getUniqueId());
                 return peer;
             } catch (IOException | XmlPullParserException unavailable) {
                 return null;
