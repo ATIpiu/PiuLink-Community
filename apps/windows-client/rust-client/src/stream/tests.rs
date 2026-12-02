@@ -107,7 +107,8 @@ fn reconnect_requires_the_original_host_id_and_pinned_certificate() {
     let (original, _) = crate::native_session::paired_fixture(address, HOST_ID);
     let (same_id_new_key, _) = crate::native_session::paired_fixture(address, HOST_ID);
     let (different_host, _) = crate::native_session::paired_fixture(address, DISPLAY_ID);
-    let expected = RecoveryPeer::from_host(&original);
+    let mut expected = RecoveryPeer::from_host(&original);
+    expected.host_id.make_ascii_uppercase();
 
     assert_eq!(expected.verify(&original), Ok(()));
     assert_eq!(

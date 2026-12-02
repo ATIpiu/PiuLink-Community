@@ -169,7 +169,7 @@ impl RecoveryPeer {
     }
 
     fn verify(&self, host: &PairedHost) -> Result<(), String> {
-        if host.host_id() != self.host_id {
+        if !host.host_id().eq_ignore_ascii_case(&self.host_id) {
             return Err("保存的线路指向其他主机，已停止自动重连。".into());
         }
         if host.pinned_host_fingerprint() != self.fingerprint {
@@ -303,7 +303,7 @@ fn run_stream(
         .reconnect_to
         .filter(|_| request.paired_route.is_none())
     {
-        if announcement.host_id != expected.host_id {
+        if !announcement.host_id.eq_ignore_ascii_case(&expected.host_id) {
             return Err("保存的线路指向其他主机，已停止自动重连。".into());
         }
         let host = PairedHost::from_advertisement(&announcement)?;
