@@ -9,6 +9,42 @@ import java.nio.file.Paths;
 import static org.junit.Assert.*;
 
 public class CompanionContractTest {
+    @Test public void LiveOnlyFrameRatesAreDeferredUntilTheStreamIsRunning() {
+        assertFalse(MonitorSelection.isLaunchFrameRate(24));
+        assertTrue(MonitorSelection.isLaunchFrameRate(30));
+        assertTrue(MonitorSelection.isLaunchFrameRate(120));
+        assertFalse(MonitorSelection.isLaunchFrameRate(144));
+    }
+
+    @Test public void desktopRestoreRequiresTheSameOutputAndAnAdvertisedResolutionAtCurrentRefresh() throws Exception {
+        JSONObject current = new JSONObject().put("width", 1920).put("height", 1080).put("fps", 60);
+        JSONObject desired = new JSONObject().put("width", 2560).put("height", 1440).put("fps", 60);
+        JSONObject desktop = new JSONObject().put("key", "capture").put("current", current)
+                .put("modes", new JSONArray().put(desired).put(new JSONObject(desired.toString()).put("fps", 120)));
+
+        DisplayInventoryClient.Mode restored = MonitorSelection.desktopToRestore(desktop, "capture", "2560x1440");
+        assertEquals("2560x1440", restored.resolution());
+        assertEquals(60, restored.fps);
+        assertNull(MonitorSelection.desktopToRestore(desktop, "other-display", "2560x1440"));
+        assertNull(MonitorSelection.desktopToRestore(desktop, "capture", "1920x1080"));
+        desired.put("fps", 120);
+        assertNull(MonitorSelection.desktopToRestore(desktop, "capture", "2560x1440"));
+    }
+
+    @Test public void videoReadbackChecksTheEntireMode() throws Exception {
+        DisplayInventoryClient.Mode requested = new DisplayInventoryClient.Mode(2560, 1440, 60);
+        JSONObject video = new JSONObject().put("width", 2560).put("height", 1440).put("fps", 60);
+        JSONObject response = new JSONObject().put("encodedVideo", video);
+        assertTrue(requested.sameAs(DisplayInventoryClient.confirmedVideoMode(response, requested)));
+        video.put("fps", 30);
+        try {
+            DisplayInventoryClient.confirmedVideoMode(response, requested);
+            fail("Stale FPS was accepted");
+        } catch (DisplayInventoryClient.SessionError error) {
+            assertEquals("display_mode_unavailable", error.reason);
+        }
+    }
+
     @Test public void liveResizeRequiresMatchingCaptureAndWindowsReadback() throws Exception {
         DisplayInventoryClient.Mode requested = new DisplayInventoryClient.Mode(2560, 1440, 60);
         JSONObject current = new JSONObject().put("width", 2560).put("height", 1440).put("fps", 120);

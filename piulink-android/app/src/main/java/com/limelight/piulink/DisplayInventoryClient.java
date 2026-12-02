@@ -121,6 +121,14 @@ final class DisplayInventoryClient {
         final int width, height, fps;
         Mode(int width, int height, int fps) { this.width = width; this.height = height; this.fps = fps; }
         String resolution() { return width + "x" + height; }
+        boolean sameAs(Mode other) {
+            return other != null && width == other.width && height == other.height && fps == other.fps;
+        }
+        static Mode read(JSONObject object) {
+            if (object == null) return null;
+            int width = object.optInt("width"), height = object.optInt("height"), fps = object.optInt("fps");
+            return width > 0 && height > 0 && fps > 0 ? new Mode(width, height, fps) : null;
+        }
         @Override public String toString() { return width + " × " + height + " · " + fps + " Hz"; }
     }
 
@@ -454,6 +462,25 @@ final class DisplayInventoryClient {
                 video.optInt("width") != requested.width || video.optInt("height") != requested.height)
             throw new SessionError("outputs_changed");
         return new Mode(requested.width, requested.height, actual.optInt("fps"));
+    }
+
+    static Mode confirmedVideoMode(JSONObject response, Mode requested) throws SessionError {
+        Mode actual = Mode.read(response.optJSONObject("encodedVideo"));
+        if (!requested.sameAs(actual)) throw new SessionError("display_mode_unavailable");
+        return actual;
+    }
+
+    static JSONObject activeCapture(JSONObject response) {
+        JSONArray outputs = response.optJSONArray("outputs");
+        if (outputs == null) return null;
+        JSONObject capture = null;
+        for (int i = 0; i < outputs.length(); i++) {
+            JSONObject output = outputs.optJSONObject(i);
+            if (output == null || !output.optBoolean("capture") || !output.optBoolean("active")) continue;
+            if (capture != null) return null;
+            capture = output;
+        }
+        return capture;
     }
 
     static JSONObject sessionDisplays(Context context, String host, String sessionId, String action,

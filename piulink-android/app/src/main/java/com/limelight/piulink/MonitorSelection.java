@@ -24,6 +24,9 @@ import com.limelight.R;
 import com.limelight.LimeLog;
 import com.limelight.preferences.PreferenceConfiguration;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.List;
 
@@ -35,6 +38,8 @@ public final class MonitorSelection {
     private static final String RESOLUTION_SUFFIX = ":virtual_resolution";
     private static final String REFRESH_RATE_SUFFIX = ":virtual_refresh_rate";
     private static final String STREAM_RESOLUTION_SUFFIX = ":stream_resolution:";
+    private static final String VIRTUAL_STREAM_MODE_SUFFIX = ":virtual_stream_mode:";
+    private static final String LIVE_DESKTOP_MODE_SUFFIX = ":live_desktop_mode:";
     private static final String EXCLUSIVE_SUFFIX = ":exclusive";
     private static final String SCALE_SUFFIX = ":windows_scale:";
 
@@ -217,13 +222,9 @@ public final class MonitorSelection {
                                                      DisplayInventoryClient.Display display) {
         PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(activity);
         if (!display.virtual) {
-            SharedPreferences saved = preferences(activity);
-            String key = key(host) + STREAM_RESOLUTION_SUFFIX;
-            if (PreferenceConfiguration.displaySettingsRevision(activity).equals(saved.getString(key + "revision", null))) {
-                int width = saved.getInt(key + "width", 0);
-                int height = saved.getInt(key + "height", 0);
-                if (width > 0 && height > 0) return new DisplayInventoryClient.Mode(width, height, prefs.fps);
-            }
+            DisplayInventoryClient.Mode saved = rememberedVideoMode(activity, host, false, prefs.fps);
+            if (saved != null) return isLaunchFrameRate(saved.fps) ? saved :
+                    new DisplayInventoryClient.Mode(saved.width, saved.height, Math.min(120, prefs.fps));
             if (!prefs.smartDisplay) return new DisplayInventoryClient.Mode(prefs.width, prefs.height, prefs.fps);
         }
         DisplayInventoryClient.Mode stream = AutoBitratePolicy.physicalMode(AutoBitrateManager.routeFor(activity, address),
@@ -237,11 +238,40 @@ public final class MonitorSelection {
         return AutoBitratePolicy.fitTvOutput(stream, outputs);
     }
 
-    static void rememberPhysicalResolution(Activity activity, String host, int width, int height, String revision) {
-        if (!PreferenceConfiguration.displaySettingsRevision(activity).equals(revision)) return;
-        String key = key(host) + STREAM_RESOLUTION_SUFFIX;
-        preferences(activity).edit().putInt(key + "width", width).putInt(key + "height", height)
-                .putString(key + "revision", revision).apply();
+    private static String videoModeKey(String host, boolean virtual) {
+        return key(host) + (virtual ? VIRTUAL_STREAM_MODE_SUFFIX : STREAM_RESOLUTION_SUFFIX);
+    }
+
+    // The in-session picker can offer rates outside the startup path's limits.
+    static boolean isLaunchFrameRate(int fps) {
+        return fps >= 30 && fps <= 120;
+    }
+
+    static DisplayInventoryClient.Mode rememberedVideoMode(Activity activity, String host, boolean virtual, int defaultFps) {
+        SharedPreferences saved = preferences(activity);
+        String key = videoModeKey(host, virtual);
+        if (!PreferenceConfiguration.displaySettingsRevision(activity).equals(saved.getString(key + "revision", null))) return null;
+        int width = saved.getInt(key + "width", 0);
+        int height = saved.getInt(key + "height", 0);
+        int fps = saved.getInt(key + "fps", 0);
+        return width > 0 && height > 0 ? new DisplayInventoryClient.Mode(width, height, fps > 0 ? fps : defaultFps) : null;
+    }
+
+    static void rememberAppliedMode(Activity activity, String host, String key, boolean virtual,
+                                    DisplayInventoryClient.Mode desktop, DisplayInventoryClient.Mode video, String revision) {
+        SharedPreferences.Editor saved = preferences(activity).edit();
+        if (desktop != null) {
+            String desktopKey = key(host) + LIVE_DESKTOP_MODE_SUFFIX;
+            saved.putString(desktopKey + key, desktop.resolution()).putBoolean(desktopKey + "saved", true);
+            if (virtual) saved.putString(key(host) + RESOLUTION_SUFFIX, desktop.resolution())
+                    .putInt(key(host) + REFRESH_RATE_SUFFIX, desktop.fps);
+        }
+        if (video != null && PreferenceConfiguration.displaySettingsRevision(activity).equals(revision)) {
+            String videoKey = videoModeKey(host, virtual);
+            saved.putInt(videoKey + "width", video.width).putInt(videoKey + "height", video.height)
+                    .putInt(videoKey + "fps", video.fps).putString(videoKey + "revision", revision);
+        }
+        saved.apply();
     }
 
     private static AlertDialog.Builder connectionDialog(Activity activity, boolean beforeConnection) {
@@ -274,11 +304,86 @@ public final class MonitorSelection {
     public interface StreamMode {
         boolean supports(int width, int height, int fps);
         void applied(int fps);
-        default void resolutionApplied(int width, int height, String revision) {}
     }
 
     public interface CaptureChanged { void move(int width, int height); }
     private static final java.util.Set<Activity> liveChanges = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
+    /**
+     * Windows restores its desktop on disconnect. Reapply an explicit desktop resize only
+     * after the next authenticated stream owns the same output. Super Screen also starts
+     * with the prepared desktop mode, so its independent video mode is applied here.
+     */
+    public static void restoreSessionDisplayModes(Activity activity, String host, String address, String session,
+            CaptureChanged captureChanged, java.util.function.BiPredicate<Integer,Integer> canDecodeSize,
+            StreamMode streamMode) {
+        if (session == null || address == null) return;
+        SharedPreferences saved = preferences(activity);
+        String desktopKey = key(host) + LIVE_DESKTOP_MODE_SUFFIX;
+        DisplayInventoryClient.Mode virtualVideo = rememberedVideoMode(activity, host, true, 0);
+        DisplayInventoryClient.Mode physicalVideo = rememberedVideoMode(activity, host, false, 60);
+        boolean restorePhysicalRate = physicalVideo != null && !isLaunchFrameRate(physicalVideo.fps);
+        if ((!saved.getBoolean(desktopKey + "saved", false) && virtualVideo == null && !restorePhysicalRate) ||
+                !liveChanges.add(activity))
+            return;
+
+        new Thread(() -> {
+            DisplayInventoryClient.Mode desktop = null;
+            DisplayInventoryClient.Mode video = null;
+            try {
+                JSONObject state = DisplayInventoryClient.sessionDisplays(activity, address, session, "list", null, -1, true);
+                JSONObject capture = DisplayInventoryClient.activeCapture(state);
+                if (capture == null || activity.isFinishing() || activity.isDestroyed()) return;
+                String output = capture.optString("key");
+                if (output.length() != 64) return;
+                boolean virtual = capture.optBoolean("virtual");
+                DisplayInventoryClient.Mode originalVideo = DisplayInventoryClient.Mode.read(state.optJSONObject("encodedVideo"));
+                if (originalVideo == null) return;
+                String desktopField = state.has("captureDesktop") && !state.isNull("captureDesktop") ? "captureDesktop" : "virtualDesktop";
+                JSONObject desktopState = state.optJSONObject(desktopField);
+                DisplayInventoryClient.Mode desiredDesktop = desktopToRestore(
+                        desktopState, output, saved.getString(desktopKey + output, null));
+                if (desiredDesktop != null && canDecodeSize.test(desiredDesktop.width, desiredDesktop.height)) {
+                    String action = "captureDesktop".equals(desktopField) ? "resize-display-stream" : "resize-stream";
+                    state = DisplayInventoryClient.sessionDisplays(activity, address, session, action, output, -1, false, desiredDesktop);
+                    desktop = DisplayInventoryClient.confirmedDesktopMode(state, output, desiredDesktop, desktopField);
+                }
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                DisplayInventoryClient.Mode currentVideo = DisplayInventoryClient.Mode.read(state.optJSONObject("encodedVideo"));
+                DisplayInventoryClient.Mode desiredVideo = rememberedVideoMode(activity, host, virtual, originalVideo.fps);
+                if (desiredVideo == null) desiredVideo = originalVideo;
+                if (currentVideo != null && !desiredVideo.sameAs(currentVideo) &&
+                        streamMode.supports(desiredVideo.width, desiredVideo.height, desiredVideo.fps)) {
+                    JSONObject result = DisplayInventoryClient.sessionDisplays(activity, address, session, "stream-mode",
+                            output, -1, false, desiredVideo);
+                    video = DisplayInventoryClient.confirmedVideoMode(result, desiredVideo);
+                }
+            } catch (Exception error) {
+                LimeLog.warning("PiuLink could not restore the saved stream display mode: " + error.getClass().getSimpleName());
+            } finally {
+                DisplayInventoryClient.Mode actualDesktop = desktop;
+                DisplayInventoryClient.Mode actualVideo = video;
+                activity.runOnUiThread(() -> {
+                    liveChanges.remove(activity);
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                    if (actualDesktop != null) captureChanged.move(actualDesktop.width, actualDesktop.height);
+                    if (actualVideo != null) streamMode.applied(actualVideo.fps);
+                });
+            }
+        }, "PiuLink restore stream display").start();
+    }
+
+    static DisplayInventoryClient.Mode desktopToRestore(JSONObject desktop, String output, String resolution) {
+        if (desktop == null || resolution == null || !output.equals(desktop.optString("key"))) return null;
+        DisplayInventoryClient.Mode current = DisplayInventoryClient.Mode.read(desktop.optJSONObject("current"));
+        JSONArray modes = desktop.optJSONArray("modes");
+        if (current == null || modes == null || resolution.equals(current.resolution())) return null;
+        for (int i = 0; i < modes.length(); i++) {
+            DisplayInventoryClient.Mode mode = DisplayInventoryClient.Mode.read(modes.optJSONObject(i));
+            if (mode != null && mode.fps == current.fps && resolution.equals(mode.resolution())) return mode;
+        }
+        return null;
+    }
 
     public static void openStreamDisplays(Activity activity, String host, String address, String session,
             boolean quick, int dx, int dy, CaptureChanged captureChanged, java.util.function.BiPredicate<Integer,Integer> canDecodeSize,
@@ -404,23 +509,11 @@ public final class MonitorSelection {
 
     private static void showSessionPanel(Activity activity, String host, String address, GuardedSelection selection,
             DisplayInventoryClient.Inventory initial) {
-        StreamMode streamMode = new StreamMode() {
-            @Override public boolean supports(int width, int height, int fps) {
-                return selection.streamMode.supports(width, height, fps);
-            }
-            @Override public void applied(int fps) {
-                selection.streamMode.applied(fps);
-            }
-            @Override public void resolutionApplied(int width, int height, String revision) {
-                if (isCurrent(activity, selection))
-                    rememberPhysicalResolution(activity, host, width, height, revision);
-            }
-        };
-        SessionDisplayControls.show(activity, address, selection.session, initial, streamMode, selection.canDecodeSize, (mode, virtual) -> {
+        SessionDisplayControls.show(activity, address, selection.session, initial, selection.streamMode,
+                selection.canDecodeSize, (captureKey, virtual, desktop, video, revision) -> {
             if (!isCurrent(activity, selection)) return;
-            selection.captureChanged.move(mode.width, mode.height);
-            if (virtual) preferences(activity).edit().putString(key(host) + RESOLUTION_SUFFIX, mode.resolution())
-                    .putInt(key(host) + REFRESH_RATE_SUFFIX, mode.fps).apply();
+            if (desktop != null) selection.captureChanged.move(desktop.width, desktop.height);
+            rememberAppliedMode(activity, host, captureKey, virtual, desktop, video, revision);
         }, (panel, inventory) -> {
             int current = currentScreen(activity, host, inventory.displays);
             if (current >= 0) panel.addTarget(inventory.displays.get(current), true, null);

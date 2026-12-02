@@ -19,6 +19,7 @@ import android.widget.Switch;
 import android.widget.TextView;
 
 import com.limelight.R;
+import com.limelight.preferences.PreferenceConfiguration;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -37,7 +38,7 @@ public final class SessionDisplayControls {
     private final Button more;
     private final CaptureOptions captureOptions;
     private final MonitorSelection.StreamMode streamMode;
-    private final java.util.function.BiConsumer<DisplayInventoryClient.Mode, Boolean> resized;
+    private final AppliedMode modeChanged;
     private final java.util.function.BiPredicate<Integer,Integer> canDecodeSize;
     final AlertDialog dialog;
     private final ExecutorService requests = Executors.newSingleThreadExecutor(r ->
@@ -55,9 +56,15 @@ public final class SessionDisplayControls {
         void render(SessionDisplayControls panel, DisplayInventoryClient.Inventory inventory);
     }
 
+    interface AppliedMode {
+        void accept(String key, boolean virtual, DisplayInventoryClient.Mode desktop,
+                    DisplayInventoryClient.Mode video, String revision);
+    }
+
     static void show(Activity activity, String host, String session, DisplayInventoryClient.Inventory initial,
-            MonitorSelection.StreamMode streamMode, java.util.function.BiPredicate<Integer,Integer> canDecodeSize, java.util.function.BiConsumer<DisplayInventoryClient.Mode, Boolean> resized, CaptureOptions captureOptions) {
-        SessionDisplayControls panel = new SessionDisplayControls(activity, host, session, streamMode, canDecodeSize, resized, captureOptions);
+            MonitorSelection.StreamMode streamMode, java.util.function.BiPredicate<Integer,Integer> canDecodeSize,
+            AppliedMode modeChanged, CaptureOptions captureOptions) {
+        SessionDisplayControls panel = new SessionDisplayControls(activity, host, session, streamMode, canDecodeSize, modeChanged, captureOptions);
         panel.dialog.show();
         panel.request("list", null, -1, activity.getString(R.string.monitor_loading));
         if (initial == null) panel.loadTargets();
@@ -65,12 +72,13 @@ public final class SessionDisplayControls {
     }
 
     private SessionDisplayControls(Activity activity, String host, String session,
-            MonitorSelection.StreamMode streamMode, java.util.function.BiPredicate<Integer,Integer> canDecodeSize, java.util.function.BiConsumer<DisplayInventoryClient.Mode, Boolean> resized, CaptureOptions captureOptions) {
+            MonitorSelection.StreamMode streamMode, java.util.function.BiPredicate<Integer,Integer> canDecodeSize,
+            AppliedMode modeChanged, CaptureOptions captureOptions) {
         this.activity = activity;
         this.host = host;
         this.session = session;
         this.captureOptions = captureOptions;
-        this.resized = resized;
+        this.modeChanged = modeChanged;
         this.streamMode = streamMode;
         this.canDecodeSize = canDecodeSize;
         LinearLayout panel = new LinearLayout(activity);
@@ -344,14 +352,8 @@ public final class SessionDisplayControls {
     }
 
     private void request(String action, String key, int count, String waiting, DisplayInventoryClient.Mode mode) {
-        request(action, key, count, waiting, mode, false);
-    }
-
-    private void request(String action, String key, int count, String waiting, DisplayInventoryClient.Mode mode,
-                         boolean rememberResolution) {
-        String revision = rememberResolution
-                ? com.limelight.preferences.PreferenceConfiguration.displaySettingsRevision(activity) : null;
         if (requesting || !visible()) return;
+        String revision = mode == null ? null : PreferenceConfiguration.displaySettingsRevision(activity);
         scroll.removeCallbacks(poll);
         boolean automatic = waiting == null;
         int number = ++requestNumber;
@@ -374,23 +376,19 @@ public final class SessionDisplayControls {
         requests.execute(() -> {
             try {
                 JSONObject result = DisplayInventoryClient.sessionDisplays(activity, host, session, action, key, count, automatic, mode);
-                if ("stream-mode".equals(action)) {
-                    JSONObject video = result.optJSONObject("encodedVideo");
-                    if (video == null || video.optInt("fps") != mode.fps || video.optInt("width") != mode.width ||
-                            video.optInt("height") != mode.height) throw new DisplayInventoryClient.SessionError("display_mode_unavailable");
+                if (mode != null) {
+                    boolean videoOnly = "stream-mode".equals(action);
+                    DisplayInventoryClient.Mode desktop = videoOnly ? null :
+                            DisplayInventoryClient.confirmedDesktopMode(result, key, mode,
+                                    "resize-display-stream".equals(action) ? "captureDesktop" : "virtualDesktop");
+                    DisplayInventoryClient.Mode video = videoOnly ? DisplayInventoryClient.confirmedVideoMode(result, mode)
+                            : DisplayInventoryClient.Mode.read(result.optJSONObject("encodedVideo"));
+                    JSONObject capture = DisplayInventoryClient.activeCapture(result);
                     activity.runOnUiThread(() -> {
-                        if (!activity.isFinishing() && !activity.isDestroyed()) {
-                            streamMode.applied(mode.fps);
-                            if (rememberResolution && isPhysicalCapture(result, key))
-                                streamMode.resolutionApplied(mode.width, mode.height, revision);
-                        }
-                    });
-                } else if (mode != null) {
-                    boolean virtual = result.optJSONObject("virtualDesktop") != null;
-                    DisplayInventoryClient.Mode actual = DisplayInventoryClient.confirmedDesktopMode(result, key, mode,
-                            "resize-display-stream".equals(action) ? "captureDesktop" : "virtualDesktop");
-                    activity.runOnUiThread(() -> {
-                        if (!activity.isFinishing() && !activity.isDestroyed()) resized.accept(actual, virtual);
+                        if (activity.isFinishing() || activity.isDestroyed()) return;
+                        if (videoOnly) streamMode.applied(video.fps);
+                        if (capture != null && key.equals(capture.optString("key")))
+                            modeChanged.accept(key, capture.optBoolean("virtual"), desktop, video, revision);
                     });
                 }
                 activity.runOnUiThread(() -> { if (visible() && number == requestNumber) render(result); });
@@ -416,17 +414,6 @@ public final class SessionDisplayControls {
     }
 
     private boolean visible() { return dialog.isShowing() && !activity.isFinishing() && !activity.isDestroyed(); }
-
-    private static boolean isPhysicalCapture(JSONObject state, String key) {
-        JSONArray outputs = state.optJSONArray("outputs");
-        if (outputs == null) return false;
-        for (int i = 0; i < outputs.length(); i++) {
-            JSONObject output = outputs.optJSONObject(i);
-            if (output != null && key.equals(output.optString("key")) && output.optBoolean("capture"))
-                return !output.optBoolean("virtual");
-        }
-        return false;
-    }
 
     void render(JSONObject state) {
         JSONArray outputs = state.optJSONArray("outputs");
@@ -509,7 +496,7 @@ public final class SessionDisplayControls {
             button.setContentDescription(title + " · " + value);
             button.setOnClickListener(v -> {
                 if (!selected && !requesting) request("stream-mode", key, -1,
-                        activity.getString(R.string.screen_resizing), mode, !fps);
+                        activity.getString(R.string.screen_resizing), mode);
             });
             row.addView(button, equalCell());
         }

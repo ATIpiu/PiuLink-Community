@@ -162,12 +162,14 @@ public final class LocalCursorEmulatorDeviceTest {
             Game initialGame = game;
             String revision = PreferenceConfiguration.displaySettingsRevision(context);
             instrumentation.runOnMainSync(() ->
-                    MonitorSelection.rememberPhysicalResolution(initialGame, host, 1280, 720, revision));
+                    MonitorSelection.rememberAppliedMode(initialGame, host, "physical", false, null,
+                            new DisplayInventoryClient.Mode(1280, 720, initial.fps), revision));
             closeStream(instrumentation, game);
             game = null;
 
             var rememberedMode = selectPhysicalMode(instrumentation, host, display);
             assertEquals("1280x720", rememberedMode.resolution());
+            assertEquals(initial.fps, rememberedMode.fps);
             game = startVerifiedStream(instrumentation, fixture, rememberedMode);
             closeStream(instrumentation, game);
             game = null;
@@ -182,11 +184,43 @@ public final class LocalCursorEmulatorDeviceTest {
             for (String key : settings) restorePreference(restore, key, oldSettings.get(key));
             restore.commit();
             restore = remembered.edit();
-            for (String suffix : new String[]{"revision", "width", "height"}) {
+            for (String suffix : new String[]{"revision", "width", "height", "fps"}) {
                 String key = host + ":stream_resolution:" + suffix;
                 restorePreference(restore, key, oldRemembered.get(key));
             }
             restore.commit();
+        }
+    }
+
+    @Test
+    public void videoSettingsKeepDesktopAndSuperScreenProfilesSeparate() throws Exception {
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        var context = instrumentation.getTargetContext();
+        String host = java.util.UUID.randomUUID().toString();
+        String superScreen = MonitorSelection.displayProfile(host, true);
+        SharedPreferences remembered = context.getSharedPreferences("monitor_selection", 0);
+        try {
+            instrumentation.runOnMainSync(() -> {
+                var activity = new SelectionContext(context);
+                String revision = PreferenceConfiguration.displaySettingsRevision(context);
+                var physical = new DisplayInventoryClient.Mode(1280, 720, 30);
+                var virtualDesktop = new DisplayInventoryClient.Mode(1920, 1080, 60);
+                var virtualVideo = new DisplayInventoryClient.Mode(2560, 1440, 45);
+                MonitorSelection.rememberAppliedMode(activity, host, "physical", false, null, physical, revision);
+                MonitorSelection.rememberAppliedMode(activity, superScreen, "virtual", true, virtualDesktop, virtualDesktop, revision);
+                MonitorSelection.rememberAppliedMode(activity, superScreen, "virtual", true, null, virtualVideo, revision);
+
+                assertTrue(physical.sameAs(MonitorSelection.rememberedVideoMode(activity, host, false, 60)));
+                assertTrue(virtualVideo.sameAs(MonitorSelection.rememberedVideoMode(activity, superScreen, true, 60)));
+                assertEquals("1920x1080", remembered.getString(superScreen + ":live_desktop_mode:virtual", null));
+                assertNull(MonitorSelection.rememberedVideoMode(activity, host, true, 60));
+                assertNull(MonitorSelection.rememberedVideoMode(activity, superScreen, false, 60));
+            });
+        } finally {
+            var editor = remembered.edit();
+            for (String key : remembered.getAll().keySet())
+                if (key.startsWith(host + ":")) editor.remove(key);
+            editor.commit();
         }
     }
 

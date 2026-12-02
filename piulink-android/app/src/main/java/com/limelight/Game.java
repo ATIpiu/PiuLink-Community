@@ -2780,10 +2780,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     @Override
     public void onFirstVideoFrameRendered() {
         runOnUiThread(() -> {
+            boolean firstFrame = !firstVideoFrameRendered;
             firstVideoFrameRendered = true;
             if (spinner != null) {
                 spinner.dismiss();
                 spinner = null;
+            }
+            if (firstFrame && !leavingStream && !isFinishing() && !isDestroyed()) {
+                com.limelight.piulink.MonitorSelection.restoreSessionDisplayModes(this, displayProfile(),
+                        getIntent().getStringExtra(EXTRA_HOST), getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION),
+                        this::onLiveCaptureChanged, decoderRenderer::supportsLiveSize, streamMode);
             }
         });
     }
@@ -3390,7 +3396,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (!connected || leavingStream || isFinishing() || isDestroyed()) return;
         setStreamMenuOpen(false, false);
         setShortcutRailOpen(false, false);
-        String host = getIntent().getStringExtra(EXTRA_PC_UUID);
         String address = getIntent().getStringExtra(EXTRA_HOST);
         com.limelight.piulink.MonitorSelection.StreamSwitch stop = (endApplication, afterStopped) -> {
                     if (!connected || isFinishing() || isDestroyed()) return;
@@ -3399,21 +3404,27 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     stopConnection(afterStopped, endApplication);
                 };
         com.limelight.piulink.MonitorSelection.Selected ready = (index, w, h, fps, id) -> replacePreparedStream(0, w, h, fps, id);
-        String profile = com.limelight.piulink.MonitorSelection.displayProfile(host, getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false));
-        com.limelight.piulink.MonitorSelection.openStreamDisplays(this, profile, address,
+        com.limelight.piulink.MonitorSelection.openStreamDisplays(this, displayProfile(), address,
                 getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION), quick, dx, dy,
-                this::onLiveCaptureChanged, decoderRenderer::supportsLiveSize, new com.limelight.piulink.MonitorSelection.StreamMode() {
-                    public boolean supports(int w, int h, int fps) { return decoderRenderer.supportsLiveMode(w, h, fps); }
-                    public void applied(int fps) {
-                        prefConfig.fps = fps;
-                        decoderRenderer.setLiveFrameRate(fps);
-                        scheduleInviteBitrateRestore();
-                        Surface surface = streamView.getHolder().getSurface();
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid())
-                            surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
-                    }
-                }, stop, ready);
+                this::onLiveCaptureChanged, decoderRenderer::supportsLiveSize, streamMode, stop, ready);
     }
+
+    private String displayProfile() {
+        return com.limelight.piulink.MonitorSelection.displayProfile(getIntent().getStringExtra(EXTRA_PC_UUID),
+                getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false));
+    }
+
+    private final com.limelight.piulink.MonitorSelection.StreamMode streamMode = new com.limelight.piulink.MonitorSelection.StreamMode() {
+        public boolean supports(int w, int h, int fps) { return decoderRenderer.supportsLiveMode(w, h, fps); }
+        public void applied(int fps) {
+            prefConfig.fps = fps;
+            decoderRenderer.setLiveFrameRate(fps);
+            scheduleInviteBitrateRestore();
+            Surface surface = streamView.getHolder().getSurface();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid())
+                surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+        }
+    };
 
     private void showTvReconnect(boolean automatic, int retryMessage) {
         if (leavingStream || streamPageStopped || isFinishing() || isDestroyed()) return;
