@@ -313,6 +313,10 @@
             android:entries="@array/background_stream_duration_names"
             android:entryValues="@array/background_stream_duration_values"
             android:defaultValue="15" />
+        <Preference
+            android:key="p2p_background_keepalive"
+            android:title="@string/p2p_keepalive_settings_title"
+            android:summary="@string/p2p_keepalive_settings_summary" />
         <CheckBoxPreference
             android:key="show_reminder_dialogs"
             android:title="@string/show_reminders"

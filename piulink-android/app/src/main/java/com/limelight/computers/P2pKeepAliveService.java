@@ -12,12 +12,14 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.TrafficStats;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.provider.Settings;
 
 import com.limelight.Game;
 import com.limelight.LimeLog;
@@ -60,6 +62,7 @@ public final class P2pKeepAliveService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable checkRoutes = this::checkRoutes;
     private final ExecutorService maintenance = Executors.newSingleThreadExecutor();
+    private volatile boolean canMaintain;
     private volatile boolean canReconnect;
     private volatile boolean limitTraffic;
     private boolean workerBusy;
@@ -73,6 +76,11 @@ public final class P2pKeepAliveService extends Service {
     private void scheduleCheck() {
         main.removeCallbacks(checkRoutes);
         main.post(checkRoutes);
+    }
+
+    public static Intent batterySettingsIntent(Context context) {
+        return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.getPackageName(), null));
     }
 
     public static void ensureRunning(Context context) {
@@ -102,12 +110,15 @@ public final class P2pKeepAliveService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 0,
                 new Intent(this, P2pKeepAliveService.class).setAction(DISCONNECT),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        PendingIntent powerSettings = PendingIntent.getActivity(this, 1, batterySettingsIntent(this),
+                PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder notification = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle(getString(R.string.p2p_keepalive_active))
                 .setContentText(getString(R.string.p2p_keepalive_detail))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
+                .addAction(0, getString(R.string.p2p_keepalive_battery_settings), powerSettings)
                 .addAction(0, getString(R.string.p2p_keepalive_disconnect), stop);
         Intent open = getPackageManager().getLaunchIntentForPackage(getPackageName());
         if (open != null) notification.setContentIntent(PendingIntent.getActivity(this, 0, open,
@@ -146,19 +157,21 @@ public final class P2pKeepAliveService extends Service {
         long sent = TrafficStats.getUidTxBytes(Process.myUid());
         long bytes = received < 0 || sent < 0 ? -1 : received + sent;
         long now = SystemClock.elapsedRealtime();
-        limitTraffic = idle && capabilities != null && !uncappedReconnect;
+        limitTraffic = idle && !uncappedReconnect;
         boolean allowed = budget.sample(now, bytes, limitTraffic);
-        canReconnect = idle && capabilities != null &&
-                (uncappedReconnect || allowed && now >= nextNonWifiReconnectAt);
+        canMaintain = idle && allowed;
+        canReconnect = canMaintain && capabilities != null &&
+                (uncappedReconnect || now >= nextNonWifiReconnectAt);
         if (idle && budget.isExhausted()) {
             DirectInviteTunnel.pauseRetainedPaths(manager, bearer);
         }
-        if (canReconnect && !workerBusy) {
+        if (canMaintain && !workerBusy) {
             workerBusy = true;
             maintenance.execute(() -> {
                 boolean attempted = false;
                 try {
                     attempted = DirectInviteTunnel.maintainRetainedPaths(this,
+                            () -> canMaintain && !appVisible && Game.activeInstance == null,
                             () -> canReconnect && !appVisible && Game.activeInstance == null);
                 } finally {
                     boolean chargeAttempt = attempted && (!uncappedReconnect || limitTraffic);
@@ -175,6 +188,7 @@ public final class P2pKeepAliveService extends Service {
 
     @Override public void onDestroy() {
         instance = null;
+        canMaintain = false;
         canReconnect = false;
         if (watchingNetwork) getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networks);
         main.removeCallbacks(checkRoutes);

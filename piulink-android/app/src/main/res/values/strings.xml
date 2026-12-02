@@ -377,6 +377,10 @@
     <string name="p2p_keepalive_channel">P2P connection</string>
     <string name="p2p_keepalive_active">PiuLink P2P connection is active</string>
     <string name="p2p_keepalive_detail">Keep the connection available in the background</string>
+    <string name="p2p_keepalive_battery_settings">Battery settings</string>
+    <string name="p2p_keepalive_settings_title">P2P background keep-alive</string>
+    <string name="p2p_keepalive_settings_summary">To keep P2P online while using other apps, allow PiuLink to run in the background. On Xiaomi (HyperOS), tap here and set Battery saver to No restrictions.</string>
+    <string name="p2p_keepalive_battery_settings_unavailable">Open PiuLink’s app info in Android Settings to change its battery settings.</string>
     <string name="p2p_keepalive_disconnect">Disconnect P2P</string>
     <string name="background_stream_channel">Background stream</string>
     <string name="background_stream_channel_summary">Keeps the current PiuLink session ready while another app is open</string>
