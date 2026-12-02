@@ -799,6 +799,11 @@ struct Transport {
     id: String,
 }
 const MAX_RTSP_PAYLOAD_SIZE: u32 = 65_536;
+
+#[cfg(all(test, windows))]
+#[path = "../audit/live-capture/switch_fixture.rs"]
+mod live_capture_fixture;
+
 impl Transport {
     fn new(
         media_udp: &crate::media_udp::MediaUdp,
