@@ -344,6 +344,13 @@ public final class SessionDisplayControls {
     }
 
     private void request(String action, String key, int count, String waiting, DisplayInventoryClient.Mode mode) {
+        request(action, key, count, waiting, mode, false);
+    }
+
+    private void request(String action, String key, int count, String waiting, DisplayInventoryClient.Mode mode,
+                         boolean rememberResolution) {
+        String revision = rememberResolution
+                ? com.limelight.preferences.PreferenceConfiguration.displaySettingsRevision(activity) : null;
         if (requesting || !visible()) return;
         scroll.removeCallbacks(poll);
         boolean automatic = waiting == null;
@@ -372,7 +379,11 @@ public final class SessionDisplayControls {
                     if (video == null || video.optInt("fps") != mode.fps || video.optInt("width") != mode.width ||
                             video.optInt("height") != mode.height) throw new DisplayInventoryClient.SessionError("display_mode_unavailable");
                     activity.runOnUiThread(() -> {
-                        if (!activity.isFinishing() && !activity.isDestroyed()) streamMode.applied(mode.fps);
+                        if (!activity.isFinishing() && !activity.isDestroyed()) {
+                            streamMode.applied(mode.fps);
+                            if (rememberResolution && isPhysicalCapture(result, key))
+                                streamMode.resolutionApplied(mode.width, mode.height, revision);
+                        }
                     });
                 } else if (mode != null) {
                     boolean virtual = result.optJSONObject("virtualDesktop") != null;
@@ -405,6 +416,17 @@ public final class SessionDisplayControls {
     }
 
     private boolean visible() { return dialog.isShowing() && !activity.isFinishing() && !activity.isDestroyed(); }
+
+    private static boolean isPhysicalCapture(JSONObject state, String key) {
+        JSONArray outputs = state.optJSONArray("outputs");
+        if (outputs == null) return false;
+        for (int i = 0; i < outputs.length(); i++) {
+            JSONObject output = outputs.optJSONObject(i);
+            if (output != null && key.equals(output.optString("key")) && output.optBoolean("capture"))
+                return !output.optBoolean("virtual");
+        }
+        return false;
+    }
 
     void render(JSONObject state) {
         JSONArray outputs = state.optJSONArray("outputs");
@@ -487,7 +509,7 @@ public final class SessionDisplayControls {
             button.setContentDescription(title + " · " + value);
             button.setOnClickListener(v -> {
                 if (!selected && !requesting) request("stream-mode", key, -1,
-                        activity.getString(R.string.screen_resizing), mode);
+                        activity.getString(R.string.screen_resizing), mode, !fps);
             });
             row.addView(button, equalCell());
         }

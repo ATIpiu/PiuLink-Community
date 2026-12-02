@@ -34,6 +34,7 @@ public final class MonitorSelection {
     private static final String DEVICE_SUFFIX = ":device";
     private static final String RESOLUTION_SUFFIX = ":virtual_resolution";
     private static final String REFRESH_RATE_SUFFIX = ":virtual_refresh_rate";
+    private static final String STREAM_RESOLUTION_SUFFIX = ":stream_resolution:";
     private static final String EXCLUSIVE_SUFFIX = ":exclusive";
     private static final String SCALE_SUFFIX = ":windows_scale:";
 
@@ -174,7 +175,7 @@ public final class MonitorSelection {
                     if (!saved.isEmpty() && current != null && !current.virtual) {
                         Runnable useDesktop = () -> {
                             ((GuardedSelection) selected).gatherDraft = false;
-                            DisplayInventoryClient.Mode mode = physicalMode(activity, address, current);
+                            DisplayInventoryClient.Mode mode = physicalMode(activity, host, address, current);
                             prepareAndAccept(activity, host, address, selected, current, false,
                                     mode.width, mode.height, mode.fps, 0);
                         };
@@ -201,7 +202,7 @@ public final class MonitorSelection {
                 } else {
                     // A previously selected virtual mode must not dictate the stream size
                     // when returning to a physical monitor. Keep its Windows mode intact.
-                    DisplayInventoryClient.Mode mode = physicalMode(activity, address, target);
+                    DisplayInventoryClient.Mode mode = physicalMode(activity, host, address, target);
                     width = mode.width; height = mode.height; fps = mode.fps;
                 }
                 boolean exclusive = target.virtual ? virtualApp : !isVirtualSelected(activity, host) && usesPhysicalDisplayExclusively(activity, host);
@@ -212,9 +213,19 @@ public final class MonitorSelection {
         }, "PiuLink saved display").start();
     }
 
-    private static DisplayInventoryClient.Mode physicalMode(Activity activity, String address,
-                                                           DisplayInventoryClient.Display display) {
+    static DisplayInventoryClient.Mode physicalMode(Activity activity, String host, String address,
+                                                     DisplayInventoryClient.Display display) {
         PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(activity);
+        if (!display.virtual) {
+            SharedPreferences saved = preferences(activity);
+            String key = key(host) + STREAM_RESOLUTION_SUFFIX;
+            if (PreferenceConfiguration.displaySettingsRevision(activity).equals(saved.getString(key + "revision", null))) {
+                int width = saved.getInt(key + "width", 0);
+                int height = saved.getInt(key + "height", 0);
+                if (width > 0 && height > 0) return new DisplayInventoryClient.Mode(width, height, prefs.fps);
+            }
+            if (!prefs.smartDisplay) return new DisplayInventoryClient.Mode(prefs.width, prefs.height, prefs.fps);
+        }
         DisplayInventoryClient.Mode stream = AutoBitratePolicy.physicalMode(AutoBitrateManager.routeFor(activity, address),
                 display.width, display.height, prefs.autoBitrate, prefs.autoBitrateMode, prefs.saveDataOnMeteredNetwork);
         if (!prefs.autoBitrate || !com.limelight.utils.UiHelper.isTelevision(activity)) return stream;
@@ -224,6 +235,13 @@ public final class MonitorSelection {
                     Math.round(mode.getRefreshRate())));
         }
         return AutoBitratePolicy.fitTvOutput(stream, outputs);
+    }
+
+    static void rememberPhysicalResolution(Activity activity, String host, int width, int height, String revision) {
+        if (!PreferenceConfiguration.displaySettingsRevision(activity).equals(revision)) return;
+        String key = key(host) + STREAM_RESOLUTION_SUFFIX;
+        preferences(activity).edit().putInt(key + "width", width).putInt(key + "height", height)
+                .putString(key + "revision", revision).apply();
     }
 
     private static AlertDialog.Builder connectionDialog(Activity activity, boolean beforeConnection) {
@@ -256,6 +274,7 @@ public final class MonitorSelection {
     public interface StreamMode {
         boolean supports(int width, int height, int fps);
         void applied(int fps);
+        default void resolutionApplied(int width, int height, String revision) {}
     }
 
     public interface CaptureChanged { void move(int width, int height); }
@@ -385,7 +404,19 @@ public final class MonitorSelection {
 
     private static void showSessionPanel(Activity activity, String host, String address, GuardedSelection selection,
             DisplayInventoryClient.Inventory initial) {
-        SessionDisplayControls.show(activity, address, selection.session, initial, selection.streamMode, selection.canDecodeSize, (mode, virtual) -> {
+        StreamMode streamMode = new StreamMode() {
+            @Override public boolean supports(int width, int height, int fps) {
+                return selection.streamMode.supports(width, height, fps);
+            }
+            @Override public void applied(int fps) {
+                selection.streamMode.applied(fps);
+            }
+            @Override public void resolutionApplied(int width, int height, String revision) {
+                if (isCurrent(activity, selection))
+                    rememberPhysicalResolution(activity, host, width, height, revision);
+            }
+        };
+        SessionDisplayControls.show(activity, address, selection.session, initial, streamMode, selection.canDecodeSize, (mode, virtual) -> {
             if (!isCurrent(activity, selection)) return;
             selection.captureChanged.move(mode.width, mode.height);
             if (virtual) preferences(activity).edit().putString(key(host) + RESOLUTION_SUFFIX, mode.resolution())
@@ -575,7 +606,7 @@ public final class MonitorSelection {
             boolean exclusive = !display.virtual && physicalExclusive.isChecked();
             if (selected instanceof GuardedSelection)
                 ((GuardedSelection) selected).gatherDraft = gather.isChecked();
-            DisplayInventoryClient.Mode mode = physicalMode(activity, hostAddress, display);
+            DisplayInventoryClient.Mode mode = physicalMode(activity, hostId, hostAddress, display);
             int rate = mode.fps;
             int scalePercent = selectedScale(choices.get(choice[0]), scaleSpinner);
             if (dialogReference[0] != null) dialogReference[0].dismiss();

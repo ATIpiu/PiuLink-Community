@@ -407,6 +407,7 @@ public final class DirectInviteTunnel {
                 .put("sourceClientId", "source").put("hostClientId", "host");
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         return new JSONObject().put("role", "source").put("clientId", "source")
+                .put("reverseFileTransfer", true)
                 .put("listenHost", listener).put("lease", lease).toString();
     }
 

@@ -1659,7 +1659,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         // Grab/ungrab the mouse cursor
         if (grab) {
-            inputCaptureProvider.enableCapture();
+            enableStreamInputCapture();
 
             // Enabling capture may hide the cursor again, so
             // we will need to show it again.
@@ -1750,7 +1750,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     // Toggle cursor visibility
                     case KeyEvent.KEYCODE_C:
                         if (!grabbedInput) {
-                            inputCaptureProvider.enableCapture();
+                            enableStreamInputCapture();
                             grabbedInput = true;
                         }
                         cursorVisible = !cursorVisible;
@@ -2251,7 +2251,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void restoreVoiceInputCapture() {
         if (voiceInputCapturePaused && grabbedInput && !softwareKeyboardVisible) {
-            inputCaptureProvider.enableCapture();
+            enableStreamInputCapture();
         }
         voiceInputCapturePaused = false;
     }
@@ -2317,6 +2317,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         return prefConfig.autoTextKeyboard && canSendRemoteText() && !softwareKeyboardVisible && !hasPhysicalKeyboard();
     }
 
+    private void enableStreamInputCapture() {
+        inputCaptureProvider.enableCapture(cursorVisible && !touchCursorActive);
+    }
+
     private boolean hasPhysicalKeyboard() {
         Configuration config = getResources().getConfiguration();
         if (config.keyboard == Configuration.KEYBOARD_QWERTY &&
@@ -2324,8 +2328,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice device = InputDevice.getDevice(id);
             if (device != null && !device.isVirtual() && device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC &&
-                    device.supportsSource(InputDevice.SOURCE_KEYBOARD) &&
-                    (Build.VERSION.SDK_INT < 29 || device.isExternal())) return true;
+                    device.supportsSource(InputDevice.SOURCE_KEYBOARD)) return true;
         }
         return false;
     }
@@ -2374,7 +2377,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             if (automatic && !canAutoShowKeyboard()) {
                 if (!softwareKeyboardVisible) {
                     streamView.setTextInputEnabled(false);
-                    if (grabbedInput) inputCaptureProvider.enableCapture();
+                    if (grabbedInput) enableStreamInputCapture();
                 }
                 return;
             }
@@ -2445,7 +2448,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         pcKeyboard.clearModifiers();
         pcKeyboard.setVisibility(View.GONE);
         updateSoftwareKeyboardState();
-        if (activityResumed && grabbedInput && !softwareKeyboardVisible) inputCaptureProvider.enableCapture();
+        if (activityResumed && grabbedInput && !softwareKeyboardVisible) enableStreamInputCapture();
     }
 
     private void showPcKeyboard() {
@@ -2588,7 +2591,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             streamView.setTextInputEnabled(false);
             if (grabbedInput) {
                 streamView.postDelayed(() -> {
-                    if (grabbedInput && !softwareKeyboardVisible && !pcKeyboardVisible() && activityResumed && !leavingStream) inputCaptureProvider.enableCapture();
+                    if (grabbedInput && !softwareKeyboardVisible && !pcKeyboardVisible() && activityResumed && !leavingStream) enableStreamInputCapture();
                 }, 150);
             }
         }
@@ -3268,6 +3271,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         } else localCursorMenuButton = addStreamMenuButton(R.drawable.ic_stream_cursor, R.string.title_checkbox_local_cursor, view ->
                 setLocalCursorEnabled(!prefConfig.localCursor));
         if (usesBottomShortcuts()) {
+            android.widget.Switch performanceToggle = addStreamSwitch(
+                    R.string.title_enable_perf_overlay, prefConfig.enablePerfOverlay);
+            performanceToggle.setOnClickListener(v ->
+                    setPerformanceOverlayEnabled(performanceToggle.isChecked()));
+            performanceMenuButton = performanceToggle;
             setupBottomShortcuts();
             TextView hint = new TextView(this);
             hint.setText(R.string.stream_layout_hint);
@@ -3592,7 +3600,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             ((android.widget.Switch)localCursorMenuButton).setChecked(prefConfig.localCursor);
         else updateBooleanMenuButton(localCursorMenuButton,
                 R.string.title_checkbox_local_cursor, prefConfig.localCursor);
-        updateBooleanMenuButton(performanceMenuButton,
+        if (performanceMenuButton instanceof android.widget.Switch)
+            ((android.widget.Switch)performanceMenuButton).setChecked(prefConfig.enablePerfOverlay);
+        else updateBooleanMenuButton(performanceMenuButton,
                 R.string.title_enable_perf_overlay, prefConfig.enablePerfOverlay);
         updateBooleanMenuButton(pipMenuButton,
                 R.string.menu_auto_pip, prefConfig.enablePip);
@@ -4069,15 +4079,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         cursorVisible = false;
         inputCaptureProvider.hideCursor();
         if (!connected || conn == null || !conn.supportsPiuLinkControl()) return;
-        requestCursorMode(conn, enabled, generation, 0);
+        if (conn.setHostCursorHidden(enabled)) requestCursorMode(conn, enabled, generation, 0);
     }
 
     private void requestCursorMode(NvConnection session, boolean enabled, int generation, int poll) {
         if (generation != cursorUpdateGeneration || !connected || session != conn) return;
-        if (poll % 5 == 0 && !session.setHostCursorHidden(enabled)) return;
         int ack = session.getHostCursorMode();
         if (ack == (enabled ? 1 : 2)) {
             cursorVisible = enabled;
+            LimeLog.info("PiuLink local cursor " + (enabled ? "enabled" : "disabled"));
             if (enabled) {
                 touchCursorAck = prefConfig.touchscreenTrackpad;
                 touchCursorActive = touchCursorAck;
@@ -4087,7 +4097,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             }
             return;
         }
-        if (ack == 0 || poll >= 14) {
+        if (ack == 0 || poll >= 24) {
             // An unacknowledged hide may have taken effect. Restore the remote cursor explicitly.
             if (enabled) session.setHostCursorHidden(false);
             return;
@@ -4099,6 +4109,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (generation != cursorUpdateGeneration || !connected || session != conn) return;
         if (session.getHostCursorMode() != 1) {
             // The Host restores its captured cursor if another streaming client joins.
+            LimeLog.info("PiuLink local cursor released by Host");
             touchCursorAck = false;
             hideTouchPointer();
             updatePointerTracking();
@@ -4500,6 +4511,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     eventSource == 12290) // 12290 = Samsung DeX mode desktop mouse
             {
                 if (touchCursorActive) { hideTouchPointer(); inputCaptureProvider.showCursor(); }
+                int tool = event.getToolType(0);
+                boolean stylus = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER;
                 int buttonState = event.getButtonState();
                 int changedButtons = buttonState ^ lastButtonState;
 
@@ -4608,7 +4621,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     }
                     else {
                         conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
-                        if (event.getEventTime() - mousePressedAt < 500 &&
+                        if (stylus && event.getEventTime() - mousePressedAt < 500 &&
                                 Math.hypot(event.getRawX() - mousePressedX, event.getRawY() - mousePressedY) < dpToPixels(12)) onRemoteTap();
                     }
                 }

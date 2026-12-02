@@ -17,21 +17,23 @@ import (
 )
 
 type inputConfig struct {
-	Lease       tunnel.Lease `json:"lease"`
-	ClientID    string       `json:"clientId"`
-	Role        tunnel.Role  `json:"role"`
-	ListenHost  string       `json:"listenHost,omitempty"`
-	ForwardHost string       `json:"forwardHost,omitempty"`
-	TCPPorts    []uint16     `json:"tcpPorts,omitempty"`
-	UDPPorts    []uint16     `json:"udpPorts,omitempty"`
+	Lease               tunnel.Lease `json:"lease"`
+	ClientID            string       `json:"clientId"`
+	Role                tunnel.Role  `json:"role"`
+	ListenHost          string       `json:"listenHost,omitempty"`
+	ForwardHost         string       `json:"forwardHost,omitempty"`
+	TCPPorts            []uint16     `json:"tcpPorts,omitempty"`
+	UDPPorts            []uint16     `json:"udpPorts,omitempty"`
+	ReverseFileTransfer bool         `json:"reverseFileTransfer,omitempty"`
 }
 
 type event struct {
-	Type    string        `json:"type"`
-	Reason  string        `json:"reason,omitempty"`
-	Message string        `json:"message,omitempty"`
-	Peer    string        `json:"peer,omitempty"`
-	Stats   *tunnel.Stats `json:"stats,omitempty"`
+	Type             string        `json:"type"`
+	Reason           string        `json:"reason,omitempty"`
+	Message          string        `json:"message,omitempty"`
+	Peer             string        `json:"peer,omitempty"`
+	FileTransferPort int           `json:"fileTransferPort,omitempty"`
+	Stats            *tunnel.Stats `json:"stats,omitempty"`
 }
 
 func main() {
@@ -92,6 +94,7 @@ func run() error {
 		Lease: input.Lease, ClientID: input.ClientID, Role: input.Role,
 		ListenHost: input.ListenHost, ForwardHost: input.ForwardHost,
 		TCPPorts: input.TCPPorts, UDPPorts: input.UDPPorts,
+		ReverseFileTransfer: input.ReverseFileTransfer,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -100,7 +103,7 @@ func run() error {
 		return err
 	}
 	defer session.Close()
-	writeEvent(event{Type: "ready", Peer: session.PeerAddress()})
+	writeEvent(event{Type: "ready", Peer: session.PeerAddress(), FileTransferPort: session.FileTransferLocalPort()})
 
 	wait := make(chan error, 1)
 	go func() { wait <- session.Wait() }()

@@ -14,13 +14,14 @@ import (
 )
 
 type inputConfig struct {
-	Lease       tunnel.Lease `json:"lease"`
-	ClientID    string       `json:"clientId"`
-	Role        tunnel.Role  `json:"role"`
-	ListenHost  string       `json:"listenHost,omitempty"`
-	ForwardHost string       `json:"forwardHost,omitempty"`
-	TCPPorts    []uint16     `json:"tcpPorts,omitempty"`
-	UDPPorts    []uint16     `json:"udpPorts,omitempty"`
+	Lease               tunnel.Lease `json:"lease"`
+	ClientID            string       `json:"clientId"`
+	Role                tunnel.Role  `json:"role"`
+	ListenHost          string       `json:"listenHost,omitempty"`
+	ForwardHost         string       `json:"forwardHost,omitempty"`
+	TCPPorts            []uint16     `json:"tcpPorts,omitempty"`
+	UDPPorts            []uint16     `json:"udpPorts,omitempty"`
+	ReverseFileTransfer bool         `json:"reverseFileTransfer,omitempty"`
 }
 
 // Session owns one active direct path and its local Sunshine-compatible proxy ports.
@@ -82,6 +83,7 @@ func start(configJSON, iface string, binder SocketBinder) (*Session, error) {
 		Lease: input.Lease, ClientID: input.ClientID, Role: input.Role,
 		ListenHost: input.ListenHost, ForwardHost: input.ForwardHost,
 		TCPPorts: input.TCPPorts, UDPPorts: input.UDPPorts, EphemeralFilePort: input.Role == tunnel.RoleSource,
+		ReverseFileTransfer: input.ReverseFileTransfer,
 	}
 	if binder != nil {
 		n, err := stdnet.NewNet()

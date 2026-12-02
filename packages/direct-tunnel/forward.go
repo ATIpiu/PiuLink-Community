@@ -25,9 +25,21 @@ func (s *Session) startForwarders(ctx context.Context) error {
 		if err := s.startSourceTCP(ctx); err != nil {
 			return err
 		}
+		if s.reverseFileTransfer {
+			s.acceptRemoteTCP(ctx, []uint16{FileTransferPort})
+		}
 		return s.startSourceUDP(ctx)
 	}
-	s.startHostTCP(ctx)
+	s.acceptRemoteTCP(ctx, s.cfg.TCPPorts)
+	if s.reverseFileTransfer {
+		listener, err := net.Listen("tcp", net.JoinHostPort(s.cfg.ListenHost, "0"))
+		if err != nil {
+			return fmt.Errorf("listen for reverse file transfers: %w", err)
+		}
+		s.fileTransferPort = listener.Addr().(*net.TCPAddr).Port
+		s.addCloser(listener)
+		go s.acceptLocalTCP(ctx, listener, FileTransferPort)
+	}
 	return s.startHostUDP(ctx)
 }
 
@@ -95,9 +107,9 @@ func (s *Session) forwardLocalTCP(ctx context.Context, local net.Conn, port uint
 	proxyTCP(local, stream)
 }
 
-func (s *Session) startHostTCP(ctx context.Context) {
-	allowed := make(map[uint16]struct{}, len(s.cfg.TCPPorts))
-	for _, port := range s.cfg.TCPPorts {
+func (s *Session) acceptRemoteTCP(ctx context.Context, ports []uint16) {
+	allowed := make(map[uint16]struct{}, len(ports))
+	for _, port := range ports {
 		allowed[port] = struct{}{}
 	}
 	go func() {
