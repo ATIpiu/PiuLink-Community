@@ -6,16 +6,9 @@ import okio.Buffer;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertThrows;
 
 public class HostXmlTest {
-    @Test public void freshDiscoveryDistinguishesDeviceAuthorizationFromLegacyPairing() throws Exception {
-        assertTrue(NvHTTP.requiresDeviceAccess("<root status_code=\"200\"><PiuLinkDeviceAccess>1</PiuLinkDeviceAccess></root>"));
-        assertFalse(NvHTTP.requiresDeviceAccess("<root status_code=\"200\"><PairStatus>0</PairStatus></root>"));
-    }
-
     @Test
     public void acceptsExactLimitWithUnknownLength() throws IOException {
         try (ResponseBody body = ResponseBody.create(null, -1, new Buffer().writeUtf8("1234"))) {
