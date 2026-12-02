@@ -13,3 +13,35 @@ Windows Host 识别 x64 MttVDD 的 `ROOT\MttVDD` 显示设备。打包输入目�
 评审带微软签名的首个候选包时，在空白 Windows x64 上核对安装和修复只创建一个适配器，设备问题代码为零，桌面出现可采集的虚拟显示。另测安装失败回滚、旧版升级、有预装或已停用 MttVDD 时的行为。显示模式和物理屏布局仍需在这一轮实机核对。
 
 [上游发布](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/25.7.23) · [微软驱动签名故障排查](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/troubleshooting-driver-signing-installation)
+
+## 双实体屏实机验收
+
+在安装实验版 Host 的双实体屏 Windows 本地控制台执行。每次抓取时同时打开 Windows「设置 → 系统 → 屏幕」，保存显示器编号的截图。下面的工具只读取 Windows 的活动和已连接路径、实体屏布局与缩放，以及 PiuLink 专用设备的状态。
+
+从仓库根目录构建测试程序：
+
+```powershell
+dotnet build apps/windows-host/tests/PiuLink.Host.Display.Tests
+$probe = 'apps/windows-host/tests/PiuLink.Host.Display.Tests/bin/Debug/net8.0-windows/PiuLink.Host.Display.Tests.exe'
+New-Item -ItemType Directory -Force ./display-acceptance
+& $probe --capture-managed-display ./display-acceptance/baseline.json
+```
+
+按下表顺序开始每个新串流会话。开启扩展屏或超级屏后，抓取对应的 `-active.json`。退出或断线后，等实体屏恢复，再抓取 `-restored.json`。异常场景在平板断开网络或强制结束客户端进程，另保留断线和恢复时间以对应 Host 日志。
+
+| 文件名开头 | 会话和结束动作 |
+| --- | --- |
+| `extension-exit` | 扩展屏，正常退出串流 |
+| `extension-drop` | 扩展屏，异常断线 |
+| `super-exit` | 超级屏，正常退出串流 |
+| `super-drop` | 超级屏，异常断线 |
+
+```powershell
+& $probe --capture-managed-display ./display-acceptance/extension-exit-active.json
+# 正常退出并等实体屏恢复
+& $probe --capture-managed-display ./display-acceptance/extension-exit-restored.json
+# 抓完四组后校验
+& $probe --verify-managed-display ./display-acceptance
+```
+
+最后核对 Windows「屏幕」页截图中的扩展屏 `2 → 3 → 2`，以及超级屏串流中只有虚拟屏在输出、两种退出均恢复原来的实体屏。自动检查和截图都应来自同一次本地控制台测试。

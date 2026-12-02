@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using PiuLink.Host.Services;
 using static PiuLink.Host.Services.DisplayTopologyService;
 
+if (ManagedVirtualDisplayAcceptance.TryRun(args)) return;
 IdempotentDisplayRestoreTests.Run();
 if (args.SequenceEqual(["--restore-idempotence"])) return;
 
