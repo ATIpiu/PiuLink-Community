@@ -27,9 +27,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub(crate) use access::remember_paired_host;
-pub(crate) use player::edit_key_mappings;
 use display::{Inventory, Lease, Mode, COMPANION_PORT};
 use pipe::{EnginePipe, ReadStatus};
+pub(crate) use player::edit_key_mappings;
 use player::Player;
 
 const CANCELLED: &str = "串流操作已取消。";
@@ -350,18 +350,56 @@ fn control(
         cancel,
     )?;
     let mut coordinator = live.then(|| live::Coordinator::new(lease));
+    let stop_probing = AtomicBool::new(false);
+    let demand_confirmed = AtomicBool::new(false);
     thread::scope(|scope| {
         let (events, microphone_updates) = std::sync::mpsc::channel::<(&'static str, String)>();
-        let mut active: Option<Arc<AtomicBool>> = None;
+        let (demand_events, demand_updates) = mpsc::channel();
+        let confirmed = &demand_confirmed;
+        if settings.extras.auto_microphone_on_demand && !lease.id.is_empty() {
+            let stop = &stop_probing;
+            scope.spawn(move || microphone::demand::poll(lease, demand_events, confirmed, stop));
+        }
+        let start_microphone = |automatic: bool| {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_capture = Arc::clone(&stop);
+            let events = events.clone();
+            scope.spawn(move || {
+                let result = microphone::run(
+                    lease,
+                    &stop_capture,
+                    automatic.then_some(confirmed),
+                    |device| {
+                        let detail = if device.is_empty() {
+                            "麦克风正在共享".into()
+                        } else {
+                            format!("麦克风正在共享 · {device}")
+                        };
+                        let _ = events.send(("on", detail));
+                    },
+                );
+                let update = match result {
+                    Ok(()) => ("off", String::new()),
+                    Err(error) => ("failed", error.message().into()),
+                };
+                let _ = events.send(update);
+            });
+            (stop, automatic)
+        };
+        let mut active: Option<(Arc<AtomicBool>, bool)> = None;
+        let mut demand = microphone::demand::Demand::default();
         let result = (|| loop {
             cancelled(cancel)?;
             while let Ok((state, detail)) = microphone_updates.try_recv() {
                 if state == "on"
                     && active
                         .as_ref()
-                        .is_some_and(|stop| stop.load(Ordering::Acquire))
+                        .is_some_and(|(stop, _)| stop.load(Ordering::Acquire))
                 {
                     continue;
+                }
+                if state == "failed" {
+                    demand.suppress();
                 }
                 if matches!(state, "off" | "failed") {
                     active = None;
@@ -369,7 +407,24 @@ fn control(
                 send_microphone_status(&mut pipe, state, &detail, cancel)?;
             }
             match pipe.read()? {
-                ReadStatus::Pending => wait(cancel, Duration::from_millis(25))?,
+                ReadStatus::Pending => {
+                    for update in demand_updates.try_iter() {
+                        demand.update(update);
+                        if let Some((stop, true)) = &active {
+                            if !demand.wants_capture() {
+                                stop.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    if demand.wants_capture()
+                        && active.is_none()
+                        && confirmed.load(Ordering::Acquire)
+                    {
+                        send_microphone_status(&mut pipe, "starting", "正在开启麦克风", cancel)?;
+                        active = Some(start_microphone(true));
+                    }
+                    wait(cancel, Duration::from_millis(25))?;
+                }
                 ReadStatus::Closed => return Ok(()),
                 ReadStatus::Line(line) => {
                     let line = Zeroizing::new(line);
@@ -380,24 +435,7 @@ fn control(
                     }
                     match message.microphone_requested {
                         Some(true) if active.is_none() && !lease.id.is_empty() => {
-                            let stop = Arc::new(AtomicBool::new(false));
-                            active = Some(stop.clone());
-                            let events = events.clone();
-                            scope.spawn(move || {
-                                let result = microphone::run(lease, &stop, |device| {
-                                    let detail = if device.is_empty() {
-                                        "麦克风正在共享".into()
-                                    } else {
-                                        format!("麦克风正在共享 · {device}")
-                                    };
-                                    let _ = events.send(("on", detail));
-                                });
-                                let update = match result {
-                                    Ok(()) => ("off", String::new()),
-                                    Err(error) => ("failed", error.message().into()),
-                                };
-                                let _ = events.send(update);
-                            });
+                            active = Some(start_microphone(false));
                         }
                         Some(true) if lease.id.is_empty() => send_microphone_status(
                             &mut pipe,
@@ -406,7 +444,8 @@ fn control(
                             cancel,
                         )?,
                         Some(false) => {
-                            if let Some(stop) = &active {
+                            demand.suppress();
+                            if let Some((stop, _)) = &active {
                                 stop.store(true, Ordering::Release);
                             } else {
                                 send_microphone_status(&mut pipe, "off", "", cancel)?;
@@ -425,7 +464,8 @@ fn control(
                 }
             }
         })();
-        if let Some(stop) = active {
+        stop_probing.store(true, Ordering::Release);
+        if let Some((stop, _)) = active {
             stop.store(true, Ordering::Release);
         }
         result

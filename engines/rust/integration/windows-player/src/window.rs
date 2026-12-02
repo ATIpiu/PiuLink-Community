@@ -398,7 +398,11 @@ impl PlaybackHooks for Hooks {
                         if let Some(Ok(mut mic)) =
                             self.controls.microphone.as_ref().map(Mutex::lock)
                         {
+                            let changed = mic.state != status.state;
                             *mic = status;
+                            if changed {
+                                unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+                            }
                         }
                     },
                 )
@@ -408,6 +412,7 @@ impl PlaybackHooks for Hooks {
                     if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
                         mic.state = MicrophoneState::Failed;
                         mic.detail = "串流控制通道已断开。".into();
+                        unsafe { InvalidateRect(self.window as HWND, null(), 0) };
                     }
                     self.telemetry = None;
                     None
@@ -1478,7 +1483,7 @@ impl State {
         window: HWND,
         picture: &Picture,
         area: RECT,
-        overlays: [Option<RECT>; 2],
+        overlays: [Option<RECT>; 3],
     ) -> bool {
         if self.surface_unavailable.get() {
             return false;
@@ -1527,14 +1532,31 @@ impl State {
             .as_ref()
             .filter(|_| fps > 0 && self.controls.stats.load(Ordering::Relaxed))
             .map(|skin| skin.fps_panel(viewport));
+        let microphone = self
+            .controls
+            .microphone
+            .as_ref()
+            .and_then(|status| status.lock().ok())
+            .and_then(|status| match status.state {
+                MicrophoneState::Starting => Some("正在开启麦克风"),
+                MicrophoneState::On => Some("麦克风正在共享"),
+                MicrophoneState::Stopping => Some("正在停止共享麦克风"),
+                _ => None,
+            });
+        let microphone =
+            microphone.zip(chrome.as_ref().map(|skin| skin.microphone_panel(viewport)));
         let target = frame
             .as_ref()
             .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32));
         let now = Instant::now();
         let on_gpu = match (frame.as_ref(), target) {
-            (Some(frame), Some(target)) if self.controls.painting.load(Ordering::Relaxed) => {
-                self.draw_surface(window, frame, target, [toolbar, stats])
-            }
+            (Some(frame), Some(target)) if self.controls.painting.load(Ordering::Relaxed) => self
+                .draw_surface(
+                    window,
+                    frame,
+                    target,
+                    [toolbar, stats, microphone.map(|(_, rect)| rect)],
+                ),
             _ => false,
         };
         if !on_gpu
@@ -1588,6 +1610,9 @@ impl State {
                 }
                 if let Some(panel) = stats {
                     skin.paint_fps(dc, panel, f64::from(fps) / 1000.0);
+                }
+                if let Some((label, panel)) = microphone {
+                    skin.paint_microphone(dc, panel, label);
                 }
             }
         } else if let Some(skin) = chrome.as_ref() {

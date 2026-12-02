@@ -22,6 +22,7 @@ const MULTI: u16 = 626;
 const BACKGROUND: u16 = 627;
 const SWAP: u16 = 628;
 const VIRTUAL: u16 = 629;
+const AUTO_MICROPHONE: u16 = 630;
 
 struct Change {
     profile: StreamExtras,
@@ -132,6 +133,7 @@ unsafe fn initialize(dialog: HWND, profile: &StreamExtras) {
         (BACKGROUND, profile.background_gamepad),
         (SWAP, profile.swap_gamepad_face_buttons),
         (VIRTUAL, profile.show_virtual_gamepad),
+        (AUTO_MICROPHONE, profile.auto_microphone_on_demand),
     ] {
         SendMessageW(
             GetDlgItem(dialog, i32::from(id)),
@@ -175,6 +177,7 @@ unsafe fn apply(dialog: HWND, profile: &mut StreamExtras) {
     profile.background_gamepad = checked(BACKGROUND);
     profile.swap_gamepad_face_buttons = checked(SWAP);
     profile.show_virtual_gamepad = checked(VIRTUAL);
+    profile.auto_microphone_on_demand = checked(AUTO_MICROPHONE);
 }
 
 struct Control {
@@ -231,18 +234,23 @@ fn template() -> Vec<u32> {
         check(BACKGROUND, "切换窗口后仍可使用手柄", [184, 205, 161, 14]),
         check(SWAP, "交换手柄 A/B 与 X/Y", [12, 227, 168, 14]),
         check(VIRTUAL, "在画面上显示虚拟手柄", [184, 227, 161, 14]),
+        check(
+            AUTO_MICROPHONE,
+            "远端需要时自动共享麦克风",
+            [12, 249, 168, 14],
+        ),
         Control {
             class: BUTTON,
             id: IDOK as u16,
             style: WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-            position: [197, 256, 68, 18],
+            position: [197, 278, 68, 18],
             text: "应用",
         },
         Control {
             class: BUTTON,
             id: IDCANCEL as u16,
             style: WS_TABSTOP,
-            position: [271, 256, 68, 18],
+            position: [271, 278, 68, 18],
             text: "取消",
         },
     ];
@@ -259,7 +267,7 @@ fn template() -> Vec<u32> {
             | DS_CENTER as u32,
     );
     dword(&mut words, 0);
-    words.extend([controls.len() as u16, 0, 0, width, 288, 0, 0]);
+    words.extend([controls.len() as u16, 0, 0, width, 310, 0, 0]);
     words.extend(wide("PiuLink · 高级连接设置"));
     words.push(9);
     words.extend(wide("Segoe UI"));

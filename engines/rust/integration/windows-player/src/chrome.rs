@@ -351,6 +351,20 @@ impl Chrome {
         );
     }
 
+    pub fn microphone_panel(&self, area: RECT) -> RECT {
+        rect(
+            area.right - self.s(154),
+            area.bottom - self.s(39),
+            self.s(142),
+            self.s(27),
+        )
+    }
+
+    pub unsafe fn paint_microphone(&self, dc: HDC, panel: RECT, label: &str) {
+        rounded(dc, panel, self.s(8), TITLE, Some(BORDER));
+        text(dc, panel, self.body, label, ACCENT, DT_CENTER);
+    }
+
     fn fullscreen_buttons(&self, area: RECT) -> (RECT, RECT) {
         let panel = self.fullscreen_panel(area);
         let width = self.s(96);

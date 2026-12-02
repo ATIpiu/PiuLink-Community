@@ -10,6 +10,7 @@ pub struct StreamExtras {
     pub frame_pacing: bool,
     pub multi_controller: bool,
     pub mute_on_focus_loss: bool,
+    pub auto_microphone_on_demand: bool,
     pub background_gamepad: bool,
     pub swap_gamepad_face_buttons: bool,
     #[serde(rename = "enableYuv444")]
@@ -31,6 +32,7 @@ impl Default for StreamExtras {
             frame_pacing: false,
             multi_controller: true,
             mute_on_focus_loss: false,
+            auto_microphone_on_demand: false,
             background_gamepad: false,
             swap_gamepad_face_buttons: false,
             enable_yuv444: false,
@@ -74,6 +76,7 @@ mod tests {
         ).unwrap();
         assert!(extras.enable_yuv444);
         assert!(extras.show_performance_overlay);
+        assert!(!extras.auto_microphone_on_demand);
         assert!(extras.hold_quality_on_loss);
         assert_eq!(extras.display_scale_percent, 150);
         assert_eq!(extras.capture_system_keys, "always");

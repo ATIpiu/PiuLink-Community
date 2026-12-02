@@ -1,4 +1,5 @@
 mod capture;
+pub(super) mod demand;
 mod wire;
 
 use super::display::Lease;
@@ -43,10 +44,15 @@ impl Failure {
 pub(super) fn run(
     lease: &Lease<'_>,
     cancel: &AtomicBool,
+    demand: Option<&AtomicBool>,
     ready: impl FnOnce(String),
 ) -> Result<(), Failure> {
-    let result = share(lease, cancel, ready);
-    if cancel.load(Ordering::Acquire) {
+    let stopped = || {
+        cancel.load(Ordering::Acquire)
+            || demand.is_some_and(|active| !active.load(Ordering::Acquire))
+    };
+    let result = share(lease, cancel, stopped, ready);
+    if stopped() {
         return Ok(());
     }
     result
@@ -55,13 +61,14 @@ pub(super) fn run(
 fn share(
     lease: &Lease<'_>,
     cancel: &AtomicBool,
+    stopped: impl Fn() -> bool,
     ready: impl FnOnce(String),
 ) -> Result<(), Failure> {
-    if cancel.load(Ordering::Acquire) {
+    if stopped() {
         return Ok(());
     }
     let mut transport = wire::Transport::open(lease.host, lease.port, &lease.id, cancel)?;
-    if cancel.load(Ordering::Acquire) {
+    if stopped() {
         return Ok(());
     }
     let _com = capture::Apartment::enter()?;
@@ -71,10 +78,10 @@ fn share(
     let mut last_capture = Instant::now();
     let mut last_mute_check = last_capture;
 
-    while !cancel.load(Ordering::Acquire) {
+    while !stopped() {
         transport.pump()?;
         if transport.started() {
-            if let Some(notify) = notify.take().filter(|_| !cancel.load(Ordering::Acquire)) {
+            if let Some(notify) = notify.take().filter(|_| !stopped()) {
                 notify(transport.take_device_name());
             }
         }
@@ -87,7 +94,7 @@ fn share(
                 frame.reset();
             }
             let mut send = |frame: &[u8]| {
-                if cancel.load(Ordering::Acquire) {
+                if stopped() {
                     return Ok(());
                 }
                 transport.send(frame)

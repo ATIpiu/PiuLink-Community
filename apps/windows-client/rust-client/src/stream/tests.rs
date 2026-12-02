@@ -38,7 +38,7 @@ fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() 
     let (host, tls) = crate::native_session::paired_fixture(peer, HOST_ID);
     let server = thread::spawn(move || {
         let mut lease = None;
-        for phase in 0..6 {
+        for phase in 0..7 {
             match phase {
                 0 => response(&listener, &tls, |method, url, _| {
                     assert_eq!((method, url), ("GET", "/v1/displays"));
@@ -97,6 +97,13 @@ fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() 
                     (200, format!("<root status_code=\"200\"><gamesession>1</gamesession><sessionUrl0>{RTSP}</sessionUrl0></root>"))
                 }),
                 5 => response(&listener, &tls, |method, url, body| {
+                    assert_eq!((method, url), ("POST", "/v1/displays/input-status"));
+                    let body: Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(body["sessionId"], lease.as_deref().unwrap());
+                    assert_eq!(body["action"], "virtualMicrophoneUse");
+                    (200, "{\"active\":true}".into())
+                }),
+                6 => response(&listener, &tls, |method, url, body| {
                     assert_eq!((method, url), ("POST", "/v1/displays/lease"));
                     let body: Value = serde_json::from_slice(body).unwrap();
                     assert_eq!(body["requestId"], lease.as_deref().unwrap());
@@ -149,6 +156,17 @@ fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() 
     assert_eq!(launched.display_id, DISPLAY_ID);
     assert!(launched.exclusive_display);
     drop(launched);
+    let confirmed = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let (updates, states) = mpsc::channel();
+        scope.spawn(|| microphone::demand::poll(&lease, updates, &confirmed, &cancel));
+        let state = states.recv_timeout(Duration::from_secs(4));
+        let active = confirmed.load(Ordering::Acquire);
+        cancel.store(true, Ordering::Release);
+        assert_eq!(state, Ok(Some(true)));
+        assert!(active);
+    });
+    assert!(!confirmed.load(Ordering::Acquire));
     lease.finish().unwrap();
     server.join().unwrap();
 }

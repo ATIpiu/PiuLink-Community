@@ -22,7 +22,7 @@ pub struct VideoSurface {
     presenter: Option<D3dPresenter>,
     viewport: RECT,
     visible: bool,
-    clip: Option<([i32; 2], [Option<[i32; 4]>; 2])>,
+    clip: Option<([i32; 2], [Option<[i32; 4]>; 3])>,
 }
 
 impl VideoSurface {
@@ -125,7 +125,7 @@ impl VideoSurface {
     }
 
     /// Leave areas occupied by the parent's control and statistics overlays visible.
-    pub fn clip_overlays(&mut self, area: RECT, overlays: [Option<RECT>; 2]) -> io::Result<()> {
+    pub fn clip_overlays(&mut self, area: RECT, overlays: [Option<RECT>; 3]) -> io::Result<()> {
         let (width, height) = dimensions(area)?;
         let cuts = overlays.map(|overlay| {
             let mut clipped = RECT::default();
@@ -139,11 +139,11 @@ impl VideoSurface {
             })
         });
         let next = ([width as i32, height as i32], cuts);
-        if self.clip == Some(next) || (self.clip.is_none() && cuts == [None; 2]) {
+        if self.clip == Some(next) || (self.clip.is_none() && cuts == [None; 3]) {
             return Ok(());
         }
         unsafe {
-            if cuts == [None; 2] {
+            if cuts == [None; 3] {
                 if SetWindowRgn(self.window, null_mut(), 1) == 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -282,6 +282,12 @@ mod tests {
                             bottom: 42,
                         }),
                         None,
+                        Some(RECT {
+                            left: 135,
+                            top: 103,
+                            right: 195,
+                            bottom: 130,
+                        }),
                     ],
                 )
                 .unwrap();
@@ -290,9 +296,10 @@ mod tests {
             assert!(!shape.is_null());
             assert!(GetWindowRgn(surface.window, shape) > 0);
             assert_eq!(PtInRegion(shape, 20, 10), 0);
+            assert_eq!(PtInRegion(shape, 130, 90), 0);
             assert_ne!(PtInRegion(shape, 70, 20), 0);
             DeleteObject(shape);
-            surface.clip_overlays(region, [None, None]).unwrap();
+            surface.clip_overlays(region, [None; 3]).unwrap();
             assert!(surface.visible);
             surface.hide();
             assert!(!surface.visible);
