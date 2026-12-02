@@ -463,7 +463,7 @@ fn handle<R: BufRead>(
                 (
                     200,
                     json!({"activeStreams":playing,"currentApplicationId":current_app.unwrap_or(0),
-                    "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
+                    "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::management_displays()}),
                 )
             }
             Some("/api/config") => (200, host.catalog.configuration()?),

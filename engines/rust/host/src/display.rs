@@ -17,6 +17,9 @@ use windows_sys::Win32::{
 mod mode_lease;
 #[path = "display_ccd.rs"]
 mod ccd;
+#[path = "display_inventory.rs"]
+mod inventory;
+pub(crate) use inventory::management_displays;
 #[path = "display_path_selection.rs"]
 mod path_selection;
 #[path = "display_topology_paths.rs"]

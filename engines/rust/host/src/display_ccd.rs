@@ -78,7 +78,7 @@ pub(super) fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String> {
     Ok(text(&source.viewGdiDeviceName))
 }
 
-pub(super) fn monitor_path(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String> {
+pub(super) fn target_name(path: &DISPLAYCONFIG_PATH_INFO) -> Result<DISPLAYCONFIG_TARGET_DEVICE_NAME> {
     let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
     info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
         r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -88,7 +88,11 @@ pub(super) fn monitor_path(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String> {
     };
     sdk(unsafe { DisplayConfigGetDeviceInfo(&mut info.header) })
         .context("querying the Windows monitor interface")?;
-    Ok(text(&info.monitorDevicePath))
+    Ok(info)
+}
+
+pub(super) fn monitor_path(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String> {
+    Ok(text(&target_name(path)?.monitorDevicePath))
 }
 
 pub(super) fn text(value: &[u16]) -> String {
