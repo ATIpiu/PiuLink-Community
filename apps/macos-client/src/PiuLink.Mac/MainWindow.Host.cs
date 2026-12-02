@@ -1,0 +1,547 @@
+using System.Diagnostics;
+using System.Text;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+
+namespace PiuLink.Mac;
+
+public sealed partial class MainWindow
+{
+    private const string HostRoute = "本机被控";
+    private sealed record CaptureDisplayChoice(uint? Id, string Label, bool Available = true)
+    {
+        public override string ToString() => Label;
+    }
+
+    private Control CreateMacHostPage()
+    {
+        var host = new MacHostRuntime();
+        var page = Page(HostRoute, "在另一台设备上连接并控制这台 Mac。");
+        var (publishedAppsCard, syncPublishedApps, refreshPublishedApps) = CreatePublishedAppsCard(host);
+        var state = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
+        Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
+        var address = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
+        var launch = new Button { Content = "启动主机", MinHeight = 40, Classes = { "connect" } };
+        var stop = new Button { Content = "停止主机", MinHeight = 40 };
+        var viewLog = new Button { Content = "打开主机日志", MinHeight = 40 };
+        var automaticDisplay = new CaptureDisplayChoice(null, "主屏幕（自动）");
+        var captureDisplay = new ComboBox { ItemsSource = new[] { automaticDisplay }, SelectedIndex = 0 };
+        var displayHint = HostHint(string.Empty);
+        var refreshDisplays = new Button { Content = "刷新屏幕", MinHeight = 40 };
+        var pin = new TextBox { MaxLength = 4, PasswordChar = '•', Watermark = "四位配对码", MinWidth = 150 };
+        var pairDevice = new Button { Content = "确认配对", MinHeight = 40 };
+        var pairingHint = HostHint(string.Empty);
+        var pairedDevices = new ComboBox { PlaceholderText = "选择设备" };
+        var devicesHint = HostHint("启动主机后可管理已配对设备。");
+        var refreshDevices = new Button { Content = "刷新设备", MinHeight = 40 };
+        var toggleDevice = new Button { Content = "停用设备", MinHeight = 40 };
+        var revokeDevice = new Button { Content = "撤销配对", MinHeight = 40 };
+        var sessionState = new TextBlock { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
+        var sessionPeer = new SelectableTextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
+        var sessionHint = HostHint(string.Empty);
+        var disconnectSession = new Button { Content = "断开串流", MinHeight = 40 };
+        var recording = new Button { Content = "屏幕与系统录音设置", MinHeight = 40 };
+        var accessibility = new Button { Content = "辅助功能设置", MinHeight = 40 };
+
+        bool changing = false;
+        bool submitting = false;
+        bool updatingDevices = false;
+        bool refreshingDisplays = false;
+        bool readingSession = false;
+        bool confirmingDisconnect = false;
+        bool hostPageVisible = false;
+        long observedPairingRevision = 0;
+        long lastSessionUpdate = 0;
+        MacHostSession? activeSession = null;
+        bool haveSessionState = false;
+        string? displayedRequest = null;
+        string? actionMessage = null;
+        string? displayMessage = null;
+        string? sessionMessage = null;
+
+        void RefreshHostState()
+        {
+            syncPublishedApps();
+            bool running = host.IsRunning;
+            string? request = host.PendingPairing;
+            if (displayedRequest != request)
+            {
+                displayedRequest = request;
+                pin.Text = string.Empty;
+            }
+            bool selectDisplay = !changing && !running && !refreshingDisplays && host.CanListDisplays;
+            var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
+            captureDisplay.IsEnabled = selectDisplay;
+            refreshDisplays.IsEnabled = selectDisplay;
+            launch.IsEnabled = !changing && !running && !refreshingDisplays && host.IsAvailable &&
+                selectedDisplay is { Available: true };
+            stop.IsEnabled = !changing && running;
+            displayHint.Text = running ? "停止主机后可更改采集屏幕。"
+                : refreshingDisplays ? "正在读取屏幕…"
+                : selectedDisplay is { Available: false } ? "所选屏幕已断开。请选择另一块屏幕。"
+                : displayMessage ?? "启动主机时使用此屏幕。";
+            pin.IsEnabled = running && request is not null && !changing && !submitting;
+            pairDevice.IsEnabled = pin.IsEnabled && IsHostPin(pin.Text);
+            pairingHint.Text = submitting ? "正在提交配对码…"
+                : request is not null ? "收到配对请求。输入客户端显示的四位配对码。"
+                : host.PairedAddress is { } paired ? $"设备 {paired} 已配对。"
+                : "在客户端发起配对后，这里会显示请求。";
+            viewLog.IsEnabled = File.Exists(host.LogPath);
+            bool manageDevices = running && !changing && !updatingDevices;
+            pairedDevices.IsEnabled = manageDevices && pairedDevices.Items.Count != 0;
+            refreshDevices.IsEnabled = manageDevices;
+            RefreshDeviceSelection();
+            if (!running && !changing)
+            {
+                pairedDevices.ItemsSource = null;
+                devicesHint.Text = "启动主机后可管理已配对设备。";
+                activeSession = null;
+                haveSessionState = false;
+                sessionMessage = null;
+            }
+            sessionState.Text = !running ? "主机停止时没有串流。"
+                : activeSession is { Phase: "streaming" } ? "正在串流"
+                : activeSession is not null ? "正在启动串流"
+                : haveSessionState ? "等待客户端连接"
+                : "等待会话状态";
+            sessionPeer.IsVisible = activeSession is not null;
+            sessionPeer.Text = activeSession is { } currentSession
+                ? $"{currentSession.Address} · {currentSession.Width} × {currentSession.Height} · {currentSession.Fps} fps"
+                : null;
+            sessionHint.Text = sessionMessage;
+            sessionHint.IsVisible = !string.IsNullOrEmpty(sessionMessage);
+            disconnectSession.IsEnabled = running && !changing && !readingSession && !confirmingDisconnect &&
+                !updatingDevices && !submitting && activeSession is not null;
+            state.Text = actionMessage ?? host.LastError ?? (running
+                ? "主机正在运行。退出 PiuLink 会停止主机。"
+                : host.IsAvailable ? "主机已停止。"
+                : OperatingSystem.IsMacOSVersionAtLeast(13) ? "此安装包缺少内置的 Rust 主机。"
+                : "本机被控需要 macOS 13 或更新版本。");
+        }
+
+        void RefreshAddresses()
+        {
+            string addresses = MacHostRuntime.GetConnectionAddresses();
+            address.Text = string.IsNullOrWhiteSpace(addresses) ? "暂未获取到局域网地址。" : addresses;
+        }
+
+        void RefreshDeviceSelection()
+        {
+            var selected = pairedDevices.SelectedItem as MacHostDevice;
+            toggleDevice.IsEnabled = revokeDevice.IsEnabled = pairedDevices.IsEnabled && selected is not null;
+            toggleDevice.Content = selected is { Enabled: false } ? "启用设备" : "停用设备";
+        }
+
+        async Task UpdateCaptureDisplaysAsync()
+        {
+            if (closed || !refreshDisplays.IsEnabled) return;
+            refreshingDisplays = true;
+            var selected = captureDisplay.SelectedItem as CaptureDisplayChoice;
+            RefreshHostState();
+            try
+            {
+                var displays = await host.ListDisplaysAsync(lifetime.Token);
+                if (closed) return;
+                var choices = new List<CaptureDisplayChoice> { automaticDisplay };
+                foreach (var display in displays.OrderByDescending(item => item.Main).ThenBy(item => item.Y).ThenBy(item => item.X))
+                {
+                    string name = display.Main ? "主屏幕" : $"屏幕 {choices.Count}";
+                    choices.Add(new CaptureDisplayChoice(display.Id, $"{name} · {display.Width} × {display.Height}"));
+                }
+                if (selected?.Id is { } selectedId && !choices.Any(choice => choice.Id == selectedId))
+                    choices.Add(selected with { Available = false });
+                captureDisplay.ItemsSource = choices;
+                captureDisplay.SelectedItem = choices.First(choice => choice.Id == selected?.Id);
+                displayMessage = displays.Count == 0 ? "没有检测到活动屏幕。自动模式将在连接时选择主屏幕。" : null;
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                if (!closed) displayMessage = "读取屏幕失败：" + error.Message;
+            }
+            finally
+            {
+                refreshingDisplays = false;
+                if (!closed) RefreshHostState();
+            }
+        }
+
+        async Task UpdateDeviceListAsync(MacHostDevice? device = null, bool? enabled = null)
+        {
+            if (closed || changing || updatingDevices || !host.IsRunning) return;
+            updatingDevices = true;
+            var selectedId = (pairedDevices.SelectedItem as MacHostDevice)?.Id;
+            observedPairingRevision = host.PairingRevision;
+            string action = device is null ? "读取设备" : enabled switch
+            {
+                true => "启用设备",
+                false => "停用设备",
+                null => "撤销配对"
+            };
+            devicesHint.Text = $"正在{action}…";
+            RefreshHostState();
+            try
+            {
+                var devices = await host.UpdateDevicesAsync(device?.Id, lifetime.Token, enabled);
+                if (closed) return;
+                pairedDevices.ItemsSource = devices;
+                pairedDevices.SelectedItem = devices.FirstOrDefault(item => item.Id == selectedId);
+                devicesHint.Text = device is not null ? enabled switch
+                {
+                    true => $"已启用「{device.DisplayName}」。",
+                    false => $"已停用「{device.DisplayName}」。",
+                    null => $"已撤销「{device.DisplayName}」的配对。"
+                }
+                    : devices.Count == 0 ? "还没有已配对设备。" : $"已配对 {devices.Count} 台设备。";
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                if (!closed)
+                {
+                    pairedDevices.ItemsSource = null;
+                    devicesHint.Text = $"{action}失败：{error.Message}";
+                }
+            }
+            finally
+            {
+                updatingDevices = false;
+                if (!closed) RefreshHostState();
+            }
+        }
+
+        async Task UpdateSessionAsync(Guid? disconnect = null)
+        {
+            if (closed || changing || readingSession || !host.IsRunning) return;
+            if (!disconnect.HasValue && (confirmingDisconnect || updatingDevices || submitting)) return;
+            readingSession = true;
+            lastSessionUpdate = Stopwatch.GetTimestamp();
+            if (disconnect.HasValue) sessionMessage = "正在断开串流…";
+            RefreshHostState();
+            try
+            {
+                var reply = await host.UpdateSessionAsync(disconnect, lifetime.Token);
+                if (closed) return;
+                activeSession = reply.Session;
+                haveSessionState = true;
+                sessionMessage = reply.Ok ? disconnect.HasValue ? "已断开这次串流。" : null
+                    : reply.Error == "Session is no longer active" ? "该会话已结束。当前会话未受影响。"
+                    : reply.Error ?? "主机未接受会话操作。";
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                if (!closed)
+                {
+                    haveSessionState = false;
+                    activeSession = null;
+                    sessionMessage = (disconnect.HasValue ? "断开会话失败：" : "读取会话状态失败：") + error.Message;
+                }
+            }
+            finally
+            {
+                readingSession = false;
+                if (!closed) RefreshHostState();
+            }
+        }
+
+        async Task ChangeHostStateAsync(bool start)
+        {
+            if (changing) return;
+            var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
+            if (start && selectedDisplay is not { Available: true }) return;
+            changing = true;
+            actionMessage = start ? "正在启动主机…" : "正在停止主机…";
+            RefreshHostState();
+            try
+            {
+                if (start)
+                    await host.StartAsync(selectedDisplay!.Id, lifetime.Token);
+                else
+                    await host.StopAsync(lifetime.Token);
+                actionMessage = null;
+                pin.Text = string.Empty;
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                actionMessage = (start ? "主机启动失败：" : "主机停止失败：") + error.Message;
+            }
+            finally
+            {
+                changing = false;
+                if (!closed)
+                {
+                    RefreshAddresses();
+                    RefreshHostState();
+                }
+            }
+            if (start)
+            {
+                await UpdateSessionAsync();
+                await UpdateDeviceListAsync();
+                await refreshPublishedApps();
+            }
+            else await UpdateCaptureDisplaysAsync();
+        }
+
+        async Task SubmitPinAsync()
+        {
+            string? code = pin.Text;
+            string? request = displayedRequest;
+            if (!pairDevice.IsEnabled || code is null || request is null) return;
+            submitting = true;
+            pin.Text = string.Empty;
+            RefreshHostState();
+            try
+            {
+                await host.SubmitPinAsync(request, code, lifetime.Token);
+                if (!closed) status.Text = "已发送配对码。请在客户端查看配对结果。";
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                if (!closed) status.Text = "无法提交配对码：" + error.Message;
+            }
+            finally
+            {
+                submitting = false;
+                if (!closed) RefreshHostState();
+            }
+        }
+
+        async Task OpenHostItemAsync(Func<Task<bool>> open, string failure)
+        {
+            try
+            {
+                if (!await open() && !closed) status.Text = failure;
+            }
+            catch (Exception error)
+            {
+                if (!closed) status.Text = failure + " " + error.Message;
+            }
+        }
+
+        launch.Click += async (_, _) => await ChangeHostStateAsync(true);
+        stop.Click += async (_, _) => await ChangeHostStateAsync(false);
+        refreshDisplays.Click += async (_, _) => await UpdateCaptureDisplaysAsync();
+        captureDisplay.SelectionChanged += (_, _) => RefreshHostState();
+        pairDevice.Click += async (_, _) => await SubmitPinAsync();
+        refreshDevices.Click += async (_, _) => await UpdateDeviceListAsync();
+        pairedDevices.SelectionChanged += (_, _) => RefreshDeviceSelection();
+        toggleDevice.Click += async (_, _) =>
+        {
+            if (pairedDevices.SelectedItem is not MacHostDevice device) return;
+            if (device.Enabled && !await ConfirmAsync(this, "停用设备",
+                $"停用「{device}」？这台设备的串流会断开。可在此重新启用。", "停用设备")) return;
+            if (pairedDevices.SelectedItem is MacHostDevice current && current.Id == device.Id && current.Enabled == device.Enabled)
+                await UpdateDeviceListAsync(device, !device.Enabled);
+        };
+        revokeDevice.Click += async (_, _) =>
+        {
+            if (pairedDevices.SelectedItem is not MacHostDevice device) return;
+            bool approved = await ConfirmAsync(this, "撤销设备配对",
+                $"撤销「{device}」的配对？这台设备的串流会断开，重新连接需要再次配对。", "撤销配对");
+            if (approved && pairedDevices.SelectedItem is MacHostDevice current && current.Id == device.Id)
+                await UpdateDeviceListAsync(device);
+        };
+        disconnectSession.Click += async (_, _) =>
+        {
+            if (!disconnectSession.IsEnabled || activeSession is not { } session) return;
+            confirmingDisconnect = true;
+            RefreshHostState();
+            try
+            {
+                if (await ConfirmAsync(this, "断开串流",
+                    $"断开来自 {session.Address} 的这次串流？主机会继续等待后续连接。", "断开串流"))
+                    await UpdateSessionAsync(session.Id);
+            }
+            finally
+            {
+                confirmingDisconnect = false;
+                if (!closed) RefreshHostState();
+            }
+        };
+        pin.TextChanged += (_, _) => RefreshHostState();
+        pin.KeyDown += async (_, input) =>
+        {
+            if (input.Key != Key.Enter || !pairDevice.IsEnabled) return;
+            input.Handled = true;
+            await SubmitPinAsync();
+        };
+        viewLog.Click += async (_, _) => await OpenHostItemAsync(
+            () => Launcher.LaunchFileInfoAsync(new FileInfo(host.LogPath)), "无法打开主机日志。");
+        recording.Click += async (_, _) => await OpenHostItemAsync(
+            () => Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")),
+            "无法打开屏幕与系统录音设置。");
+        accessibility.Click += async (_, _) => await OpenHostItemAsync(
+            () => Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")),
+            "无法打开辅助功能设置。");
+
+        page.Children.Add(Card("主机状态", state, Flow(launch, stop, viewLog)));
+        page.Children.Add(Card("串流会话", sessionState, sessionPeer, sessionHint, Flow(disconnectSession)));
+        page.Children.Add(publishedAppsCard);
+        page.Children.Add(Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)));
+        page.Children.Add(Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")));
+        page.Children.Add(Card("配对设备", pairingHint,
+            Label("客户端配对码", pin), Flow(pairDevice)));
+        page.Children.Add(Card("已配对设备", devicesHint, Label("设备", pairedDevices), Flow(refreshDevices, toggleDevice, revokeDevice)));
+        page.Children.Add(Card("macOS 权限",
+            HostHint("第一次串流时，macOS 可能提示允许屏幕与系统录音。使用远程键盘和鼠标前，也请为主机授予辅助功能权限。"),
+            Flow(recording, accessibility)));
+
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        timer.Tick += async (_, _) =>
+        {
+            RefreshHostState();
+            if (host.PairingRevision != observedPairingRevision) await UpdateDeviceListAsync();
+            if (hostPageVisible && Stopwatch.GetElapsedTime(lastSessionUpdate) >= TimeSpan.FromSeconds(2))
+                await UpdateSessionAsync();
+        };
+        Opened += (_, _) => timer.Start();
+        page.AttachedToVisualTree += async (_, _) =>
+        {
+            hostPageVisible = true;
+            await UpdateCaptureDisplaysAsync();
+            await UpdateSessionAsync();
+            await refreshPublishedApps();
+        };
+        page.DetachedFromVisualTree += (_, _) => hostPageVisible = false;
+        Activated += (_, _) =>
+        {
+            RefreshAddresses();
+            RefreshHostState();
+        };
+        Closed += (_, _) =>
+        {
+            timer.Stop();
+            host.Dispose();
+        };
+        RefreshAddresses();
+        RefreshHostState();
+        return page;
+    }
+
+    private (Control View, Action Sync, Func<Task> Refresh) CreatePublishedAppsCard(MacHostRuntime host)
+    {
+        var published = new ComboBox { PlaceholderText = "选择已发布应用" };
+        var name = new TextBox { Watermark = "客户端显示的名称", MaxLength = 160 };
+        var path = new TextBox { Watermark = "/Applications/应用.app", MaxLength = 4096 };
+        var hint = HostHint("启动主机后可管理发布应用。");
+        var choose = new Button { Content = "选择 Mac 应用" };
+        var publish = new Button { Content = "发布应用" };
+        var unpublish = new Button { Content = "取消发布" };
+        var refresh = new Button { Content = "刷新发布列表" };
+        bool updating = false;
+
+        string AppPath() => Path.TrimEndingDirectorySeparator(path.Text?.Trim() ?? "");
+        bool CanPublish()
+        {
+            var bundle = AppPath();
+            return name.Text?.Trim() is { Length: > 0 } label &&
+                label.EnumerateRunes().Count() <= 80 && !label.Any(char.IsControl) &&
+                Path.IsPathFullyQualified(bundle) && bundle.EndsWith(".app", StringComparison.OrdinalIgnoreCase) &&
+                Encoding.UTF8.GetByteCount(bundle) <= 4096;
+        }
+
+        void Sync()
+        {
+            bool running = host.IsRunning;
+            bool editable = running && !updating;
+            name.IsEnabled = path.IsEnabled = choose.IsEnabled = refresh.IsEnabled = editable;
+            publish.IsEnabled = editable && CanPublish();
+            published.IsEnabled = editable && published.Items.Count != 0;
+            unpublish.IsEnabled = published.IsEnabled && published.SelectedItem is MacHostApp { Desktop: false };
+            if (!running)
+            {
+                published.ItemsSource = null;
+                hint.Text = "启动主机后可管理发布应用。";
+            }
+        }
+
+        async Task UpdateAsync(Func<CancellationToken, Task<IReadOnlyList<MacHostApp>>> action, string progress,
+            string? success = null, bool clearDraft = false)
+        {
+            if (closed || updating || !host.IsRunning) return;
+            updating = true;
+            hint.Text = progress;
+            int? selected = (published.SelectedItem as MacHostApp)?.Id;
+            Sync();
+            try
+            {
+                var apps = await action(lifetime.Token);
+                if (closed) return;
+                published.ItemsSource = apps;
+                published.SelectedItem = apps.FirstOrDefault(app => app.Id == selected) ?? apps.First();
+                hint.Text = success ?? (apps.Count == 1 ? "当前发布桌面。" : $"当前发布 {apps.Count} 项。");
+                if (clearDraft) name.Text = path.Text = "";
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                if (!closed) hint.Text = "应用管理失败：" + error.Message;
+            }
+            finally
+            {
+                updating = false;
+                if (!closed) Sync();
+            }
+        }
+
+        Task Refresh() => UpdateAsync(host.ListAppsAsync, "正在读取发布列表…");
+
+        name.TextChanged += (_, _) => Sync();
+        path.TextChanged += (_, _) => Sync();
+        published.SelectionChanged += (_, _) => Sync();
+        refresh.Click += async (_, _) => await Refresh();
+        choose.Click += async (_, _) =>
+        {
+            try
+            {
+                var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                {
+                    Title = "选择要发布的 Mac 应用",
+                    FileTypeFilter = [new FilePickerFileType("macOS 应用") { Patterns = ["*.app"] }]
+                });
+                if (closed || files.Count != 1 || !files[0].Path.IsFile) return;
+                path.Text = files[0].Path.LocalPath;
+                if (string.IsNullOrWhiteSpace(name.Text)) name.Text = Path.GetFileNameWithoutExtension(AppPath());
+            }
+            catch (Exception error)
+            {
+                if (!closed) hint.Text = "无法选择 Mac 应用：" + error.Message;
+            }
+        };
+        publish.Click += async (_, _) =>
+        {
+            if (!CanPublish()) return;
+            string title = name.Text!.Trim();
+            string bundle = AppPath();
+            await UpdateAsync(token => host.PublishAppAsync(title, bundle, token), "正在发布应用…",
+                $"已发布「{title}」。", clearDraft: true);
+        };
+        unpublish.Click += async (_, _) =>
+        {
+            if (published.SelectedItem is not MacHostApp { Desktop: false } app) return;
+            bool approved = await ConfirmAsync(this, "取消发布应用",
+                $"从客户端应用列表移除「{app.Name}」？已打开的应用会继续运行。", "取消发布");
+            if (approved && published.SelectedItem is MacHostApp current && current.Id == app.Id)
+                await UpdateAsync(token => host.UnpublishAppAsync(app.Id, token), "正在取消发布…", $"已取消发布「{app.Name}」。");
+        };
+        var view = Card("发布应用",
+            HostHint("客户端打开已发布的应用时，应用会在这台 Mac 上启动，并串流当前选定的完整屏幕。"),
+            hint, Label("已发布应用", published), Flow(refresh, unpublish),
+            Label("显示名称", name), Label("Mac 应用路径", path), Flow(choose, publish));
+        Sync();
+        return (view, Sync, Refresh);
+    }
+
+    private static bool IsHostPin(string? value) =>
+        value is { Length: 4 } && value.All(char.IsAsciiDigit);
+
+    private static TextBlock HostHint(string text) =>
+        new() { Classes = { "hint" }, Text = text, TextWrapping = TextWrapping.Wrap };
+}

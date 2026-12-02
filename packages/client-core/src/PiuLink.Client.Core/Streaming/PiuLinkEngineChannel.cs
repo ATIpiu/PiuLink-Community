@@ -16,7 +16,10 @@ public sealed class PiuLinkEngineChannel : IAsyncDisposable
 
     public PiuLinkEngineChannel(string? pipeName = null)
     {
-        PipeName = pipeName ?? $"piulink-engine-{Environment.ProcessId}-{Guid.NewGuid():N}";
+        // macOS prepends its per-user temp directory and CoreFxPipe_ to the socket name.
+        PipeName = pipeName ?? (OperatingSystem.IsMacOS()
+            ? $"pl-{Guid.NewGuid():N}"
+            : $"piulink-engine-{Environment.ProcessId}-{Guid.NewGuid():N}");
         if (PipeName.Length is < 1 or > 200 || PipeName.Any(character => !(char.IsAsciiLetterOrDigit(character) || character is '-' or '_')))
             throw new ArgumentException("Pipe name contains unsupported characters.", nameof(pipeName));
 

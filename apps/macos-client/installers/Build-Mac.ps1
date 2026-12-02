@@ -4,6 +4,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $outputRoot = [IO.Path]::GetFullPath($OutputDirectory)
+if ($IsMacOS) {
+    $runtimeArguments = foreach ($rid in $Runtime) { '--runtime'; $rid }
+    & python3 (Join-Path $PSScriptRoot 'build-bundle.py') $outputRoot @runtimeArguments
+    if ($LASTEXITCODE) { throw 'Integrated macOS build failed.' }
+    return
+}
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 $project = Join-Path $PSScriptRoot '../src/PiuLink.Mac/PiuLink.Mac.csproj'
 $version = ([xml](Get-Content -LiteralPath $project -Raw)).Project.PropertyGroup.Version
@@ -47,11 +53,6 @@ public static class MacBundleZip {
 }
 '@
 
-if ($IsMacOS) {
-    $nativeBuild = Join-Path $outputRoot 'native'
-    & python3 (Join-Path $PSScriptRoot 'build-engine.py') $nativeBuild
-    if ($LASTEXITCODE) { throw 'Rust streaming engine build failed.' }
-}
 foreach ($rid in $Runtime) {
     $ridOutput = Join-Path $outputRoot $rid
     $bundle = Join-Path $ridOutput 'PiuLink.app'
@@ -83,14 +84,6 @@ foreach ($rid in $Runtime) {
     New-Item -ItemType Directory -Force -Path $resources | Out-Null
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../README.md') -Destination $resources
     $zip = Join-Path $outputRoot "PiuLink-Mac-$version-$rid-unsigned.zip"
-    if ($IsMacOS) {
-        $helpers = New-Item -Type Directory -Path (Join-Path $bundle 'Contents/Helpers') -Force
-        & /usr/bin/ditto (Join-Path $nativeBuild 'PiuLinkStream.app') (Join-Path $helpers.FullName 'PiuLinkStream.app')
-        if ($LASTEXITCODE) { throw 'Could not embed the Rust streaming engine.' }
-        & /usr/bin/ditto -c -k --sequesterRsrc --keepParent $bundle $zip
-        if ($LASTEXITCODE) { throw 'Could not archive the macOS frameworks.' }
-    } else {
-        [MacBundleZip]::Create($bundle, $zip)
-    }
+    [MacBundleZip]::Create($bundle, $zip)
     Get-FileHash -LiteralPath $zip -Algorithm SHA256
 }

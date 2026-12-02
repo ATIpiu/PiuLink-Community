@@ -1,0 +1,517 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Text.Json;
+
+namespace PiuLink.Mac;
+
+internal sealed record MacHostDevice(Guid Id, string Name, bool Enabled)
+{
+    public string DisplayName => string.IsNullOrWhiteSpace(Name) ? "未命名设备" : Name;
+    public override string ToString() => $"{DisplayName} · {Id.ToString("D")[..8]}{(Enabled ? "" : "（已停用）")}";
+}
+
+internal sealed record MacHostDisplay(uint Id, int Width, int Height, bool Main, double X, double Y);
+internal sealed record MacHostSession(Guid Id, string Address, int Width, int Height, int Fps, string Phase);
+internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, string? Error);
+internal sealed record MacHostApp(int Id, string Name, string? Path, bool Desktop)
+{
+    public override string ToString() => Desktop ? "桌面" : Name;
+}
+
+internal sealed class MacHostRuntime : IDisposable
+{
+    private const string PendingPrefix = "Pairing request ";
+    private const string SubmittedPrefix = "Pairing PIN submitted: ";
+    private const string RejectedPrefix = "Pairing PIN rejected: ";
+    private const string PairedPrefix = "Client paired: ";
+    private const string DeviceReplyPrefix = "Device reply ";
+    private const string SessionReplyPrefix = "Session reply ";
+    private const string AppReplyPrefix = "App reply ";
+    private const int Port = 47989;
+    private const long LogLimit = 1024 * 1024;
+    private readonly object state = new();
+    private readonly SemaphoreSlim lifecycle = new(1, 1);
+    private static readonly JsonSerializerOptions ReplyJsonOptions = new(JsonSerializerDefaults.Web);
+    private sealed record DeviceReply(bool Ok, MacHostDevice[]? Devices, string? Error);
+    private sealed record AppReply(bool Ok, MacHostApp[]? Apps, string? Error);
+    private Process? engine;
+    private bool ready;
+    private bool stopping;
+    private bool disposed;
+    private string? lastError;
+    private string? pendingNonce;
+    private string? pairedAddress;
+    private long pairingRevision;
+    private long pendingSince;
+    private string? submittedNonce;
+    private TaskCompletionSource<bool>? pinResult;
+    private Guid? adminRequestId;
+    private string? adminReplyPrefix;
+    private TaskCompletionSource<string>? adminReply;
+
+    private static string EngineDirectory => Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkHost.app", "Contents", "MacOS");
+    private static string EnginePath => Path.Combine(EngineDirectory, "PiuLinkHost");
+    private static string CapturePath => Path.Combine(EngineDirectory, "PiuLinkCapture");
+    internal bool CanListDisplays => OperatingSystem.IsMacOSVersionAtLeast(13) && File.Exists(CapturePath);
+    internal bool IsAvailable => CanListDisplays && File.Exists(EnginePath);
+    internal bool IsRunning { get { lock (state) return ready; } }
+    internal string? LastError { get { lock (state) return lastError; } }
+    internal string? PairedAddress { get { lock (state) return pairedAddress; } }
+    internal long PairingRevision { get { lock (state) return pairingRevision; } }
+    internal string? PendingPairing
+    {
+        get
+        {
+            lock (state)
+                return pendingNonce is not null && Stopwatch.GetElapsedTime(pendingSince) < TimeSpan.FromSeconds(120)
+                    ? pendingNonce : null;
+        }
+    }
+    internal string LogPath => Path.Combine(DesktopPlatform.Logs, "Host", "host.log");
+
+    internal async Task<IReadOnlyList<MacHostDisplay>> ListDisplaysAsync(CancellationToken cancellationToken)
+    {
+        if (!CanListDisplays) throw new IOException("此安装包缺少 macOS 采集引擎。");
+        var start = new ProcessStartInfo(CapturePath)
+        {
+            WorkingDirectory = EngineDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            ArgumentList = { "--list-displays" }
+        };
+        using var process = Process.Start(start) ?? throw new IOException("无法启动屏幕检测。");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        var output = process.StandardOutput.ReadToEndAsync(deadline.Token);
+        var stderr = process.StandardError.ReadToEndAsync(deadline.Token);
+        try
+        {
+            await Task.WhenAll(output, stderr, process.WaitForExitAsync(deadline.Token)).ConfigureAwait(false);
+            if (process.ExitCode != 0) throw new IOException("采集引擎无法列出当前屏幕：" + (await stderr.ConfigureAwait(false)).Trim());
+            var displays = JsonSerializer.Deserialize<MacHostDisplay[]>(await output.ConfigureAwait(false), ReplyJsonOptions);
+            if (displays is null || displays.Any(display => display is null || display.Id == 0 ||
+                display.Width <= 0 || display.Height <= 0 || !double.IsFinite(display.X) || !double.IsFinite(display.Y)) ||
+                displays.Select(display => display.Id).Distinct().Count() != displays.Length)
+                throw new IOException("采集引擎返回了无效的屏幕列表。");
+            return displays;
+        }
+        catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new IOException("读取屏幕超时。", error);
+        }
+        catch (JsonException error)
+        {
+            throw new IOException("无法读取采集引擎返回的屏幕列表。", error);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                try { process.Kill(); }
+                catch (InvalidOperationException) when (process.HasExited) { }
+                await process.WaitForExitAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal async Task StartAsync(uint? displayId, CancellationToken cancellationToken)
+    {
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (IsRunning) return;
+            await StopProcessAsync().ConfigureAwait(false);
+            if (!IsAvailable) throw new InvalidOperationException("此安装包缺少内置的 Rust 主机或采集引擎。");
+            string profile = Path.Combine(DesktopPlatform.Config, "Host");
+            Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
+            File.WriteAllText(LogPath, string.Empty);
+            var start = new ProcessStartInfo(EnginePath)
+            {
+                WorkingDirectory = EngineDirectory,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                ArgumentList =
+                {
+                    "--profile", profile, "--capture", CapturePath, "--bind", "0.0.0.0",
+                    "--port", Port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--name", Dns.GetHostName()
+                }
+            };
+            if (displayId is { } selectedDisplay)
+            {
+                start.ArgumentList.Add("--display-id");
+                start.ArgumentList.Add(selectedDisplay.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var process = new Process { StartInfo = start };
+            process.OutputDataReceived += (_, output) => HandleOutput(process, output.Data, started);
+            process.ErrorDataReceived += (_, output) => ObserveLog(process, output.Data);
+            process.Exited += (_, _) =>
+            {
+                lock (state)
+                {
+                    if (engine != process || stopping) return;
+                    ready = false;
+                    pendingNonce = null;
+                    pairedAddress = null;
+                    pinResult?.TrySetResult(false);
+                    lastError = $"主机进程已退出（退出码 {process.ExitCode}）。请查看主机日志。";
+                    started.TrySetException(new InvalidOperationException(lastError));
+                    adminReply?.TrySetException(new InvalidOperationException(lastError));
+                }
+            };
+            try
+            {
+                if (!process.Start()) throw new InvalidOperationException("无法启动 Rust 主机。");
+                lock (state)
+                {
+                    engine = process;
+                    lastError = null;
+                }
+                process.EnableRaisingEvents = true;
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                if (engine == process)
+                    await StopProcessAsync().ConfigureAwait(false);
+                else
+                    process.Dispose();
+                if (error is TimeoutException)
+                    throw new InvalidOperationException("等待主机启动超时。请查看主机日志。", error);
+                throw;
+            }
+        }
+        finally { lifecycle.Release(); }
+    }
+
+    internal async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await StopProcessAsync().ConfigureAwait(false);
+            lock (state) lastError = null;
+        }
+        finally { lifecycle.Release(); }
+    }
+
+    internal async Task SubmitPinAsync(string request, string pin, CancellationToken cancellationToken)
+    {
+        if (pin.Length != 4 || !pin.All(char.IsAsciiDigit))
+            throw new ArgumentException("请输入四位数字配对码。", nameof(pin));
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Process process;
+            var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (state)
+            {
+                process = engine is not null && ready ? engine : throw new InvalidOperationException("主机未运行。");
+                if (PendingPairing != request) throw new InvalidOperationException("配对请求已过期。请在客户端重新发起配对。");
+                pendingNonce = null;
+                submittedNonce = request;
+                pinResult = result;
+            }
+            try
+            {
+                await process.StandardInput.WriteLineAsync($"{request} {pin}".AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (!await result.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false))
+                    throw new InvalidOperationException("主机未接受此配对请求。请在客户端重新发起配对。");
+            }
+            catch (TimeoutException error)
+            {
+                throw new InvalidOperationException("主机未确认收到配对码。", error);
+            }
+            finally
+            {
+                lock (state)
+                {
+                    submittedNonce = null;
+                    pinResult = null;
+                }
+            }
+        }
+        finally { lifecycle.Release(); }
+    }
+
+    internal async Task<IReadOnlyList<MacHostDevice>> UpdateDevicesAsync(Guid? device, CancellationToken cancellationToken,
+        bool? enabled = null)
+    {
+        try
+        {
+            var reply = await RequestAdminAsync<DeviceReply>(DeviceReplyPrefix, request => (device, enabled) switch
+            {
+                (null, null) => $"devices {request:D}",
+                (Guid id, null) => $"unpair {request:D} {id:D}",
+                (Guid id, bool access) => $"device-enabled {request:D} {id:D} {(access ? "true" : "false")}",
+                _ => throw new ArgumentException("设备状态更改需要指定设备。", nameof(device))
+            }, TimeSpan.FromSeconds(12), cancellationToken).ConfigureAwait(false);
+            if (!reply.Ok) throw new IOException(reply.Error ?? "主机未接受设备管理请求。");
+            if (reply.Devices is not { } devices ||
+                devices.Any(device => device is null || device.Id == Guid.Empty) ||
+                devices.Select(device => device.Id).Distinct().Count() != devices.Length)
+                throw new IOException("主机返回了无效的配对设备列表。");
+            return devices;
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException("等待主机确认设备状态超时。请刷新列表。", error);
+        }
+    }
+
+    internal async Task<MacHostSessionReply> UpdateSessionAsync(Guid? session, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var reply = await RequestAdminAsync<MacHostSessionReply>(SessionReplyPrefix,
+                request => session is { } active ? $"disconnect-session {request:D} {active:D}" : $"session {request:D}",
+                TimeSpan.FromSeconds(session.HasValue ? 12 : 3), cancellationToken).ConfigureAwait(false);
+            if (reply.Session is { } snapshot &&
+                (snapshot.Id == Guid.Empty || !IPAddress.TryParse(snapshot.Address, out _) ||
+                 snapshot.Width <= 0 || snapshot.Height <= 0 || snapshot.Fps <= 0 ||
+                 snapshot.Phase is not ("starting" or "streaming")))
+                throw new IOException("主机返回了无效的串流会话状态。");
+            return reply;
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException("主机没有及时返回串流会话状态。", error);
+        }
+    }
+
+    internal Task<IReadOnlyList<MacHostApp>> ListAppsAsync(CancellationToken cancellationToken) =>
+        UpdateAppsAsync(request => $"apps {request:D}", cancellationToken);
+
+    internal Task<IReadOnlyList<MacHostApp>> PublishAppAsync(string name, string path, CancellationToken cancellationToken) =>
+        UpdateAppsAsync(request => $"publish-app {request:D} " +
+            JsonSerializer.Serialize(new { name, path }, ReplyJsonOptions), cancellationToken);
+
+    internal Task<IReadOnlyList<MacHostApp>> UnpublishAppAsync(int id, CancellationToken cancellationToken)
+    {
+        if (id <= 1) throw new ArgumentException("桌面不能取消发布。", nameof(id));
+        return UpdateAppsAsync(request => FormattableString.Invariant($"unpublish-app {request:D} {id}"), cancellationToken);
+    }
+
+    private async Task<IReadOnlyList<MacHostApp>> UpdateAppsAsync(Func<Guid, string> command, CancellationToken cancellationToken)
+    {
+        AppReply reply;
+        try
+        {
+            reply = await RequestAdminAsync<AppReply>(AppReplyPrefix, command, TimeSpan.FromSeconds(8), cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException("主机没有及时回复应用管理请求。", error);
+        }
+        if (!reply.Ok) throw new IOException(reply.Error ?? "主机未接受应用管理请求。");
+        if (reply.Apps is not { } apps ||
+            apps.Any(app => app is null || app.Id < 1 || string.IsNullOrWhiteSpace(app.Name) ||
+                (app.Desktop ? app.Id != 1 || app.Path is not null : app.Id == 1 || app.Path is null ||
+                 !Path.IsPathFullyQualified(app.Path) || !app.Path.EndsWith(".app", StringComparison.OrdinalIgnoreCase))) ||
+            !apps.Any(app => app.Desktop) || apps.Select(app => app.Id).Distinct().Count() != apps.Length)
+            throw new IOException("主机返回了无效的发布应用列表。");
+        return apps;
+    }
+
+    private async Task<T> RequestAdminAsync<T>(string prefix, Func<Guid, string> createCommand, TimeSpan timeout,
+        CancellationToken cancellationToken) where T : class
+    {
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var request = Guid.NewGuid();
+            var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Process process;
+            lock (state)
+            {
+                process = engine is not null && ready ? engine : throw new InvalidOperationException("主机未运行。");
+                adminRequestId = request;
+                adminReplyPrefix = prefix;
+                adminReply = completion;
+            }
+            try
+            {
+                await process.StandardInput.WriteLineAsync(createCommand(request).AsMemory(), cancellationToken).ConfigureAwait(false);
+                string json = await completion.Task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                return JsonSerializer.Deserialize<T>(json, ReplyJsonOptions) ?? throw new JsonException();
+            }
+            catch (JsonException error)
+            {
+                throw new IOException("无法读取主机返回的管理结果。", error);
+            }
+            finally
+            {
+                lock (state)
+                {
+                    adminRequestId = null;
+                    adminReplyPrefix = null;
+                    adminReply = null;
+                }
+            }
+        }
+        finally { lifecycle.Release(); }
+    }
+
+    private void HandleOutput(Process process, string? line, TaskCompletionSource started)
+    {
+        if (line is null) return;
+        lock (state)
+        {
+            if (engine != process || stopping) return;
+            if (line.StartsWith("Host ready: ", StringComparison.Ordinal))
+            {
+                ready = true;
+                started.TrySetResult();
+            }
+            else if (line.StartsWith(PendingPrefix, StringComparison.Ordinal))
+            {
+                int end = line.IndexOf('.', PendingPrefix.Length);
+                if (end > PendingPrefix.Length)
+                {
+                    string nonce = line[PendingPrefix.Length..end];
+                    if (Guid.TryParseExact(nonce, "D", out _))
+                    {
+                        pendingNonce = nonce;
+                        pairedAddress = null;
+                        pendingSince = Stopwatch.GetTimestamp();
+                    }
+                }
+                return;
+            }
+            else if (line.StartsWith(SubmittedPrefix, StringComparison.Ordinal))
+            {
+                if (line[SubmittedPrefix.Length..] == submittedNonce) pinResult?.TrySetResult(true);
+                return;
+            }
+            else if (line.StartsWith(RejectedPrefix, StringComparison.Ordinal))
+            {
+                if (line[RejectedPrefix.Length..] == submittedNonce) pinResult?.TrySetResult(false);
+                return;
+            }
+            else if (line.StartsWith(PairedPrefix, StringComparison.Ordinal))
+            {
+                if (IPAddress.TryParse(line[PairedPrefix.Length..], out var address))
+                {
+                    pairedAddress = address.ToString();
+                    ++pairingRevision;
+                }
+                return;
+            }
+            else if (line.StartsWith(DeviceReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(SessionReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(AppReplyPrefix, StringComparison.Ordinal))
+            {
+                if (adminReplyPrefix is { } prefix && line.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    int space = line.IndexOf(' ', prefix.Length);
+                    if (space > prefix.Length &&
+                        Guid.TryParseExact(line.AsSpan(prefix.Length, space - prefix.Length), "D", out var request) &&
+                        request == adminRequestId)
+                        adminReply?.TrySetResult(line[(space + 1)..]);
+                }
+                return;
+            }
+            AppendLog(line);
+        }
+    }
+
+    private void ObserveLog(Process process, string? line)
+    {
+        if (line is null) return;
+        lock (state)
+        {
+            if (engine == process) AppendLog(line);
+        }
+    }
+
+    private void AppendLog(string line)
+    {
+        try
+        {
+            if (File.Exists(LogPath) && new FileInfo(LogPath).Length < LogLimit)
+                File.AppendAllText(LogPath, line + Environment.NewLine);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private async Task StopProcessAsync()
+    {
+        Process? process;
+        lock (state)
+        {
+            process = engine;
+            stopping = true;
+            ready = false;
+            pendingNonce = null;
+            pairedAddress = null;
+        }
+        if (process is null)
+        {
+            lock (state) stopping = false;
+            return;
+        }
+        try
+        {
+            if (process.HasExited) return;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            try
+            {
+                await process.StandardInput.WriteLineAsync("quit".AsMemory(), timeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is IOException or OperationCanceledException) { }
+            try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException)
+            {
+                try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) when (process.HasExited) { }
+                await process.WaitForExitAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            lock (state)
+            {
+                engine = null;
+                stopping = false;
+            }
+            process.Dispose();
+        }
+    }
+
+    internal static string GetConnectionAddresses()
+    {
+        try
+        {
+            var addresses = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
+                .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
+                .Select(entry => entry.Address)
+                .Where(address => address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address))
+                .Distinct();
+            return string.Join("、", addresses);
+        }
+        catch (NetworkInformationException) { return string.Empty; }
+    }
+
+    public void Dispose()
+    {
+        lifecycle.Wait();
+        try
+        {
+            if (disposed) return;
+            StopProcessAsync().GetAwaiter().GetResult();
+            disposed = true;
+        }
+        finally { lifecycle.Release(); }
+    }
+}

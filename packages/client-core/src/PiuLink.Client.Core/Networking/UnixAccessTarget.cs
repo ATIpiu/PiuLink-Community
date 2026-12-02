@@ -10,22 +10,34 @@ using PiuLink.Rendezvous;
 
 namespace PiuLink.Client.Core.Networking;
 
+public enum UnixDeviceAccessEnrollment { NotRequired, Required, Enrolled }
+
 public sealed class UnixAccessTarget
 {
     private readonly HostEndpoint endpoint;
     private readonly MoonlightQtCommandService engine;
+    private readonly MoonlightQtCommandService? protectedSigner;
     private readonly string hostId;
     private readonly HostInvite? invite;
     public string Fingerprint { get; }
     public bool CompareOnHost { get; }
 
     private UnixAccessTarget(HostEndpoint endpoint, MoonlightQtCommandService engine, string hostId,
-        HostInvite? invite, string pin, bool compare) =>
-        (this.endpoint, this.engine, this.hostId, this.invite, Fingerprint, CompareOnHost) =
-            (endpoint, engine, hostId, invite, pin, compare);
+        HostInvite? invite, string pin, bool compare, MoonlightQtCommandService? protectedSigner) =>
+        (this.endpoint, this.engine, this.hostId, this.invite, Fingerprint, CompareOnHost, this.protectedSigner) =
+            (endpoint, engine, hostId, invite, pin, compare, protectedSigner);
+
+    public static async Task<UnixDeviceAccessEnrollment> ReadEnrollmentAsync(HostEndpoint endpoint, CancellationToken token)
+    {
+        var advertised = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token).ConfigureAwait(false);
+        if (!advertised.DeviceAccess) return UnixDeviceAccessEnrollment.NotRequired;
+        var (identity, pin) = UnixQtIdentity.Read(advertised.Id, false);
+        using (identity)
+            return pin is null ? UnixDeviceAccessEnrollment.Required : UnixDeviceAccessEnrollment.Enrolled;
+    }
 
     public static async Task<UnixAccessTarget?> FindAsync(HostEndpoint endpoint, HostProfile host,
-        MoonlightQtCommandService engine, CancellationToken token)
+        MoonlightQtCommandService engine, CancellationToken token, MoonlightQtCommandService? protectedSigner = null)
     {
         var advertised = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token);
         var invite = host.InviteLink == null ? null : HostInvite.Parse(host.InviteLink);
@@ -58,7 +70,8 @@ public sealed class UnixAccessTarget
         }
         if (!DeviceProof.IsFingerprint(pin) || (host.AccessHostKey != null && host.AccessHostKey != pin) ||
             (previousPin != null && previousPin != pin)) throw new AuthenticationException("目标主机的身份已改变。");
-        return new(endpoint, engine, advertised.Id, invite, pin!, compare);
+        return new(endpoint, engine, advertised.Id, invite, pin!, compare,
+            OperatingSystem.IsMacOS() ? protectedSigner : null);
     }
 
     public async Task<DeviceAccessClientResult> AuthorizeAsync(string? password, bool once, CancellationToken token)
@@ -91,10 +104,16 @@ public sealed class UnixAccessTarget
         finally { if (secret != null) CryptographicOperations.ZeroMemory(secret); }
     }
 
-    private async Task<(byte[] Key, byte[] Signature)> SignAsync(string nonce, string streamPin, CancellationToken token)
+    private Task<(byte[] Key, byte[] Signature)> SignAsync(string nonce, string streamPin, CancellationToken token) =>
+        SignWithProtectedKeyAsync(engine, protectedSigner, Fingerprint, nonce, streamPin, token);
+
+    internal static async Task<(byte[] Key, byte[] Signature)> SignWithProtectedKeyAsync(MoonlightQtCommandService engine,
+        MoonlightQtCommandService? protectedSigner, string hostPin, string nonce, string streamPin, CancellationToken token)
     {
-        var result = await engine.ExecuteAsync(["--piulink-access-sign", Fingerprint, nonce, streamPin],
+        var result = await engine.ExecuteAsync(["--piulink-access-sign", hostPin, nonce, streamPin],
             TimeSpan.FromSeconds(5), token);
+        if (!result.IsSuccess && protectedSigner is not null)
+            result = await protectedSigner.ExecuteAsync([hostPin, nonce, streamPin], TimeSpan.FromSeconds(5), token);
         if (!result.IsSuccess) throw new IOException("无法使用本机的设备签名密钥。");
         using var proof = JsonDocument.Parse(result.StandardOutput);
         return (proof.RootElement.GetProperty("key").GetBytesFromBase64(), proof.RootElement.GetProperty("signature").GetBytesFromBase64());

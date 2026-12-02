@@ -4,10 +4,10 @@ use crate::{
     control_transport::{Endpoint, Incoming},
     encoded_frame::EncodedFrame,
     encoder_policy::{Backend, Selection},
+    video_block::Block,
     video_cipher::VideoCipher,
     video_control::RateRequest,
     video_header::pl_write_header,
-    video_sender::{pl_video_shard, pl_video_source},
 };
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -1033,18 +1033,6 @@ impl Refresh {
         self.pending.take();
     }
 }
-fn copy_video_payload(destination: &mut [u8], offset: usize, header: &[u8; 8], au: &[u8]) {
-    // The short header and the access unit form one logical byte stream.
-    let header_tail = header.get(offset..).unwrap_or_default();
-    let header_len = header_tail.len().min(destination.len());
-    let (prefix, payload) = destination.split_at_mut(header_len);
-    prefix.copy_from_slice(&header_tail[..header_len]);
-
-    let start = (offset + header_len).saturating_sub(header.len());
-    let end = (start + payload.len()).min(au.len());
-    payload[..end - start].copy_from_slice(&au[start..end]);
-}
-
 impl Sender {
     fn send(
         &mut self,
@@ -1116,52 +1104,19 @@ impl Sender {
         for (b, offset) in block_starts.enumerate() {
             let count = source_count(offset);
             let (parity, percent) = layout.repair(count, m.min_fec);
-            let mut shards = vec![vec![0u8; 64 + capacity]; (count + parity) as usize];
-            for (i, packet) in shards[..count as usize].iter_mut().enumerate() {
-                pl_video_source(
-                    (&mut packet[32..64]).try_into()?,
-                    self.seq,
-                    i as u32,
-                    count,
-                    self.frame,
-                    b as u8,
-                    (blocks - 1) as u8,
-                );
-                copy_video_payload(&mut packet[64..], offset + i * capacity, &header, au);
+            let shards = Block {
+                sequence: self.seq,
+                timestamp: pts,
+                frame: self.frame,
+                index: b as u8,
+                last_index: (blocks - 1) as u8,
+                source_count: count,
+                repair_count: parity,
+                repair_percent: percent,
+                payload_capacity: capacity,
+                payload_offset: offset,
             }
-            if parity != 0 {
-                let buffers: Vec<_> = shards.iter_mut().map(|p| p[32..].as_mut_ptr()).collect();
-                // Each pointer covers a distinct initialized header and payload.
-                ensure!(
-                    unsafe {
-                        crate::recovery::pl_video_encode(
-                            buffers.as_ptr(),
-                            count,
-                            parity,
-                            (32 + capacity) as u32,
-                        )
-                    } == 0,
-                    "encoding video repair shards"
-                );
-            }
-            for (i, packet) in shards.iter_mut().enumerate() {
-                pl_video_shard(
-                    (&mut packet[32..64]).try_into()?,
-                    self.seq,
-                    i as u32,
-                    pts,
-                    self.frame,
-                    count,
-                    percent,
-                    b as u8,
-                    (blocks - 1) as u8,
-                );
-                let (prefix, ciphertext) = packet.split_at_mut(32);
-                ensure!(
-                    self.cipher.seal(self.frame, prefix.try_into()?, ciphertext),
-                    "video seal failed"
-                );
-            }
+            .encode(&header, au, &mut self.cipher)?;
             let mut first = 0;
             for end in 1..=shards.len() {
                 let mut offset = -1;
@@ -1604,24 +1559,6 @@ mod tests {
         assert_eq!(control, b"idr\nidr\n");
         producer.push(frame(true));
         assert_eq!(frames.try_recv().unwrap().skipped_before, 3);
-    }
-
-    #[test]
-    fn video_payload_matches_contiguous_frame_at_shard_boundaries() {
-        let header = [1, 2, 3, 4, 5, 6, 7, 8];
-        let access_unit = [9, 10, 11, 12, 13, 14, 15, 16, 17];
-        for au_len in 0..=access_unit.len() {
-            let au = &access_unit[..au_len];
-            let frame = [&header[..], au].concat();
-            for capacity in 1..=frame.len() + 1 {
-                for (index, expected) in frame.chunks(capacity).enumerate() {
-                    let mut shard = vec![0; capacity];
-                    copy_video_payload(&mut shard, index * capacity, &header, au);
-                    assert_eq!(&shard[..expected.len()], expected);
-                    assert!(shard[expected.len()..].iter().all(|&byte| byte == 0));
-                }
-            }
-        }
     }
 
     #[test]

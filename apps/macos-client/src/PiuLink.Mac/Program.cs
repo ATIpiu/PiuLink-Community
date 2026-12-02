@@ -24,7 +24,9 @@ public sealed partial class App : Application
     public override void OnFrameworkInitializationCompleted()
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
-            desktop.MainWindow = new MainWindow();
+            desktop.MainWindow = new MainWindow {
+                StartupHostProbe = OperatingSystem.IsMacOS() && desktop.Args is ["--check-host", var address] ? address : null
+            };
         base.OnFrameworkInitializationCompleted();
     }
 }

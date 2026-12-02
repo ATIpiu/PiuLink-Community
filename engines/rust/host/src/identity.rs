@@ -17,6 +17,7 @@ use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
 use crate::{admin_credentials, admin_password, windows_credentials::WindowsVault};
 pub use crate::paired_clients::certificate;
 use crate::paired_clients::{self, enabled, migrate_legacy};
@@ -133,11 +134,13 @@ impl Identity {
         read_profile(&self.path)
     }
 
+    #[cfg(windows)]
     pub fn admin_state(&self, vault: Option<&WindowsVault>) -> Result<Value> {
         let _writer = self.writer.lock().unwrap();
         self.read_admin_state(vault)
     }
 
+    #[cfg(windows)]
     fn read_admin_state(&self, vault: Option<&WindowsVault>) -> Result<Value> {
         let state = read_profile(&self.path)?;
         let vault = vault.map(|item| item as &dyn admin_credentials::Vault);
@@ -148,6 +151,7 @@ impl Identity {
         paired_clients::authorized(&self.state()?, owner)
     }
 
+    #[cfg(windows)]
     pub fn change_password(
         &self,
         authenticated: &Value,

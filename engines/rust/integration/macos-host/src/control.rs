@@ -1,0 +1,577 @@
+//! Session-scoped GameStream control over ENet. Only authenticated records from
+//! the RTSP peer may dispatch local input.
+use crate::input::Input;
+use rusty_enet::{EventNoRef, Host, HostSettings, PacketReceived, Socket, SocketOptions, MTU_MAX};
+use std::{
+    collections::BTreeSet,
+    io::{self, ErrorKind},
+    net::{IpAddr, SocketAddr, UdpSocket},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+#[path = "../../wire/media_crypto.rs"]
+pub(crate) mod media_crypto;
+
+const RECORD_HEADER: usize = 28;
+const RECORD_MAX: usize = 65539;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
+const REPLAY_WINDOW: u32 = 1024;
+const INPUT_DATA: u16 = 0x0206;
+const REQUEST_IDR: u16 = 0x0302;
+
+pub struct Control {
+    address: SocketAddr,
+    signals: Arc<Signals>,
+    worker: Option<JoinHandle<()>>,
+}
+
+struct Signals {
+    stopped: Arc<AtomicBool>,
+    active: AtomicBool,
+    connected: AtomicBool,
+    keyframe: AtomicBool,
+}
+
+impl Control {
+    /// Starts a single control endpoint for an authenticated RTSP session. A
+    /// connection requires the expected IP, SETUP connect data and a valid
+    /// AES-GCM record with the stream key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        local: SocketAddr,
+        allowed_remote: IpAddr,
+        token: u32,
+        key: [u8; 16],
+        display: Option<u32>,
+        video: [u32; 2],
+        stopped: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        Self::start_with_input(local, allowed_remote, token, key, stopped, move || {
+            let mut input = Input::new(display, video)?;
+            Ok(move |packet: &[u8]| input.handle_packet(packet))
+        })
+    }
+
+    fn start_with_input<F, I>(
+        local: SocketAddr,
+        allowed_remote: IpAddr,
+        token: u32,
+        key: [u8; 16],
+        stopped: Arc<AtomicBool>,
+        make_input: F,
+    ) -> io::Result<Self>
+    where
+        F: FnOnce() -> io::Result<I> + Send + 'static,
+        I: FnMut(&[u8]) -> io::Result<bool>,
+    {
+        if stopped.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "session already stopped",
+            ));
+        }
+        let socket = UdpSocket::bind(local)?;
+        let address = socket.local_addr()?;
+        let settings = HostSettings {
+            peer_limit: 4,
+            ..HostSettings::default()
+        };
+        let mut host = Host::new(PeerSocket(socket, normalize_ip(allowed_remote)), settings)
+            .map_err(|error| io::Error::other(format!("ENet control initialization: {error}")))?;
+        host.set_maximum_packet_size(RECORD_MAX)
+            .map_err(io::Error::other)?;
+        host.set_maximum_waiting_data(4 * RECORD_MAX)
+            .map_err(io::Error::other)?;
+
+        let signals = Arc::new(Signals {
+            stopped,
+            active: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            keyframe: AtomicBool::new(false),
+        });
+        let worker_signals = signals.clone();
+        let key = Zeroizing::new(key);
+        let worker = thread::Builder::new()
+            .name("piulink-macos-control".into())
+            .spawn(move || {
+                let signals = Finished(worker_signals);
+                while !signals.0.active.load(Ordering::Acquire) {
+                    if signals.0.stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::park_timeout(Duration::from_millis(10));
+                }
+                if signals.0.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                let input = match make_input() {
+                    Ok(input) => Some(input),
+                    Err(error) => {
+                        eprintln!("Remote input unavailable: {error}");
+                        None
+                    }
+                };
+                if let Err(error) = serve(&mut host, token, &key, input, &signals.0) {
+                    eprintln!("ENet control stopped: {error}");
+                }
+            })?;
+        Ok(Self {
+            address,
+            signals,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Accepts control connections after the authenticated RTSP PLAY.
+    pub fn activate(&self) {
+        self.signals.active.store(true, Ordering::Release);
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
+    /// Becomes true on the first authenticated record and clears when the worker stops.
+    pub fn connected(&self) -> bool {
+        self.signals.connected.load(Ordering::Acquire)
+    }
+
+    /// Coalesces multiple encrypted keyframe requests between encoder ticks.
+    pub fn take_keyframe_request(&self) -> bool {
+        self.signals.keyframe.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.signals.stopped.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Finished(Arc<Signals>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.connected.store(false, Ordering::Release);
+        self.0.stopped.store(true, Ordering::Release);
+    }
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+struct PeerSocket(UdpSocket, IpAddr);
+
+impl Socket for PeerSocket {
+    type Address = SocketAddr;
+    type Error = io::Error;
+
+    fn init(&mut self, _: SocketOptions) -> io::Result<()> {
+        self.0.set_nonblocking(true)
+    }
+
+    fn send(&mut self, peer: SocketAddr, packet: &[u8]) -> io::Result<usize> {
+        Socket::send(&mut self.0, peer, packet)
+    }
+
+    fn receive(
+        &mut self,
+        buffer: &mut [u8; MTU_MAX],
+    ) -> io::Result<Option<(SocketAddr, PacketReceived)>> {
+        // Bound work before yielding to ENet and the session's stop flag even if
+        // a sender continues writing datagrams from another address.
+        let mut datagram = [0; MTU_MAX + 1];
+        for _ in 0..32 {
+            match self.0.recv_from(&mut datagram) {
+                Ok((size, peer)) if size <= MTU_MAX && normalize_ip(peer.ip()) == self.1 => {
+                    buffer[..size].copy_from_slice(&datagram[..size]);
+                    return Ok(Some((peer, PacketReceived::Complete(size))));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Interrupted
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Ok(None)
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct Sequences {
+    newest: u32,
+    seen: BTreeSet<u32>,
+}
+
+impl Sequences {
+    fn accept(&mut self, sequence: u32) -> bool {
+        if self.newest.saturating_sub(sequence) >= REPLAY_WINDOW {
+            return false;
+        }
+        if sequence > self.newest {
+            self.newest = sequence;
+            let first = sequence.saturating_sub(REPLAY_WINDOW - 1);
+            while self.seen.first().is_some_and(|value| *value < first) {
+                self.seen.pop_first();
+            }
+        }
+        self.seen.insert(sequence)
+    }
+}
+
+fn authenticate<'a>(
+    key: &[u8; 16],
+    record: &'a mut [u8],
+    received: &mut Sequences,
+) -> Option<(u16, &'a [u8])> {
+    if !(RECORD_HEADER..=RECORD_MAX).contains(&record.len())
+        || !media_crypto::control(key, false, false, 0, record)
+    {
+        return None;
+    }
+    let sequence = u32::from_le_bytes(record[4..8].try_into().ok()?);
+    if !received.accept(sequence) {
+        return None;
+    }
+    let kind = u16::from_le_bytes(record[24..26].try_into().ok()?);
+    Some((kind, &record[RECORD_HEADER..]))
+}
+
+fn serve(
+    host: &mut Host<PeerSocket>,
+    token: u32,
+    key: &[u8; 16],
+    mut input: Option<impl FnMut(&[u8]) -> io::Result<bool>>,
+    signals: &Signals,
+) -> io::Result<()> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut selected = None;
+    let mut received = Sequences::default();
+    while !signals.stopped.load(Ordering::Acquire) {
+        let connected = signals.connected.load(Ordering::Acquire);
+        if !connected {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "no authenticated control peer",
+                ));
+            }
+            if let Some((peer, expires)) = selected {
+                if now >= expires {
+                    host.peer_mut(peer).disconnect_now(0);
+                    selected = None;
+                }
+            }
+        }
+        match host.service()?.map(|event| event.no_ref()) {
+            Some(EventNoRef::Connect { peer, data }) => {
+                if selected.is_none() && data == token {
+                    host.peer_mut(peer).set_timeout(8, 1500, 8000);
+                    selected = Some((peer, Instant::now() + AUTH_TIMEOUT));
+                } else {
+                    host.peer_mut(peer).disconnect_now(0);
+                }
+            }
+            Some(EventNoRef::Disconnect { peer, .. })
+                if selected.is_some_and(|(selected, _)| selected == peer) =>
+            {
+                if connected {
+                    return Ok(());
+                }
+                selected = None;
+            }
+            Some(EventNoRef::Receive { peer, packet, .. })
+                if selected.is_some_and(|(selected, _)| selected == peer) =>
+            {
+                let mut record = packet.data().to_vec();
+                if let Some((kind, body)) = authenticate(key, &mut record, &mut received) {
+                    match kind {
+                        INPUT_DATA => {
+                            if let Some(receiver) = &mut input {
+                                if let Err(error) = receiver(body) {
+                                    eprintln!("Remote input disabled for this session: {error}");
+                                    input = None;
+                                }
+                            }
+                        }
+                        REQUEST_IDR => signals.keyframe.store(true, Ordering::Release),
+                        _ => {}
+                    }
+                    signals.connected.store(true, Ordering::Release);
+                }
+            }
+            None => thread::sleep(Duration::from_millis(1)),
+            _ => {}
+        }
+    }
+    if let Some((peer, _)) = selected {
+        host.peer_mut(peer).disconnect_now(0);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{decode_packet, InputReport};
+    use rusty_enet::{Event, Packet};
+    use std::sync::mpsc;
+
+    fn record(key: &[u8; 16], host: bool, seq: u32, kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut wire = vec![0; 24];
+        wire.extend_from_slice(&kind.to_le_bytes());
+        wire.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        wire.extend_from_slice(body);
+        assert!(media_crypto::control(key, host, true, seq, &mut wire));
+        wire
+    }
+
+    #[test]
+    fn authenticates_direction_and_key_and_allows_bounded_reordering() {
+        let key = [3; 16];
+        let mut received = Sequences::default();
+        let mut wrong_direction = record(&key, true, 5000, INPUT_DATA, b"packet");
+        let mut wrong_key = record(&[4; 16], false, 5000, INPUT_DATA, b"packet");
+        assert_eq!(
+            authenticate(&key, &mut wrong_direction, &mut received),
+            None
+        );
+        assert_eq!(authenticate(&key, &mut wrong_key, &mut received), None);
+
+        let wire = record(&key, false, 2048, INPUT_DATA, b"packet");
+        assert_eq!(
+            authenticate(&key, &mut wire.clone(), &mut received),
+            Some((INPUT_DATA, &b"packet"[..]))
+        );
+        assert_eq!(authenticate(&key, &mut wire.clone(), &mut received), None);
+
+        let mut reordered = record(&key, false, 2047, REQUEST_IDR, b"");
+        let mut stale = record(&key, false, 1024, REQUEST_IDR, b"");
+        assert_eq!(
+            authenticate(&key, &mut reordered, &mut received),
+            Some((REQUEST_IDR, &b""[..]))
+        );
+        assert_eq!(authenticate(&key, &mut stale, &mut received), None);
+    }
+
+    #[test]
+    fn control_loop_rejects_wrong_connect_data_and_signals_a_real_enet_disconnect() {
+        let localhost = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let key = [12; 16];
+        // Empty video geometry keeps this test entirely separate from CoreGraphics input.
+        let control = Control::start(
+            localhost,
+            localhost.ip(),
+            17,
+            key,
+            None,
+            [0, 0],
+            stopped.clone(),
+        )
+        .unwrap();
+        let mut client = Host::new(
+            UdpSocket::bind(localhost).unwrap(),
+            HostSettings {
+                peer_limit: 1,
+                ..HostSettings::default()
+            },
+        )
+        .unwrap();
+        let bad = client.connect(control.local_addr(), 1, 16).unwrap().id();
+        let gate = Instant::now() + Duration::from_millis(30);
+        while Instant::now() < gate {
+            assert!(client.service().unwrap().is_none());
+            thread::sleep(Duration::from_millis(1));
+        }
+        control.activate();
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut rejected = false;
+        while Instant::now() < end {
+            if let Some(Event::Disconnect { peer, .. }) = client.service().unwrap() {
+                assert_eq!(peer.id(), bad);
+                rejected = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(rejected);
+        assert!(!control.connected());
+        assert!(!stopped.load(Ordering::Acquire));
+
+        let good = client.connect(control.local_addr(), 1, 17).unwrap().id();
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && !control.connected() {
+            if let Some(Event::Connect { peer, .. }) = client.service().unwrap() {
+                assert_eq!(peer.id(), good);
+                peer.send(
+                    0,
+                    &Packet::reliable(record(&key, false, 0, REQUEST_IDR, b"")),
+                )
+                .unwrap();
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(control.connected());
+        assert!(control.take_keyframe_request());
+        assert!(!control.take_keyframe_request());
+
+        client.peer_mut(good).disconnect_now(0);
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && !stopped.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(!control.connected());
+    }
+
+    #[test]
+    fn encrypted_loopback_delivers_mapped_input_to_virtual_sink_without_replay() {
+        let address = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+        let key = [42; 16];
+        let token = 38;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (send, events) = mpsc::channel();
+        let control = Control::start_with_input(address, address.ip(), token, key, stopped, || {
+            Ok(move |body: &[u8]| {
+                let Some(report) = decode_packet(body) else {
+                    return Ok(false);
+                };
+                send.send(report).map_err(io::Error::other)?;
+                Ok(true)
+            })
+        })
+        .unwrap();
+        control.activate();
+
+        let mut client = Host::new(
+            UdpSocket::bind(address).unwrap(),
+            HostSettings {
+                peer_limit: 1,
+                ..HostSettings::default()
+            },
+        )
+        .unwrap();
+        client.connect(control.local_addr(), 1, token).unwrap();
+
+        let key_down = [0, 0, 0, 10, 3, 0, 0, 0, 0, b'A', 0x80, 1, 0, 0];
+        let mut key_up = key_down;
+        key_up[4] = 4;
+        let pointer = [0, 0, 0, 14, 5, 0, 0, 0, 0, 160, 0, 120, 0, 0, 1, 64, 0, 240];
+        let relative = [0, 0, 0, 8, 7, 0, 0, 0, 0xff, 0xf6, 0, 40];
+        let wheel = [0, 0, 0, 10, 10, 0, 0, 0, 0, 120, 0, 120, 0, 0];
+        let horizontal_wheel = [0, 0, 0, 6, 1, 0, 0, 0x55, 0xff, 0x88];
+        let button_down = [0, 0, 0, 5, 9, 0, 0, 0, 3];
+        let mut button_up = button_down;
+        button_up[4] = 8;
+        let text = "PiuLink 中文 👋";
+        let mut text_packet = Vec::new();
+        text_packet.extend_from_slice(&(4 + text.len() as u32).to_be_bytes());
+        text_packet.extend_from_slice(&0x17u32.to_le_bytes());
+        text_packet.extend_from_slice(text.as_bytes());
+        let bad_text = [0, 0, 0, 6, 0x17, 0, 0, 0, 0xf0, 0x9f];
+        let pressed = record(&key, false, 0, INPUT_DATA, &key_down);
+        let moved = record(&key, false, 1, INPUT_DATA, &pointer);
+        let mut tampered = moved.clone();
+        tampered[8] ^= 1;
+        let packets = [
+            pressed.clone(),
+            pressed, // Application-layer replay, with a different reliable ENet sequence.
+            tampered,
+            moved,
+            record(&key, false, 2, INPUT_DATA, &button_down),
+            record(&key, false, 3, INPUT_DATA, &relative),
+            record(&key, false, 4, INPUT_DATA, &button_up),
+            record(&key, false, 5, INPUT_DATA, &wheel),
+            record(&key, false, 6, INPUT_DATA, &horizontal_wheel),
+            record(&key, false, 7, INPUT_DATA, &key_up),
+            record(&key, false, 8, INPUT_DATA, &text_packet),
+            record(&key, false, 9, INPUT_DATA, &bad_text),
+            record(&key, false, 10, INPUT_DATA, &pointer[..17]), // Invalid inner report.
+            record(&key, false, 11, REQUEST_IDR, b""), // Reliable channel ordering marks the end.
+        ];
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut complete = false;
+        while Instant::now() < deadline {
+            if let Some(Event::Connect { peer, .. }) = client.service().unwrap() {
+                for packet in &packets {
+                    peer.send(0, &Packet::reliable(packet.as_slice())).unwrap();
+                }
+            }
+            if control.take_keyframe_request() {
+                complete = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(complete, "the encrypted loopback never completed");
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [
+                InputReport::Key {
+                    code: 0,
+                    modifiers: 1,
+                    pressed: true
+                },
+                InputReport::Absolute {
+                    position: [160, 120],
+                    extent: [320, 240]
+                },
+                InputReport::Button {
+                    index: 1,
+                    pressed: true
+                },
+                InputReport::Relative { delta: [-10, 40] },
+                InputReport::Button {
+                    index: 1,
+                    pressed: false
+                },
+                InputReport::Scroll {
+                    distance: 120,
+                    horizontal: false
+                },
+                InputReport::Scroll {
+                    distance: -120,
+                    horizontal: true
+                },
+                InputReport::Key {
+                    code: 0,
+                    modifiers: 1,
+                    pressed: false
+                },
+                InputReport::Text {
+                    text: text.to_owned()
+                },
+            ]
+        );
+    }
+}

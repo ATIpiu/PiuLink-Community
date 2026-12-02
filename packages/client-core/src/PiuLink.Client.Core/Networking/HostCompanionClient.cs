@@ -60,13 +60,16 @@ public sealed class HostCompanionClient : IDisposable
         return await ReadInventoryAsync(endpoint, paired ?? _http, token);
     }
 
+    public Task<HostDisplayInventory> GetInventoryAsync(Streaming.GameStreamSessionControl control, CancellationToken token) =>
+        ReadInventoryAsync(control.Endpoint, control.Client, token);
+
     public async Task<(HostDisplayInventory Inventory, Streaming.GameStreamSessionControl Control)> GetStreamingInventoryAsync(
         HostEndpoint endpoint, CancellationToken token)
     {
         var control = await Streaming.GameStreamSessionControl.ConnectAsync(endpoint, token);
         try
         {
-            return (await ReadInventoryAsync(endpoint, control.Client, token), control);
+            return (await GetInventoryAsync(control, token), control);
         }
         catch
         {
@@ -128,20 +131,21 @@ public sealed class HostCompanionClient : IDisposable
     }
     public async Task<string> PrepareAsync(HostEndpoint endpoint, HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit = null) {
         using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
-        return await PrepareAsync(endpoint, paired ?? _http, null, display, profile, token, accessPermit);
+        return await PrepareAsync(endpoint, paired ?? _http, null, display, profile, token, accessPermit, registerForEngine: true);
     }
 
-    public Task<string> PrepareAsync(Streaming.GameStreamSessionControl control, HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit = null) =>
-        PrepareAsync(control.Endpoint, control.Client, control, display, profile, token, accessPermit);
+    public Task<string> PrepareAsync(Streaming.GameStreamSessionControl control, HostDisplay? display, StreamProfile profile,
+        CancellationToken token, string? accessPermit = null, bool registerForEngine = true) =>
+        PrepareAsync(control.Endpoint, control.Client, control, display, profile, token, accessPermit, registerForEngine);
 
     private static async Task<string> PrepareAsync(HostEndpoint endpoint, HttpClient http, Streaming.GameStreamSessionControl? control,
-        HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit) {
+        HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit, bool registerForEngine) {
         var selection = Selection(display, profile);
         string sessionId = Guid.NewGuid().ToString();
         selection["requestId"] = sessionId;
         if (accessPermit != null) selection["accessPermit"] = accessPermit;
         control?.RememberPreparedRequest(sessionId);
-        Streaming.GameStreamHttpClient.PreparedRequests[endpoint.Host] = sessionId;
+        if (registerForEngine) Streaming.GameStreamHttpClient.PreparedRequests[endpoint.Host] = sessionId;
         for (int attempt = 0; ; attempt++) {
             var payload = JsonSerializer.Serialize(selection, Json);
             using var request = new HttpRequestMessage(HttpMethod.Post, new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/select").Uri) {

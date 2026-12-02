@@ -93,7 +93,10 @@ mod teardown_watchdog;
 mod stream_mouse_keys;
 mod stream_platform;
 mod paired_clients;
+#[path = "../../integration/wire/video_block.rs"]
+mod video_block;
 mod video_control;
+#[path = "../../integration/wire/video_fec.rs"]
 mod video_fec;
 #[path = "../../integration/wire/video_cipher.rs"]
 mod video_cipher;

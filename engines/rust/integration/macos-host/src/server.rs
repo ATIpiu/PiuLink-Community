@@ -1,0 +1,1264 @@
+use crate::{
+    applications::{Application, Catalog},
+    codec_support::CodecSupport,
+    displays::{self, Inventory},
+    enrollment::{Enrollment, Query},
+    identity::Identity,
+    paired_clients,
+    session::{LaunchApplication, Sessions},
+};
+use anyhow::{bail, ensure, Context, Result};
+use fs2::FileExt;
+use rustls::{ServerConnection, StreamOwned};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    ffi::{c_char, c_void, CString},
+    fs,
+    io::{self, BufRead, Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    ptr,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const HELP: &str =
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID]";
+const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
+const MAX_CLIENTS: usize = 48;
+const REQUEST_LIMIT: usize = 24 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const COMPANION_OFFSET: u16 = 22;
+const COMPANION_HEADER_LIMIT: usize = 8192;
+const COMPANION_BODY_LIMIT: usize = 4096;
+const DISPLAY_LEASE_LIFETIME: Duration = Duration::from_secs(45);
+
+struct Options {
+    profile: PathBuf,
+    capture: PathBuf,
+    bind: Ipv4Addr,
+    port: u16,
+    name: String,
+    display: Option<u32>,
+}
+
+impl Options {
+    fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut args = args.into_iter();
+        let mut profile = None;
+        let mut capture = None;
+        let mut bind = Ipv4Addr::LOCALHOST;
+        let mut port = 47989;
+        let mut name = String::from("PiuLink Mac");
+        let mut display = None;
+        while let Some(flag) = args.next() {
+            let value = args
+                .next()
+                .with_context(|| format!("missing value for {flag}"))?;
+            match flag.as_str() {
+                "--profile" => profile = Some(PathBuf::from(value)),
+                "--capture" => capture = Some(PathBuf::from(value)),
+                "--bind" => bind = value.parse()?,
+                "--port" => port = value.parse()?,
+                "--name" => name = value,
+                "--display-id" => {
+                    let id = value.parse::<u32>().context("Invalid display ID")?;
+                    ensure!(id != 0, "Invalid display ID");
+                    display = Some(id);
+                }
+                _ => bail!("unknown option {flag}\n{HELP}"),
+            }
+        }
+        ensure!(
+            (6..=u16::MAX - COMPANION_OFFSET).contains(&port),
+            "invalid base port"
+        );
+        ensure!(
+            !name.is_empty() && name.len() <= 63 && !name.chars().any(char::is_control),
+            "invalid host name"
+        );
+        let capture = capture
+            .context(HELP)?
+            .canonicalize()
+            .context("capture helper not found")?;
+        ensure!(capture.is_file(), "capture helper is not a regular file");
+        Ok(Self {
+            profile: profile.context(HELP)?,
+            capture,
+            bind,
+            port,
+            name,
+            display,
+        })
+    }
+}
+
+pub(crate) fn run() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["--help"] {
+        println!("{HELP}");
+        return Ok(());
+    }
+    if args == ["--version"] {
+        println!("PiuLinkHost {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let options = Options::parse(args)?;
+    let identity = prepare_profile(&options.profile)?;
+    let http =
+        TcpListener::bind((options.bind, options.port)).context("GameStream HTTP listener")?;
+    let https =
+        TcpListener::bind((options.bind, options.port - 5)).context("GameStream TLS listener")?;
+    let companion = TcpListener::bind((options.bind, options.port + COMPANION_OFFSET))
+        .context("Host Companion TLS listener")?;
+    for listener in [&http, &https, &companion] {
+        listener.set_nonblocking(true)?;
+    }
+    let codecs = probe_codecs(&options.capture);
+    let host = Arc::new(Host {
+        identity,
+        catalog: Catalog::new(&options.profile),
+        enrollment: Enrollment::default(),
+        access: Mutex::new(AccessState::default()),
+        sessions: Sessions::new(options.capture, options.port, codecs, options.display),
+        name: options.name,
+        port: options.port,
+        connections: AtomicUsize::new(0),
+        stopped: AtomicBool::new(false),
+    });
+    let _discovery = advertise(options.bind, &host.name, host.port);
+    let command_host = host.clone();
+    thread::spawn(move || command_host.commands());
+    println!("Host ready: {}:{}", options.bind, options.port);
+    while !host.stopped.load(Ordering::Acquire) {
+        for (listener, protocol) in [
+            (&http, Protocol::Http),
+            (&https, Protocol::GameStreamTls),
+            (&companion, Protocol::CompanionTls),
+        ] {
+            match listener.accept() {
+                Ok((stream, _)) => host.accept(stream, protocol),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    host.sessions.shutdown();
+    Ok(())
+}
+
+fn probe_codecs(capture: &Path) -> CodecSupport {
+    let Ok(mut child) = Command::new(capture)
+        .arg("--encoder-capabilities")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return CodecSupport::AVC_ONLY;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return child
+                    .wait_with_output()
+                    .map_or(CodecSupport::AVC_ONLY, |output| {
+                        codec_support(&output.stdout)
+                    });
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    CodecSupport::AVC_ONLY
+}
+
+fn codec_support(output: &[u8]) -> CodecSupport {
+    let codecs = output.split(u8::is_ascii_whitespace);
+    if codecs.clone().any(|value| value == b"h264")
+        && codecs.into_iter().any(|value| value == b"hevc")
+    {
+        CodecSupport {
+            hevc: 2,
+            ..CodecSupport::AVC_ONLY
+        }
+    } else {
+        CodecSupport::AVC_ONLY
+    }
+}
+
+fn prepare_profile(directory: &Path) -> Result<Identity> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    let meta = fs::symlink_metadata(directory)?;
+    ensure!(
+        meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
+        "Host profile must be a private directory (mode 0700)"
+    );
+    let init = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(directory.join("initialize.lock"))?;
+    init.try_lock_exclusive()
+        .context("Host profile initialization in progress")?;
+    let cert = directory.join("host.pem");
+    let key = directory.join("host-key.pem");
+    match (cert.try_exists()?, key.try_exists()?) {
+        (true, true) => (),
+        (false, false) => {
+            let staging = tempfile::tempdir_in(directory)?;
+            let new_cert = staging.path().join("host.pem");
+            let new_key = staging.path().join("host-key.pem");
+            let config = staging.path().join("certificate.cnf");
+            fs::write(&config, "[req]\ndistinguished_name = name\nx509_extensions = host\n[name]\n[host]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n")?;
+            let status = Command::new("/usr/bin/openssl")
+                .args([
+                    "req",
+                    "-new",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-sha256",
+                    "-nodes",
+                    "-days",
+                    "3650",
+                    "-subj",
+                    "/CN=PiuLink Host",
+                    "-config",
+                ])
+                .arg(config)
+                .arg("-keyout")
+                .arg(&new_key)
+                .arg("-out")
+                .arg(&new_cert)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            ensure!(status.success(), "could not create the Host TLS identity");
+            fs::set_permissions(&new_key, fs::Permissions::from_mode(0o600))?;
+            fs::rename(&new_key, &key)?;
+            if let Err(error) = fs::rename(&new_cert, &cert) {
+                let _ = fs::remove_file(&key);
+                return Err(error.into());
+            }
+        }
+        _ => bail!("Host certificate and private key must both exist"),
+    }
+    Identity::open(directory)
+}
+
+type ServiceRef = *mut c_void;
+
+unsafe extern "C" {
+    fn DNSServiceRegister(
+        service: *mut ServiceRef,
+        flags: u32,
+        interface: u32,
+        name: *const c_char,
+        service_type: *const c_char,
+        domain: *const c_char,
+        host: *const c_char,
+        port: u16,
+        txt_length: u16,
+        txt: *const c_void,
+        callback: Option<
+            unsafe extern "C" fn(
+                ServiceRef,
+                u32,
+                i32,
+                *const c_char,
+                *const c_char,
+                *const c_char,
+                *mut c_void,
+            ),
+        >,
+        context: *mut c_void,
+    ) -> i32;
+    fn DNSServiceRefDeallocate(service: ServiceRef);
+}
+
+struct Advertisement(ServiceRef);
+
+impl Drop for Advertisement {
+    fn drop(&mut self) {
+        unsafe { DNSServiceRefDeallocate(self.0) }
+    }
+}
+
+fn advertise(bind: Ipv4Addr, name: &str, port: u16) -> Option<Advertisement> {
+    // Bonjour advertises on all interfaces. A specific address offers manual
+    // connections so discovery cannot advertise a listener on the wrong interface.
+    if !bind.is_unspecified() {
+        return None;
+    }
+    let mut service = ptr::null_mut();
+    let name = CString::new(name).ok()?;
+    // No callback is required and the registration belongs to our foreground
+    // process, so stopping the Host also closes the mDNS registration.
+    let result = unsafe {
+        DNSServiceRegister(
+            &mut service,
+            0,
+            0,
+            name.as_ptr(),
+            c"_nvstream._tcp".as_ptr(),
+            c"local.".as_ptr(),
+            ptr::null(),
+            port.to_be(),
+            0,
+            ptr::null(),
+            None,
+            ptr::null_mut(),
+        )
+    };
+    if result != 0 {
+        eprintln!("Unable to register local discovery ({result}).");
+        return None;
+    }
+    (!service.is_null()).then_some(Advertisement(service))
+}
+
+struct Host {
+    identity: Identity,
+    catalog: Catalog,
+    enrollment: Enrollment,
+    access: Mutex<AccessState>,
+    sessions: Sessions,
+    name: String,
+    port: u16,
+    connections: AtomicUsize,
+    stopped: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Protocol {
+    Http,
+    GameStreamTls,
+    CompanionTls,
+}
+
+#[derive(Default)]
+struct AccessState {
+    pending_display: Option<DisplayLease>,
+}
+
+struct DisplayLease {
+    request: Uuid,
+    owner: [u8; 32],
+    address: IpAddr,
+    display: u32,
+    expires: Instant,
+}
+
+impl DisplayLease {
+    fn matches(&self, request: Uuid, owner: [u8; 32], address: IpAddr) -> bool {
+        self.request == request && self.owner == owner && self.address == address
+    }
+}
+
+impl AccessState {
+    fn expire(&mut self) {
+        self.pending_display
+            .take_if(|lease| lease.expires <= Instant::now());
+    }
+
+    fn prepare(&mut self, request: Uuid, owner: [u8; 32], address: IpAddr, display: u32) -> bool {
+        self.expire();
+        if let Some(lease) = &self.pending_display {
+            return lease.matches(request, owner, address) && lease.display == display;
+        }
+        self.pending_display = Some(DisplayLease {
+            request,
+            owner,
+            address,
+            display,
+            expires: Instant::now() + DISPLAY_LEASE_LIFETIME,
+        });
+        true
+    }
+
+    fn consume(&mut self, request: Uuid, owner: [u8; 32], address: IpAddr) -> Option<u32> {
+        self.expire();
+        self.pending_display
+            .take_if(|lease| lease.matches(request, owner, address))
+            .map(|lease| lease.display)
+    }
+
+    fn launch_display(
+        &mut self,
+        request: Option<&str>,
+        owner: [u8; 32],
+        address: IpAddr,
+    ) -> Option<Option<u32>> {
+        if let Some(value) = request.filter(|value| !value.is_empty()) {
+            let id = Uuid::parse_str(value).ok()?;
+            return self.consume(id, owner, address).map(Some);
+        }
+        // A receiver that ignores an explicitly prepared screen must never
+        // start capturing the owner's default screen by omitting the lease ID.
+        self.expire();
+        let pending_for_peer = self
+            .pending_display
+            .as_ref()
+            .is_some_and(|lease| lease.owner == owner && lease.address == address);
+        (!pending_for_peer).then_some(None)
+    }
+
+    fn abort(&mut self, request: Uuid, owner: [u8; 32], address: IpAddr) -> bool {
+        self.expire();
+        if self
+            .pending_display
+            .as_ref()
+            .is_none_or(|lease| lease.matches(request, owner, address))
+        {
+            self.pending_display = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn certificate_owner(certificate: &[u8]) -> [u8; 32] {
+    Sha256::digest(certificate).into()
+}
+
+struct Connection(Arc<Host>);
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Host {
+    fn commands(&self) {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let line = Zeroizing::new(line);
+            if line.trim() == "quit" {
+                break;
+            }
+            let mut parts = line.split_ascii_whitespace();
+            match parts.next() {
+                Some(command @ ("devices" | "unpair" | "device-enabled")) => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let result = self.device_command(command, parts);
+                        let reply = match result {
+                            Ok(devices) => json!({"ok": true, "devices": devices}),
+                            Err(error) => json!({"ok": false, "error": error.to_string()}),
+                        };
+                        println!("Device reply {request} {reply}");
+                    }
+                }
+                Some(command @ ("session" | "disconnect-session")) => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let reply = self.session_command(command, parts);
+                        println!("Session reply {request} {reply}");
+                    }
+                }
+                Some(command @ ("apps" | "publish-app" | "unpublish-app")) => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let payload = line
+                            .trim_ascii_start()
+                            .strip_prefix(command)
+                            .unwrap()
+                            .trim_ascii_start()
+                            .strip_prefix(request)
+                            .unwrap()
+                            .trim_ascii();
+                        let reply = match self.app_command(command, payload) {
+                            Ok(apps) => json!({"ok": true, "apps": apps}),
+                            Err(error) => json!({"ok": false, "error": error.to_string()}),
+                        };
+                        println!("App reply {request} {reply}");
+                    }
+                }
+                Some(nonce) => {
+                    if let (Some(pin), None) = (parts.next(), parts.next()) {
+                        if self.enrollment.approve(nonce, pin).is_err() {
+                            println!("Pairing PIN rejected: {nonce}");
+                        } else {
+                            println!("Pairing PIN submitted: {nonce}");
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    fn app_command(&self, command: &str, payload: &str) -> Result<Vec<Application>> {
+        let _access = self.access.lock().unwrap();
+        match command {
+            "apps" if payload.is_empty() => self.catalog.list(),
+            "publish-app" => self.catalog.publish(payload),
+            "unpublish-app" => {
+                let id = payload.parse::<i32>().context("Invalid application ID")?;
+                ensure!(id > 0, "Invalid application ID");
+                self.catalog.unpublish(id)
+            }
+            _ => bail!("Invalid application command"),
+        }
+    }
+
+    fn session_command<'a>(
+        &self,
+        command: &str,
+        mut arguments: impl Iterator<Item = &'a str>,
+    ) -> Value {
+        let _access = self.access.lock().unwrap();
+        let result = match (command, arguments.next(), arguments.next()) {
+            ("session", None, None) => Ok(()),
+            ("disconnect-session", Some(id), None) if valid_command_id(id) => Uuid::parse_str(id)
+                .context("Invalid session ID")
+                .and_then(|id| {
+                    ensure!(self.sessions.disconnect(id), "Session is no longer active");
+                    Ok(())
+                }),
+            _ => Err(anyhow::anyhow!("Invalid session command")),
+        };
+        let session = self.sessions.overview();
+        match result {
+            Ok(()) => json!({"ok": true, "session": session}),
+            Err(error) => json!({"ok": false, "error": error.to_string(), "session": session}),
+        }
+    }
+
+    fn device_command<'a>(
+        &self,
+        command: &str,
+        mut arguments: impl Iterator<Item = &'a str>,
+    ) -> Result<Vec<Value>> {
+        match (
+            command,
+            arguments.next(),
+            arguments.next(),
+            arguments.next(),
+        ) {
+            ("devices", None, None, None) => self.paired_devices(),
+            ("unpair", Some(id), None, None) if valid_command_id(id) => {
+                self.change_client(paired_clients::Change::Remove(id))
+            }
+            ("device-enabled", Some(id), Some(enabled), None) if valid_command_id(id) => self
+                .change_client(paired_clients::Change::Enable(
+                    id,
+                    enabled.parse().context("Invalid device enabled setting")?,
+                )),
+            _ => bail!("Invalid paired device command"),
+        }
+    }
+
+    fn paired_devices(&self) -> Result<Vec<Value>> {
+        let listing = paired_clients::list(&self.identity.state()?)?;
+        let rows = listing["named_certs"]
+            .as_array()
+            .context("Invalid pairing list")?;
+        Ok(rows
+            .iter()
+            .map(|device| {
+                json!({
+                    "id": device["uuid"],
+                    "name": device["name"],
+                    "enabled": device["enabled"],
+                })
+            })
+            .collect())
+    }
+
+    fn change_client(&self, change: paired_clients::Change<'_>) -> Result<Vec<Value>> {
+        // Hold the admission lock through the durable update and session stop.
+        // An in-flight HTTPS request must check the current identity again.
+        let mut access = self.access.lock().unwrap();
+        let result = self.identity.change_clients(change)?;
+        ensure!(result.found, "Device is no longer paired");
+        access.pending_display.take_if(|lease| {
+            result
+                .revoked
+                .iter()
+                .any(|cert| certificate_owner(cert.as_ref()) == lease.owner)
+        });
+        self.sessions
+            .stop_clients(|owner| result.revoked.iter().any(|cert| cert.as_ref() == owner));
+        self.paired_devices()
+    }
+
+    fn accept(self: &Arc<Self>, stream: TcpStream, protocol: Protocol) {
+        if self.connections.fetch_add(1, Ordering::Acquire) >= MAX_CLIENTS {
+            self.connections.fetch_sub(1, Ordering::Release);
+            return;
+        }
+        let connection = Connection(self.clone());
+        let _ = thread::Builder::new()
+            .name("piulink-host-http".into())
+            .spawn(move || {
+                if let Err(error) = connection.0.serve(stream, protocol) {
+                    eprintln!("PiuLink {protocol:?} connection closed: {error}");
+                }
+                drop(connection);
+            });
+    }
+
+    fn serve(&self, mut socket: TcpStream, protocol: Protocol) -> Result<()> {
+        socket.set_nonblocking(false)?;
+        let local = socket.local_addr()?;
+        let remote = socket.peer_addr()?.ip();
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+        if protocol == Protocol::Http {
+            return self.request(&mut socket, local, remote, None, deadline);
+        }
+        let (tls, paired) = self.identity.tls()?;
+        let mut connection = ServerConnection::new(tls)?;
+        while connection.is_handshaking() {
+            ensure!(Instant::now() < deadline, "TLS handshake timed out");
+            connection.complete_io(&mut socket)?;
+        }
+        let owner = connection
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .context("unpaired connection")?;
+        ensure!(paired.contains(owner), "client certificate is not paired");
+        let owner = owner.as_ref().to_vec();
+        let mut stream = StreamOwned::new(connection, socket);
+        if protocol == Protocol::CompanionTls {
+            self.companion_request(&mut stream, remote, &owner, deadline)?;
+        } else {
+            self.request(&mut stream, local, remote, Some(&owner), deadline)?;
+        }
+        stream.conn.send_close_notify();
+        stream.flush()?;
+        Ok(())
+    }
+
+    fn companion_request(
+        &self,
+        stream: &mut (impl Read + Write),
+        remote: IpAddr,
+        certificate: &[u8],
+        deadline: Instant,
+    ) -> Result<()> {
+        let request = match read_companion_request(stream, deadline) {
+            Ok(request) => request,
+            Err(error) => {
+                return companion_reply(stream, error.status, json!({"error": error.code}), None)
+            }
+        };
+        let (status, body) = self.companion_response(&request, remote, certificate)?;
+        let allow = (status == 405).then_some(if request.path == "/v1/displays" {
+            "GET"
+        } else {
+            "POST"
+        });
+        companion_reply(stream, status, body, allow)
+    }
+
+    fn companion_response(
+        &self,
+        request: &CompanionRequest,
+        remote: IpAddr,
+        certificate: &[u8],
+    ) -> Result<(u16, Value)> {
+        let mut access = self.access.lock().unwrap();
+        if !self.identity.authorized(certificate)? {
+            return Ok((403, json!({"error": "device_not_paired"})));
+        }
+        let owner = certificate_owner(certificate);
+        let fallback = self.sessions.configured_display();
+        let response = match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/v1/displays") => match Inventory::read(self.sessions.capture_path()) {
+                Ok(inventory) => (200, inventory.response(fallback)),
+                Err(error) => {
+                    eprintln!("Display inventory unavailable: {error}");
+                    (503, json!({"error": "display_inventory_unavailable"}))
+                }
+            },
+            ("POST", "/v1/displays/select") => {
+                if self.sessions.busy() {
+                    return Ok((409, json!({"error": "stream_active"})));
+                }
+                let inventory = match Inventory::read(self.sessions.capture_path()) {
+                    Ok(inventory) => inventory,
+                    Err(error) => {
+                        eprintln!("Display inventory unavailable: {error}");
+                        return Ok((503, json!({"error": "display_inventory_unavailable"})));
+                    }
+                };
+                match inventory.selection(&request.body, fallback) {
+                    Ok((id, display)) if access.prepare(id, owner, remote, display) => {
+                        (200, json!({"status": "ready"}))
+                    }
+                    Ok(_) => (409, json!({"error": "display_preparing"})),
+                    Err(error) => (error.status, json!({"error": error.code})),
+                }
+            }
+            ("POST", "/v1/displays/lease") => match displays::abort_request(&request.body) {
+                Ok(id) if access.abort(id, owner, remote) => (200, json!({"status": "accepted"})),
+                Ok(_) => (409, json!({"status": "conflict"})),
+                Err(error) => (error.status, json!({"error": error.code})),
+            },
+            (_, "/v1/displays" | "/v1/displays/select" | "/v1/displays/lease") => {
+                (405, json!({"error": "method_not_allowed"}))
+            }
+            _ => (404, json!({"error": "unsupported"})),
+        };
+        Ok(response)
+    }
+
+    fn request(
+        &self,
+        stream: &mut (impl Read + Write),
+        local: SocketAddr,
+        remote: IpAddr,
+        owner: Option<&[u8]>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut header = Vec::with_capacity(1024);
+        let mut buffer = [0; 2048];
+        while !header.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            ensure!(
+                Instant::now() < deadline && header.len() < REQUEST_LIMIT,
+                "HTTP request limit"
+            );
+            let size = stream.read(&mut buffer)?;
+            ensure!(size != 0, "HTTP peer closed");
+            header.extend_from_slice(&buffer[..size]);
+        }
+        let mut fields = [httparse::EMPTY_HEADER; 48];
+        let mut request = httparse::Request::new(&mut fields);
+        ensure!(
+            request.parse(&header)?.is_complete() && request.method == Some("GET"),
+            "expected complete GET request"
+        );
+        let target = request.path.context("missing path")?;
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let mut args = Query::new();
+        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+            ensure!(
+                args.insert(key.to_ascii_lowercase(), value.into_owned())
+                    .is_none(),
+                "duplicate query field"
+            );
+        }
+        let paired = owner.filter(|cert| self.identity.authorized(cert).unwrap_or(false));
+        let (code, body) = match (path, paired) {
+            ("/serverinfo", paired) => (
+                200,
+                self.server_info(local, paired.is_some() && args.contains_key("uniqueid")),
+            ),
+            ("/pair", None) if owner.is_none() => {
+                match self.enrollment.handle(&self.identity, remote, &args) {
+                    Ok(("", _)) => {
+                        println!("Client paired: {remote}");
+                        (200, "<paired>1</paired>".into())
+                    }
+                    Ok((tag, value)) => (200, format!("<paired>1</paired><{tag}>{value}</{tag}>")),
+                    Err(_) => (400, "<paired>0</paired>".into()),
+                }
+            }
+            ("/pair", Some(_)) if args.get("phrase").is_some_and(|v| v == "pairchallenge") => {
+                (200, "<paired>1</paired>".into())
+            }
+            ("/applist", Some(cert)) => {
+                let _access = self.access.lock().unwrap();
+                if self.identity.authorized(cert)? {
+                    (200, self.application_list())
+                } else {
+                    (403, String::new())
+                }
+            }
+            ("/appasset", Some(_)) => return reply(stream, "image/png", DESKTOP_ART),
+            ("/launch" | "/resume", Some(cert)) => {
+                self.launch(cert, local, remote, args, path == "/resume")?
+            }
+            ("/cancel", Some(cert)) => {
+                let cancelled = self.sessions.cancel(cert);
+                (
+                    if cancelled { 200 } else { 403 },
+                    format!("<cancel>{}</cancel>", u8::from(cancelled)),
+                )
+            }
+            ("/applist" | "/appasset" | "/launch" | "/resume" | "/cancel" | "/pair", None) => {
+                (403, String::new())
+            }
+            _ => (404, String::new()),
+        };
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><root status_code=\"{code}\">{body}</root>"
+        );
+        reply(stream, "text/xml; charset=utf-8", xml.as_bytes())?;
+        if code == 200 && path == "/pair" && paired.is_some() {
+            println!("Client pairing verified: {remote}");
+        }
+        Ok(())
+    }
+
+    fn application_list(&self) -> String {
+        let applications = self.catalog.list().unwrap_or_else(|error| {
+            eprintln!("Published applications unavailable: {error}");
+            vec![Application::desktop()]
+        });
+        applications
+            .iter()
+            .map(|app| {
+                format!(
+            "<App><IsHdrSupported>0</IsHdrSupported><AppTitle>{}</AppTitle><ID>{}</ID></App>",
+            escape(&app.name), app.id,
+        )
+            })
+            .collect()
+    }
+
+    fn launch(
+        &self,
+        cert: &[u8],
+        local: SocketAddr,
+        remote: IpAddr,
+        args: Query,
+        resume: bool,
+    ) -> Result<(u16, String)> {
+        let tag = if resume { "resume" } else { "gamesession" };
+        let rejection = |status| (status, format!("<{tag}>0</{tag}>"));
+        let mut access = self.access.lock().unwrap();
+        if !self.identity.authorized(cert)? {
+            return Ok(rejection(403));
+        }
+        let id = if resume {
+            self.sessions.resume_application(cert)
+        } else {
+            args.get("appid").and_then(|id| id.parse::<i32>().ok())
+        };
+        let Some(id) = id else {
+            return Ok(rejection(404));
+        };
+        let application = match self.catalog.application(id) {
+            Ok(Some(application)) => application,
+            Ok(None) => return Ok(rejection(404)),
+            Err(error) => {
+                eprintln!("Published applications unavailable: {error}");
+                return Ok(rejection(503));
+            }
+        };
+        let Some(display) = access.launch_display(
+            args.get("piulinkprepared").map(String::as_str),
+            certificate_owner(cert),
+            remote,
+        ) else {
+            return Ok(rejection(403));
+        };
+        let application = if resume {
+            LaunchApplication::Resume(id)
+        } else {
+            LaunchApplication::Open(application)
+        };
+        match self
+            .sessions
+            .launch(cert, local, remote, args, application, display)
+        {
+            Ok(port) => Ok((
+                200,
+                format!(
+                    "<sessionUrl0>rtspenc://{}:{port}</sessionUrl0><{tag}>1</{tag}>",
+                    local.ip(),
+                ),
+            )),
+            Err(error) => {
+                eprintln!("Start stream: {error}");
+                Ok(rejection(503))
+            }
+        }
+    }
+
+    fn server_info(&self, local: SocketAddr, paired: bool) -> String {
+        let app = self.sessions.current_application().unwrap_or(0);
+        let codecs = self.sessions.codecs();
+        let state = if app == 0 {
+            "SUNSHINE_SERVER_FREE"
+        } else {
+            "SUNSHINE_SERVER_BUSY"
+        };
+        format!(concat!(
+            "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
+            "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
+            "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
+            "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>0</PiuLinkDeviceAccess><mac>00:00:00:00:00:00</mac>",
+            "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
+            "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
+        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.ip(), u8::from(paired), app, state,
+        codecs.flags(), codecs.max_hevc_luma())
+    }
+}
+
+struct CompanionRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+struct RequestRejection {
+    status: u16,
+    code: &'static str,
+}
+
+fn read_companion_request(
+    stream: &mut impl Read,
+    deadline: Instant,
+) -> std::result::Result<CompanionRequest, RequestRejection> {
+    let bad_request = || RequestRejection {
+        status: 400,
+        code: "invalid_request",
+    };
+    let mut wire = Vec::with_capacity(1024);
+    let mut buffer = [0; 1024];
+    let mut search = 0;
+    let head_end = loop {
+        if let Some(end) = wire[search..]
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+        {
+            break search + end + 4;
+        }
+        search = wire.len().saturating_sub(3);
+        let left = COMPANION_HEADER_LIMIT - wire.len();
+        if left == 0 {
+            return Err(RequestRejection {
+                status: 431,
+                code: "headers_too_large",
+            });
+        }
+        let capacity = left.min(buffer.len());
+        let count = read_companion_bytes(stream, &mut buffer[..capacity], deadline)?;
+        wire.extend_from_slice(&buffer[..count]);
+    };
+
+    let mut fields = [httparse::EMPTY_HEADER; 48];
+    let mut request = httparse::Request::new(&mut fields);
+    if !request
+        .parse(&wire[..head_end])
+        .map_err(|_| bad_request())?
+        .is_complete()
+    {
+        return Err(bad_request());
+    }
+    let method = request.method.ok_or_else(bad_request)?.to_owned();
+    let path = request.path.ok_or_else(bad_request)?.to_owned();
+    let mut content_length = None;
+    for header in request.headers {
+        if header.name.eq_ignore_ascii_case("Transfer-Encoding") {
+            return Err(bad_request());
+        }
+        if header.name.eq_ignore_ascii_case("Content-Length") {
+            if content_length.is_some() {
+                return Err(bad_request());
+            }
+            let value = std::str::from_utf8(header.value)
+                .map_err(|_| bad_request())?
+                .trim();
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(bad_request());
+            }
+            content_length = Some(value.parse::<usize>().map_err(|_| bad_request())?);
+        }
+    }
+    if method == "POST" && content_length.is_none() {
+        return Err(RequestRejection {
+            status: 411,
+            code: "content_length_required",
+        });
+    }
+    let length = content_length.unwrap_or(0);
+    if length > COMPANION_BODY_LIMIT {
+        return Err(RequestRejection {
+            status: 413,
+            code: "body_too_large",
+        });
+    }
+    let mut body = wire.split_off(head_end);
+    if body.len() > length || (method != "POST" && length != 0) {
+        return Err(bad_request());
+    }
+    while body.len() < length {
+        let capacity = (length - body.len()).min(buffer.len());
+        let count = read_companion_bytes(stream, &mut buffer[..capacity], deadline)?;
+        body.extend_from_slice(&buffer[..count]);
+    }
+    Ok(CompanionRequest { method, path, body })
+}
+
+fn read_companion_bytes(
+    stream: &mut impl Read,
+    buffer: &mut [u8],
+    deadline: Instant,
+) -> std::result::Result<usize, RequestRejection> {
+    let timed_out = || RequestRejection {
+        status: 408,
+        code: "request_timeout",
+    };
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    match stream.read(buffer) {
+        Ok(count) if count != 0 => Ok(count),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(timed_out())
+        }
+        _ => Err(RequestRejection {
+            status: 400,
+            code: "invalid_request",
+        }),
+    }
+}
+
+fn companion_reply(
+    stream: &mut impl Write,
+    status: u16,
+    response: Value,
+    allow: Option<&str>,
+) -> Result<()> {
+    let reason = match status {
+        200 => "OK",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        _ => "Bad Request",
+    };
+    let body = serde_json::to_vec(&response)?;
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        body.len()
+    )?;
+    if let Some(method) = allow {
+        write!(stream, "Allow: {method}\r\n")?;
+    }
+    stream.write_all(b"\r\n")?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn valid_command_id(value: &str) -> bool {
+    value.len() == 36 && Uuid::parse_str(value).is_ok()
+}
+
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn reply(out: &mut impl Write, content: &str, body: &[u8]) -> Result<()> {
+    write!(out, "HTTP/1.1 200 OK\r\nContent-Type: {content}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+    out.write_all(body)?;
+    out.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_lease_binds_owner_ip_nonce_and_expires_once() {
+        let owner = [5; 32];
+        let other_owner = [6; 32];
+        let address: IpAddr = "127.0.0.1".parse().unwrap();
+        let other_address: IpAddr = "127.0.0.2".parse().unwrap();
+        let request = Uuid::new_v4();
+        let unrelated_request = Uuid::new_v4();
+        let mut access = AccessState::default();
+
+        assert!(access.prepare(request, owner, address, 12));
+        let expiry = access.pending_display.as_ref().unwrap().expires;
+        assert!(access.prepare(request, owner, address, 12));
+        assert_eq!(access.pending_display.as_ref().unwrap().expires, expiry);
+        assert_eq!(access.launch_display(None, owner, address), None);
+        assert_eq!(access.launch_display(Some(""), owner, address), None);
+        assert_eq!(
+            access.launch_display(None, other_owner, address),
+            Some(None)
+        );
+        assert_eq!(
+            access.launch_display(None, owner, other_address),
+            Some(None)
+        );
+        assert!(!access.prepare(request, owner, address, 13));
+        assert!(!access.prepare(unrelated_request, other_owner, address, 13));
+        assert!(!access.abort(request, other_owner, address));
+        assert_eq!(access.consume(request, owner, other_address), None);
+        assert_eq!(access.consume(unrelated_request, owner, address), None);
+        assert_eq!(access.consume(request, owner, address), Some(12));
+        assert_eq!(access.consume(request, owner, address), None);
+        assert!(access.abort(request, owner, address));
+
+        assert!(access.prepare(request, owner, address, 12));
+        access.pending_display.as_mut().unwrap().expires = Instant::now();
+        assert_eq!(access.consume(request, owner, address), None);
+        assert!(access.prepare(unrelated_request, other_owner, address, 13));
+        assert!(access.abort(unrelated_request, other_owner, address));
+        assert!(access.pending_display.is_none());
+    }
+
+    #[test]
+    fn companion_request_parser_bounds_and_rejects_ambiguous_framing() {
+        let request = b"POST /v1/displays/select HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let decoded = read_companion_request(&mut &request[..], deadline)
+            .ok()
+            .unwrap();
+        assert_eq!(decoded.method, "POST");
+        assert_eq!(decoded.path, "/v1/displays/select");
+        assert_eq!(decoded.body, b"{}");
+
+        for (request, status) in [
+            (b"POST /v1/displays/lease HTTP/1.1\r\n\r\n".as_slice(), 411),
+            (b"POST /v1/displays/lease HTTP/1.1\r\nContent-Length: 4097\r\n\r\n", 413),
+            (b"POST /v1/displays/lease HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}", 400),
+            (b"POST /v1/displays/lease HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}", 400),
+            (b"POST /v1/displays/lease HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}more", 400),
+        ] {
+            assert_eq!(read_companion_request(&mut &request[..], deadline).err().unwrap().status, status);
+        }
+        assert_eq!(
+            read_companion_request(&mut &[b'A'; COMPANION_HEADER_LIMIT][..], deadline)
+                .err()
+                .unwrap()
+                .status,
+            431
+        );
+    }
+
+    #[test]
+    fn disabling_a_device_preserves_its_id_but_revokes_tls_trust_until_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let host_profile = directory.path().join("host");
+        let identity = prepare_profile(&host_profile).unwrap();
+        let client = prepare_profile(&directory.path().join("client")).unwrap();
+        let client_pem = std::str::from_utf8(&client.public_pem).unwrap();
+        let client_cert = crate::identity::certificate(&client.public_pem).unwrap();
+        identity.authorize_named(client_pem, "Test device").unwrap();
+        let test_host = |identity| Host {
+            identity,
+            catalog: Catalog::new(&host_profile),
+            enrollment: Enrollment::default(),
+            access: Mutex::new(AccessState::default()),
+            sessions: Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None),
+            name: "Test host".into(),
+            port: 47989,
+            connections: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
+        };
+
+        let host = test_host(identity);
+        let device = host
+            .device_command("devices", std::iter::empty())
+            .unwrap()
+            .remove(0);
+        let id = device["id"].as_str().unwrap();
+        assert!(host
+            .device_command("device-enabled", [id, "False"].into_iter())
+            .is_err());
+        assert_eq!(host.identity.tls().unwrap().1, [client_cert.clone()]);
+        assert!(host.access.lock().unwrap().prepare(
+            Uuid::new_v4(),
+            certificate_owner(client_cert.as_ref()),
+            "127.0.0.1".parse().unwrap(),
+            12,
+        ));
+
+        let disabled = host
+            .device_command("device-enabled", [id, "false"].into_iter())
+            .unwrap();
+        assert_eq!(
+            disabled,
+            [json!({"id": id, "name": "Test device", "enabled": false})]
+        );
+        assert!(!host.identity.authorized(client_cert.as_ref()).unwrap());
+        assert!(host.identity.tls().is_err());
+        assert!(host.access.lock().unwrap().pending_display.is_none());
+        drop(host);
+
+        let identity = prepare_profile(&host_profile).unwrap();
+        assert!(!identity.authorized(client_cert.as_ref()).unwrap());
+        let host = test_host(identity);
+        assert_eq!(
+            host.device_command("devices", std::iter::empty()).unwrap(),
+            disabled
+        );
+        assert_eq!(
+            host.device_command("device-enabled", [id, "true"].into_iter())
+                .unwrap(),
+            [device]
+        );
+        assert_eq!(host.identity.tls().unwrap().1, [client_cert]);
+    }
+
+    #[test]
+    fn display_option_is_an_explicit_nonzero_u32() {
+        let helper = std::env::current_exe().unwrap();
+        let parse = |display: Option<&str>| {
+            let mut args = vec![
+                "--profile".into(),
+                "profile".into(),
+                "--capture".into(),
+                helper.to_string_lossy().into_owned(),
+            ];
+            if let Some(value) = display {
+                args.extend(["--display-id".into(), value.into()]);
+            }
+            Options::parse(args)
+        };
+        assert_eq!(parse(None).unwrap().display, None);
+        assert_eq!(parse(Some("4294967295")).unwrap().display, Some(u32::MAX));
+        for invalid in ["0", "-1", "4294967296", "unknown"] {
+            assert!(parse(Some(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn capture_probe_enables_only_verified_hevc_main() {
+        for output in [b"".as_slice(), b"h264", b"hevc", b"h264 HEVC HDR"] {
+            assert_eq!(codec_support(output), CodecSupport::AVC_ONLY);
+        }
+        let support = codec_support(b"h264 hevc\n");
+        assert_eq!(support.flags(), 0x101);
+        let mut description = String::new();
+        support.describe(&mut description);
+        assert_eq!(description, "sprop-parameter-sets=AAAAAU\n");
+    }
+}

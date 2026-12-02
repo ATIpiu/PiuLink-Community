@@ -7,6 +7,23 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
+if (Environment.GetEnvironmentVariable("PIULINK_TEST_PROTECTED_SIGNER") is { } signerMode && args.Length >= 3)
+{
+    bool qt = args[0] == "--piulink-access-sign";
+    var transcript = qt ? args[1..] : args;
+    if (!transcript.SequenceEqual([new string('A', 64), new string('B', 64), new string('C', 64)])) return 17;
+    if ((qt && signerMode != "qt-available") || (!qt && signerMode == "unavailable")) return 19;
+    Console.WriteLine(qt ? """{"key":"AQ==","signature":"Ag=="}""" : """{"key":"Aw==","signature":"BA=="}""");
+    return 0;
+}
+
+if (args.Length > 2 && args[0] == "stream" &&
+    Environment.GetEnvironmentVariable("PIULINK_TEST_EXTERNAL_LEASE_RECORD") is { } leaseRecord)
+{
+    await File.WriteAllTextAsync(leaseRecord, $"{args[^2]}|{Environment.GetEnvironmentVariable("PIULINK_DISPLAY_LEASE")}");
+    return 0;
+}
+
 if (args.FirstOrDefault() == "stream" && Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER") is { } helperMode &&
     Environment.GetEnvironmentVariable("PIULINK_ENGINE_PIPE") is { } pipeName)
 {
@@ -47,7 +64,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("LAN discovery retains a valid Host alongside a malformed response", CompanionTests.DiscoverMixedResponses),
     ("Verifies HTTP XML status, quit, fast 409 failure, bounded discovery, and identity disposal", CompanionTests.VerifyBugfixContracts),
     ("Direct GameStream cancel keeps the paired HTTPS route and confirms idle", CompanionTests.VerifyGameStreamShutdown),
+    ("Direct GameStream app list uses the paired HTTPS route", CompanionTests.VerifyGameStreamAppList),
     ("Qt child receives the selected codec policy", TestQtCodecEnvironment),
+    ("Local protected device signer is used only when the established Qt signer fails", TestProtectedDeviceSigner),
+    ("External Qt receives only the lease selected for its exact endpoint", TestExternalDisplayLease),
     ("Loss hold setting remains opt-in across saved profiles and reaches Qt", TestHoldQualityOnLossSetting),
     ("Qt startup races pipe readiness, child exit, and cancellation", TestQtStartupRace),
     ("Parses DNS host with default port", ParseDnsHost),
@@ -157,6 +177,74 @@ static async Task TestQtCodecEnvironment()
     {
         Environment.SetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD", previous);
         Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", previousMode);
+        File.Delete(result);
+    }
+}
+
+static async Task TestProtectedDeviceSigner()
+{
+    const string variable = "PIULINK_TEST_PROTECTED_SIGNER";
+    string? previous = Environment.GetEnvironmentVariable(variable);
+    var executable = Path.Combine(AppContext.BaseDirectory,
+        "PiuLink.Client.Core.Tests" + (OperatingSystem.IsWindows() ? ".exe" : ""));
+    var engine = new MoonlightQtCommandService(executable);
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    Task<(byte[] Key, byte[] Signature)> Sign(MoonlightQtCommandService? fallback) =>
+        UnixAccessTarget.SignWithProtectedKeyAsync(engine, fallback, new string('A', 64), new string('B', 64),
+            new string('C', 64), timeout.Token);
+    try
+    {
+        Environment.SetEnvironmentVariable(variable, "qt-available");
+        var established = await Sign(engine);
+        Equal((byte)1, established.Key.Single());
+        Equal((byte)2, established.Signature.Single());
+
+        Environment.SetEnvironmentVariable(variable, "fallback-required");
+        var fallback = await Sign(engine);
+        Equal((byte)3, fallback.Key.Single());
+        Equal((byte)4, fallback.Signature.Single());
+        await ThrowsAsync<IOException>(() => Sign(null));
+
+        Environment.SetEnvironmentVariable(variable, "unavailable");
+        await ThrowsAsync<IOException>(() => Sign(engine));
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable(variable, previous);
+    }
+}
+
+static async Task TestExternalDisplayLease()
+{
+    var result = Path.Combine(Path.GetTempPath(), "piulink-external-lease-" + Guid.NewGuid().ToString("N"));
+    var previous = Environment.GetEnvironmentVariable("PIULINK_TEST_EXTERNAL_LEASE_RECORD");
+    Environment.SetEnvironmentVariable("PIULINK_TEST_EXTERNAL_LEASE_RECORD", result);
+    var endpoint = HostEndpoint.Parse("same-host.example:49189");
+    var alternate = HostEndpoint.Parse("same-host.example:49289");
+    string lease = Guid.NewGuid().ToString();
+    string legacy = Guid.NewGuid().ToString();
+    GameStreamHttpClient.PreparedRequests[endpoint.Host] = legacy;
+    try
+    {
+        var receiver = new MoonlightQtCommandService(Path.Combine(AppContext.BaseDirectory,
+            "PiuLink.Client.Core.Tests" + (OperatingSystem.IsWindows() ? ".exe" : "")));
+        foreach (var (target, value, expected) in new[]
+        {
+            (endpoint, lease, lease),
+            (alternate, "", ""),
+            (alternate, (string?)null, legacy)
+        })
+        {
+            using var child = receiver.LaunchExternalStream(target, "Desktop", StreamProfile.Default, value);
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Equal(0, child.ExitCode);
+            Equal($"{target.MoonlightTarget}|{expected}", await File.ReadAllTextAsync(result));
+        }
+    }
+    finally
+    {
+        GameStreamHttpClient.PreparedRequests.TryRemove(endpoint.Host, out _);
+        Environment.SetEnvironmentVariable("PIULINK_TEST_EXTERNAL_LEASE_RECORD", previous);
         File.Delete(result);
     }
 }

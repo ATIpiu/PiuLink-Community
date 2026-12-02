@@ -1,0 +1,187 @@
+"""Build the native macOS PiuLink bundle with independent Rust Host and Client helpers."""
+
+import argparse
+from pathlib import Path
+import platform
+import plistlib
+import shutil
+import struct
+import subprocess
+import tempfile
+import uuid
+import xml.etree.ElementTree as ET
+
+INSTALLERS = Path(__file__).resolve().parent
+ROOT = INSTALLERS.parents[2]
+HOST = ROOT / "engines/rust/integration/macos-host"
+PROJECT = INSTALLERS.parent / "src/PiuLink.Mac/PiuLink.Mac.csproj"
+RUNTIMES = {"osx-arm64": "arm64", "osx-x64": "x86_64"}
+CLIENT_SYMBOLS = {
+    "_pl_audio_recover", "_pl_block_readiness", "_pl_frame_stage",
+    "_pl_nal_fragment_policy", "_pl_rtsp_parse", "_pl_video_recover",
+}
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+def sign(path, identity, *options):
+    run("codesign", "--force", "--timestamp=none", "--sign", identity, *options, path)
+
+
+def app_info(bundle, executable, identifier, name, version, minimum, **extra):
+    with (bundle / "Contents/Info.plist").open("wb") as plist:
+        plistlib.dump(dict(
+            CFBundleExecutable=executable, CFBundleIdentifier=identifier,
+            CFBundleName=name, CFBundleDisplayName=name, CFBundlePackageType="APPL",
+            CFBundleVersion=version, CFBundleShortVersionString=version,
+            CFBundleInfoDictionaryVersion="6.0", LSMinimumSystemVersion=minimum,
+            NSHighResolutionCapable=True, **extra,
+        ), plist)
+
+
+def check_receiver(bundle, architectures):
+    executable = bundle / "Contents/MacOS/PiuLinkStream"
+    run("xcrun", "lipo", executable, "-verify_arch", *architectures)
+    for arch in architectures:
+        symbols = subprocess.check_output(["xcrun", "nm", "-arch", arch, "-gUj", executable], text=True)
+        if not CLIENT_SYMBOLS.issubset(symbols.splitlines()):
+            raise RuntimeError(f"Rust receiver symbols missing from {arch}: {executable}")
+    if platform.machine() in architectures:
+        run(executable, "--help")
+
+
+def give_apphost_build_uuid(executable):
+    # .NET publishes the SDK template's LC_UUID unchanged. macOS uses this UUID
+    # for Local Network attribution, so give each packaged app its own UUID.
+    mach_header = struct.Struct("<8I")
+    load_command = struct.Struct("<2I")
+    mh_magic_64, lc_uuid = 0xFEEDFACF, 0x1B
+    with executable.open("r+b") as binary:
+        magic, _, _, _, count, size, _, _ = mach_header.unpack(binary.read(mach_header.size))
+        if magic != mh_magic_64:
+            raise RuntimeError(f"Expected a thin 64-bit Mach-O executable: {executable}")
+        end = mach_header.size + size
+        offset = mach_header.size
+        for _ in range(count):
+            if offset + load_command.size > end:
+                break
+            binary.seek(offset)
+            command, length = load_command.unpack(binary.read(load_command.size))
+            if length < load_command.size or offset + length > end:
+                break
+            if command == lc_uuid and length == load_command.size + 16:
+                binary.write(uuid.uuid4().bytes)
+                return
+            offset += length
+    raise RuntimeError(f"Missing valid LC_UUID in {executable}")
+
+
+def build_host(bundle, version, arch, cargo_output, identity):
+    target = f"{'aarch64' if arch == 'arm64' else arch}-apple-darwin"
+    binaries = bundle / "Contents/MacOS"
+    binaries.mkdir(parents=True)
+    run("cargo", "build", "--manifest-path", HOST / "Cargo.toml", "--release", "--locked",
+        "--target", target, "--target-dir", cargo_output, "--bin", "PiuLinkHost")
+    host = binaries / "PiuLinkHost"
+    capture = binaries / "PiuLinkCapture"
+    audio = binaries / "PiuLinkAudioCapture"
+    shutil.copy2(cargo_output / target / "release/PiuLinkHost", host)
+    run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
+        "-parse-as-library", "-O", HOST / "Capture.swift", "-o", capture)
+    run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
+        "-parse-as-library", "-O", HOST / "AudioCapture.swift", "-o", audio)
+    app_info(bundle, "PiuLinkHost", "labs.atipiu.piulink.mac.host", "PiuLink Host", version, "13.0",
+             LSBackgroundOnly=True,
+             NSLocalNetworkUsageDescription="Stream this Mac to a paired device on your network.")
+    for executable in (host, capture, audio):
+        run("xcrun", "lipo", executable, "-verify_arch", arch)
+    sign(capture, identity, "--identifier", "labs.atipiu.piulink.mac.capture")
+    sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture")
+    # Give macOS a stable bundle identifier for the Host's privacy permissions.
+    sign(bundle, identity)
+    run("codesign", "--verify", "--strict", bundle)
+    if platform.machine() == arch:
+        run(host, "--help")
+        run(capture, "--help")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--runtime", action="append", choices=RUNTIMES,
+                        help="repeat to build multiple architectures (default: both)")
+    parser.add_argument("--receiver-bundle", type=Path,
+                        help="reuse a previously built PiuLinkStream.app with the required Rust symbols")
+    parser.add_argument("--sign-identity", default="-",
+                        help="local codesign identity (defaults to an ad hoc signature)")
+    args = parser.parse_args()
+    if platform.system() != "Darwin":
+        parser.error("The native macOS Host and Client bundle must be built on macOS.")
+    output = args.output.resolve()
+    runtimes = list(dict.fromkeys(args.runtime or RUNTIMES))
+    for rid in runtimes:
+        if (output / rid / "PiuLink.app").exists():
+            parser.error(f"Choose a fresh output directory: {output / rid}")
+    output.mkdir(parents=True, exist_ok=True)
+    version = ET.parse(PROJECT).findtext("./PropertyGroup/Version")
+    if not version:
+        raise RuntimeError(f"Missing app version in {PROJECT}")
+    if args.receiver_bundle:
+        receiver = args.receiver_bundle.resolve()
+    else:
+        native = output / "native"
+        run("python3", INSTALLERS / "build-engine.py", native)
+        receiver = native / "PiuLinkStream.app"
+    check_receiver(receiver, [RUNTIMES[rid] for rid in runtimes])
+    for rid in runtimes:
+        arch = RUNTIMES[rid]
+        signature_label = "unsigned" if args.sign_identity == "-" else "signed"
+        archive = output / f"PiuLink-Mac-{version}-{rid}-{signature_label}.zip"
+        if archive.exists():
+            parser.error(f"Choose a fresh output directory: {archive}")
+        with tempfile.TemporaryDirectory(prefix=f"{rid}-", dir=output) as staging:
+            stage = Path(staging)
+            bundle = stage / "PiuLink.app"
+            binaries = bundle / "Contents/MacOS"
+            helpers = bundle / "Contents/Helpers"
+            resources = bundle / "Contents/Resources"
+            for directory in (binaries, helpers, resources):
+                directory.mkdir(parents=True, exist_ok=True)
+            run("dotnet", "publish", PROJECT, "-c", "Release", "-r", rid, "--self-contained", "true",
+                "-p:UseAppHost=true", "-p:PublishTrimmed=false", "-p:DebugType=None",
+                "-p:DebugSymbols=false", "-o", binaries)
+            run("xcrun", "lipo", binaries / "PiuLink.Mac", "-verify_arch", arch)
+            give_apphost_build_uuid(binaries / "PiuLink.Mac")
+            # Keep managed assemblies out of the signed code directory. The
+            # apphost resolves the assembly link and finds the runtime beside it.
+            managed = resources / "managed"
+            managed.mkdir()
+            for entry in binaries.iterdir():
+                if entry.name != "PiuLink.Mac":
+                    entry.rename(managed / entry.name)
+            (binaries / "PiuLink.Mac.dll").symlink_to("../Resources/managed/PiuLink.Mac.dll")
+            app_info(bundle, "PiuLink.Mac", "labs.atipiu.piulink.mac", "PiuLink", version, "12.0",
+                     NSLocalNetworkUsageDescription="Connect to PiuLink devices on the local network.")
+            shutil.copy2(INSTALLERS.parent / "README.md", resources)
+            receiver_copy = helpers / "PiuLinkStream.app"
+            run("ditto", receiver, receiver_copy)
+            sign(receiver_copy, args.sign_identity, "--deep")
+            signer = helpers / "PiuLinkDeviceSigner"
+            run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
+                "-parse-as-library", "-O", INSTALLERS / "DeviceSigner.swift", "-o", signer)
+            sign(signer, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.device-signer")
+            build_host(helpers / "PiuLinkHost.app", version, arch, output / "rust-target", args.sign_identity)
+            sign(bundle, args.sign_identity)
+            run("codesign", "--verify", "--deep", "--strict", bundle)
+            temporary_archive = stage / archive.name
+            run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", bundle, temporary_archive)
+            (output / rid).mkdir(parents=True, exist_ok=True)
+            bundle.rename(output / rid / bundle.name)
+            temporary_archive.rename(archive)
+        run("shasum", "-a", "256", archive)
+
+
+if __name__ == "__main__":
+    main()

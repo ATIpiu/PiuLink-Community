@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using Avalonia;
 using Avalonia.Controls;
@@ -11,8 +12,9 @@ using PiuLink.Client.Core.Streaming;
 
 namespace PiuLink.Mac;
 
-public sealed class MainWindow : Window
+public sealed partial class MainWindow : Window
 {
+    internal string? StartupHostProbe { private get; init; }
     private readonly JsonHostRepository repository;
     private readonly CancellationTokenSource lifetime = new();
     private readonly StackPanel controls = new() { Spacing = 14 };
@@ -70,7 +72,7 @@ public sealed class MainWindow : Window
     {
         this.repository = repository;
         Title = $"PiuLink · {DesktopPlatform.Name}"; Width = 980; Height = 720; MinWidth = 640; MinHeight = 500;
-        var home = Page("远程控制", "选择已保存的电脑和应用，开始远程连接。");
+        var home = Page("远程控制", OperatingSystem.IsMacOS() ? "" : "选择已保存的电脑和应用，开始远程连接。");
         var devices = Page("我的设备", "添加主机、发现局域网设备或管理保存的记录。");
         var settings = Page("画面、声音与输入", "为所选电脑选择串流参数。");
         var support = Page("帮助与更新", $"PiuLink for {DesktopPlatform.Name} · {typeof(MainWindow).Assembly.GetName().Version?.ToString(3)} 预览版");
@@ -92,8 +94,11 @@ public sealed class MainWindow : Window
         connect = Action("开始串流", Stream, "stream", primary: true);
         refreshApps = Action("刷新应用", RefreshApps, "host");
         pair = Action("首次配对", Pair, "pair");
-        controls.Children.Add(Card("电脑与应用", Label("电脑", hosts), Label("应用", apps),
-            Flow(connect, refreshApps, pair), accessNotice));
+        if (OperatingSystem.IsMacOS())
+            controls.Children.Add(CreateMacClientControls());
+        else
+            controls.Children.Add(Card("电脑与应用", Label("电脑", hosts), Label("应用", apps),
+                Flow(connect, refreshApps, pair), accessNotice));
         home.Children.Add(controls);
         status.Classes.Add("hint");
         Avalonia.Automation.AutomationProperties.SetLiveSetting(status, Avalonia.Automation.AutomationLiveSetting.Polite);
@@ -203,7 +208,11 @@ public sealed class MainWindow : Window
             if (change.Property == IsEnabledProperty)
                 options.IsEnabled = displays.IsEnabled = deviceControls.IsEnabled = controls.IsEnabled;
         };
-        Content = Workspace(("远程控制", home), ("我的设备", devices), ("串流设置", settings), ("帮助与更新", support));
+        Closed += (_, _) => { closed = true; lifetime.Cancel(); };
+        var pages = new List<(string Label, Control Page)> { ("远程控制", home) };
+        if (OperatingSystem.IsMacOS()) pages.Add((HostRoute, CreateMacHostPage()));
+        pages.AddRange([("我的设备", devices), ("串流设置", settings), ("帮助与更新", support)]);
+        Content = Workspace(pages.ToArray());
 
         hosts.SelectionChanged += (_, _) =>
         {
@@ -221,7 +230,8 @@ public sealed class MainWindow : Window
                     .Distinct(StringComparer.Ordinal).ToArray() ?? [];
                 apps.ItemsSource = recent;
                 apps.SelectedIndex = recent.Length > 0 ? 0 : -1;
-                status.Text = recent.Length > 0 ? "已选中上次使用的应用，可直接开始串流。" : "刷新应用后即可连接。";
+                status.Text = OperatingSystem.IsMacOS() ? MacClientIdleStatus()
+                    : recent.Length > 0 ? "已选中上次使用的应用，可直接开始串流。" : "刷新应用后即可连接。";
             }
             UpdateControls();
         };
@@ -236,8 +246,14 @@ public sealed class MainWindow : Window
             saved = (await repository.LoadAsync(lifetime.Token)).ToList();
             loaded = true; RenderHosts(saved.MaxBy(h => h.LastConnectedAt)?.Id);
             if (saved.Count == 0) status.Text = "添加主机后点击“首次配对”。已配对的主机可直接刷新应用。";
+            if (StartupHostProbe is { } requestedHost)
+            {
+                var endpoint = HostEndpoint.Parse(requestedHost);
+                var enrollment = await UnixAccessTarget.ReadEnrollmentAsync(endpoint, lifetime.Token);
+                status.Text = $"已连通 {endpoint.MoonlightTarget}。";
+                await LocalLog.WriteAsync($"Host probe reached {endpoint.MoonlightTarget} ({enrollment})");
+            }
         });
-        Closed += (_, _) => { closed = true; lifetime.Cancel(); };
         SetDisplayChoices(null);
         UpdateControls();
     }
@@ -247,7 +263,7 @@ public sealed class MainWindow : Window
         MaxWidth = 820, Margin = new Thickness(26, 24, 26, 20), Spacing = 16,
         Children = {
             new TextBlock { Text = title, Classes = { "page-title" } },
-            new TextBlock { Text = description, Classes = { "hint" } }
+            new TextBlock { Text = description, IsVisible = !string.IsNullOrEmpty(description), Classes = { "hint" } }
         }
     };
 
@@ -258,23 +274,38 @@ public sealed class MainWindow : Window
         var nav = new StackPanel { Spacing = 7 };
         nav.Children.Add(new TextBlock { Text = "PiuLink", Classes = { "brand" } });
         var sidebar = new Border { Classes = { "sidebar" }, Child = nav };
+        bool mac = OperatingSystem.IsMacOS();
+        var footer = new Border
+        {
+            Classes = { "status" },
+            Child = new ScrollViewer { MaxHeight = 96, Content = status },
+            IsVisible = !mac
+        };
+        if (mac) sidebar.Classes.Add("mac-sidebar");
         Grid.SetRowSpan(sidebar, 2);
         panel.Children.Add(sidebar);
         foreach (var (label, page) in pages)
         {
             var item = new RadioButton { Classes = { "route" }, Content = label, GroupName = "Workspace",
                 IsChecked = ReferenceEquals(page, pages[0].Page) };
+            if (mac)
+            {
+                item.Classes.Add("mac-route");
+                if (label == "我的设备") macDevicesRoute = item;
+            }
             item.IsCheckedChanged += (_, _) =>
             {
                 if (item.IsChecked != true) return;
                 viewport.Content = page;
                 viewport.Offset = default;
+                bool macHome = mac && ReferenceEquals(page, pages[0].Page);
+                footer.IsVisible = !macHome;
+                if (macHome && loaded && !busy) status.Text = MacClientIdleStatus();
             };
             nav.Children.Add(item);
         }
         Grid.SetColumn(viewport, 1);
         panel.Children.Add(viewport);
-        var footer = new Border { Classes = { "status" }, Child = new ScrollViewer { MaxHeight = 96, Content = status } };
         Grid.SetColumn(footer, 1);
         Grid.SetRow(footer, 1);
         panel.Children.Add(footer);
@@ -367,7 +398,23 @@ public sealed class MainWindow : Window
             await LocalLog.WriteAsync("Operation failed: " + error);
             if (!closed) {
                 status.Text = "未完成：" + error.Message;
-                if (error is PublicConnectionException) {
+                if (OperatingSystem.IsMacOS() && IsNetworkRouteError(error)) {
+                    const string guidance = "Mac 无法连接所选主机。如果主机在同一局域网，请在「系统设置 → 隐私与安全性 → 本地网络」允许 PiuLink，然后重试。";
+                    status.Text = guidance;
+                    var dialog = new Window { Title = "无法连接主机", Width = 440, SizeToContent = SizeToContent.Height,
+                        CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+                    var settings = new Button { Content = "打开本地网络设置", IsDefault = true };
+                    var close = new Button { Content = "关闭", IsCancel = true };
+                    settings.Click += async (_, _) => {
+                        await Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"));
+                        dialog.Close();
+                    };
+                    close.Click += (_, _) => dialog.Close();
+                    dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 14, Children = {
+                        new TextBlock { Text = guidance, TextWrapping = TextWrapping.Wrap }, Flow(settings, close)
+                    }};
+                    await dialog.ShowDialog(this);
+                } else if (error is PublicConnectionException) {
                     var dialog = new Window { Title = "跨网连接失败", Width = 440, SizeToContent = SizeToContent.Height,
                         CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
                     var close = new Button { Content = "关闭", IsDefault = true, IsCancel = true };
@@ -381,6 +428,9 @@ public sealed class MainWindow : Window
         }
         finally { busy = false; if (!closed) UpdateControls(); }
     }
+    private static bool IsNetworkRouteError(Exception error) => error is SocketException socket
+        ? socket.SocketErrorCode is SocketError.HostUnreachable or SocketError.NetworkUnreachable or SocketError.AccessDenied
+        : error.InnerException is { } inner && IsNetworkRouteError(inner);
     private HostProfile SelectedHost() => hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count
         ? saved[hosts.SelectedIndex] : throw new InvalidOperationException("请先选择主机。");
     private MoonlightQtCommandService Engine()
@@ -522,14 +572,19 @@ public sealed class MainWindow : Window
         pendingPermit = null;
         if (prior is { } p && p.HostId == host.Id && p.Endpoint == endpoint && Environment.TickCount64 - p.Issued < 25_000)
             return p.Permit;
-        var target = await UnixAccessTarget.FindAsync(endpoint, host, Engine(), lifetime.Token);
+        string signerPath = Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkDeviceSigner");
+        var signer = OperatingSystem.IsMacOS() && File.Exists(signerPath) ? new MoonlightQtCommandService(signerPath) : null;
+        var target = await UnixAccessTarget.FindAsync(endpoint, host, Engine(), lifetime.Token, signer);
         if (target == null) return null;
         if (target.CompareOnHost && !await ConfirmPeer(false, target.Fingerprint[..16]))
             throw new OperationCanceledException();
         status.Text = "正在向主机申请连接，请留意被控电脑上的确认窗口…";
+        if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Starting device authorization for {endpoint.MoonlightTarget}");
         var result = await target.AuthorizeAsync(null, false, lifetime.Token);
-        while (result.CanEnterPassword)
+        bool initialDecline = OperatingSystem.IsMacOS() && result.Status == "Declined";
+        while (initialDecline || result.CanEnterPassword)
         {
+            initialDecline = false;
             var decision = await ChooseAccess(target, result.Status);
             if (decision == null) throw new OperationCanceledException();
             status.Text = decision.Value.Once ? "正在等待电脑主人确认连接…" : "正在核验连接密码…";
@@ -537,6 +592,7 @@ public sealed class MainWindow : Window
         }
         if (result.Status != "Authorized" || result.LaunchPermit == null)
             throw new IOException(result.Status == "Declined" ? "主机没有允许本次连接。" : "主机未授权此设备。");
+        if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Device authorization completed for {endpoint.MoonlightTarget}");
         if (host.AccessHostKey != target.Fingerprint)
         {
             var next = saved.Select(h => h.Id == host.Id ? h with { AccessHostKey = target.Fingerprint } : h).ToList();
@@ -557,24 +613,69 @@ public sealed class MainWindow : Window
         if (permit != null)
         {
             pendingPermit = (SelectedHost().Id, endpoint, permit, Environment.TickCount64);
-            await RefreshApps();
+            if (OperatingSystem.IsMacOS()) await RefreshApps(endpoint, justAuthorized: true);
+            else await RefreshApps();
             return;
         }
         var service = Engine();
         var pin = RandomNumberGenerator.GetInt32(10000).ToString("D4");
-        status.Text = $"配对码 {pin}。在 Windows Host 的配对页输入，或在 Linux Host 执行 piulink-host pin。等待最多 120 秒…";
+        bool localHost = OperatingSystem.IsMacOS() &&
+            (endpoint.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+             System.Net.IPAddress.TryParse(endpoint.Host, out var ip) && System.Net.IPAddress.IsLoopback(ip));
+        string instruction = localHost ? "切换到「本机被控」并输入配对码。"
+            : "在主机的配对页面输入，或在 Linux Host 执行 piulink-host pin。";
+        string confirmation = OperatingSystem.IsMacOS() ? "配对成功后，请关闭串流客户端的确认窗口。" : "";
+        status.Text = $"配对码 {pin}。{instruction}{confirmation}等待最多 120 秒…";
         var result = await service.PairAsync(endpoint, pin, TimeSpan.FromSeconds(120), lifetime.Token);
         if (!result.IsSuccess) throw new InvalidOperationException("配对失败，请确认主机地址和 PIN。" + result.StandardError);
         await RefreshApps();
     }
-    private async Task RefreshApps()
+    private async Task RefreshApps() => await RefreshApps(await ResolveSelectedAsync());
+
+    private async Task RefreshApps(HostEndpoint endpoint, bool justAuthorized = false)
     {
-        var endpoint = await ResolveSelectedAsync();
         var selected = apps.SelectedItem as string;
         status.Text = "正在获取应用…";
-        var result = await Engine().ListAppsAsync(endpoint, TimeSpan.FromSeconds(20), lifetime.Token);
-        if (!result.IsSuccess) throw new InvalidOperationException("获取应用失败，请确认主机在线、已配对且网络可达。");
-        var names = MoonlightProcessService.ParseAppList(result.StandardOutput);
+        bool mac = OperatingSystem.IsMacOS();
+        var enrollment = UnixDeviceAccessEnrollment.NotRequired;
+        if (mac && !justAuthorized)
+        {
+            try { enrollment = await UnixAccessTarget.ReadEnrollmentAsync(endpoint, lifetime.Token); }
+            catch (Exception error) when ((error is HttpRequestException or TimeoutException) && !IsNetworkRouteError(error))
+            {
+                // Older hosts can still be reached by the receiver's own discovery.
+            }
+        }
+        if (enrollment == UnixDeviceAccessEnrollment.Required)
+        {
+            if (!await ConfirmAsync(this, "需要主机授权", $"请先获得「{SelectedHost().Name}」的授权，再读取它的应用列表。", "配对或授权"))
+            {
+                status.Text = "可点击「配对或授权」完成首次连接。";
+                return;
+            }
+            var permit = await RequestPermit(endpoint) ?? throw new IOException("主机未返回设备授权。");
+            pendingPermit = (SelectedHost().Id, endpoint, permit, Environment.TickCount64);
+            justAuthorized = true;
+            status.Text = "已获得主机授权，正在读取应用…";
+        }
+        IReadOnlyList<string> names;
+        if (mac && (justAuthorized || enrollment == UnixDeviceAccessEnrollment.Enrolled))
+        {
+            using var paired = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
+            names = await paired.ListAppsAsync(lifetime.Token);
+        }
+        else
+        {
+            var result = await Engine().ListAppsAsync(endpoint, TimeSpan.FromSeconds(20), lifetime.Token);
+            if (!result.IsSuccess) throw new InvalidOperationException("获取应用失败，请确认主机在线、已配对且网络可达。");
+            names = MoonlightProcessService.ParseAppList(result.StandardOutput);
+            if (mac && names.Count == 0)
+            {
+                // The bundled Qt list can finish before the host update includes its apps.
+                using var paired = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
+                names = await paired.ListAppsAsync(lifetime.Token);
+            }
+        }
         apps.ItemsSource = names;
         apps.SelectedItem = names.FirstOrDefault(n => n == selected) ?? names.FirstOrDefault();
         status.Text = names.Count > 0 ? "选择应用即可连接。" : "主机尚未发布应用，请在 Host 中检查应用设置。";
@@ -588,46 +689,77 @@ public sealed class MainWindow : Window
         var profile = ReadStreamSettings(host);
         if (string.IsNullOrWhiteSpace(app) || app.StartsWith("-", StringComparison.Ordinal))
             throw new ArgumentException("请选择有效的应用。");
+        var receiver = Engine();
+        bool mac = OperatingSystem.IsMacOS();
         using var companion = new HostCompanionClient();
         string? permit = await RequestPermit(endpoint);
         var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
+        using var control = mac && (permit != null || displayId != null)
+            ? await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token) : null;
         HostDisplay? display = null;
         if (displayId != null)
         {
-            var currentDisplays = await companion.GetInventoryAsync(endpoint, lifetime.Token);
+            var currentDisplays = control is null ? await companion.GetInventoryAsync(endpoint, lifetime.Token)
+                : await companion.GetInventoryAsync(control, lifetime.Token);
             display = HostCompanionClient.ResolveStreamDisplay(currentDisplays, displayId, profile);
         }
         bool prepared = permit != null || display != null;
-        if (prepared) await companion.PrepareAsync(endpoint, display, profile, lifetime.Token, permit);
-        Process launched;
-        try { launched = Engine().LaunchExternalStream(endpoint, app, profile); }
-        catch
+        bool receiverMayBeRunning = false;
+        try
         {
-            if (prepared) await companion.AbortAsync(endpoint);
-            throw;
-        }
-        using var process = launched;
-        status.Text = $"正在启动 {EngineName}…";
-        var exit = process.WaitForExitAsync(lifetime.Token);
-        if (await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit) {
+            // An explicitly empty lease prevents this Mac launch from inheriting another launch's host-wide entry.
+            string? lease = mac ? "" : null;
+            if (prepared)
+            {
+                if (control is null) await companion.PrepareAsync(endpoint, display, profile, lifetime.Token, permit);
+                else lease = await companion.PrepareAsync(control, display, profile, lifetime.Token, permit, registerForEngine: false);
+            }
+            Process launched;
+            try { launched = receiver.LaunchExternalStream(endpoint, app, profile, lease); }
+            catch
+            {
+                if (!mac && prepared) await companion.AbortAsync(endpoint);
+                throw;
+            }
+            using var process = launched;
+            receiverMayBeRunning = true;
+            status.Text = $"正在启动 {EngineName}…";
+            var exit = process.WaitForExitAsync(lifetime.Token);
+            if (await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit)
+            {
+                await exit;
+                receiverMayBeRunning = false;
+                if (!mac && prepared) await companion.AbortAsync(endpoint);
+                throw new IOException($"{EngineName} 启动后立即退出（{process.ExitCode}）。请检查引擎路径、配对和串流参数。");
+            }
+            status.Text = $"{EngineName} 正在运行。";
+            var next = saved.Select(h => h.Id == host.Id ? h with {
+                StreamSettings = profile, DisplayId = displayId, RecentApplications = [app],
+                LastConnectedAt = DateTimeOffset.UtcNow, Address = endpoint.MoonlightTarget
+            } : h).ToList();
+            try { await repository.SaveAsync(next, lifetime.Token); saved = next; }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                status.Text = $"{EngineName} 正在运行。本次串流设置未能保存。";
+                await LocalLog.WriteAsync("Could not save stream preferences: " + error.Message);
+            }
             await exit;
-            if (prepared) await companion.AbortAsync(endpoint);
-            throw new IOException($"{EngineName} 启动后立即退出（{process.ExitCode}）。请检查引擎路径、配对和串流参数。");
+            receiverMayBeRunning = false;
+            if (process.ExitCode != 0) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:process.ExitCode);
+            status.Text = process.ExitCode == 0 ? "串流已结束。" : "串流未正常结束，请检查主机和网络后重试。";
         }
-        status.Text = $"{EngineName} 正在运行。";
-        var next = saved.Select(h => h.Id == host.Id ? h with {
-            StreamSettings = profile, DisplayId = displayId, RecentApplications = [app],
-            LastConnectedAt = DateTimeOffset.UtcNow, Address = endpoint.MoonlightTarget
-        } : h).ToList();
-        try { await repository.SaveAsync(next, lifetime.Token); saved = next; }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        finally
         {
-            status.Text = $"{EngineName} 正在运行。本次串流设置未能保存。";
-            await LocalLog.WriteAsync("Could not save stream preferences: " + error.Message);
+            // Closing the managed window can leave the receiver running. Its live lease must stay with it.
+            if (control != null && !receiverMayBeRunning)
+            {
+                try { await companion.AbortAsync(control); }
+                catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
+                {
+                    await LocalLog.WriteAsync("Could not release prepared display: " + error.Message);
+                }
+            }
         }
-        await exit;
-        if (process.ExitCode != 0) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:process.ExitCode);
-        status.Text = process.ExitCode == 0 ? "串流已结束。" : "串流未正常结束，请检查主机和网络后重试。";
     }
 
     private async Task RefreshDisplays()

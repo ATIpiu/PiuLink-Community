@@ -8,6 +8,37 @@ using PiuLink.Client.Core.Streaming;
 
 internal static class CompanionTests
 {
+    public static async Task VerifyGameStreamAppList()
+    {
+        var endpoint = HostEndpoint.Parse("127.0.0.1:49189");
+        var reply = """
+            <root status_code="200">
+                <App><ID>2</ID><AppTitle>Steam</AppTitle></App>
+                <App><ID>1</ID><AppTitle>Desktop</AppTitle></App>
+                <App><ID>1</ID><AppTitle>desktop</AppTitle></App>
+                <App><ID>0</ID><AppTitle>Invalid</AppTitle></App>
+            </root>
+            """;
+        int calls = 0;
+        using var paired = new GameStreamSessionControl(endpoint, "paired-host", 49184, new HttpClient(new Handler(request =>
+        {
+            var uri = request.RequestUri!;
+            Check(uri.Scheme == "https" && uri.Host == endpoint.Host && uri.Port == 49184 && uri.AbsolutePath == "/applist",
+                "list must use the host's authenticated HTTPS route");
+            ++calls;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(reply) });
+        })));
+        var apps = await paired.ListAppsAsync(default);
+        Check(calls == 1 && apps.SequenceEqual(new[] { "Desktop", "Steam" }), "paired list preserves valid distinct app names");
+        reply = """<root status_code="401"/>""";
+        try
+        {
+            await paired.ListAppsAsync(default);
+            throw new Exception("GameStream app list ignored rejected authorization.");
+        }
+        catch (IOException) { }
+    }
+
     public static async Task IncompleteServerInfo()
     {
         using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
@@ -278,7 +309,7 @@ internal static class CompanionTests
         var endpoint = HostEndpoint.Parse("paired.example:49189");
         using var unrelated = new HttpClient(new Handler(_ => throw new InvalidOperationException("Unexpected credential fallback")));
         using var companion = new HostCompanionClient(unrelated);
-        foreach (var scenario in new[] { "success", "forbidden", "tls-failure" })
+        foreach (var scenario in new[] { "success", "forbidden", "tls-failure", "scoped" })
         {
             var paths = new List<string>();
             string? prepared = null;
@@ -304,15 +335,20 @@ internal static class CompanionTests
                 return new HttpResponseMessage(scenario == "forbidden" ? HttpStatusCode.Forbidden : HttpStatusCode.OK);
             })));
             await companion.AbortAsync(control);
-            var id = await companion.PrepareAsync(control, null, StreamProfile.Default, default, "test-permit");
-            Check(id == prepared, "prepared request must match the selection the paired Host received");
-            // Another launch may publish a newer ID while this control is closing.
+            bool scoped = scenario == "scoped";
             var newer = Guid.NewGuid().ToString();
+            if (scoped) GameStreamHttpClient.PreparedRequests[endpoint.Host] = newer;
+            var id = await companion.PrepareAsync(control, null, StreamProfile.Default, default, "test-permit", registerForEngine: !scoped);
+            Check(id == prepared, "prepared request must match the selection the paired Host received");
+            if (scoped)
+                Check(GameStreamHttpClient.PreparedRequests[endpoint.Host] == newer,
+                    "a launch-scoped preparation must not replace the host-wide entry");
+            // Another launch may publish a newer ID while this control is closing.
             GameStreamHttpClient.PreparedRequests[endpoint.Host] = newer;
             try
             {
                 await companion.AbortAsync(control);
-                Check(scenario == "success", "an unavailable or denying paired channel must fail");
+                Check(scenario is "success" or "scoped", "an unavailable or denying paired channel must fail");
             }
             catch (HttpRequestException error) when (
                 (scenario == "forbidden" && error.StatusCode == HttpStatusCode.Forbidden) ||

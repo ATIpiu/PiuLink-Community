@@ -1,4 +1,4 @@
-#[path = "../../src/video_fec.rs"]
+#[path = "../../../integration/wire/video_fec.rs"]
 mod video_fec;
 use video_fec::FrameLayout;
 

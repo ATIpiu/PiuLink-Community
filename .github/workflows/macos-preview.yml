@@ -5,8 +5,12 @@ on:
     branches: [main]
     paths:
       - 'apps/macos-client/**'
-      - 'packages/client-core/qt-access/**'
-      - 'packages/client-core/key-mapping/**'
+      - 'engines/rust/integration/**'
+      - 'engines/rust/host/src/**'
+      - 'packages/client-security/**'
+      - 'packages/direct-tunnel/**'
+      - 'packages/client-core/**'
+      - 'packages/rendezvous/**'
       - '.github/workflows/macos-preview.yml'
 permissions:
   contents: read
@@ -31,10 +35,10 @@ jobs:
           # This optional SQL plugin requires Mimer SQL, which the client does not use.
           rm -f "$RUNNER_TEMP/qt/6.7.3/macos/plugins/sqldrivers/libqsqlmimer.dylib"
           echo "$RUNNER_TEMP/qt/6.7.3/macos/bin" >> "$GITHUB_PATH"
-      - name: Build both app bundles with the native receiver
+      - name: Build both app bundles with the Rust Host and Client
         shell: pwsh
         run: ./apps/macos-client/installers/Build-Mac.ps1 -OutputDirectory "$env:RUNNER_TEMP/piulink-mac"
-      - name: Check packaged receiver startup and app architectures
+      - name: Check packaged Host and Client helpers
         run: |
           set -eu
           for rid in osx-arm64 osx-x64; do
@@ -47,6 +51,11 @@ jobs:
             lipo "$engine" -verify_arch arm64 x86_64
             "$engine" --help > "$root/help.txt"
             test -s "$root/help.txt"
+            host="$app/Contents/Helpers/PiuLinkHost.app"
+            lipo "$host/Contents/MacOS/PiuLinkHost" -verify_arch "$arch"
+            lipo "$host/Contents/MacOS/PiuLinkCapture" -verify_arch "$arch"
+            lipo "$host/Contents/MacOS/PiuLinkAudioCapture" -verify_arch "$arch"
+            codesign --verify --strict "$host"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

@@ -1,4 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media.Imaging;
@@ -47,6 +50,55 @@ internal static class Program
             void Route(string label) => Control<RadioButton>(label).IsChecked = true;
             await WaitAsync(() => Field<Button>("connect").IsEffectivelyEnabled, token);
             Check(Field<ComboBox>("hosts").SelectedIndex == 0, "recent computer and app restore");
+            if (OperatingSystem.IsMacOS())
+            {
+                var run = typeof(MainWindow).GetMethod("Run", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                var routeError = new HttpRequestException("Simulated local route failure",
+                    new SocketException((int)SocketError.HostUnreachable));
+                var operation = (Task)run.Invoke(window, [(Func<Task>)(() => Task.FromException(routeError)), null])!;
+                await WaitAsync(() => window.OwnedWindows.Count == 1, token);
+                var unreachable = window.OwnedWindows.Single();
+                Check(unreachable.GetVisualDescendants().OfType<Button>().Any(button => Equals(button.Content, "打开本地网络设置")),
+                    "Mac route failure offers access to local network settings");
+                unreachable.Close();
+                await operation;
+                Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
+                          text.Classes.Contains("client-target-name") && text.Text == first.Name) &&
+                      window.GetVisualDescendants().OfType<SelectableTextBlock>().Any(text =>
+                          text.Classes.Contains("client-target-address") && text.Text == first.Address),
+                    "Mac landing displays the selected computer and address");
+                Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
+                        text.Classes.Contains("client-status-text") && text.Text == Field<TextBlock>("status").Text),
+                    "Mac landing displays the live connection status");
+                Field<ComboBox>("hosts").SelectedIndex = 1;
+                Check(Control<Button>("配对或授权").Classes.Contains("client-primary") && !Field<Button>("connect").IsVisible,
+                    "Mac landing prioritizes pairing or authorization when no app is selected");
+                Field<ComboBox>("hosts").SelectedIndex = 0;
+                Route("本机被控");
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
+                        text.Classes.Contains("page-title") && text.Text == "本机被控"),
+                    "navigation opens the local Mac host page");
+                Check(!Control<Button>("停止主机").IsEnabled && !Control<Button>("确认配对").IsEnabled,
+                    "opening the app leaves Mac hosting and pairing stopped");
+                Check(!Control<Button>("断开串流").IsEnabled &&
+                      window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "串流会话"),
+                    "Mac Host shows an overview and disables disconnect without a current session");
+                Check(!Control<Button>("刷新发布列表").IsEnabled && !Control<Button>("发布应用").IsEnabled &&
+                      !Control<Button>("取消发布").IsEnabled,
+                    "Mac published-app management requires a running Host");
+                Check(!Control<Button>("刷新设备").IsEnabled && !Control<Button>("停用设备").IsEnabled &&
+                      !Control<Button>("撤销配对").IsEnabled,
+                    "paired-device management requires a running host and a selected device");
+                Check(window.GetVisualDescendants().OfType<ComboBox>().Any(combo =>
+                        combo.SelectedItem?.ToString() == "主屏幕（自动）"),
+                    "Mac capture screen defaults to the automatic main display");
+            }
+            else
+            {
+                Check(!window.GetVisualDescendants().OfType<RadioButton>().Any(item => Equals(item.Content, "本机被控")),
+                    "the macOS host route does not appear in the shared Linux UI");
+            }
             foreach (var (route, heading) in new[] { ("我的设备", "我的设备"), ("串流设置", "画面、声音与输入"),
                          ("帮助与更新", "帮助与更新"), ("远程控制", "远程控制") })
             {
@@ -118,8 +170,13 @@ internal static class Program
             await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
             var size = window.ClientSize;
             Check(size.Width >= 640 && Field<Button>("connect").Bounds.Width >= 80, "compact workspace keeps the primary action usable");
-            foreach (var (section, imageName) in new[] { ("远程控制", "desktop-workspace"), ("我的设备", "desktop-devices"),
-                         ("串流设置", "desktop-settings"), ("帮助与更新", "desktop-support") })
+            if (OperatingSystem.IsMacOS())
+                Check(Field<TextBlock>("status").Text == "已选择应用，可以启动串流。",
+                    "returning to the Mac landing replaces stale device-management status");
+            var sections = new List<(string Route, string Image)> { ("远程控制", "desktop-workspace"),
+                ("我的设备", "desktop-devices"), ("串流设置", "desktop-settings"), ("帮助与更新", "desktop-support") };
+            if (OperatingSystem.IsMacOS()) sections.Add(("本机被控", "desktop-host"));
+            foreach (var (section, imageName) in sections)
             {
                 Route(section);
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
@@ -131,6 +188,78 @@ internal static class Program
                 image.Render(window);
                 image.Save(Path.Combine(directory, imageName + ".png"));
             }
+            if (OperatingSystem.IsMacOS())
+            {
+                await CheckEmptyMacLandingAsync(directory, token);
+                await CheckMacAppListAuthorizationAsync(directory, token);
+            }
+        }
+        finally { window.Close(); }
+    }
+
+    private static async Task CheckMacAppListAuthorizationAsync(string directory, CancellationToken token)
+    {
+        using var host = new TcpListener(IPAddress.Loopback, 0);
+        host.Start();
+        int port = ((IPEndPoint)host.LocalEndpoint).Port;
+        var repository = new JsonHostRepository(Path.Combine(directory, "authorization-hosts.json"));
+        var profile = new HostProfile(Guid.NewGuid(), "授权测试主机", $"127.0.0.1:{port}", DateTimeOffset.UtcNow);
+        await repository.SaveAsync([profile], token);
+        var advertise = Task.Run(async () =>
+        {
+            using var peer = await host.AcceptTcpClientAsync(token);
+            await using var stream = peer.GetStream();
+            using var reader = new StreamReader(stream, leaveOpen: true);
+            string? request = await reader.ReadLineAsync(token);
+            while (await reader.ReadLineAsync(token) is { Length: > 0 }) { }
+            if (request?.StartsWith("GET /serverinfo ", StringComparison.Ordinal) != true)
+                throw new IOException("Expected a read-only host advertisement probe.");
+            string body = $"<root><uniqueid>{Guid.NewGuid():D}</uniqueid><PiuLinkDeviceAccess>1</PiuLinkDeviceAccess></root>";
+            byte[] reply = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}");
+            await stream.WriteAsync(reply, token);
+        }, token);
+        var window = (MainWindow)Activator.CreateInstance(typeof(MainWindow),
+            BindingFlags.Instance | BindingFlags.NonPublic, null, [repository], null)!;
+        try
+        {
+            window.Show();
+            await WaitAsync(() => window.GetVisualDescendants().OfType<Button>().Any(button =>
+                Equals(button.Content, "刷新应用") && button.IsEffectivelyEnabled), token);
+            var refresh = window.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "刷新应用"));
+            refresh.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitAsync(() => window.OwnedWindows.Count == 1, token);
+            var dialog = window.OwnedWindows.Single();
+            Check(dialog.Title == "需要主机授权", "refreshing an unpaired protected host requests local confirmation first");
+            dialog.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "取消"))
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitAsync(() => refresh.IsEffectivelyEnabled, token);
+            await advertise;
+            Check(!host.Pending(), "canceling the local prompt sends no additional request");
+        }
+        finally { window.Close(); }
+    }
+
+    private static async Task CheckEmptyMacLandingAsync(string directory, CancellationToken token)
+    {
+        var repository = new JsonHostRepository(Path.Combine(directory, "empty-hosts.json"));
+        var window = (MainWindow)Activator.CreateInstance(typeof(MainWindow),
+            BindingFlags.Instance | BindingFlags.NonPublic, null, [repository], null)!;
+        try
+        {
+            window.Show();
+            var add = window.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "添加电脑"));
+            await WaitAsync(() => add.IsEffectivelyEnabled, token);
+            using (var image = new RenderTargetBitmap(PixelSize.FromSize(window.ClientSize, 1), new Vector(96, 96)))
+            {
+                image.Render(window);
+                image.Save(Path.Combine(directory, "desktop-empty.png"));
+            }
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitAsync(() => window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
+                text.Classes.Contains("page-title") && text.Text == "我的设备"), token);
+            Check(window.GetVisualDescendants().OfType<TextBox>().Any(field =>
+                        field.Watermark == "Host 邀请链接、IP 或 Tailscale 地址"),
+                "empty Mac landing opens the existing add-device form");
         }
         finally { window.Close(); }
     }

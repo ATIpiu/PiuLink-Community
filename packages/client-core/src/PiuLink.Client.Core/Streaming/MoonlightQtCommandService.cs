@@ -164,9 +164,9 @@ public sealed class MoonlightQtCommandService
     }
 
     // Stock Moonlight.app supports Qt command-line options but has no PiuLink telemetry pipe.
-    public Process LaunchExternalStream(HostEndpoint endpoint, string app, StreamProfile profile) =>
+    public Process LaunchExternalStream(HostEndpoint endpoint, string app, StreamProfile profile, string? displayLease = null) =>
         StartInteractiveProcess(MoonlightCommandBuilder.Stream(endpoint, app, profile, integratedEngine: false), null, profile, endpoint,
-            AutoCodecPolicy.Decide(endpoint, profile), GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""));
+            AutoCodecPolicy.Decide(endpoint, profile), displayLease ?? GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""));
 
     public Task<MoonlightCommandResult> ExecuteAsync(
         IReadOnlyList<string> arguments,

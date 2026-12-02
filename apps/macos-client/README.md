@@ -1,10 +1,22 @@
-# PiuLink macOS 客户端（预览版）
+# PiuLink macOS 整合版（预览）
 
-**未在 Mac 真机上验证。** 主播目前预算有限，手头没有 Mac 可供测试。
+同一个 PiuLink.app 可将这台 Mac 作为串流主机，也可连接其他设备。两个角色可独立使用。
 
 可连接 Windows 和 Linux Host，支持邀请链接 P2P 打洞。粘贴 Host 的完整邀请会自动选择相应打洞服务；在首页「添加电脑」也可选择「用邀请链接打洞」。支持保存主机、PIN 配对、应用列表、窗口或全屏串流。重新打开时会选中最近连接的主机，恢复它的串流设置和上次使用的应用，可直接开始串流。点「刷新应用」可获取主机当前发布的列表。Linux 客户端与 Mac 共用这个界面。
 
-## 使用
+## 将这台 Mac 作为 Host
+
+1. 在 macOS 13 或更新版本中打开「本机被控」，选择要串流的显示器后点击「启动主机」。
+2. 在客户端添加页面显示的 Mac 地址并发起配对。回到 Mac 输入客户端显示的四位 PIN，完成后在客户端选择 Desktop。
+3. 首次串流时允许 macOS 屏幕录制。远程键鼠需要在「隐私与安全性」里允许辅助功能。授予权限后重新建立串流。
+4. 在「已配对设备」中可暂停或恢复设备访问，以及撤销配对。暂停或撤销会结束该设备的活动会话。
+5. 在「串流会话」可查看客户端地址、画面参数和会话状态。点击「断开串流」可结束该次连接并保留配对。
+6. 在「发布应用」可选择这台 Mac 上的 `.app`。已配对的客户端可以从应用列表打开它，并串流所选显示器的完整画面。取消发布会从列表移除该应用，已打开的应用会继续运行。
+7. 点击「停止主机」或退出 PiuLink 可结束主机及其会话。
+
+Host 使用 Rust 处理配对、串流会话和封包，使用 ScreenCaptureKit 采集屏幕，由 VideoToolbox 编码 H.264 或 HEVC 8 位视频。Host 会在本机探测到 HEVC 编码支持时向客户端提供这个选项。当前主要支持局域网桌面串流。
+
+## 将这台 Mac 作为 Client
 
 1. macOS 12 或更新版本。选择 `osx-arm64`（Apple Silicon）或 `osx-x64`（Intel）包。
 2. macOS 原生构建内置支持设备签名的 PiuLinkStream。仅含界面的交叉构建包需要在「串流引擎」里选择同版本的 PiuLinkStream 可执行文件。
@@ -16,13 +28,19 @@
 
 ## 构建与发布状态
 
-```powershell
-pwsh ./apps/macos-client/installers/Build-Mac.ps1 -OutputDirectory ./artifacts/mac-build
+```sh
+python3 apps/macos-client/installers/build-bundle.py ./artifacts/mac-build --runtime osx-arm64
 ```
 
-在 Mac 上打包内置引擎还需要 Xcode、Rust 的两个 macOS 架构目标、Qt 的 qmake 与 macdeployqt。脚本从固定的 Moonlight Qt 版本构建并检查内置引擎的两种架构。启动器需要 .NET 8 SDK 与 PowerShell 7。脚本在 Windows 或 macOS 上交叉发布两个架构，包含 .NET 运行时，打包 `.app` 并保留 ZIP 中的 Unix 执行权限。重复构建应指定新的输出目录。
+原生整合包需要 .NET 8 SDK、Go、Rust 和 macOS Swift 工具链。省略 `--runtime` 会构建 Apple Silicon 和 Intel 两种整合包，需安装 Rust 的 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 目标。从固定 Moonlight Qt 源码重建 Client 还需要 Xcode、Qt 的 qmake 与 macdeployqt。已有包含相应 Rust 模块的 PiuLinkStream.app 可通过 `--receiver-bundle` 重用。
 
-当前为交叉编译的未签名预览包，尚未在 Mac 上验证窗口、键鼠、配对和视频解码。未完成 Developer ID 签名、公证或正式分发，不能视为即装即用的正式发行版。发布前必须在 Mac 上检查原生库和 apphost 签名，完成签名与公证并跑完整串流验收；不要要求用户关闭系统安全保护。
+在 Mac 图形会话中可用随包的两个引擎做同机回环，验证 PIN 配对、音视频传输和设备管理。测试使用临时主机配置，仅绑定到回环地址。运行前请停止正在监听默认端口的 Host。
+
+```sh
+python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app
+```
+
+原生构建生成预览 ZIP。本机验证可在构建时传入 `--sign-identity <本机签名身份>`，使用 Apple Development 证书签名，再从「应用程序」启动。首次访问局域网时请允许 PiuLink。正式分发需要 Developer ID 签名和公证。Windows 交叉构建命令 `Build-Mac.ps1` 会生成客户端界面包。
 
 打包参考：[Avalonia macOS 部署文档](https://docs.avaloniaui.net/docs/deployment/macos)。
 
@@ -32,4 +50,4 @@ pwsh ./apps/macos-client/installers/Build-Mac.ps1 -OutputDirectory ./artifacts/m
 - .NET 8 runtime（MIT）随 self-contained 包分发。
 - macOS 本机打包的串流引擎基于 Moonlight Qt（GPLv3）。
 
-设备授权原生扩展位于 `packages/client-core/qt-access`。在含递归子模块的 Moonlight Qt v6.2.0 检出上运行 `python3 packages/client-core/qt-access/prepare.py <moonlight-qt 源码目录>`，再依照该版本的 macOS 构建说明编译。签名模块使用设备的 Secure Enclave。两个 macOS 架构的原生编译和实机授权仍待验证。
+设备授权原生扩展位于 `packages/client-core/qt-access`。在含递归子模块的 Moonlight Qt v6.2.0 检出上运行 `python3 packages/client-core/qt-access/prepare.py <moonlight-qt 源码目录>`，再依照该版本的 macOS 构建说明编译。原生包在 Qt 无法签名时使用内置的 Secure Enclave 助手。助手把只能由本机 Secure Enclave 恢复的加密密钥材料存入钥匙串。
