@@ -258,6 +258,25 @@ impl Input {
     }
 }
 
+fn sample_shared_frame(
+    due: Instant,
+    mut wait_until: impl FnMut(Instant) -> Result<Instant>,
+    mut read: impl FnMut() -> Result<Option<()>>,
+) -> Result<()> {
+    // Sample at the normal conversion lead time. If the output has not
+    // published a fresh image or a slot was busy, check once more without
+    // blocking on the keyed mutex. Keep time for conversion before encoding.
+    for lead in [2, 1] {
+        if wait_until(due - Duration::from_millis(lead))?
+            >= due - Duration::from_micros(500)
+            || read()?.is_some()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub fn stream(args: &[String]) -> Result<()> {
     let adaptive = args.last().is_some_and(|s| s == "--adaptive");
     let args = if adaptive {
@@ -480,8 +499,14 @@ pub fn stream(args: &[String]) -> Result<()> {
                 }
             }
             Input::Shared(reader) => {
-                timer.wait_until(due - Duration::from_millis(2))?;
-                reader.read(1, |slot| converter.render_shared(slot))?;
+                sample_shared_frame(
+                    due,
+                    |sample_at| {
+                        timer.wait_until(sample_at)?;
+                        Ok(Instant::now())
+                    },
+                    || reader.read(0, |slot| converter.render_shared(slot)),
+                )?;
             }
         }
         let now = Instant::now();
@@ -494,7 +519,55 @@ pub fn stream(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_invalidation_result;
+    use super::{apply_invalidation_result, sample_shared_frame};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn shared_sampling_retries_once_for_an_image_published_late() {
+        let due = Instant::now() + Duration::from_millis(4);
+        let mut waits = Vec::new();
+        let mut reads = [None, Some(())].into_iter();
+        sample_shared_frame(
+            due,
+            |at| {
+                waits.push(at);
+                Ok(at)
+            },
+            || Ok(reads.next().expect("unexpected attempt")),
+        )
+        .unwrap();
+        assert_eq!(
+            waits,
+            [due - Duration::from_millis(2), due - Duration::from_millis(1)]
+        );
+        assert_eq!(reads.next(), None);
+    }
+
+    #[test]
+    fn shared_sampling_preserves_encode_time_on_first_success_or_timer_overrun() {
+        let due = Instant::now() + Duration::from_millis(4);
+        let mut attempts = 0;
+        sample_shared_frame(due, Ok, || {
+            attempts += 1;
+            Ok(Some(()))
+        })
+        .unwrap();
+        assert_eq!(attempts, 1);
+
+        sample_shared_frame(due, |_| Ok(due), || panic!("late read")).unwrap();
+    }
+
+    #[test]
+    fn shared_sampling_reuses_the_previous_image_after_two_misses() {
+        let due = Instant::now() + Duration::from_millis(4);
+        let mut attempts = 0;
+        sample_shared_frame(due, Ok, || {
+            attempts += 1;
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     fn declined_or_unavailable_reference_invalidation_forces_idr() {
