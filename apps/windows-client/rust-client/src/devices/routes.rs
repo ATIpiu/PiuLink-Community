@@ -19,6 +19,8 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 mod automatic;
+#[cfg(test)]
+mod socket_tests;
 pub(crate) use automatic::{resolve_explicit_for_stream, resolve_for_stream, StreamRoute};
 
 pub(super) const WRONG_HOST: &str = "这条连接方式指向另一台电脑，原设备的配对和设置已保留。";

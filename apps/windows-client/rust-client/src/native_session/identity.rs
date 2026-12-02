@@ -14,6 +14,7 @@ use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Identity {
     pin: CertificateDer<'static>,
     key: Arc<CertifiedKey>,
@@ -22,6 +23,10 @@ pub(super) struct Identity {
 
 impl Identity {
     pub fn read(host_id: &str) -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(result) = route_socket_fixture::read(host_id) {
+            return result;
+        }
         let (pin, certificate, secret) = registry::read(host_id)?;
         Self::from_pem(pin, &certificate, &secret)
     }
@@ -83,6 +88,48 @@ impl Identity {
             certificate: self.pin.clone(),
             algorithms: self.provider.signature_verification_algorithms,
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod route_socket_fixture {
+    use super::*;
+    use std::sync::OnceLock;
+
+    static PAIRING: OnceLock<(uuid::Uuid, Identity)> = OnceLock::new();
+
+    pub(super) fn read(host_id: &str) -> Option<Result<Identity, String>> {
+        let (id, identity) = PAIRING.get()?;
+        Some(if host_id.parse().ok().as_ref() == Some(id) {
+            Ok(identity.clone())
+        } else {
+            Err("The isolated fixture has no pairing for this UUID.".into())
+        })
+    }
+
+    /// The caller runs in a dedicated test process. All reads for that process
+    /// return this one in-memory pairing and never open the user's registry.
+    pub(crate) fn install(host_id: uuid::Uuid) -> (Arc<ServerConfig>, Arc<ServerConfig>, [u8; 32]) {
+        let cert = || rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let client = cert();
+        let owner = cert();
+        let other = cert();
+        let identity = |pin: &rcgen::CertifiedKey<rcgen::KeyPair>,
+                        key: &rcgen::CertifiedKey<rcgen::KeyPair>| {
+            let private = Zeroizing::new(key.signing_key.serialize_pem());
+            Identity::from_pem(
+                pin.cert.der().clone(),
+                key.cert.pem().as_bytes(),
+                private.as_bytes(),
+            )
+            .unwrap()
+        };
+        let saved = identity(&owner, &client);
+        let fingerprint = saved.pinned_host_fingerprint();
+        assert!(PAIRING.set((host_id, saved)).is_ok());
+        let valid = identity(&client, &owner).server_config();
+        let wrong = identity(&client, &other).server_config();
+        (valid, wrong, fingerprint)
     }
 }
 
