@@ -1,6 +1,8 @@
 use crate::{
     auth_dialog::{authorize, Choice},
-    commands::{Action, Answer, Backend, Device, Display, Prompt, Reply, StreamSettings},
+    commands::{
+        Action, Answer, Application, Backend, Device, Display, Prompt, Reply, StreamSettings,
+    },
     native_files::FileReceiver,
     settings::{self, Appearance, Layout as SettingsLayout},
     window_style::{self as style, Bounds, Brushes, Fonts},
@@ -37,10 +39,12 @@ use windows_sys::Win32::{
 };
 
 mod files;
+mod history;
 mod presentation;
 mod qr_import;
 mod reconfigure;
 
+use history::{AppView, RECENT_DEVICE_COUNT};
 use reconfigure::{ActiveStream, PendingReconfigure, STREAM_SETTINGS_TIMER};
 
 const COMPLETE: u32 = WM_APP + 1;
@@ -81,6 +85,10 @@ const FPS_FIELD: u16 = 140;
 const DEVICE_ROUTES: u16 = 141;
 const DEVICE_SSH: u16 = 142;
 const IMPORT_QR: u16 = 143;
+const RECENT_DEVICES_LABEL: u16 = 144;
+const RECENT_DEVICE_FIRST: u16 = 145;
+const APPS_ALL: u16 = 148;
+const APPS_RECENT: u16 = 149;
 const RESOLUTION_PRESETS: [(&str, &str); 4] = [
     ("720p", "1280x720"),
     ("1080p", "1920x1080"),
@@ -371,7 +379,10 @@ struct Window {
     saved: Vec<Device>,
     discovered: Vec<Device>,
     visible: Vec<Device>,
-    apps: Vec<String>,
+    recent_targets: Vec<String>,
+    apps: Option<Vec<Application>>,
+    app_rows: Vec<Application>,
+    app_view: AppView,
     displays: Vec<Display>,
     display_choice: Option<String>,
     profile_extras: crate::profile_settings::StreamExtras,
@@ -386,6 +397,7 @@ struct Window {
 
 enum WorkerMessage {
     Completed(Result<Reply, String>),
+    DeviceActivity(Device),
     ReconfigureSaved(Result<Reply, String>),
     NeedsInput(Prompt, mpsc::Sender<Answer>),
     Status(String),
@@ -431,6 +443,11 @@ unsafe fn complete_worker(hwnd: HWND, state: &RefCell<Window>) {
             Ok(WorkerMessage::Status(message)) => {
                 if !view.closing && view.reconfigure.is_none() {
                     view.status(&message);
+                }
+            }
+            Ok(WorkerMessage::DeviceActivity(device)) => {
+                if !view.closing {
+                    view.device_activity(device);
                 }
             }
             Ok(WorkerMessage::FileStatus(message)) => view.status(&message),
@@ -545,7 +562,10 @@ impl Window {
             saved: Vec::new(),
             discovered: Vec::new(),
             visible: Vec::new(),
-            apps: Vec::new(),
+            recent_targets: Vec::new(),
+            apps: None,
+            app_rows: Vec::new(),
+            app_view: AppView::default(),
             displays: Vec::new(),
             display_choice: None,
             profile_extras: crate::profile_settings::StreamExtras::default(),
@@ -574,6 +594,7 @@ impl Window {
             self.page,
             self.editing_device.is_some(),
             self.appearance.layout == SettingsLayout::Presets,
+            self.recent_targets.len(),
         );
         RedrawWindow(
             self.root,
@@ -648,6 +669,11 @@ impl Window {
                         PostMessageW(window as HWND, COMPLETE, 0, 0);
                     }
                 },
+                |device| {
+                    if sender.send(WorkerMessage::DeviceActivity(device)).is_ok() {
+                        PostMessageW(window as HWND, COMPLETE, 0, 0);
+                    }
+                },
             );
             settings::record_event(if result.is_err() {
                 "app.error"
@@ -690,6 +716,14 @@ impl Window {
             return;
         }
         if notification == BN_CLICKED as u16 {
+            if let Some(slot) = id
+                .checked_sub(RECENT_DEVICE_FIRST)
+                .map(usize::from)
+                .filter(|&slot| slot < RECENT_DEVICE_COUNT)
+            {
+                self.connect_recent_device(slot);
+                return;
+            }
             if let Some((resolution, index)) = preset_index(id) {
                 let (target, value) = if resolution {
                     (self.controls.resolution, RESOLUTION_PRESETS[index].1)
@@ -771,6 +805,8 @@ impl Window {
                     self.status("请先选择一台电脑。");
                 }
             }
+            (APPS_ALL, BN_CLICKED) => self.set_app_view(AppView::All),
+            (APPS_RECENT, BN_CLICKED) => self.set_app_view(AppView::Recent),
             (LOAD_APPS, BN_CLICKED) => self.with_target(Action::Apps, "正在读取远程应用…"),
             (LOAD_DISPLAYS, BN_CLICKED) => {
                 self.with_target(Action::Displays, "正在读取远端显示器…")
@@ -879,7 +915,13 @@ impl Window {
     }
 
     unsafe fn rebuild_devices(&mut self, select_target: Option<&str>) {
+        self.rebuild_device_list(select_target);
+        self.device_changed();
+    }
+
+    unsafe fn rebuild_device_list(&mut self, select_target: Option<&str>) {
         self.visible.clone_from(&self.saved);
+        history::sort_devices(&mut self.visible);
         for found in &self.discovered {
             if !self
                 .visible
@@ -907,16 +949,16 @@ impl Window {
                 .unwrap_or(0);
             SendMessageW(self.controls.devices, LB_SETCURSEL, index, 0);
         }
-        self.device_changed();
-        self.layout();
+        self.refresh_recent_devices();
     }
 
     unsafe fn device_changed(&mut self) {
         let device = self.selected().cloned();
-        self.apps.clear();
+        self.apps = None;
+        self.app_rows.clear();
         self.displays.clear();
         self.display_choice = device.as_ref().and_then(|device| device.display_id.clone());
-        reset(self.controls.apps, LB_RESETCONTENT);
+        self.refresh_app_rows();
         self.rebuild_display_options();
         set_text(
             self.controls.selected,
@@ -935,6 +977,7 @@ impl Window {
             .and_then(|device| device.stream_settings)
             .unwrap_or_default();
         self.populate_settings(&settings);
+        self.layout();
         InvalidateRect(self.controls.devices, null(), 0);
         InvalidateRect(self.controls.stream, null(), 0);
     }
@@ -988,28 +1031,29 @@ impl Window {
             self.show_page(Page::Add, self.controls.add_name);
             return;
         }
-        if self.apps.is_empty() {
-            self.launch_app("Desktop".into());
-        } else {
-            self.open_desktop_app();
-        }
-    }
-
-    unsafe fn open_desktop_app(&mut self) {
-        let desktop = self.apps.iter().position(|name| {
-            name.eq_ignore_ascii_case("Desktop") || matches!(name.as_str(), "桌面" | "远程桌面")
+        let Some(apps) = &self.apps else {
+            self.launch_app(Application {
+                id: None,
+                name: "Desktop".into(),
+            });
+            return;
+        };
+        let desktop = apps.iter().find(|app| {
+            app.name.eq_ignore_ascii_case("Desktop")
+                || matches!(app.name.as_str(), "桌面" | "远程桌面")
         });
-        if let Some(index) = desktop {
-            SendMessageW(self.controls.apps, LB_SETCURSEL, index, 0);
-            self.start_stream();
+        if let Some(app) = desktop.cloned() {
+            self.launch_app(app);
         } else {
+            self.set_app_view(AppView::All);
             self.status("主机没有发布桌面，请在下方选择一个应用后连接。");
             windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.controls.apps);
         }
     }
 
     unsafe fn start_stream(&mut self) {
-        let app = selected(self.controls.apps, LB_GETCURSEL).and_then(|index| self.apps.get(index));
+        let app =
+            selected(self.controls.apps, LB_GETCURSEL).and_then(|index| self.app_rows.get(index));
         let Some(app) = app.cloned() else {
             self.status("请先读取并选择要连接的远程应用。");
             return;
@@ -1017,7 +1061,7 @@ impl Window {
         self.launch_app(app);
     }
 
-    unsafe fn launch_app(&mut self, app: String) {
+    unsafe fn launch_app(&mut self, app: Application) {
         let Some(device) = self.selected() else {
             self.status("请先选择一台电脑。");
             return;
@@ -1129,16 +1173,11 @@ impl Window {
                 return;
             }
             Ok(Reply::Apps(apps)) => {
-                self.apps = apps;
-                reset(self.controls.apps, LB_RESETCONTENT);
-                for app in &self.apps {
-                    append(self.controls.apps, LB_ADDSTRING, app);
-                }
-                if !self.apps.is_empty() {
-                    SendMessageW(self.controls.apps, LB_SETCURSEL, 0, 0);
-                }
+                let count = apps.len();
+                self.apps = Some(apps);
+                self.refresh_app_rows();
                 self.layout();
-                format!("主机发布了 {} 个应用。", self.apps.len())
+                format!("主机发布了 {count} 个应用。")
             }
             Ok(Reply::Displays(displays)) => {
                 self.update_displays(displays);
@@ -1258,6 +1297,10 @@ struct Controls {
     start_app: HWND,
     selected_detail: HWND,
     apps_title: HWND,
+    recent_devices_label: HWND,
+    recent_devices: [HWND; RECENT_DEVICE_COUNT],
+    apps_all: HWND,
+    apps_recent: HWND,
     load: HWND,
     discover: HWND,
     compatibility: HWND,
@@ -1361,6 +1404,10 @@ impl Controls {
                 "通过局域网发现电脑，或使用地址和邀请链接添加。",
             ),
             apps_title: text("远程应用"),
+            recent_devices_label: label(RECENT_DEVICES_LABEL, "最近设备"),
+            recent_devices: std::array::from_fn(|i| button(RECENT_DEVICE_FIRST + i as u16, "")),
+            apps_all: button(APPS_ALL, "全部"),
+            apps_recent: button(APPS_RECENT, "最近应用"),
             load: button(LOAD, "刷新"),
             discover: button(DISCOVER, "查找局域网设备"),
             compatibility: button(COMPATIBILITY, "整合端设置"),
@@ -1435,6 +1482,8 @@ impl Controls {
             self.edit_device,
             self.device_routes,
             self.device_ssh,
+            self.apps_all,
+            self.apps_recent,
             self.start_app,
             self.discover,
             self.compatibility,
@@ -1451,7 +1500,10 @@ impl Controls {
             self.quit_remote,
             self.file_transfer,
             self.stream,
-        ] {
+        ]
+        .into_iter()
+        .chain(self.recent_devices)
+        {
             set_enabled(handle, !busy);
         }
         self.enable_profile_fields(!busy);
@@ -1491,7 +1543,12 @@ impl Controls {
             (fonts.hero, &[self.selected]),
             (
                 fonts.emphasis,
-                &[self.devices_label, self.apps_title, self.settings_label],
+                &[
+                    self.devices_label,
+                    self.recent_devices_label,
+                    self.apps_title,
+                    self.settings_label,
+                ],
             ),
             (fonts.small, &[self.status]),
             (
@@ -1540,7 +1597,14 @@ impl Controls {
         );
     }
 
-    unsafe fn layout(&self, frame: Layout, page: Page, editing: bool, presets: bool) {
+    unsafe fn layout(
+        &self,
+        frame: Layout,
+        page: Page,
+        editing: bool,
+        presets: bool,
+        recent_count: usize,
+    ) {
         let Layout {
             dpi,
             width,
@@ -1610,13 +1674,34 @@ impl Controls {
         show(self.status, true, main + 5, height - 45, body - 94, 27);
         show(self.cancel, true, width - 99, height - 49, 69, 35);
 
-        let apps_y = 329;
+        let apps_y = history::home_apps_y(recent_count != 0);
         show(self.selected, home, main + 26, 151, body - 175, 43);
         show(self.selected_detail, home, main + 27, 200, body - 190, 24);
         show(self.stream, home, main + 26, 250, 140, 44);
         show(self.file_transfer, home, main + 178, 250, 108, 44);
         show(self.device_ssh, home, main + 298, 250, 100, 44);
-        show(self.apps_title, home, main + 19, apps_y + 12, 110, 31);
+        show(
+            self.recent_devices_label,
+            home && recent_count != 0,
+            main + 3,
+            319,
+            body,
+            25,
+        );
+        let recent_width = (body - 2 * 9) / RECENT_DEVICE_COUNT as i32;
+        for (i, button) in self.recent_devices.iter().copied().enumerate() {
+            show(
+                button,
+                home && i < recent_count,
+                main + i as i32 * (recent_width + 9),
+                347,
+                recent_width,
+                36,
+            );
+        }
+        show(self.apps_title, home, main + 19, apps_y + 12, 94, 31);
+        show(self.apps_all, home, main + 111, apps_y + 12, 54, 32);
+        show(self.apps_recent, home, main + 172, apps_y + 12, 82, 32);
         show(self.load_apps, home, width - 213, apps_y + 12, 84, 32);
         show(self.start_app, home, width - 119, apps_y + 12, 72, 32);
         show(

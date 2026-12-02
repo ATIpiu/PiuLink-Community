@@ -5,7 +5,7 @@ pub(super) const STREAM_SETTINGS_TIMER: usize = 1;
 
 pub(super) struct ActiveStream {
     target: String,
-    app: String,
+    app: Application,
     privacy: bool,
     control: Arc<ReconfigureControl>,
 }
@@ -114,7 +114,7 @@ impl Window {
     pub(super) unsafe fn begin_stream(
         &mut self,
         target: String,
-        app: String,
+        app: Application,
         privacy: bool,
         settings: StreamSettings,
         display: Option<String>,
@@ -138,7 +138,8 @@ impl Window {
         self.start(
             Action::Stream {
                 target,
-                app,
+                app: app.name,
+                app_id: app.id,
                 display,
                 settings,
                 privacy,
@@ -247,9 +248,11 @@ impl Window {
         if let Some((settings, display)) = restart.filter(|_| {
             !cancelled && !self.closing && stream.matches_profile(self.selected_profile())
         }) {
+            let mut app = stream.app;
+            app.id = peer.app_id().or(app.id);
             self.begin_stream(
                 stream.target,
-                stream.app,
+                app,
                 stream.privacy,
                 settings,
                 display,
@@ -270,7 +273,10 @@ mod tests {
     fn only_the_active_saved_device_matches_the_handoff() {
         let stream = ActiveStream {
             target: "original-device".into(),
-            app: "Desktop".into(),
+            app: Application {
+                id: Some(1),
+                name: "Desktop".into(),
+            },
             privacy: true,
             control: Arc::new(ReconfigureControl::default()),
         };
@@ -327,12 +333,16 @@ mod tests {
                     address: "invalid/device fixture".into(),
                     stream_settings: None,
                     display_id: None,
+                    ..Device::default()
                 });
                 window.rebuild_devices(Some(selected_id));
                 assert_eq!(window.selected_profile(), Some(selected_id));
                 window.stream = Some(ActiveStream {
                     target: ACTIVE.into(),
-                    app: "Desktop".into(),
+                    app: Application {
+                        id: Some(1),
+                        name: "Desktop".into(),
+                    },
                     privacy: true,
                     control: Arc::new(ReconfigureControl::default()),
                 });

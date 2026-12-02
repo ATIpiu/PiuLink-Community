@@ -84,23 +84,20 @@ impl Window {
                     colors.rail,
                     colors.accent,
                 );
+                let apps_y = history::home_apps_y(!self.recent_targets.is_empty());
                 card(
                     main,
-                    329,
+                    apps_y,
                     body,
-                    height - 440,
+                    height - apps_y - 111,
                     colors.card,
                     Some(colors.border),
                 );
-                if self.apps.is_empty() {
+                if self.app_rows.is_empty() {
                     style::label(
                         dc,
-                        rect(main + 21, 383, body - 42, 26),
-                        if self.visible.is_empty() {
-                            "添加设备后可读取主机发布的应用"
-                        } else {
-                            "点击「读取应用」查看主机发布的应用"
-                        },
+                        rect(main + 21, apps_y + 54, body - 42, 26),
+                        self.empty_apps_hint(),
                         self.fonts.body,
                         colors.muted,
                         DT_LEFT,
@@ -138,6 +135,8 @@ impl Window {
                 || (id == SETTINGS && self.page == Page::Settings);
             let rail_button = matches!(id, HOME | SETTINGS | LOAD | DISCOVER | HOST);
             let primary = matches!(id, STREAM | SAVE | SAVE_SETTINGS | ADD);
+            let active_filter = (id == APPS_ALL && self.app_view == AppView::All)
+                || (id == APPS_RECENT && self.app_view == AppView::Recent);
             let preset = preset_index(id);
             let active_preset = preset.is_some_and(|(resolution, index)| {
                 if resolution {
@@ -151,7 +150,15 @@ impl Window {
             } else if id == STREAM || id == FILE_TRANSFER {
                 brushes.hero
             } else if preset.is_some()
-                || matches!(id, SAVE | REMOVE | SAVE_SETTINGS | LOAD_APPS | SELECTED_APP)
+                || matches!(
+                    id,
+                    SAVE | REMOVE
+                        | SAVE_SETTINGS
+                        | LOAD_APPS
+                        | SELECTED_APP
+                        | APPS_ALL
+                        | APPS_RECENT
+                )
             {
                 brushes.card
             } else {
@@ -176,7 +183,7 @@ impl Window {
                 (colors.rail_light, colors.rail_text, Some(colors.border))
             } else if primary {
                 (colors.accent, colors.on_accent, None)
-            } else if active_preset {
+            } else if active_preset || active_filter {
                 (colors.selected, colors.on_selected, Some(colors.border))
             } else {
                 (colors.card, colors.ink, Some(colors.border))
@@ -322,7 +329,7 @@ impl Window {
                 colors.rail_muted,
                 DT_LEFT,
             );
-        } else if let Some(app) = self.apps.get(item.itemID as usize) {
+        } else if let Some(app) = self.app_rows.get(item.itemID as usize) {
             FillRect(item.hDC, &rect, brushes.card);
             if selected {
                 style::rounded(item.hDC, rect, px(8), colors.selected, None);
@@ -335,7 +342,7 @@ impl Window {
             style::label(
                 item.hDC,
                 label,
-                app,
+                &app.name,
                 self.fonts.body,
                 if selected {
                     colors.on_selected
@@ -365,7 +372,7 @@ pub(super) unsafe fn control_color(
         DEVICES | DEVICES_LABEL => (colors.rail_muted, colors.rail, brushes.rail),
         SELECTED_DEVICE => (colors.rail_text, colors.hero, brushes.hero),
         SELECTED_DETAIL => (colors.rail_muted, colors.hero, brushes.hero),
-        TITLE => (colors.ink, colors.canvas, brushes.canvas),
+        TITLE | RECENT_DEVICES_LABEL => (colors.ink, colors.canvas, brushes.canvas),
         SUBTITLE | STATUS => (colors.muted, colors.canvas, brushes.canvas),
         _ => (colors.ink, colors.card, brushes.card),
     };
