@@ -43,10 +43,11 @@ struct Host {
     child: Child,
     lines: mpsc::Receiver<String>,
     port: u16,
+    id: Uuid,
 }
 
 impl Host {
-    fn start(root: &Path) -> Self {
+    fn start(root: &Path, file_transfer: bool) -> Self {
         let capture = root.join("fixture-capture");
         fs::write(&capture, concat!(
             "#!/bin/sh\ncase \"$1\" in\n",
@@ -56,7 +57,8 @@ impl Host {
         )).unwrap();
         fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
         let port = fresh_game_port();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_PiuLinkHost"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_PiuLinkHost"));
+        command
             .args(["--bind", "127.0.0.1", "--name", "Headless protocol fixture"])
             .arg("--port")
             .arg(port.to_string())
@@ -65,9 +67,11 @@ impl Host {
             .arg("--profile")
             .arg(root.join("host"))
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        if file_transfer {
+            command.arg("--file-inbox").arg(root.join("inbox"));
+        }
+        let mut child = command.spawn().unwrap();
         let output = child.stdout.take().unwrap();
         let (send, lines) = mpsc::channel();
         thread::spawn(move || {
@@ -77,7 +81,15 @@ impl Host {
                 }
             }
         });
-        let host = Self { child, lines, port };
+        let mut host = Self {
+            child,
+            lines,
+            port,
+            id: Uuid::nil(),
+        };
+        let identity = host.line("Host identity ");
+        host.id = identity["Host identity ".len()..].parse().unwrap();
+        assert!(!host.id.is_nil());
         host.line(&format!("Host ready: 127.0.0.1:{port}"));
         host
     }
@@ -110,6 +122,13 @@ impl Host {
         assert_eq!(response["ok"], true);
         response["devices"].clone()
     }
+
+    fn diagnostics(&mut self, args: &str) -> Value {
+        let request = Uuid::new_v4();
+        self.send(format!("diagnostics {request} {args}").trim_end());
+        let prefix = format!("Diagnostics reply {request} ");
+        serde_json::from_str(&self.line(&prefix)[prefix.len()..]).unwrap()
+    }
 }
 
 impl Drop for Host {
@@ -131,15 +150,17 @@ impl Drop for Host {
 fn fresh_game_port() -> u16 {
     for _ in 0..50 {
         let address = Ipv4Addr::LOCALHOST;
-        let main = TcpListener::bind((address, 0)).unwrap();
-        let port = main.local_addr().unwrap().port();
-        if (32_768..=u16::MAX - 22).contains(&port) {
-            if let (Ok(_tls), Ok(_companion)) = (
-                TcpListener::bind((address, port - 5)),
-                TcpListener::bind((address, port + 22)),
-            ) {
-                return port;
-            }
+        // Stay below macOS's default ephemeral range. A concurrent outbound
+        // localhost connection could otherwise take one of the Host ports
+        // between this probe and the child binding it.
+        let port = 32_768 + rand::random::<u16>() % 12_000;
+        if let (Ok(_http), Ok(_tls), Ok(_companion), Ok(_file)) = (
+            TcpListener::bind((address, port)),
+            TcpListener::bind((address, port - 5)),
+            TcpListener::bind((address, port + 22)),
+            TcpListener::bind((address, port + 23)),
+        ) {
+            return port;
         }
     }
     panic!("Could not select fresh isolated GameStream ports")
@@ -407,11 +428,16 @@ fn post_companion(
 #[test]
 fn headless_discovery_pin_pairing_applist_and_session_admission() {
     let root = tempfile::tempdir().unwrap();
-    let mut host = Host::start(root.path());
+    let mut host = Host::start(root.path(), false);
     let port = host.port;
     let discovery_path = format!("/serverinfo?uniqueid={CLIENT_ID}");
     let info = get(socket(port), &discovery_path).unwrap();
     assert_game_status(&info, 200);
+    assert_eq!(field(body(&info), "uniqueid"), host.id.to_string());
+    assert_eq!(
+        host.diagnostics("")["listeners"],
+        json!({"http":port,"https":port-5,"companion":port+22,"fileTransfer":null,"tunnelCompanion":null})
+    );
     assert_eq!(field(body(&info), "hostname"), "Headless protocol fixture");
     assert_eq!(field(body(&info), "HttpsPort"), (port - 5).to_string());
     assert_eq!(field(body(&info), "PairStatus"), "0");
@@ -497,4 +523,37 @@ fn headless_discovery_pin_pairing_applist_and_session_admission() {
     assert_eq!(host.devices(&format!("unpair {device}")), json!([]));
     assert!(get(tls(&config, port - 5), "/applist").is_err());
     assert_game_status(&get(socket(port), &discovery_path).unwrap(), 200);
+}
+
+#[test]
+fn diagnostics_report_the_bound_host_identity_and_optional_listener() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = Host::start(root.path(), true);
+    assert_eq!(
+        host.diagnostics("unexpected"),
+        json!({"ok":false,"error":"invalid_request"})
+    );
+    let status = host.diagnostics("");
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["hostId"], host.id.to_string());
+    assert_eq!(status["listeners"]["fileTransfer"], host.port + 23);
+    assert_eq!(
+        socket(host.port + 23).peer_addr().unwrap().port(),
+        host.port + 23
+    );
+    let info = get(socket(host.port), "/serverinfo").unwrap();
+    assert_eq!(field(body(&info), "uniqueid"), host.id.to_string());
+    let features = &status["features"];
+    for feature in [
+        "discovery",
+        "deviceAccess",
+        "clipboard",
+        "microphone",
+        "virtualDisplays",
+        "hevc",
+    ] {
+        assert_eq!(features[feature], false, "{feature}");
+    }
+    assert!(features["gamepad"].is_boolean());
+    assert!(features["inputAllowed"].is_boolean());
 }

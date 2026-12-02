@@ -36,6 +36,7 @@ public sealed partial class MainWindow
         var (accessCard, syncDeviceAccess, hasAccessPassword, refreshDeviceAccess, pollAccessApproval) = CreateHostAccessCard(host, SaveAccessAsync);
         var (inviteCard, syncInvites, refreshInvites, stopInviteAsync) = CreateHostInviteCard(host, syncDeviceAccess, hasAccessPassword, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
+        var (diagnosticsCard, syncDiagnostics) = CreateHostDiagnosticsCard(host);
         var microphone = new HostMicrophonePanel(host, lifetime.Token);
         var virtualDisplays = new HostVirtualDisplayPanel(host, lifetime.Token);
         stopExternalInviteAsync = stopInviteAsync;
@@ -113,6 +114,7 @@ public sealed partial class MainWindow
             syncInvites(optedInToAccess);
             pinCard.IsVisible = !optedInToAccess;
             bool running = host.IsRunning;
+            syncDiagnostics(running, changing);
             microphone.Sync(running, changing);
             virtualDisplays.Sync(running && !changing, activeSession?.DisplayId);
             syncFiles(running && !changing);
@@ -617,6 +619,7 @@ public sealed partial class MainWindow
         requestInputAccess.Click += async (_, _) => await RefreshInputAccessAsync(prompt: true);
 
         page.Children.Add(Card("主机状态", state, shareClipboard, Flow(launch, stop, viewLog)));
+        page.Children.Add(diagnosticsCard);
         page.Children.Add(Card("串流会话", sessionState, sessionPeer, sessionHint, sessionDisplayControls, Flow(disconnectSession)));
         page.Children.Add(microphone.View);
         page.Children.Add(publishedAppsCard);

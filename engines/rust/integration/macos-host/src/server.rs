@@ -248,7 +248,7 @@ pub(crate) fn run() -> Result<()> {
         local_display_switch: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
     });
-    let _receiver = host
+    let receiver = host
         .files
         .as_ref()
         .and_then(|files| match host.start_file_receiver(files) {
@@ -261,10 +261,25 @@ pub(crate) fn run() -> Result<()> {
                 None
             }
         });
-    let _discovery = advertise(options.bind, &host.name, host.port);
-    let command_host = host.clone();
-    thread::spawn(move || command_host.commands());
+    let discovery = advertise(options.bind, &host.name, host.port);
+    let diagnostics = DiagnosticsReadiness {
+        host_id: Uuid::parse_str(&host.identity.id)
+            .ok()
+            .filter(|id| !id.is_nil()),
+        http: http.local_addr()?.port(),
+        https: https.local_addr()?.port(),
+        companion: companion.local_addr()?.port(),
+        file_transfer: receiver
+            .as_ref()
+            .map(|receiver| receiver.local_addr().port()),
+        discovery: discovery.is_some(),
+    };
+    if let Some(id) = diagnostics.host_id {
+        println!("Host identity {id}");
+    }
     println!("Host ready: {}:{}", options.bind, options.port);
+    let command_host = host.clone();
+    thread::spawn(move || command_host.commands(diagnostics));
     while !host.stopped.load(Ordering::Acquire) {
         for (listener, protocol) in [
             (&http, Protocol::Http),
@@ -491,6 +506,17 @@ struct Host {
     access_connections: AtomicUsize,
     local_display_switch: AtomicBool,
     stopped: AtomicBool,
+}
+
+struct DiagnosticsReadiness {
+    host_id: Option<Uuid>,
+    http: u16,
+    https: u16,
+    companion: u16,
+    file_transfer: Option<u16>,
+    // The DNS-SD registration handle lives on the listener thread for this
+    // process lifetime. This value records registration acceptance only.
+    discovery: bool,
 }
 
 struct RemoteMicrophone {
@@ -838,7 +864,7 @@ impl Drop for Connection {
 }
 
 impl Host {
-    fn commands(self: &Arc<Self>) {
+    fn commands(self: &Arc<Self>, diagnostics: DiagnosticsReadiness) {
         for line in io::stdin().lock().lines() {
             let Ok(line) = line else { break };
             let line = Zeroizing::new(line);
@@ -847,6 +873,16 @@ impl Host {
             }
             let mut parts = line.split_ascii_whitespace();
             match parts.next() {
+                Some("diagnostics") => {
+                    if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
+                        let reply = if parts.next().is_none() {
+                            self.diagnostics(&diagnostics)
+                        } else {
+                            json!({"ok": false, "error": "invalid_request"})
+                        };
+                        println!("Diagnostics reply {request} {reply}");
+                    }
+                }
                 Some(command @ ("file-peers" | "file-send" | "file-send-cancel")) => {
                     if let Some(id) = parts.next().filter(|id| valid_command_id(id)) {
                         let payload = command_payload(&line, command, id);
@@ -981,6 +1017,42 @@ impl Host {
             }
         }
         self.stopped.store(true, Ordering::Release);
+    }
+
+    fn diagnostics(&self, readiness: &DiagnosticsReadiness) -> Value {
+        let Some(host_id) = readiness.host_id else {
+            return json!({"ok": false, "error": "invalid_host_identity"});
+        };
+        let tunnel_companion = {
+            let access = self.access.lock().unwrap();
+            access
+                .tunnel_listener
+                .as_ref()
+                .filter(|_| self.authority.tunnel_active())
+                .and_then(|listener| listener.local_addr().ok())
+                .map(|address| address.port())
+        };
+        json!({
+            "ok": true,
+            "hostId": host_id.to_string(),
+            "listeners": {
+                "http": readiness.http,
+                "https": readiness.https,
+                "companion": readiness.companion,
+                "fileTransfer": readiness.file_transfer,
+                "tunnelCompanion": tunnel_companion,
+            },
+            "features": {
+                "discovery": readiness.discovery,
+                "deviceAccess": self.authority.enabled(),
+                "clipboard": self.clipboard.is_some(),
+                "microphone": self.microphone.is_some(),
+                "virtualDisplays": self.virtual_displays.lock().unwrap().available(),
+                "gamepad": crate::gamepad_native::authorized(),
+                "hevc": self.sessions.codecs().hevc >= 2,
+                "inputAllowed": Input::has_access(),
+            },
+        })
     }
 
     fn microphone_status(&self) -> Value {

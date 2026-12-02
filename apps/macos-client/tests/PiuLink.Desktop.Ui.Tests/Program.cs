@@ -16,6 +16,12 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--host-diagnostics-probe"])
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            MacHostLocalProbeTests.CheckAsync(deadline.Token).GetAwaiter().GetResult();
+            return 0;
+        }
         AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
         var directory = Path.GetFullPath(args.FirstOrDefault() ?? Path.Combine(Path.GetTempPath(), "piulink-desktop-" + Guid.NewGuid()));
         Directory.CreateDirectory(directory);
@@ -33,6 +39,7 @@ internal static class Program
 
     private static async Task CheckAsync(string directory, CancellationToken token)
     {
+        await MacHostLocalProbeTests.CheckAsync(token);
         var repository = new JsonHostRepository(Path.Combine(directory, "hosts.json"));
         var first = new HostProfile(Guid.NewGuid(), "示例主机 A", "192.0.2.1", DateTimeOffset.UtcNow,
             RecentApplications: ["Desktop"], DisplayId: "previous-screen",

@@ -54,6 +54,7 @@ internal sealed class MacHostRuntime : IDisposable
     private const string SubmittedPrefix = "Pairing PIN submitted: ";
     private const string RejectedPrefix = "Pairing PIN rejected: ";
     private const string PairedPrefix = "Client paired: ";
+    private const string HostIdentityPrefix = "Host identity ";
     private const string DeviceReplyPrefix = "Device reply ";
     private const string SessionReplyPrefix = "Session reply ";
     private const string AppReplyPrefix = "App reply ";
@@ -67,6 +68,7 @@ internal sealed class MacHostRuntime : IDisposable
     private const string FileTunnelReplyPrefix = "File tunnel reply ";
     private const string FileSendReplyPrefix = "File send reply ";
     private const string FileSendProgressPrefix = "File send progress ";
+    private const string DiagnosticsReplyPrefix = "Diagnostics reply ";
     private const string AccessApprovalPrefix = "Device access approval ";
     private const string AccessApprovalEndedPrefix = "Device access approval ended ";
     private const int Port = 47989;
@@ -85,10 +87,15 @@ internal sealed class MacHostRuntime : IDisposable
     private sealed record FilePeersReply(bool Ok, FilePeer[]? Peers, string? Error);
     private sealed record FileTunnelReply(bool Ok, int? Port);
     private sealed record FileSendReply(bool Ok, string? Error);
+    private sealed record DiagnosticsReply(bool Ok, Guid HostId, DiagnosticsListeners? Listeners, DiagnosticsFeatures? Features);
+    private sealed record DiagnosticsListeners(int? Http, int? Https, int? Companion, int? FileTransfer);
+    private sealed record DiagnosticsFeatures(bool? Discovery, bool? DeviceAccess, bool? Hevc, bool? InputAllowed);
     private sealed record FileProgress(long Sent, long Total);
     private sealed record FileSendRequest(Guid Id, IProgress<(long Sent, long Total)>? Progress,
         TaskCompletionSource<FileSendReply> Completion);
     private Process? engine;
+    private Guid? hostIdentity;
+    private bool identityAnnounced;
     private bool ready;
     private bool stopping;
     private bool disposed;
@@ -141,6 +148,78 @@ internal sealed class MacHostRuntime : IDisposable
     internal string LogPath => Path.Combine(DesktopPlatform.Logs, "Host", "host.log");
     internal static string FileInbox => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "PiuLink");
+
+    internal async Task<MacHostLocalDiagnostics> CheckLocalDiagnosticsAsync(CancellationToken cancellationToken)
+    {
+        Process? process;
+        Guid? trustedIdentity;
+        bool running;
+        lock (state)
+        {
+            process = engine;
+            running = ready && !stopping && process is not null;
+            trustedIdentity = running ? hostIdentity : null;
+        }
+        bool available = IsAvailable;
+        var displayCheck = CheckActiveDisplaysAsync(cancellationToken);
+        var networkCheck = MacHostLocalProbe.CheckAsync(Port, trustedIdentity, cancellationToken);
+        var adminCheck = running && trustedIdentity is { } id && process is not null
+            ? CheckDiagnosticsAdminAsync(process, id, cancellationToken)
+            : Task.FromResult<DiagnosticsReply?>(null);
+        await Task.WhenAll(displayCheck, networkCheck, adminCheck).ConfigureAwait(false);
+        var connection = await networkCheck.ConfigureAwait(false);
+        if (!running && connection == MacHostLocalConnection.Refused)
+            connection = MacHostLocalConnection.NotRunning;
+        var diagnostics = await adminCheck.ConfigureAwait(false);
+        int? activeDisplays = await displayCheck.ConfigureAwait(false);
+        lock (state)
+        {
+            bool stillRunning = ready && !stopping && engine is not null;
+            if (!ReferenceEquals(engine, process) || stillRunning != running ||
+                (stillRunning && hostIdentity != trustedIdentity))
+                return new(MacHostLocalConnection.HostChanged, IsAvailable, stillRunning);
+            return new(connection, available, running,
+                AdminReady: running ? diagnostics is not null : null,
+                ActiveDisplays: activeDisplays,
+                FileTransferReady: diagnostics is null ? null : diagnostics.Listeners?.FileTransfer is not null,
+                InputAllowed: diagnostics?.Features?.InputAllowed,
+                Hevc: diagnostics?.Features?.Hevc,
+                Discovery: diagnostics?.Features?.Discovery,
+                CompanionReady: diagnostics is null ? null : diagnostics.Listeners?.Companion is not null,
+                DeviceAccess: diagnostics?.Features?.DeviceAccess);
+        }
+    }
+
+    private async Task<int?> CheckActiveDisplaysAsync(CancellationToken cancellationToken)
+    {
+        if (!CanListDisplays) return null;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        try { return (await ListDisplaysAsync(deadline.Token).ConfigureAwait(false)).Count; }
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
+            error is IOException or InvalidOperationException or System.ComponentModel.Win32Exception or OperationCanceledException)
+        { return null; }
+    }
+
+    private async Task<DiagnosticsReply?> CheckDiagnosticsAdminAsync(Process process, Guid expectedIdentity,
+        CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            var status = await RequestAdminAsync<DiagnosticsReply>(DiagnosticsReplyPrefix, request => $"diagnostics {request:D}",
+                TimeSpan.FromSeconds(3), deadline.Token, process).ConfigureAwait(false);
+            return status is { Ok: true, Listeners: { Http: Port, Https: Port - 5 }, Features: not null } &&
+                status.HostId == expectedIdentity &&
+                status.Listeners.Companion is null or 48011 &&
+                status.Listeners.FileTransfer is null or 48012
+                ? status : null;
+        }
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
+            error is IOException or InvalidOperationException or TimeoutException or OperationCanceledException)
+        { return null; }
+    }
 
     internal async Task<IReadOnlyList<MacHostDisplay>> ListDisplaysAsync(CancellationToken cancellationToken)
     {
@@ -247,6 +326,7 @@ internal sealed class MacHostRuntime : IDisposable
                 {
                     if (engine != process || stopping) return;
                     ready = false;
+                    hostIdentity = null;
                     pendingNonce = null;
                     pairedAddress = null;
                     accessApproval = null;
@@ -263,6 +343,8 @@ internal sealed class MacHostRuntime : IDisposable
                 lock (state)
                 {
                     engine = process;
+                    hostIdentity = null;
+                    identityAnnounced = false;
                     lastError = null;
                 }
                 process.EnableRaisingEvents = true;
@@ -781,7 +863,7 @@ internal sealed class MacHostRuntime : IDisposable
     }
 
     private async Task<T> RequestAdminAsync<T>(string prefix, Func<Guid, string> createCommand, TimeSpan timeout,
-        CancellationToken cancellationToken) where T : class
+        CancellationToken cancellationToken, Process? expectedProcess = null) where T : class
     {
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -792,6 +874,8 @@ internal sealed class MacHostRuntime : IDisposable
             lock (state)
             {
                 process = engine is not null && ready ? engine : throw new InvalidOperationException("主机未运行。");
+                if (expectedProcess is not null && !ReferenceEquals(process, expectedProcess))
+                    throw new InvalidOperationException("主机进程已更换。");
                 adminRequestId = request;
                 adminReplyPrefix = prefix;
                 adminReply = completion;
@@ -835,6 +919,17 @@ internal sealed class MacHostRuntime : IDisposable
         lock (state)
         {
             if (engine != process || stopping) return;
+            if (line.StartsWith(HostIdentityPrefix, StringComparison.Ordinal))
+            {
+                if (!ready && !identityAnnounced)
+                {
+                    identityAnnounced = true;
+                    if (line.Length == HostIdentityPrefix.Length + 36 &&
+                        Guid.TryParseExact(line.AsSpan(HostIdentityPrefix.Length), "D", out var id) && id != Guid.Empty)
+                        hostIdentity = id;
+                }
+                return;
+            }
             if (line.StartsWith("Host ready: ", StringComparison.Ordinal))
             {
                 ready = true;
@@ -907,6 +1002,7 @@ internal sealed class MacHostRuntime : IDisposable
                 line.StartsWith(VirtualDisplaysReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(FilePeersReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(FileTunnelReplyPrefix, StringComparison.Ordinal) ||
+                line.StartsWith(DiagnosticsReplyPrefix, StringComparison.Ordinal) ||
                 line.StartsWith(InviteReplyPrefix, StringComparison.Ordinal))
             {
                 if (adminReplyPrefix is { } prefix && line.StartsWith(prefix, StringComparison.Ordinal))
@@ -980,6 +1076,7 @@ internal sealed class MacHostRuntime : IDisposable
             process = engine;
             stopping = true;
             ready = false;
+            hostIdentity = null;
             pendingNonce = null;
             pairedAddress = null;
             accessApproval = null;
