@@ -139,7 +139,13 @@ fn configure(
     config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::CBR;
     config.rcParams.averageBitRate = settings.kbps * 1000;
     config.rcParams.maxBitRate = config.rcParams.averageBitRate;
-    config.rcParams.vbvBufferSize = config.rcParams.averageBitRate / gop;
+    // A single-frame budget starves IDRs at high refresh rates and makes fine text flash.
+    // Allow up to three frame budgets, capping the extra headroom at 25 ms of bitrate.
+    let bitrate = u64::from(config.rcParams.averageBitRate);
+    let frames_per_second = u64::from(gop);
+    let frame_budget = bitrate / frames_per_second;
+    let refresh_budget = (bitrate * 3 / frames_per_second).min(bitrate / 40);
+    config.rcParams.vbvBufferSize = frame_budget.max(refresh_budget) as u32;
     config.rcParams.set_zeroReorderDelay(1);
     if let Some(pass) = settings.options.multipass {
         config.rcParams.multiPass = pass;
