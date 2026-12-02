@@ -366,6 +366,18 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "安卓回到前台时保留正在使用的 P2P 通道",
+    tag: "android-0.3.350",
+    date: "2026-12-02",
+    changes: ["修复后台重连和前台串流之间的竞态。Android 恢复前台后，排队的后台任务会重新检查连接状态。"],
+  },
+  {
+    title: "Windows 本地光标与独占显示恢复改进",
+    tag: "windows-0.2.232",
+    date: "2026-12-02",
+    changes: ["新版 Host 支持客户端协商本地光标。独占单块物理屏且显示模式未变时，会跳过多余的模式枚举。"],
+  },
+  {
     title: "安卓 P2P 支持后台保活和换网恢复",
     tag: "android-0.3.349",
     date: "2026-12-02",
