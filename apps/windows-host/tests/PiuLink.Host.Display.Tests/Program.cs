@@ -120,6 +120,21 @@ Require(idleModes[1].X == 0 && idleModes[2].X == 1920 && idleModes[2].Y == -200,
 Require(modes[1].X == 2560, "Original topology was mutated");
 Require(idleModes[3].Data0 == modes[3].Data0 && idleModes[3].Data3 == modes[3].Data3,
     "Target signal timings were corrupted");
+const string bundledInstance = @"ROOT\DISPLAY\PIULINK";
+const string ownedAdapter = @"\\?\root#display#piulink#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}";
+const string manualAdapter = @"\\?\ROOT#DISPLAY#0001#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}";
+var bundledOnly = SelectBundledVirtualPaths([true, false, true], [ownedAdapter, "", manualAdapter], bundledInstance);
+Require(bundledOnly.SequenceEqual([true, false, false]), "Installer idle detach selected a manually installed display");
+var ownedIdle = PrepareIdleTopology(paths, modes, [true, false, true], bundledOnly);
+Require(ownedIdle.Paths.Select(path => path.Source.Id).SequenceEqual([2u, 3u]),
+    "Installer idle detach must retain the physical and manually installed displays");
+Require(SelectBundledVirtualPaths([true, true], [ownedAdapter, manualAdapter], bundledInstance).All(remove => !remove),
+    "Installer idle detach must retain a usable headless desktop");
+Require(SelectBundledVirtualPaths([true, false], [ownedAdapter.Replace("piulink", "piulink-copy"), ""], bundledInstance)
+    .All(remove => !remove), "A lookalike adapter must not be treated as installer owned");
+Require(SelectBundledVirtualPaths([true, false], [@"\\?\ROOT#DISPLAY#PIULINK#invalid", ""], bundledInstance).All(remove => !remove),
+    "An unverified adapter interface must not be removed");
+Console.WriteLine("PASS installer-owned idle detach selection protects manual and headless displays");
 Reject(() => PrepareIdleTopology(paths, modes, [true, false, false], [false, true, false]));
 Reject(() => PrepareIdleTopology([paths[0]], modes, [true], [true]));
 Reject(() => PrepareIdleTopology(paths, modes, [true, true, true], [true, false, false]));

@@ -52,6 +52,7 @@ public partial class MainWindow : Window
     private readonly PhysicalDisplayRecoveryPolicy _physicalDisplayRecovery = new();
     private DisplayTopologyService.Snapshot? _physicalDesktopSnapshot;
     private bool _physicalDisplayRecoveryBusy;
+    private string? _bundledIdleLayoutChecked;
     private bool _remoteDisplaySettingsBusy;
     private readonly Forms.NotifyIcon _trayIcon;
     private readonly Forms.ToolStripMenuItem _trayNetworkStatus;
@@ -1964,12 +1965,26 @@ public partial class MainWindow : Window
                 // A stale cached overview must never authorize changing the active stream's monitors.
                 var overview = await GetSunshineOverviewWithRetryAsync(credential);
                 observedActiveStreams = overview.HasActiveStreams;
+                if (_displaySettingsBusy || _virtualDisplayBusy || _remoteDisplaySettingsBusy) return;
+                var current = DisplayTopologyService.ReadDesktopState();
+                if (!overview.HasActiveStreams && !overview.HasCurrentApplication && !current.PhysicalOnly &&
+                    current.Layout != _bundledIdleLayoutChecked && !DisplayRecoveryJournal.Pending)
+                {
+                    if (VirtualDisplayControlService.IsBundledAdapter())
+                    {
+                        using var writer = DisplayRecoveryJournal.AcquireSessionWriter();
+                        if (DisplayRecoveryJournal.Pending) return;
+                        if (DisplayTopologyService.DetachBundledIdleDisplay(VirtualDisplaySetup.InstanceId))
+                            current = DisplayTopologyService.ReadDesktopState();
+                    }
+                    _bundledIdleLayoutChecked = current.Layout;
+                }
                 if (!_virtualApplicationsRegistered && !overview.HasActiveStreams) {
                     await _sunshineApi.RemoveManagedVirtualApplicationsAsync(credential.Username, credential.Secret);
                     _virtualApplicationsRegistered = true;
+                    if (_displaySettingsBusy || _virtualDisplayBusy || _remoteDisplaySettingsBusy) return;
+                    current = DisplayTopologyService.ReadDesktopState();
                 }
-                if (_displaySettingsBusy || _virtualDisplayBusy || _remoteDisplaySettingsBusy) return;
-                var current = DisplayTopologyService.ReadDesktopState();
                 WindowPlacementService.RestoreLocalApplications(!overview.HasActiveStreams && current.PhysicalOnly, current.Layout, Environment.TickCount64);
 
             }

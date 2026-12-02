@@ -91,15 +91,53 @@ internal static partial class DisplayTopologyService
         return CaptureSnapshot(paths, modes) with { PersistIdleLayout = true };
     }
 
+    internal static bool DetachBundledIdleDisplay(string instanceId)
+    {
+        var (paths, modes) = ReadActive();
+        var virtualPaths = paths.Select(IsVirtual).ToArray();
+        var adapterPaths = paths.Select((path, index) => virtualPaths[index]
+            ? GetAdapterDevicePath(path.Target.Adapter) : "").ToArray();
+        var selected = SelectBundledVirtualPaths(virtualPaths, adapterPaths, instanceId);
+        if (!selected.Any(remove => remove)) return false;
+
+        var (remaining, adjustedModes) = PrepareIdleTopology(paths, modes, virtualPaths, selected);
+        var idle = CaptureSnapshot(remaining, adjustedModes) with { PersistIdleLayout = true };
+        if (!RestoreDesktop(idle, forceRedrive: false, requirePhysicalPath: true))
+            throw new InvalidOperationException("Windows did not confirm the physical idle desktop.");
+        return true;
+    }
+
+    internal static bool[] SelectBundledVirtualPaths(bool[] virtualPaths, string[] adapterPaths, string instanceId)
+    {
+        if (virtualPaths.Length != adapterPaths.Length)
+            throw new ArgumentException("Display classification does not match the active adapters.");
+        var selected = new bool[virtualPaths.Length];
+        if (virtualPaths.All(isVirtual => isVirtual)) return selected;
+
+        // Compare the complete adapter instance portion of the Windows interface name.
+        // An identical monitor name or hardware ID cannot establish installer ownership.
+        var ownedInterface = @"\\?\" + instanceId.Replace('\\', '#');
+        for (var index = 0; index < virtualPaths.Length; index++)
+        {
+            var path = adapterPaths[index];
+            var separator = path.LastIndexOf('#');
+            selected[index] = virtualPaths[index] && separator > 0 &&
+                path.AsSpan(0, separator).Equals(ownedInterface, StringComparison.OrdinalIgnoreCase) &&
+                Guid.TryParseExact(path.AsSpan(separator + 1), "B", out _);
+        }
+        return selected;
+    }
+
     public static bool RestorePhysicalDesktop(Snapshot snapshot) => RestoreDesktop(snapshot, forceRedrive: false);
 
-    internal static bool RestoreDesktop(Snapshot snapshot, bool forceRedrive)
+    internal static bool RestoreDesktop(Snapshot snapshot, bool forceRedrive, bool requirePhysicalPath = false)
     {
         if (CanSkipRestore(snapshot, forceRedrive, CaptureDesktop)) return true;
         var (available, _) = ReadTopology(AllPaths); // QDC_ALL_PATHS includes connected but disabled monitors.
         var names = available.Where(path => path.Target.Available != 0)
             .Select(path => GetTargetName(path).DevicePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var paths = snapshot.Paths.Where((path, index) => names.Contains(snapshot.TargetNames[index])).ToArray();
+        if (requirePhysicalPath && !paths.Any(path => !IsVirtual(path))) return false;
         if (paths.Length == 0) {
             // Another display driver can remove every saved output before recovery.
             // Keep a verified replacement physical desktop; the journal will retain
@@ -812,6 +850,16 @@ internal static partial class DisplayTopologyService
         return new DisplayDevice();
     }
 
+    private static string GetAdapterDevicePath(Luid adapter)
+    {
+        var name = new AdapterName
+        {
+            Header = new DeviceHeader { Type = 4, Size = (uint)Marshal.SizeOf<AdapterName>(), Adapter = adapter }
+        };
+        Check(DisplayConfigGetDeviceInfo(ref name));
+        return name.DevicePath;
+    }
+
     private static TargetName GetTargetName(DisplayPath path)
     {
         var name = new TargetName
@@ -878,6 +926,12 @@ internal static partial class DisplayTopologyService
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
     }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct AdapterName
+    {
+        public DeviceHeader Header;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DevicePath;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct TargetName
     {
         public DeviceHeader Header;
@@ -924,6 +978,8 @@ internal static partial class DisplayTopologyService
     private static extern int DisplayConfigGetDeviceInfo(ref SourceName name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int DisplayConfigGetDeviceInfo(ref TargetName name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int DisplayConfigGetDeviceInfo(ref AdapterName name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool EnumDisplayDevices(
