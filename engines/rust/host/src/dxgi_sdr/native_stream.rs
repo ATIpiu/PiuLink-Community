@@ -95,7 +95,7 @@ fn probe(codec: u32, main10: bool, chroma444: bool, invalidation: bool) -> Resul
             denominator: 1,
             kbps: 3000,
             refs: 0,
-            color: Colorspace::from_client(2, i32::from(main10), main10).codec(),
+            color: desktop_codec_color(Colorspace::from_client(2, i32::from(main10), main10)),
             options: configured_tuning(),
         },
     )?;
@@ -115,6 +115,16 @@ fn probe(codec: u32, main10: bool, chroma444: bool, invalidation: bool) -> Resul
     );
     encoder.encode(3, false)?;
     Ok(())
+}
+
+fn desktop_codec_color(color: Colorspace) -> super::colorspace::CodecColor {
+    let mut codec = color.codec();
+    if color.standard == super::colorspace::Standard::Rec709 {
+        // BGRA desktops carry sRGB codes. The FP16-to-SDR shader produces
+        // those same codes. Signal IEC 61966-2-1 with the Rec. 709 primaries.
+        codec.transfer = 13;
+    }
+    codec
 }
 
 fn configured_tuning() -> super::nvenc::Tuning {
@@ -323,7 +333,7 @@ pub fn stream(args: &[String]) -> Result<()> {
         denominator: d.parse()?,
         kbps: kbps.parse()?,
         refs: refs.parse()?,
-        color: color.codec(),
+        color: desktop_codec_color(color),
         options: configured_tuning(),
     };
     ensure!(
@@ -543,8 +553,24 @@ pub fn stream(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_invalidation_result, sample_shared_frame};
+    use super::{apply_invalidation_result, desktop_codec_color, sample_shared_frame, Colorspace};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn rec709_desktops_signal_srgb_at_both_depths_and_ranges() {
+        for csc in [2, 3] {
+            for depth in [0, 1] {
+                let color = Colorspace::from_client(csc, depth, false);
+                let result = desktop_codec_color(color);
+                assert_eq!((result.primaries, result.transfer, result.matrix), (1, 13, 1));
+                assert_eq!(result.range, color.codec().range);
+            }
+        }
+        for (csc, depth, hdr) in [(0, 0, false), (4, 1, false), (2, 1, true)] {
+            let color = Colorspace::from_client(csc, depth, hdr);
+            assert_eq!(desktop_codec_color(color).transfer, color.codec().transfer);
+        }
+    }
 
     #[test]
     fn shared_sampling_retries_once_for_an_image_published_late() {
