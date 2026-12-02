@@ -13,6 +13,25 @@ const DISPLAY_ID: &str = "dbff70b4-7c55-4310-b81c-74257b1352c2";
 const RTSP: &str = "rtspenc://advertised.invalid:48010";
 
 #[test]
+fn reconnect_requires_the_original_host_id_and_pinned_certificate() {
+    let address = "127.0.0.1:47989".parse().unwrap();
+    let (original, _) = crate::native_session::paired_fixture(address, HOST_ID);
+    let (same_id_new_key, _) = crate::native_session::paired_fixture(address, HOST_ID);
+    let (different_host, _) = crate::native_session::paired_fixture(address, DISPLAY_ID);
+    let expected = RecoveryPeer::from_host(&original);
+
+    assert_eq!(expected.verify(&original), Ok(()));
+    assert_eq!(
+        expected.verify(&same_id_new_key).unwrap_err(),
+        "主机配对证书已更改，请手动重新连接。"
+    );
+    assert_eq!(
+        expected.verify(&different_host).unwrap_err(),
+        "保存的线路指向其他主机，已停止自动重连。"
+    );
+}
+
+#[test]
 fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let peer = listener.local_addr().unwrap();

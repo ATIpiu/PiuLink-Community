@@ -91,6 +91,16 @@ impl RecoveryPeer {
             fingerprint: host.pinned_host_fingerprint(),
         }
     }
+
+    fn verify(&self, host: &PairedHost) -> Result<(), String> {
+        if host.host_id() != self.host_id {
+            return Err("保存的线路指向其他主机，已停止自动重连。".into());
+        }
+        if host.pinned_host_fingerprint() != self.fingerprint {
+            return Err("主机配对证书已更改，请手动重新连接。".into());
+        }
+        Ok(())
+    }
 }
 type PromptSender<'a> = dyn Fn(Prompt, mpsc::Sender<Answer>) + Send + Sync + 'a;
 
@@ -206,9 +216,7 @@ fn run_stream(
             return Err("保存的线路指向其他主机，已停止自动重连。".into());
         }
         let host = PairedHost::from_advertisement(&announcement)?;
-        if RecoveryPeer::from_host(&host) != *expected {
-            return Err("主机配对证书已更改，请手动重新连接。".into());
-        }
+        expected.verify(&host)?;
         Some(host)
     } else {
         None
