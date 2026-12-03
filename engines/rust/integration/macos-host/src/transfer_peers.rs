@@ -275,6 +275,16 @@ impl TransferPeers {
         Ok(())
     }
 
+    pub(super) fn remove_all(&self) -> Result<()> {
+        let mut entries = self.entries.lock().unwrap();
+        if !entries.is_empty() {
+            let empty = BTreeMap::new();
+            self.save(&empty)?;
+            *entries = empty;
+        }
+        Ok(())
+    }
+
     fn save(&self, entries: &BTreeMap<String, Peer>) -> Result<()> {
         let contents = Zeroizing::new(serde_json::to_vec(entries)?);
         ensure!(

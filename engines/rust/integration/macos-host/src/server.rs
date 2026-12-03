@@ -73,6 +73,8 @@ const MICROPHONE_UPGRADE: &str = "piulink-microphone-v1";
 const MICROPHONE_POLL: Duration = Duration::from_millis(200);
 const MICROPHONE_USE_TTL: Duration = Duration::from_secs(1);
 const DISPLAY_LEASE_LIFETIME: Duration = Duration::from_secs(45);
+const BULK_UNPAIR_MARKER: &str = "unpair-all.pending";
+const BULK_UNPAIR_PENDING: &str = "bulk_revocation_pending";
 static INPUT_ACCESS_PROMPT: AtomicBool = AtomicBool::new(false);
 
 struct Options {
@@ -245,6 +247,8 @@ pub(crate) fn run() -> Result<()> {
         &options.profile,
         &enrollment_transport::host_spki(&identity)?,
     )?;
+    recover_bulk_unpair(&options.profile, &identity, &authority)
+        .context("Resume interrupted device revocation")?;
     let http = network::listen(options.bind.with_port(options.port), false)
         .context("GameStream HTTP listener")?;
     let https = network::listen(options.bind.with_port(options.port - 5), false)
@@ -315,6 +319,7 @@ pub(crate) fn run() -> Result<()> {
         connections: AtomicUsize::new(0),
         access_connections: AtomicUsize::new(0),
         local_display_switch: AtomicBool::new(false),
+        revocation_pending: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
     });
     let receiver = host
@@ -585,7 +590,43 @@ struct Host {
     connections: AtomicUsize,
     access_connections: AtomicUsize,
     local_display_switch: AtomicBool,
+    revocation_pending: AtomicBool,
     stopped: AtomicBool,
+}
+
+fn recover_bulk_unpair(profile: &Path, identity: &Identity, authority: &Authority) -> Result<()> {
+    let metadata = match fs::symlink_metadata(profile.join(BULK_UNPAIR_MARKER)) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.is_file() && metadata.len() == 0 && metadata.mode() & 0o077 == 0,
+        "Invalid device revocation marker"
+    );
+    finish_bulk_unpair(profile, identity, authority, None)
+}
+
+fn finish_bulk_unpair(
+    profile: &Path,
+    identity: &Identity,
+    authority: &Authority,
+    live_peers: Option<&TransferPeers>,
+) -> Result<()> {
+    authority.revoke_all()?;
+    if let Some(peers) = live_peers {
+        peers.remove_all()?;
+    } else {
+        TransferPeers::open(profile)?.remove_all()?;
+    }
+    identity.change_clients(paired_clients::Change::Clear)?;
+
+    // Keep the intent file until every state-file rename is durable.
+    let directory = fs::File::open(profile)?;
+    directory.sync_all()?;
+    fs::remove_file(profile.join(BULK_UNPAIR_MARKER))?;
+    directory.sync_all()?;
+    Ok(())
 }
 
 struct DiagnosticsReadiness {
@@ -991,7 +1032,7 @@ impl Host {
                         println!("File tunnel reply {request} {reply}");
                     }
                 }
-                Some(command @ ("devices" | "unpair" | "device-enabled")) => {
+                Some(command @ ("devices" | "unpair" | "unpair-all" | "device-enabled")) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let result = self.device_command(command, parts);
                         let reply = match result {
@@ -999,6 +1040,10 @@ impl Host {
                             Err(error) => json!({"ok": false, "error": error.to_string()}),
                         };
                         println!("Device reply {request} {reply}");
+                        if self.revocation_pending.load(Ordering::Acquire) {
+                            let _ = io::stdout().flush();
+                            break;
+                        }
                     }
                 }
                 Some(command @ ("session" | "disconnect-session")) => {
@@ -1405,11 +1450,7 @@ impl Host {
 
     // Callers hold the admission lock to serialize checks with pairing revocation.
     fn transfer_authorized(&self, certificate: &[u8]) -> bool {
-        !self.stopped.load(Ordering::Acquire)
-            && self
-                .identity
-                .authorized_for_mode(certificate, self.authority.enabled())
-                .unwrap_or(false)
+        self.admitted(certificate).unwrap_or(false)
     }
 
     fn file_command(self: &Arc<Self>, command: &str, request: Uuid, payload: &str) {
@@ -1874,6 +1915,7 @@ impl Host {
             arguments.next(),
         ) {
             ("devices", None, None, None) => self.paired_devices(),
+            ("unpair-all", None, None, None) => self.revoke_all_clients(),
             ("unpair", Some(id), None, None) if valid_command_id(id) => {
                 self.change_client(paired_clients::Change::Remove(id))
             }
@@ -1901,6 +1943,58 @@ impl Host {
                 })
             })
             .collect())
+    }
+
+    fn revoke_all_clients(&self) -> Result<Vec<Value>> {
+        let mut access = self.access.lock().unwrap();
+        ensure!(self.authorization_open(), BULK_UNPAIR_PENDING);
+        let profile = self.identity.profile();
+        let intent = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(profile.join(BULK_UNPAIR_MARKER))
+        {
+            Ok(intent) => intent,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.revocation_pending.store(true, Ordering::Release);
+                bail!(BULK_UNPAIR_PENDING);
+            }
+            Err(error) => {
+                eprintln!("Could not start device revocation: {error}");
+                bail!("bulk_revocation_unavailable");
+            }
+        };
+        self.revocation_pending.store(true, Ordering::Release);
+        access.pending_display = None;
+        access.approval = None;
+        access.invitation = None;
+        access.close_tunnel();
+        self.enrollment.cancel_pending();
+        self.sessions.stop_clients(|_| true);
+        if let Some(files) = &self.files {
+            for job in files.jobs.lock().unwrap().values() {
+                job.store(true, Ordering::Release);
+            }
+        }
+
+        // The exclusive profile lock spans startup recovery and the Host lifetime.
+        let result = (|| -> Result<()> {
+            intent.sync_all()?;
+            fs::File::open(profile)?.sync_all()?;
+            finish_bulk_unpair(
+                profile,
+                &self.identity,
+                &self.authority,
+                self.files.as_ref().map(|files| &files.peers),
+            )
+        })();
+        if let Err(error) = result {
+            eprintln!("Device revocation requires recovery: {error}");
+            bail!(BULK_UNPAIR_PENDING);
+        }
+        self.revocation_pending.store(false, Ordering::Release);
+        Ok(Vec::new())
     }
 
     fn change_client(&self, change: paired_clients::Change<'_>) -> Result<Vec<Value>> {
@@ -2044,6 +2138,9 @@ impl Host {
         protocol: Protocol,
         deadline: Instant,
     ) -> Result<()> {
+        if !self.authorization_open() {
+            return Ok(());
+        }
         if self.access_connections.fetch_add(1, Ordering::Acquire) >= MAX_ACCESS_CLIENTS {
             self.access_connections.fetch_sub(1, Ordering::Release);
             return Ok(());
@@ -2078,6 +2175,9 @@ impl Host {
                     Outcome::Reply(reply) => reply,
                     Outcome::Enrollment(enrollment) => {
                         let _access = self.access.lock().unwrap();
+                        if !self.authorization_open() {
+                            return write_frame(&mut stream, &Reply::new("Unavailable"));
+                        }
                         self.authority
                             .enroll(enrollment, |name| {
                                 self.identity
@@ -2114,7 +2214,7 @@ impl Host {
         let id = approval.id;
         let receiver = {
             let mut access = self.access.lock().unwrap();
-            if !self.authority.enabled() {
+            if !self.authorization_open() || !self.authority.approval_pending(&approval) {
                 return Ok(Outcome::Reply(Reply::new("Unavailable")));
             }
             if access.approval.is_some() {
@@ -2167,7 +2267,7 @@ impl Host {
         };
         {
             let mut access = self.access.lock().unwrap();
-            access.approval.take();
+            access.approval.take_if(|pending| pending.id == id);
             println!("Device access approval ended {id}");
         }
         match decision {
@@ -2919,13 +3019,20 @@ impl Host {
     }
 
     fn admitted(&self, certificate: &[u8]) -> Result<bool> {
+        if !self.authorization_open() {
+            return Ok(false);
+        }
         self.identity
             .authorized_for_mode(certificate, self.authority.enabled())
     }
 
+    fn authorization_open(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire) && !self.revocation_pending.load(Ordering::Acquire)
+    }
+
     fn legacy_pair(&self, remote: IpAddr, args: &Query) -> (u16, String) {
         let access = self.access.lock().unwrap();
-        if self.authority.enabled() {
+        if !self.authorization_open() || self.authority.enabled() {
             return (403, "<paired>0</paired>".into());
         }
         let initial = args
@@ -4026,8 +4133,126 @@ mod tests {
             connections: AtomicUsize::new(0),
             access_connections: AtomicUsize::new(0),
             local_display_switch: AtomicBool::new(false),
+            revocation_pending: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn unpair_all_clears_both_pairing_modes_and_active_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("host");
+        let host = fixture_host(prepare_profile(&profile).unwrap(), &profile);
+        let legacy = prepare_profile(&directory.path().join("legacy")).unwrap();
+        let protected = prepare_profile(&directory.path().join("protected")).unwrap();
+        host.identity
+            .authorize_named(std::str::from_utf8(&legacy.public_pem).unwrap(), "Legacy")
+            .unwrap();
+        host.identity
+            .authorize_device_access(
+                std::str::from_utf8(&protected.public_pem).unwrap(),
+                "Protected",
+            )
+            .unwrap();
+        host.authority.configure(true, None).unwrap();
+        host.authority
+            .mint_invitation(Ipv4Addr::LOCALHOST.into())
+            .unwrap();
+
+        let protected_cert = crate::identity::certificate(&protected.public_pem).unwrap();
+        let address = network::loopback_v4();
+        let channel = observed_channel(
+            protected_cert.as_ref(),
+            address,
+            address,
+            Protocol::Companion,
+        );
+        let request = Uuid::new_v4();
+        host.access.lock().unwrap().prepare(request, channel, 12);
+        let ended = crate::session::tests::start_prepared_fixture(
+            &host.sessions,
+            protected_cert.as_ref(),
+            Preparation {
+                request,
+                channel,
+                display: 12,
+            },
+        );
+        let files = host.files.as_ref().unwrap();
+        let pair: PairRequest = serde_json::from_value(json!({"deviceId":"fixture-peer"})).unwrap();
+        let token = files
+            .peers
+            .bind(protected_cert.as_ref(), pair, None)
+            .unwrap()
+            .unwrap();
+        let canceled = Arc::new(AtomicBool::new(false));
+        files.jobs.lock().unwrap().insert(request, canceled.clone());
+
+        assert!(host
+            .device_command("unpair-all", ["extra"].into_iter())
+            .is_err());
+        assert_eq!(host.paired_devices().unwrap().len(), 2);
+        assert!(host
+            .device_command("unpair-all", std::iter::empty())
+            .unwrap()
+            .is_empty());
+        assert!(host.paired_devices().unwrap().is_empty());
+        assert!(host.authority.enabled());
+        assert!(!host.authority.invitation_active());
+        assert!(host.access.lock().unwrap().pending_display.is_none());
+        assert!(canceled.load(Ordering::Acquire));
+        assert_eq!(ended.recv_timeout(Duration::from_secs(1)), Ok(()));
+        assert!(!files
+            .peers
+            .validate(protected_cert.as_ref(), "fixture-peer", token.as_str()));
+        assert!(TransferPeers::open(&profile).unwrap().list().is_empty());
+        assert!(!profile.join(BULK_UNPAIR_MARKER).exists());
+        assert!(host
+            .device_command("unpair-all", std::iter::empty())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn interrupted_unpair_all_denies_existing_peers_and_recovers_before_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("host");
+        let host = fixture_host(prepare_profile(&profile).unwrap(), &profile);
+        let client = prepare_profile(&directory.path().join("client")).unwrap();
+        host.identity
+            .authorize_named(std::str::from_utf8(&client.public_pem).unwrap(), "Client")
+            .unwrap();
+        let cert = crate::identity::certificate(&client.public_pem).unwrap();
+        let peers = &host.files.as_ref().unwrap().peers;
+        let pair: PairRequest = serde_json::from_value(json!({"deviceId":"fixture-peer"})).unwrap();
+        peers.bind(cert.as_ref(), pair, None).unwrap().unwrap();
+
+        let registry = profile.join("file-transfer-peers.json");
+        let saved = profile.join("saved-registry");
+        fs::rename(&registry, &saved).unwrap();
+        fs::create_dir(&registry).unwrap();
+        assert_eq!(
+            host.revoke_all_clients().unwrap_err().to_string(),
+            BULK_UNPAIR_PENDING
+        );
+        assert!(profile.join(BULK_UNPAIR_MARKER).is_file());
+        assert_eq!(host.paired_devices().unwrap().len(), 1);
+        assert!(!host.admitted(cert.as_ref()).unwrap());
+        assert!(!host.transfer_authorized(cert.as_ref()));
+        drop(host);
+
+        fs::remove_dir(&registry).unwrap();
+        fs::rename(&saved, &registry).unwrap();
+        let identity = prepare_profile(&profile).unwrap();
+        let authority = Authority::open(
+            &profile,
+            &enrollment_transport::host_spki(&identity).unwrap(),
+        )
+        .unwrap();
+        recover_bulk_unpair(&profile, &identity, &authority).unwrap();
+        assert!(!identity.authorized_for_mode(cert.as_ref(), false).unwrap());
+        assert!(TransferPeers::open(&profile).unwrap().list().is_empty());
+        assert!(!profile.join(BULK_UNPAIR_MARKER).exists());
     }
 
     #[test]

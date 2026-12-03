@@ -657,6 +657,28 @@ impl Authority {
         Ok(())
     }
 
+    pub fn revoke_all(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.clear_pending();
+        state.close_invitation();
+        if !state.settings.devices.is_empty() {
+            let mut settings = state.settings.clone();
+            settings.devices.clear();
+            self.save_settings(&settings)?;
+            state.settings = settings;
+        }
+        Ok(())
+    }
+
+    pub fn approval_pending(&self, approval: &Approval) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.purge(Instant::now());
+        state
+            .entries
+            .get(&approval.id)
+            .is_some_and(|entry| matches!(entry.stage, Stage::Approval(_)))
+    }
+
     pub fn begin(&self, channel: Channel, allow_approval: bool) -> Option<Challenge> {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
@@ -1290,6 +1312,54 @@ mod tests {
                 key.proof(&host, &challenge, client, None, false),
             )
             .unwrap(),
+            "PasswordRequired",
+        );
+    }
+
+    #[test]
+    fn revoke_all_drops_pending_grants_and_previously_trusted_keys_after_restart() {
+        let profile = tempfile::tempdir().unwrap();
+        let spki = b"bulk revocation host";
+        let host = Authority::open(profile.path(), spki).unwrap();
+        host.configure(true, Some("Fixture password")).unwrap();
+        let client = channel(6, "127.0.0.1");
+        let other = channel(7, "127.0.0.1");
+        let key = Signer::new();
+        let other_key = Signer::new();
+        let request = |client, key: &Signer| {
+            let challenge = host.begin(client, true).unwrap();
+            let proof = key.proof(&host, &challenge, client, None, true);
+            approval(host.evaluate(&challenge, proof).unwrap())
+        };
+
+        let grant = enrollment(host.decide(request(client, &key), Decision::Trust).unwrap());
+        let enrolled = host.enroll(grant, |_| Ok(())).unwrap();
+        let permit = enrolled.launch_permit.unwrap();
+        let lease = Uuid::new_v4();
+        assert!(host.reserve(&permit, client, lease));
+        let pending = request(other, &other_key);
+        assert!(host.approval_pending(&pending));
+        let trusted_challenge = host.begin(client, true).unwrap();
+        let trusted_proof = key.proof(&host, &trusted_challenge, client, None, false);
+        let old_grant = enrollment(host.evaluate(&trusted_challenge, trusted_proof).unwrap());
+
+        host.revoke_all().unwrap();
+        assert!(!host.approval_pending(&pending));
+        assert!(!host.consume(&permit, client, lease));
+        assert_eq!(
+            host.enroll(old_grant, |_| panic!("revoked grant reached enrollment"))
+                .unwrap()
+                .status,
+            "Unavailable"
+        );
+        drop(host);
+
+        let host = Authority::open(profile.path(), spki).unwrap();
+        assert!(host.enabled() && host.has_password());
+        let challenge = host.begin(client, true).unwrap();
+        let proof = key.proof(&host, &challenge, client, None, false);
+        rejected(
+            host.evaluate(&challenge, proof).unwrap(),
             "PasswordRequired",
         );
     }
