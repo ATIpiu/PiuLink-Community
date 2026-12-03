@@ -17,10 +17,17 @@ public partial class AccessWindow : Window
     {
         _local = local;
         InitializeComponent();
+        LegacyPinSection.Visibility = PairedDisplaySecurity.IsRustHost ? Visibility.Collapsed : Visibility.Visible;
         Refresh();
         _timer.Tick += (_, _) => Refresh();
         _timer.Start();
         Closed += (_, _) => { _timer.Stop(); _closed.Cancel(); _closed.Dispose(); };
+    }
+
+    private void OpenMainWindow_Click(object sender, RoutedEventArgs e)
+    {
+        _local.ShowFromTray();
+        Close();
     }
 
     private void Refresh()

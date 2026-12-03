@@ -1,25 +1,87 @@
-<Window x:Class="PiuLink.Host.AccessWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+<Window x:Class="PiuLink.Host.AccessWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:art="clr-namespace:PiuLink.Host;assembly=PiuLink.Desktop.Artwork"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="PiuLink · 连接这台电脑" Icon="Assets/PiuLink.ico"
-        Width="510" SizeToContent="Height" MaxHeight="680" MinWidth="410" WindowStartupLocation="CenterScreen"
-        Background="{StaticResource BackgroundBrush}" Foreground="{StaticResource TextBrush}">
-  <ScrollViewer VerticalScrollBarVisibility="Auto">
-    <StackPanel Margin="26">
-      <Border Background="{Binding PlateBrush, ElementName=InviteArt}" CornerRadius="14" Padding="12,5" Margin="0,0,0,8"><DockPanel><art:HostArtwork x:Name="InviteArt" DockPanel.Dock="Right" Illustrated="True" Symbol="PrivateNetwork" Width="118" Height="56"/><TextBlock Text="邀请对方连接" VerticalAlignment="Center" FontSize="23" FontWeight="SemiBold"/></DockPanel></Border>
-      <TextBlock Text="把链接发给你认识的人。新设备还需要你在这里确认。" TextWrapping="Wrap" Margin="0,6,0,16"/>
-      <WrapPanel>
-        <Button x:Name="Share" Click="Share_Click" MinWidth="110" Padding="16,7"/>
-        <Button x:Name="Stop" Content="关闭邀请" Click="Stop_Click" Margin="8,0,0,0" Padding="16,7"/>
-      </WrapPanel>
-      <TextBlock x:Name="InviteFeedback" TextWrapping="Wrap" Margin="0,8,0,14"/>
-      <Separator Margin="0,0,0,16"/>
-      <TextBlock Text="允许一台新设备" FontSize="18" FontWeight="SemiBold"/>
-      <TextBlock Text="请对方告诉你屏幕上的四位数字。只确认你认识的设备。" TextWrapping="Wrap" Margin="0,5,0,12"/>
-      <TextBlock Text="设备名称"/><TextBox x:Name="DeviceName" MaxLength="80" Margin="0,4,0,9"/>
-      <TextBlock Text="四位连接码"/><TextBox x:Name="Digits" MaxLength="4" Margin="0,4,0,10"/>
-      <Button x:Name="Allow" Content="允许这台设备" Click="Allow_Click" HorizontalAlignment="Left" Padding="16,7"/>
-      <Button x:Name="NetworkRequest" Click="NetworkRequest_Click" Visibility="Collapsed" Margin="0,12,0,0"/>
-      <TextBlock x:Name="PairFeedback" TextWrapping="Wrap" Margin="0,9,0,0"/>
-    </StackPanel>
-  </ScrollViewer>
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="PiuLink · 连接这台电脑"
+        Icon="Assets/PiuLink.ico"
+        Width="520"
+        SizeToContent="Height"
+        MaxHeight="700"
+        MinWidth="420"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource BackgroundBrush}"
+        Foreground="{StaticResource TextBrush}">
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="*" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="24,22,24,18">
+        <!-- Header Hero -->
+        <Grid Margin="0,0,0,18">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="46" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <Border Width="46" Height="46" CornerRadius="14" Background="{Binding PlateBrush, ElementName=InviteArt}" VerticalAlignment="Center">
+            <art:HostArtwork x:Name="InviteArt" Symbol="Invitation" Width="28" Height="28" HorizontalAlignment="Center" VerticalAlignment="Center" />
+          </Border>
+          <StackPanel Grid.Column="1" Margin="14,0,0,0" VerticalAlignment="Center">
+            <TextBlock Text="连接这台电脑" FontSize="22" FontWeight="SemiBold" />
+            <TextBlock Text="生成安全邀请链接，只向你认识的人分享连接凭据。" Style="{StaticResource BodyMutedStyle}" FontSize="13" Margin="0,3,0,0" TextWrapping="Wrap" />
+          </StackPanel>
+        </Grid>
+
+        <!-- Invitation Card -->
+        <Border Style="{StaticResource CardStyle}" Padding="20,18">
+          <StackPanel>
+            <TextBlock Text="直连邀请链接" FontSize="16" FontWeight="SemiBold" />
+            <TextBlock Text="对方在客户端粘贴链接或扫码后，首次连接仍需你在本机确认。" Style="{StaticResource BodyMutedStyle}" FontSize="13" Margin="0,4,0,14" TextWrapping="Wrap" />
+            <WrapPanel>
+              <Button x:Name="Share" Style="{StaticResource PrimaryButtonStyle}" Click="Share_Click" MinWidth="124" Padding="18,8" />
+              <Button x:Name="Stop" Content="关闭邀请" Style="{StaticResource DangerButtonStyle}" Click="Stop_Click" Margin="8,0,0,0" Padding="16,8" />
+            </WrapPanel>
+            <TextBlock x:Name="InviteFeedback" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,10,0,0" />
+            <Button x:Name="NetworkRequest" Style="{StaticResource PrimaryButtonStyle}" Click="NetworkRequest_Click" Visibility="Collapsed" Margin="0,12,0,0" HorizontalAlignment="Left" />
+          </StackPanel>
+        </Border>
+
+        <!-- Legacy Manual PIN Section (hidden automatically on Rust Host) -->
+        <Border x:Name="LegacyPinSection" Style="{StaticResource CardStyle}" Padding="20,18" Margin="0,14,0,0">
+          <StackPanel>
+            <TextBlock Text="手动输入四位配对码" FontSize="16" FontWeight="SemiBold" />
+            <TextBlock Text="兼容客户端显示四位数字时，在此填写设备名称与连接码。仅确认你自己的设备。" Style="{StaticResource BodyMutedStyle}" FontSize="13" Margin="0,4,0,14" TextWrapping="Wrap" />
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="130" />
+              </Grid.ColumnDefinitions>
+              <StackPanel>
+                <TextBlock Text="设备名称" FontSize="12.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,5" />
+                <TextBox x:Name="DeviceName" Style="{StaticResource FormTextBoxStyle}" MaxLength="80" />
+              </StackPanel>
+              <StackPanel Grid.Column="2">
+                <TextBlock Text="四位连接码" FontSize="12.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,5" />
+                <TextBox x:Name="Digits" Style="{StaticResource FormTextBoxStyle}" MaxLength="4" FontFamily="Cascadia Mono, Consolas" />
+              </StackPanel>
+            </Grid>
+            <Button x:Name="Allow" Content="允许这台设备" Style="{StaticResource PrimaryButtonStyle}" Click="Allow_Click" HorizontalAlignment="Left" Margin="0,14,0,0" Padding="18,8" />
+            <TextBlock x:Name="PairFeedback" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,9,0,0" />
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </ScrollViewer>
+
+    <!-- Footer Bar -->
+    <Border Grid.Row="1" Background="#121419" BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,1,0,0" Padding="24,12">
+      <DockPanel>
+        <TextBlock Text="已获准的设备可在「设备与准入」页面随时移除" Style="{StaticResource BodyMutedStyle}" FontSize="12" VerticalAlignment="Center" />
+        <Button DockPanel.Dock="Right" Content="打开主界面" Click="OpenMainWindow_Click" MinHeight="34" Padding="14,6" HorizontalAlignment="Right" />
+      </DockPanel>
+    </Border>
+  </Grid>
 </Window>
