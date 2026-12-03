@@ -18,14 +18,14 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.242](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.242) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.360](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.360) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.243](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.243) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.361](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.361) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
 | Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
 
-Android 0.3.360 与 Windows 0.2.242 修复纯 Rust P2P 双栈直连：在物理网卡与绕 VPN 通道上同步支持 IPv4 + IPv6 ICE 协商（过滤虚拟网卡和废弃 IPv6 并放宽 STUN 重试），解决对称型移动网络与受限路由器下 IPv4-only 打洞超时。Android 0.3.358 与 Windows 0.2.240 起已全面统一至纯 Rust 直连隧道与增量更新引擎。
+Android 0.3.361 与 Windows 0.2.243 带来 Windows Host 全面界面焕新（五栏导航、实时串流控制条、多屏拓扑画布、授权设备管理列表与暗色托盘面板），并为 Android 补齐触控板双指缩放、超级屏幕与分辨率持久化及进串流悬浮卡片升级。Android 0.3.358 与 Windows 0.2.240 起已全面统一至纯 Rust 直连隧道与增量更新引擎。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。
