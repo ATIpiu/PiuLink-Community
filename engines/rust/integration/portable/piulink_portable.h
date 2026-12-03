@@ -125,6 +125,8 @@ void pl_client_engine_send_scroll(int16_t clicks);
 void pl_client_engine_send_hscroll(int16_t clicks);
 void pl_client_engine_send_utf8(const uint8_t *text, size_t len);
 uint32_t pl_client_engine_host_feature_flags(void);
+int32_t pl_client_engine_send_touch(uint8_t event, uint32_t pointer, float x, float y,
+                                   float pressure, float major, float minor, uint16_t rotation);
 int32_t pl_client_engine_send_pen(uint8_t event, uint8_t tool, uint8_t buttons, float x, float y,
                                  float pressure, float major, float minor, uint16_t rotation, uint8_t tilt);
 int32_t pl_client_engine_send_controller_arrival(uint8_t slot, uint16_t active_mask, uint8_t controller_type,

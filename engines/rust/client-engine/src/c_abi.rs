@@ -379,6 +379,20 @@ pub extern "C" fn pl_client_engine_host_feature_flags() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn pl_client_engine_send_touch(
+    event: u8,
+    pointer: u32,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    major: f32,
+    minor: f32,
+    rotation: u16,
+) -> i32 {
+    session::send_touch_event(event, pointer, x, y, pressure, major, minor, rotation)
+}
+
+#[no_mangle]
 pub extern "C" fn pl_client_engine_send_pen(
     event: u8,
     tool: u8,
