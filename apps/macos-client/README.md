@@ -32,6 +32,8 @@ Mac Host 可将当前串流的手柄按键、方向键、摇杆和扳机映射�
 
 会话创建的虚拟屏幕在系统确认支持多个模式时，也可在同一窗口切换分辨率。切换会同时更新编码画面。系统只能创建单模式屏幕时，仍可把它用作串流目标。
 
+Apple Silicon 上运行 macOS 15 或更新版本的 Host 可以提供 HEVC Main10 HDR 串流。Host 会先检查 10 位硬件编码和 HDR 采集配置。使用支持 HDR 的接收设备时，可在客户端串流设置中开启 HDR。
+
 要在串流期间双向同步文字，在启动 Mac Host 前勾选「允许客户端共享文字剪贴板」，并在 Client 的「串流设置」勾选「串流时双向同步文字剪贴板」。Mac 默认关闭这项功能。共享仅在已认证的串流会话中生效，支持纯文本。
 
 同一网络中的已配对设备可用文件传输。手机或平板打开 PiuLink 并连接 Mac 后，在 Mac 的「本机被控 → 文件传输」刷新收件设备，选择文件发送。发到 Mac 的文件保存在「下载 → PiuLink」。第一次保存时如果 macOS 询问是否允许访问“下载”文件夹，请允许。文件接收使用 TCP 48012，单个文件最多 2 GiB。
@@ -84,6 +86,7 @@ python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --verify-audio --verify-session-management --verify-device-management
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --codec hevc --verify-audio
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --ipv6 --verify-audio --verify-protected-access
+python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --ipv6 --codec hevc --verify-hdr --verify-audio --verify-protected-access
 ```
 
 加入 `--verify-protected-access` 可验证受保护设备授权。测试在临时配置里批准一次，使用许可启动实际串流，并在断开后确认同一启动租约无法重用。
@@ -93,6 +96,8 @@ python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64
 加入 `--verify-virtual-displays` 可验证获授权的串流创建、切换和移除模拟虚拟屏幕，并确认会话断开后只回收会话创建的屏幕。
 
 在虚拟屏幕测试上再加 `--verify-virtual-display-mode`，可验证分辨率切换、编码失败回滚与单模式回退。
+
+HDR 回环在 Apple Silicon 上分别验证加密控制通道的 HDR 状态，以及收到的画面确实是 10 位 BT.2020 PQ。真实桌面采集与显示器 HDR 输出需要在可用的图形会话中验证。
 
 也可独立运行 Rust Host 的无界面测试。
 

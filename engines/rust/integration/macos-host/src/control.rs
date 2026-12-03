@@ -3,7 +3,9 @@
 use crate::{
     gamepad_input::GamepadInput, gamepad_native::NativeGamepad, input::Input, listener::HostAddress,
 };
-use rusty_enet::{EventNoRef, Host, HostSettings, PacketReceived, Socket, SocketOptions, MTU_MAX};
+use rusty_enet::{
+    EventNoRef, Host, HostSettings, Packet, PacketReceived, Socket, SocketOptions, MTU_MAX,
+};
 use std::{
     collections::BTreeSet,
     io::{self, ErrorKind},
@@ -28,6 +30,7 @@ const INPUT_PERMISSION_INTERVAL: Duration = Duration::from_millis(500);
 const REPLAY_WINDOW: u32 = 1024;
 const INPUT_DATA: u16 = 0x0206;
 const REQUEST_IDR: u16 = 0x0302;
+const HDR_MODE: u16 = 0x010e;
 
 pub struct Control {
     address: SocketAddr,
@@ -45,6 +48,7 @@ pub(crate) struct InputTarget {
 struct Signals {
     stopped: Arc<AtomicBool>,
     active: AtomicBool,
+    hdr: AtomicBool,
     connected: AtomicBool,
     keyframe: AtomicBool,
 }
@@ -126,6 +130,7 @@ impl Control {
         let signals = Arc::new(Signals {
             stopped,
             active: AtomicBool::new(false),
+            hdr: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),
         });
@@ -168,7 +173,8 @@ impl Control {
     }
 
     /// Accepts control connections after the authenticated RTSP PLAY.
-    pub fn activate(&self) {
+    pub fn activate(&self, hdr: bool) {
+        self.signals.hdr.store(hdr, Ordering::Relaxed);
         self.signals.active.store(true, Ordering::Release);
         if let Some(worker) = &self.worker {
             worker.thread().unpark();
@@ -427,6 +433,19 @@ fn authenticate<'a>(
     Some((sequence, kind, &record[RECORD_HEADER..]))
 }
 
+fn hdr_record(key: &[u8; 16]) -> io::Result<[u8; RECORD_HEADER + 27]> {
+    let mut record = [0; RECORD_HEADER + 27];
+    record[24..26].copy_from_slice(&HDR_MODE.to_le_bytes());
+    record[26..28].copy_from_slice(&27u16.to_le_bytes());
+    record[28] = 1;
+    // The HEVC stream supplies its colorimetry. The desktop capture does not
+    // supply measured mastering luminance or content light levels.
+    if !media_crypto::control(key, true, true, 0, &mut record) {
+        return Err(io::Error::other("HDR control encryption failed"));
+    }
+    Ok(record)
+}
+
 fn serve(
     host: &mut Host<PeerSocket>,
     token: u32,
@@ -477,6 +496,12 @@ fn serve(
                 let mut record = packet.data().to_vec();
                 if let Some((sequence, kind, body)) = authenticate(key, &mut record, &mut received)
                 {
+                    if !connected && signals.hdr.load(Ordering::Relaxed) {
+                        host.peer_mut(peer)
+                            .send(0, &Packet::reliable(hdr_record(key)?.as_slice()))
+                            .map_err(io::Error::other)?;
+                        host.flush();
+                    }
                     match kind {
                         INPUT_DATA => {
                             if let Some(receiver) = &mut input {
@@ -506,11 +531,29 @@ fn serve(
 mod tests {
     use super::*;
     use crate::input::{decode_packet, InputReport};
-    use rusty_enet::{Event, Packet};
+    use rusty_enet::Event;
     use std::{
         cell::{Cell, RefCell},
         sync::mpsc,
     };
+
+    #[test]
+    fn hdr_control_is_host_authenticated_and_omits_unknown_metadata() {
+        let key = [0x32; 16];
+        let record = hdr_record(&key).unwrap();
+        let mut wrong_direction = record;
+        assert!(!media_crypto::control(
+            &key,
+            false,
+            false,
+            0,
+            &mut wrong_direction
+        ));
+        let mut unpacked = record;
+        assert!(media_crypto::control(&key, true, false, 0, &mut unpacked));
+        assert_eq!(&unpacked[24..29], &[0x0e, 0x01, 27, 0, 1]);
+        assert_eq!(&unpacked[29..], &[0; 26]);
+    }
 
     #[test]
     fn authenticated_controller_failure_leaves_keyboard_input_available() -> io::Result<()> {
@@ -758,7 +801,7 @@ mod tests {
             assert!(client.service().unwrap().is_none());
             thread::sleep(Duration::from_millis(1));
         }
-        control.activate();
+        control.activate(false);
         let end = Instant::now() + Duration::from_secs(3);
         let mut rejected = false;
         while Instant::now() < end {
@@ -824,7 +867,7 @@ mod tests {
             },
         )
         .unwrap();
-        control.activate();
+        control.activate(false);
 
         let mut client = Host::new(
             UdpSocket::bind(address).unwrap(),

@@ -127,9 +127,18 @@ private func check(_ status: OSStatus, _ operation: String) throws {
 
 private enum Codec: String, CaseIterable {
     case h264, hevc
+    case hevcMain10 = "hevc-main10"
 
     var type: CMVideoCodecType { self == .h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC }
-    var profile: CFString { self == .h264 ? kVTProfileLevel_H264_Main_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel }
+    var profile: CFString {
+        switch self {
+        case .h264: kVTProfileLevel_H264_Main_AutoLevel
+        case .hevc: kVTProfileLevel_HEVC_Main_AutoLevel
+        case .hevcMain10: kVTProfileLevel_HEVC_Main10_AutoLevel
+        }
+    }
+
+    var hdr: Bool { self == .hevcMain10 }
 
     func isKeyframe(_ first: UInt8) -> Bool {
         self == .h264 ? first & 31 == 5 : (16...21).contains((first >> 1) & 63)
@@ -145,7 +154,7 @@ private enum Codec: String, CaseIterable {
                 format, parameterSetIndex: index, parameterSetPointerOut: pointer,
                 parameterSetSizeOut: size, parameterSetCountOut: count, nalUnitHeaderLengthOut: header
             )
-        case .hevc:
+        case .hevc, .hevcMain10:
             CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                 format, parameterSetIndex: index, parameterSetPointerOut: pointer,
                 parameterSetSizeOut: size, parameterSetCountOut: count, nalUnitHeaderLengthOut: header
@@ -170,7 +179,7 @@ private struct Options {
             case "--framed": framed = true
             case "--codec":
                 guard let value = iter.next(), let codec = Codec(rawValue: value) else {
-                    throw FixtureError("Expected --codec h264 or hevc")
+                    throw FixtureError("Expected --codec h264, hevc or hevc-main10")
                 }
                 self.codec = codec
             case "--display-id", "--width", "--height", "--fps", "--frames":
@@ -220,20 +229,31 @@ private final class Encoder {
         self.fps = fps
         var image: CVPixelBuffer?
         try check(CVPixelBufferCreate(
-            nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            nil, width, height, codec.hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &image
         ), "Allocate synthetic frame")
         guard let image else { throw FixtureError("Missing pixel buffer") }
         pixels = image
 
+        let hardware = codec.hdr ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+            as CFDictionary : nil
         var created: VTCompressionSession?
         try check(VTCompressionSessionCreate(
             allocator: nil, width: Int32(width), height: Int32(height), codecType: codec.type,
-            encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
+            encoderSpecification: hardware, imageBufferAttributes: nil, compressedDataAllocator: nil,
             outputCallback: nil, refcon: nil, compressionSessionOut: &created
         ), "Create \(codec.rawValue) encoder")
         guard let created else { throw FixtureError("Missing VideoToolbox encoder") }
         session = created
+        if codec.hdr {
+            try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries,
+                                           value: kCVImageBufferColorPrimaries_ITU_R_2020), "Set BT.2020 primaries")
+            try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction,
+                                           value: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ), "Set PQ transfer")
+            try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix,
+                                           value: kCVImageBufferYCbCrMatrix_ITU_R_2020), "Set BT.2020 matrix")
+        }
         try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: codec.profile), "Set profile")
         try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue), "Enable realtime")
         try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse), "Disable B frames")
@@ -276,6 +296,20 @@ private final class Encoder {
         let stride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
         let stripe = width / 8
         let position = (index * 8) % (width - stripe)
+        if codec.hdr {
+            let movingStripe = position..<(position + stripe)
+            for y in 0..<height {
+                let row = luma.advanced(by: y * stride).assumingMemoryBound(to: UInt16.self)
+                for x in 0..<width {
+                    let signal = movingStripe.contains(x) ? 820 : y < height / 2 ? 210 : 490
+                    row[x] = UInt16(signal << 6)
+                }
+            }
+            let chromaSamples = chroma.assumingMemoryBound(to: UInt16.self)
+            let count = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1) * (height / 2) / MemoryLayout<UInt16>.size
+            for index in 0..<count { chromaSamples[index] = 512 << 6 }
+            return
+        }
         for y in 0..<height {
             let row = luma.advanced(by: y * stride)
             memset(row, y < height / 2 ? 45 : 110, stride)
@@ -366,6 +400,9 @@ private enum HeadlessCapture {
         }
         if args == ["--encoder-capabilities"] {
             let supported = Codec.allCases.filter { codec in
+                if codec.hdr && ProcessInfo.processInfo.environment["PIULINK_TEST_HEADLESS_HDR"] != "1" {
+                    return false
+                }
                 if let encoder = try? Encoder(codec: codec, width: 1280, height: 720, fps: 30),
                    let frame = try? encoder.encode(0, force: true) {
                     return frame.1

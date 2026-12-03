@@ -407,11 +407,14 @@ fn probe_codecs(capture: &Path) -> CodecSupport {
 
 fn codec_support(output: &[u8]) -> CodecSupport {
     let codecs = output.split(u8::is_ascii_whitespace);
-    if codecs.clone().any(|value| value == b"h264")
-        && codecs.into_iter().any(|value| value == b"hevc")
+    if codecs.clone().any(|value| value == b"h264") && codecs.clone().any(|value| value == b"hevc")
     {
         CodecSupport {
-            hevc: 2,
+            hevc: if codecs.into_iter().any(|value| value == b"hevc-main10") {
+                3
+            } else {
+                2
+            },
             ..CodecSupport::AVC_ONLY
         }
     } else {
@@ -2890,6 +2893,7 @@ impl Host {
     }
 
     fn application_list(&self) -> String {
+        let hdr = u8::from(self.sessions.codecs().hevc >= 3);
         let applications = self.catalog.list().unwrap_or_else(|error| {
             eprintln!("Published applications unavailable: {error}");
             vec![Application::desktop()]
@@ -2898,7 +2902,7 @@ impl Host {
             .iter()
             .map(|app| {
                 format!(
-            "<App><IsHdrSupported>0</IsHdrSupported><AppTitle>{}</AppTitle><ID>{}</ID></App>",
+            "<App><IsHdrSupported>{hdr}</IsHdrSupported><AppTitle>{}</AppTitle><ID>{}</ID></App>",
             escape(&app.name), app.id,
         )
             })
@@ -4648,12 +4652,19 @@ mod tests {
     }
 
     #[test]
-    fn capture_probe_enables_only_verified_hevc_main() {
-        for output in [b"".as_slice(), b"h264", b"hevc", b"h264 HEVC HDR"] {
+    fn capture_probe_enables_only_verified_hevc_profiles() {
+        for output in [
+            b"".as_slice(),
+            b"h264",
+            b"hevc",
+            b"h264 HEVC HDR",
+            b"h264 hevc-main10",
+        ] {
             assert_eq!(codec_support(output), CodecSupport::AVC_ONLY);
         }
         let support = codec_support(b"h264 hevc\n");
         assert_eq!(support.flags(), 0x101);
+        assert_eq!(codec_support(b"h264 hevc hevc-main10\n").flags(), 0x301);
         let mut description = String::new();
         support.describe(&mut description);
         assert_eq!(description, "sprop-parameter-sets=AAAAAU\n");

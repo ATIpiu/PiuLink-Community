@@ -19,11 +19,12 @@ private struct CaptureFailure: LocalizedError {
 private enum Codec: String {
     case h264
     case hevc
+    case hevcMain10 = "hevc-main10"
 
     var type: CMVideoCodecType {
         switch self {
         case .h264: kCMVideoCodecType_H264
-        case .hevc: kCMVideoCodecType_HEVC
+        case .hevc, .hevcMain10: kCMVideoCodecType_HEVC
         }
     }
 
@@ -31,14 +32,50 @@ private enum Codec: String {
         switch self {
         case .h264: kVTProfileLevel_H264_Main_AutoLevel
         case .hevc: kVTProfileLevel_HEVC_Main_AutoLevel
+        case .hevcMain10: kVTProfileLevel_HEVC_Main10_AutoLevel
+        }
+    }
+
+    static var supportsHDRCapture: Bool {
+        #if arch(arm64)
+        if #available(macOS 15.0, *) { return true }
+        #endif
+        return false
+    }
+
+    var pixelFormat: OSType {
+        self == .hevcMain10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    }
+
+    var encoderSpecification: CFDictionary? {
+        self == .hevcMain10 ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] as CFDictionary : nil
+    }
+
+    var imageBufferAttributes: CFDictionary? {
+        self == .hevcMain10 ? [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat] as CFDictionary : nil
+    }
+
+    func configureProfile(_ encoder: VTCompressionSession) throws {
+        try setEncoderProperty(encoder, kVTCompressionPropertyKey_ProfileLevel, profile)
+        if self == .hevcMain10 {
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020)
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)
         }
     }
 
     func isRandomAccess(_ firstByte: UInt8) -> Bool {
         switch self {
         case .h264: firstByte & 0x1f == 5
-        case .hevc: (16...21).contains((firstByte >> 1) & 0x3f)
+        case .hevc, .hevcMain10: (16...21).contains((firstByte >> 1) & 0x3f)
         }
+    }
+}
+
+private func setEncoderProperty(_ encoder: VTCompressionSession, _ key: CFString, _ value: CFTypeRef) throws {
+    let status = VTSessionSetProperty(encoder, key: key, value: value)
+    guard status == noErr else {
+        throw CaptureFailure("VideoToolbox rejected \(key) (\(status)).")
     }
 }
 
@@ -54,7 +91,7 @@ private struct Options {
 
     static let usage = """
     Usage: piulink-mac-capture [--display-id ID] [--width WIDTH --height HEIGHT]
-                               [--fps FPS] [--frames COUNT] [--codec h264|hevc] [--framed] [--request-access]
+                               [--fps FPS] [--frames COUNT] [--codec h264|hevc|hevc-main10] [--framed] [--request-access]
     Writes H.264 or HEVC Annex-B to stdout. With --framed, prefixes each access unit with
     its four-byte big-endian byte count.
     Use --encoder-capabilities or --list-displays to query the host without starting capture.
@@ -72,7 +109,7 @@ private struct Options {
                 requestAccess = true
             case "--codec":
                 guard let value = remaining.next(), let selected = Codec(rawValue: value) else {
-                    throw CaptureFailure("Codec must be h264 or hevc.")
+                    throw CaptureFailure("Codec must be h264, hevc, or hevc-main10.")
                 }
                 codec = selected
             default:
@@ -140,7 +177,8 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         var encoder: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: nil, width: Int32(width), height: Int32(height), codecType: codec.type,
-            encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
+            encoderSpecification: codec.encoderSpecification, imageBufferAttributes: codec.imageBufferAttributes,
+            compressedDataAllocator: nil,
             outputCallback: { refcon, _, status, _, sample in
                 guard let refcon else { return }
                 let output = Unmanaged<CaptureOutput>.fromOpaque(refcon).takeUnretainedValue()
@@ -152,13 +190,13 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
 
         do {
-            try setProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
-            try setProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
-            try setProperty(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
-            try setProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 2))
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 2))
             let bitrate = min(70_000_000, max(750_000, width * height * fps / 9))
-            try setProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
-            try setProperty(encoder, kVTCompressionPropertyKey_ProfileLevel, codec.profile)
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
+            try codec.configureProfile(encoder)
             let preparation = VTCompressionSessionPrepareToEncodeFrames(encoder)
             guard preparation == noErr else {
                 throw CaptureFailure("Unable to prepare the VideoToolbox encoder (\(preparation)).")
@@ -168,13 +206,6 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             throw error
         }
         session = encoder
-    }
-
-    private func setProperty(_ encoder: VTCompressionSession, _ key: CFString, _ value: CFTypeRef) throws {
-        let status = VTSessionSetProperty(encoder, key: key, value: value)
-        guard status == noErr else {
-            throw CaptureFailure("VideoToolbox rejected \(key) (\(status)).")
-        }
     }
 
     func requestKeyframe() {
@@ -199,6 +230,10 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             SCFrameStatus(rawValue: status) == .complete else { return }
 
         guard frameLimit.map({ submitted < $0 }) ?? true else { return }
+        if codec == .hevcMain10 && !Self.isHDRImage(image) {
+            fail("ScreenCaptureKit did not provide 10-bit BT.2020 PQ video.")
+            return
+        }
         let statusCode = VTCompressionSessionEncodeFrame(
             encoder, imageBuffer: image, presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sample),
             duration: CMSampleBufferGetDuration(sample), frameProperties: nextFrameProperties(), sourceFrameRefcon: nil,
@@ -213,6 +248,13 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             // VideoToolbox can hold the final frame until the session is flushed.
             completion.yield(())
         }
+    }
+
+    private static func isHDRImage(_ image: CVImageBuffer) -> Bool {
+        CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            && (CVBufferCopyAttachment(image, kCVImageBufferColorPrimariesKey, nil) as? String) == kCVImageBufferColorPrimaries_ITU_R_2020 as String
+            && (CVBufferCopyAttachment(image, kCVImageBufferTransferFunctionKey, nil) as? String) == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String
+            && (CVBufferCopyAttachment(image, kCVImageBufferYCbCrMatrixKey, nil) as? String) == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -277,7 +319,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
                 description, parameterSetIndex: index, parameterSetPointerOut: pointer, parameterSetSizeOut: size,
                 parameterSetCountOut: count, nalUnitHeaderLengthOut: length
             )
-        case .hevc:
+        case .hevc, .hevcMain10:
             CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                 description, parameterSetIndex: index, parameterSetPointerOut: pointer, parameterSetSizeOut: size,
                 parameterSetCountOut: count, nalUnitHeaderLengthOut: length
@@ -581,7 +623,10 @@ private struct Capture {
                 throw CaptureFailure("Screen capture requires macOS 13 or newer.")
             }
             if arguments == ["--encoder-capabilities"] {
-                print(supportsHEVC() ? "h264 hevc" : "h264")
+                var supported: [Codec] = [.h264]
+                if supportsEncoder(.hevc) { supported.append(.hevc) }
+                if Codec.supportsHDRCapture && supportsEncoder(.hevcMain10) { supported.append(.hevcMain10) }
+                print(supported.map(\.rawValue).joined(separator: " "))
                 return
             }
             if arguments == ["--list-displays"] {
@@ -673,22 +718,29 @@ private struct Capture {
         try FileHandle.standardOutput.write(contentsOf: Data([10]))
     }
 
-    private static func supportsHEVC() -> Bool {
+    private static func supportsEncoder(_ codec: Codec) -> Bool {
         var session: VTCompressionSession?
         let status = VTCompressionSessionCreate(
-            allocator: nil, width: 1280, height: 720, codecType: Codec.hevc.type,
-            encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
+            allocator: nil, width: 1280, height: 720, codecType: codec.type,
+            encoderSpecification: codec.encoderSpecification, imageBufferAttributes: codec.imageBufferAttributes,
+            compressedDataAllocator: nil,
             outputCallback: nil, refcon: nil, compressionSessionOut: &session
         )
         guard status == noErr, let session else { return false }
         defer { VTCompressionSessionInvalidate(session) }
-        return VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
-                                    value: Codec.hevc.profile) == noErr
-            && VTCompressionSessionPrepareToEncodeFrames(session) == noErr
+        do {
+            try codec.configureProfile(session)
+            return VTCompressionSessionPrepareToEncodeFrames(session) == noErr
+        } catch {
+            return false
+        }
     }
 
     @available(macOS 13.0, *)
     private static func run(_ options: Options) async throws {
+        if options.codec == .hevcMain10 && !Codec.supportsHDRCapture {
+            throw CaptureFailure("HDR screen capture requires Apple Silicon and macOS 15 or newer.")
+        }
         let allowed = CGPreflightScreenCaptureAccess()
         guard allowed || (options.requestAccess && CGRequestScreenCaptureAccess()) else {
             throw CaptureFailure(
@@ -706,12 +758,19 @@ private struct Capture {
         let height = options.height ?? (CGDisplayPixelsHigh(displayID) & ~1)
         try Options.validateSize(width: width, height: height)
 
-        let configuration = SCStreamConfiguration()
+        let configuration: SCStreamConfiguration
+        if #available(macOS 15.0, *), options.codec == .hevcMain10 {
+            configuration = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
+            configuration.colorSpaceName = CGColorSpace.itur_2100_PQ
+            configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+        } else {
+            configuration = SCStreamConfiguration()
+        }
         configuration.width = width
         configuration.height = height
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(options.fps))
         configuration.queueDepth = 4
-        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        configuration.pixelFormat = options.codec.pixelFormat
         configuration.showsCursor = true
 
         let (events, completion) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))

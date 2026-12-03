@@ -570,6 +570,12 @@ impl Sessions {
             "Selected display is unavailable"
         );
         let mode = Mode::parse(query.get("mode").context("missing video mode")?)?;
+        let hdr = match query.get("hdrMode").map(String::as_str) {
+            None => None,
+            Some("0") => Some(false),
+            Some("1") if self.codecs.hevc >= 3 => Some(true),
+            Some(_) => bail!("unsupported requested dynamic range"),
+        };
         let key = Zeroizing::new(parse_key(&query)?);
         let key_id: i64 = query
             .get("rikeyid")
@@ -682,6 +688,7 @@ impl Sessions {
             application,
             resumable: resumable.clone(),
             codecs: self.codecs,
+            hdr,
             capture_state: capture_state.clone(),
             switch_requests,
             key,
@@ -875,13 +882,13 @@ impl Mode {
         if encryption & 7 != 7 {
             return Err(403);
         }
-        let codec = match offer.codec {
-            0 => Codec::Avc,
-            1 if codecs.hevc >= 2 => Codec::Hevc,
+        let codec = match (offer.codec, offer.hdr) {
+            (0, 0) => Codec::Avc,
+            (1, 0) if codecs.hevc >= 2 => Codec::Hevc,
+            (1, 1) if codecs.hevc >= 3 => Codec::HevcMain10,
             _ => return Err(461),
         };
-        if offer.hdr != 0
-            || offer.chroma != 0
+        if offer.chroma != 0
             || offer.width != i64::from(self.width)
             || offer.height != i64::from(self.height)
             || offer.fps != i64::from(self.fps)
@@ -918,6 +925,7 @@ struct Session {
     application: Option<Application>,
     resumable: Arc<AtomicBool>,
     codecs: CodecSupport,
+    hdr: Option<bool>,
     capture_state: Arc<Mutex<CaptureState>>,
     switch_requests: mpsc::Receiver<SwitchRequest>,
     key: Zeroizing<[u8; 16]>,
@@ -1054,16 +1062,27 @@ impl Session {
                         404
                     }
                 }
-                "ANNOUNCE" if setup == 7 => match mode.negotiate(request.body, self.codecs) {
-                    Ok(mode) => {
-                        offer = Some(mode);
-                        200
+                "ANNOUNCE" if setup == 7 => {
+                    match mode.negotiate(request.body, self.codecs).and_then(|mode| {
+                        if self
+                            .hdr
+                            .is_some_and(|requested| requested != (mode.codec == Codec::HevcMain10))
+                        {
+                            Err(461)
+                        } else {
+                            Ok(mode)
+                        }
+                    }) {
+                        Ok(mode) => {
+                            offer = Some(mode);
+                            200
+                        }
+                        Err(status) => {
+                            offer = None;
+                            status
+                        }
                     }
-                    Err(status) => {
-                        offer = None;
-                        status
-                    }
-                },
+                }
                 "PLAY" if offer.is_some() => {
                     play = true;
                     200
@@ -1083,7 +1102,8 @@ impl Session {
                 continue;
             }
             if play {
-                self.control.activate();
+                self.control
+                    .activate(offer.is_some_and(|mode| mode.codec == Codec::HevcMain10));
                 return Ok(offer);
             }
         }
@@ -1110,6 +1130,18 @@ impl Session {
                 break target;
             }
         };
+        if offer.codec == Codec::HevcMain10 {
+            while !self.control.connected() {
+                if self.stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "HDR control peer did not authenticate"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let initial = self.capture_state.lock().unwrap().output;
         let mut capture = CaptureWorker::start(
             &self.capture,
@@ -1522,7 +1554,7 @@ fn decoder_start(codec: Codec, frame: &[u8]) -> bool {
             .then(|| frame.get(offset + 3))
             .flatten()
             .map(|&header| {
-                if codec == Codec::Hevc {
+                if codec.is_hevc() {
                     (header >> 1) & 63
                 } else {
                     header & 31
@@ -1533,7 +1565,7 @@ fn decoder_start(codec: Codec, frame: &[u8]) -> bool {
         Codec::Avc => {
             kinds.next() == Some(7) && kinds.next() == Some(8) && kinds.any(|kind| kind == 5)
         }
-        Codec::Hevc => {
+        Codec::Hevc | Codec::HevcMain10 => {
             kinds.next() == Some(32)
                 && kinds.next() == Some(33)
                 && kinds.next() == Some(34)
@@ -1816,7 +1848,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn negotiation_accepts_only_probed_sdr_codecs() {
+    fn negotiation_accepts_only_probed_codecs_and_dynamic_range() {
         let mode = Mode::parse("1280x720x30").unwrap();
         let offer = concat!(
             "a=x-nv-audio.surround.numChannels:2\n",
@@ -1848,6 +1880,17 @@ pub(crate) mod tests {
         );
         let hdr_offer = format!("{hevc_offer}a=x-nv-video[0].dynamicRangeMode:1\n");
         assert_eq!(mode.negotiate(&hdr_offer, hevc).err(), Some(461));
+        let main10 = CodecSupport { hevc: 3, ..hevc };
+        assert_eq!(
+            mode.negotiate(&hdr_offer, main10).unwrap().codec,
+            Codec::HevcMain10
+        );
+        assert_eq!(
+            mode.negotiate(&hevc_offer, main10).unwrap().codec,
+            Codec::Hevc
+        );
+        let avc_hdr = format!("{offer}a=x-nv-video[0].dynamicRangeMode:1\n");
+        assert_eq!(mode.negotiate(&avc_hdr, main10).err(), Some(461));
         let av1_offer = format!("{offer}a=x-nv-vqos[0].bitStreamFormat:2\n");
         assert_eq!(mode.negotiate(&av1_offer, hevc).err(), Some(461));
     }

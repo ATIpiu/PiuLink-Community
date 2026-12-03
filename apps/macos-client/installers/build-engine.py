@@ -3,6 +3,7 @@ import argparse
 import json
 import plistlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -71,6 +72,7 @@ def main():
     brand_engine(source, out / "PiuLink.iconset")
     run("git", "apply", Path(__file__).with_name("receiver-headless-loopback.patch").resolve(), cwd=source)
     run("git", "apply", Path(__file__).with_name("receiver-ipv6.patch").resolve(), cwd=source)
+    run("git", "apply", Path(__file__).with_name("receiver-hdr-loopback.patch").resolve(), cwd=source)
     lib = source / "PiuLinkCore"
     run(sys.executable, CORE / "apple.py", "macos", lib)
     with (source / "app/app.pro").open("a") as f:
@@ -88,6 +90,14 @@ def main():
         if not all(name in symbols.split() for name in ("_pl_video_recover", "_pl_rtsp_parse", "_pl_block_readiness", "_pl_audio_recover", "_pl_frame_stage", "_pl_nal_fragment_policy")):
             raise RuntimeError(f"Rust media symbols missing from {arch} client")
     run("macdeployqt", app, "-qmldir=" + str(source / "app"), "-appstore-compliant")
+    # The deployed receiver must resolve Qt from its bundle, even on a machine
+    # that happens to have the build SDK at the original absolute path.
+    qt_libs = Path(subprocess.check_output(["qmake", "-query", "QT_INSTALL_LIBS"], text=True).strip()).resolve()
+    commands = subprocess.check_output(["xcrun", "otool", "-l", binary], text=True)
+    rpaths = re.findall(r"^\s*cmd LC_RPATH\s*\n\s*cmdsize \d+\s*\n\s*path (.+?) \(offset \d+\)$", commands, re.MULTILINE)
+    for rpath in dict.fromkeys(rpaths):
+        if rpath.startswith("/") and Path(rpath).resolve() == qt_libs:
+            run("xcrun", "install_name_tool", "-delete_rpath", rpath, binary)
     # The offscreen platform is used only by the isolated loopback fixture.
     qt_plugins = Path(subprocess.check_output(["qmake", "-query", "QT_INSTALL_PLUGINS"], text=True).strip())
     offscreen = app / "Contents/PlugIns/platforms/libqoffscreen.dylib"

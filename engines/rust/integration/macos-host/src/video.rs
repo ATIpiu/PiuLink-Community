@@ -10,6 +10,7 @@ use crate::{
 pub enum Codec {
     Avc,
     Hevc,
+    HevcMain10,
 }
 
 impl Codec {
@@ -17,7 +18,12 @@ impl Codec {
         match self {
             Self::Avc => "h264",
             Self::Hevc => "hevc",
+            Self::HevcMain10 => "hevc-main10",
         }
+    }
+
+    pub fn is_hevc(self) -> bool {
+        !matches!(self, Self::Avc)
     }
 }
 
@@ -88,7 +94,7 @@ impl Packetizer {
             pl_nal_idr(
                 access_unit.as_ptr(),
                 access_unit.len() as u32,
-                self.codec == Codec::Hevc,
+                self.codec.is_hevc(),
                 false,
             )
         };

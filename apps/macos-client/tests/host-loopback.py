@@ -130,6 +130,8 @@ def main():
     parser.add_argument("--headless", action="store_true", help="decode synthetic video without a desktop display")
     parser.add_argument("--ipv6", action="store_true", help="run the Host and Client over IPv6 loopback")
     parser.add_argument("--codec", choices=("h264", "hevc"), default="h264")
+    parser.add_argument("--verify-hdr", action="store_true",
+                        help="verify authenticated HDR signaling and decode a synthetic HEVC Main10 PQ stream")
     parser.add_argument("--display-id", type=int, help="capture a specific active macOS display")
     parser.add_argument("--verify-audio", action="store_true",
                         help="verify decoded synthetic stereo audio in headless mode, or play a brief quiet system test tone")
@@ -151,6 +153,8 @@ def main():
     client = helpers / "PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
     if args.headless and (args.display_id is not None or args.port == 47989):
         parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
+    if args.verify_hdr and (not args.headless or args.codec != "hevc"):
+        parser.error("HDR verification requires --headless and --codec hevc.")
     if args.verify_protected_access and not args.headless:
         parser.error("Protected-access verification requires --headless and a temporary profile.")
     if args.verify_physical_display_mode and not args.verify_protected_access:
@@ -174,6 +178,9 @@ def main():
         env = dict(os.environ, HOME=temporary, CFFIXED_USER_HOME=temporary,
                    XDG_CONFIG_HOME=str(home / "config"), XDG_DATA_HOME=str(home / "data"),
                    SDL_AUDIODRIVER="dummy")
+        env.pop("PIULINK_TEST_HEADLESS_HDR", None)
+        if args.verify_hdr:
+            env["PIULINK_TEST_HEADLESS_HDR"] = "1"
         mode_state = home / "fixture-display-mode"
         env.pop("PIULINK_TEST_PHYSICAL_MODE_STATE", None)
         if args.verify_physical_display_mode:
@@ -278,9 +285,10 @@ def main():
                     lease = protected_access.prepare()
                 decoder = ["--video-decoder", "software", "--no-vsync", "--no-frame-pacing",
                            "--audio-config", "stereo"] if args.headless else []
+                hdr = ["--hdr"] if args.verify_hdr else []
                 process = launch(client, "stream", endpoint, "Desktop", "--720", "--fps", "30",
                                  "--video-codec", codec, "--display-mode", "windowed", "--no-quit-after",
-                                 *decoder, qt_command=True, display_lease=lease)
+                                 *decoder, *hdr, qt_command=True, display_lease=lease)
                 server.expect(r"^Streaming to ", 40)
                 if args.headless:
                     process.expect(r"^PIULINK_TEST_HEADLESS_FRAME_DECODED$", 20)
@@ -290,6 +298,9 @@ def main():
                     server.expect(r"^PIULINK_TEST_HEADLESS_INPUT_RECEIVED$", 12)
                     if args.verify_audio:
                         process.expect(r"^PIULINK_TEST_HEADLESS_AUDIO_DECODED$", 12, include_seen=True)
+                    if args.verify_hdr:
+                        process.expect(r"^PIULINK_TEST_HEADLESS_HDR_CONTROL$", 12, include_seen=True)
+                        process.expect(r"^PIULINK_TEST_HEADLESS_HDR_FRAME_DECODED$", 12, include_seen=True)
                 return process, lease
 
             playback, lease = start_desktop()
@@ -298,6 +309,8 @@ def main():
                 print("Host received the Client's authenticated synthetic mouse movement", flush=True)
                 if args.verify_audio:
                     print("Loopback Client decoded the Host's distinct synthetic stereo tones without audio output", flush=True)
+                if args.verify_hdr:
+                    print("Client received authenticated HDR control and decoded 10-bit BT.2020 PQ video", flush=True)
             else:
                 print(f"Loopback Client received and parsed the bundled Rust Host's {codec} desktop stream", flush=True)
             if args.verify_audio and not args.headless:
