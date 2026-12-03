@@ -3022,20 +3022,33 @@ impl Host {
                 }
             }
             ("/appasset", Some(cert)) => {
-                let cover = args
-                    .get("appid")
-                    .and_then(|id| id.parse::<i32>().ok())
-                    .and_then(|id| {
-                        self.catalog
-                            .cover(id, self.sessions.capture_path())
-                            .ok()
-                            .flatten()
-                    });
-                let _access = self.access.lock().unwrap();
-                if self.admitted(cert)? {
-                    return reply(stream, "image/png", cover.as_deref().unwrap_or(DESKTOP_ART));
+                let admitted = {
+                    let _access = self.access.lock().unwrap();
+                    self.admitted(cert)?
+                };
+                if admitted {
+                    let id = args.get("appid").and_then(|id| id.parse::<i32>().ok());
+                    let cover = id
+                        .filter(|id| *id != crate::applications::DESKTOP)
+                        .and_then(|id| {
+                            self.catalog
+                                .cover(id, self.sessions.capture_path())
+                                .ok()
+                                .flatten()
+                        });
+                    let _access = self.access.lock().unwrap();
+                    if !self.admitted(cert)? {
+                        (403, String::new())
+                    } else if id == Some(crate::applications::DESKTOP) {
+                        return reply(stream, "image/png", DESKTOP_ART);
+                    } else if let Some(cover) = cover {
+                        return reply(stream, "image/png", &cover);
+                    } else {
+                        (404, String::new())
+                    }
+                } else {
+                    (403, String::new())
                 }
-                (403, String::new())
             }
             ("/launch" | "/resume", Some(cert)) => {
                 self.launch(cert, local, remote, args, path == "/resume")?
@@ -4937,10 +4950,20 @@ mod tests {
             .unwrap();
             stream.into_inner().split_off(request_len)
         };
-        for suffix in ["", "?appid=1", "?appid=unknown", "?appid=20260824"] {
-            let reply = asset(&host, suffix, Some(client_cert.as_ref()));
-            assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"));
-            assert!(reply.ends_with(DESKTOP_ART));
+        let desktop = asset(&host, "?appid=1", Some(client_cert.as_ref()));
+        assert!(desktop.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"));
+        assert!(desktop.ends_with(DESKTOP_ART));
+        let path = directory.path().join("No cover.app");
+        fs::create_dir_all(path.join("Contents")).unwrap();
+        fs::write(path.join("Contents/Info.plist"), "<plist><dict/></plist>").unwrap();
+        let published = host
+            .catalog
+            .publish(&json!({"name":"No cover","path":path}).to_string())
+            .unwrap();
+        let missing_cover = format!("?appid={}", published[1].id);
+        for suffix in ["", "?appid=unknown", "?appid=20260824", &missing_cover] {
+            let response = asset(&host, suffix, Some(client_cert.as_ref()));
+            assert!(response.ends_with(b"<root status_code=\"404\"></root>"));
         }
         assert!(asset(&host, "?appid=1", None).ends_with(b"<root status_code=\"403\"></root>"));
         for (action, status, error) in [

@@ -67,6 +67,7 @@ def main():
         apply_patch("prepair-companion-route", "--unidiff-zero")
         apply_patch("host-reachability")
         apply_patch("host-help")
+        apply_patch("published-app-label")
         apply_patch("stream-keyboard-focus", "--unidiff-zero")
         apply_patch("direct-first-invite")
         apply_patch("scan-host-invitation", "--unidiff-zero")
