@@ -1,6 +1,7 @@
 """Build a universal PiuLink streaming process for the macOS app bundle."""
 import argparse
 import json
+import os
 import plistlib
 from pathlib import Path
 import re
@@ -52,35 +53,15 @@ def brand_engine(source, iconset):
     session.write_text(session.read_text().replace(' + " - Moonlight"', ' + " - PiuLink"'))
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("output", type=Path)
-    args = parser.parse_args()
-    out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    source = out / "source"
-    manifest = json.loads(Path(__file__).with_name("receiver-upstream.json").read_text())
-    run("git", "init", "-q", source)
-    run("git", "fetch", "--depth=1", manifest["repository"], manifest["commit"], cwd=source)
-    run("git", "checkout", "--detach", "FETCH_HEAD", cwd=source)
-    run("git", "submodule", "update", "--init", "--recursive", "--depth=1", cwd=source)
-    run("git", "apply", Path(__file__).with_name("receiver-geometry.patch").resolve(), cwd=source)
-    run(sys.executable, ROOT / "packages/client-security/prepare.py", "macos", source)
-    run(sys.executable, CORE / "client.py", "macos", source / "moonlight-common-c/moonlight-common-c/src")
-    run(sys.executable, ROOT / "packages/client-core/qt-access/prepare.py", source)
-    run(sys.executable, ROOT / "packages/client-core/key-mapping/prepare-qt.py", source)
-    brand_engine(source, out / "PiuLink.iconset")
-    run("git", "apply", Path(__file__).with_name("receiver-headless-loopback.patch").resolve(), cwd=source)
-    run("git", "apply", Path(__file__).with_name("receiver-ipv6.patch").resolve(), cwd=source)
-    run("git", "apply", Path(__file__).with_name("receiver-hdr-loopback.patch").resolve(), cwd=source)
-    run("git", "apply", Path(__file__).with_name("receiver-surround-loopback.patch").resolve(), cwd=source)
-    lib = source / "PiuLinkCore"
-    run(sys.executable, CORE / "apple.py", "macos", lib)
-    with (source / "app/app.pro").open("a") as f:
-        f.write('\nmacx: LIBS += "$$PWD/../PiuLinkCore/libpiulink_stream_core.a"\n')
-    build = out / "qt"
+def compile_receiver(source, build, out):
     build.mkdir()
-    run("qmake", source / "moonlight-qt.pro", "QMAKE_APPLE_DEVICE_ARCHS=x86_64 arm64", cwd=build)
+    qmake_options = ["QMAKE_APPLE_DEVICE_ARCHS=x86_64 arm64"]
+    if sdk := os.environ.get("SDKROOT"):
+        sdk_path = subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True).strip()
+        sdk_version = subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-version"], text=True).strip()
+        qmake_options.extend((f"QMAKE_MAC_SDK.macosx.Path={sdk_path}",
+                              f"QMAKE_MAC_SDK.macosx.SDKVersion={sdk_version}"))
+    run("qmake", source / "moonlight-qt.pro", *qmake_options, cwd=build)
     run("make", "-j4", "release", cwd=build)
     app = build / "app/PiuLinkStream.app"
     # Check both slices of the actual process before shipping its dependencies.
@@ -107,7 +88,37 @@ def main():
     for arch in ("x86_64", "arm64"):
         run("xcrun", "lipo", binary, "-verify_arch", arch)
         run("xcrun", "lipo", offscreen, "-verify_arch", arch)
+    run("codesign", "--force", "--deep", "--sign", "-", app)
     run("ditto", app, out / "PiuLinkStream.app")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    source = out / "source"
+    manifest = json.loads(Path(__file__).with_name("receiver-upstream.json").read_text())
+    run("git", "init", "-q", source)
+    run("git", "fetch", "--depth=1", manifest["repository"], manifest["commit"], cwd=source)
+    run("git", "checkout", "--detach", "FETCH_HEAD", cwd=source)
+    run("git", "submodule", "update", "--init", "--recursive", "--depth=1", cwd=source)
+    run("git", "apply", Path(__file__).with_name("receiver-geometry.patch").resolve(), cwd=source)
+    run(sys.executable, ROOT / "packages/client-security/prepare.py", "macos", source)
+    run(sys.executable, CORE / "client.py", "macos", source / "moonlight-common-c/moonlight-common-c/src")
+    run(sys.executable, ROOT / "packages/client-core/qt-access/prepare.py", source)
+    run(sys.executable, ROOT / "packages/client-core/key-mapping/prepare-qt.py", source)
+    brand_engine(source, out / "PiuLink.iconset")
+    run("git", "apply", Path(__file__).with_name("receiver-headless-loopback.patch").resolve(), cwd=source)
+    run("git", "apply", Path(__file__).with_name("receiver-ipv6.patch").resolve(), cwd=source)
+    run("git", "apply", Path(__file__).with_name("receiver-hdr-loopback.patch").resolve(), cwd=source)
+    run("git", "apply", Path(__file__).with_name("receiver-surround-loopback.patch").resolve(), cwd=source)
+    lib = source / "PiuLinkCore"
+    run(sys.executable, CORE / "apple.py", "macos", lib)
+    with (source / "app/app.pro").open("a") as f:
+        f.write('\nmacx: LIBS += "$$PWD/../PiuLinkCore/libpiulink_stream_core.a"\n')
+    compile_receiver(source, out / "qt", out)
 
 
 if __name__ == "__main__":

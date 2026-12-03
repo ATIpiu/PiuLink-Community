@@ -76,6 +76,8 @@ python3 apps/macos-client/installers/build-bundle.py ./artifacts/mac-build --run
 
 重用接收器时，可通过 `--opus-archive <Moonlight Qt 检出>/libs/mac/lib/libopus.a` 加入 Host 环绕声编码器。该静态库需要包含所构建的架构。
 
+若默认 SDK 已移除 Qt 6.7.3 使用的 AGL 框架，构建时可将 `SDKROOT` 指向已安装的兼容 macOS SDK，例如 macOS 15.4 SDK。
+
 在 Mac 图形会话中可用随包的两个引擎做同机回环，验证 PIN 配对、音视频传输和设备管理。测试使用临时主机配置，仅绑定到回环地址。运行前请停止正在监听默认端口的 Host。
 
 ```sh
