@@ -38,7 +38,7 @@
 +    }
 +#endif
      
-@@ -148,2 +173,105 @@
+@@ -148,2 +173,119 @@
 
 +#if !TARGET_OS_TV
 +static UILabel *PLSettingsLabel(NSString *title, UIFontTextStyle style, UIColor *color) {
@@ -68,6 +68,20 @@
 +    UILabel *label = PLSettingsLabel(title, UIFontTextStyleSubheadline, PLClientMuted());
 +    if (control.accessibilityLabel.length == 0) {
 +        control.accessibilityLabel = title;
++    }
++    if ([NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"]) {
++        NSDictionary<NSString *, NSString *> *segmentTitles = @{
++            @"Auto": @"自动", @"Custom": @"自定", @"Full": @"全屏", @"Safe Area": @"安全区",
++            @"Lowest Latency": @"最低延迟", @"Smoothest Video": @"画面流畅",
++            @"No": @"关", @"Yes": @"开", @"Off": @"关闭", @"Simple": @"简洁", @"Single": @"单手柄",
++            @"Touchpad": @"触控板", @"Touchscreen": @"直接触控",
++            @"Unsupported on this device": @"此设备不支持",
++        };
++        for (NSUInteger index = 0; index < control.numberOfSegments; ++index) {
++            NSString *original = [control titleForSegmentAtIndex:index];
++            NSString *translated = original != nil ? segmentTitles[original] : nil;
++            if (translated != nil) [control setTitle:translated forSegmentAtIndex:index];
++        }
 +    }
 +    control.selectedSegmentTintColor = PLClientAccent();
 +    [control setTitleTextAttributes:@{NSForegroundColorAttributeName: PLClientInk()} forState:UIControlStateNormal];
