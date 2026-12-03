@@ -51,12 +51,13 @@ public partial class MainWindow
         if (_punchApproval != null) return false;
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _punchApproval = pending;
-        PunchApproval.Content = $"允许这台设备尝试连接 · {fingerprint[..12]}";
+        PunchApproval.Content = $"允许连接 · {fingerprint[..12]}";
         PunchApproval.Visibility = Visibility.Visible;
+        IncomingApprovalBanner.Visibility = Visibility.Visible;
         if (!IsVisible) ShowAccessCenter();
         try { return await pending.Task.WaitAsync(TimeSpan.FromSeconds(20),token); }
         catch (TimeoutException) { return false; }
-        finally { PunchApproval.Visibility = Visibility.Collapsed; _punchApproval = null; }
+        finally { IncomingApprovalBanner.Visibility = Visibility.Collapsed; PunchApproval.Visibility = Visibility.Collapsed; _punchApproval = null; }
     }
 
     private void ApprovePunch_Click(object sender,RoutedEventArgs e) => _punchApproval?.TrySetResult(true);
@@ -159,6 +160,7 @@ public partial class MainWindow
                         try { access.Authority.SetInvitation(inviteSecret, DateTimeOffset.UtcNow.AddMinutes(2)); }
                         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(inviteSecret); }
                         _publishedInvite = invite;
+                        UpdateOverviewQr(invite);
                         InviteButton.Content = "复制邀请链接";
                         InviteButton.IsEnabled = true;
                         RefreshInviteRoute();
@@ -191,6 +193,7 @@ public partial class MainWindow
                         InviteStatus.Text = access is null ? "邀请已开启。首次连接仍需在本机确认配对。" : "邀请已开启。仅向认识的人分享。";
                     }
                     _publishedInvite = invite;
+                    UpdateOverviewQr(invite);
                     InviteButton.Content = "复制邀请链接";
                     RefreshInviteRoute();
                     InviteButton.IsEnabled = true;
@@ -199,6 +202,7 @@ public partial class MainWindow
                 {
                     PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("signal", error);
                     _publishedInvite = null;
+                    UpdateOverviewQr(null);
                     HideInviteLink();
                     InviteButton.IsEnabled = false;
                     InviteStatus.Text = "登记失败，请检查本机服务和网络。30 秒后自动重试。";
@@ -232,6 +236,7 @@ public partial class MainWindow
             _inviteSession?.Cancel();
             _inviteSession = null;
             _publishedInvite = null;
+            UpdateOverviewQr(null);
             HideInviteLink();
             StopInviteButton.Visibility = Visibility.Collapsed;
             InviteButton.Content = "开启邀请";

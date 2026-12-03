@@ -113,6 +113,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         ConfigureArtwork();
+        InitializeUiEnhancements();
         Loaded += (_, _) => RestoreInvite();
         Closed += (_, _) => _inviteSession?.Cancel();
         // One-time cleanup for the retired paired PowerShell server preference.
@@ -276,6 +277,7 @@ public partial class MainWindow : Window
             _pendingDisplaySettingsTimer.Stop();
             _displayAutoSaveCancellation?.Cancel();
             _displayAutoSaveCancellation?.Dispose();
+            _trayFlyout?.ForceClose();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _displayCompanion.Dispose();
@@ -532,9 +534,10 @@ public partial class MainWindow : Window
         SunshineNativeStatusText.Foreground = StateBrush(snapshot.Sunshine.State);
         BindMessage(SunshineNativeStatusDetail, TextBlock.TextProperty,
             sunshineInstalled ? "Engine.Present" : "Engine.Missing");
-        SunshineInstallCard.Visibility = sunshineInstalled
+        SunshineInstallCard.Visibility = sunshineInstalled || PairedDisplaySecurity.IsRustHost
             ? Visibility.Collapsed
             : Visibility.Visible;
+        ApplyRustHostPresentation();
         UpdateSunshineConnectionAction(isBusy: false);
         if (!sunshineInstalled)
         {
@@ -761,10 +764,15 @@ public partial class MainWindow : Window
 
         var icon = new Forms.NotifyIcon
         {
-            ContextMenuStrip = menu,
+            ContextMenuStrip = SystemParameters.HighContrast ? menu : null,
             Icon = CreatePiuLinkIcon(),
             Text = "PiuLink",
             Visible = true
+        };
+        icon.MouseUp += (_, args) =>
+        {
+            if (SystemParameters.HighContrast && args.Button == Forms.MouseButtons.Right) return;
+            Dispatcher.Invoke(ShowTrayFlyout);
         };
         icon.DoubleClick += (_, _) => Dispatcher.Invoke(OpenSuiteHome);
         return (icon, networkItem, sunshineItem, autoStartItem, silentItem);
@@ -927,10 +935,12 @@ public partial class MainWindow : Window
         _trayIcon.Text = snapshot.IsReady
             ? "PiuLink Host · Ready"
             : "PiuLink Host · Needs attention";
+        _trayFlyout?.RefreshFromHost();
     }
 
     private void MainWindow_StateChanged(object? sender, EventArgs e)
     {
+        UpdateCaptionState();
         if (WindowState == WindowState.Minimized)
         {
             HideToTray(showHint: false);
@@ -1036,7 +1046,7 @@ public partial class MainWindow : Window
         if (wasHidden) _ = ConfigureMicrophoneDeviceAsync(automatic: true);
     }
 
-    private void RequestExit()
+    internal void RequestExit()
     {
         _exitRequested = true;
         Close();
@@ -1102,13 +1112,22 @@ public partial class MainWindow : Window
         if (OverviewPage != null) SwitchPage(HostPage.Overview);
     }
 
-    private void NetworkNav_Checked(object sender, RoutedEventArgs e) => SwitchPage(HostPage.PrivateNetwork);
+    private async void NetworkNav_Checked(object sender, RoutedEventArgs e)
+    {
+        SwitchPage(HostPage.PrivateNetwork);
+        await LoadWakeOnLanStatusAsync();
+    }
 
-    private void StreamingNav_Checked(object sender, RoutedEventArgs e) => SwitchPage(HostPage.StreamingHost);
+    private async void StreamingNav_Checked(object sender, RoutedEventArgs e)
+    {
+        SwitchPage(HostPage.StreamingHost);
+        await RefreshPairedDevicesListAsync();
+    }
 
     private async void DisplaysNav_Checked(object sender, RoutedEventArgs e)
     {
         SwitchPage(HostPage.Displays);
+        LoadVirtualDisplayStatus();
         if (_displayState is null)
         {
             await LoadDisplaySettingsAsync();
@@ -1117,16 +1136,22 @@ public partial class MainWindow : Window
 
     private void VirtualDisplayNav_Checked(object sender, RoutedEventArgs e)
     {
-        SwitchPage(HostPage.VirtualDisplay);
+        DisplaysNavButton.IsChecked = true;
+        SwitchPage(HostPage.Displays);
         LoadVirtualDisplayStatus();
+        SuperScreenSectionCard?.BringIntoView();
     }
 
-    private void AdvancedSettingsNav_Checked(object sender, RoutedEventArgs e) =>
-        SwitchPage(HostPage.AdvancedSettings);
+    private void AdvancedSettingsNav_Checked(object sender, RoutedEventArgs e)
+    {
+        DiagnosticsNavButton.IsChecked = true;
+        SwitchPage(HostPage.Diagnostics);
+    }
 
     private async void WakeOnLanNav_Checked(object sender, RoutedEventArgs e)
     {
-        SwitchPage(HostPage.WakeOnLan);
+        NetworkNavButton.IsChecked = true;
+        SwitchPage(HostPage.PrivateNetwork);
         await LoadWakeOnLanStatusAsync();
     }
 
@@ -1151,23 +1176,27 @@ public partial class MainWindow : Window
 
     private void SwitchPage(HostPage target)
     {
+        var normalized = target switch
+        {
+            HostPage.VirtualDisplay => HostPage.Displays,
+            HostPage.WakeOnLan => HostPage.PrivateNetwork,
+            HostPage.AdvancedSettings => HostPage.Diagnostics,
+            _ => target
+        };
         var previous = _currentPage;
-        _currentPage = target;
-        var (pageToShow, tab) = target switch
+        _currentPage = normalized;
+        var (pageToShow, tab) = normalized switch
         {
             HostPage.PrivateNetwork => (NetworkPage, NetworkNavButton),
             HostPage.StreamingHost => (SunshinePage, StreamingNavButton),
             HostPage.Displays => (DisplaysPage, DisplaysNavButton),
-            HostPage.VirtualDisplay => (VirtualDisplayPage, VirtualDisplayNavButton),
-            HostPage.WakeOnLan => (WakeOnLanPage, WakeOnLanNavButton),
-            HostPage.AdvancedSettings => (AdvancedSettingsPage, AdvancedSettingsNavButton),
             HostPage.Diagnostics => (DiagnosticsPage, DiagnosticsNavButton),
             _ => (OverviewPage, OverviewNavButton)
         };
 
         NavMarker.Track(tab);
         PageArtwork.Symbol = (HostSymbol)tab.Tag;
-        UpdatePageHeader(target);
+        UpdatePageHeader(normalized);
 
         if (pageToShow.Visibility == Visibility.Visible)
         {
@@ -1191,7 +1220,7 @@ public partial class MainWindow : Window
         }
 
         pageToShow.Visibility = Visibility.Visible;
-        AnimatePageIn(pageToShow, target > previous ? 1 : -1);
+        AnimatePageIn(pageToShow, normalized > previous ? 1 : -1);
     }
 
     private void ConfigureArtwork()
@@ -1232,7 +1261,7 @@ public partial class MainWindow : Window
 
         PageTitle.Text = LocalizationService.Instance.Translate(titleKey);
         PageSubtitle.Text = LocalizationService.Instance.Translate(subtitleKey);
-        PageSubtitle.Visibility = target == HostPage.Overview ? Visibility.Collapsed : Visibility.Visible;
+        PageSubtitle.Visibility = Visibility.Visible;
     }
 
     private int _wakeInspection;
@@ -2151,6 +2180,7 @@ public partial class MainWindow : Window
         {
             _displayState = null;
             InventoryDisplayList.ItemsSource = null;
+            RenderDisplayTopologyVisual(null);
             DisplayInventoryStatusText.Text = "Setup required";
             DisplayInventoryStatusDetail.Text = "Set up secure Sunshine control before choosing a streaming display.";
             DisplayInventoryStatusDot.Background = ResourceBrush("WarningBrush");
@@ -2185,6 +2215,7 @@ public partial class MainWindow : Window
                 credential.Secret);
             state = WithActiveCapture(state, DisplayRecoveryJournal.Read());
             _displayState = state;
+            RenderDisplayTopologyVisual(state);
 
             InventoryDisplayList.ItemsSource = state.Displays
                 .OrderByDescending(display => display.IsPrimary)
@@ -2297,6 +2328,7 @@ public partial class MainWindow : Window
         {
             _displayState = null;
             InventoryDisplayList.ItemsSource = null;
+            RenderDisplayTopologyVisual(null);
             DisplayInventoryStatusText.Text = "Unavailable";
             ShowEngineFailure(DisplayInventoryStatusDetail, exception);
             DisplayInventoryStatusDot.Background = ResourceBrush("ErrorBrush");
@@ -3619,6 +3651,8 @@ public partial class MainWindow : Window
         EndSunshineSessionButton.IsEnabled = overview.HasRetainedApplication;
         UpdateConfigurationSaveAvailability();
         UpdateDisplayControls();
+        UpdateLiveSessionBanner(overview);
+        _ = RefreshPairedDevicesListAsync();
     }
 
     private void ShowUnknownSessionState()
@@ -3629,6 +3663,7 @@ public partial class MainWindow : Window
         UpdateConfigurationSaveAvailability();
         EndSunshineSessionButton.IsEnabled = false;
         EndSunshineSessionButton.Visibility = Visibility.Collapsed;
+        UpdateLiveSessionBanner(null);
     }
 
     private async void EndSunshineSession_Click(object sender, RoutedEventArgs e)
