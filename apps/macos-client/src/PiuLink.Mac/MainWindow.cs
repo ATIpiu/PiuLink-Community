@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using Avalonia;
 using Avalonia.Controls;
@@ -264,9 +266,11 @@ public sealed partial class MainWindow : Window
             if (StartupHostProbe is { } requestedHost)
             {
                 var endpoint = HostEndpoint.Parse(requestedHost);
-                var enrollment = await UnixAccessTarget.ReadEnrollmentAsync(endpoint, lifetime.Token);
-                status.Text = $"已连通 {endpoint.MoonlightTarget}。";
-                await LocalLog.WriteAsync($"Host probe reached {endpoint.MoonlightTarget} ({enrollment})");
+                var probe = await GameStreamHostProbe.ReadAsync(endpoint, lifetime.Token);
+                status.Text = probe.Ok ? $"已验证 {probe.Host} 的配对和应用列表。"
+                    : probe.Error is "not_paired" or "authentication_failed" ? "主机可达，请重新完成「配对或授权」。"
+                    : $"暂未验证 {endpoint.MoonlightTarget} 的连接。";
+                await LocalLog.WriteAsync($"Host probe {endpoint.MoonlightTarget}: {probe.Error ?? "paired"}");
             }
         });
         SetDisplayChoices(null);
@@ -700,25 +704,38 @@ public sealed partial class MainWindow : Window
                 // Older hosts can still be reached by the receiver's own discovery.
             }
         }
-        if (enrollment == UnixDeviceAccessEnrollment.Required)
+        async Task<IReadOnlyList<string>> ReadPairedApps()
         {
-            if (!await ConfirmAsync(this, "需要主机授权", $"请先获得「{SelectedHost().Name}」的授权，再读取它的应用列表。", "配对或授权"))
+            using var paired = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
+            return await paired.ListAppsAsync(lifetime.Token);
+        }
+        IReadOnlyList<string>? names = null;
+        bool existingPairRejected = false;
+        if (mac && (justAuthorized || enrollment == UnixDeviceAccessEnrollment.Enrolled))
+        {
+            try { names = await ReadPairedApps(); }
+            catch (Exception error) when (!justAuthorized && IsPairingRejected(error))
             {
-                status.Text = "可点击「配对或授权」完成首次连接。";
+                existingPairRejected = true;
+                await LocalLog.WriteAsync($"Host rejected the paired app list for {endpoint.MoonlightTarget}.");
+            }
+        }
+        if (enrollment == UnixDeviceAccessEnrollment.Required || existingPairRejected)
+        {
+            string message = existingPairRejected
+                ? $"「{SelectedHost().Name}」未接受这台 Mac 的现有配对。重新授权后可读取应用列表。"
+                : $"请先获得「{SelectedHost().Name}」的授权，再读取它的应用列表。";
+            if (!await ConfirmAsync(this, "需要主机授权", message, "配对或授权"))
+            {
+                status.Text = "可点击「配对或授权」后重试。";
                 return;
             }
             var permit = await RequestPermit(endpoint) ?? throw new IOException("主机未返回设备授权。");
             pendingPermit = (SelectedHost().Id, endpoint, permit, Environment.TickCount64);
-            justAuthorized = true;
             status.Text = "已获得主机授权，正在读取应用…";
+            names = await ReadPairedApps();
         }
-        IReadOnlyList<string> names;
-        if (mac && (justAuthorized || enrollment == UnixDeviceAccessEnrollment.Enrolled))
-        {
-            using var paired = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
-            names = await paired.ListAppsAsync(lifetime.Token);
-        }
-        else
+        if (names == null)
         {
             var result = await Engine().ListAppsAsync(endpoint, TimeSpan.FromSeconds(20), lifetime.Token);
             if (!result.IsSuccess) throw new InvalidOperationException("获取应用失败，请确认主机在线、已配对且网络可达。");
@@ -726,14 +743,18 @@ public sealed partial class MainWindow : Window
             if (mac && names.Count == 0)
             {
                 // The bundled Qt list can finish before the host update includes its apps.
-                using var paired = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
-                names = await paired.ListAppsAsync(lifetime.Token);
+                names = await ReadPairedApps();
             }
         }
         apps.ItemsSource = names;
         apps.SelectedItem = names.FirstOrDefault(n => n == selected) ?? names.FirstOrDefault();
         status.Text = names.Count > 0 ? "选择应用即可连接。" : "主机尚未发布应用，请在 Host 中检查应用设置。";
     }
+
+    internal static bool IsPairingRejected(Exception error) => error is AuthenticationException or
+        HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } or
+        HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden };
+
     private async Task Stream()
     {
         if (!await ConfirmPeer(false)) return;

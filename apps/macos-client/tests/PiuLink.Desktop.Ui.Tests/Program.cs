@@ -41,6 +41,10 @@ internal static class Program
     private static async Task CheckAsync(string directory, CancellationToken token)
     {
         await MacHostLocalProbeTests.CheckAsync(token);
+        Check(MainWindow.IsPairingRejected(new HttpRequestException(HttpRequestError.SecureConnectionError)) &&
+            MainWindow.IsPairingRejected(new HttpRequestException(null, null, HttpStatusCode.Forbidden)) &&
+            !MainWindow.IsPairingRejected(new HttpRequestException(HttpRequestError.ConnectionError)),
+            "a reachable Host rejecting the stored pairing offers authorization, while connection failures stay distinct");
         var repository = new JsonHostRepository(Path.Combine(directory, "hosts.json"));
         var first = new HostProfile(Guid.NewGuid(), "示例主机 A", "192.0.2.1", DateTimeOffset.UtcNow,
             RecentApplications: ["Desktop"], DisplayId: "previous-screen",
