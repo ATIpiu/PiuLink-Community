@@ -7,7 +7,23 @@
 #if !TARGET_OS_TV
 #include <stdint.h>
 
-extern NSString *const PLSharedRustClientPreference;
+static NSString *const PLSharedRustClientPreference = @"PiuLink.SharedRustClient";
+
+static inline BOOL PLSharedRustClientEnabled(NSUserDefaults *defaults) {
+    return [defaults objectForKey:PLSharedRustClientPreference] == nil ||
+        [defaults boolForKey:PLSharedRustClientPreference];
+}
+
+static inline BOOL PLSharedRustMediaEligible(unsigned int formats, int audioConfiguration) {
+    const unsigned int supportedFormats = VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265;
+    return formats != 0 && !(formats & ~supportedFormats) &&
+        audioConfiguration == AUDIO_CONFIGURATION_STEREO;
+}
+
+static inline BOOL PLSharedRustHostSupportsSelectedVideo(unsigned int formats, unsigned int hostModes) {
+    return ((formats & VIDEO_FORMAT_H264) && (hostModes & SCM_H264)) ||
+        ((formats & VIDEO_FORMAT_H265) && (hostModes & SCM_HEVC));
+}
 bool PLRustSessionActive(void);
 int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     PCONNECTION_LISTENER_CALLBACKS listener, PDECODER_RENDERER_CALLBACKS video,
@@ -33,13 +49,14 @@ int PLSendHighResHScrollEvent(short clicks);
 int PLSendMultiControllerEvent(short slot, short mask, int buttons, unsigned char lt, unsigned char rt,
     short lx, short ly, short rx, short ry);
 
-// These event variants are not available through the current shared session ABI.
-#define PLGetHostFeatureFlags() (PLRustSessionActive() ? 0 : LiGetHostFeatureFlags())
-#define PLSendPenEvent(...) (PLRustSessionActive() ? LI_ERR_UNSUPPORTED : LiSendPenEvent(__VA_ARGS__))
-#define PLSendControllerArrivalEvent(...) (PLRustSessionActive() ? LI_ERR_UNSUPPORTED : LiSendControllerArrivalEvent(__VA_ARGS__))
-#define PLSendControllerBatteryEvent(...) (PLRustSessionActive() ? LI_ERR_UNSUPPORTED : LiSendControllerBatteryEvent(__VA_ARGS__))
-#define PLSendControllerMotionEvent(...) (PLRustSessionActive() ? LI_ERR_UNSUPPORTED : LiSendControllerMotionEvent(__VA_ARGS__))
-#define PLSendControllerTouchEvent(...) (PLRustSessionActive() ? LI_ERR_UNSUPPORTED : LiSendControllerTouchEvent(__VA_ARGS__))
+uint32_t PLGetHostFeatureFlags(void);
+int PLSendPenEvent(uint8_t event, uint8_t tool, uint8_t buttons, float x, float y,
+    float pressure, float major, float minor, uint16_t rotation, uint8_t tilt);
+int PLSendControllerArrivalEvent(uint8_t slot, uint16_t activeMask, uint8_t controllerType,
+    uint32_t buttons, uint16_t capabilities);
+int PLSendControllerBatteryEvent(uint8_t slot, uint8_t batteryState, uint8_t batteryPercentage);
+int PLSendControllerMotionEvent(uint8_t slot, uint8_t motionType, float x, float y, float z);
+int PLSendControllerTouchEvent(uint8_t slot, uint8_t event, uint32_t pointer, float x, float y, float pressure);
 #else
 #define PLRequestIdrFrame LiRequestIdrFrame
 #define PLGetEstimatedRttInfo LiGetEstimatedRttInfo

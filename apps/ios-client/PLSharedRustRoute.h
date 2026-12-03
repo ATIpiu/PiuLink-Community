@@ -1,26 +1,23 @@
 #pragma once
 
 #import <Foundation/Foundation.h>
-#include <arpa/inet.h>
+#if __has_include("../PiuLinkRust/integration/portable/piulink_portable.h")
+#include "../PiuLinkRust/integration/portable/piulink_portable.h"
+#else
+#include "piulink_portable.h"
+#endif
 #include <stdint.h>
 
-// Both ports describe the selected GameStream host. The caller parses the base
-// with Utils so an address without an explicit port keeps the standard route.
+// The Apple layer supplies addresses and ports from the selected Host record.
+// Keep endpoint validation in the shared Rust client.
 static inline BOOL PLSharedRustDirectRoute(NSString *address, NSUInteger httpPort, NSUInteger httpsPort) {
-    if (!address.length || httpPort <= 5 || httpPort > UINT16_MAX - 21 || httpsPort != httpPort - 5) return NO;
-
-    struct in_addr parsed;
-    if (inet_pton(AF_INET, address.UTF8String, &parsed) != 1) return NO;
-    uint32_t ip = ntohl(parsed.s_addr);
-    return (ip & 0xFF000000) == 0x0A000000 || (ip & 0xFFF00000) == 0xAC100000 ||
-        (ip & 0xFFFF0000) == 0xC0A80000;
+    return httpPort <= UINT16_MAX && httpsPort <= UINT16_MAX &&
+        pl_client_engine_direct_lan_route(address.UTF8String, (uint16_t)httpPort, (uint16_t)httpsPort);
 }
 
 static inline BOOL PLSharedRustVerifiedRoute(BOOL verifiedServerInfo, NSString *address,
     NSUInteger httpPort, NSUInteger httpsPort, NSString *sessionURL) {
-    if (!verifiedServerInfo || !PLSharedRustDirectRoute(address, httpPort, httpsPort) || !sessionURL.length) return NO;
-
-    NSURLComponents *route = [NSURLComponents componentsWithString:sessionURL];
-    return [route.scheme isEqualToString:@"rtspenc"] && [route.percentEncodedHost isEqualToString:address] &&
-        [route.port isEqualToNumber:@(httpPort + 21)] && !route.user && !route.password && !route.query && !route.fragment;
+    return verifiedServerInfo && httpPort <= UINT16_MAX && httpsPort <= UINT16_MAX &&
+        pl_client_engine_verified_lan_route(address.UTF8String, (uint16_t)httpPort, (uint16_t)httpsPort,
+            sessionURL.UTF8String);
 }

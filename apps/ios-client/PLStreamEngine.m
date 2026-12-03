@@ -5,8 +5,6 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-NSString *const PLSharedRustClientPreference = @"PiuLink.SharedRustClient";
-
 enum { maxFrames = 6, maxEntries = 8, maxFrameBytes = 8 * 1024 * 1024 };
 
 typedef struct {
@@ -49,7 +47,8 @@ static void resetFrames(void) {
 static int submitFragment(void *context, const uint8_t *bytes, size_t size, int32_t type,
     int32_t number, int32_t kind, uint16_t latency, int64_t received, int64_t enqueued) {
     if (!bytes || !size || size > maxFrameBytes ||
-        (type != BUFFER_TYPE_PICDATA && type != BUFFER_TYPE_SPS && type != BUFFER_TYPE_PPS)) return DR_NEED_IDR;
+        (type != BUFFER_TYPE_PICDATA && type != BUFFER_TYPE_SPS && type != BUFFER_TYPE_PPS &&
+         type != BUFFER_TYPE_VPS)) return DR_NEED_IDR;
 
     pthread_mutex_lock(&frameLock);
     if (!assembling || assembling->unit.frameNumber != number) {
@@ -138,6 +137,14 @@ static void rumbleTriggers(void *context, uint16_t id, uint16_t left, uint16_t r
     @autoreleasepool { connectionCallbacks.rumbleTriggers(id, left, right); }
 }
 
+static void setMotionEventState(void *context, uint16_t controller, uint8_t motionType, uint16_t rate) {
+    @autoreleasepool { connectionCallbacks.setMotionEventState(controller, motionType, rate); }
+}
+
+static void setControllerLed(void *context, uint16_t controller, uint8_t red, uint8_t green, uint8_t blue) {
+    @autoreleasepool { connectionCallbacks.setControllerLED(controller, red, green, blue); }
+}
+
 static int32_t videoSetup(void *context, int32_t format, int32_t width, int32_t height, int32_t fps) {
     @autoreleasepool { return videoCallbacks.setup(format, width, height, fps, NULL, 0); }
 }
@@ -191,6 +198,8 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
         .connection_status_update = connectionStatus,
         .rumble = rumble,
         .rumble_triggers = rumbleTriggers,
+        .set_motion_event_state = listener->setMotionEventState ? setMotionEventState : NULL,
+        .set_controller_led = listener->setControllerLED ? setControllerLed : NULL,
         .dr_setup = videoSetup,
         .dr_start = videoStart,
         .dr_stop = videoStop,
@@ -339,4 +348,35 @@ int PLSendMultiControllerEvent(short slot, short mask, int buttons, unsigned cha
     if (!PLRustSessionActive()) return LiSendMultiControllerEvent(slot, mask, buttons, lt, rt, lx, ly, rx, ry);
     pl_client_engine_send_multi_controller(slot, mask, buttons, lt, rt, lx, ly, rx, ry);
     return 0;
+}
+
+uint32_t PLGetHostFeatureFlags(void) {
+    return PLRustSessionActive() ? pl_client_engine_host_feature_flags() : LiGetHostFeatureFlags();
+}
+
+int PLSendPenEvent(uint8_t event, uint8_t tool, uint8_t buttons, float x, float y,
+    float pressure, float major, float minor, uint16_t rotation, uint8_t tilt) {
+    if (!PLRustSessionActive()) return LiSendPenEvent(event, tool, buttons, x, y, pressure, major, minor, rotation, tilt);
+    return pl_client_engine_send_pen(event, tool, buttons, x, y, pressure, major, minor, rotation, tilt);
+}
+
+int PLSendControllerArrivalEvent(uint8_t slot, uint16_t activeMask, uint8_t controllerType,
+    uint32_t buttons, uint16_t capabilities) {
+    if (!PLRustSessionActive()) return LiSendControllerArrivalEvent(slot, activeMask, controllerType, buttons, capabilities);
+    return pl_client_engine_send_controller_arrival(slot, activeMask, controllerType, buttons, capabilities);
+}
+
+int PLSendControllerBatteryEvent(uint8_t slot, uint8_t batteryState, uint8_t batteryPercentage) {
+    if (!PLRustSessionActive()) return LiSendControllerBatteryEvent(slot, batteryState, batteryPercentage);
+    return pl_client_engine_send_controller_battery(slot, batteryState, batteryPercentage);
+}
+
+int PLSendControllerMotionEvent(uint8_t slot, uint8_t motionType, float x, float y, float z) {
+    if (!PLRustSessionActive()) return LiSendControllerMotionEvent(slot, motionType, x, y, z);
+    return pl_client_engine_send_controller_motion(slot, motionType, x, y, z);
+}
+
+int PLSendControllerTouchEvent(uint8_t slot, uint8_t event, uint32_t pointer, float x, float y, float pressure) {
+    if (!PLRustSessionActive()) return LiSendControllerTouchEvent(slot, event, pointer, x, y, pressure);
+    return pl_client_engine_send_controller_touch(slot, event, pointer, x, y, pressure);
 }

@@ -58,6 +58,9 @@ unsafe extern "C" {
     fn CGDisplayIsActive(display: u32) -> u32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
     fn CGSessionCopyCurrentDictionary() -> CfRef;
+    static kCGSessionUserIDKey: CfRef;
+    static kCGSessionOnConsoleKey: CfRef;
+    static kCGSessionLoginDoneKey: CfRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -107,17 +110,15 @@ pub(super) fn display_can_stay_awake(display: u32) -> bool {
         return false;
     };
     // Match the native display mode helper's console and lock checks.
-    let Some(user) = session
-        .get(c"kCGSSessionUserIDKey")
-        .filter(|user| !user.is_null())
-    else {
+    let user = unsafe { CFDictionaryGetValue(session.0, kCGSessionUserIDKey) };
+    if user.is_null() {
         return false;
-    };
+    }
     let mut uid = 0i64;
     const SINT64: isize = 4;
     unsafe {
-        session.get(c"kCGSSessionOnConsoleKey") == Some(kCFBooleanTrue)
-            && session.get(c"kCGSSessionLoginDoneKey") == Some(kCFBooleanTrue)
+        CFDictionaryGetValue(session.0, kCGSessionOnConsoleKey) == kCFBooleanTrue
+            && CFDictionaryGetValue(session.0, kCGSessionLoginDoneKey) == kCFBooleanTrue
             && session
                 .get(c"CGSSessionScreenIsLocked")
                 .is_some_and(|locked| locked.is_null() || locked == kCFBooleanFalse)

@@ -1,4 +1,5 @@
 #import "PLSharedRustRoute.h"
+#import "PLStreamEngine.h"
 
 static void check(BOOL result, BOOL expected, NSString *name) {
     if (result != expected) {
@@ -37,7 +38,25 @@ int main(void) {
         check(PLSharedRustDirectRoute(@"127.0.0.1", 45691, 45686), NO, @"loopback route");
         check(PLSharedRustDirectRoute(@"fd00::1", 45691, 45686), NO, @"IPv6 route");
         check(PLSharedRustDirectRoute(@"host.local", 45691, 45686), NO, @"noncanonical endpoint");
-        puts("Shared Rust standard/custom private routes passed pin-state, endpoint, scheme and port-bound checks");
+        NSString *suite = [@"PiuLink.SharedRustSelection.Test." stringByAppendingString:NSUUID.UUID.UUIDString];
+        NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+        check(PLSharedRustClientEnabled(defaults), YES, @"missing preference enables the Rust receiver");
+        [defaults setBool:NO forKey:PLSharedRustClientPreference];
+        check(PLSharedRustClientEnabled(defaults), NO, @"explicitly disabled receiver stays disabled");
+        [defaults setBool:YES forKey:PLSharedRustClientPreference];
+        check(PLSharedRustClientEnabled(defaults), YES, @"explicitly enabled receiver stays enabled");
+        [defaults removePersistentDomainForName:suite];
+
+        check(PLSharedRustMediaEligible(VIDEO_FORMAT_H264, AUDIO_CONFIGURATION_STEREO), YES, @"H.264 plus stereo");
+        check(PLSharedRustMediaEligible(VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265, AUDIO_CONFIGURATION_STEREO), YES,
+              @"automatic H.264/HEVC SDR plus stereo");
+        check(PLSharedRustMediaEligible(VIDEO_FORMAT_H265_MAIN10, AUDIO_CONFIGURATION_STEREO), NO, @"HEVC HDR");
+        check(PLSharedRustMediaEligible(VIDEO_FORMAT_AV1_MAIN8, AUDIO_CONFIGURATION_STEREO), NO, @"AV1");
+        check(PLSharedRustMediaEligible(VIDEO_FORMAT_H265, AUDIO_CONFIGURATION_51_SURROUND), NO, @"HEVC surround");
+        check(PLSharedRustMediaEligible(0, AUDIO_CONFIGURATION_STEREO), NO, @"no selected video format");
+        check(PLSharedRustHostSupportsSelectedVideo(VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265, SCM_HEVC), YES, @"HEVC Host");
+        check(PLSharedRustHostSupportsSelectedVideo(VIDEO_FORMAT_H265, SCM_H264), NO, @"Host does not offer HEVC");
+        puts("Shared Rust preferences, media eligibility and pinned LAN routing passed");
     }
     return 0;
 }

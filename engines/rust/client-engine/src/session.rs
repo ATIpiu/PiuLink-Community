@@ -782,6 +782,10 @@ where
     f(&s.cmd_tx, &s.telemetry)
 }
 
+pub fn host_feature_flags() -> u32 {
+    with_session(0, |_, telemetry| telemetry.feature_flags)
+}
+
 pub fn estimated_rtt_info() -> i64 {
     with_session(-1i64, |_, tel| tel.rtt_packed.load(Ordering::Relaxed) as i64)
 }

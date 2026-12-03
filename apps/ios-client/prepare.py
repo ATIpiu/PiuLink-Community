@@ -72,6 +72,7 @@ def main():
         apply_patch("direct-first-invite")
         apply_patch("scan-host-invitation", "--unidiff-zero")
         apply_patch("live-host-display", "--unidiff-zero")
+        apply_patch("shared-rust-eligible")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m"):

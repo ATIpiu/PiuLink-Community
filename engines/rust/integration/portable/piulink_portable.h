@@ -124,6 +124,15 @@ void pl_client_engine_send_keyboard(int16_t code, uint8_t action, uint8_t modifi
 void pl_client_engine_send_scroll(int16_t clicks);
 void pl_client_engine_send_hscroll(int16_t clicks);
 void pl_client_engine_send_utf8(const uint8_t *text, size_t len);
+uint32_t pl_client_engine_host_feature_flags(void);
+int32_t pl_client_engine_send_pen(uint8_t event, uint8_t tool, uint8_t buttons, float x, float y,
+                                 float pressure, float major, float minor, uint16_t rotation, uint8_t tilt);
+int32_t pl_client_engine_send_controller_arrival(uint8_t slot, uint16_t active_mask, uint8_t controller_type,
+                                                uint32_t buttons, uint16_t capabilities);
+int32_t pl_client_engine_send_controller_battery(uint8_t slot, uint8_t battery_state, uint8_t battery_percentage);
+int32_t pl_client_engine_send_controller_motion(uint8_t slot, uint8_t motion_type, float x, float y, float z);
+int32_t pl_client_engine_send_controller_touch(uint8_t slot, uint8_t event, uint32_t pointer,
+                                              float x, float y, float pressure);
 void pl_client_engine_send_multi_controller(int16_t slot, int16_t active_mask, int32_t buttons,
                                             uint8_t lt, uint8_t rt, int16_t lx, int16_t ly,
                                             int16_t rx, int16_t ry);

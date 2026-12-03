@@ -374,6 +374,70 @@ pub unsafe extern "C" fn pl_client_engine_send_utf8(text: *const u8, len: usize)
 }
 
 #[no_mangle]
+pub extern "C" fn pl_client_engine_host_feature_flags() -> u32 {
+    session::host_feature_flags()
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_pen(
+    event: u8,
+    tool: u8,
+    buttons: u8,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    major: f32,
+    minor: f32,
+    rotation: u16,
+    tilt: u8,
+) -> i32 {
+    session::send_pen_event(event, tool, buttons, x, y, pressure, major, minor, rotation, tilt)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_controller_arrival(
+    slot: u8,
+    active_mask: u16,
+    controller_type: u8,
+    buttons: u32,
+    capabilities: u16,
+) -> i32 {
+    session::send_controller_arrival(slot, active_mask, controller_type, buttons, capabilities)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_controller_battery(
+    slot: u8,
+    battery_state: u8,
+    battery_percentage: u8,
+) -> i32 {
+    session::send_controller_battery(slot, battery_state, battery_percentage)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_controller_motion(
+    slot: u8,
+    motion_type: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> i32 {
+    session::send_controller_motion(slot, motion_type, x, y, z)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_controller_touch(
+    slot: u8,
+    event: u8,
+    pointer: u32,
+    x: f32,
+    y: f32,
+    pressure: f32,
+) -> i32 {
+    session::send_controller_touch(slot, event, pointer, x, y, pressure)
+}
+
+#[no_mangle]
 pub extern "C" fn pl_client_engine_send_multi_controller(
     slot: i16,
     active_mask: i16,
