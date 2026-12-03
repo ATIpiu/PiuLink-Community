@@ -366,6 +366,24 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows P2P 双栈打洞与 STUN 超时修复",
+    tag: "windows-0.2.242",
+    date: "2026-12-03",
+    changes: [
+      "为物理网卡恢复 IPv4 + IPv6 双栈 ICE 协商（共用凭据、无虚拟网卡与废弃 IPv6 污染），解决手机对称 NAT 场景下仅 IPv4 无法直连的问题。",
+      "将 STUN 探测重试窗口放宽至 350–900ms 并在超时错误中报告按地址族与候选类型汇总（不含 IP 或凭据）。",
+    ],
+  },
+  {
+    title: "Android VPN 绕过双栈直连与握手稳定性修复",
+    tag: "android-0.3.360",
+    date: "2026-12-03",
+    changes: [
+      "为绕过 VPN 的绑定网络通道补充 IPv6 绑定直连能力，并结合 STUN 超时放宽提升跨网与 4G/5G 环境首次 P2P 成功率。",
+      "延续纯 Rust 原生库全量 JNI 导出与无外部代理穿透路径。",
+    ],
+  },
+  {
     title: "Windows P2P 直连稳定性修复",
     tag: "windows-0.2.241",
     date: "2026-12-03",
