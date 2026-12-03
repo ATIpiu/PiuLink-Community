@@ -1,14 +1,29 @@
 using System.Security.Cryptography;
+using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using PiuLink.Rendezvous;
+using QRCoder;
 
 namespace PiuLink.Mac;
 
 public sealed partial class MainWindow
 {
-    private (Control View, Action<bool> Sync, Func<Task> Refresh, Func<Task> StopExternalAsync) CreateHostInviteCard(
-        MacHostRuntime host, Func<bool> accessEnabled, Func<bool> hasAccessPassword, SemaphoreSlim inviteChanges)
+    internal static HostInvite? VisibleHostInviteQr(bool available, MacHostInvitation? active,
+        (Guid Id, HostInvite Link)? created, bool externalReady, long now) =>
+        available && active is not null && active.ExpiresAtUnixSeconds > now &&
+        created is { } candidate && candidate.Id == active.Id && (!active.IsExternal || externalReady)
+            ? candidate.Link : null;
+
+    internal static byte[] EncodeHostInviteQr(HostInvite invite) =>
+        PngByteQRCodeHelper.GetQRCode(invite.Link, QRCodeGenerator.ECCLevel.M, 8);
+
+    private (Control View, Control QrCard, Action<bool> Sync, Func<Task> Refresh, Func<Task> StopExternalAsync) CreateHostInviteCard(
+        MacHostRuntime host, Func<bool> accessEnabled, Func<bool> hasAccessPassword, Func<bool> canShowQr,
+        SemaphoreSlim inviteChanges)
     {
         var address = new ComboBox { PlaceholderText = "选择接收方能访问的地址" };
         var addressField = Label("邀请地址", address);
@@ -19,6 +34,13 @@ public sealed partial class MainWindow
         var create = new Button { Content = "创建直连邀请" };
         var copy = new Button { Content = "复制邀请链接" };
         var revoke = new Button { Content = "撤销邀请" };
+        var qrImage = new Image { Width = 240, Height = 240, HorizontalAlignment = HorizontalAlignment.Left };
+        AutomationProperties.SetName(qrImage, "当前连接邀请二维码");
+        RenderOptions.SetBitmapInterpolationMode(qrImage, BitmapInterpolationMode.None);
+        var qrCard = Card("连接邀请二维码", qrImage);
+        qrCard.IsVisible = false;
+        HostInvite? displayedQr = null;
+        Bitmap? qrBitmap = null;
         MacHostInviteState? snapshot = null;
         (Guid Id, HostInvite Link)? copyable = null;
         (Guid Id, CancellationTokenSource Lifetime)? registration = null;
@@ -29,6 +51,25 @@ public sealed partial class MainWindow
         long accessRevision = host.DeviceAccessRevision;
 
         MacHostInvitation? ActiveInvitation() => snapshot?.Invitation is { IsActive: true } invite ? invite : null;
+
+        void ShowQr(HostInvite? invite)
+        {
+            if (ReferenceEquals(displayedQr, invite)) return;
+            qrImage.Source = null;
+            qrCard.IsVisible = false;
+            qrBitmap?.Dispose();
+            qrBitmap = null;
+            displayedQr = null;
+            if (invite is null) return;
+
+            using var png = new MemoryStream(EncodeHostInviteQr(invite));
+            qrBitmap = new Bitmap(png);
+            qrImage.Source = qrBitmap;
+            qrCard.IsVisible = true;
+            displayedQr = invite;
+        }
+
+        Closed += (_, _) => ShowQr(null);
 
         void StopRegistration()
         {
@@ -87,6 +128,8 @@ public sealed partial class MainWindow
                 : address.IsEnabled && address.SelectedItem is string;
             create.Content = externalSelected ? "开启外部邀请" : active is null ? "创建直连邀请" : "生成新邀请";
             copy.IsEnabled = available && authorized && copyable is not null && (active?.IsExternal != true || externalReady);
+            ShowQr(VisibleHostInviteQr(available && authorized && canShowQr(), active, copyable, externalReady,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
             revoke.IsEnabled = available && active is not null;
             status.Text = !running ? "启动主机后可创建邀请。"
                 : !authorized ? "请先启用设备授权，再创建邀请。"
@@ -275,6 +318,6 @@ public sealed partial class MainWindow
         var view = Card("连接邀请", HostHint("直连邀请使用局域网或虚拟组网。外部 P2P 使用邀请服务。邀请有效期为两分钟。"),
             status, addressField, external, feedback, Flow(create, copy, revoke, refresh));
         Sync();
-        return (view, UpdateControls, Refresh, StopRegistrationAsync);
+        return (view, qrCard, UpdateControls, Refresh, StopRegistrationAsync);
     }
 }

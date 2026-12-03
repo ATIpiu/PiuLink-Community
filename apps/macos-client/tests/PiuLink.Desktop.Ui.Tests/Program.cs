@@ -17,6 +17,11 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--host-invite-qr-probe"])
+        {
+            MacHostInviteQrTests.Check();
+            return 0;
+        }
         if (args is ["--host-diagnostics-probe"])
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
@@ -40,6 +45,7 @@ internal static class Program
 
     private static async Task CheckAsync(string directory, CancellationToken token)
     {
+        MacHostInviteQrTests.Check();
         await MacHostLocalProbeTests.CheckAsync(token);
         Check(MainWindow.IsPairingRejected(new HttpRequestException(HttpRequestError.SecureConnectionError)) &&
             MainWindow.IsPairingRejected(new HttpRequestException(null, null, HttpStatusCode.Forbidden)) &&

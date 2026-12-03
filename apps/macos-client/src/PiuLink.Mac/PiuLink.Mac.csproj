@@ -15,6 +15,8 @@
     <Compile Include="../../../../packages/updates/ReleaseDownload.cs" Link="Updates/ReleaseDownload.cs" />
     <PackageReference Include="Avalonia.Desktop" Version="11.3.19" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.19" />
+    <PackageReference Include="QRCoder" Version="1.7.0" />
+    <None Update="ThirdParty/QRCoder-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
     <ProjectReference Include="../../../../packages/client-core/src/PiuLink.Client.Core/PiuLink.Client.Core.csproj" />
   </ItemGroup>
   <Import Project="../../../../engines/rust/tunnel/UnixTransport.targets" />

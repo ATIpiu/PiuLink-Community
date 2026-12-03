@@ -36,7 +36,10 @@ public sealed partial class MainWindow
         var page = Page(HostRoute, "在另一台设备上连接并控制这台 Mac。");
         var (publishedAppsCard, syncPublishedApps, refreshPublishedApps) = CreatePublishedAppsCard(host);
         var (accessCard, syncDeviceAccess, hasAccessPassword, refreshDeviceAccess, pollAccessApproval) = CreateHostAccessCard(host, SaveAccessAsync);
-        var (inviteCard, syncInvites, refreshInvites, stopInviteAsync) = CreateHostInviteCard(host, syncDeviceAccess, hasAccessPassword, inviteChanges);
+        bool changing = false;
+        bool updatingDevices = false;
+        var (inviteCard, inviteQrCard, syncInvites, refreshInvites, stopInviteAsync) = CreateHostInviteCard(
+            host, syncDeviceAccess, hasAccessPassword, () => !closed && !changing && !updatingDevices, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
         var (diagnosticsCard, syncDiagnostics) = CreateHostDiagnosticsCard(host);
         var microphone = new HostMicrophonePanel(host, lifetime.Token);
@@ -95,9 +98,7 @@ public sealed partial class MainWindow
         var gamepadHint = HostHint(string.Empty);
         Avalonia.Automation.AutomationProperties.SetLiveSetting(inputAccessHint, Avalonia.Automation.AutomationLiveSetting.Polite);
 
-        bool changing = false;
         bool submitting = false;
-        bool updatingDevices = false;
         bool refreshingDisplays = false;
         bool readingSession = false;
         bool confirmingDisconnect = false;
@@ -713,6 +714,7 @@ public sealed partial class MainWindow
         {
             Card("主机状态", state, Flow(launch, stop)),
             Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")),
+            inviteQrCard,
         };
         var screens = new Control[]
         {
