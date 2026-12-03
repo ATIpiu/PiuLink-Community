@@ -83,7 +83,14 @@ def main() -> None:
     requested = [a.strip() for a in args.abi.split(",") if a.strip()]
     abis = requested if requested else list(TARGETS.keys())
 
-    target_dir = project / ".rust-core-build"
+    cache_root = os.environ.get("PIULINK_RUST_CACHE_ROOT", "").strip()
+    cargo_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if cache_root:
+        target_dir = Path(cache_root) / "android-core"
+    elif cargo_target:
+        target_dir = Path(cargo_target)
+    else:
+        target_dir = project / ".rust-core-build"
     for abi in abis:
         if abi not in TARGETS:
             raise RuntimeError(f"Unsupported Android ABI: {abi}")

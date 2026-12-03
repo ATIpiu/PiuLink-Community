@@ -27,7 +27,13 @@ $rustTarget = switch ($Runtime) {
 }
 $cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
 if (!$cargo) { $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
-$rustStage = Join-Path $repoRoot 'artifacts\windows-rust-shell-target'
+$rustStage = if (-not [string]::IsNullOrWhiteSpace($env:PIULINK_RUST_CACHE_ROOT)) {
+    Join-Path $env:PIULINK_RUST_CACHE_ROOT 'windows-client'
+} elseif (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    $env:CARGO_TARGET_DIR
+} else {
+    Join-Path $repoRoot 'artifacts\windows-rust-shell-target'
+}
 $controller = Join-Path $clientRoot 'rust-client'
 $player = Join-Path $repoRoot 'engines\rust\integration\windows-player'
 $artifacts = [ordered]@{

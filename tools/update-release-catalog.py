@@ -1,7 +1,9 @@
 """Index supported installers from a GitHub release after verifying their GitHub digests."""
+import argparse
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil, subprocess
@@ -41,44 +43,103 @@ def harmony_compatible_map(record, maps):
     return {**record, "mapSha256": digest}
 
 
-def main(tag):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,150}", tag):
-        raise ValueError("Invalid release tag")
+def resolve_tunnel_target_dir() -> Path:
+    cache_root = os.environ.get("PIULINK_RUST_CACHE_ROOT", "").strip()
+    if cache_root:
+        return Path(cache_root) / "tunnel"
+    cargo_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if cargo_target:
+        return Path(cargo_target)
+    return ROOT / "work" / "rust-tunnel-target"
+
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def find_verified_local_asset(name: str, expected_digest: str, expected_size: int, local_dirs: list[Path]) -> Path | None:
+    for directory in local_dirs:
+        candidate = directory / name
+        if not candidate.is_file() or candidate.stat().st_size != expected_size:
+            continue
+        if "sha256:" + sha256_file(candidate) == expected_digest:
+            return candidate
+    return None
+
+
+def main(tags: list[str], local_dirs: list[Path] | None = None):
+    local_dirs = [d.resolve() for d in (local_dirs or [])]
+    for tag in tags:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,150}", tag):
+            raise ValueError(f"Invalid release tag: {tag}")
+
     dist = ROOT / "updates"
     catalog = dist / "channels.json"
     channels = json.loads(catalog.read_text("utf-8"))
-    release = json.loads(subprocess.check_output(["gh", "release", "view", tag, "-R", REPO, "--json", "assets,isDraft"]))
-    if release["isDraft"]:
-        raise ValueError("Publish the release before indexing")
+    target_dir = resolve_tunnel_target_dir()
+    exe_name = "piulink-update-map.exe" if sys.platform == "win32" else "piulink-update-map"
+
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            str(ROOT / "engines/rust/tunnel/Cargo.toml"),
+            "--bin",
+            "piulink-update-map",
+            "--target-dir",
+            str(target_dir),
+        ],
+        check=True,
+    )
+    builder = target_dir / "release" / exe_name
+    if not builder.is_file():
+        raise FileNotFoundError(f"Built piulink-update-map not found at {builder}")
+
     with tempfile.TemporaryDirectory() as folder:
         temp = Path(folder)
-        builder = temp / ("mkmap.exe" if sys.platform == "win32" else "mkmap")
-        subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path", str(ROOT/"engines/rust/tunnel/Cargo.toml"), "--bin", "piulink-update-map", "--target-dir", str(temp/"target")], check=True); shutil.copy2(temp/"target/release"/("piulink-update-map.exe" if sys.platform == "win32" else "piulink-update-map"), builder)
-        for asset in release["assets"]:
-            name = asset["name"]
-            for channel, pattern in FORMATS.items():
-                match = re.fullmatch(pattern, name)
-                if not match:
-                    continue
-                version = match["v"]
-                old = channels.get(channel)
-                if old and tuple(map(int, old["version"].split("."))) >= tuple(map(int, version.split("."))):
+        for tag in tags:
+            release = json.loads(
+                subprocess.check_output(["gh", "release", "view", tag, "-R", REPO, "--json", "assets,isDraft"])
+            )
+            if release["isDraft"]:
+                raise ValueError(f"Publish the release before indexing: {tag}")
+            for asset in release["assets"]:
+                name = asset["name"]
+                for channel, pattern in FORMATS.items():
+                    match = re.fullmatch(pattern, name)
+                    if not match:
+                        continue
+                    version = match["v"]
+                    old = channels.get(channel)
+                    if old and tuple(map(int, old["version"].split("."))) >= tuple(map(int, version.split("."))):
+                        break
+                    if not 0 < asset["size"] <= 1 << 30:
+                        raise ValueError("Unexpected asset size")
+                    file = find_verified_local_asset(name, asset["digest"], asset["size"], local_dirs)
+                    if file is None:
+                        subprocess.run(
+                            ["gh", "release", "download", tag, "-R", REPO, "--pattern", name, "--dir", temp],
+                            check=True,
+                        )
+                        file = temp / name
+                        digest = sha256_file(file)
+                        if "sha256:" + digest != asset["digest"] or file.stat().st_size != asset["size"]:
+                            raise ValueError(f"GitHub digest mismatch for {name}")
+                    else:
+                        print(f"Reusing verified local asset for {tag}: {file}")
+                    record = json.loads(subprocess.check_output([builder, file, dist / "maps", version, tag]))
+                    channels[channel] = (
+                        harmony_compatible_map(record, dist / "maps") if channel == "harmony-client" else record
+                    )
+                    if channel == "win-suite":
+                        # Earlier standalone installations still request their original channel.
+                        for legacy in ("win-host", "win-client"):
+                            channels[legacy] = record
                     break
-                if not 0 < asset["size"] <= 1 << 30:
-                    raise ValueError("Unexpected asset size")
-                subprocess.run(["gh", "release", "download", tag, "-R", REPO, "--pattern", name, "--dir", temp], check=True)
-                file = temp / name
-                with file.open("rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if "sha256:" + digest != asset["digest"] or file.stat().st_size != asset["size"]:
-                    raise ValueError(f"GitHub digest mismatch for {name}")
-                record = json.loads(subprocess.check_output([builder, file, dist/"maps", version, tag]))
-                channels[channel] = harmony_compatible_map(record, dist/"maps") if channel == "harmony-client" else record
-                if channel == "win-suite":
-                    # Earlier standalone installations still request their original channel.
-                    for legacy in ("win-host", "win-client"):
-                        channels[legacy] = record
-                break
     # Keep previous maps available to downloads that are already in progress.
     new = catalog.with_suffix(".tmp")
     new.write_text(json.dumps(channels, indent=2) + "\n", "utf-8")
@@ -86,4 +147,14 @@ def main(tag):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tags", nargs="+", help="One or more GitHub release tags to index.")
+    parser.add_argument(
+        "--local-dir",
+        dest="local_dirs",
+        action="append",
+        default=[],
+        help="Optional local directory containing built installers to reuse if SHA-256 and size match GitHub.",
+    )
+    parsed = parser.parse_args()
+    main(parsed.tags, [Path(p) for p in parsed.local_dirs])
