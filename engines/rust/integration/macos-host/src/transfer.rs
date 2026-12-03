@@ -1,6 +1,9 @@
 //! The paired TLS-v2 file transport shared with the Windows and mobile endpoints.
 use crate::{enrollment_transport::local_route, listener::HostAddress, network};
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use piulink_file_transfer::{
+    pack_directory, unpack_directory_with_commit, validate_directory_name, MAX_DIRECTORY_BYTES,
+};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{ring, verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms},
@@ -14,7 +17,7 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -31,12 +34,14 @@ use zeroize::Zeroizing;
 
 pub(crate) const PORT: u16 = 48012;
 const MAGIC: &[u8; 8] = b"PIULINK1";
+const DIRECTORY_MAGIC: &[u8; 8] = b"PIUDIR01";
 const MAX_BYTES: u64 = 2_147_483_648;
 const BUFFER: usize = 65_536;
 const CONNECT: Duration = Duration::from_secs(4);
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(120);
 const ACK: Duration = Duration::from_secs(180);
+const DIRECTORY_ACK: Duration = Duration::from_secs(15 * 60);
 const TOTAL: Duration = Duration::from_secs(3600);
 const POLL: Duration = Duration::from_millis(200);
 
@@ -271,8 +276,31 @@ fn check_active(canceled: &AtomicBool, deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum PayloadKind {
+    File,
+    Directory,
+}
+
+impl PayloadKind {
+    fn magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::File => MAGIC,
+            Self::Directory => DIRECTORY_MAGIC,
+        }
+    }
+
+    fn valid_length(self, size: u64) -> bool {
+        match self {
+            Self::File => size <= MAX_BYTES,
+            Self::Directory => (9..=MAX_DIRECTORY_BYTES).contains(&size),
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone)]
 struct Header {
+    kind: PayloadKind,
     device: usize,
     token: usize,
     name: usize,
@@ -280,15 +308,22 @@ struct Header {
 }
 
 impl Header {
-    fn from_lengths(device: usize, token: usize, name: usize, size: u64) -> Result<Self> {
+    fn from_lengths(
+        kind: PayloadKind,
+        device: usize,
+        token: usize,
+        name: usize,
+        size: u64,
+    ) -> Result<Self> {
         ensure!(
             (8..=128).contains(&device)
                 && (32..=128).contains(&token)
                 && (1..=512).contains(&name)
-                && size <= MAX_BYTES,
+                && kind.valid_length(size),
             "invalid file transfer header"
         );
         Ok(Self {
+            kind,
             device,
             token,
             name,
@@ -299,10 +334,15 @@ impl Header {
     fn read(reader: &mut impl Read) -> Result<Self> {
         let mut wire = [0; 22];
         reader.read_exact(&mut wire)?;
-        ensure!(&wire[..8] == MAGIC, "invalid file transfer protocol");
+        let kind = match &wire[..8] {
+            magic if magic == MAGIC => PayloadKind::File,
+            magic if magic == DIRECTORY_MAGIC => PayloadKind::Directory,
+            _ => bail!("invalid file transfer protocol"),
+        };
         let length =
             |offset: usize| usize::from(u16::from_be_bytes([wire[offset], wire[offset + 1]]));
         Self::from_lengths(
+            kind,
             length(8),
             length(10),
             length(12),
@@ -312,7 +352,7 @@ impl Header {
 
     fn encode(self) -> [u8; 22] {
         let mut wire = [0; 22];
-        wire[..8].copy_from_slice(MAGIC);
+        wire[..8].copy_from_slice(self.kind.magic());
         wire[8..10].copy_from_slice(&(self.device as u16).to_be_bytes());
         wire[10..12].copy_from_slice(&(self.token as u16).to_be_bytes());
         wire[12..14].copy_from_slice(&(self.name as u16).to_be_bytes());
@@ -355,12 +395,11 @@ pub(crate) fn send_file(
     identity: &TransferIdentity,
     is_still_paired: impl Fn(&[u8]) -> bool,
     canceled: &AtomicBool,
-    mut progress: impl FnMut(u64, u64),
+    progress: impl FnMut(u64, u64),
 ) -> Result<()> {
-    let started = Instant::now();
-    let total = started + TOTAL;
+    let total = Instant::now() + TOTAL;
     check_active(canceled, total)?;
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
@@ -371,11 +410,84 @@ pub(crate) fn send_file(
         .file_name()
         .and_then(|part| part.to_str())
         .context("invalid file name")?;
+    send_payload(
+        file,
+        name,
+        PayloadKind::File,
+        target,
+        identity,
+        is_still_paired,
+        canceled,
+        total,
+        progress,
+    )
+}
+
+#[derive(Debug)]
+pub(crate) struct FolderPreparationFailed;
+
+impl std::fmt::Display for FolderPreparationFailed {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("cannot prepare selected folder")
+    }
+}
+
+impl std::error::Error for FolderPreparationFailed {}
+
+pub(crate) fn send_directory(
+    path: &Path,
+    target: SendTarget<'_>,
+    identity: &TransferIdentity,
+    is_still_paired: impl Fn(&[u8]) -> bool,
+    canceled: &AtomicBool,
+    progress: impl FnMut(u64, u64),
+) -> Result<()> {
+    let total = Instant::now() + TOTAL;
+    check_active(canceled, total)?;
+    let name = path
+        .file_name()
+        .and_then(|part| part.to_str())
+        .context(FolderPreparationFailed)?;
+    validate_directory_name(name).context(FolderPreparationFailed)?;
+    let scratch = TempBuilder::new()
+        .prefix("piulink-folder-")
+        .tempdir()
+        .context(FolderPreparationFailed)?;
+    let archive = scratch.path().join("directory.bin");
+    pack_directory(path, &archive, || check_active(canceled, total).is_ok())
+        .context(FolderPreparationFailed)?;
+    let file = File::open(archive).context(FolderPreparationFailed)?;
+    send_payload(
+        file,
+        name,
+        PayloadKind::Directory,
+        target,
+        identity,
+        is_still_paired,
+        canceled,
+        total,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_payload(
+    mut file: File,
+    name: &str,
+    kind: PayloadKind,
+    target: SendTarget<'_>,
+    identity: &TransferIdentity,
+    is_still_paired: impl Fn(&[u8]) -> bool,
+    canceled: &AtomicBool,
+    total: Instant,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<()> {
     let header = Header::from_lengths(
+        kind,
         target.device_id.len(),
         target.token.len(),
         name.len(),
-        metadata.len(),
+        file.metadata()?.len(),
     )?;
     let config = identity.client_config(target.fingerprint)?;
     let mut authenticated = None;
@@ -432,7 +544,11 @@ pub(crate) fn send_file(
         }
     }
     stream.flush()?;
-    stream.sock.deadline(ACK);
+    stream.sock.deadline(if kind == PayloadKind::Directory {
+        DIRECTORY_ACK
+    } else {
+        ACK
+    });
     let mut ack = [0];
     stream
         .read_exact(&mut ack)
@@ -636,7 +752,7 @@ fn receive_file(
         authorize(cert, device, token),
         "file transfer authorization rejected"
     );
-    let name = safe_name(std::str::from_utf8(name)?);
+    let name = std::str::from_utf8(name)?;
     check_active(stopped, total)?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -657,7 +773,9 @@ fn receive_file(
         let count = stream.read(&mut buffer[..length])?;
         ensure!(count != 0, "file transfer interrupted");
         temporary.write_all(&buffer[..count])?;
-        hash.update(&buffer[..count]);
+        if header.kind == PayloadKind::File {
+            hash.update(&buffer[..count]);
+        }
         remaining -= count as u64;
     }
     temporary.as_file().sync_all()?;
@@ -666,10 +784,20 @@ fn receive_file(
         authorize(cert, device, token),
         "file transfer authorization revoked"
     );
+    if header.kind == PayloadKind::Directory {
+        unpack_directory_with_commit(
+            temporary.path(),
+            inbox,
+            name,
+            || check_active(stopped, total).is_ok(),
+            || authorize(cert, device, token),
+        )?;
+        return Ok(());
+    }
     commit_unique(
         temporary,
         inbox,
-        &name,
+        &safe_name(name),
         header.size,
         hash.finalize().into(),
         stopped,
@@ -821,18 +949,108 @@ mod tests {
 
     #[test]
     fn header_codec_and_file_sanitization_preserve_the_windows_wire_contract() {
-        let header = Header::from_lengths(8, 32, 1, MAX_BYTES).unwrap().encode();
+        let header = Header::from_lengths(PayloadKind::File, 8, 32, 1, MAX_BYTES)
+            .unwrap()
+            .encode();
         let expected = b"PIULINK1\0\x08\0\x20\0\x01\0\0\0\0\x80\0\0\0";
         assert_eq!(&header, expected);
         assert_eq!(Header::read(&mut &header[..]).unwrap().size, MAX_BYTES);
         let mut invalid = header;
         invalid[14] = 0xFF;
         assert!(Header::read(&mut &invalid[..]).is_err());
-        assert!(Header::from_lengths(8, 31, 1, 1).is_err());
+        assert!(Header::from_lengths(PayloadKind::File, 8, 31, 1, 1).is_err());
+        let folder = Header::from_lengths(PayloadKind::Directory, 8, 32, 1, MAX_DIRECTORY_BYTES)
+            .unwrap()
+            .encode();
+        assert_eq!(&folder[..8], b"PIUDIR01");
+        assert_eq!(
+            Header::read(&mut folder.as_slice()).unwrap().kind,
+            PayloadKind::Directory
+        );
+        assert!(
+            Header::from_lengths(PayloadKind::Directory, 8, 32, 1, MAX_DIRECTORY_BYTES + 1)
+                .is_err()
+        );
         assert_eq!(safe_name("../../folder\\name"), "_.._folder_name");
         assert_eq!(safe_name(".  "), "shared-file");
         let unicode = safe_name(&"界".repeat(200));
         assert!(unicode.len() <= 220 && unicode.chars().all(|value| value == '界'));
+    }
+
+    #[test]
+    fn folder_transfer_uses_paired_tls_and_checks_authorization_before_atomic_commit() {
+        use std::sync::atomic::AtomicUsize;
+        let fixture = tempfile::tempdir().unwrap();
+        let host = profile(fixture.path(), "folder-sender");
+        let peer = profile(fixture.path(), "folder-receiver");
+        let identity = TransferIdentity::load(&host).unwrap();
+        let receiver = Identity::open(&peer).unwrap();
+        receiver
+            .authorize_named(
+                &fs::read_to_string(host.join("host.pem")).unwrap(),
+                "Folder fixture",
+            )
+            .unwrap();
+        let receiver_cert = crate::identity::certificate(&receiver.public_pem).unwrap();
+        let sender_cert = identity.certificate.clone();
+        let inbox = fixture.path().join("inbox");
+        let folder = fixture.path().join("Shared folder");
+        fs::create_dir_all(folder.join("Empty directory")).unwrap();
+        fs::write(folder.join("notes.txt"), b"subtree transport").unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let block_commit = Arc::new(AtomicBool::new(true));
+        let checked = attempts.clone();
+        let block = block_commit.clone();
+        let device = "paired-folder-device";
+        let secret = "A".repeat(44);
+        let accepted_secret = secret.clone();
+        let listener = Receiver::start(
+            "127.0.0.1:0".parse().unwrap(),
+            inbox.clone(),
+            move || receiver.tls(),
+            move |cert, id, token| {
+                let check = checked.fetch_add(1, Ordering::AcqRel);
+                cert == sender_cert.as_ref()
+                    && id == device
+                    && token == accepted_secret
+                    && (check < 2 || !block.load(Ordering::Acquire))
+            },
+        )
+        .unwrap();
+        let endpoints = [SendEndpoint::lan(listener.local_addr())];
+        let send = || {
+            send_directory(
+                &folder,
+                SendTarget {
+                    endpoints: &endpoints,
+                    fingerprint: Sha256::digest(receiver_cert.as_ref()).into(),
+                    device_id: device,
+                    token: &secret,
+                },
+                &identity,
+                |cert| cert == receiver_cert.as_ref(),
+                &AtomicBool::new(false),
+                |_, _| {},
+            )
+        };
+        assert!(
+            send().is_err(),
+            "the receiver acknowledged a revoked folder"
+        );
+        assert!(attempts.load(Ordering::Acquire) >= 3);
+        assert!(!inbox.join("Shared folder").exists());
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), 0);
+
+        block_commit.store(false, Ordering::Release);
+        send().unwrap();
+        send().unwrap();
+        for name in ["Shared folder", "Shared folder (2)"] {
+            assert_eq!(
+                fs::read(inbox.join(name).join("notes.txt")).unwrap(),
+                b"subtree transport"
+            );
+            assert!(inbox.join(name).join("Empty directory").is_dir());
+        }
     }
 
     #[test]
@@ -938,9 +1156,15 @@ mod tests {
         .unwrap();
         let partial = b"cut.txt";
         wire.write_all(
-            &Header::from_lengths(device_id.len(), token.len(), partial.len(), 10)
-                .unwrap()
-                .encode(),
+            &Header::from_lengths(
+                PayloadKind::File,
+                device_id.len(),
+                token.len(),
+                partial.len(),
+                10,
+            )
+            .unwrap()
+            .encode(),
         )
         .unwrap();
         wire.write_all(device_id.as_bytes()).unwrap();
@@ -962,9 +1186,15 @@ mod tests {
         .unwrap();
         let revoked = b"revoked.txt";
         wire.write_all(
-            &Header::from_lengths(device_id.len(), token.len(), revoked.len(), 5)
-                .unwrap()
-                .encode(),
+            &Header::from_lengths(
+                PayloadKind::File,
+                device_id.len(),
+                token.len(),
+                revoked.len(),
+                5,
+            )
+            .unwrap()
+            .encode(),
         )
         .unwrap();
         wire.write_all(device_id.as_bytes()).unwrap();

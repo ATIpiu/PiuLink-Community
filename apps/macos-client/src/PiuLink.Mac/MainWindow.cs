@@ -189,8 +189,10 @@ public sealed partial class MainWindow : Window
         }
         if (OperatingSystem.IsMacOS())
         {
-            sendToHost = Action("发送文件到所选电脑", OpenClientFileSender);
-            home.Children.Add(Card("文件传输", sendToHost));
+            sendToHost = Action("发送文件到所选电脑", () => OpenClientFileSender());
+            sendFolderToHost = Action("发送文件夹", () => OpenClientFileSender(directory: true));
+            sendFolderToHost.IsVisible = MacDirectoryTransfer.IsAvailable;
+            home.Children.Add(Card("文件传输", Flow(sendToHost, sendFolderToHost)));
         }
 
         var options = new StackPanel { Spacing = 12 };
@@ -405,6 +407,7 @@ public sealed partial class MainWindow : Window
         disconnectInvite.IsEnabled = selected && SelectedHost().InviteLink != null;
         connect.IsEnabled = selected && apps.SelectedItem is string;
         if (sendToHost != null) sendToHost.IsEnabled = selected && loaded && !busy;
+        if (sendFolderToHost != null) sendFolderToHost.IsEnabled = selected && loaded && !busy;
         SyncWakeControls();
     }
     private async Task Run(Func<Task> action, string? stage = null)

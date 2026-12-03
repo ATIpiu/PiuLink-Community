@@ -131,13 +131,16 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
     binaries = bundle / "Contents/MacOS"
     binaries.mkdir(parents=True)
     run("cargo", "build", "--manifest-path", HOST / "Cargo.toml", "--release", "--locked",
-        "--target", target, "--target-dir", cargo_output, "--bin", "PiuLinkHost")
+        "--target", target, "--target-dir", cargo_output, "--bin", "PiuLinkHost",
+        "--bin", "PiuLinkDirectoryTransfer")
     host = binaries / "PiuLinkHost"
+    directory_transfer = binaries / "PiuLinkDirectoryTransfer"
     capture = binaries / "PiuLinkCapture"
     audio = binaries / "PiuLinkAudioCapture"
     clipboard = binaries / "PiuLinkClipboard"
     microphone = binaries / "PiuLinkMicrophone"
     shutil.copy2(cargo_output / target / "release/PiuLinkHost", host)
+    shutil.copy2(cargo_output / target / "release/PiuLinkDirectoryTransfer", directory_transfer)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
         "-parse-as-library", "-O", HOST / "Capture.swift", "-o", capture)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
@@ -151,7 +154,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
              NSAudioCaptureUsageDescription="Capture system audio from the default playback device for streaming.",
              NSBonjourServices=["_nvstream._tcp"],
              NSLocalNetworkUsageDescription="Stream this Mac to a paired device on your network.")
-    for executable in (host, capture, audio, clipboard, microphone):
+    for executable in (host, directory_transfer, capture, audio, clipboard, microphone):
         run("xcrun", "lipo", executable, "-verify_arch", arch)
     sign(capture, identity, "--identifier", "labs.atipiu.piulink.mac.capture")
     sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture")
@@ -165,6 +168,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
         sign(opus, identity)
     sign(clipboard, identity, "--identifier", "labs.atipiu.piulink.mac.clipboard")
     sign(microphone, identity, "--identifier", "labs.atipiu.piulink.mac.microphone")
+    sign(directory_transfer, identity, "--identifier", "labs.atipiu.piulink.mac.directory-transfer")
     if preview_virtual_displays:
         virtual_display = binaries / "PiuLinkVirtualDisplay"
         run("xcrun", "clang", "-target", f"{arch}-apple-macos13.0", "-fobjc-arc", "-fblocks", "-O2",
@@ -176,6 +180,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
     run("codesign", "--verify", "--strict", bundle)
     if platform.machine() == arch:
         run(host, "--help")
+        run(directory_transfer, "--help")
         run(capture, "--help")
         run(clipboard, "--help")
         run(microphone, "--help")

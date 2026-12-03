@@ -33,6 +33,8 @@ pub(super) struct PairRequest {
     #[serde(rename = "refreshOnly")]
     _refresh_only: Option<bool>,
     pub(super) receiver_port: Option<u16>,
+    #[serde(default)]
+    pub(super) directory_v1: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -44,9 +46,15 @@ pub(super) struct Peer {
     addresses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receiver_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    directory_v1: bool,
 }
 
 impl Peer {
+    pub(super) fn directory_ready(&self) -> bool {
+        self.directory_v1 && !self.addresses.is_empty()
+    }
+
     pub(super) fn lan_addresses(&self) -> impl Iterator<Item = SocketAddr> + '_ {
         let port = self.receiver_port.unwrap_or(crate::transfer::PORT);
         self.addresses
@@ -61,11 +69,17 @@ impl Peer {
             .context("Invalid file-transfer certificate")
     }
 
-    pub(super) fn summary(&self, id: String, tunneled: bool) -> PeerSummary<'_> {
+    pub(super) fn summary(
+        &self,
+        id: String,
+        tunneled: bool,
+        tunnel_directory: bool,
+    ) -> PeerSummary<'_> {
         PeerSummary {
             id,
             name: &self.name,
             transfer_ready: tunneled || !self.addresses.is_empty(),
+            directory_v1: self.directory_ready() || tunnel_directory,
         }
     }
 }
@@ -82,6 +96,8 @@ pub(super) struct PeerSummary<'a> {
     id: String,
     name: &'a str,
     transfer_ready: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    directory_v1: bool,
 }
 
 pub(super) struct TransferPeers {
@@ -170,6 +186,11 @@ impl TransferPeers {
         let receiver_port = observed_address
             .and(request.receiver_port)
             .or_else(|| previous.and_then(|peer| peer.receiver_port));
+        let directory_v1 = if observed_address.is_some() && request.receiver_port.is_some() {
+            request.directory_v1
+        } else {
+            previous.is_some_and(|peer| peer.directory_v1)
+        };
         ensure!(
             previous.is_some() || entries.len() < MAX_PEERS,
             "File-transfer peer registry full"
@@ -193,6 +214,7 @@ impl TransferPeers {
                 && peer.name == name
                 && peer.addresses == addresses
                 && peer.receiver_port == receiver_port
+                && peer.directory_v1 == directory_v1
         }) {
             return Ok(Some(Zeroizing::new(peer.token.clone())));
         }
@@ -207,6 +229,7 @@ impl TransferPeers {
                 token: token.to_string(),
                 addresses,
                 receiver_port,
+                directory_v1,
             },
         );
         self.save(&next)?;
@@ -319,7 +342,7 @@ mod tests {
         let peer = peers.get(&peer_id(cert)).unwrap();
         assert_eq!(peer.certificate().unwrap(), cert);
         assert_eq!(
-            serde_json::to_value(peer.summary(peer_id(cert), false)).unwrap(),
+            serde_json::to_value(peer.summary(peer_id(cert), false, false)).unwrap(),
             serde_json::json!({
                 "id": peer_id(cert), "name": "New name", "transferReady": true,
             })
@@ -397,6 +420,37 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(routed(&peers, own), crate::transfer::PORT);
+    }
+
+    #[test]
+    fn folder_capability_is_scoped_to_the_explicit_lan_receiver() {
+        let profile = tempfile::tempdir().unwrap();
+        let peers = TransferPeers::open(profile.path()).unwrap();
+        let certificate = b"paired directory receiver";
+        let lan = "192.168.18.3".parse().unwrap();
+        let bind = |port, directory_v1, address| {
+            let mut handshake = request("directory-fixture", "Folder receiver");
+            handshake.receiver_port = port;
+            handshake.directory_v1 = directory_v1;
+            peers
+                .bind(certificate, handshake, address)
+                .unwrap()
+                .unwrap();
+        };
+        let ready = || peers.get(&peer_id(certificate)).unwrap().directory_ready();
+        bind(None, true, Some(lan));
+        assert!(!ready());
+        bind(Some(DESKTOP_RECEIVER_PORT), true, None);
+        assert!(!ready());
+        bind(Some(DESKTOP_RECEIVER_PORT), true, Some(lan));
+        assert!(ready());
+        bind(None, false, Some(lan));
+        bind(Some(DESKTOP_RECEIVER_PORT), false, None);
+        assert!(ready());
+        let stored = TransferPeers::open(profile.path()).unwrap();
+        assert!(stored.get(&peer_id(certificate)).unwrap().directory_ready());
+        bind(Some(DESKTOP_RECEIVER_PORT), false, Some(lan));
+        assert!(!ready());
     }
 
     #[test]

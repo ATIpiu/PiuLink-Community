@@ -203,6 +203,69 @@ fn source_symlinks_never_open_regular_files_inside_or_outside_the_tree() {
     assert_eq!(fs::read(outside).unwrap(), b"untouched");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_keeps_reading_the_opened_directory_after_its_path_is_replaced() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source");
+    let moved = fixture.0.join("moved");
+    let outside = fixture.0.join("outside");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(source.join("chosen"), b"selected").unwrap();
+    fs::write(outside.join("chosen"), b"outside").unwrap();
+    let directory = SourceDirectory::open(&source).unwrap();
+    fs::rename(&source, &moved).unwrap();
+    symlink(&outside, &source).unwrap();
+
+    let mut seen = 0;
+    directory
+        .visit(|name, entry| {
+            assert_eq!(name, "chosen");
+            let SourceEntry::File(mut file) = entry else {
+                panic!("expected a file")
+            };
+            let mut content = Vec::new();
+            file.read_to_end(&mut content)?;
+            assert_eq!(content, b"selected");
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, 1);
+}
+
+#[test]
+fn checks_authorization_before_publication_and_does_not_replace_an_empty_folder() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source");
+    let inbox = fixture.0.join("inbox");
+    let archive = fixture.0.join("payload");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("data.txt"), b"contents").unwrap();
+    fs::create_dir_all(inbox.join("existing")).unwrap();
+    pack_directory(&source, &archive, || true).unwrap();
+
+    let attempts = Cell::new(0);
+    let error = unpack_directory_with_commit(
+        &archive,
+        &inbox,
+        "existing",
+        || true,
+        || {
+            attempts.set(attempts.get() + 1);
+            attempts.get() == 1
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(fs::read_dir(inbox.join("existing")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&inbox).unwrap().count(), 1);
+}
+
 #[test]
 fn ffi_returns_the_saved_utf8_basename_and_preserves_empty_root() {
     #[cfg(windows)]

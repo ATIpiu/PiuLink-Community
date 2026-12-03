@@ -19,9 +19,10 @@ public sealed class PairedFileSender : IDisposable
     private readonly string transferToken;
     private readonly int port;
     private readonly CancellationToken routeClosed;
+    public bool SupportsDirectoryTransfer { get; }
 
     private PairedFileSender(HostEndpoint endpoint, X509Certificate2 identity, byte[] hostPin,
-        string deviceId, string transferToken, int port, CancellationToken routeClosed)
+        string deviceId, string transferToken, int port, CancellationToken routeClosed, bool supportsDirectoryTransfer)
     {
         this.endpoint = endpoint;
         this.identity = identity;
@@ -30,6 +31,7 @@ public sealed class PairedFileSender : IDisposable
         this.transferToken = transferToken;
         this.port = port;
         this.routeClosed = routeClosed;
+        SupportsDirectoryTransfer = supportsDirectoryTransfer;
     }
 
     public sealed class InviteRoute
@@ -83,10 +85,10 @@ public sealed class PairedFileSender : IDisposable
                 throw new IOException("邀请主机与本机保存的配对证书不符。");
             string deviceId = FileTransferTls.Fingerprint(identity);
             using var companion = new HttpClient(QtCompanionIdentity.CreateHandler(identity, hostPin));
-            string transferToken = await RegisterAsync(companion, endpoint, deviceId, deviceName, operation.Token)
+            var grant = await RegisterWithCapabilityAsync(companion, endpoint, deviceId, deviceName, operation.Token)
                 .ConfigureAwait(false);
             ThrowIfRouteClosed(routeClosed);
-            return new PairedFileSender(endpoint, identity, hostPin, deviceId, transferToken, port, routeClosed);
+            return new PairedFileSender(endpoint, identity, hostPin, deviceId, grant.Token, port, routeClosed, grant.DirectoryV1);
         }
         catch
         {
@@ -102,7 +104,13 @@ public sealed class PairedFileSender : IDisposable
             throw new IOException("邀请连接已断开。请重新连接后再发送。");
     }
 
+    internal sealed record TransferGrant(string Token, bool DirectoryV1);
+
     internal static async Task<string> RegisterAsync(HttpClient companion, HostEndpoint endpoint, string deviceId,
+        string deviceName, CancellationToken token) =>
+        (await RegisterWithCapabilityAsync(companion, endpoint, deviceId, deviceName, token).ConfigureAwait(false)).Token;
+
+    internal static async Task<TransferGrant> RegisterWithCapabilityAsync(HttpClient companion, HostEndpoint endpoint, string deviceId,
         string deviceName, CancellationToken token)
     {
         var name = string.Concat(deviceName.Where(character => !char.IsControl(character))).Trim();
@@ -136,7 +144,8 @@ public sealed class PairedFileSender : IDisposable
                 root.GetProperty("port").GetInt32() == FileTransferSender.TransferPort &&
                 root.GetProperty("token").GetString() is { Length: >= 32 and <= 128 } secret &&
                 secret.All(character => character is >= '!' and <= '~'))
-                return secret;
+                return new(secret, root.TryGetProperty("directoryV1", out var directories) &&
+                    directories.ValueKind == JsonValueKind.True);
         }
         catch (Exception error) when (error is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
         {
@@ -145,14 +154,50 @@ public sealed class PairedFileSender : IDisposable
         throw new IOException("主机返回了无效的文件授权。");
     }
 
-    public async Task SendAsync(string path, IProgress<(long Sent, long Total)>? progress, CancellationToken token)
+    public Task SendAsync(string path, IProgress<(long Sent, long Total)>? progress, CancellationToken token) =>
+        SendPayloadAsync(path, Path.GetFileName(path), directory: false, progress, token);
+
+    public async Task SendDirectoryAsync(string absoluteFolder, Func<string, string, CancellationToken, Task> pack,
+        IProgress<(long Sent, long Total)>? progress, CancellationToken token)
+    {
+        if (!SupportsDirectoryTransfer)
+            throw new IOException("所选主机尚未开放文件夹接收。");
+        string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(absoluteFolder));
+        if (!Path.IsPathFullyQualified(absoluteFolder) || string.IsNullOrWhiteSpace(name) ||
+            name is "." or ".." || name.Contains('\\') || name.Any(char.IsControl))
+            throw new IOException("文件夹名称无效。");
+        ArgumentNullException.ThrowIfNull(pack);
+        ThrowIfRouteClosed(routeClosed);
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(token, routeClosed);
+        operation.Token.ThrowIfCancellationRequested();
+        var scratch = Directory.CreateTempSubdirectory("piulink-folder-");
+        string archive = Path.Combine(scratch.FullName, "directory.bin");
+        try
+        {
+            await pack(absoluteFolder, archive, operation.Token).ConfigureAwait(false);
+            await SendPayloadAsync(archive, name, directory: true, progress, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (!token.IsCancellationRequested && routeClosed.IsCancellationRequested)
+        {
+            throw new IOException("邀请连接已断开。请重新连接后再发送。", error);
+        }
+        finally
+        {
+            try { scratch.Delete(recursive: true); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private async Task SendPayloadAsync(string path, string name, bool directory,
+        IProgress<(long Sent, long Total)>? progress, CancellationToken token)
     {
         ThrowIfRouteClosed(routeClosed);
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(token, routeClosed);
         await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         long size = input.Length;
-        if (size > FileTransferSender.MaximumFileBytes) throw new IOException("文件不能超过 2 GiB。");
+        if (size > (directory ? FileTransferSender.MaximumDirectoryBytes : FileTransferSender.MaximumFileBytes))
+            throw new IOException(directory ? "单个文件夹不能超过 16 GiB。" : "文件不能超过 2 GiB。");
         using var socket = new TcpClient();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
         try
@@ -163,8 +208,8 @@ public sealed class PairedFileSender : IDisposable
             using var stream = FileTransferTls.Create(socket.GetStream(), fingerprint, _ => true);
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
             await FileTransferTls.ConnectAsync(stream, identity, endpoint.Host, deadline.Token).ConfigureAwait(false);
-            await FileTransferSender.SendPayloadAsync(stream, input, size, Path.GetFileName(path), deviceId, transferToken,
-                operation.Token, progress).ConfigureAwait(false);
+            await FileTransferSender.SendPayloadAsync(stream, input, size, name, deviceId, transferToken,
+                operation.Token, progress, directory: directory).ConfigureAwait(false);
         }
         catch (Exception error) when (!token.IsCancellationRequested && routeClosed.IsCancellationRequested &&
             error is OperationCanceledException or IOException or SocketException or System.Security.Authentication.AuthenticationException)

@@ -83,7 +83,7 @@ internal sealed class MacHostRuntime : IDisposable
     private sealed record GamepadStatusReply(bool Ok, bool? Authorized);
     private sealed record MicrophoneStatusReply(bool Ok, bool Enabled, string? DeviceId, string? DeviceName, bool Active);
     private sealed record InviteReply(bool Ok, string[]? Addresses, MacHostInvitation? Invitation, string? Error);
-    internal sealed record FilePeer(string Id, string Name, bool TransferReady);
+    internal sealed record FilePeer(string Id, string Name, bool TransferReady, bool DirectoryV1 = false);
     private sealed record FilePeersReply(bool Ok, FilePeer[]? Peers, string? Error);
     private sealed record FileTunnelReply(bool Ok, int? Port);
     private sealed record FileSendReply(bool Ok, string? Error);
@@ -541,7 +541,7 @@ internal sealed class MacHostRuntime : IDisposable
     }
 
     internal async Task SendFileAsync(string peerId, string absolutePath, IProgress<(long Sent, long Total)>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool directory = false)
     {
         if (!IsFingerprint(peerId) || !Path.IsPathFullyQualified(absolutePath))
             throw new ArgumentException("请选择有效的收件设备和本机文件。");
@@ -559,7 +559,9 @@ internal sealed class MacHostRuntime : IDisposable
             }
             try
             {
-                string body = JsonSerializer.Serialize(new { peerId, path = absolutePath }, ReplyJsonOptions);
+                string body = directory
+                    ? JsonSerializer.Serialize(new { peerId, path = absolutePath, directory = true }, ReplyJsonOptions)
+                    : JsonSerializer.Serialize(new { peerId, path = absolutePath }, ReplyJsonOptions);
                 // Once queued, always finish writing the complete command line before sending its cancellation.
                 await process.StandardInput.WriteLineAsync($"file-send {request.Id:D} {body}").ConfigureAwait(false);
             }
@@ -615,6 +617,8 @@ internal sealed class MacHostRuntime : IDisposable
         "transfer_busy" => "主机正在发送另一个文件。",
         "transfer_unavailable" => "主机文件服务未启动。请查看主机日志。",
         "peer_unreachable" => "暂时没有收件设备的局域网地址。请在对方打开 PiuLink 后刷新。",
+        "directory_unsupported" => "此收件设备尚未开放文件夹接收。请在对方打开 PiuLink 后刷新。",
+        "folder_prepare_failed" => "无法准备所选文件夹。请检查文件夹可读取且不超过接收端限制。",
         "invalid_request" or "invalid_file" => "无法读取所选文件，请检查文件是否存在且不超过 2 GiB。",
         "cancelled" => "发送已停止。",
         _ => "对方未确认保存。请检查接收设备和网络。"

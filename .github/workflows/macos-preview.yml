@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'apps/macos-client/**'
+      - 'apps/windows-client/file-transfer/**'
       - 'engines/rust/integration/**'
       - 'engines/rust/host/src/**'
       - 'packages/client-security/**'
@@ -34,6 +35,8 @@ jobs:
       - name: Build both app bundles with the Rust Host and Client
         shell: pwsh
         run: ./apps/macos-client/installers/Build-Mac.ps1 -OutputDirectory "$env:RUNNER_TEMP/piulink-mac"
+      - name: Verify directory archive compatibility and atomic save
+        run: cargo test --locked --manifest-path apps/windows-client/file-transfer/Cargo.toml
       - name: Check packaged Host and Client helpers
         run: |
           set -eu
@@ -51,6 +54,8 @@ jobs:
             lipo "$host/Contents/MacOS/PiuLinkHost" -verify_arch "$arch"
             lipo "$host/Contents/MacOS/PiuLinkCapture" -verify_arch "$arch"
             lipo "$host/Contents/MacOS/PiuLinkAudioCapture" -verify_arch "$arch"
+            lipo "$host/Contents/MacOS/PiuLinkDirectoryTransfer" -verify_arch "$arch"
+            codesign --verify --strict "$host/Contents/MacOS/PiuLinkDirectoryTransfer"
             lipo "$app/Contents/Resources/managed/piulink-direct" -verify_arch "$arch"
             codesign --verify --strict "$app/Contents/Resources/managed/piulink-direct"
             codesign --verify --strict "$host"

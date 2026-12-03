@@ -16,6 +16,10 @@ name = "PiuLinkHost"
 path = "src/main.rs"
 test = true
 
+[[bin]]
+name = "PiuLinkDirectoryTransfer"
+path = "src/directory_tool.rs"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 anyhow = "1"
 base64 = "0.22"
@@ -25,6 +29,7 @@ fs2 = "0.4"
 hex = "0.4"
 httparse = "1"
 libc = "0.2"
+piulink-file-transfer = { path = "../../../../apps/windows-client/file-transfer" }
 rand = "0.8"
 ring = "0.17"
 rsa = { version = "0.9", features = ["sha2"] }

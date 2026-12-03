@@ -654,6 +654,8 @@ impl FileTransfers {
 struct FileSendRequest {
     peer_id: String,
     path: PathBuf,
+    #[serde(default)]
+    directory: bool,
 }
 
 #[derive(Deserialize)]
@@ -670,6 +672,7 @@ struct FileTunnel {
     owner: [u8; 32],
     receiver: Receiver,
     reverse_port: Option<u16>,
+    directory_v1: AtomicBool,
 }
 
 #[derive(Deserialize)]
@@ -1299,6 +1302,7 @@ impl Host {
                         owner,
                         receiver,
                         reverse_port: None,
+                        directory_v1: AtomicBool::new(false),
                     },
                 );
                 Ok(Some(port))
@@ -1414,12 +1418,23 @@ impl Host {
                             .filter_map(|(id, peer)| {
                                 let certificate = peer.certificate().ok()?;
                                 self.transfer_authorized(&certificate).then(|| {
-                                    let tunneled = tunnel_active
-                                        && access
+                                    let (mut tunneled, mut tunnel_directory) = (false, false);
+                                    if tunnel_active {
+                                        for route in access
                                             .live_file_tunnels(certificate_owner(&certificate))
-                                            .any(|route| route.reverse_port.is_some());
-                                    serde_json::to_value(peer.summary(id.clone(), tunneled))
-                                        .expect("Serializable file peer")
+                                            .filter(|route| route.reverse_port.is_some())
+                                        {
+                                            tunneled = true;
+                                            tunnel_directory |=
+                                                route.directory_v1.load(Ordering::Acquire);
+                                        }
+                                    }
+                                    serde_json::to_value(peer.summary(
+                                        id.clone(),
+                                        tunneled,
+                                        tunnel_directory,
+                                    ))
+                                    .expect("Serializable file peer")
                                 })
                             })
                             .collect();
@@ -1469,15 +1484,24 @@ impl Host {
             let mut endpoints = Vec::new();
             if self.authority.tunnel_active() {
                 endpoints.extend(access.live_file_tunnels(fingerprint).filter_map(|route| {
+                    if args.directory && !route.directory_v1.load(Ordering::Acquire) {
+                        return None;
+                    }
                     Some(SendEndpoint::tunnel(
                         route.reverse_port?,
                         route.receiver.stop_token(),
                     ))
                 }));
             }
-            endpoints.extend(peer.lan_addresses().map(SendEndpoint::lan));
+            if !args.directory || peer.directory_ready() {
+                endpoints.extend(peer.lan_addresses().map(SendEndpoint::lan));
+            }
             if endpoints.is_empty() {
-                return Err("peer_unreachable");
+                return Err(if args.directory {
+                    "directory_unsupported"
+                } else {
+                    "peer_unreachable"
+                });
             }
             (peer, endpoints)
         };
@@ -1495,32 +1519,48 @@ impl Host {
             .name("piulink-file-send".into())
             .spawn(move || {
                 let files = host.files.as_ref().expect("File transfer enabled");
-                let result = transfer::send_file(
-                    &args.path,
-                    SendTarget {
-                        endpoints: &endpoints,
-                        fingerprint,
-                        device_id: &peer.device_id,
-                        token: &peer.token,
-                    },
-                    &files.identity,
-                    |cert| {
-                        let _access = host.access.lock().unwrap();
-                        host.transfer_authorized(cert)
-                            && files.peers.validate(cert, &peer.device_id, &peer.token)
-                    },
-                    &canceled,
-                    |sent, total| {
-                        println!(
-                            "File send progress {request} {}",
-                            json!({"sent": sent, "total": total})
-                        )
-                    },
-                );
+                let target = SendTarget {
+                    endpoints: &endpoints,
+                    fingerprint,
+                    device_id: &peer.device_id,
+                    token: &peer.token,
+                };
+                let authorize = |cert: &[u8]| {
+                    let _access = host.access.lock().unwrap();
+                    host.transfer_authorized(cert)
+                        && files.peers.validate(cert, &peer.device_id, &peer.token)
+                };
+                let progress = |sent, total| {
+                    println!(
+                        "File send progress {request} {}",
+                        json!({"sent": sent, "total": total})
+                    )
+                };
+                let result = if args.directory {
+                    transfer::send_directory(
+                        &args.path,
+                        target,
+                        &files.identity,
+                        authorize,
+                        &canceled,
+                        progress,
+                    )
+                } else {
+                    transfer::send_file(
+                        &args.path,
+                        target,
+                        &files.identity,
+                        authorize,
+                        &canceled,
+                        progress,
+                    )
+                };
                 files.jobs.lock().unwrap().remove(&request);
-                let result = result.map_err(|_| {
+                let result = result.map_err(|error| {
                     if canceled.load(Ordering::Acquire) {
                         "cancelled"
+                    } else if error.is::<transfer::FolderPreparationFailed>() {
+                        "folder_prepare_failed"
                     } else {
                         "transfer_failed"
                     }
@@ -2750,9 +2790,19 @@ impl Host {
             return (409, json!({"error": "transfer_update_required"}));
         }
         let receiver_port = address.and(request.receiver_port);
+        let tunnel_directory = (channel.route == ChannelRoute::Tunnel)
+            .then_some(request.receiver_port)
+            .flatten()
+            .map(|_| request.directory_v1);
         match files.peers.bind(certificate, request, address) {
             Ok(Some(token)) => {
-                let mut reply = json!({"status": "ready", "token": token.as_str(), "port": port, "transport": transfer_peers::TRANSPORT});
+                if let Some(enabled) = tunnel_directory {
+                    let mut routes = access.live_file_tunnels(channel.owner);
+                    if let Some(route) = routes.next().filter(|_| routes.next().is_none()) {
+                        route.directory_v1.store(enabled, Ordering::Release);
+                    }
+                }
+                let mut reply = json!({"status": "ready", "token": token.as_str(), "port": port, "transport": transfer_peers::TRANSPORT, "directoryV1": true});
                 if let Some(receiver_port) = receiver_port {
                     reply["receiverPort"] = json!(receiver_port);
                 }
@@ -4110,7 +4160,7 @@ mod tests {
             method: "POST".into(),
             path: transfer_peers::PAIR_PATH.into(),
             body: Zeroizing::new(
-                br#"{"deviceId":"phone-fixture","deviceName":"Phone","transport":"tls-v2"}"#
+                br#"{"deviceId":"phone-fixture","deviceName":"Phone","transport":"tls-v2","receiverPort":48013,"directoryV1":true}"#
                     .to_vec(),
             ),
             microphone_session: None,
@@ -4166,7 +4216,17 @@ mod tests {
             .unwrap();
         assert_eq!(status, 200);
         assert_eq!(pairing["port"], transfer::PORT);
+        assert_eq!(pairing["directoryV1"], true);
         assert!(pairing.get("receiverPort").is_none());
+        {
+            let access = host.access.lock().unwrap();
+            assert!(access.file_tunnels[&first_route]
+                .directory_v1
+                .load(Ordering::Acquire));
+            assert!(!access.file_tunnels[&second_route]
+                .directory_v1
+                .load(Ordering::Acquire));
+        }
         let token = pairing["token"].as_str().unwrap();
         let files = host.ready_file_transfers().unwrap();
         assert!(files
@@ -4245,6 +4305,25 @@ mod tests {
             b"over a paired reverse route"
         );
 
+        let folder = root.path().join("outbound-folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("nested.txt"), b"folder over the reverse route").unwrap();
+        let args = json!({ "peerId": hex::encode(first_owner), "path": folder, "directory": true });
+        let job = Uuid::new_v4();
+        host.start_file_send(job, &args.to_string()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while files.jobs.lock().unwrap().contains_key(&job) {
+            assert!(
+                Instant::now() < deadline,
+                "reverse directory transfer timeout"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read(phone_inbox.join("outbound-folder/nested.txt")).unwrap(),
+            b"folder over the reverse route"
+        );
+
         let closed = host.access.lock().unwrap().file_tunnels[&first_route]
             .receiver
             .stop_token();
@@ -4253,7 +4332,7 @@ mod tests {
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, first_port)).is_err());
         assert_eq!(
             host.start_file_send(Uuid::new_v4(), &args.to_string()),
-            Err("peer_unreachable")
+            Err("directory_unsupported")
         );
         assert_eq!(
             host.companion_response(&pair, channel(first_cert.as_ref()), first_cert.as_ref())

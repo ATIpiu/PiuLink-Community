@@ -10,9 +10,10 @@ public sealed partial class MainWindow
         public override string ToString() => Peer.TransferReady ? Label : $"{Label} · 等待文件授权";
     }
 
-    private sealed record HostFileBatch(FileRecipient Recipient, string[] Paths)
+    private sealed record HostFileBatch(FileRecipient Recipient, string[] Paths, bool Directory)
     {
         internal int Confirmed { get; set; }
+        internal string ItemName => Directory ? "文件夹" : "文件";
     }
 
     private (Control View, Action<bool> Sync, Func<Task> Refresh) CreateHostFilesCard(MacHostRuntime host)
@@ -24,8 +25,9 @@ public sealed partial class MainWindow
         var progressBar = new ProgressBar { Minimum = 0, Maximum = 100, Height = 6 };
         var refresh = new Button { Content = "刷新收件设备" };
         var send = new Button { Content = "选择文件并发送" };
+        var sendFolder = new Button { Content = "选择文件夹并发送" };
         var stop = new Button { Content = "停止发送" };
-        var discard = new Button { Content = "清除待发送文件" };
+        var discard = new Button { Content = "清除待发送项目" };
         CancellationTokenSource? operation = null;
         HostFileBatch? batch = null;
         bool available = false;
@@ -37,14 +39,20 @@ public sealed partial class MainWindow
             bool idle = available && operation is null;
             recipients.IsEnabled = idle && batch is null && recipients.ItemCount != 0;
             refresh.IsEnabled = idle;
-            send.IsEnabled = idle && receiver is { Peer.TransferReady: true } &&
+            bool canSend = idle && receiver is { Peer.TransferReady: true } &&
                 (batch is null || receiver.Peer.Id == batch.Recipient.Peer.Id);
-            send.Content = batch is null ? "选择文件并发送" : $"继续发送剩余 {batch.Paths.Length - batch.Confirmed} 个";
+            send.IsVisible = batch?.Directory != true;
+            send.IsEnabled = canSend && send.IsVisible;
+            send.Content = batch is { Directory: false } files ? $"继续发送剩余 {files.Paths.Length - files.Confirmed} 个文件" : "选择文件并发送";
+            sendFolder.IsVisible = batch?.Directory == true || batch is null && receiver is { Peer.DirectoryV1: true };
+            sendFolder.IsEnabled = canSend && sendFolder.IsVisible && receiver is { Peer.DirectoryV1: true };
+            sendFolder.Content = batch is { Directory: true } folders ? $"继续发送剩余 {folders.Paths.Length - folders.Confirmed} 个文件夹" : "选择文件夹并发送";
             stop.IsEnabled = available && sending && operation?.IsCancellationRequested == false;
             stop.IsVisible = progressBar.IsVisible = available && sending;
             discard.IsVisible = idle && batch is not null;
             status.IsVisible = !string.IsNullOrEmpty(status.Text);
             hint.Text = !available ? "启动主机后可发送文件。"
+                : batch is { Directory: true } && receiver is not { Peer.DirectoryV1: true } ? "等待原收件设备开放文件夹接收。"
                 : receiver is { Peer.TransferReady: true } ? "此设备的文件授权已就绪。"
                 : batch is not null ? $"等待原收件设备「{batch.Recipient.Label}」。"
                 : "请在同一网络的 Android 设备上打开 PiuLink，选择这台 Mac，然后刷新收件设备。";
@@ -67,7 +75,7 @@ public sealed partial class MainWindow
         bool CanUpdate(CancellationToken token) => !closed && available && !token.IsCancellationRequested;
 
         string PendingFiles() => batch is { } pending
-            ? $"对方已确认 {pending.Confirmed}/{pending.Paths.Length} 个文件。尚未确认的文件可以重试。" : "";
+            ? $"对方已确认 {pending.Confirmed}/{pending.Paths.Length} 个{pending.ItemName}。尚未确认的项目可以重试。" : "";
 
         async Task RunAsync(Func<CancellationToken, Task> action, string failure)
         {
@@ -82,7 +90,7 @@ public sealed partial class MainWindow
             }
             catch (Exception error)
             {
-                if (CanUpdate(tokenSource.Token)) status.Text = failure + PendingFiles();
+                if (CanUpdate(tokenSource.Token)) status.Text = (error is IOException ? error.Message : failure) + PendingFiles();
                 await LocalLog.WriteAsync($"Host file transfer operation failed: {error.GetType().Name}");
             }
             finally
@@ -111,27 +119,34 @@ public sealed partial class MainWindow
             status.Text = PendingFiles();
         }, "暂时无法读取收件设备。请确认主机的文件传输服务已就绪。");
 
-        async Task SendFilesAsync(CancellationToken token)
+        async Task SendFilesAsync(bool directory, CancellationToken token)
         {
-            if (recipients.SelectedItem is not FileRecipient { Peer.TransferReady: true } recipient) return;
+            if (recipients.SelectedItem is not FileRecipient { Peer.TransferReady: true } recipient ||
+                directory && !recipient.Peer.DirectoryV1) return;
             if (batch is null)
             {
-                var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                IReadOnlyList<IStorageItem> items = directory
+                    ? await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions {
+                        Title = $"选择要发送给「{recipient.Label}」的文件夹", AllowMultiple = true
+                    })
+                    : await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions {
+                        Title = $"选择要发送给「{recipient.Label}」的文件", AllowMultiple = true
+                    });
+                try
                 {
-                    Title = $"选择要发送给「{recipient.Label}」的文件",
-                    AllowMultiple = true
-                });
-                if (!CanUpdate(token) || files.Count == 0) return;
-                var paths = files.Select(file => file.TryGetLocalPath()).ToArray();
-                if (paths.Any(path => path is null))
-                {
-                    status.Text = "请先把要发送的文件保存到本机。";
-                    return;
+                    if (!CanUpdate(token) || items.Count == 0) return;
+                    var paths = items.Select(item => item.TryGetLocalPath()).ToArray();
+                    if (paths.Any(path => path is null))
+                    {
+                        status.Text = "请先把要发送的文件或文件夹保存到本机。";
+                        return;
+                    }
+                    batch = new HostFileBatch(recipient, paths.Select(path => path!).ToArray(), directory);
                 }
-                batch = new HostFileBatch(recipient, paths.Select(path => path!).ToArray());
+                finally { foreach (var item in items) item.Dispose(); }
             }
             var current = batch;
-            if (current.Recipient.Peer.Id != recipient.Peer.Id) return;
+            if (current.Recipient.Peer.Id != recipient.Peer.Id || current.Directory != directory) return;
             sending = true;
             UpdateControls();
             while (current.Confirmed < current.Paths.Length)
@@ -140,7 +155,7 @@ public sealed partial class MainWindow
                 int index = current.Confirmed;
                 var path = current.Paths[index];
                 var title = $"{index + 1}/{current.Paths.Length} · {Path.GetFileName(path)}";
-                status.Text = $"{title} · 正在连接「{recipient.Label}」…";
+                status.Text = directory ? $"{title} · 正在准备文件夹…" : $"{title} · 正在连接「{recipient.Label}」…";
                 status.IsVisible = true;
                 progressBar.IsIndeterminate = true;
                 var progress = new Progress<(long Sent, long Total)>(bytes =>
@@ -155,19 +170,23 @@ public sealed partial class MainWindow
                     status.Text = bytes.Sent == bytes.Total
                         ? $"{title} · 等待对方确认保存…" : $"{title} · 正在发送 {progressBar.Value:F0}%";
                 });
-                await host.SendFileAsync(recipient.Peer.Id, path, progress, token);
+                await host.SendFileAsync(recipient.Peer.Id, path, progress, token, directory: directory);
                 ++current.Confirmed;
             }
             if (closed || !available || batch != current) return;
             batch = null;
-            status.Text = $"「{recipient.Label}」已确认保存全部 {current.Paths.Length} 个文件。";
+            status.Text = $"「{recipient.Label}」已确认保存全部 {current.Paths.Length} 个{current.ItemName}。";
         }
 
         recipients.SelectionChanged += (_, _) => UpdateControls();
         refresh.Click += async (_, _) => await RefreshAsync();
         send.Click += async (_, _) =>
         {
-            if (send.IsEnabled) await RunAsync(SendFilesAsync, "发送未获确认。请检查收件设备是否在线及文件是否可读取。");
+            if (send.IsEnabled) await RunAsync(token => SendFilesAsync(false, token), "发送未获确认。请检查收件设备是否在线及文件是否可读取。");
+        };
+        sendFolder.Click += async (_, _) =>
+        {
+            if (sendFolder.IsEnabled) await RunAsync(token => SendFilesAsync(true, token), "发送未获确认。请检查收件设备和文件夹。");
         };
         stop.Click += (_, _) =>
         {
@@ -182,7 +201,7 @@ public sealed partial class MainWindow
             status.Text = "";
             UpdateControls();
         };
-        var view = Card("文件传输", hint, Label("收件设备", recipients), status, progressBar, Flow(send, refresh, stop, discard));
+        var view = Card("文件传输", hint, Label("收件设备", recipients), status, progressBar, Flow(send, sendFolder, refresh, stop, discard));
         UpdateControls();
         return (view, Sync, RefreshAsync);
     }

@@ -53,12 +53,20 @@ internal static class CompanionTests
                 1 => new(HttpStatusCode.OK) { Content = new StringContent(
                     $$"""{"status":"ready","transport":"tls-v2","port":48012,"token":"{{secret}}"}""") },
                 2 => new(HttpStatusCode.OK) { Content = new StringContent(
-                    $$"""{"status":"ready","transport":"tls-v2","port":48013,"token":"{{secret}}"}""") },
+                    $$"""{"status":"ready","transport":"tls-v2","port":48012,"token":"{{secret}}","directoryV1":true}""") },
+                3 => new(HttpStatusCode.OK) { Content = new StringContent(
+                    $$"""{"status":"ready","transport":"tls-v2","port":48012,"token":"{{secret}}","directoryV1":"true"}""") },
+                4 => new(HttpStatusCode.OK) { Content = new StringContent(
+                    $$"""{"status":"ready","transport":"tls-v2","port":48013,"token":"{{secret}}","directoryV1":true}""") },
                 _ => new(HttpStatusCode.Forbidden)
             };
         }));
-        Check(await PairedFileSender.RegisterAsync(companion, endpoint, device, "Mac\n", default) == secret,
-            "paired host returns a tls-v2 authorization");
+        var legacy = await PairedFileSender.RegisterWithCapabilityAsync(companion, endpoint, device, "Mac\n", default);
+        Check(legacy.Token == secret && !legacy.DirectoryV1, "legacy tls-v2 authorization keeps file-only sending available");
+        var folders = await PairedFileSender.RegisterWithCapabilityAsync(companion, endpoint, device, "Mac", default);
+        Check(folders.Token == secret && folders.DirectoryV1, "only authenticated Host grants enable folder sending");
+        var invalidCapability = await PairedFileSender.RegisterWithCapabilityAsync(companion, endpoint, device, "Mac", default);
+        Check(!invalidCapability.DirectoryV1, "folder transfer requires a Boolean capability");
         for (int denied = 0; denied < 2; denied++)
         {
             try { await PairedFileSender.RegisterAsync(companion, endpoint, device, "Mac", default); }
