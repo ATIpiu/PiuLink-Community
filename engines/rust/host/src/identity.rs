@@ -14,15 +14,17 @@ use std::{
     collections::HashSet,
     fs,
     io::Write,
-    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
 use crate::{admin_credentials, admin_password, windows_credentials::WindowsVault};
 pub use crate::paired_clients::certificate;
 use crate::paired_clients::{self, enabled, migrate_legacy};
@@ -35,12 +37,28 @@ struct FileStamp {
 }
 
 impl FileStamp {
+    #[cfg(windows)]
     fn of(path: &Path) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
         Some(Self {
             created: meta.creation_time(),
             modified: meta.last_write_time(),
             size: meta.file_size(),
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        Some(Self {
+            created: 0,
+            modified,
+            size: meta.len(),
         })
     }
 }
@@ -174,6 +192,19 @@ pub struct Identity {
 }
 
 impl Identity {
+    pub fn open_or_create(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let cert_path = dir.join("host.pem");
+        let key_path = dir.join("host-key.pem");
+        if !cert_path.try_exists()? && !key_path.try_exists()? {
+            let generated = piulink_client_core::generate_client_identity(None, None)
+                .map_err(|e| anyhow::anyhow!("failed to generate Host identity: {e}"))?;
+            fs::write(&cert_path, &generated.cert_pem)?;
+            fs::write(&key_path, &*generated.pkcs8_pem)?;
+        }
+        Self::open(dir)
+    }
+
     pub fn open(dir: &Path) -> Result<Self> {
         let lock = fs::OpenOptions::new()
             .read(true)
@@ -309,11 +340,13 @@ impl Identity {
         self.with_cached(|cached, _| Ok(cached.state.clone()))
     }
 
+    #[cfg(windows)]
     pub fn admin_state(&self, vault: Option<&WindowsVault>) -> Result<Value> {
         let mut guard = self.writer.lock().unwrap();
         self.read_admin_state(&mut guard, vault)
     }
 
+    #[cfg(windows)]
     fn read_admin_state(
         &self,
         guard: &mut Option<CachedProfile>,
@@ -335,6 +368,7 @@ impl Identity {
         self.with_cached(|cached, _| Ok(cached.authorized_ders.contains(owner)))
     }
 
+    #[cfg(windows)]
     pub fn change_password(
         &self,
         authenticated: &Value,
@@ -470,10 +504,7 @@ mod tests {
     #[test]
     fn tls_accepts_pinned_expired_or_v1_client_certificates_and_caches_server_config() {
         let dir = tempfile::tempdir().unwrap();
-        let (cert_pem, key_pem) = crate::bootstrap::windows::new_identity().unwrap();
-        fs::write(dir.path().join("host.pem"), &cert_pem).unwrap();
-        fs::write(dir.path().join("host-key.pem"), key_pem.as_bytes()).unwrap();
-        let host = Identity::open(dir.path()).unwrap();
+        let host = Identity::open_or_create(dir.path()).unwrap();
         // Reuse host.pem as a stand-in X.509 cert and verify cache identity across repeated calls.
         let pem = String::from_utf8(host.public_pem.clone()).unwrap();
         let der = certificate(pem.as_bytes()).unwrap();

@@ -1,85 +1,147 @@
+#![cfg_attr(not(windows), allow(dead_code))]
+#[cfg(not(windows))]
+mod platform;
+#[cfg(not(windows))]
+mod portable_host;
+#[cfg(windows)]
 mod adapter_mac;
+#[cfg(windows)]
 mod admin;
+#[cfg(windows)]
 mod admin_browse;
+#[cfg(windows)]
 mod admin_credentials;
+#[cfg(windows)]
 mod admin_password;
 mod admin_pin;
+#[cfg(windows)]
 mod app_catalog;
+#[cfg(windows)]
 mod app_lifecycle;
+#[cfg(windows)]
 mod app_process;
+#[cfg(windows)]
 mod bootstrap;
+#[cfg(windows)]
 mod process_state;
-#[path = "../../integration/sunshine/announce.rs"]
+#[path = "../../integration/wire/announce.rs"]
 mod announce;
+#[cfg(windows)]
 mod stream_budget;
 #[cfg(test)]
 #[path = "../../integration/wire/annexb.rs"]
 mod annexb;
 #[path = "../../integration/wire/app_id.rs"]
 mod app_id;
+#[cfg(windows)]
 mod audio;
+#[cfg(windows)]
 mod audio_capture;
+#[cfg(windows)]
 mod audio_format;
+#[cfg(windows)]
 mod audio_route;
+#[cfg(windows)]
 mod colorspace;
+#[cfg(windows)]
 mod codec;
 mod codec_support;
+#[cfg(windows)]
 mod control_transport;
+#[cfg(windows)]
 mod encoder_policy;
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;
+#[cfg(windows)]
 mod display;
+#[cfg(windows)]
 mod display_modes;
+#[cfg(windows)]
 mod display_release;
+#[cfg(windows)]
 mod display_power;
+#[cfg(windows)]
 mod display_persistence;
+#[cfg(windows)]
 mod diagnostics;
+#[cfg(windows)]
 mod diagnostics_history;
 mod enrollment;
+#[cfg(windows)]
 mod engine_config;
+#[cfg(windows)]
 mod encoded_frame;
+#[cfg(windows)]
 mod capture_queue;
+#[cfg(windows)]
 mod capture_topology;
+#[cfg(windows)]
 mod shared_capture;
+#[cfg(windows)]
 mod frame_rate;
 #[path = "../../integration/wire/fec.rs"]
 mod fec;
+#[cfg(windows)]
 mod gamepad;
+#[cfg(windows)]
 mod gamepad_report;
+#[cfg(windows)]
 mod gamestream_warning;
 mod identity;
+#[cfg(windows)]
 mod input;
+#[cfg(windows)]
 mod unicode_input;
+#[cfg(windows)]
 mod native_pointer;
+#[cfg(windows)]
 mod nvprefs;
+#[cfg(windows)]
 mod pointer_geometry;
+#[cfg(windows)]
 mod pointer_packet;
 #[path = "../../integration/wire/input_batch.rs"]
 mod input_batch;
 #[path = "../../integration/wire/keyboard.rs"]
 mod keyboard;
+#[cfg(windows)]
 mod listener;
+#[cfg(windows)]
 #[cfg(test)]
 #[path = "tests/dual_stack_wire.rs"]
 mod dual_stack_wire;
+#[cfg(windows)]
 mod mdns;
+#[cfg(windows)]
 mod media;
+#[cfg(windows)]
 mod media_udp;
+#[cfg(windows)]
 mod network_send;
+#[cfg(windows)]
 mod traffic_qos;
+#[cfg(windows)]
 mod upnp_gateway;
+#[cfg(windows)]
 mod upnp_policy;
+#[cfg(windows)]
 mod upnp_worker;
+#[cfg(windows)]
 mod upnp_v6;
+#[cfg(windows)]
 mod upnp_v6_http;
+#[cfg(windows)]
 mod windows_addresses;
+#[cfg(windows)]
 mod windows_credentials;
+#[cfg(windows)]
 mod windows_timer;
-#[path = "../../integration/sunshine/udp.rs"]
+#[cfg(windows)]
+#[path = "windows_udp.rs"]
 mod udp;
 #[path = "../../integration/wire/media_crypto.rs"]
 mod media_crypto;
-#[path = "../../integration/sunshine/pairing.rs"]
+#[path = "../../integration/wire/pairing.rs"]
 mod pairing;
 #[path = "../../integration/wire/recovery.rs"]
 mod recovery;
@@ -87,14 +149,22 @@ mod recovery;
 mod rtsp_record;
 #[path = "../../integration/wire/rtsp_setup_target.rs"]
 mod rtsp_setup_target;
+#[cfg(windows)]
 mod session;
+#[cfg(windows)]
 mod session_timeout;
+#[cfg(windows)]
 mod teardown_watchdog;
+#[cfg(windows)]
 mod owned_vdd_client;
+#[cfg(windows)]
 mod stream_mouse_keys;
+#[cfg(windows)]
 mod stream_platform;
 mod paired_clients;
+#[cfg(windows)]
 mod video_control;
+#[cfg(windows)]
 mod video_fec;
 #[path = "../../integration/wire/video_cipher.rs"]
 mod video_cipher;
@@ -102,16 +172,25 @@ mod video_cipher;
 mod video_header;
 #[path = "../../integration/wire/video_sender.rs"]
 mod video_sender;
+#[cfg(windows)]
 mod vigembus_install;
+#[cfg(windows)]
 mod vigembus_status;
-#[path = "../../integration/sunshine/wasapi.rs"]
+#[cfg(windows)]
 mod wasapi;
 
+
+#[allow(unused_imports)]
 use anyhow::{ensure, Context, Result};
+#[cfg(windows)]
 use enrollment::{Enrollment, Query};
+#[cfg(windows)]
 use identity::Identity;
+#[cfg(windows)]
 use listener::{Bind, HostAddress};
+#[cfg(windows)]
 use rustls::{ServerConnection, StreamOwned};
+#[cfg(windows)]
 use std::{
     env,
     io::{self, BufRead, Read, Write},
@@ -123,8 +202,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
 struct Host {
     catalog: app_catalog::Catalog,
     advertised_encoder: Mutex<Option<encoder_policy::Selection>>,
@@ -140,6 +221,7 @@ struct Host {
     discovery: Mutex<Option<mdns::Publisher>>,
 }
 
+#[cfg(windows)]
 impl Host {
     fn video_selection(&self) -> Result<Option<encoder_policy::Selection>> {
         let current = self.sessions.active_encoder();
@@ -429,12 +511,14 @@ impl Host {
 
 }
 
+#[cfg(windows)]
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
+#[cfg(windows)]
 fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()> {
     for socket in listener.incoming() {
         let socket = socket?;
@@ -453,6 +537,7 @@ fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()
     Ok(())
 }
 
+#[cfg(windows)]
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     if args.len() == 2 && args[1] == "--recover-audio" {
@@ -535,7 +620,7 @@ fn main() -> Result<()> {
             || (!gated && !managed && standalone_bind.is_some_and(Bind::is_ipv4_loopback)),
         "local PIN management requires an ungated standalone loopback profile"
     );
-    let identity = Identity::open(&profile)?;
+    let identity = if installed { Identity::open(&profile)? } else { Identity::open_or_create(&profile)? };
     if let Err(error) = stream_mouse_keys::recover() {
         eprintln!("Mouse Keys: pending session restoration: {error:#}");
     }
@@ -687,7 +772,7 @@ fn main() -> Result<()> {
     restored.and(mouse_keys).and(display_mode)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod engine_benchmarks {
     use super::*;
     use std::hint::black_box;
@@ -783,4 +868,9 @@ mod engine_benchmarks {
         });
         println!("BENCH admin-browse-system32: {:.3} us ({:.2} ms)", browse_us, browse_us / 1000.0);
     }
+}
+
+#[cfg(not(windows))]
+fn main() -> Result<()> {
+    portable_host::run()
 }

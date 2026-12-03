@@ -17,7 +17,7 @@ jobs:
       - name: Test the streaming and tunnel crates
         shell: pwsh
         run: |
-          foreach ($manifest in 'Cargo.toml','client-core/Cargo.toml','tunnel/Cargo.toml','web-session/Cargo.toml','host/Cargo.toml','integration/portable/Cargo.toml','integration/wire/Cargo.toml','integration/android-core/Cargo.toml','integration/sunshine/Cargo.toml') {
+          foreach ($manifest in 'Cargo.toml','client-core/Cargo.toml','client-engine/Cargo.toml','tunnel/Cargo.toml','web-session/Cargo.toml','host/Cargo.toml','integration/portable/Cargo.toml','integration/wire/Cargo.toml','integration/android-core/Cargo.toml') {
             cargo test --locked --manifest-path "engines/rust/$manifest"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }

@@ -1,41 +1,66 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("piulink-dxgi-sdr.rs is only used by the Windows Host backend.");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
 use anyhow::{ensure, Context, Result};
+#[cfg(windows)]
 use std::{
     io::{self, BufRead, BufWriter, Write},
     mem::ManuallyDrop,
     os::windows::io::{AsRawHandle, FromRawHandle},
     sync::{atomic::{AtomicBool, Ordering}, Arc},
 };
+#[cfg(windows)]
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::HMONITOR;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/capture.rs"]
 mod capture;
+#[cfg(windows)]
 #[path = "../capture_topology.rs"]
 mod capture_topology;
+#[cfg(windows)]
 #[path = "../display_power.rs"]
 mod display_power;
+#[cfg(windows)]
 #[path = "../colorspace.rs"]
 mod colorspace;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/cursor.rs"]
 mod cursor;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/gdi.rs"]
 mod gdi;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/gpu.rs"]
 mod gpu;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/gpu_feed.rs"]
 mod gpu_feed;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/nvenc.rs"]
 mod nvenc;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/scheduling.rs"]
 mod scheduling;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/wgc.rs"]
 mod wgc;
+#[cfg(windows)]
 #[path = "../windows_timer.rs"]
 mod windows_timer;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/white.rs"]
 mod white;
 
+#[cfg(windows)]
 #[path = "../dxgi_sdr/native_stream.rs"]
 mod native_stream;
+#[cfg(windows)]
 fn main() -> Result<()> {
     match run() {
         Err(error)
@@ -49,6 +74,7 @@ fn main() -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.as_slice() == ["--probe-rfi"] {
@@ -183,6 +209,7 @@ fn run() -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn frame_period(rate: &str) -> Result<Duration> {
     let (n, d) = rate.split_once('/').context("invalid frame rate")?;
     let (n, d) = (n.parse::<u32>()? as u64, d.parse::<u32>()? as u64);
@@ -193,6 +220,7 @@ fn frame_period(rate: &str) -> Result<Duration> {
     Ok(Duration::from_nanos(1_000_000_000 * d / n))
 }
 
+#[cfg(windows)]
 fn raw_cursor_control() -> Arc<AtomicBool> {
     let visible = Arc::new(AtomicBool::new(capture::initial_cursor_visibility()));
     let desired = visible.clone();
@@ -206,6 +234,7 @@ fn raw_cursor_control() -> Arc<AtomicBool> {
     visible
 }
 
+#[cfg(windows)]
 fn stream_gdi(desktop: &mut gdi::Desktop, period: Duration, cursor: Arc<AtomicBool>) -> Result<()> {
     let stdout_lock = std::io::stdout().lock();
     let raw_out = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(stdout_lock.as_raw_handle()) });

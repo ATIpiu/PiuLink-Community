@@ -1,3 +1,10 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("piulink-stream-service is only used by the Windows Host backend.");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -12,21 +19,28 @@ use std::{
     thread,
     time::Duration,
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, SECURITY_ATTRIBUTES},
     System::{Environment::*, JobObjects::*, RemoteDesktop::*, Services::*, Threading::*},
 };
 
+#[cfg(windows)]
 #[path = "../owned_vdd_broker.rs"]
 mod owned_vdd_broker;
+#[cfg(windows)]
 use owned_vdd_broker::{OwnedDisplayBroker, OwnedDisplayPipe};
+#[cfg(windows)]
 #[path = "../service_sunshine_conflict.rs"]
 mod sunshine_conflict;
 
+#[cfg(windows)]
 static STOP: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static ALLOW_SINGLE_ACTIVE_WTS: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
 fn select_session(
     console: u32,
     allow_single_active_wts: bool,
@@ -40,6 +54,7 @@ fn select_session(
     }
 }
 
+#[cfg(windows)]
 fn unique_active_session(sessions: &[WTS_SESSION_INFOW]) -> Option<u32> {
     let mut active = sessions.iter().filter(|session| {
         session.State == WTSActive && session.SessionId != 0 && session.SessionId != u32::MAX
@@ -48,6 +63,7 @@ fn unique_active_session(sessions: &[WTS_SESSION_INFOW]) -> Option<u32> {
     active.next().is_none().then_some(candidate.SessionId)
 }
 
+#[cfg(windows)]
 fn enumerate_active_session() -> Option<u32> {
     let mut sessions = null_mut();
     let mut count = 0;
@@ -64,9 +80,11 @@ fn enumerate_active_session() -> Option<u32> {
     selected
 }
 
+#[cfg(windows)]
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
+#[cfg(windows)]
 fn checked(ok: i32) -> io::Result<()> {
     if ok == 0 {
         Err(io::Error::last_os_error())
@@ -74,7 +92,9 @@ fn checked(ok: i32) -> io::Result<()> {
         Ok(())
     }
 }
+#[cfg(windows)]
 struct Environment(*mut std::ffi::c_void);
+#[cfg(windows)]
 impl Drop for Environment {
     fn drop(&mut self) {
         unsafe {
@@ -83,6 +103,7 @@ impl Drop for Environment {
     }
 }
 
+#[cfg(windows)]
 fn launch_in_session(
     token: &OwnedHandle,
     executable: &Path,
@@ -127,12 +148,15 @@ fn launch_in_session(
     }
 }
 
+#[cfg(windows)]
 const GRACEFUL_STOP_MS: u32 = 20_000;
 
+#[cfg(windows)]
 fn await_graceful_exit(signal: impl FnOnce() -> bool, wait: impl FnOnce(u32) -> bool) -> bool {
     signal() && wait(GRACEFUL_STOP_MS)
 }
 
+#[cfg(windows)]
 struct Worker {
     session: u32,
     token: OwnedHandle,
@@ -141,11 +165,13 @@ struct Worker {
     display_broker: Option<OwnedDisplayBroker>,
 }
 
+#[cfg(windows)]
 struct Child {
     process: OwnedHandle,
     job: OwnedHandle,
 }
 
+#[cfg(windows)]
 impl Child {
     fn start(token: &OwnedHandle, arguments: &str) -> io::Result<Self> {
         let executable = std::env::current_exe()?.with_file_name("piulink-stream-host.exe");
@@ -180,6 +206,7 @@ impl Child {
         }
     }
 }
+#[cfg(windows)]
 impl Drop for Child {
     fn drop(&mut self) {
         unsafe {
@@ -188,6 +215,7 @@ impl Drop for Child {
         }
     }
 }
+#[cfg(windows)]
 impl Worker {
     fn start(session: u32) -> io::Result<Self> {
         let mut raw = null_mut();
@@ -256,6 +284,7 @@ impl Worker {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Worker {
     fn drop(&mut self) {
         drop(self.display_broker.take());
@@ -279,6 +308,7 @@ impl Drop for Worker {
         }
     }
 }
+#[cfg(windows)]
 unsafe extern "system" fn control(
     code: u32,
     _: u32,
@@ -292,6 +322,7 @@ unsafe extern "system" fn control(
     }
     NO_ERROR
 }
+#[cfg(windows)]
 unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let name = wide(OsStr::new("PiuLinkRustStream"));
     let handle = unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(control), null_mut()) };
@@ -345,6 +376,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     drop(worker);
     report(SERVICE_STOPPED, 0, 0);
 }
+#[cfg(windows)]
 fn main() -> io::Result<()> {
     if std::env::args_os()
         .nth(1)
@@ -377,6 +409,7 @@ fn main() -> io::Result<()> {
     checked(unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) })
 }
 
+#[cfg(windows)]
 #[cfg(test)]
 mod tests {
     use super::*;

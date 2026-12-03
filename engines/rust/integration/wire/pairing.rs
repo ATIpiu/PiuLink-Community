@@ -14,7 +14,7 @@ pub struct Pair {
 }
 
 impl Pair {
-    pub(crate) fn begin(&mut self, salt: &[u8; 16], pin: &[u8]) -> bool {
+    pub fn begin(&mut self, salt: &[u8; 16], pin: &[u8]) -> bool {
         if self.phase != 0 || pin.len() != 4 || !pin.iter().all(u8::is_ascii_digit) {
             return false;
         }
@@ -28,7 +28,7 @@ impl Pair {
         true
     }
 
-    pub(crate) fn respond(
+    pub fn respond(
         &mut self,
         encrypted: &[u8; 16],
         cert_sig: &[u8],
@@ -58,7 +58,7 @@ impl Pair {
         Some(result)
     }
 
-    pub(crate) fn receive_proof(&mut self, encrypted: &[u8; 32]) -> Option<[u8; 16]> {
+    pub fn receive_proof(&mut self, encrypted: &[u8; 32]) -> Option<[u8; 16]> {
         if self.phase != 2 {
             return None;
         }
@@ -71,7 +71,7 @@ impl Pair {
         Some(self.secret)
     }
 
-    pub(crate) fn finish(&mut self, cert_sig: &[u8], secret: &[u8; 16], signature_valid: bool) -> bool {
+    pub fn finish(&mut self, cert_sig: &[u8], secret: &[u8; 16], signature_valid: bool) -> bool {
         if self.phase != 3 || cert_sig.is_empty() {
             return false;
         }
