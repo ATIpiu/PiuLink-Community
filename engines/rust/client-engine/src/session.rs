@@ -30,7 +30,8 @@ use crate::{
 pub const LI_ERR_UNSUPPORTED: i32 = -5501;
 
 static NETWORK_HANDLE: AtomicU64 = AtomicU64::new(0);
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static SESSION_LIFECYCLE: Mutex<()> = Mutex::new(());
+static SESSION_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static ACTIVE_SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
 
 pub enum SessionCommand {
@@ -75,11 +76,36 @@ pub fn network_handle() -> u64 {
 }
 
 pub fn interrupt_connection() {
-    INTERRUPTED.store(true, Ordering::Release);
+    if let Ok(current) = SESSION_STOP.lock() {
+        if let Some(stopped) = current.as_ref() {
+            stopped.store(true, Ordering::Release);
+        }
+    }
 }
 
 pub fn stop_connection() {
-    INTERRUPTED.store(true, Ordering::Release);
+    interrupt_connection();
+    let Ok(_lifecycle) = SESSION_LIFECYCLE.lock() else {
+        return;
+    };
+    interrupt_connection();
+    stop_active_session();
+    if let Ok(mut current) = SESSION_STOP.lock() {
+        *current = None;
+    }
+}
+
+pub(crate) fn with_idle_lifecycle(register: impl FnOnce() -> bool) -> bool {
+    let Ok(_lifecycle) = SESSION_LIFECYCLE.try_lock() else {
+        return false;
+    };
+    if ACTIVE_SESSION.lock().map_or(true, |active| active.is_some()) {
+        return false;
+    }
+    register()
+}
+
+fn stop_active_session() {
     let session = ACTIVE_SESSION.lock().ok().and_then(|mut g| g.take());
     if let Some(mut s) = session {
         s.stopped.store(true, Ordering::Release);
@@ -183,11 +209,33 @@ fn monotonic_millis() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn start_connection(mut params: StartParams) -> i32 {
-    // Ensure any previous session is fully cleaned up
-    stop_connection();
-    INTERRUPTED.store(false, Ordering::Release);
+pub fn start_connection(params: StartParams) -> i32 {
+    let Ok(_lifecycle) = SESSION_LIFECYCLE.try_lock() else {
+        return -2;
+    };
     let stopped = Arc::new(AtomicBool::new(false));
+    {
+        let Ok(mut current) = SESSION_STOP.lock() else {
+            return -2;
+        };
+        if let Some(previous) = current.replace(Arc::clone(&stopped)) {
+            previous.store(true, Ordering::Release);
+        }
+    }
+    stop_active_session();
+    let result = start_session(params, &stopped);
+    if result != 0 {
+        if let Ok(mut current) = SESSION_STOP.lock() {
+            *current = None;
+        }
+    }
+    result
+}
+
+fn start_session(mut params: StartParams, stopped: &Arc<AtomicBool>) -> i32 {
+    if stopped.load(Ordering::Acquire) {
+        return -4;
+    }
     let net_handle = network_handle();
 
     if params.height & 1 != 0 {
@@ -220,7 +268,6 @@ pub fn start_connection(mut params: StartParams) -> i32 {
 
     // Stage 4: RTSP handshake
     platform::cl_stage_starting(STAGE_RTSP_HANDSHAKE);
-    let rtsp_stop = Arc::clone(&stopped);
     let rtsp_req = AndroidRtspRequest {
         peer_ip,
         session_url: params.rtsp_session_url.as_deref(),
@@ -242,11 +289,11 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         client_encryption_flags: 0xFFFF_FFFF, // Modern ARM64/x86_64 devices have hardware AES
         network_handle: net_handle,
     };
-    let setup = match negotiate(&rtsp_req, &rtsp_stop) {
+    let setup = match negotiate(&rtsp_req, stopped) {
         Ok(s) => s,
         Err(error) => {
             eprintln!("Rust client RTSP negotiation failed: {error}");
-            let err = if INTERRUPTED.load(Ordering::Acquire) {
+            let err = if stopped.load(Ordering::Acquire) {
                 -4
             } else {
                 -400
@@ -299,13 +346,14 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         version,
         setup.encryption_enabled,
         net_handle,
-        &stopped,
+        stopped,
     ) {
         Ok(c) => c,
         Err(error) => {
             eprintln!("Rust client control connection failed: {error}");
-            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, -500);
-            return -500;
+            let err = if stopped.load(Ordering::Acquire) { -4 } else { -500 };
+            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
+            return err;
         }
     };
     platform::cl_stage_complete(STAGE_CONTROL_STREAM_START);
@@ -363,6 +411,14 @@ pub fn start_connection(mut params: StartParams) -> i32 {
     platform::cl_stage_starting(STAGE_INPUT_STREAM_START);
     platform::cl_stage_complete(STAGE_INPUT_STREAM_START);
 
+    if stopped.load(Ordering::Acquire) {
+        platform::dr_stop();
+        platform::ar_stop();
+        platform::dr_cleanup();
+        platform::ar_cleanup();
+        return -4;
+    }
+
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<SessionCommand>(512);
     let telemetry = Arc::new(SharedTelemetry {
         rtt_packed: AtomicU64::new(u64::MAX),
@@ -382,7 +438,7 @@ pub fn start_connection(mut params: StartParams) -> i32 {
     let terminated_latch = Arc::new(AtomicBool::new(false));
 
     // Spawn Video Receiver Thread
-    let video_stop = Arc::clone(&stopped);
+    let video_stop = Arc::clone(stopped);
     let video_cmd = cmd_tx.clone();
     let video_tel = Arc::clone(&telemetry);
     let video_term = Arc::clone(&terminated_latch);
@@ -408,7 +464,7 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         .expect("spawn pl-video-rx");
 
     // Spawn Audio Receiver Thread
-    let audio_stop = Arc::clone(&stopped);
+    let audio_stop = Arc::clone(stopped);
     let a_ping_token = setup.audio.ping;
     let pcm_samples_cap = setup.opus.samples_per_frame * setup.opus.channels;
     let audio_thread = thread::Builder::new()
@@ -426,7 +482,7 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         .expect("spawn pl-audio-rx");
 
     // Spawn Control & Input Worker Thread
-    let ctrl_stop = Arc::clone(&stopped);
+    let ctrl_stop = Arc::clone(stopped);
     let ctrl_tel = Arc::clone(&telemetry);
     let ctrl_term = Arc::clone(&terminated_latch);
     let control_thread = thread::Builder::new()
@@ -438,7 +494,7 @@ pub fn start_connection(mut params: StartParams) -> i32 {
 
     if let Ok(mut guard) = ACTIVE_SESSION.lock() {
         *guard = Some(ActiveSession {
-            stopped,
+            stopped: Arc::clone(stopped),
             cmd_tx,
             telemetry,
             control_thread: Some(control_thread),
@@ -447,6 +503,10 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         });
     }
 
+    if stopped.load(Ordering::Acquire) {
+        stop_active_session();
+        return -4;
+    }
     platform::cl_connection_started();
     0
 }
@@ -476,7 +536,7 @@ fn run_video_loop(
     let mut needs_idr = true;
     let mut dgram = [0u8; 4096];
 
-    while !stopped.load(Ordering::Acquire) && !INTERRUPTED.load(Ordering::Acquire) {
+    while !stopped.load(Ordering::Acquire) {
         if last_ping.elapsed() >= Duration::from_millis(500) {
             send_media_ping(&sock, ping_token.as_ref(), &mut ping_seq);
             last_ping = Instant::now();
@@ -583,7 +643,7 @@ fn run_audio_loop(
 
     let mut last_ping = Instant::now();
     let mut pkt = [0u8; 2048];
-    while !stopped.load(Ordering::Acquire) && !INTERRUPTED.load(Ordering::Acquire) {
+    while !stopped.load(Ordering::Acquire) {
         if last_ping.elapsed() >= Duration::from_millis(500) {
             send_media_ping(&sock, ping_token.as_ref(), &mut ping_seq);
             last_ping = Instant::now();
@@ -606,7 +666,7 @@ fn run_control_loop(
     terminated: Arc<AtomicBool>,
 ) {
     let mut last_rtt_update = Instant::now();
-    while !stopped.load(Ordering::Acquire) && !INTERRUPTED.load(Ordering::Acquire) {
+    while !stopped.load(Ordering::Acquire) {
         let seen = telemetry.video_frames_seen.load(Ordering::Relaxed);
         let decoded = telemetry.video_frames_decoded.load(Ordering::Acquire);
         if decoded > 0 {

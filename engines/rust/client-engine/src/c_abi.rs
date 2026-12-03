@@ -239,8 +239,7 @@ pub unsafe extern "C" fn pl_client_engine_register_callbacks(callbacks: *const P
     if callbacks.is_null() {
         return false;
     }
-    register_platform_bridge(Arc::new(CPlatformBridge(*callbacks)));
-    true
+    register_platform_bridge(Arc::new(CPlatformBridge(*callbacks)))
 }
 
 #[no_mangle]
@@ -364,4 +363,104 @@ pub extern "C" fn pl_client_engine_send_multi_controller(
     ry: i16,
 ) {
     session::send_multi_controller(slot, active_mask, buttons, lt, rt, lx, ly, rx, ry);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        ffi::CString,
+        io::Read,
+        net::TcpListener,
+        sync::{mpsc, Mutex},
+        thread,
+        time::Duration,
+    };
+
+    static STAGES: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
+
+    extern "C" fn record_stage(context: *mut c_void, stage: i32) {
+        STAGES.lock().unwrap().push((context as usize, stage));
+    }
+
+    fn callbacks(context: usize) -> PlClientCallbacks {
+        // C callback pointers are nullable, and a null context is permitted.
+        let mut callbacks: PlClientCallbacks = unsafe { std::mem::zeroed() };
+        callbacks.context = context as *mut c_void;
+        callbacks.stage_starting = Some(record_stage);
+        callbacks
+    }
+
+    fn start(url: &str, version: &str) -> i32 {
+        let address = CString::new("127.0.0.1").unwrap();
+        let version = CString::new(version).unwrap();
+        let url = CString::new(url).unwrap();
+        let config = PlClientStartConfig {
+            address: address.as_ptr(),
+            app_version: version.as_ptr(),
+            rtsp_session_url: url.as_ptr(),
+            server_codec_modes: 1,
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_kbps: 4000,
+            packet_size: 1024,
+            streaming_remotely: 0,
+            audio_configuration: 0x0003_02ca,
+            supported_video_formats: 1,
+            client_refresh_rate_x100: 6000,
+            ri_aes_key: [0; 16],
+            ri_key_id: 0,
+            video_capabilities: 0,
+            color_space: 1,
+            color_range: 0,
+        };
+        unsafe { pl_client_engine_start(&config) }
+    }
+
+    #[test]
+    fn interrupt_cancels_a_stalled_handshake_and_next_start_uses_new_callbacks() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("rtsp://{}", server.local_addr().unwrap());
+        let (requests, request_received) = mpsc::channel();
+        let (shutdown, release_server) = mpsc::channel();
+        let server_thread = thread::spawn(move || {
+            let (mut connection, _) = server.accept().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut first = [0];
+            connection.read_exact(&mut first).unwrap();
+            assert_eq!(first, [b'O']);
+            requests.send(()).unwrap();
+            release_server.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+
+        assert!(unsafe { pl_client_engine_register_callbacks(&callbacks(1)) });
+        let (finished, completion) = mpsc::channel();
+        let streaming = thread::spawn(move || {
+            finished.send(start(&url, "7.1.431.-1")).unwrap();
+        });
+        request_received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!unsafe { pl_client_engine_register_callbacks(&callbacks(2)) });
+
+        pl_client_engine_interrupt();
+        assert_eq!(completion.recv_timeout(Duration::from_secs(2)).unwrap(), -4);
+        streaming.join().unwrap();
+        shutdown.send(()).unwrap();
+        server_thread.join().unwrap();
+        assert!(STAGES
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&(context, _)| context == 1));
+
+        assert!(unsafe { pl_client_engine_register_callbacks(&callbacks(2)) });
+        assert_eq!(start("rtsp://127.0.0.1", "malformed"), -1);
+        assert_eq!(
+            STAGES.lock().unwrap().last().copied(),
+            Some((2, crate::net_utils::STAGE_PLATFORM_INIT))
+        );
+        pl_client_engine_stop();
+    }
 }

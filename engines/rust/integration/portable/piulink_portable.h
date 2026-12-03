@@ -101,6 +101,9 @@ typedef struct {
     int32_t color_range;
 } PlClientStartConfig;
 
+/* Register a copied callback table while idle. Serialize registration, start,
+ * and stop. Keep context valid until stop returns. Interrupt may be called
+ * from another thread while start is pending. */
 bool pl_client_engine_register_callbacks(const PlClientCallbacks *callbacks);
 int32_t pl_client_engine_start(const PlClientStartConfig *cfg);
 void pl_client_engine_stop(void);
