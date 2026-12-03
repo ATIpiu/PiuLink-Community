@@ -46,8 +46,8 @@ pub extern "C" fn pl_balanced_frame(
 
 #[repr(C)]
 pub struct OutputOps {
-    next: extern "C" fn(*mut c_void) -> i32,
-    release: extern "C" fn(*mut c_void, i32, i32) -> bool,
+    pub next: extern "C" fn(*mut c_void) -> i32,
+    pub release: extern "C" fn(*mut c_void, i32, i32) -> bool,
 }
 #[no_mangle]
 pub extern "C" fn pl_present_latest(

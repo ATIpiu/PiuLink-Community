@@ -1,0 +1,38 @@
+[package]
+name = "moonlight-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "moonlight_core"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "evdev_reader"
+path = "src/bin/evdev_reader.rs"
+
+[dependencies]
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
+cbc = "0.1.2"
+jni = "0.21"
+opus-decoder = "0.1.1"
+piulink-client-core = { path = "../../client-core" }
+piulink-wire = { path = "../wire" }
+rand = "0.8"
+rusty_enet = "0.4.1"
+socket2 = "0.6"
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+piulink-tunnel = { path = "../../tunnel" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"

@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[allow(dead_code)]
 fn exchange(stream: &mut TcpStream, bytes: &[u8], sent: impl FnOnce()) -> io::Result<Vec<u8>> {
     stream.set_nodelay(true)?;
     let deadline = Instant::now() + Duration::from_secs(15);

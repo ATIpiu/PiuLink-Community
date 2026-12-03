@@ -3,15 +3,15 @@ use aes_gcm::{
     Aes128Gcm, Nonce, Tag,
 };
 use std::{cmp::Ordering, slice};
-pub(crate) const HEADER: usize = 24;
+pub const HEADER: usize = 24;
 const ENCRYPTED: u32 = 1 << 31;
 
-pub(crate) fn encrypted_payload_length(type_and_length: [u8; 4]) -> Option<u32> {
+pub fn encrypted_payload_length(type_and_length: [u8; 4]) -> Option<u32> {
     let word = u32::from_be_bytes(type_and_length);
     (word & ENCRYPTED != 0).then_some(word & !ENCRYPTED)
 }
 
-pub(crate) enum OpenError {
+pub enum OpenError {
     ShortHeader,
     Unencrypted,
     Partial,
@@ -26,7 +26,7 @@ fn nonce(seq: u32, host: bool) -> [u8; 12] {
     bytes[11] = b'R';
     bytes
 }
-pub(crate) fn seal(key: &[u8], host: bool, seq: u32, msg: &mut [u8]) -> bool {
+pub fn seal(key: &[u8], host: bool, seq: u32, msg: &mut [u8]) -> bool {
     if msg.len() <= HEADER || msg.len() - HEADER >= ENCRYPTED as usize || seq == 0 {
         return false;
     }
@@ -43,7 +43,7 @@ pub(crate) fn seal(key: &[u8], host: bool, seq: u32, msg: &mut [u8]) -> bool {
     hdr[8..].copy_from_slice(&tag);
     true
 }
-pub(crate) fn open(key: &[u8], host: bool, msg: &mut [u8]) -> bool {
+pub fn open(key: &[u8], host: bool, msg: &mut [u8]) -> bool {
     open_checked(key, host, msg).is_ok()
 }
 

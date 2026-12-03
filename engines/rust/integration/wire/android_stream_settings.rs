@@ -1,9 +1,9 @@
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamMode {
-    width: i32,
-    height: i32,
-    fps: i32,
+    pub width: i32,
+    pub height: i32,
+    pub fps: i32,
 }
 
 const MAX_CHOICES: usize = 12;

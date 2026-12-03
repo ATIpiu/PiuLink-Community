@@ -48,7 +48,7 @@ const HAS_LATENCY: u8 = 2;
 const HAS_TAIL: u8 = 4;
 const COMPLETE: u8 = 8;
 
-pub(crate) fn decode_header(data: &[u8], version: &[i32; 4]) -> Option<(usize, u8, u16, u16)> {
+pub fn decode_header(data: &[u8], version: &[i32; 4]) -> Option<(usize, u8, u16, u16)> {
     let length = u32::try_from(data.len()).ok()?;
     // The input slice backs all length-checked fields inspected below.
     let (header, flags) = unsafe { inspect(data.as_ptr(), length, version) };

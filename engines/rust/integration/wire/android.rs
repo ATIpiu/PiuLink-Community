@@ -1,6 +1,4 @@
 extern crate core;
-#[cfg(target_os = "android")]
-pub extern crate piulink_tunnel;
 pub mod block;
 pub mod loss;
 pub mod fec;
@@ -21,67 +19,37 @@ pub mod connection;
 pub mod opus_stream;
 #[cfg(target_os = "android")]
 pub mod android_media;
-#[cfg(any(target_os = "android", test))]
 pub mod android_connection_start;
-#[cfg(any(target_os = "android", test))]
 pub mod android_input_worker;
-#[cfg(any(target_os = "android", test))]
 pub mod android_input_state;
-#[cfg(any(target_os = "android", test))]
 pub mod android_feedback;
-#[cfg(any(target_os = "android", test))]
 pub mod android_crash_frames;
-#[cfg(any(target_os = "android", test))]
 pub mod android_viewport;
-#[cfg(any(target_os = "android", test))]
 pub mod android_display_routes;
-#[cfg(any(target_os = "android", test))]
 pub mod android_host_xml;
-#[cfg(any(target_os = "android", test))]
 pub mod android_trackpad;
 pub mod android_client_identity;
-#[cfg(any(target_os = "android", test))]
 pub mod android_stream_settings;
 pub mod client_frame_feedback;
-#[cfg(any(target_os = "android", test))]
 pub mod android_control_poll;
-#[cfg(any(target_os = "android", test))]
 pub mod android_control_stop;
-#[cfg(any(target_os = "android", test))]
 pub mod android_control_send;
-#[cfg(any(target_os = "android", test))]
 pub mod android_control_receive;
-#[cfg(any(target_os = "android", test))]
 pub mod android_audio_lifecycle;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_lifecycle;
-#[cfg(any(target_os = "android", test))]
 pub mod android_audio_decode;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_reconstruct;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_transition;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_rfi;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_recovery;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_header_state;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_packet_sequence;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_packet_stats;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_list;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_final_gate;
-#[cfg(any(target_os = "android", test))]
 pub mod android_video_reassembly;
-#[cfg(any(target_os = "android", test))]
 pub mod android_auto_bitrate;
-#[cfg(any(target_os = "android", test))]
 pub mod android_decoder_recovery;
-#[cfg(any(target_os = "android", test))]
 pub use android_auto_bitrate::{
     pl_android_auto_bitrate_feedback_init,
     pl_android_auto_bitrate_feedback_step,

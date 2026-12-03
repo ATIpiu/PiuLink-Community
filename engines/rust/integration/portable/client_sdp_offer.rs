@@ -18,7 +18,6 @@ const YUV444_FORMATS: u32 = 0xcc04;
 #[derive(Clone, Copy)]
 enum OfferStyle {
     Desktop,
-    #[cfg(any(target_os = "android", test))]
     Android,
 }
 
@@ -270,7 +269,6 @@ fn build(c: &Configuration, address: &str, style: OfferStyle) -> io::Result<(Sdp
         if major >= 7 {
             let hdr_formats = match style {
                 OfferStyle::Desktop => 0xaa00,
-                #[cfg(any(target_os = "android", test))]
                 OfferStyle::Android => 0x2200,
             };
             sdp.attr(
@@ -314,11 +312,18 @@ fn build(c: &Configuration, address: &str, style: OfferStyle) -> io::Result<(Sdp
     Ok((sdp, effects))
 }
 
-pub(crate) fn desktop_offer(
+pub fn desktop_offer(
     config: &Configuration,
     address: &str,
 ) -> io::Result<(Vec<u8>, Effects)> {
     build(config, address, OfferStyle::Desktop).map(|(sdp, effects)| (sdp.0, effects))
+}
+
+pub fn android_offer(
+    config: &Configuration,
+    address: &str,
+) -> io::Result<(Vec<u8>, Effects)> {
+    build(config, address, OfferStyle::Android).map(|(sdp, effects)| (sdp.0, effects))
 }
 
 /// The address is a native NUL-terminated numeric address. The allocator
@@ -336,7 +341,6 @@ pub unsafe extern "C" fn pl_client_sdp_offer(
 
 /// Android's Moonlight baseline does not advertise the desktop YUV 4:4:4
 /// extension. Keep its ANNOUNCE wire format while sharing the SDP generator.
-#[cfg(any(target_os = "android", test))]
 #[no_mangle]
 pub unsafe extern "C" fn pl_android_sdp_offer(
     config: &Configuration,

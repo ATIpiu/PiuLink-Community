@@ -132,8 +132,8 @@ fn parse(xml: &[u8], field: Option<&[u8]>) -> Option<Vec<u8>> {
 
 #[repr(C)]
 pub struct XmlResult {
-    bytes: *mut u8,
-    len: usize,
+    pub bytes: *mut u8,
+    pub len: usize,
 }
 
 #[no_mangle]
