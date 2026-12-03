@@ -433,7 +433,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 || appId != current.getIntExtra(EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID)) {
             return false;
         }
-        parent.startActivity(new Intent(current).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP));
+        parent.startActivity(new Intent(current).addFlags(
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
         return true;
     }
 
@@ -2746,10 +2747,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void moveTouchPointer(int dx, int dy) {
         if (!touchCursorAck) {
-            viewportRelative(dx, dy, prefConfig.absoluteMouseMode);
-            if (prefConfig.absoluteMouseMode)
-                conn.sendMouseMoveAsMousePosition((short)dx, (short)dy, (short)streamView.getWidth(), (short)streamView.getHeight());
-            else conn.sendMouseMove((short)dx, (short)dy);
+            viewportRelative(dx, dy, false);
+            conn.sendMouseMove((short)dx, (short)dy);
             return;
         }
         if (!touchCursorActive) { touchCursorActive = true; inputCaptureProvider.hideCursor(); }
@@ -2826,6 +2825,21 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (action == MotionEvent.ACTION_POINTER_UP && !pinching && prefConfig.touchscreenTrackpad) {
             pendingPinch = false;
             return false;
+        }
+        if (action == MotionEvent.ACTION_POINTER_UP && pinching && e.getPointerCount() == 3) {
+            int upIdx = e.getActionIndex();
+            int i0 = upIdx == 0 ? 1 : 0;
+            int i1 = upIdx <= 1 ? 2 : 1;
+            if (e.getToolType(i0) == MotionEvent.TOOL_TYPE_FINGER &&
+                    e.getToolType(i1) == MotionEvent.TOOL_TYPE_FINGER) {
+                float r = view == streamView ? viewport.scale : 1f;
+                float ox = view == streamView ? viewport.x : view.getX() - streamView.getLeft();
+                float oy = view == streamView ? viewport.y : view.getY() - streamView.getTop();
+                pinchSpan = (float)Math.hypot(e.getX(i1) - e.getX(i0), e.getY(i1) - e.getY(i0)) * r;
+                pinchMidX = (e.getX(i0) + e.getX(i1)) * 0.5f * r + ox;
+                pinchMidY = (e.getY(i0) + e.getY(i1)) * 0.5f * r + oy;
+            }
+            return true;
         }
         if (e.getPointerCount() > 2) {
             pendingPinch = false;

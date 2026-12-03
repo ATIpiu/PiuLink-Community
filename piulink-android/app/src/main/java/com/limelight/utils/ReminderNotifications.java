@@ -146,10 +146,10 @@ public final class ReminderNotifications {
         private final Runnable tick = this::updateElapsed;
         private final boolean inPage;
         private final long started = android.os.SystemClock.elapsedRealtime();
-        private CharSequence text;
+        private volatile CharSequence text;
         private LinearLayout inline;
         private TextView label;
-        private boolean active = true;
+        private volatile boolean active = true;
         private boolean presented;
 
         private Progress(Activity activity, int topic, CharSequence title, CharSequence text, Runnable cancel, boolean inPage) {
@@ -165,13 +165,21 @@ public final class ReminderNotifications {
 
         public void setMessage(CharSequence text) {
             this.text = text;
-            if (presented) render();
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                if (presented) render();
+            } else {
+                handler.post(() -> { if (presented) render(); });
+            }
         }
 
         public boolean isActive() { return active; }
 
         private void render() {
-            if (!active || owner.isFinishing() || owner.isDestroyed()) return;
+            if (!active) return;
+            if (owner.isFinishing() || owner.isDestroyed()) {
+                dismiss();
+                return;
+            }
             if (inPage && owner.findViewById(R.id.connectionStatusHost) != null) {
                 presented = true;
                 showInline();
@@ -350,6 +358,10 @@ public final class ReminderNotifications {
 
         private void updateElapsed() {
             handler.removeCallbacks(tick);
+            if (!active || owner.isFinishing() || owner.isDestroyed()) {
+                dismiss();
+                return;
+            }
             if (label == null) return;
             if (inPage) {
                 long seconds = (android.os.SystemClock.elapsedRealtime() - started) / 1000;
@@ -377,6 +389,14 @@ public final class ReminderNotifications {
         public void dismiss() {
             if (!active) return;
             active = false;
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                finishDismissOnMain();
+            } else {
+                handler.post(this::finishDismissOnMain);
+            }
+        }
+
+        private void finishDismissOnMain() {
             handler.removeCallbacks(present);
             handler.removeCallbacks(expire);
             ongoing.remove(id);

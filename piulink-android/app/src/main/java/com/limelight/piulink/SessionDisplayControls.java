@@ -480,7 +480,6 @@ public final class SessionDisplayControls {
 
     static boolean isVirtualDesktopResult(JSONObject result, String key) {
         if (result == null) return false;
-        if (result.optJSONObject("virtualDesktop") != null) return true;
         JSONArray outputs = result.optJSONArray("outputs");
         if (outputs != null) {
             if (key != null && !key.isEmpty()) {
@@ -498,7 +497,8 @@ public final class SessionDisplayControls {
                 }
             }
         }
-        return false;
+        return result.optJSONObject("virtualDesktop") != null
+                && result.optJSONObject("captureDesktop") == null;
     }
 
     private boolean isOpen() {
