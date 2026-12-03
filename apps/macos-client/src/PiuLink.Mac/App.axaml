@@ -107,6 +107,18 @@
       <Setter Property="Background" Value="#21423B" />
       <Setter Property="Foreground" Value="#B7F1DF" />
     </Style>
+    <Style Selector="RadioButton.host-section">
+      <Setter Property="MinWidth" Value="68" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="BorderBrush" Value="#34554E" />
+    </Style>
+    <Style Selector="Border.host-session">
+      <Setter Property="Background" Value="#162628" />
+      <Setter Property="BorderBrush" Value="#487268" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="14" />
+      <Setter Property="Padding" Value="16,12" />
+    </Style>
     <Style Selector="Border.client-target">
       <Setter Property="Background" Value="#162628" />
       <Setter Property="BorderBrush" Value="#34554E" />

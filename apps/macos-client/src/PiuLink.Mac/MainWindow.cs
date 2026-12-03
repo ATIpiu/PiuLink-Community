@@ -335,6 +335,7 @@ public sealed partial class MainWindow : Window
             {
                 item.Classes.Add("mac-route");
                 if (label == "我的设备") macDevicesRoute = item;
+                if (label == HostRoute) macHostRoute = item;
             }
             item.IsCheckedChanged += (_, _) =>
             {

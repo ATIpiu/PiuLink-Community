@@ -162,9 +162,29 @@ internal static class Program
                 var externalInvite = Control<CheckBox>("外部 P2P 邀请");
                 Check(externalInvite.IsChecked == false && !externalInvite.IsEnabled,
                     "Mac external P2P invitation requires explicit opt-in and a verified running Host");
-                Check(!Control<Button>("断开串流").IsEnabled &&
-                      window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "串流会话"),
-                    "Mac Host shows an overview and disables disconnect without a current session");
+                Check(!Control<Button>("断开串流").IsEnabled && !Control<Button>("断开串流").IsEffectivelyVisible,
+                    "the live banner stays hidden without a current session");
+                var hostSections = window.GetVisualDescendants().OfType<RadioButton>()
+                    .Where(button => button.GroupName == "MacHostSections").ToArray();
+                Check(hostSections.Select(button => button.Content?.ToString())
+                    .SequenceEqual(["概览", "显示器", "串流主机", "网络与设备", "诊断"]),
+                    "Mac Host exposes the five main Host sections");
+                foreach (var (section, representative) in new (string, string)[]
+                {
+                    ("概览", "启动主机"), ("显示器", "刷新屏幕"), ("串流主机", "刷新发布列表"),
+                    ("网络与设备", "刷新设备"), ("诊断", "打开主机日志")
+                })
+                {
+                    Control<RadioButton>(section).IsChecked = true;
+                    Check(Control<Button>(representative).IsEffectivelyVisible,
+                        $"the {section} section shows its existing Host controls");
+                }
+                Control<RadioButton>("概览").IsChecked = true;
+                var live = MainWindow.DescribeHostMenu(new MainWindow.HostMenuState(true, false, true,
+                    new MacHostSession(Guid.NewGuid(), "127.0.0.1", 1920, 1080, 60, "streaming"),
+                    false, true, true, true));
+                Check(live.Status.Contains("1920 × 1080") && live.ShowDisconnect && live.DisconnectEnabled &&
+                      live.HostAction == "停止主机", "Mac menu bar reports the verified live Host session");
                 Check(!Control<Button>("切换串流屏幕").IsEffectivelyVisible && !Control<Button>("切换串流屏幕").IsEnabled,
                     "Mac Host only offers the live display switch for a verified active stream");
                 Check(!Control<Button>("创建虚拟屏幕").IsEnabled && !Control<Button>("移除虚拟屏幕").IsEnabled &&

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
@@ -11,6 +12,7 @@ namespace PiuLink.Mac;
 public sealed partial class MainWindow
 {
     private const string HostRoute = "本机被控";
+    private RadioButton? macHostRoute;
     private sealed record CaptureDisplayChoice(uint? Id, string Label, bool Available = true)
     {
         public override string ToString() => Label;
@@ -39,6 +41,8 @@ public sealed partial class MainWindow
         var (diagnosticsCard, syncDiagnostics) = CreateHostDiagnosticsCard(host);
         var microphone = new HostMicrophonePanel(host, lifetime.Token);
         var virtualDisplays = new HostVirtualDisplayPanel(host, lifetime.Token);
+        var (topologyView, updateTopology) = CreateHostTopology();
+        IReadOnlyList<MacHostDisplay> displayInventory = [];
         stopExternalInviteAsync = stopInviteAsync;
         var state = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
@@ -64,6 +68,14 @@ public sealed partial class MainWindow
         var sessionPeer = new SelectableTextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         var sessionHint = HostHint(string.Empty);
         var disconnectSession = new Button { Content = "断开串流", MinHeight = 40 };
+        var liveSession = new Border
+        {
+            Classes = { "host-session" },
+            Child = new StackPanel { Spacing = 7, Children = { sessionState, sessionPeer, sessionHint, Flow(disconnectSession) } },
+            IsVisible = false,
+        };
+        Avalonia.Automation.AutomationProperties.SetLiveSetting(sessionState, Avalonia.Automation.AutomationLiveSetting.Polite);
+        var pendingPairing = new Button { Content = "收到配对请求 · 输入配对码", IsVisible = false };
         var sessionDisplay = new ComboBox { PlaceholderText = "选择要切换到的屏幕" };
         var currentDisplayHint = HostHint(string.Empty);
         var switchDisplayHint = HostHint(string.Empty);
@@ -106,6 +118,19 @@ public sealed partial class MainWindow
         string? switchDisplayMessage = null;
         CaptureDisplayChoice[] availableDisplays = [];
         Task? captureRefresh = null;
+        RadioButton? deviceSection = null;
+        HostMenuBar? hostMenu = null;
+        hostMenu = CreateHostMenuBar(
+            () => { if (macHostRoute is { } route) route.IsChecked = true; },
+            () => launch.IsEnabled ? ChangeHostStateAsync(true) : Task.CompletedTask,
+            () => stop.IsEnabled ? ChangeHostStateAsync(false) : Task.CompletedTask,
+            DisconnectSessionAsync,
+            () =>
+            {
+                if (deviceSection is not { } deviceRoute) return;
+                deviceRoute.IsChecked = true;
+                Dispatcher.UIThread.Post(() => inviteCard.BringIntoView());
+            });
 
         void RefreshHostState()
         {
@@ -127,7 +152,7 @@ public sealed partial class MainWindow
             bool selectDisplay = !changing && !running && !refreshingDisplays && host.CanListDisplays;
             var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
             captureDisplay.IsEnabled = selectDisplay;
-            refreshDisplays.IsEnabled = selectDisplay;
+            refreshDisplays.IsEnabled = !changing && !refreshingDisplays && host.CanListDisplays;
             shareClipboard.IsEnabled = !running && !changing && host.IsAvailable && host.CanShareClipboard;
             launch.IsEnabled = !changing && !running && !refreshingDisplays && host.IsAvailable && microphone.CanStart &&
                 selectedDisplay is { Available: true };
@@ -138,6 +163,7 @@ public sealed partial class MainWindow
                 : displayMessage ?? "启动主机时使用此屏幕。";
             pin.IsEnabled = running && !optedInToAccess && request is not null && !changing && !submitting;
             pairDevice.IsEnabled = pin.IsEnabled && IsHostPin(pin.Text);
+            pendingPairing.IsVisible = running && !optedInToAccess && request is not null;
             pairingHint.Text = submitting ? "正在提交配对码…"
                 : request is not null ? "收到配对请求。输入客户端显示的四位配对码。"
                 : host.PairedAddress is { } paired ? $"设备 {paired} 已配对。"
@@ -186,8 +212,12 @@ public sealed partial class MainWindow
                 : null;
             sessionHint.Text = sessionMessage;
             sessionHint.IsVisible = !string.IsNullOrEmpty(sessionMessage);
+            liveSession.IsVisible = running && (activeSession is not null || sessionHint.IsVisible);
+            disconnectSession.IsVisible = activeSession is not null;
             disconnectSession.IsEnabled = running && !changing && !readingSession && !confirmingDisconnect &&
                 !updatingDevices && !submitting && activeSession is not null;
+            hostMenu?.Update(new HostMenuState(running, changing, haveSessionState, activeSession,
+                launch.IsEnabled, stop.IsEnabled, disconnectSession.IsEnabled, optedInToAccess));
             var activeDisplayId = activeSession is { Phase: "streaming" } ? activeSession.DisplayId : null;
             sessionDisplayControls.IsVisible = running && activeDisplayId.HasValue;
             bool canVisitDisplays = sessionDisplayControls.IsVisible && !changing && !readingSession &&
@@ -201,6 +231,8 @@ public sealed partial class MainWindow
                 sessionDisplay.SelectedItem is CaptureDisplayChoice { Id: { } target } && target != activeDisplayId;
             switchDisplayHint.Text = switchDisplayMessage;
             switchDisplayHint.IsVisible = !string.IsNullOrEmpty(switchDisplayMessage);
+            updateTopology(displayInventory, activeSession, displayInventory
+                .Where(display => virtualDisplays.Contains(display.Id)).Select(display => display.Id).ToHashSet());
             state.Text = actionMessage ?? host.LastError ?? (running
                 ? "主机正在运行。退出 PiuLink 会停止主机。"
                 : host.IsAvailable ? "主机已停止。"
@@ -240,6 +272,7 @@ public sealed partial class MainWindow
             {
                 var displays = await host.ListDisplaysAsync(lifetime.Token);
                 if (closed) return;
+                displayInventory = displays;
                 var choices = new List<CaptureDisplayChoice> { automaticDisplay };
                 var activeSelection = (sessionDisplay.SelectedItem as CaptureDisplayChoice)?.Id ?? activeSession?.DisplayId;
                 foreach (var display in displays.OrderByDescending(item => item.Main).ThenBy(item => item.Y).ThenBy(item => item.X))
@@ -264,6 +297,7 @@ public sealed partial class MainWindow
                 {
                     displayMessage = "读取屏幕失败：" + error.Message;
                     availableDisplays = [];
+                    displayInventory = [];
                     sessionDisplay.ItemsSource = null;
                     if (activeSession is not null) switchDisplayMessage = "无法读取可用屏幕。请刷新后重试。";
                 }
@@ -584,7 +618,7 @@ public sealed partial class MainWindow
             if (approved && pairedDevices.SelectedItem is MacHostDevice current && current.Id == device.Id)
                 await UpdateDeviceListAsync(device);
         };
-        disconnectSession.Click += async (_, _) =>
+        async Task DisconnectSessionAsync()
         {
             if (!disconnectSession.IsEnabled || activeSession is not { } session) return;
             confirmingDisconnect = true;
@@ -600,7 +634,8 @@ public sealed partial class MainWindow
                 confirmingDisconnect = false;
                 if (!closed) RefreshHostState();
             }
-        };
+        }
+        disconnectSession.Click += async (_, _) => await DisconnectSessionAsync();
         pin.TextChanged += (_, _) => RefreshHostState();
         pin.KeyDown += async (_, input) =>
         {
@@ -618,23 +653,72 @@ public sealed partial class MainWindow
             "无法打开辅助功能设置。");
         requestInputAccess.Click += async (_, _) => await RefreshInputAccessAsync(prompt: true);
 
-        page.Children.Add(Card("主机状态", state, shareClipboard, Flow(launch, stop, viewLog)));
-        page.Children.Add(diagnosticsCard);
-        page.Children.Add(Card("串流会话", sessionState, sessionPeer, sessionHint, sessionDisplayControls, Flow(disconnectSession)));
-        page.Children.Add(microphone.View);
-        page.Children.Add(publishedAppsCard);
-        page.Children.Add(Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)));
-        page.Children.Add(virtualDisplays.View);
-        page.Children.Add(Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")));
-        page.Children.Add(CreateHostWakeCard());
-        page.Children.Add(accessCard);
-        page.Children.Add(inviteCard);
-        page.Children.Add(pinCard);
-        page.Children.Add(Card("已配对设备", devicesHint, Label("设备", pairedDevices), Flow(refreshDevices, toggleDevice, revokeDevice)));
-        page.Children.Add(filesCard);
-        page.Children.Add(Card("macOS 权限",
-            HostHint("第一次串流时，macOS 可能提示允许屏幕与系统录音。当前串流会随远程键鼠操作重新检查辅助功能权限。"),
-            inputAccessHint, gamepadHint, Flow(requestInputAccess, accessibility, recording)));
+        var overview = new Control[]
+        {
+            Card("主机状态", state, Flow(launch, stop)),
+            Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")),
+        };
+        var screens = new Control[]
+        {
+            topologyView,
+            Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)),
+            sessionDisplayControls,
+            virtualDisplays.View,
+        };
+        var streaming = new Control[]
+        {
+            publishedAppsCard,
+            microphone.View,
+            Card("输入与剪贴板", shareClipboard, inputAccessHint, gamepadHint, Flow(requestInputAccess)),
+        };
+        var network = new Control[]
+        {
+            inviteCard, accessCard, pinCard,
+            Card("已配对设备", devicesHint, Label("设备", pairedDevices), Flow(refreshDevices, toggleDevice, revokeDevice)),
+            filesCard, CreateHostWakeCard(),
+        };
+        var diagnostics = new Control[]
+        {
+            diagnosticsCard,
+            Card("macOS 权限",
+                HostHint("第一次串流时，macOS 可能提示允许屏幕与系统录音。当前串流会随远程键鼠操作重新检查辅助功能权限。"),
+                Flow(accessibility, recording)),
+            Card("主机日志", Flow(viewLog)),
+        };
+        var toolbar = new WrapPanel();
+        var content = new Panel();
+        var tabs = new (string Title, Control[] Controls)[]
+        {
+            ("概览", overview), ("显示器", screens), ("串流主机", streaming),
+            ("网络与设备", network), ("诊断", diagnostics),
+        };
+        foreach (var (title, children) in tabs)
+        {
+            var section = new StackPanel { Spacing = 14, IsVisible = false };
+            foreach (var child in children) section.Children.Add(child);
+            var tab = new RadioButton
+            {
+                Classes = { "route", "mac-route", "host-section" },
+                Content = title,
+                GroupName = "MacHostSections",
+                Margin = new Thickness(0, 0, 6, 4),
+            };
+            tab.IsCheckedChanged += (_, _) => section.IsVisible = tab.IsChecked == true;
+            if (ReferenceEquals(children, network)) deviceSection = tab;
+            content.Children.Add(section);
+            toolbar.Children.Add(tab);
+            if (ReferenceEquals(children, overview)) tab.IsChecked = true;
+        }
+        pendingPairing.Click += (_, _) =>
+        {
+            if (deviceSection is null) return;
+            deviceSection.IsChecked = true;
+            Dispatcher.UIThread.Post(() => { pin.BringIntoView(); pin.Focus(); });
+        };
+        page.Children.Add(liveSession);
+        page.Children.Add(pendingPairing);
+        page.Children.Add(toolbar);
+        page.Children.Add(content);
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += async (_, _) =>
@@ -644,7 +728,7 @@ public sealed partial class MainWindow
             if (host.PairingRevision != observedPairingRevision) await UpdateDeviceListAsync();
             if (hostPageVisible && Stopwatch.GetElapsedTime(lastInputAccessUpdate) >= TimeSpan.FromSeconds(5))
                 await RefreshInputAccessAsync();
-            if (hostPageVisible && Stopwatch.GetElapsedTime(lastSessionUpdate) >= TimeSpan.FromSeconds(2))
+            if ((hostPageVisible || hostMenu != null) && Stopwatch.GetElapsedTime(lastSessionUpdate) >= TimeSpan.FromSeconds(2))
                 await UpdateSessionAsync();
             if (hostPageVisible) await microphone.RefreshStatusAsync();
             await approval;
