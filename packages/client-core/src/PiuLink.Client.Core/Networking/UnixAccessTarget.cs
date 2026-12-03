@@ -74,7 +74,11 @@ public sealed class UnixAccessTarget
             OperatingSystem.IsMacOS() ? protectedSigner : null);
     }
 
-    public async Task<DeviceAccessClientResult> AuthorizeAsync(string? password, bool once, CancellationToken token)
+    public Task<DeviceAccessClientResult> AuthorizeAsync(string? password, bool once, CancellationToken token)
+        => AuthorizeAsync(password, once, allowLocalApproval: true, token);
+
+    public async Task<DeviceAccessClientResult> AuthorizeAsync(string? password, bool once,
+        bool allowLocalApproval, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(once ? 36 : 12));
@@ -82,7 +86,7 @@ public sealed class UnixAccessTarget
         using var identity = cert;
         using var socket = new TcpClient();
         await socket.ConnectAsync(endpoint.Host, 48011, deadline.Token);
-        once |= password is null && LocalApprovalRoute.Matches(socket.Client);
+        once |= allowLocalApproval && password is null && LocalApprovalRoute.Matches(socket.Client);
         if (once) deadline.CancelAfter(TimeSpan.FromSeconds(36));
         byte[]? secret = invite?.AccessSecret == null ? null : Convert.FromHexString(invite.AccessSecret);
         try

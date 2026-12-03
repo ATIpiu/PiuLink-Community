@@ -634,14 +634,16 @@ public sealed partial class MainWindow : Window
         bool canRequestOwner = host.InviteLink == null || !IsTunnelEndpoint(endpoint.Host);
         status.Text = "正在验证连接身份…";
         if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Starting device authorization for {endpoint.MoonlightTarget}");
-        var result = await target.AuthorizeAsync(null, false, lifetime.Token);
+        var result = await target.AuthorizeAsync(null, false, allowLocalApproval: !OperatingSystem.IsMacOS(), lifetime.Token);
         bool initialDecline = OperatingSystem.IsMacOS() && result.Status == "Declined";
         while (initialDecline || result.CanEnterPassword)
         {
             initialDecline = false;
             var decision = await ChooseAccess(target, result.Status, canRequestOwner);
             if (decision == null) throw new OperationCanceledException();
-            status.Text = decision.Value.Once ? "正在请求本次连接授权，请在被控电脑的 PiuLink Host 上确认。" : "正在核验连接密码…";
+            status.Text = decision.Value.Once
+                ? "正在请求本次连接授权。请在被控电脑的 PiuLink Host 中查看「远程连接请求」，并在约 30 秒内确认。"
+                : "正在核验连接密码…";
             if (OperatingSystem.IsMacOS() && decision.Value.Once)
                 await LocalLog.WriteAsync($"Requesting one-time owner approval from {endpoint.MoonlightTarget}");
             result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, lifetime.Token);
@@ -649,7 +651,14 @@ public sealed partial class MainWindow : Window
                 await LocalLog.WriteAsync($"One-time owner approval result for {endpoint.MoonlightTarget}: {result.Status}");
         }
         if (result.Status != "Authorized" || result.LaunchPermit == null)
-            throw new IOException(result.Status == "Declined" ? "主机没有允许本次连接。" : "主机未授权此设备。");
+            throw new IOException(result.Status switch
+            {
+                "Declined" => "主机没有允许本次连接。",
+                "ProofRejected" => "主机拒绝了这台设备的身份验证。请在主机的已授权设备列表中核对这台设备。",
+                "InviteRequired" => "主机要求有效邀请。请从主机复制新的连接邀请。",
+                "Unavailable" => "主机暂时无法登记此设备，请稍后重试。",
+                _ => "主机未授权此设备。"
+            });
         if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Device authorization completed for {endpoint.MoonlightTarget}");
         if (host.AccessHostKey != target.Fingerprint)
         {
