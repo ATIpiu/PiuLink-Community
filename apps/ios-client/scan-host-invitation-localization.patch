@@ -1,29 +1,17 @@
 --- a/Moonlight.xcodeproj/project.pbxproj
 +++ b/Moonlight.xcodeproj/project.pbxproj
-@@ -245,6 +245,7 @@
- 		FB290CF719B2C406004C83CF /* CoreData.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreData.framework; path = System/Library/Frameworks/CoreData.framework; sourceTree = SDKROOT; };
- 		FB290CFB19B2C406004C83CF /* Limelight-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Limelight-Info.plist"; sourceTree = "<group>"; };
- 		FB290CFD19B2C406004C83CF /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+@@ -247,1 +247,2 @@
+-		FB290CFD19B2C406004C83CF /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
++		FB290CFD19B2C406004C83CF /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 +		F8A53DDAB451448E83D34C12 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
- 		FB290CFF19B2C406004C83CF /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
- 		FB290D0119B2C406004C83CF /* Limelight-Prefix.pch */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Limelight-Prefix.pch"; sourceTree = "<group>"; };
- 		FB290D0219B2C406004C83CF /* AppDelegate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AppDelegate.h; sourceTree = "<group>"; };
-@@ -790,6 +791,7 @@
- 			hasScannedForEncodings = 0;
- 			knownRegions = (
- 				en,
+@@ -792,1 +793,2 @@
+-				en,
++				en,
 +				"zh-Hans",
- 				Base,
- 			);
- 			mainGroup = FB290CE519B2C406004C83CF;
-@@ -1001,6 +1003,7 @@
- 			isa = PBXVariantGroup;
- 			children = (
- 				FB290CFD19B2C406004C83CF /* en */,
+@@ -1003,1 +1005,2 @@
+-				FB290CFD19B2C406004C83CF /* en */,
++				FB290CFD19B2C406004C83CF /* en */,
 +				F8A53DDAB451448E83D34C12 /* zh-Hans */,
- 			);
- 			name = InfoPlist.strings;
- 			sourceTree = "<group>";
 --- /dev/null
 +++ b/Limelight/zh-Hans.lproj/InfoPlist.strings
 @@ -0,0 +1 @@

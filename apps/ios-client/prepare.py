@@ -71,7 +71,7 @@ def main():
         apply_patch("stream-keyboard-focus", "--unidiff-zero")
         apply_patch("direct-first-invite")
         apply_patch("scan-host-invitation", "--unidiff-zero")
-        apply_patch("scan-host-invitation-localization")
+        apply_patch("scan-host-invitation-localization", "--unidiff-zero")
         apply_patch("live-host-display", "--unidiff-zero")
         apply_patch("shared-rust-eligible", "--unidiff-zero")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
