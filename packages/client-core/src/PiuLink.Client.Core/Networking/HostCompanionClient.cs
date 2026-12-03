@@ -1,3 +1,4 @@
+using PiuLink.Client.Core.Streaming;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -33,7 +34,15 @@ public sealed partial class HostCompanionClient : IDisposable
         _ownsClient = http is null;
         _http = http ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false }) { Timeout = TimeSpan.FromSeconds(25) };
     }
-    public static Uri Endpoint(HostEndpoint host, string path) => new UriBuilder("http", host.Host, 48011, path).Uri;
+    internal const int DefaultPort = 48011;
+
+    public static Uri Endpoint(HostEndpoint host, string path) => new UriBuilder("http", host.Host, DefaultPort, path).Uri;
+
+    private static Uri HttpsEndpoint(HostEndpoint host, int port, string path) =>
+        new UriBuilder("https", host.Host, port, path).Uri;
+
+    private async Task<GameStreamSessionControl?> OpenPairedAsync(HostEndpoint endpoint, CancellationToken token) =>
+        _ownsClient ? await GameStreamSessionControl.ConnectAsync(endpoint, token).ConfigureAwait(false) : null;
     public static HostDisplayInventory ParseInventory(string json) {
         var value = JsonSerializer.Deserialize<HostDisplayInventory>(json, Json) ?? throw new IOException("Host 屏幕数据为空。");
         if (value.Displays is null || value.Displays.Length == 0 || value.VirtualResolutions is null || value.VirtualRefreshRates is null ||
@@ -60,12 +69,12 @@ public sealed partial class HostCompanionClient : IDisposable
         (display.Width is null && display.Height is null) ||
         (display.Width is >= 100 and <= 99999 && display.Height is >= 100 and <= 99999);
     public async Task<HostDisplayInventory> GetInventoryAsync(HostEndpoint endpoint, CancellationToken token) {
-        using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
-        return await ReadInventoryAsync(endpoint, paired ?? _http, token);
+        using var paired = await OpenPairedAsync(endpoint, token);
+        return await ReadInventoryAsync(endpoint, paired?.CompanionPort ?? DefaultPort, paired?.Client ?? _http, token);
     }
 
     public Task<HostDisplayInventory> GetInventoryAsync(Streaming.GameStreamSessionControl control, CancellationToken token) =>
-        ReadInventoryAsync(control.Endpoint, control.Client, token);
+        ReadInventoryAsync(control.Endpoint, control.CompanionPort, control.Client, token);
 
     public async Task<(HostDisplayInventory Inventory, Streaming.GameStreamSessionControl Control)> GetStreamingInventoryAsync(
         HostEndpoint endpoint, CancellationToken token)
@@ -82,9 +91,9 @@ public sealed partial class HostCompanionClient : IDisposable
         }
     }
 
-    private static async Task<HostDisplayInventory> ReadInventoryAsync(HostEndpoint endpoint, HttpClient http, CancellationToken token)
+    private static async Task<HostDisplayInventory> ReadInventoryAsync(HostEndpoint endpoint, int port, HttpClient http, CancellationToken token)
     {
-        using var response = await http.GetAsync(new UriBuilder("https", endpoint.Host, 48011, "/v1/displays").Uri, HttpCompletionOption.ResponseHeadersRead, token);
+        using var response = await http.GetAsync(HttpsEndpoint(endpoint, port, "/v1/displays"), HttpCompletionOption.ResponseHeadersRead, token);
         CheckResponse(response);
         return ParseInventory(await ReadBounded(response, 128 * 1024, token));
     }
@@ -135,15 +144,15 @@ public sealed partial class HostCompanionClient : IDisposable
         return request;
     }
     public async Task<string> PrepareAsync(HostEndpoint endpoint, HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit = null) {
-        using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
-        return await PrepareAsync(endpoint, paired ?? _http, null, display, profile, token, accessPermit, registerForEngine: true);
+        using var paired = await OpenPairedAsync(endpoint, token);
+        return await PrepareAsync(endpoint, paired?.CompanionPort ?? DefaultPort, paired?.Client ?? _http, null, display, profile, token, accessPermit, registerForEngine: true);
     }
 
     public Task<string> PrepareAsync(Streaming.GameStreamSessionControl control, HostDisplay? display, StreamProfile profile,
         CancellationToken token, string? accessPermit = null, bool registerForEngine = true) =>
-        PrepareAsync(control.Endpoint, control.Client, control, display, profile, token, accessPermit, registerForEngine);
+        PrepareAsync(control.Endpoint, control.CompanionPort, control.Client, control, display, profile, token, accessPermit, registerForEngine);
 
-    private static async Task<string> PrepareAsync(HostEndpoint endpoint, HttpClient http, Streaming.GameStreamSessionControl? control,
+    private static async Task<string> PrepareAsync(HostEndpoint endpoint, int port, HttpClient http, Streaming.GameStreamSessionControl? control,
         HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit, bool registerForEngine) {
         var selection = Selection(display, profile);
         string sessionId = Guid.NewGuid().ToString();
@@ -153,7 +162,7 @@ public sealed partial class HostCompanionClient : IDisposable
         if (registerForEngine) Streaming.GameStreamHttpClient.PreparedRequests[endpoint.Host] = sessionId;
         for (int attempt = 0; ; attempt++) {
             var payload = JsonSerializer.Serialize(selection, Json);
-            using var request = new HttpRequestMessage(HttpMethod.Post, new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/select").Uri) {
+            using var request = new HttpRequestMessage(HttpMethod.Post, HttpsEndpoint(endpoint, port, "/v1/displays/select")) {
                 Content = new StringContent(payload, Encoding.UTF8, "application/json")
             };
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
@@ -398,7 +407,7 @@ public sealed partial class HostCompanionClient : IDisposable
         object payload, CancellationToken token)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post,
-            new UriBuilder("https", control.Endpoint.Host, 48011, "/v1/displays/session").Uri)
+            HttpsEndpoint(control.Endpoint, control.CompanionPort, "/v1/displays/session"))
         {
             Content = new StringContent(JsonSerializer.Serialize(payload, Json), Encoding.UTF8, "application/json")
         };
@@ -559,13 +568,13 @@ public sealed partial class HostCompanionClient : IDisposable
 
     public async Task<VirtualDesktopSettings> RequestVirtualDesktopAsync(HostEndpoint endpoint, string sessionId,
         CancellationToken token, string? key = null, HostDisplayMode? requested = null) {
-        using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
+        using var paired = await OpenPairedAsync(endpoint, token);
         var payload = JsonSerializer.Serialize(new { sessionId, action = requested == null ? "list" : "resize",
             key, width = requested?.Width, height = requested?.Height });
-        using var request = new HttpRequestMessage(HttpMethod.Post, new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/session").Uri) {
+        using var request = new HttpRequestMessage(HttpMethod.Post, HttpsEndpoint(endpoint, paired?.CompanionPort ?? DefaultPort, "/v1/displays/session")) {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
         };
-        using var response = await (paired ?? _http).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        using var response = await (paired?.Client ?? _http).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         if (response.StatusCode == HttpStatusCode.Conflict)
             throw new IOException("Host 无法应用该分辨率，请重新查看当前虚拟屏的可用分辨率。");
         CheckResponse(response);
@@ -585,9 +594,10 @@ public sealed partial class HostCompanionClient : IDisposable
         if (selection is not (-1280 or -1920 or -2560 or -3840 or 24 or 30 or 45 or 60 or 90 or 120 or 144))
             throw new ArgumentOutOfRangeException(nameof(selection));
 
-        using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
-        var client = paired ?? _http;
-        var state = await ReadLiveSessionAsync(endpoint, client, new { sessionId, action = "list" }, token);
+        using var paired = await OpenPairedAsync(endpoint, token);
+        var client = paired?.Client ?? _http;
+        int port = paired?.CompanionPort ?? DefaultPort;
+        var state = await ReadLiveSessionAsync(endpoint, port, client, new { sessionId, action = "list" }, token);
         if (state.EncodedVideo is not { } current || !IsEncodedMode(current) ||
             FindActiveCapture(state)?.Key is not { } key)
             throw new IOException("当前主机或桌面尚未提供实时串流画面设置。");
@@ -597,7 +607,7 @@ public sealed partial class HostCompanionClient : IDisposable
         if (target.Width is < 320 or > 8192 || target.Height is < 240 or > 8192)
             throw new IOException("此分辨率超出当前串流画面的可用范围。");
 
-        var applied = await ReadLiveSessionAsync(endpoint, client, new { sessionId, action = "stream-mode", key,
+        var applied = await ReadLiveSessionAsync(endpoint, port, client, new { sessionId, action = "stream-mode", key,
             target.Width, target.Height, target.Fps }, token);
         if (applied.EncodedVideo != target)
             throw new IOException("主机回读的串流分辨率或帧率与所选设置不一致。");
@@ -616,20 +626,22 @@ public sealed partial class HostCompanionClient : IDisposable
     public async Task<ClipboardChannel> OpenClipboardAsync(HostEndpoint endpoint, string sessionId, CancellationToken token)
     {
         if (!Guid.TryParseExact(sessionId, "D", out _)) throw new ArgumentException("Invalid stream session ID.", nameof(sessionId));
-        var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
-        return new ClipboardChannel(paired ?? _http, paired is not null, ClipboardEndpoint(endpoint), sessionId);
+        if (!_ownsClient) return new ClipboardChannel(_http, false, ClipboardEndpoint(endpoint, DefaultPort), sessionId);
+        var route = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token);
+        return new ClipboardChannel(QtCompanionIdentity.CreateClient(route.Id), true,
+            ClipboardEndpoint(endpoint, route.CompanionPort), sessionId);
     }
 
     public ClipboardChannel OpenClipboard(Streaming.GameStreamSessionControl control, string sessionId)
     {
         if (!Guid.TryParseExact(sessionId, "D", out _)) throw new ArgumentException("Invalid stream session ID.", nameof(sessionId));
-        return new ClipboardChannel(control.Client, false, ClipboardEndpoint(control.Endpoint), sessionId);
+        return new ClipboardChannel(control.Client, false, ClipboardEndpoint(control.Endpoint, control.CompanionPort), sessionId);
     }
 
     public async Task<bool> SupportsSessionClipboardAsync(Streaming.GameStreamSessionControl control, CancellationToken token)
     {
         // Existing Hosts already deny this route before reading the clipboard for an unknown session.
-        using var request = new HttpRequestMessage(HttpMethod.Post, ClipboardEndpoint(control.Endpoint))
+        using var request = new HttpRequestMessage(HttpMethod.Post, ClipboardEndpoint(control.Endpoint, control.CompanionPort))
         {
             Content = new StringContent(JsonSerializer.Serialize(new { sessionId = Guid.NewGuid().ToString("D") }, Json),
                 Encoding.UTF8, "application/json")
@@ -641,7 +653,7 @@ public sealed partial class HostCompanionClient : IDisposable
             reason.ValueKind == JsonValueKind.String && reason.GetString() == "session_required";
     }
 
-    private static Uri ClipboardEndpoint(HostEndpoint endpoint) => new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/clipboard").Uri;
+    private static Uri ClipboardEndpoint(HostEndpoint endpoint, int port) => HttpsEndpoint(endpoint, port, "/v1/displays/clipboard");
 
     public sealed record ClipboardSnapshot(uint Sequence, string? Text, bool Applied);
 
@@ -686,8 +698,8 @@ public sealed partial class HostCompanionClient : IDisposable
     public async Task AbortAsync(HostEndpoint endpoint) {
         if (!Streaming.GameStreamHttpClient.PreparedRequests.TryRemove(endpoint.Host, out var id)) return;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, timeout.Token) : null;
-        await AbortRequestAsync(endpoint, id, paired ?? _http, timeout.Token);
+        using var paired = await OpenPairedAsync(endpoint, timeout.Token);
+        await AbortRequestAsync(endpoint, paired?.CompanionPort ?? DefaultPort, id, paired?.Client ?? _http, timeout.Token);
     }
 
     public async Task AbortAsync(Streaming.GameStreamSessionControl control) {
@@ -695,11 +707,11 @@ public sealed partial class HostCompanionClient : IDisposable
         // The engine's host lookup may already identify a newer preparation.
         Streaming.GameStreamHttpClient.PreparedRequests.TryRemove(new KeyValuePair<string, string>(control.Endpoint.Host, id));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await AbortRequestAsync(control.Endpoint, id, control.Client, timeout.Token);
+        await AbortRequestAsync(control.Endpoint, control.CompanionPort, id, control.Client, timeout.Token);
     }
 
-    private static async Task AbortRequestAsync(HostEndpoint endpoint, string id, HttpClient http, CancellationToken token) {
-        using var request = new HttpRequestMessage(HttpMethod.Post, new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/lease").Uri) {
+    private static async Task AbortRequestAsync(HostEndpoint endpoint, int port, string id, HttpClient http, CancellationToken token) {
+        using var request = new HttpRequestMessage(HttpMethod.Post, HttpsEndpoint(endpoint, port, "/v1/displays/lease")) {
             Content = new StringContent(JsonSerializer.Serialize(new { requestId = id, action = "abort" }, Json), Encoding.UTF8, "application/json")
         };
         using var response = await http.SendAsync(request, token);

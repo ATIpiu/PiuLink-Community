@@ -8,15 +8,10 @@ namespace PiuLink.Client.Core.Streaming;
 /// <summary>Use the same locally stored identity and pinned Host certificate as the packaged Qt streamer.</summary>
 internal static class QtCompanionIdentity
 {
-    public static async Task<HttpClient> CreateClientAsync(Networking.HostEndpoint endpoint, CancellationToken token)
-    {
-        return CreateClient(await ReadHostIdAsync(endpoint, token).ConfigureAwait(false));
-    }
-
     internal static async Task<string> ReadHostIdAsync(Networking.HostEndpoint endpoint, CancellationToken token)
         => (await ReadIdentityAdvertisementAsync(endpoint, token)).Id;
 
-    internal static async Task<(string Id, bool DeviceAccess, int? HttpsPort)> ReadIdentityAdvertisementAsync(Networking.HostEndpoint endpoint, CancellationToken token)
+    internal static async Task<(string Id, bool DeviceAccess, int? HttpsPort, int CompanionPort)> ReadIdentityAdvertisementAsync(Networking.HostEndpoint endpoint, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
@@ -29,10 +24,16 @@ internal static class QtCompanionIdentity
             var document = System.Xml.Linq.XDocument.Parse(await ReadXmlBodyAsync(response, deadline.Token));
             var hostId = document.Descendants("uniqueid").FirstOrDefault()?.Value;
             if (string.IsNullOrEmpty(hostId)) throw new IOException("Host did not advertise a device identity.");
-            var httpsPort = document.Descendants("HttpsPort").FirstOrDefault()?.Value;
-            // Discovery supplies routing hints. The HTTPS requests must prove the stored certificate.
+            static int? ReadPort(System.Xml.Linq.XDocument document, string field)
+            {
+                var value = document.Descendants(field).FirstOrDefault()?.Value;
+                return int.TryParse(value, System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out int port) && port is > 0 and <= ushort.MaxValue ? port : null;
+            }
+            // Ports are routing hints on the same host. The protected connection still proves the stored certificate.
             return (hostId, document.Descendants("PiuLinkDeviceAccess").FirstOrDefault()?.Value == "1",
-                int.TryParse(httpsPort, out int port) && port is > 0 and <= ushort.MaxValue ? port : null);
+                ReadPort(document, "HttpsPort"),
+                ReadPort(document, "PiuLinkCompanionPort") ?? Networking.HostCompanionClient.DefaultPort);
         }
         catch (OperationCanceledException error) when (!token.IsCancellationRequested)
         {

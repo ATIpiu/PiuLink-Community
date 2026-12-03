@@ -3050,12 +3050,12 @@ impl Host {
         format!(concat!(
             "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
             "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
-            "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort>",
+            "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort><PiuLinkCompanionPort>{}</PiuLinkCompanionPort>",
             "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>{}</mac>",
             "<PiuLinkSessionClipboard>{}</PiuLinkSessionClipboard>",
             "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
             "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
-        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, local.advertised_ipv4(), u8::from(self.authority.enabled()), mac.as_deref().unwrap_or("00:00:00:00:00:00"), u8::from(self.clipboard.is_some()), u8::from(paired), app, state,
+        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, self.port + COMPANION_OFFSET, local.advertised_ipv4(), u8::from(self.authority.enabled()), mac.as_deref().unwrap_or("00:00:00:00:00:00"), u8::from(self.clipboard.is_some()), u8::from(paired), app, state,
         codecs.flags(), codecs.max_hevc_luma())
     }
 }
@@ -4534,6 +4534,10 @@ mod tests {
         let channel = observed_channel(client_cert.as_ref(), address, address, Protocol::Companion);
         let loopback = host.server_info(address, address, true);
         assert!(loopback.contains("<PairStatus>1</PairStatus>"));
+        assert!(loopback.contains("<PiuLinkCompanionPort>48011</PiuLinkCompanionPort>"));
+        host.port = 45689;
+        assert!(host.server_info(address, address, false).contains("<PiuLinkCompanionPort>45711</PiuLinkCompanionPort>"));
+        host.port = DEFAULT_GAMESTREAM_PORT;
         assert!(loopback.contains("<mac>00:00:00:00:00:00</mac>"));
         for body in [
             json!({"sessionId":Uuid::new_v4().to_string(),"action":"list"}),

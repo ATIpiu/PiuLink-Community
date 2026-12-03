@@ -589,6 +589,33 @@ internal static class CompanionTests
         catch (IOException) { }
     }
 
+    public static async Task VerifyCompanionAdvertisement()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var endpoint = new HostEndpoint("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        foreach (var (field, expected) in new[]
+        {
+            ("<PiuLinkCompanionPort>49111</PiuLinkCompanionPort>", 49111),
+            ("", 48011),
+            ("<PiuLinkCompanionPort>65536</PiuLinkCompanionPort>", 48011),
+            ("<PiuLinkCompanionPort>-1</PiuLinkCompanionPort>", 48011)
+        })
+        {
+            var read = QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, deadline.Token);
+            using var peer = await listener.AcceptTcpClientAsync(deadline.Token);
+            using var stream = peer.GetStream();
+            await stream.ReadAsync(new byte[4096], deadline.Token);
+            var response = $"<root><uniqueid>host-id</uniqueid><HttpsPort>49184</HttpsPort>{field}</root>";
+            var header = $"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {response.Length}\r\n\r\n";
+            await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(header + response), deadline.Token);
+            var result = await read;
+            Check(result.Id == "host-id" && result.HttpsPort == 49184 && result.CompanionPort == expected,
+                "use a valid advertised companion port independently of HTTPS, defaulting for legacy and invalid fields");
+        }
+    }
+
     public static async Task IncompleteServerInfo()
     {
         using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
@@ -932,7 +959,7 @@ internal static class CompanionTests
             using var control = new GameStreamSessionControl(endpoint, "paired-host-id", 49184, new HttpClient(new Handler(async request =>
             {
                 var uri = request.RequestUri!;
-                Check(uri.Scheme == "https" && uri.Host == endpoint.Host && uri.Port == 48011 &&
+                Check(uri.Scheme == "https" && uri.Host == endpoint.Host && uri.Port == 49211 &&
                     request.Method == HttpMethod.Post, "display requests must use the captured control address");
                 paths.Add(uri.AbsolutePath);
                 using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
@@ -949,7 +976,7 @@ internal static class CompanionTests
                     "release must address the selected display lease");
                 if (scenario == "tls-failure") throw new HttpRequestException("TLS authentication failed");
                 return new HttpResponseMessage(scenario == "forbidden" ? HttpStatusCode.Forbidden : HttpStatusCode.OK);
-            })));
+            })), companionPort: 49211);
             await companion.AbortAsync(control);
             bool scoped = scenario == "scoped";
             var newer = Guid.NewGuid().ToString();

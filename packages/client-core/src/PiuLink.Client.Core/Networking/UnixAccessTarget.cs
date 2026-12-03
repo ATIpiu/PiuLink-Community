@@ -15,6 +15,7 @@ public enum UnixDeviceAccessEnrollment { NotRequired, Required, Enrolled }
 public sealed class UnixAccessTarget
 {
     private readonly HostEndpoint endpoint;
+    private readonly int companionPort;
     private readonly MoonlightQtCommandService engine;
     private readonly MoonlightQtCommandService? protectedSigner;
     private readonly string hostId;
@@ -22,10 +23,10 @@ public sealed class UnixAccessTarget
     public string Fingerprint { get; }
     public bool CompareOnHost { get; }
 
-    private UnixAccessTarget(HostEndpoint endpoint, MoonlightQtCommandService engine, string hostId,
+    private UnixAccessTarget(HostEndpoint endpoint, int companionPort, MoonlightQtCommandService engine, string hostId,
         HostInvite? invite, string pin, bool compare, MoonlightQtCommandService? protectedSigner) =>
-        (this.endpoint, this.engine, this.hostId, this.invite, Fingerprint, CompareOnHost, this.protectedSigner) =
-            (endpoint, engine, hostId, invite, pin, compare, protectedSigner);
+        (this.endpoint, this.companionPort, this.engine, this.hostId, this.invite, Fingerprint, CompareOnHost, this.protectedSigner) =
+            (endpoint, companionPort, engine, hostId, invite, pin, compare, protectedSigner);
 
     public static async Task<UnixDeviceAccessEnrollment> ReadEnrollmentAsync(HostEndpoint endpoint, CancellationToken token)
     {
@@ -61,7 +62,7 @@ public sealed class UnixAccessTarget
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(4));
             using var socket = new TcpClient();
-            await socket.ConnectAsync(endpoint.Host, 48011, deadline.Token);
+            await socket.ConnectAsync(endpoint.Host, advertised.CompanionPort, deadline.Token);
             var stream = socket.GetStream();
             await stream.WriteAsync(new byte[]{2}, deadline.Token);
             byte[] bytes = new byte[64];
@@ -70,7 +71,7 @@ public sealed class UnixAccessTarget
         }
         if (!DeviceProof.IsFingerprint(pin) || (host.AccessHostKey != null && host.AccessHostKey != pin) ||
             (previousPin != null && previousPin != pin)) throw new AuthenticationException("目标主机的身份已改变。");
-        return new(endpoint, engine, advertised.Id, invite, pin!, compare,
+        return new(endpoint, advertised.CompanionPort, engine, advertised.Id, invite, pin!, compare,
             OperatingSystem.IsMacOS() ? protectedSigner : null);
     }
 
@@ -85,7 +86,7 @@ public sealed class UnixAccessTarget
         var (cert, _) = UnixQtIdentity.Read(hostId, false);
         using var identity = cert;
         using var socket = new TcpClient();
-        await socket.ConnectAsync(endpoint.Host, 48011, deadline.Token);
+        await socket.ConnectAsync(endpoint.Host, companionPort, deadline.Token);
         once |= allowLocalApproval && password is null && LocalApprovalRoute.Matches(socket.Client);
         if (once) deadline.CancelAfter(TimeSpan.FromSeconds(36));
         byte[]? secret = invite?.AccessSecret == null ? null : Convert.FromHexString(invite.AccessSecret);

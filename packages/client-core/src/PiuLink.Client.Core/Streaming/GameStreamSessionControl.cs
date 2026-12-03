@@ -13,16 +13,19 @@ public sealed class GameStreamSessionControl : IDisposable
     private readonly int? _httpsPort;
     private string? _preparedRequest;
 
-    internal GameStreamSessionControl(HostEndpoint endpoint, string hostId, int? httpsPort, HttpClient client)
+    internal GameStreamSessionControl(HostEndpoint endpoint, string hostId, int? httpsPort, HttpClient client,
+        int companionPort = HostCompanionClient.DefaultPort)
     {
         Endpoint = endpoint;
         _hostId = hostId;
         _httpsPort = httpsPort;
         Client = client;
+        CompanionPort = companionPort;
     }
 
     internal HttpClient Client { get; }
     internal HostEndpoint Endpoint { get; }
+    internal int CompanionPort { get; }
     internal void RememberPreparedRequest(string id) => Interlocked.Exchange(ref _preparedRequest, id);
     internal string? TakePreparedRequest() => Interlocked.Exchange(ref _preparedRequest, null);
 
@@ -31,7 +34,7 @@ public sealed class GameStreamSessionControl : IDisposable
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
         var advertised = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, timeout.Token).ConfigureAwait(false);
-        return new(endpoint, advertised.Id, advertised.HttpsPort, QtCompanionIdentity.CreateClient(advertised.Id));
+        return new(endpoint, advertised.Id, advertised.HttpsPort, QtCompanionIdentity.CreateClient(advertised.Id), advertised.CompanionPort);
     }
 
     public async Task<IReadOnlyList<string>> ListAppsAsync(CancellationToken token)

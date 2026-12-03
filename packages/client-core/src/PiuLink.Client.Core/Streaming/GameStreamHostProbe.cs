@@ -23,7 +23,7 @@ public static class GameStreamHostProbe
         string? access = null;
         GameStreamHostProbeResult Failure(string code, bool? paired = null) =>
             new(false, host, endpoint.MoonlightTarget, paired, access, [], code);
-        (string Id, bool DeviceAccess, int? HttpsPort) advertisement;
+        (string Id, bool DeviceAccess, int? HttpsPort, int CompanionPort) advertisement;
         try
         {
             advertisement = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token).ConfigureAwait(false);

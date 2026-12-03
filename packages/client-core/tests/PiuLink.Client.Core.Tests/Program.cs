@@ -61,6 +61,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Matches Host companion contract and preserves desktop preferences", CompanionTests.Run),
     ("Changes a live stream only after the Host confirms the requested mode", CompanionTests.VerifyLiveStreamModes),
     ("Switches and resizes live displays by their confirmed session identity", CompanionTests.VerifyLiveDisplays),
+    ("Reads a validated companion port from serverinfo with a legacy fallback", CompanionTests.VerifyCompanionAdvertisement),
     ("Times out on incomplete serverinfo without treating caller cancellation as timeout", CompanionTests.IncompleteServerInfo),
     ("macOS retries a read-only serverinfo request after a stale network route", CompanionTests.RetryMacRouteRefresh),
     ("Clipboard keeps newer copies and does not echo remotely applied text", StreamClipboardTests.Run),

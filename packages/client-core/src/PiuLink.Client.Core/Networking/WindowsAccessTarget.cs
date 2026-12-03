@@ -16,17 +16,19 @@ public sealed class WindowsAccessTarget
     private const string Known = @"Software\ATIPiu Labs\PiuLink Client\AccessHosts";
     private const string Qt = @"Software\Moonlight Game Streaming Project\Moonlight";
     private readonly HostEndpoint endpoint;
+    private readonly int companionPort;
     private readonly string uuid;
     private readonly HostInvite? invitation;
     public string Fingerprint { get; }
     public bool RequiresComparison { get; }
 
-    private WindowsAccessTarget(HostEndpoint endpoint, string uuid, string pin, HostInvite? invitation, bool compare)
-        => (this.endpoint, this.uuid, Fingerprint, this.invitation, RequiresComparison) = (endpoint, uuid, pin, invitation, compare);
+    private WindowsAccessTarget(HostEndpoint endpoint, int companionPort, string uuid, string pin, HostInvite? invitation, bool compare)
+        => (this.endpoint, this.companionPort, this.uuid, Fingerprint, this.invitation, RequiresComparison) =
+            (endpoint, companionPort, uuid, pin, invitation, compare);
 
     public static async Task<WindowsAccessTarget?> FindAsync(HostEndpoint endpoint, string? link, CancellationToken token)
     {
-        var (uuid, deviceAccess, _) = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token);
+        var (uuid, deviceAccess, _, companionPort) = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token);
         if (!Guid.TryParse(uuid, out var id)) throw new IOException("主机标识无效。");
         var invite = link is null ? null : HostInvite.Parse(link);
         if (invite != null && invite.HostId != id) throw new AuthenticationException("邀请与目标电脑不匹配。");
@@ -40,7 +42,7 @@ public sealed class WindowsAccessTarget
             try
             {
                 using var socket = new TcpClient();
-                await socket.ConnectAsync(endpoint.Host, 48011, deadline.Token);
+                await socket.ConnectAsync(endpoint.Host, companionPort, deadline.Token);
                 using var stream = socket.GetStream();
                 await stream.WriteAsync(new byte[] { 2 }, deadline.Token);
                 var bytes = new byte[64];
@@ -50,7 +52,7 @@ public sealed class WindowsAccessTarget
             catch (Exception ex) when (!token.IsCancellationRequested && ex is IOException or SocketException or OperationCanceledException)
             {
                 if (deviceAccess)
-                    throw new IOException("已找到电脑，但无法联系主机授权服务。请在对方电脑打开 PiuLink，检查 TCP 48011 后重新连接。", ex);
+                    throw new IOException($"已找到电脑，但无法联系主机授权服务。请在对方电脑打开 PiuLink，检查 TCP {companionPort} 后重新连接。", ex);
                 return null;
             }
         }
@@ -65,7 +67,7 @@ public sealed class WindowsAccessTarget
                 if (DeviceAccessProtocol.HostKey(cert) != pin) throw new AuthenticationException("主机与原配对证书不匹配。");
             }
         }
-        return new(endpoint, uuid, pin, invite, invite?.HostKey == null && saved == null && peer == null);
+        return new(endpoint, companionPort, uuid, pin, invite, invite?.HostKey == null && saved == null && peer == null);
     }
 
     public async Task<DeviceAccessClientResult> AuthorizeAsync(string? password, bool once, CancellationToken token)
@@ -74,14 +76,14 @@ public sealed class WindowsAccessTarget
         using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
             deadline.CancelAfter(TimeSpan.FromSeconds(5));
-            try { await socket.ConnectAsync(endpoint.Host, 48011, deadline.Token); }
+            try { await socket.ConnectAsync(endpoint.Host, companionPort, deadline.Token); }
             catch (OperationCanceledException error) when (!token.IsCancellationRequested)
             {
                 throw new TimeoutException("连接主机授权服务超时，请重新连接。", error);
             }
             catch (SocketException error)
             {
-                throw new IOException("无法连接主机授权服务。请检查对方电脑的 PiuLink 和 TCP 48011。", error);
+                throw new IOException($"无法连接主机授权服务。请检查对方电脑的 PiuLink 和 TCP {companionPort}。", error);
             }
         }
         using var key = WindowsDeviceKey.OpenOrCreate();
