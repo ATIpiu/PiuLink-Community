@@ -72,7 +72,7 @@ def main():
         apply_patch("scan-host-invitation", "--unidiff-zero")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
-                     "PLStreamEngine.h", "PLStreamEngine.m", "PLInviteScanner.h", "PLInviteScanner.m"):
+                     "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         shutil.copytree(sources / "PLHostCover.imageset", checkout / "Limelight/Images.xcassets/PLHostCover.imageset")
         for ext in ("h", "m"):

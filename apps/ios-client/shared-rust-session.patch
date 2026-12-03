@@ -428,7 +428,7 @@
 @@ -11,7 +11,9 @@
  #if !TARGET_OS_TV
  #import "../PLMobileBridge.h"
-+#include <arpa/inet.h>
++#import "../PLSharedRustRoute.h"
  #endif
  #import "HttpManager.h"
  #import "Utils.h"
@@ -456,44 +456,37 @@
 +    }
      NSString* pairStatus = [serverInfoResp getStringTag:@"PairStatus"];
      NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
-@@ -150,4 +164,14 @@
+@@ -150,4 +164,13 @@
      // Populate RTSP session URL from launch/resume response
      _config.rtspSessionUrl = sessionUrl;
 +#if !TARGET_OS_TV
-+    NSURLComponents *rtspRoute = [NSURLComponents componentsWithString:sessionUrl ?: @""];
-+    _config.useSharedRustClient = verifiedServerInfo &&
++    _config.useSharedRustClient = PLSharedRustVerifiedRoute(verifiedServerInfo,
++        [Utils addressPortStringToAddress:_config.host], [Utils addressPortStringToPort:_config.host],
++        _config.httpsPort, sessionUrl) &&
 +        [appversion isEqualToString:@"7.1.431.-1"] && [serverState hasPrefix:@"SUNSHINE_"] &&
 +        [serverInfoResp getStringTag:@"PiuLinkDeviceAccess"] != nil &&
 +        _config.serverCert.length > 0 &&
-+        (([[serverInfoResp getStringTag:@"ServerCodecModeSupport"] intValue] & SCM_H264) != 0) &&
-+        [rtspRoute.scheme isEqualToString:@"rtspenc"] && rtspRoute.port.integerValue == 48010 &&
-+        [rtspRoute.host isEqualToString:[Utils addressPortStringToAddress:_config.host]];
++        (([[serverInfoResp getStringTag:@"ServerCodecModeSupport"] intValue] & SCM_H264) != 0);
 +#endif
      
      // Initializing the renderer must be done on the main thread
-@@ -160,4 +184,21 @@
+@@ -160,4 +183,15 @@
  }
  
 +#if !TARGET_OS_TV
 +- (BOOL)canUseSharedRustClient {
 +    if (![NSUserDefaults.standardUserDefaults boolForKey:PLSharedRustClientPreference] ||
 +        !_config.serverCert.length || _config.supportedVideoFormats != VIDEO_FORMAT_H264 ||
-+        _config.audioConfiguration != AUDIO_CONFIGURATION_STEREO ||
-+        _config.httpsPort != 47984 || [Utils isActiveNetworkVPN]) return NO;
++        _config.audioConfiguration != AUDIO_CONFIGURATION_STEREO || [Utils isActiveNetworkVPN]) return NO;
 +
-+    // The first supported route is a direct IPv4 private LAN connection on standard ports.
-+    NSString *address = [Utils addressPortStringToAddress:_config.host];
-+    struct in_addr parsed;
-+    if (!address.length || inet_pton(AF_INET, address.UTF8String, &parsed) != 1) return NO;
-+    uint32_t ip = ntohl(parsed.s_addr);
-+    return (ip & 0xFF000000) == 0x0A000000 || (ip & 0xFFF00000) == 0xAC100000 ||
-+        (ip & 0xFFFF0000) == 0xC0A80000;
++    return PLSharedRustDirectRoute([Utils addressPortStringToAddress:_config.host],
++        [Utils addressPortStringToPort:_config.host], _config.httpsPort);
 +}
 +#endif
 +
  - (void) stopStream
  {
-@@ -214,5 +255,5 @@
+@@ -214,5 +248,5 @@
      uint32_t rtt, variance;
      NSString* latencyString;
 -    if (LiGetEstimatedRttInfo(&rtt, &variance)) {
