@@ -179,13 +179,14 @@ final class ClientChecks: XCTestCase {
         let duplicate = app.alerts.textFields.firstMatch
         XCTAssertTrue(duplicate.waitForExistence(timeout: 5))
         duplicate.tap()
-        duplicate.typeText("127.0.0.1")
+        duplicate.typeText("127.0.0.1:47989")
         app.alerts.buttons["OK"].tap()
         let library = app.buttons["piulink.home.library"].firstMatch
         let ready = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: library)
         wait(for: [ready], timeout: 15)
         XCTAssertFalse(app.alerts.firstMatch.exists)
         XCTAssertEqual(app.staticTexts.matching(identifier: label).count, 1)
+        XCTAssertTrue(host.isHittable, "The exact added Host should be in view.")
         library.tap()
         let alert = app.alerts["Pairing"]
         XCTAssertTrue(alert.waitForExistence(timeout: 15))

@@ -63,6 +63,7 @@ def main():
         apply_patch("shared-rust-session")
         apply_patch("companion-port")
         apply_patch("manual-host-port")
+        apply_patch("focus-added-host")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m"):

@@ -136,6 +136,9 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 [self fail:@"无法验证主机的服务端口。请核对主机标识和连接地址。"];
                 return;
             }
+
+            Log(LOG_I, @"Protected Host route resolved (HTTPS %u, companion %u)",
+                (unsigned)(self.httpsPort ?: PLDefaultGameStreamHTTPSPort), (unsigned)self.companionPort);
         }
         MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
             certificate, key, [PLDeviceSigner new], UIDevice.currentDevice.name, password, self.secret, once, &error);
@@ -153,6 +156,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 grant.gameStreamRoute = self.gameStreamRoute;
                 grant.companionPort = self.companionPort;
                 grant.gameStreamHTTPSPort = self.httpsPort;
+                Log(LOG_I, @"Protected device authorization accepted on companion port %u", (unsigned)self.companionPort);
                 [NSUserDefaults.standardUserDefaults setBool:YES forKey:[PLDeviceAccess marker:self.host]];
                 self.done(grant); return;
             }
