@@ -242,8 +242,8 @@ final class ClientChecks: XCTestCase {
         wait(for: [stopped], timeout: 5)
         try checkHost("No Valid Host Response", "未收到有效的主机响应")
         try openFixtureDetails()
-        XCTAssertTrue(app.sheets[name].buttons["NVIDIA GameStream End-of-Service"].exists,
-                      "An unidentified offline Host should keep the legacy help link.")
+        XCTAssertFalse(app.sheets[name].buttons["NVIDIA GameStream End-of-Service"].exists,
+                       "NVIDIA-specific help requires a previously identified NVIDIA Host.")
         XCTAssertTrue(button("Connection Help", "连接帮助", in: app.sheets[name]).exists)
         button("Remove Host", "移除电脑", in: app).tap()
     }
