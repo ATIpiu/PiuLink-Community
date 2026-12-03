@@ -150,8 +150,11 @@ def main():
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--port", type=int, help="port for the temporary Host (headless tests choose an isolated port)")
     parser.add_argument("--headless", action="store_true", help="decode synthetic video without a desktop display")
-    parser.add_argument("--shared-rust-client", action="store_true",
-                        help="verify the shared Rust client transport with synthetic H.264 or HEVC SDR and stereo PCM")
+    client_route = parser.add_mutually_exclusive_group()
+    client_route.add_argument("--shared-rust-client", action="store_true",
+                              help="verify the shared Rust client transport with synthetic H.264 or HEVC SDR and stereo PCM")
+    client_route.add_argument("--shared-rust-fallback", action="store_true",
+                              help="request the shared Rust client and verify compatibility playback for an unsupported mode")
     parser.add_argument("--ipv6", action="store_true", help="run the Host and Client over IPv6 loopback")
     parser.add_argument("--codec", choices=("h264", "hevc", "av1"), default="h264")
     parser.add_argument("--verify-hdr", action="store_true",
@@ -182,9 +185,11 @@ def main():
     client = helpers / "PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
     if args.headless and (args.display_id is not None or args.port == 47989):
         parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
-    if args.shared_rust_client and (not args.headless or args.codec not in ("h264", "hevc")
-                                    or args.verify_hdr or args.verify_yuv444 or args.audio_config != "stereo"):
+    shared_mode = not av1 and not args.verify_hdr and not args.verify_yuv444 and args.audio_config == "stereo"
+    if args.shared_rust_client and (not args.headless or not shared_mode):
         parser.error("The shared Rust client test requires --headless with H.264 or HEVC SDR and stereo.")
+    if args.shared_rust_fallback and (not args.headless or shared_mode):
+        parser.error("The shared Rust fallback test requires --headless with AV1, HDR, 4:4:4, or surround.")
     if av1 and not args.headless:
         parser.error("AV1 Main8 verification requires --headless.")
     if args.verify_hdr and (not args.headless or args.codec != "hevc"):
@@ -271,7 +276,7 @@ def main():
                 environment.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
                                    SDL_VIDEODRIVER="dummy")
                 environment["PIULINK_TEST_HEADLESS_LOOPBACK"] = "1"
-                if args.shared_rust_client:
+                if args.shared_rust_client or args.shared_rust_fallback:
                     environment["PIULINK_MAC_RUST_CLIENT"] = "1"
             process = Process(command, environment, home)
             processes.append(process)
@@ -360,6 +365,8 @@ def main():
                 if args.shared_rust_client:
                     process.expect(r"PiuLink shared Rust client stream started", 12, include_seen=True)
                 else:
+                    if args.shared_rust_fallback:
+                        process.expect(r"PiuLink compatibility client selected", 12, include_seen=True)
                     process.expect(r"Received first video packet", 20)
                     if expected_slice is not None:
                         process.expect(f"Rust Annex B first reference slice: {expected_slice}", 20)
