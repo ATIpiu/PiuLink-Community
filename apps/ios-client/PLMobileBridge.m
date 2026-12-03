@@ -14,6 +14,8 @@ extern PLMobileSession *pl_tunnel_start_invite(const char *, const uint8_t *, si
 extern int pl_tunnel_alive(const PLMobileSession *);
 extern void pl_tunnel_stop(PLMobileSession *);
 extern void pl_tunnel_free_string(char *);
+extern char *pl_mobile_mac_session_displays(const char *, uint16_t, const char *,
+    const uint8_t *, size_t, const uint8_t *, size_t, const char *, const char *, const char *, char **);
 extern char *pl_mobile_parse_access_invite(const char *, char **);
 extern char *pl_mobile_certificate_pin(const uint8_t *, size_t, char **);
 extern char *pl_mobile_read_access_pin(const char *, char **);
@@ -87,6 +89,63 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 }
 - (void)dealloc {
     if (_session) pl_tunnel_stop(_session);
+}
+@end
+
+@interface PLLiveMacOutput ()
+@property (nonatomic, copy, readwrite) NSString *key;
+@property (nonatomic, copy, readwrite) NSString *name;
+@property (nonatomic, readwrite, getter=isCurrent) BOOL current;
+@end
+
+@implementation PLLiveMacOutput
+@end
+
+@implementation PLLiveMacDisplays {
+    NSString *_address, *_pin, *_session;
+    uint16_t _port;
+    NSData *_certificate, *_key;
+}
+- (instancetype)initWithAddress:(NSString *)address port:(uint16_t)port pin:(NSString *)pin
+    certificate:(NSData *)certificate key:(NSData *)key session:(NSString *)session {
+    self = [super init];
+    if (self) {
+        _address = [address copy];
+        _port = port;
+        _pin = [pin copy];
+        _certificate = [certificate copy];
+        _key = [key copy];
+        _session = [session copy];
+    }
+    return self;
+}
+- (NSArray<PLLiveMacOutput *> *)loadFrom:(NSString *)current to:(NSString *)target error:(NSError **)error {
+    char *rawError = NULL;
+    char *raw = pl_mobile_mac_session_displays(_address.UTF8String, _port, _pin.UTF8String,
+        _certificate.bytes, _certificate.length, _key.bytes, _key.length, _session.UTF8String,
+        current.UTF8String, target.UTF8String, &rawError);
+    NSString *reply = PLTakeReply(raw, rawError, error);
+    if (!reply) return nil;
+    NSData *data = [reply dataUsingEncoding:NSUTF8StringEncoding];
+    NSArray *rows = [NSJSONSerialization JSONObjectWithData:data options:0 error:error];
+    if (![rows isKindOfClass:NSArray.class]) return nil;
+    NSMutableArray<PLLiveMacOutput *> *outputs = [NSMutableArray arrayWithCapacity:rows.count];
+    for (NSDictionary *row in rows) {
+        if (![row isKindOfClass:NSDictionary.class] || ![row[@"key"] isKindOfClass:NSString.class] ||
+            ![row[@"name"] isKindOfClass:NSString.class] || ![row[@"capture"] isKindOfClass:NSNumber.class]) return nil;
+        PLLiveMacOutput *output = [PLLiveMacOutput new];
+        output.key = row[@"key"];
+        output.name = row[@"name"];
+        output.current = [row[@"capture"] boolValue];
+        [outputs addObject:output];
+    }
+    return outputs;
+}
+- (NSArray<PLLiveMacOutput *> *)read:(NSError **)error {
+    return [self loadFrom:@"" to:@"" error:error];
+}
+- (NSArray<PLLiveMacOutput *> *)capture:(NSString *)key from:(NSString *)current error:(NSError **)error {
+    return [self loadFrom:current to:key error:error];
 }
 @end
 

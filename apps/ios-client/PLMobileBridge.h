@@ -44,6 +44,19 @@
 - (MobileHostDisplay *)displayWithID:(NSString *)deviceID;
 @end
 
+@interface PLLiveMacOutput : NSObject
+@property (nonatomic, copy, readonly) NSString *key;
+@property (nonatomic, copy, readonly) NSString *name;
+@property (nonatomic, readonly, getter=isCurrent) BOOL current;
+@end
+
+@interface PLLiveMacDisplays : NSObject
+- (instancetype)initWithAddress:(NSString *)address port:(uint16_t)port pin:(NSString *)pin
+    certificate:(NSData *)certificate key:(NSData *)key session:(NSString *)session;
+- (NSArray<PLLiveMacOutput *> *)read:(NSError **)error;
+- (NSArray<PLLiveMacOutput *> *)capture:(NSString *)key from:(NSString *)current error:(NSError **)error;
+@end
+
 MobileSession *MobileStartInvite(NSString *link, NSData *certificate, NSData *key, NSData *pin, NSError **error);
 MobileAccessInvite *MobileParseAccessInvite(NSString *link, NSError **error);
 NSString *MobileCertificatePin(NSData *certificate, NSError **error);

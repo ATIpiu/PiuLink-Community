@@ -461,6 +461,44 @@ pub unsafe extern "C" fn pl_mobile_read_display_inventory_at(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn pl_mobile_mac_session_displays(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    session: *const c_char,
+    expected: *const c_char,
+    target: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let result = (|| {
+        let outputs = mobile_compat::mac_session_displays(
+            cstr_to_str(host)?,
+            companion_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+            cstr_to_str(session)?,
+            cstr_to_str(expected)?,
+            cstr_to_str(target)?,
+        )?;
+        serde_json::to_string(&outputs).map_err(|error| error.to_string())
+    })();
+    match result {
+        Ok(json) => CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        Err(error) => {
+            write_out_cstr(error_out, &error);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn pl_mobile_prepare_desktop_on_display(
     host: *const c_char,
     pin: *const c_char,

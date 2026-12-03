@@ -734,6 +734,163 @@ pub fn read_pinned_server_info(
     String::from_utf8(body).map_err(|_| "invalid Host server information".to_string())
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacLiveOutput {
+    pub key: String,
+    pub name: String,
+    active: bool,
+    pub capture: bool,
+    capture_allowed: Option<bool>,
+}
+
+impl MacLiveOutput {
+    fn selectable(&self) -> bool {
+        self.active && self.capture_allowed == Some(true)
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct MacEncodedMode {
+    width: u32,
+    height: u32,
+    fps: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MacLiveDisplayState {
+    outputs: Vec<MacLiveOutput>,
+    encoded_video: MacEncodedMode,
+}
+
+fn output_key_valid(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+impl MacLiveDisplayState {
+    fn decode(body: &[u8]) -> Result<Self, String> {
+        let mut state: Self =
+            serde_json::from_slice(body).map_err(|_| "invalid Host session display response")?;
+        if state.outputs.len() > 32
+            || !(320..=8192).contains(&state.encoded_video.width)
+            || !(240..=8192).contains(&state.encoded_video.height)
+            || !(15..=240).contains(&state.encoded_video.fps)
+        {
+            return Err("invalid Host session display response".into());
+        }
+        let mut keys = std::collections::HashSet::new();
+        for row in &mut state.outputs {
+            row.key.make_ascii_lowercase();
+            if !output_key_valid(&row.key)
+                || !keys.insert(row.key.clone())
+                || row.name.trim().is_empty()
+                || row.name.chars().count() > 128
+                || row.name.chars().any(char::is_control)
+                || row.capture_allowed.is_none()
+            {
+                return Err("unsupported Host session display response".into());
+            }
+        }
+        if state.outputs.iter().filter(|row| row.capture).count() != 1
+            || !state.outputs.iter().any(|row| row.capture && row.active)
+        {
+            return Err("invalid Host session capture".into());
+        }
+        Ok(state)
+    }
+
+    fn current(&self) -> &str {
+        &self.outputs.iter().find(|row| row.capture).unwrap().key
+    }
+}
+
+fn mac_session_display_operation(
+    mut call: impl FnMut(Option<&str>) -> Result<MacLiveDisplayState, String>,
+    selection: Option<(&str, &str)>,
+) -> Result<Vec<MacLiveOutput>, String> {
+    let before = call(None)?;
+    let after = if let Some((expected, target)) = selection {
+        if !expected.eq_ignore_ascii_case(before.current())
+            || target.eq_ignore_ascii_case(before.current())
+            || !before
+                .outputs
+                .iter()
+                .any(|row| row.selectable() && row.key.eq_ignore_ascii_case(target))
+        {
+            return Err("Host session display selection changed".into());
+        }
+        let after = call(Some(target))?;
+        if !after.current().eq_ignore_ascii_case(target)
+            || after.encoded_video != before.encoded_video
+        {
+            return Err(
+                "Host did not confirm the selected capture with the same video mode".into(),
+            );
+        }
+        after
+    } else {
+        before
+    };
+    Ok(after
+        .outputs
+        .into_iter()
+        .filter(|row| row.capture || row.selectable())
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mac_session_displays(
+    host: &str,
+    companion_port: u16,
+    pin: &str,
+    cert: &[u8],
+    key: &[u8],
+    session: &str,
+    expected: &str,
+    target: &str,
+) -> Result<Vec<MacLiveOutput>, String> {
+    if !host
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_private())
+        || companion_port == 0
+        || session.len() != 36
+        || !Uuid::parse_str(session).is_ok_and(|id| !id.is_nil())
+        || !((expected.is_empty() && target.is_empty())
+            || (output_key_valid(expected) && output_key_valid(target)))
+    {
+        return Err("invalid Mac Host session route or selection".into());
+    }
+    mac_session_display_operation(
+        |target| {
+            let request = match target {
+                Some(target) => {
+                    serde_json::json!({"sessionId": session, "action": "capture", "key": target})
+                }
+                None => serde_json::json!({"sessionId": session, "action": "list"}),
+            };
+            let payload = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+            let (status, body) = pinned_http_call(
+                host,
+                companion_port,
+                pin,
+                cert,
+                key,
+                "/v1/displays/session",
+                "application/json",
+                Some(&payload),
+                Duration::from_secs(if target.is_some() { 12 } else { 5 }),
+                128 * 1024,
+            )?;
+            if status != 200 {
+                return Err(format!("Host session display request rejected ({status})"));
+            }
+            MacLiveDisplayState::decode(&body)
+        },
+        (!target.is_empty()).then_some((expected, target)),
+    )
+}
+
 pub fn read_display_inventory(
     host: &str,
     pin: &str,
@@ -1107,6 +1264,103 @@ pub fn start_invite(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mac_live_display_fixture(second: bool, capture_allowed: bool) -> serde_json::Value {
+        serde_json::json!({
+            "outputs":[
+                {"key": "A".repeat(64), "name":"主显示器", "active":true, "virtual":false,
+                    "capture":!second, "captureAllowed":true, "removeAllowed":false},
+                {"key": "b".repeat(64), "name":"显示器 2", "active":true, "virtual":false,
+                    "capture":second, "captureAllowed":capture_allowed, "removeAllowed":false}
+            ],
+            "virtualCount":null, "createStatus":"unsupported", "virtualDesktop":null, "captureDesktop":null,
+            "encodedVideo":{"width":1280,"height":720,"fps":30},
+        })
+    }
+
+    fn decode_mac_live_fixture(value: &serde_json::Value) -> Result<MacLiveDisplayState, String> {
+        MacLiveDisplayState::decode(&serde_json::to_vec(value).unwrap())
+    }
+
+    #[test]
+    fn mac_capture_response_requires_explicit_capability_unique_keys_and_one_capture() {
+        let fixture = mac_live_display_fixture(false, true);
+        assert_eq!(decode_mac_live_fixture(&fixture).unwrap().current(), "a".repeat(64));
+        let mut windows_like = fixture.clone();
+        windows_like["outputs"][0].as_object_mut().unwrap().remove("captureAllowed");
+        assert!(decode_mac_live_fixture(&windows_like).is_err());
+        let mut duplicate_key = fixture.clone();
+        duplicate_key["outputs"][1]["key"] = serde_json::json!("a".repeat(64));
+        assert!(decode_mac_live_fixture(&duplicate_key).is_err());
+        let mut duplicate_capture = fixture.clone();
+        duplicate_capture["outputs"][1]["capture"] = serde_json::json!(true);
+        assert!(decode_mac_live_fixture(&duplicate_capture).is_err());
+        let mut inactive_capture = fixture;
+        inactive_capture["outputs"][0]["active"] = serde_json::json!(false);
+        assert!(decode_mac_live_fixture(&inactive_capture).is_err());
+    }
+
+    #[test]
+    fn mac_capture_checks_selection_and_same_encoded_mode_before_confirming() {
+        let before = mac_live_display_fixture(false, true);
+        let after = mac_live_display_fixture(true, true);
+        let (current, target, unknown) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let reject_capture = |key: Option<&str>| match key {
+            None => decode_mac_live_fixture(&before),
+            Some(_) => panic!("Unexpected capture mutation for a stale or invalid selection"),
+        };
+        for selection in [
+            (unknown.as_str(), target.as_str()),
+            (current.as_str(), current.as_str()),
+            (current.as_str(), unknown.as_str()),
+        ] {
+            assert!(mac_session_display_operation(reject_capture, Some(selection)).is_err());
+        }
+        assert!(mac_session_display_operation(
+            |key| if key.is_none() {
+                decode_mac_live_fixture(&mac_live_display_fixture(false, false))
+            } else {
+                panic!("Attempted disabled capture")
+            },
+            Some((&current, &target)),
+        ).is_err());
+        let mut resized = after.clone();
+        resized["encodedVideo"]["width"] = serde_json::json!(1920);
+        for incorrect in [&before, &resized] {
+            assert!(mac_session_display_operation(
+                |key| decode_mac_live_fixture(if key.is_some() { incorrect } else { &before }),
+                Some((&current, &target)),
+            ).is_err());
+        }
+        let switched = mac_session_display_operation(
+            |key| match key {
+                None => decode_mac_live_fixture(&before),
+                Some(key) => {
+                    assert_eq!(key, target);
+                    decode_mac_live_fixture(&after)
+                }
+            },
+            Some((&current, &target)),
+        ).unwrap();
+        assert!(switched.iter().any(|row| row.capture && row.key == target));
+    }
+
+    #[test]
+    fn mac_capture_rejects_invalid_session_or_address_before_transport() {
+        let session = "12345678-1234-1234-1234-123456789abc";
+        for (address, id) in [
+            ("127.0.0.1", session),
+            ("192.168.1.2:48011", session),
+            ("public.example", session),
+            ("192.168.1.2", "00000000-0000-0000-0000-000000000000"),
+            ("192.168.1.2", "12345678123412341234123456789abc"),
+        ] {
+            let failed = mac_session_displays(address, 48011, "invalid pin", &[], &[], id, "", "");
+            assert_eq!(failed.unwrap_err(), "invalid Mac Host session route or selection");
+        }
+        let failed = mac_session_displays("192.168.1.2", 48011, "invalid pin", &[], &[], session, "", "macos:2");
+        assert_eq!(failed.unwrap_err(), "invalid Mac Host session route or selection");
+    }
 
     #[test]
     fn macos_rejections_keep_the_host_status_when_grant_fields_are_null() {
