@@ -181,6 +181,7 @@ private struct Options {
     var width: Int?
     var height: Int?
     var fps = 30
+    var bitrateKbps: Int?
     var codec = Codec.h264
     var frames: Int?
     var displayID: CGDirectDisplayID?
@@ -189,7 +190,8 @@ private struct Options {
 
     static let usage = """
     Usage: piulink-mac-capture [--display-id ID] [--width WIDTH --height HEIGHT]
-                               [--fps FPS] [--frames COUNT] [--codec CODEC] [--framed] [--request-access]
+                               [--fps FPS] [--bitrate-kbps KBPS] [--frames COUNT]
+                               [--codec CODEC] [--framed] [--request-access]
     Writes H.264/HEVC Annex-B or AV1 low-overhead OBUs to stdout. With --framed,
     prefixes each access unit with its four-byte big-endian byte count.
     Use --encoder-capabilities or --list-displays to query the host without starting capture.
@@ -211,7 +213,7 @@ private struct Options {
                 }
                 codec = selected
             default:
-                guard ["--width", "--height", "--fps", "--frames", "--display-id"].contains(option),
+                guard ["--width", "--height", "--fps", "--bitrate-kbps", "--frames", "--display-id"].contains(option),
                     let argument = remaining.next(), let value = Int(argument), value > 0 else {
                     throw CaptureFailure("Invalid option or value: \(option)\n\(Self.usage)")
                 }
@@ -219,6 +221,11 @@ private struct Options {
                 case "--width": width = value
                 case "--height": height = value
                 case "--fps": fps = value
+                case "--bitrate-kbps":
+                    guard (100...70_000).contains(value) else {
+                        throw CaptureFailure("Video bitrate must be between 100 and 70000 kbps.")
+                    }
+                    bitrateKbps = value
                 case "--frames": frames = value
                 case "--display-id":
                     guard let id = CGDirectDisplayID(exactly: value) else {
@@ -244,6 +251,11 @@ private struct Options {
             throw CaptureFailure("Frame dimensions must be even and between 2 and 8192.")
         }
     }
+}
+
+func captureBitrateBps(width: Int, height: Int, fps: Int, kilobits: Int? = nil) -> Int {
+    if let kilobits { return kilobits * 1000 }
+    return min(70_000_000, max(750_000, width * height * fps / 9))
 }
 
 private func writeAccessUnit(_ accessUnit: Data, framed: Bool) throws {
@@ -280,7 +292,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     private var needsKeyframe = true
 
     init(
-        width: Int, height: Int, fps: Int, frameLimit: Int?, framed: Bool, codec: Codec,
+        width: Int, height: Int, fps: Int, bitrate: Int, frameLimit: Int?, framed: Bool, codec: Codec,
         completion: AsyncStream<Void>.Continuation
     ) throws {
         dimensions = CGSize(width: width, height: height)
@@ -293,7 +305,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
 
         if codec == .av1 {
             #if PIULINK_AV1
-            av1Encoder = try Av1Encoder(width: width, height: height, fps: fps)
+            av1Encoder = try Av1Encoder(width: width, height: height, fps: fps, bitrate: bitrate)
             return
             #else
             throw CaptureFailure("This capture helper was built without SVT-AV1.")
@@ -320,7 +332,6 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 2))
-            let bitrate = min(70_000_000, max(750_000, width * height * fps / 9))
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
             try codec.configureProfile(encoder)
             let preparation = VTCompressionSessionPrepareToEncodeFrames(encoder)
@@ -818,7 +829,9 @@ private struct Capture {
                     throw CaptureFailure("The AV1 fixture requires dimensions and --codec av1.")
                 }
                 try Av1Encoder.runFixture(
-                    width: width, height: height, fps: options.fps, frames: options.frames ?? options.fps * 120
+                    width: width, height: height, fps: options.fps,
+                    bitrate: captureBitrateBps(width: width, height: height, fps: options.fps, kilobits: options.bitrateKbps),
+                    frames: options.frames ?? options.fps * 120
                 ) {
                     try writeAccessUnit($0, framed: options.framed)
                 }
@@ -980,8 +993,9 @@ private struct Capture {
 
         let (events, completion) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let output = try CaptureOutput(
-            width: width, height: height, fps: options.fps, frameLimit: options.frames, framed: options.framed,
-            codec: options.codec, completion: completion
+            width: width, height: height, fps: options.fps,
+            bitrate: captureBitrateBps(width: width, height: height, fps: options.fps, kilobits: options.bitrateKbps),
+            frameLimit: options.frames, framed: options.framed, codec: options.codec, completion: completion
         )
         let captureQueue = DispatchQueue(label: "org.piulink.macos-capture")
         let stream = SCStream(

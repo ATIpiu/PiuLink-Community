@@ -9,8 +9,7 @@ final class Av1Encoder {
     private var submitted = false
     private var finished = false
 
-    init(width: Int, height: Int, fps: Int) throws {
-        let bitrate = min(70_000_000, max(750_000, width * height * fps / 9))
+    init(width: Int, height: Int, fps: Int, bitrate: Int) throws {
         guard let encoder = piu_av1_open(Int32(width), Int32(height), Int32(fps), Int32(bitrate)) else {
             throw CaptureFailure("Unable to initialize SVT-AV1 for \(width) × \(height) at \(fps) FPS.")
         }
@@ -80,7 +79,8 @@ final class Av1Encoder {
 
     static func supportsCapture() -> Bool {
         do {
-            let encoder = try Av1Encoder(width: 1280, height: 720, fps: 30)
+            let bitrate = captureBitrateBps(width: 1280, height: 720, fps: 30)
+            let encoder = try Av1Encoder(width: 1280, height: 720, fps: 30, bitrate: bitrate)
             let pixels = 1280 * 720
             let frame = [UInt8](repeating: 128, count: pixels + pixels / 2)
             let unit = try frame.withUnsafeBufferPointer { buffer in
@@ -97,9 +97,9 @@ final class Av1Encoder {
     }
 
     static func runFixture(
-        width: Int, height: Int, fps: Int, frames: Int, write: (Data) throws -> Void
+        width: Int, height: Int, fps: Int, bitrate: Int, frames: Int, write: (Data) throws -> Void
     ) throws {
-        let encoder = try Av1Encoder(width: width, height: height, fps: fps)
+        let encoder = try Av1Encoder(width: width, height: height, fps: fps, bitrate: bitrate)
         let keyframe = DispatchSemaphore(value: 0)
         _ = signal(SIGPIPE, SIG_IGN)
         _ = signal(SIGUSR1, SIG_IGN)

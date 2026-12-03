@@ -43,10 +43,10 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
         &capture,
         &format!(
             "case \"$*\" in\n\
-             '--display-id 123 --request-access --framed --width 1280 --height 720 --fps 30')\n\
+             '--display-id 123 --request-access --framed --width 1280 --height 720 --fps 30 --bitrate-kbps 5708')\n\
              emit_recovery() {{ {} ; }}\ntrap emit_recovery USR1\n{};;\n\
-             '--display-id 123 --framed --width 1600 --height 900 --fps 58') exit 1;;\n\
-             '--display-id 123 --framed --width 1920 --height 1080 --fps 60') {};;\n\
+             '--display-id 123 --framed --width 1600 --height 900 --fps 58 --bitrate-kbps 5708') exit 1;;\n\
+             '--display-id 123 --framed --width 1920 --height 1080 --fps 60 --bitrate-kbps 5708') {};;\n\
              *) exit 2;;\nesac\nwhile :; do /bin/sleep 0.05; done\n",
             emit_frame(RECOVERY_UNIT),
             emit_frame(ACCESS_UNIT),
@@ -283,6 +283,7 @@ const OFFER: &str = concat!(
     "a=x-nv-video[0].clientViewportHt:720\n",
     "a=x-nv-video[0].maxFPS:30\n",
     "a=x-nv-vqos[0].bw.maximumBitrateKbps:4500\n",
+    "a=x-ml-video.configuredBitrateKbps:8000\n",
     "a=x-nv-video[0].videoEncoderSlicesPerFrame:1\n",
     "a=x-nv-video[0].maxNumReferenceFrames:1\n",
 );

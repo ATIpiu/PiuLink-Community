@@ -40,6 +40,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const DISPLAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(4);
 const DESKTOP_MODE_TIMEOUT: Duration = Duration::from_millis(1800);
+const VIDEO_FEC_PERCENTAGE: u32 = 20;
+const MIN_VIDEO_KBPS: i64 = 100;
+const MAX_VIDEO_KBPS: i64 = 70_000;
 pub(crate) const HEADLESS_DISPLAY: u32 = 314159265;
 
 pub(crate) struct Sessions {
@@ -900,8 +903,23 @@ impl Mode {
         {
             return Err(461);
         }
+        let video_kbps = if offer.configured == 0 {
+            offer.bitrate
+        } else {
+            // The macOS Host always streams the standard audio quality.
+            i64::from(announce::pl_announced_bitrate(
+                offer.configured,
+                VIDEO_FEC_PERCENTAGE as i32,
+                false,
+                audio.channels() as i32,
+            ))
+        };
+        if video_kbps < MIN_VIDEO_KBPS {
+            return Err(461);
+        }
         Ok(Offer {
             codec,
+            bitrate_kbps: video_kbps.min(MAX_VIDEO_KBPS) as u32,
             packet_size: offer.packet_size as usize,
             min_fec: offer.fec_min as u32,
             audio_ms: offer.packet_duration as u32,
@@ -913,6 +931,7 @@ impl Mode {
 #[derive(Clone, Copy)]
 struct Offer {
     codec: Codec,
+    bitrate_kbps: u32,
     packet_size: usize,
     min_fec: u32,
     audio_ms: u32,
@@ -1153,11 +1172,17 @@ impl Session {
             &self.capture,
             Mode::from(initial),
             offer.codec,
+            offer.bitrate_kbps,
             initial.display,
             !self.headless,
         )?;
-        let mut packetizer =
-            Packetizer::with_codec(&self.key, offer.packet_size, 20, offer.min_fec, offer.codec)?;
+        let mut packetizer = Packetizer::with_codec(
+            &self.key,
+            offer.packet_size,
+            VIDEO_FEC_PERCENTAGE,
+            offer.min_fec,
+            offer.codec,
+        )?;
         let _streaming_scope = StreamingScope(&self.capture_state);
         let epoch = Instant::now();
         let mut first_frame = true;
@@ -1169,7 +1194,7 @@ impl Session {
                 if let Ok(request) = self.switch_requests.try_recv() {
                     candidate = self.stage_capture(
                         request,
-                        offer.codec,
+                        offer,
                         display_active,
                         &mut desktop_modes,
                     );
@@ -1205,6 +1230,7 @@ impl Session {
                             &self.capture,
                             Mode::from(current),
                             offer.codec,
+                            offer.bitrate_kbps,
                             current.display,
                             false,
                         )?;
@@ -1269,7 +1295,7 @@ impl Session {
     fn stage_capture(
         &self,
         request: SwitchRequest,
-        codec: Codec,
+        offer: Offer,
         display_active: &impl Fn(u32) -> bool,
         desktop_modes: &mut display_modes::Leases,
     ) -> Option<CaptureSwitch> {
@@ -1291,7 +1317,7 @@ impl Session {
                 return None;
             }
         }
-        match CaptureSwitch::start(&self.capture, codec, request) {
+        match CaptureSwitch::start(&self.capture, offer.codec, offer.bitrate_kbps, request) {
             Ok(staged) => Some(staged),
             Err((request, error)) => {
                 eprintln!("Display switch capture failed: {error}");
@@ -1512,10 +1538,19 @@ impl CaptureSwitch {
     fn start(
         path: &Path,
         codec: Codec,
+        bitrate_kbps: u32,
         request: SwitchRequest,
     ) -> Result<Self, (SwitchRequest, anyhow::Error)> {
         let output = request.target;
-        match CaptureWorker::start(path, Mode::from(output), codec, output.display, false) {
+        let capture = CaptureWorker::start(
+            path,
+            Mode::from(output),
+            codec,
+            bitrate_kbps,
+            output.display,
+            false,
+        );
+        match capture {
             Ok(capture) => Ok(Self { request, capture }),
             Err(error) => Err((request, error)),
         }
@@ -1586,6 +1621,7 @@ impl CaptureWorker {
         executable: &Path,
         mode: Mode,
         codec: Codec,
+        bitrate_kbps: u32,
         display: u32,
         request_access: bool,
     ) -> Result<Self> {
@@ -1606,6 +1642,8 @@ impl CaptureWorker {
                 &mode.height.to_string(),
                 "--fps",
                 &mode.fps.to_string(),
+                "--bitrate-kbps",
+                &bitrate_kbps.to_string(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1701,7 +1739,7 @@ pub(crate) mod tests {
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
 
         let mode = Mode::parse("1280x720x30").unwrap();
-        let mut incumbent = CaptureWorker::start(&helper, mode, Codec::Avc, 10, true).unwrap();
+        let mut incumbent = CaptureWorker::start(&helper, mode, Codec::Avc, 4_500, 10, true).unwrap();
         let old_pid = incumbent.child.id();
         let receive_frame = |worker: &CaptureWorker| {
             worker
@@ -1787,7 +1825,7 @@ pub(crate) mod tests {
         send_and_check(&mut packets, &first, 9000, 0, 1);
 
         let (request, reply, busy) = reserve();
-        let candidate = CaptureSwitch::start(&helper, Codec::Avc, request).unwrap();
+        let candidate = CaptureSwitch::start(&helper, Codec::Avc, 4_500, request).unwrap();
         let replacement = await_ready(&candidate);
         assert_eq!(replacement, new_frame);
         let shards = packets.packetize(&replacement, 12000).unwrap();
@@ -1813,7 +1851,7 @@ pub(crate) mod tests {
         send_and_check(&mut packets, &retained, 15000, 4, 3);
 
         let (request, reply, busy) = reserve();
-        let candidate = CaptureSwitch::start(&helper, Codec::Avc, request).unwrap();
+        let candidate = CaptureSwitch::start(&helper, Codec::Avc, 4_500, request).unwrap();
         let replacement = await_ready(&candidate);
         send_and_check(&mut packets, &replacement, 18000, 6, 4);
         candidate.finish(&mut incumbent, Ok(()));
@@ -1871,7 +1909,15 @@ pub(crate) mod tests {
             hevc: 2,
             ..CodecSupport::AVC_ONLY
         };
-        assert_eq!(mode.negotiate(offer, hevc).unwrap().codec, Codec::Avc);
+        let avc = mode.negotiate(offer, hevc).unwrap();
+        assert_eq!(avc.codec, Codec::Avc);
+        assert_eq!(avc.bitrate_kbps, 10_000);
+        let configured = format!("{offer}a=x-ml-video.configuredBitrateKbps:20000\n");
+        assert_eq!(mode.negotiate(&configured, hevc).unwrap().bitrate_kbps, 15_308);
+        let excessive = format!("{offer}a=x-ml-video.configuredBitrateKbps:200000\n");
+        assert_eq!(mode.negotiate(&excessive, hevc).unwrap().bitrate_kbps, 70_000);
+        let too_low = offer.replace("maximumBitrateKbps:10000", "maximumBitrateKbps:99");
+        assert_eq!(mode.negotiate(&too_low, hevc).err(), Some(461));
         assert_eq!(
             mode.negotiate(&hevc_offer, CodecSupport::AVC_ONLY).err(),
             Some(461)

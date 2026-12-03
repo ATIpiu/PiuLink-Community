@@ -227,6 +227,7 @@ private struct Options {
     var height = 720
     var fps = 30
     var frames: Int?
+    var bitrateKbps: Int?
 
     init(_ args: [String]) throws {
         var iter = args.makeIterator()
@@ -239,7 +240,7 @@ private struct Options {
                     throw FixtureError("Unsupported fixture codec")
                 }
                 self.codec = codec
-            case "--display-id", "--width", "--height", "--fps", "--frames":
+            case "--display-id", "--width", "--height", "--fps", "--frames", "--bitrate-kbps":
                 guard let raw = iter.next(), let value = Int(raw), value > 0 else {
                     throw FixtureError("Missing or invalid value for \(flag)")
                 }
@@ -252,6 +253,9 @@ private struct Options {
                 case "--height": height = value
                 case "--fps": fps = value
                 case "--frames": frames = value
+                case "--bitrate-kbps":
+                    guard (100...70_000).contains(value) else { throw FixtureError("Invalid fixture video bitrate") }
+                    bitrateKbps = value
                 default: break
                 }
             default: throw FixtureError("Unexpected option \(flag)")
@@ -279,7 +283,7 @@ private final class Encoder {
     private let session: VTCompressionSession
     private let pixels: CVPixelBuffer
 
-    init(codec: Codec, width: Int, height: Int, fps: Int) throws {
+    init(codec: Codec, width: Int, height: Int, fps: Int, bitrateKbps: Int? = nil) throws {
         self.codec = codec
         self.width = width
         self.height = height
@@ -315,7 +319,22 @@ private final class Encoder {
         try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse), "Disable B frames")
         try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps)), "Set frame rate")
         try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps)), "Set keyframe interval")
+        if let bitrateKbps {
+            try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                                          value: NSNumber(value: bitrateKbps * 1000)), "Set video bitrate")
+        }
         try check(VTCompressionSessionPrepareToEncodeFrames(session), "Prepare encoder")
+        if let bitrateKbps {
+            var property: Unmanaged<CFNumber>?
+            try check(VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                                            allocator: nil, valueOut: &property), "Read video bitrate")
+            var bitsPerSecond: Int64 = 0
+            guard let value = property?.takeRetainedValue(),
+                  CFNumberGetValue(value, .sInt64Type, &bitsPerSecond),
+                  bitsPerSecond == Int64(bitrateKbps) * 1000 else {
+                throw FixtureError("VideoToolbox did not keep the requested video bitrate")
+            }
+        }
     }
 
     deinit { VTCompressionSessionInvalidate(session) }
@@ -519,7 +538,8 @@ private enum HeadlessCapture {
         keyframe.resume()
         defer { keyframe.cancel() }
 
-        let encoder = try Encoder(codec: options.codec, width: options.width, height: options.height, fps: options.fps)
+        let encoder = try Encoder(codec: options.codec, width: options.width, height: options.height,
+                                  fps: options.fps, bitrateKbps: options.bitrateKbps)
         let start = DispatchTime.now().uptimeNanoseconds
         let step = 1_000_000_000 / UInt64(options.fps)
         let deadline = start + UInt64(maxSeconds) * 1_000_000_000
