@@ -993,7 +993,6 @@ public sealed partial class MainWindow
                     Title = "选择要发布的 Mac 应用",
                     FileTypeFilter = [new FilePickerFileType("macOS 应用")
                     {
-                        Patterns = ["*.app"],
                         AppleUniformTypeIdentifiers = ["com.apple.application-bundle"]
                     }]
                 });
