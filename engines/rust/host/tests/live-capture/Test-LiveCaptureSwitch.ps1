@@ -10,7 +10,7 @@ $source = (Resolve-Path -LiteralPath $PackagedFfmpeg).Path
 if ([IO.Path]::GetFileName($source) -ne "ffmpeg.exe") {
     throw "Select the packaged Windows ffmpeg.exe."
 }
-$root = (Resolve-Path (Join-Path $PSScriptRoot "../../../..")).Path
+$root = (Resolve-Path (Join-Path $PSScriptRoot "../../../../..")).Path
 $work = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDirectory)
 if (Test-Path -LiteralPath $work) {
     throw "Use a new fixture directory."

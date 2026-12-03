@@ -14,19 +14,13 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Test the streaming crates
+      - name: Test the streaming and tunnel crates
         shell: pwsh
         run: |
-          foreach ($manifest in 'Cargo.toml','host/Cargo.toml','integration/portable/Cargo.toml','integration/wire/Cargo.toml','integration/sunshine/Cargo.toml') {
+          foreach ($manifest in 'Cargo.toml','client-core/Cargo.toml','tunnel/Cargo.toml','web-session/Cargo.toml','host/Cargo.toml','integration/portable/Cargo.toml','integration/wire/Cargo.toml','integration/android-core/Cargo.toml','integration/sunshine/Cargo.toml') {
             cargo test --locked --manifest-path "engines/rust/$manifest"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-      - name: Replay Android audio startup
-        shell: pwsh
-        run: |
-          rustc --edition 2021 engines/rust/tests/audio_acquisition.rs -o "$env:RUNNER_TEMP/audio-acquisition.exe"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$env:RUNNER_TEMP/audio-acquisition.exe"
   macos-capture:
     runs-on: macos-15
     steps:
@@ -35,7 +29,7 @@ jobs:
           persist-credentials: false
       - name: Test Rust access-unit framing and compile macOS capture
         run: |
-          cargo test --locked --manifest-path engines/rust/integration/macos-host/Cargo.toml
+          cargo test --locked --manifest-path engines/rust/integration/macos-host/Cargo.toml -- --test-threads=1
           for arch in arm64 x86_64; do
             xcrun swiftc -swift-version 6 -target "$arch-apple-macosx13.0" -parse-as-library -O \
               engines/rust/integration/macos-host/Capture.swift -o "$RUNNER_TEMP/piulink-mac-capture-$arch"

@@ -1,12 +1,12 @@
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pad {
-    pub(crate) slot: i16,
-    pub(crate) mask: u16,
-    pub(crate) buttons: u32,
-    pub(crate) lt: u8,
-    pub(crate) rt: u8,
-    pub(crate) axes: [i16; 4],
+    pub slot: i16,
+    pub mask: u16,
+    pub buttons: u32,
+    pub lt: u8,
+    pub rt: u8,
+    pub axes: [i16; 4],
 }
 
 fn put(buf: &mut [u8], i: usize, n: u16) {

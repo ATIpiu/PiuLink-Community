@@ -24,6 +24,7 @@ def releaseSigningConfigured = !releaseStoreFilePath.isBlank() &&
 android {
     sourceSets.main.assets.srcDir('../../engines/rust/tunnel/licenses')
     sourceSets.main.assets.srcDir('../../sites/downloads/static/help')
+    sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('rust-jniLibs'))
     ndkVersion "27.0.12077973"
     testBuildType (project.hasProperty('piulinkDebugDeviceTests') ? "debug" : "release")
 
@@ -35,8 +36,8 @@ android {
         minSdk 26
         targetSdk 36
 
-        versionName "0.3.358"
-        versionCode = 378
+        versionName "0.3.359"
+        versionCode = 379
         buildConfigField "String", "UPDATE_CHANNEL", project.hasProperty("piulinkAbi") ? '"android-arm64"' : '"android-client"'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
@@ -64,24 +65,12 @@ android {
             // version to devices running O on the Play Store.
             maxSdk 25
 
-            externalNativeBuild {
-                ndkBuild {
-                    arguments "PRODUCT_FLAVOR=root"
-                }
-            }
-
             applicationId "labs.atipiu.piulink.root"
             dimension "root"
             buildConfigField "boolean", "ROOT_BUILD", "true"
         }
 
         nonRoot {
-            externalNativeBuild {
-                ndkBuild {
-                    arguments "PRODUCT_FLAVOR=nonRoot"
-                }
-            }
-
             applicationId "labs.atipiu.piulink"
             dimension "root"
             buildConfigField "boolean", "ROOT_BUILD", "false"
@@ -185,12 +174,6 @@ android {
         }
     }
 
-    externalNativeBuild {
-        ndkBuild {
-            path "src/main/jni/Android.mk"
-        }
-    }
-
     applicationVariants.all { variant ->
         variant.outputs.all { output ->
             def abiName = project.hasProperty('piulinkAbi')
@@ -266,20 +249,30 @@ tasks.withType(Test).configureEach {
     systemProperty 'piulink.companionContract', rootProject.file('../contracts/companion-v1.json').absolutePath
 }
 
-// Native configuration resolves the Rust archives listed in Android.mk.
-def rustSources = rootProject.file('../engines/rust/integration')
-def rustAndroid = tasks.register('buildPiuLinkRustArchives', Exec) {
-    inputs.files(fileTree(new File(rustSources, 'wire')) { exclude 'target/**' })
-    inputs.files(fileTree(rootProject.file('../engines/rust/client-core')) { exclude 'target/**' })
-    inputs.files(fileTree(rootProject.file('../engines/rust/tunnel')) { exclude 'target/**' })
-    inputs.file(new File(rustSources, 'portable/client_rtsp_enet.rs'))
-    inputs.file(new File(rustSources, 'portable/client_sdp_offer.rs'))
-    inputs.file(new File(rustSources, 'android/wire.py'))
-    inputs.file(new File(rustSources, 'android/build-archives.py'))
-    outputs.dir(file('src/main/jni/moonlight-core/rust-wire'))
-    commandLine(System.getenv('PYTHON') ?: (System.getProperty('os.name').startsWith('Windows') ? 'python' : 'python3'),
-            new File(rustSources, 'android/build-archives.py'), rootProject.projectDir)
+// Build the pure-Rust Android streaming & tunnel core (libmoonlight-core.so).
+def rustRoot = rootProject.file('../engines/rust')
+def rustJniOut = layout.buildDirectory.dir('rust-jniLibs')
+def rustRootJniOut = layout.buildDirectory.dir('rust-root-jniLibs')
+android.sourceSets.root.jniLibs.srcDir(rustRootJniOut)
+def rustAndroid = tasks.register('buildPiuLinkRustCore', Exec) {
+    inputs.files(fileTree(new File(rustRoot, 'integration/android-core')) { exclude 'target/**' })
+    inputs.files(fileTree(new File(rustRoot, 'integration/wire')) { exclude 'target/**' })
+    inputs.files(fileTree(new File(rustRoot, 'client-core')) { exclude 'target/**' })
+    inputs.files(fileTree(new File(rustRoot, 'tunnel')) { exclude 'target/**' })
+    inputs.file(new File(rustRoot, 'integration/android/build-core.py'))
+    outputs.dir(rustJniOut)
+    outputs.dir(rustRootJniOut)
+    def py = System.getenv('PYTHON') ?: (System.getProperty('os.name').startsWith('Windows') ? 'python' : 'python3')
+    def cmd = [py, new File(rustRoot, 'integration/android/build-core.py'), rootProject.projectDir,
+               '--output-dir', rustJniOut.get().asFile,
+               '--root-output-dir', rustRootJniOut.get().asFile]
+    if (project.hasProperty('piulinkAbi')) {
+        cmd += ['--abi', project.property('piulinkAbi').toString()]
+    }
+    commandLine(cmd)
 }
 tasks.configureEach {
-    if (name.startsWith('configureNdkBuild') || name.startsWith('buildNdkBuild') || name == 'preBuild') dependsOn(rustAndroid)
+    if (name.startsWith('merge') && name.endsWith('JniLibFolders')) {
+        dependsOn(rustAndroid)
+    }
 }

@@ -2,7 +2,7 @@
 
 PiuLink Android is based on Moonlight Android and Moonlight Skylark and is distributed under GNU GPL version 3. The full license is in `LICENSE.txt`.
 
-This public tree includes the complete modified moonlight-common-c native source and its pinned enet dependency. Preserve each submodule's license and copyright notices in source and binary distributions.
+This public tree builds its native streaming and direct-tunnel library (`libmoonlight-core.so`) directly from the pure-Rust crates under `../engines/rust/`. Preserve each dependency's license and copyright notices in source and binary distributions.
 
 PiuLink opens or links to the separately installed official Tailscale Android application. Tailscale software is not bundled in this repository. “Tailscale” is used only to identify compatibility with the third-party product.
 

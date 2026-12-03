@@ -116,7 +116,7 @@ fn crypt_control<N: ArrayLength<u8>>(
     }
 }
 
-pub(crate) fn control_packet(
+pub fn control_packet(
     key: &[u8],
     modern: bool,
     host: bool,

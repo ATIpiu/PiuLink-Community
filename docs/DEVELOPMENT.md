@@ -22,9 +22,9 @@ dotnet run --project packages/client-core/tests/PiuLink.Client.Core.Tests -c Rel
 
 ## Android
 
-Android 工程在本仓库的 `piulink-android/`。修改过的 moonlight-common-c 和 enet 源码直接随发布树提供；普通克隆即可取得。见[Android 源码说明](../apps/android/ANDROID_REPOSITORY.md)。
+Android 工程在本仓库的 `piulink-android/`，串流与直连原生核心全部由 `engines/rust/` 纯 Rust 构建产出 `libmoonlight-core.so`；普通克隆即可取得。见[Android 源码说明](../apps/android/ANDROID_REPOSITORY.md)。
 
-准备 JDK（本项目开发环境使用 21）、Android SDK 36、NDK 27.0.12077973 和 Go 工具链。在 Android 工程的本地 `local.properties` 中设置 `sdk.dir`，用自己的签名密钥配置发行构建。从主工程根目录运行：
+准备 JDK（本项目开发环境使用 21）、Android SDK 36、NDK 27.0.12077973 和 Rust 工具链。在 Android 工程的本地 `local.properties` 中设置 `sdk.dir`，用自己的签名密钥配置发行构建。从主工程根目录运行：
 
 ```powershell
 cd piulink-android

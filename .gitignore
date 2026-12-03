@@ -6,6 +6,8 @@ target/
 __pycache__/
 *.pyc
 .gradle/
+.rust-build/
+.rust-core-build/
 build/
 dist/
 .idea/

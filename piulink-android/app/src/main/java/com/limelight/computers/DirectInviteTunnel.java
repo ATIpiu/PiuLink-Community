@@ -400,7 +400,7 @@ public final class DirectInviteTunnel {
                     route = Route.BOUND;
                 } catch (Exception unavailable) {
                     if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-                    LimeLog.info("PiuLink direct bearer unavailable; retrying the system route");
+                    LimeLog.info("PiuLink direct bearer unavailable (" + unavailable.getMessage() + "); retrying the system route");
                     network = null;
                     route = Route.DIRECT_FAILED;
                     session = startTransport(openConfiguration(ctx, invite, cert, key, listener), invite, cert, publicDirect);

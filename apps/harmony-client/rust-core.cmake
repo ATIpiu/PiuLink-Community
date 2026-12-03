@@ -9,14 +9,14 @@ else()
     message(FATAL_ERROR "Unsupported PiuLink OS architecture: ${OHOS_ARCH}")
 endif()
 find_program(PIULINK_CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
-set(PIULINK_MANIFEST "${CMAKE_CURRENT_LIST_DIR}/rust/portable/Cargo.toml")
+set(PIULINK_MANIFEST "${CMAKE_CURRENT_LIST_DIR}/rust/integration/portable/Cargo.toml")
 set(PIULINK_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/rust/${PIULINK_TARGET}/release/libpiulink_stream_core.a")
-file(GLOB PIULINK_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/rust/wire/*.rs"
-    "${CMAKE_CURRENT_LIST_DIR}/rust/portable/*.rs")
+file(GLOB PIULINK_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/rust/integration/wire/*.rs"
+    "${CMAKE_CURRENT_LIST_DIR}/rust/integration/portable/*.rs")
 add_custom_command(OUTPUT "${PIULINK_ARCHIVE}"
     COMMAND "${PIULINK_CARGO}" build --locked --release --target "${PIULINK_TARGET}"
             --manifest-path "${PIULINK_MANIFEST}" --target-dir "${CMAKE_CURRENT_BINARY_DIR}/rust"
-    DEPENDS "${PIULINK_MANIFEST}" "${CMAKE_CURRENT_LIST_DIR}/rust/portable/Cargo.lock" ${PIULINK_SOURCES}
+    DEPENDS "${PIULINK_MANIFEST}" "${CMAKE_CURRENT_LIST_DIR}/rust/integration/portable/Cargo.lock" ${PIULINK_SOURCES}
     VERBATIM)
 add_custom_target(piulink_rust_archive DEPENDS "${PIULINK_ARCHIVE}")
 add_dependencies(moonlight_nativelib piulink_rust_archive)
