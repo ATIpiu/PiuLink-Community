@@ -222,9 +222,14 @@ pub struct Pointers {
 }
 
 impl Pointers {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn update(&mut self, packet: Packet, viewport: Option<Viewport>) {
+        self.update_screen(packet, viewport.map(|v| (v, [0, 0])));
+    }
+
+    pub fn update_screen(&mut self, packet: Packet, viewport: Option<(Viewport, [i32; 2])>) {
         let point = if packet.event.has_position() {
-            let Some(point) = viewport.and_then(|v| v.pointer_pixel(packet.point)) else {
+            let Some(point) = viewport.and_then(|(v, origin)| v.screen_pixel(origin, packet.point)) else {
                 self.cancel();
                 return;
             };
@@ -260,7 +265,7 @@ impl Pointers {
                         .then(|| (packet.pressure * 1024.0) as u32);
                     touch.area = viewport
                         .filter(|_| touch.state.in_contact() && area[0] > 0.0)
-                        .map(|view| contact_rect(view, touch.state.point, area, packet.rotation));
+                        .map(|(view, origin)| contact_rect(view, origin, touch.state.point, area, packet.rotation));
                     self.send_touches();
                 }
             }
@@ -361,15 +366,22 @@ impl Drop for Pointers {
     }
 }
 
-fn contact_rect(view: Viewport, point: [i32; 2], area: [f32; 2], rotation: Option<u16>) -> RECT {
+fn contact_rect(
+    view: Viewport,
+    virtual_origin: [i32; 2],
+    point: [i32; 2],
+    area: [f32; 2],
+    rotation: Option<u16>,
+) -> RECT {
     let [width, height] = pointer_packet::touch_size(area, rotation, view.display);
     let [x, y] = point;
-    let [left, top] = view.origin;
+    let left = virtual_origin[0].saturating_add(view.origin[0]);
+    let top = virtual_origin[1].saturating_add(view.origin[1]);
     RECT {
         left: left.max(x - (width / 2.0).floor() as i32),
-        right: (left + view.display[0]).min(x + (width / 2.0).ceil() as i32),
+        right: left.saturating_add(view.display[0]).min(x + (width / 2.0).ceil() as i32),
         top: top.max(y - (height / 2.0).floor() as i32),
-        bottom: (top + view.display[1]).min(y + (height / 2.0).ceil() as i32),
+        bottom: top.saturating_add(view.display[1]).min(y + (height / 2.0).ceil() as i32),
     }
 }
 
@@ -579,5 +591,26 @@ mod tests {
         assert!(pointers.touches.is_empty());
         drop(pointers);
         assert_eq!(DESTROYED.get(), 2);
+    }
+
+    #[test]
+    fn negative_virtual_desktop_origin_keeps_touch_pixel_and_contact_rect_on_left_monitor() {
+        with_test_api(|| {
+            let mut pointers = Pointers::default();
+            let left_view = Viewport {
+                origin: [0, 0],
+                display: [1920, 1080],
+                desktop: [3840, 1080],
+                video: [1920, 1080],
+            };
+            pointers.update_screen(touch(7, Event::Down, [0.5, 0.5]), Some((left_view, [-1920, 0])));
+            FRAMES.with_borrow(|seen| {
+                assert_eq!(seen.len(), 1);
+                let info = unsafe { seen[0][0].Anonymous.touchInfo };
+                assert_eq!(info.pointerInfo.ptPixelLocation, POINT { x: -960, y: 540 });
+                assert!(info.rcContact.left >= -1920 && info.rcContact.left < -960);
+                assert!(info.rcContact.right > -960 && info.rcContact.right <= 0);
+            });
+        });
     }
 }

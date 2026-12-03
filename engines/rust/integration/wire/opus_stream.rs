@@ -3,6 +3,9 @@ use std::ptr;
 
 const BAD_ARG: i32 = -1;
 const INTERNAL_ERROR: i32 = -3;
+// Moonlight reads at most 1400 bytes per audio datagram; reserve 24 bytes for
+// the FEC repair header and mandatory PKCS#7 block padding on encrypted shards.
+const MAX_OPUS_BYTES: usize = (1400 - 24) / 16 * 16 - 1;
 #[repr(C)]
 pub struct Format {
     pub rate: i32,
@@ -66,6 +69,9 @@ pub extern "C" fn pl_opus_encode_stream(
     if bitrate <= 0 {
         return BAD_ARG;
     }
+    let max_bitrate = (MAX_OPUS_BYTES as i64 * fmt.rate as i64 * 8 / fmt.samples as i64)
+        .clamp(1, i32::MAX as i64) as i32;
+    let bitrate = bitrate.min(max_bitrate);
     let mut err = 0;
     // OPUS_APPLICATION_RESTRICTED_LOWDELAY; bitrate and CBR are set before any frame.
     let handle = (ops.create)(fmt, 2051, &mut err);
@@ -82,7 +88,7 @@ pub extern "C" fn pl_opus_encode_stream(
             return status;
         }
     }
-    let mut packet = [0u8; 1400];
+    let mut packet = [0u8; MAX_OPUS_BYTES];
     loop {
         let mut data = ptr::null();
         let mut count = 0;
@@ -215,5 +221,63 @@ mod tests {
         assert_eq!(fmt.pcm_len(), Some(34560));
         fmt.samples += 1;
         assert_eq!(fmt.pcm_len(), None);
+    }
+    #[test]
+    fn max_opus_payload_fits_inside_wire_mtu_with_encryption_and_fec_header() {
+        assert_eq!(MAX_OPUS_BYTES, 1375);
+        let padded_ciphertext = (MAX_OPUS_BYTES / 16 + 1) * 16;
+        assert_eq!(padded_ciphertext, 1376);
+        assert!(24 + padded_ciphertext <= 1400);
+
+        struct Capture {
+            configured_bitrate: i32,
+            max_packet_cap: i32,
+            calls: usize,
+        }
+        extern "C" fn create(_: &Format, _: i32, err: &mut i32) -> *mut c_void {
+            *err = 0;
+            1usize as *mut c_void
+        }
+        extern "C" fn configure(_: *mut c_void, req: i32, val: i32) -> i32 {
+            if req == 4002 {
+                assert!(val <= 2_200_000, "unclamped bitrate {val}");
+            }
+            0
+        }
+        extern "C" fn destroy(_: *mut c_void) {}
+        extern "C" fn read(ctx: *mut c_void, data: &mut *const f32, count: &mut usize) -> i32 {
+            static PCM: [f32; 1920] = [0.0; 1920];
+            let cap = unsafe { &mut *(ctx as *mut Capture) };
+            if cap.calls > 0 {
+                return 0;
+            }
+            cap.calls += 1;
+            *data = PCM.as_ptr();
+            *count = PCM.len();
+            1
+        }
+        extern "C" fn encode(_: *mut c_void, _: *const f32, _: i32, out: *mut u8, max: i32) -> i32 {
+            assert_eq!(max as usize, MAX_OPUS_BYTES);
+            unsafe { ptr::write_bytes(out, 0x5a, max as usize) };
+            max
+        }
+        extern "C" fn send(ctx: *mut c_void, _: *const u8, len: i32) -> i32 {
+            let cap = unsafe { &mut *(ctx as *mut Capture) };
+            cap.max_packet_cap = len;
+            cap.configured_bitrate = len;
+            0
+        }
+        let fmt = Format {
+            rate: 48000,
+            channels: 8,
+            streams: 5,
+            coupled: 3,
+            samples: 240,
+            mapping: [0, 6, 1, 2, 3, 4, 5, 7],
+        };
+        let ops = EncoderOps { create, configure, destroy, read, encode, send };
+        let mut cap = Capture { configured_bitrate: 0, max_packet_cap: 0, calls: 0 };
+        assert_eq!(pl_opus_encode_stream(&fmt, 4_096_000, &ops, (&mut cap as *mut Capture).cast()), 0);
+        assert_eq!(cap.max_packet_cap as usize, MAX_OPUS_BYTES);
     }
 }

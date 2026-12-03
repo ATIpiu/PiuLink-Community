@@ -494,8 +494,19 @@ impl Capture {
     fn presentation_time(&mut self, pts: Option<Duration>) -> Option<Instant> {
         let pts = pts?;
         let now = Instant::now();
-        let (first, origin) = *self.clock.get_or_insert((pts, now));
-        Some(origin.checked_add(pts.checked_sub(first)?)?.min(now))
+        let (first, origin) = self.clock.get_or_insert((pts, now));
+        if pts < *first {
+            *first = pts;
+            *origin = now;
+            return Some(now);
+        }
+        let delta = pts - *first;
+        if let Some(candidate_origin) = now.checked_sub(delta) {
+            if candidate_origin < *origin {
+                *origin = candidate_origin;
+            }
+        }
+        Some(origin.checked_add(delta)?.min(now))
     }
 
     fn start(
@@ -920,6 +931,8 @@ struct Sender {
     seq: u32,
     frame: u32,
     cipher: VideoCipher,
+    slab: Vec<u8>,
+    uso_supported: Option<bool>,
 }
 
 // The FFmpeg subprocess cannot invalidate references or force a picture type
@@ -1042,7 +1055,9 @@ fn copy_video_payload(destination: &mut [u8], offset: usize, header: &[u8; 8], a
 
     let start = (offset + header_len).saturating_sub(header.len());
     let end = (start + payload.len()).min(au.len());
-    payload[..end - start].copy_from_slice(&au[start..end]);
+    let copied = end - start;
+    payload[..copied].copy_from_slice(&au[start..end]);
+    payload[copied..].fill(0);
 }
 
 impl Sender {
@@ -1113,11 +1128,17 @@ impl Sender {
             crate::video_sender::pl_pacing_init(&mut pacing, capacity + 32),
             "invalid video shard size"
         );
+        let stride = 64 + capacity;
         for (b, offset) in block_starts.enumerate() {
             let count = source_count(offset);
             let (parity, percent) = layout.repair(count, m.min_fec);
-            let mut shards = vec![vec![0u8; 64 + capacity]; (count + parity) as usize];
-            for (i, packet) in shards[..count as usize].iter_mut().enumerate() {
+            let total = (count + parity) as usize;
+            let needed = total * stride;
+            if self.slab.len() < needed {
+                self.slab.resize(needed, 0);
+            }
+            for i in 0..count as usize {
+                let packet = &mut self.slab[i * stride..(i + 1) * stride];
                 pl_video_source(
                     (&mut packet[32..64]).try_into()?,
                     self.seq,
@@ -1130,7 +1151,11 @@ impl Sender {
                 copy_video_payload(&mut packet[64..], offset + i * capacity, &header, au);
             }
             if parity != 0 {
-                let buffers: Vec<_> = shards.iter_mut().map(|p| p[32..].as_mut_ptr()).collect();
+                let mut buffers = [std::ptr::null_mut(); 255];
+                let base = self.slab.as_mut_ptr();
+                for (i, slot) in buffers[..total].iter_mut().enumerate() {
+                    *slot = unsafe { base.add(i * stride + 32) };
+                }
                 // Each pointer covers a distinct initialized header and payload.
                 ensure!(
                     unsafe {
@@ -1144,7 +1169,8 @@ impl Sender {
                     "encoding video repair shards"
                 );
             }
-            for (i, packet) in shards.iter_mut().enumerate() {
+            for i in 0..total {
+                let packet = &mut self.slab[i * stride..(i + 1) * stride];
                 pl_video_shard(
                     (&mut packet[32..64]).try_into()?,
                     self.seq,
@@ -1162,27 +1188,39 @@ impl Sender {
                     "video seal failed"
                 );
             }
+            let uniform_lengths = [stride; 64];
             let mut first = 0;
-            for end in 1..=shards.len() {
+            for end in 1..=total {
                 let mut offset = -1;
                 if crate::video_sender::pl_pacing_due(
                     &mut pacing,
                     (end - first) as u32,
-                    end == shards.len(),
+                    end == total,
                     &mut offset,
                 ) {
                     if offset >= 0 {
                         self.timer
                             .wait_until(start + Duration::from_nanos(offset as u64))?;
                     }
-                    for batch in shards[first..end].chunks(link.batch_size) {
+                    let mut batch_start = first;
+                    while batch_start < end {
+                        let batch_len = (end - batch_start).min(link.batch_size).min(64);
                         self.timer.wait_until(link_due)?;
                         let dispatched = Instant::now();
-                        crate::network_send::send(sock, self.source, to, batch)?;
+                        crate::network_send::send_slab(
+                            sock,
+                            self.source,
+                            to,
+                            &self.slab[batch_start * stride..(batch_start + batch_len) * stride],
+                            stride,
+                            &uniform_lengths[..batch_len],
+                            &mut self.uso_supported,
+                        )?;
                         // Preserve the timeline on short timer overshoots. Limit
                         // catch-up after a long FEC computation to one millisecond.
                         link_due = link_due.max(dispatched - Duration::from_millis(1))
-                            + link.interval * batch.len() as u32;
+                            + link.interval * batch_len as u32;
+                        batch_start += batch_len;
                     }
                     first = end;
                 }
@@ -1290,6 +1328,8 @@ pub fn stream(
         seq: 0,
         frame: 1,
         cipher: VideoCipher::new(key).context("invalid video key")?,
+        slab: Vec::with_capacity(255 * 1472),
+        uso_supported: None,
     };
     let feeds = desktop.map(crate::session::DesktopLease::feeds);
     let mut cursor = cursor::Session::begin();
@@ -1303,9 +1343,9 @@ pub fn stream(
                 }
                 Incoming::Disconnected => return Ok(()),
                 Incoming::Aborted => anyhow::bail!("control route aborted"),
-                Incoming::Packet(packet) => {
+                Incoming::Packet(mut packet) => {
                     use crate::video_control::VideoRequest;
-                    match input.receive(key, &packet)? {
+                    match input.receive_in_place(key, &mut packet)? {
                         Some(VideoRequest::Extension { operation, value }) => {
                             if mode.control_v13 {
                                 rates.receive(operation, value, &mut cursor, &control, key)?;

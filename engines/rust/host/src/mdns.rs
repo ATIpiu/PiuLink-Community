@@ -165,9 +165,21 @@ struct Description {
     v6: IP6_ADDRESS,
 }
 
+struct OwnedDescription(*mut Description);
+
+unsafe impl Send for OwnedDescription {}
+
+impl Drop for OwnedDescription {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { drop(Box::from_raw(self.0)) };
+        }
+    }
+}
+
 impl Description {
-    fn new(name: &str, hostname: &str, port: u16, ip: Option<IpAddr>) -> Box<Self> {
-        let mut description = Box::new(Self {
+    fn new(name: &str, hostname: &str, port: u16, ip: Option<IpAddr>) -> OwnedDescription {
+        let raw_box = Box::into_raw(Box::new(Self {
             raw: DNS_SERVICE_INSTANCE::default(),
             name: wide(&format!("{}.{SERVICE}", instance_label(name))),
             host: wide(&format!("{hostname}.local")),
@@ -175,33 +187,35 @@ impl Description {
             values: [ptr::null_mut()],
             v4: 0,
             v6: IP6_ADDRESS::default(),
-        });
-        let (ip4, ip6) = match ip {
-            Some(IpAddr::V4(ip)) => {
-                description.v4 = u32::from_ne_bytes(ip.octets());
-                (&mut description.v4 as *mut _, ptr::null_mut())
-            }
-            Some(IpAddr::V6(ip)) => {
-                description.v6 = IP6_ADDRESS {
-                    IP6Byte: ip.octets(),
-                };
-                (ptr::null_mut(), &mut description.v6 as *mut _)
-            }
-            None => (ptr::null_mut(), ptr::null_mut()),
-        };
-        description.raw = DNS_SERVICE_INSTANCE {
-            pszInstanceName: description.name.as_mut_ptr(),
-            pszHostName: description.host.as_mut_ptr(),
-            ip4Address: ip4,
-            ip6Address: ip6,
-            wPort: port,
-            // A single empty string makes the Windows TXT record valid on Apple resolvers.
-            dwPropertyCount: 1,
-            keys: description.keys.as_mut_ptr(),
-            values: description.values.as_mut_ptr(),
-            ..Default::default()
-        };
-        description
+        }));
+        unsafe {
+            let (ip4, ip6) = match ip {
+                Some(IpAddr::V4(ip)) => {
+                    (*raw_box).v4 = u32::from_ne_bytes(ip.octets());
+                    (ptr::addr_of_mut!((*raw_box).v4), ptr::null_mut())
+                }
+                Some(IpAddr::V6(ip)) => {
+                    (*raw_box).v6 = IP6_ADDRESS {
+                        IP6Byte: ip.octets(),
+                    };
+                    (ptr::null_mut(), ptr::addr_of_mut!((*raw_box).v6))
+                }
+                None => (ptr::null_mut(), ptr::null_mut()),
+            };
+            (*raw_box).raw = DNS_SERVICE_INSTANCE {
+                pszInstanceName: (*raw_box).name.as_mut_ptr(),
+                pszHostName: (*raw_box).host.as_mut_ptr(),
+                ip4Address: ip4,
+                ip6Address: ip6,
+                wPort: port,
+                // A single empty string makes the Windows TXT record valid on Apple resolvers.
+                dwPropertyCount: 1,
+                keys: (*raw_box).keys.as_mut_ptr(),
+                values: (*raw_box).values.as_mut_ptr(),
+                ..Default::default()
+            };
+        }
+        OwnedDescription(raw_box)
     }
 }
 
@@ -221,14 +235,14 @@ impl Drop for Registered {
 }
 
 enum Input {
-    New(Box<Description>),
+    New(OwnedDescription),
     Existing(Registered),
 }
 
 impl Input {
     fn pointer(&mut self) -> *mut DNS_SERVICE_INSTANCE {
         match self {
-            Self::New(description) => &mut description.raw,
+            Self::New(description) => unsafe { ptr::addr_of_mut!((*description.0).raw) },
             Self::Existing(instance) => instance.raw,
         }
     }

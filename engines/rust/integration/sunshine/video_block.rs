@@ -34,7 +34,7 @@ pub extern "C" fn pl_video_block_plan(
     minimum: usize,
     out: &mut VideoBlock,
 ) -> bool {
-    if block == 0 || length == 0 {
+    if block == 0 || length == 0 || percentage > 255 {
         return false;
     }
     let data = length.div_ceil(block);
@@ -42,18 +42,22 @@ pub extern "C" fn pl_video_block_plan(
         return false;
     };
     let requested = product.div_ceil(100);
-    let parity = if percentage == 0 {
-        0
+    let (parity, percentage) = if percentage == 0 {
+        (0, 0)
+    } else if minimum > requested {
+        let Some(scaled) = minimum.checked_mul(100) else {
+            return false;
+        };
+        let pct = scaled.saturating_sub(99).div_ceil(data).min(255);
+        let Some(raised) = data.checked_mul(pct) else {
+            return false;
+        };
+        (raised.div_ceil(100), pct)
     } else {
-        requested.max(minimum)
+        (requested, percentage)
     };
     let Some((_, aligned_bytes, scratch_bytes)) = dimensions(length, block, parity) else {
         return false;
-    };
-    let percentage = if parity > requested {
-        100 * parity / data
-    } else {
-        percentage
     };
     *out = VideoBlock {
         data,
@@ -175,5 +179,50 @@ mod tests {
         assert!(!pl_video_block_plan(1024 * 64, 64, 0, 0, &mut plan));
         assert!(!pl_video_block_plan(255 * 64, 64, 1, 0, &mut plan));
         assert!(!pl_video_block_plan(1, 0, 20, 1, &mut plan));
+        assert!(!pl_video_block_plan(64, 64, 256, 0, &mut plan));
+    }
+    #[test]
+    fn minimum_override_rounds_percentage_up_so_receiver_matrix_matches() {
+        let mut plan = VideoBlock::default();
+        assert!(pl_video_block_plan(200 * 16, 16, 20, 41, &mut plan));
+        assert_eq!((plan.data, plan.parity, plan.percentage), (200, 42, 21));
+        assert_eq!((plan.data * plan.percentage).div_ceil(100), plan.parity);
+
+        let mut source: Vec<u8> = (0..200 * 16).map(|i| (i * 7 + 3) as u8).collect();
+        let expected_first = source[..16].to_vec();
+        let mut scratch = vec![0u8; plan.scratch_bytes];
+        let mut table = vec![ptr::null_mut(); plan.data + plan.parity];
+        unsafe {
+            assert!(pl_video_block_fill(
+                source.as_mut_ptr(),
+                source.len(),
+                16,
+                plan.parity,
+                scratch.as_mut_ptr(),
+                scratch.len(),
+                table.as_mut_ptr(),
+                table.len(),
+            ));
+            let receiver_parity = (plan.data * plan.percentage).div_ceil(100);
+            assert_eq!(receiver_parity, plan.parity);
+            let mut lost = [0u8; 16];
+            let mut marks = vec![0u8; plan.data + receiver_parity];
+            table[0] = lost.as_mut_ptr();
+            marks[0] = 1;
+            for m in &mut marks[plan.data + 1..plan.data + receiver_parity] {
+                *m = 1;
+            }
+            assert_eq!(
+                crate::recovery::pl_video_recover(
+                    table.as_ptr(),
+                    marks.as_mut_ptr(),
+                    plan.data as u32,
+                    receiver_parity as u32,
+                    16,
+                ),
+                1
+            );
+            assert_eq!(&lost[..], &expected_first[..]);
+        }
     }
 }

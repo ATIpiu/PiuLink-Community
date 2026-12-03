@@ -211,7 +211,7 @@ pub unsafe extern "C" fn pl_receive_video(
                 ciphertext[14],
                 ciphertext[15],
             ]);
-            if hinted != 0 && hinted < (ops.current)() {
+            if super::video_cipher::hint_is_stale(hinted, (ops.current)()) {
                 continue;
             }
             if !cipher.as_ref().unwrap().open(&mut ciphertext[..n]) {

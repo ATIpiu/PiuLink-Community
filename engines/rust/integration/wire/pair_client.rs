@@ -120,11 +120,40 @@ pub unsafe extern "C" fn pl_client_pair(
         output.truncate(count as usize);
         Ok(output)
     };
-    pair(modern, std::slice::from_raw_parts(pin, n), call).unwrap_or(FAILED)
+    let pin = if n == 0 {
+        &[]
+    } else if pin.is_null() {
+        return FAILED;
+    } else {
+        std::slice::from_raw_parts(pin, n)
+    };
+    pair(modern, pin, call).unwrap_or(FAILED)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ffi_client_pair_handles_null_pin_safely() {
+        unsafe extern "C" fn noop(
+            _: *mut c_void,
+            step: i32,
+            _: *const u8,
+            _: usize,
+            out: *mut u8,
+            _: usize,
+        ) -> i32 {
+            if step == 0 {
+                std::ptr::write_bytes(out, 0, 48);
+                48
+            } else {
+                0
+            }
+        }
+        unsafe {
+            assert_eq!(pl_client_pair(true, std::ptr::null(), 0, std::ptr::null_mut(), noop), FAILED);
+            assert_eq!(pl_client_pair(true, std::ptr::null(), 4, std::ptr::null_mut(), noop), FAILED);
+        }
+    }
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
             .step_by(2)

@@ -308,6 +308,9 @@ fn handle<R: BufRead>(
     let mut headers = [httparse::EMPTY_HEADER; 40];
     let mut req = httparse::Request::new(&mut headers);
     ensure!(req.parse(&data)?.is_complete(), "incomplete headers");
+    let raw_target = req.path.unwrap_or_default();
+    let (route_path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let req_path = (!route_path.is_empty()).then_some(route_path);
     let field = |name: &str| -> Result<Option<&str>> {
         let mut matches = req
             .headers
@@ -320,16 +323,16 @@ fn handle<R: BufRead>(
             .transpose()?
             .map(str::trim))
     };
-    let upload_cover = req.method == Some("POST") && req.path == Some("/api/covers/upload");
+    let upload_cover = req.method == Some("POST") && req_path == Some("/api/covers/upload");
     let cover_limit = crate::app_catalog::cover_upload::MAX_REQUEST;
     let discard_cover_body = |input: &mut R| -> Result<()> {
         // Drain valid framing before closing a rejected Windows TLS connection.
         // The bounded discard does not retain unauthorized payloads in memory.
         transfer_body(input, field("Content-Length")?, field("Transfer-Encoding")?, cover_limit, &mut io::sink())
     };
-    let change_password = req.method == Some("POST") && req.path == Some("/api/password");
-    let submit_pin = req.method == Some("POST") && req.path == Some("/api/pin");
-    let csrf_token = req.method == Some("GET") && req.path == Some("/api/csrf-token");
+    let change_password = req.method == Some("POST") && req_path == Some("/api/password");
+    let submit_pin = req.method == Some("POST") && req_path == Some("/api/pin");
+    let csrf_token = req.method == Some("GET") && req_path == Some("/api/csrf-token");
     if host.gate.is_none() && !submit_pin && !csrf_token {
         return Ok((404, json!({"status":false})).into());
     }
@@ -337,14 +340,14 @@ fn handle<R: BufRead>(
         .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
     let password_body = change_password
         .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
-    let save_app = req.method == Some("POST") && req.path == Some("/api/apps");
-    let save_config = req.method == Some("POST") && req.path == Some("/api/config");
-    let restart_route = req.method == Some("POST") && req.path == Some("/api/restart");
-    let client_change = req.path.filter(|path| req.method == Some("POST") &&
+    let save_app = req.method == Some("POST") && req_path == Some("/api/apps");
+    let save_config = req.method == Some("POST") && req_path == Some("/api/config");
+    let restart_route = req.method == Some("POST") && req_path == Some("/api/restart");
+    let client_change = req_path.filter(|path| req.method == Some("POST") &&
         matches!(*path, "/api/clients/update" | "/api/clients/unpair" | "/api/clients/unpair-all"));
     let clear_clients = client_change == Some("/api/clients/unpair-all");
-    let reset_display = req.method == Some("POST") && req.path == Some("/api/reset-display-device-persistence");
-    let install_gamepad_driver = req.method == Some("POST") && req.path == Some("/api/vigembus/install");
+    let reset_display = req.method == Some("POST") && req_path == Some("/api/reset-display-device-persistence");
+    let install_gamepad_driver = req.method == Some("POST") && req_path == Some("/api/vigembus/install");
     // Consume known, bounded management bodies before closing rejected connections.
     let body = (save_app || save_config || restart_route || client_change.is_some()).then(|| {
         let length = field("Content-Length")?;
@@ -431,16 +434,14 @@ fn handle<R: BufRead>(
         return Ok(Response(status, Body::Json { value, deny_frames: true }));
     }
     if req.method == Some("GET") {
-        let target = req.path.unwrap_or_default();
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        if path == "/api/logs" {
+        if route_path == "/api/logs" {
             return Ok(Response(200, Body::Text(host.sessions.diagnostics().snapshot())));
         }
-        if path == "/api/browse" {
+        if route_path == "/api/browse" {
             let (status, value) = crate::admin_browse::response(query);
             return Ok(Response(status, Body::Json { value, deny_frames: true }));
         }
-        if let Some(index) = req.path.and_then(|path| path.strip_prefix("/api/covers/"))
+        if let Some(index) = req_path.and_then(|path| path.strip_prefix("/api/covers/"))
             .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
         {
             return Ok(match host.catalog.cover(index) {
@@ -449,7 +450,7 @@ fn handle<R: BufRead>(
                 Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})).into(),
             });
         }
-        return Ok(match req.path {
+        return Ok(match req_path {
             Some("/api/csrf-token") => {
                 if !origins_allowed()? {
                     return Ok((403, json!({"status":false})).into());
@@ -522,9 +523,8 @@ fn handle<R: BufRead>(
             && crate::display_persistence::reset(host.identity.profile()).is_ok();
         return Ok((200, json!({"status":status})).into());
     }
-    let close_app = req.method == Some("POST") && req.path == Some("/api/apps/close");
-    let delete_app = req
-        .path
+    let close_app = req.method == Some("POST") && req_path == Some("/api/apps/close");
+    let delete_app = req_path
         .filter(|_| req.method == Some("DELETE"))
         .and_then(|path| path.strip_prefix("/api/apps/"))
         .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()));
@@ -610,7 +610,7 @@ fn handle<R: BufRead>(
     }
     if req.method != Some("POST")
         || !matches!(
-            req.path,
+            req_path,
             Some("/api/piulink/device-access" | "/api/piulink/prepared")
         )
     {
@@ -627,7 +627,7 @@ fn handle<R: BufRead>(
     let obj: Value = serde_json::from_slice(&data)?;
     let get = |k: &str| obj[k].as_str().context("missing device-access field");
     let gate = host.gate.as_ref().context("device access is unavailable")?;
-    if req.path == Some("/api/piulink/prepared") {
+    if req_path == Some("/api/piulink/prepared") {
         let owner = digest(obj["owner"].as_str().context("missing owner")?)?;
         if obj["action"] == "check-live-session" {
             let id = get("requestId")?;

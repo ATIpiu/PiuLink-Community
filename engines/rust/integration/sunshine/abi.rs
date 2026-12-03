@@ -14,6 +14,9 @@ pub unsafe extern "C" fn pl_application_ids(
 ) {
     let material = if len == 0 {
         &[]
+    } else if data.is_null() {
+        *out = [-1, -1];
+        return;
     } else {
         std::slice::from_raw_parts(data, len)
     };
@@ -27,7 +30,9 @@ pub extern "C" fn pl_rate_new() -> *mut Controller {
 }
 #[no_mangle]
 pub unsafe extern "C" fn pl_rate_free(handle: *mut Controller) {
-    drop(Box::from_raw(handle));
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn pl_rate_reset(handle: *mut Controller, ceiling: u32, fps: u32) {

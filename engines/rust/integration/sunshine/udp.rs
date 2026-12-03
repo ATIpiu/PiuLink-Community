@@ -27,7 +27,7 @@ pub struct Batch {
     count: usize,
 }
 struct Segments {
-    buffers: [WSABUF; 128],
+    buffers: [WSABUF; 256],
     used: usize,
 }
 impl Segments {
@@ -55,7 +55,7 @@ impl Segments {
             return None;
         }
         let mut out = Self {
-            buffers: [WSABUF::default(); 128],
+            buffers: [WSABUF::default(); 256],
             used: 0,
         };
         let spans = slice::from_raw_parts(b.payloads, b.spans);
@@ -179,7 +179,110 @@ fn sockaddr_v6(target: SocketAddrV6) -> SOCKADDR_IN6 {
     }
 }
 
+fn with_endpoints(
+    source: IpAddr,
+    target: SocketAddr,
+    f: impl FnOnce(*const SOCKADDR, i32, &[u8], bool) -> bool,
+) -> bool {
+    match (source, target) {
+        (IpAddr::V4(source), SocketAddr::V4(target)) => {
+            let mut addr = SOCKADDR_IN::default();
+            addr.sin_family = AF_INET;
+            addr.sin_port = target.port().to_be();
+            addr.sin_addr.S_un.S_addr = u32::from_ne_bytes(target.ip().octets());
+            f(
+                (&addr as *const SOCKADDR_IN).cast(),
+                size_of::<SOCKADDR_IN>() as i32,
+                &source.octets(),
+                false,
+            )
+        }
+        (IpAddr::V6(source), SocketAddr::V6(target)) => {
+            let addr = sockaddr_v6(target);
+            f(
+                (&addr as *const SOCKADDR_IN6).cast(),
+                size_of::<SOCKADDR_IN6>() as i32,
+                &source.octets(),
+                true,
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Send a single datagram via Winsock with explicit IP_PKTINFO / IPV6_PKTINFO source address
+/// and without UDP_SEND_MSG_SIZE segmentation options.
+#[allow(dead_code)]
+pub fn send_datagram(
+    socket: &UdpSocket,
+    source: IpAddr,
+    target: SocketAddr,
+    packet: &[u8],
+) -> bool {
+    if packet.is_empty() {
+        return false;
+    }
+    with_endpoints(source, target, |target_ptr, target_len, src_bytes, source_v6| {
+        let span = Span {
+            data: packet.as_ptr(),
+            len: packet.len(),
+        };
+        let batch = Batch {
+            socket: socket.as_raw_socket() as usize,
+            target: target_ptr,
+            target_len,
+            source: src_bytes.as_ptr(),
+            source_v6,
+            headers: ptr::null(),
+            header_size: 0,
+            payloads: &span,
+            spans: 1,
+            unit: packet.len(),
+            offset: 0,
+            count: 1,
+        };
+        unsafe { pl_udp_send(&batch) }
+    })
+}
+
+/// Send `count` equal-sized (`unit` bytes) contiguous datagrams from a flat slab via one WSABUF.
+#[allow(dead_code)]
+pub fn send_slab_datagrams(
+    socket: &UdpSocket,
+    source: IpAddr,
+    target: SocketAddr,
+    slab: &[u8],
+    unit: usize,
+    count: usize,
+) -> bool {
+    if unit == 0 || !(1..=64).contains(&count) || slab.len() < unit.saturating_mul(count) {
+        return false;
+    }
+    with_endpoints(source, target, |target_ptr, target_len, src_bytes, source_v6| {
+        let span = Span {
+            data: slab.as_ptr(),
+            len: unit * count,
+        };
+        let batch = Batch {
+            socket: socket.as_raw_socket() as usize,
+            target: target_ptr,
+            target_len,
+            source: src_bytes.as_ptr(),
+            source_v6,
+            headers: ptr::null(),
+            header_size: 0,
+            payloads: &span,
+            spans: 1,
+            unit,
+            offset: 0,
+            count,
+        };
+        unsafe { pl_udp_send(&batch) }
+    })
+}
+
 /// Send sealed datagrams via Winsock from the selected local address.
+#[allow(dead_code)]
 pub fn send_datagrams(
     socket: &UdpSocket,
     source: IpAddr,
@@ -192,55 +295,36 @@ pub fn send_datagrams(
     if packets.len() > 64 || first.is_empty() || packets.iter().any(|p| p.len() != first.len()) {
         return false;
     }
-    let send = |target, target_len, source: &[u8], source_v6| {
-        let spans: Vec<_> = packets
-            .iter()
-            .map(|packet| Span {
+    with_endpoints(source, target, |target_ptr, target_len, src_bytes, source_v6| {
+        let mut spans = [const {
+            Span {
+                data: ptr::null(),
+                len: 0,
+            }
+        }; 64];
+        for (slot, packet) in spans.iter_mut().zip(packets.iter()) {
+            *slot = Span {
                 data: packet.as_ptr(),
                 len: packet.len(),
-            })
-            .collect();
+            };
+        }
         let batch = Batch {
             socket: socket.as_raw_socket() as usize,
-            target,
+            target: target_ptr,
             target_len,
-            source: source.as_ptr(),
+            source: src_bytes.as_ptr(),
             source_v6,
             headers: ptr::null(),
             header_size: 0,
             payloads: spans.as_ptr(),
-            spans: spans.len(),
+            spans: packets.len(),
             unit: first.len(),
             offset: 0,
             count: packets.len(),
         };
         // The addresses and underlying packet bytes outlive this synchronous call.
         unsafe { pl_udp_send(&batch) }
-    };
-    match (source, target) {
-        (IpAddr::V4(source), SocketAddr::V4(target)) => {
-            let mut addr = SOCKADDR_IN::default();
-            addr.sin_family = AF_INET;
-            addr.sin_port = target.port().to_be();
-            addr.sin_addr.S_un.S_addr = u32::from_ne_bytes(target.ip().octets());
-            send(
-                (&addr as *const SOCKADDR_IN).cast(),
-                size_of::<SOCKADDR_IN>() as i32,
-                &source.octets(),
-                false,
-            )
-        }
-        (IpAddr::V6(source), SocketAddr::V6(target)) => {
-            let addr = sockaddr_v6(target);
-            send(
-                (&addr as *const SOCKADDR_IN6).cast(),
-                size_of::<SOCKADDR_IN6>() as i32,
-                &source.octets(),
-                true,
-            )
-        }
-        _ => false,
-    }
+    })
 }
 
 #[cfg(test)]
