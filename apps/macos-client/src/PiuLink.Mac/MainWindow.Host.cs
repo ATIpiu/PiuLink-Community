@@ -50,6 +50,8 @@ public sealed partial class MainWindow
         var state = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
         var address = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
+        var otherAddresses = new SelectableTextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
+        var otherConnections = new Expander { Header = "其他连接地址", Content = otherAddresses, IsVisible = false };
         var launch = new Button { Content = "启动主机", MinHeight = 40, Classes = { "connect" } };
         var stop = new Button { Content = "停止主机", MinHeight = 40 };
         var startAtLogin = new CheckBox { Content = "登录后自动启动主机", IsVisible = loginStartup is not null };
@@ -282,8 +284,10 @@ public sealed partial class MainWindow
 
         void RefreshAddresses()
         {
-            string addresses = MacHostRuntime.GetConnectionAddresses();
-            address.Text = string.IsNullOrWhiteSpace(addresses) ? "暂未获取到局域网地址。" : addresses;
+            var (preferred, additional) = MacHostRuntime.GetConnectionAddresses();
+            address.Text = preferred.Length == 0 ? "暂未获取到局域网地址。" : string.Join("\n", preferred);
+            otherAddresses.Text = string.Join("\n", additional);
+            otherConnections.IsVisible = additional.Length > 0;
         }
 
         void RefreshDeviceSelection()
@@ -793,7 +797,7 @@ public sealed partial class MainWindow
         var overview = new Control[]
         {
             Card("主机状态", state, Flow(launch, stop), startAtLogin, loginHint, loginSettings),
-            Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")),
+            Card("连接地址", address, HostHint("在同一网络中的客户端添加上方地址。"), otherConnections),
             inviteQrCard,
         };
         var screens = new Control[]

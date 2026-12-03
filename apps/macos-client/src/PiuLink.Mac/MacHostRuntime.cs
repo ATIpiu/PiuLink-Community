@@ -1164,21 +1164,40 @@ internal sealed class MacHostRuntime : IDisposable
         }
     }
 
-    internal static string GetConnectionAddresses()
+    internal static (string[] Preferred, string[] Additional) GetConnectionAddresses()
     {
         try
         {
             var addresses = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
-                .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
-                .Select(entry => entry.Address)
-                .Where(address => !IPAddress.IsLoopback(address) && (address.AddressFamily == AddressFamily.InterNetwork ||
-                    address.AddressFamily == AddressFamily.InterNetworkV6 && !address.IsIPv6LinkLocal && !address.IsIPv6Multicast))
-                .Distinct()
-                .OrderBy(address => address.AddressFamily == AddressFamily.InterNetworkV6);
-            return string.Join("、", addresses);
+                .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses.Select(entry =>
+                    (entry.Address, IsLocalAdapter: adapter.NetworkInterfaceType is
+                        NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211
+                        or NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.FastEthernetT
+                        or NetworkInterfaceType.FastEthernetFx)))
+                .Where(entry => !IPAddress.IsLoopback(entry.Address) &&
+                    (entry.Address.AddressFamily == AddressFamily.InterNetwork ||
+                     entry.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
+                     !entry.Address.IsIPv6LinkLocal && !entry.Address.IsIPv6Multicast))
+                .ToArray();
+            var all = addresses.Select(entry => entry.Address).Distinct()
+                .OrderBy(address => address.AddressFamily == AddressFamily.InterNetworkV6).ToArray();
+            var local = addresses.Where(entry => entry.IsLocalAdapter).Select(entry => entry.Address)
+                .Distinct().ToArray();
+            var preferred = local.Where(address =>
+            {
+                if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+                var bytes = address.GetAddressBytes();
+                return bytes[0] != 169 || bytes[1] != 254;
+            }).ToArray();
+            if (preferred.Length == 0)
+                preferred = local.Where(address => address.AddressFamily == AddressFamily.InterNetworkV6).ToArray();
+            if (preferred.Length == 0)
+                preferred = all;
+            return (preferred.Select(address => address.ToString()).ToArray(),
+                all.Except(preferred).Select(address => address.ToString()).ToArray());
         }
-        catch (NetworkInformationException) { return string.Empty; }
+        catch (NetworkInformationException) { return ([], []); }
     }
 
     public void Dispose()
