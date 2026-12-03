@@ -60,8 +60,10 @@ def main():
         apply_patch("trackpad-zoom")
         apply_patch("super-screen")
         apply_patch("live-mode-preference")
+        apply_patch("shared-rust-session")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
-                     "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m"):
+                     "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
+                     "PLStreamEngine.h", "PLStreamEngine.m"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         shutil.copytree(sources / "PLHostCover.imageset", checkout / "Limelight/Images.xcassets/PLHostCover.imageset")
         for ext in ("h", "m"):
@@ -82,7 +84,8 @@ def main():
                  ([line, line.replace("PLUpdate.m", "PLDeviceAccess.m").replace("504C55504454", "504C41434353"),
                    line.replace("PLUpdate.m", "PLAppleDeviceKey.m").replace("504C55504454", "504C41504B59"),
                    line.replace("PLUpdate.m", "PLKeyMappings.m").replace("504C55504454", "504C4B45594D"),
-                   line.replace("PLUpdate.m", "PLMobileBridge.m").replace("504C55504454", "504C4D4F424C")]
+                   line.replace("PLUpdate.m", "PLMobileBridge.m").replace("504C55504454", "504C4D4F424C"),
+                   line.replace("PLUpdate.m", "PLStreamEngine.m").replace("504C55504454", "504C5354524D")]
                   if "PLUpdate.m" in line else [line])]
         # Set the iOS build number in the editable project as well as CI.
         project_text = "".join(lines)

@@ -94,6 +94,27 @@ final class ClientChecks: XCTestCase {
         XCTAssertTrue(fps.isSelected)
     }
 
+    func testSharedRustClientPreferencePersists() {
+        app.buttons["Settings"].tap()
+        let control = app.switches["piulink.settings.sharedRustClient"]
+        let drawer = app.scrollViews.containing(.switch, identifier: "piulink.settings.sharedRustClient").firstMatch
+        XCTAssertTrue(drawer.waitForExistence(timeout: 10))
+        for _ in 0..<12 where !control.isHittable { drawer.swipeUp() }
+        XCTAssertTrue(control.isHittable)
+        let initial = control.value as? String
+        control.tap()
+        let selected = control.value as? String
+        XCTAssertNotEqual(initial, selected)
+
+        app.terminate()
+        app.launch()
+        app.buttons["Settings"].tap()
+        XCTAssertTrue(drawer.waitForExistence(timeout: 10))
+        for _ in 0..<12 where !control.isHittable { drawer.swipeUp() }
+        XCTAssertEqual(control.value as? String, selected)
+        control.tap()
+    }
+
     func testSettingsControls() {
         app.buttons["Settings"].tap()
         let controls = app.segmentedControls
