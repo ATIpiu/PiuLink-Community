@@ -704,7 +704,7 @@ internal sealed class MacHostRuntime : IDisposable
 
     internal async Task<IReadOnlyList<MacHostMicrophoneDevice>> ListMicrophonesAsync(CancellationToken cancellationToken)
     {
-        if (!File.Exists(MicrophonePath)) return [];
+        if (!File.Exists(MicrophonePath)) throw new IOException("此安装包缺少虚拟麦克风查询组件。");
         var start = new ProcessStartInfo(MicrophonePath)
         {
             WorkingDirectory = EngineDirectory,
