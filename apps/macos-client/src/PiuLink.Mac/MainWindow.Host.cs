@@ -18,7 +18,7 @@ public sealed partial class MainWindow
         public override string ToString() => Label;
     }
 
-    private Control CreateMacHostPage()
+    private Control CreateMacHostPage(MacHostLoginStartup? loginStartup)
     {
         var host = new MacHostRuntime();
         var inviteChanges = new SemaphoreSlim(1, 1);
@@ -52,6 +52,11 @@ public sealed partial class MainWindow
         var address = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var launch = new Button { Content = "启动主机", MinHeight = 40, Classes = { "connect" } };
         var stop = new Button { Content = "停止主机", MinHeight = 40 };
+        var startAtLogin = new CheckBox { Content = "登录后自动启动主机", IsVisible = loginStartup is not null };
+        var loginSettings = new Button { Content = "打开登录项设置", IsVisible = false };
+        var loginHint = HostHint(string.Empty);
+        string? loginMessage = null;
+        bool preparingLoginStart = false;
         var viewLog = new Button { Content = "打开主机日志", MinHeight = 40 };
         var automaticDisplay = new CaptureDisplayChoice(null, "主屏幕（自动）");
         var captureDisplay = new ComboBox { ItemsSource = new[] { automaticDisplay }, SelectedIndex = 0 };
@@ -144,7 +149,7 @@ public sealed partial class MainWindow
             pinCard.IsVisible = !optedInToAccess;
             bool running = host.IsRunning;
             syncDiagnostics(running, changing);
-            microphone.Sync(running, changing);
+            microphone.Sync(running, changing || preparingLoginStart);
             virtualDisplays.Sync(running && !changing, activeSession?.DisplayId);
             syncFiles(running && !changing);
             string? request = host.PendingPairing;
@@ -153,14 +158,30 @@ public sealed partial class MainWindow
                 displayedRequest = request;
                 pin.Text = string.Empty;
             }
-            bool selectDisplay = !changing && !running && !refreshingDisplays && host.CanListDisplays;
+            bool selectDisplay = !changing && !running && !refreshingDisplays && !preparingLoginStart && host.CanListDisplays;
             var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
             captureDisplay.IsEnabled = selectDisplay;
             refreshDisplays.IsEnabled = !changing && !refreshingDisplays && host.CanListDisplays;
-            shareClipboard.IsEnabled = !running && !changing && host.IsAvailable && host.CanShareClipboard;
-            launch.IsEnabled = !changing && !running && !refreshingDisplays && host.IsAvailable && microphone.CanStart &&
+            shareClipboard.IsEnabled = !running && !changing && !preparingLoginStart && host.IsAvailable && host.CanShareClipboard;
+            launch.IsEnabled = !changing && !running && !refreshingDisplays && !preparingLoginStart && host.IsAvailable && microphone.CanStart &&
                 selectedDisplay is { Available: true };
             stop.IsEnabled = !changing && running;
+            if (loginStartup is { } login)
+            {
+                startAtLogin.IsChecked = login.Enabled;
+                startAtLogin.IsEnabled = login.Enabled || (host.IsAvailable && login.Status != MacLoginItemStatus.Unavailable &&
+                    !changing && !refreshingDisplays && !preparingLoginStart && selectedDisplay is { Available: true });
+                loginSettings.IsVisible = login.Status == MacLoginItemStatus.NeedsApproval ||
+                    (!login.Enabled && login.Status == MacLoginItemStatus.Enabled);
+                loginHint.Text = loginMessage ?? (login.Status switch
+                {
+                    MacLoginItemStatus.NeedsApproval when login.Enabled => "请在 macOS 登录项设置中允许 PiuLink。",
+                    MacLoginItemStatus.Enabled when login.Enabled => "打开 PiuLink 时自动在所选屏幕启动主机，剪贴板共享和麦克风回传默认关闭。",
+                    MacLoginItemStatus.Off when login.Enabled => "登录项已移除。关闭后重新启用此选项可重新注册。",
+                    _ => null
+                });
+            }
+            loginHint.IsVisible = !string.IsNullOrEmpty(loginHint.Text);
             displayHint.Text = running ? "停止主机后可更改启动时的默认屏幕。"
                 : refreshingDisplays ? "正在读取屏幕…"
                 : selectedDisplay is { Available: false } ? "所选屏幕已断开。请选择另一块屏幕。"
@@ -514,12 +535,12 @@ public sealed partial class MainWindow
             }
         }
 
-        async Task ChangeHostStateAsync(bool start)
+        async Task ChangeHostStateAsync(bool start, bool useConfiguredMedia = true)
         {
             if (changing) return;
             var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
-            if (start && (selectedDisplay is not { Available: true } || !microphone.CanStart)) return;
-            string? microphoneDeviceId = microphone.DeviceId;
+            if (start && (selectedDisplay is not { Available: true } || (useConfiguredMedia && !microphone.CanStart))) return;
+            string? microphoneDeviceId = useConfiguredMedia ? microphone.DeviceId : null;
             changing = true;
             ++hostPermissionsRevision;
             inputAccessAllowed = null;
@@ -535,7 +556,7 @@ public sealed partial class MainWindow
                 {
                     await stopExternalInviteAsync();
                     if (start)
-                        await host.StartAsync(selectedDisplay!.Id, lifetime.Token, shareClipboard.IsChecked == true,
+                        await host.StartAsync(selectedDisplay!.Id, lifetime.Token, useConfiguredMedia && shareClipboard.IsChecked == true,
                             microphoneDeviceId: microphoneDeviceId);
                     else
                         await host.StopAsync(lifetime.Token);
@@ -575,6 +596,33 @@ public sealed partial class MainWindow
             {
                 await UpdateCaptureDisplaysAsync();
                 await microphone.RefreshDevicesAsync();
+            }
+        }
+
+        async Task StartHostAtLoginAsync()
+        {
+            if (loginStartup is not { Enabled: true } login || StartupHostProbe is not null ||
+                !host.IsAvailable || closed || host.IsRunning) return;
+            preparingLoginStart = true;
+            RefreshHostState();
+            try
+            {
+                loginMessage = await login.StartOnceAsync(async () =>
+                {
+                    await UpdateCaptureDisplaysAsync();
+                    return closed ? [] : displayInventory;
+                }, async id =>
+                {
+                    if (closed || host.IsRunning) return;
+                    captureDisplay.SelectedItem = id is { } displayId
+                        ? availableDisplays.Single(item => item.Id == displayId) : automaticDisplay;
+                    await ChangeHostStateAsync(true, useConfiguredMedia: false);
+                });
+            }
+            finally
+            {
+                preparingLoginStart = false;
+                if (!closed) RefreshHostState();
             }
         }
 
@@ -626,7 +674,26 @@ public sealed partial class MainWindow
             switchDisplayMessage = null;
             await UpdateCaptureDisplaysAsync();
         };
-        captureDisplay.SelectionChanged += (_, _) => RefreshHostState();
+        captureDisplay.SelectionChanged += (_, _) =>
+        {
+            if (!refreshingDisplays && !preparingLoginStart && loginStartup is { Enabled: true } login &&
+                captureDisplay.SelectedItem is CaptureDisplayChoice { Available: true } selection)
+            {
+                try { loginMessage = login.SaveDisplay(selection.Id) ? null : "未更新自启屏幕。系统无法识别这块屏幕。"; }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                { loginMessage = "无法保存自启屏幕。"; }
+            }
+            RefreshHostState();
+        };
+        startAtLogin.Click += (_, _) =>
+        {
+            if (loginStartup is not { } login) return;
+            try { loginMessage = login.SetEnabled(startAtLogin.IsChecked == true, (captureDisplay.SelectedItem as CaptureDisplayChoice)?.Id); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { loginMessage = "无法保存主机自启设置。"; }
+            RefreshHostState();
+        };
+        loginSettings.Click += (_, _) => loginStartup?.OpenSettings();
         sessionDisplay.SelectionChanged += (_, _) => RefreshHostState();
         switchDisplay.Click += async (_, _) => await SwitchSessionDisplayAsync();
         pairDevice.Click += async (_, _) => await SubmitPinAsync();
@@ -712,7 +779,7 @@ public sealed partial class MainWindow
 
         var overview = new Control[]
         {
-            Card("主机状态", state, Flow(launch, stop)),
+            Card("主机状态", state, Flow(launch, stop), startAtLogin, loginHint, loginSettings),
             Card("连接地址", address, HostHint("在同一网络中的客户端添加此地址。")),
             inviteQrCard,
         };
@@ -791,7 +858,13 @@ public sealed partial class MainWindow
             if (hostPageVisible) await microphone.RefreshStatusAsync();
             await approval;
         };
-        Opened += (_, _) => timer.Start();
+        Opened += async (_, _) =>
+        {
+            timer.Start();
+            loginStartup?.Refresh();
+            RefreshHostState();
+            await StartHostAtLoginAsync();
+        };
         page.AttachedToVisualTree += async (_, _) =>
         {
             hostPageVisible = true;
@@ -809,6 +882,7 @@ public sealed partial class MainWindow
         page.DetachedFromVisualTree += (_, _) => hostPageVisible = false;
         Activated += async (_, _) =>
         {
+            loginStartup?.Refresh();
             RefreshAddresses();
             RefreshHostState();
             await RefreshInputAccessAsync();

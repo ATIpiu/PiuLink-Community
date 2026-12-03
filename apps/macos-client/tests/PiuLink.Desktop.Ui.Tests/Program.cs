@@ -28,6 +28,11 @@ internal static class Program
             MacHostLocalProbeTests.CheckAsync(deadline.Token).GetAwaiter().GetResult();
             return 0;
         }
+        if (args is ["--host-login-startup-probe"])
+        {
+            MacHostLoginStartupTests.CheckAsync().GetAwaiter().GetResult();
+            return 0;
+        }
         AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
         var directory = Path.GetFullPath(args.FirstOrDefault() ?? Path.Combine(Path.GetTempPath(), "piulink-desktop-" + Guid.NewGuid()));
         Directory.CreateDirectory(directory);
@@ -46,6 +51,7 @@ internal static class Program
     private static async Task CheckAsync(string directory, CancellationToken token)
     {
         MacHostInviteQrTests.Check();
+        await MacHostLoginStartupTests.CheckAsync();
         await MacHostLocalProbeTests.CheckAsync(token);
         Check(MainWindow.IsPairingRejected(new HttpRequestException(HttpRequestError.SecureConnectionError)) &&
             MainWindow.IsPairingRejected(new HttpRequestException(null, null, HttpStatusCode.Forbidden)) &&

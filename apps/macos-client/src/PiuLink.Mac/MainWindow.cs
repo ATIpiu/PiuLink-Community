@@ -73,9 +73,12 @@ public sealed partial class MainWindow : Window
         public override string ToString() => Label;
     }
 
-    public MainWindow() : this(new JsonHostRepository(Path.Combine(DesktopPlatform.Config, "hosts.json"))) { }
+    public MainWindow() : this(new JsonHostRepository(Path.Combine(DesktopPlatform.Config, "hosts.json")),
+        OperatingSystem.IsMacOS() ? MacHostLoginStartup.Create() : null) { }
 
-    internal MainWindow(JsonHostRepository repository)
+    internal MainWindow(JsonHostRepository repository) : this(repository, null) { }
+
+    private MainWindow(JsonHostRepository repository, MacHostLoginStartup? loginStartup)
     {
         this.repository = repository;
         Title = $"PiuLink · {DesktopPlatform.Name}"; Width = 980; Height = 720; MinWidth = 640; MinHeight = 500;
@@ -249,7 +252,7 @@ public sealed partial class MainWindow : Window
         };
         Closed += (_, _) => { closed = true; lifetime.Cancel(); };
         var pages = new List<(string Label, Control Page)> { ("远程控制", home) };
-        if (OperatingSystem.IsMacOS()) pages.Add((HostRoute, CreateMacHostPage()));
+        if (OperatingSystem.IsMacOS()) pages.Add((HostRoute, CreateMacHostPage(loginStartup)));
         pages.AddRange([("我的设备", devices), ("串流设置", settings), ("帮助与更新", support)]);
         Content = Workspace(pages.ToArray());
 
