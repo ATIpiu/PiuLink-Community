@@ -38,6 +38,7 @@ public sealed partial class MainWindow : Window
     private readonly ComboBox codec = LabeledOptions(("auto", "自动"), ("H.264", "H.264（兼容）"), ("HEVC", "HEVC"), ("AV1", "AV1"));
     private readonly ComboBox audioMode = LabeledOptions(("stereo", "立体声"), ("5.1-surround", "5.1 环绕声"), ("7.1-surround", "7.1 环绕声"));
     private readonly CheckBox hdr = new() { Content = "高动态范围画面（HDR）" };
+    private readonly CheckBox yuv444 = new() { Content = "色度采样 4:4:4", IsChecked = false };
     private readonly CheckBox vsync = new() { Content = "减少画面撕裂" };
     private readonly CheckBox framePacing = new() { Content = "减少画面抖动" };
     private readonly CheckBox desktopMouse = new() { Content = "为桌面操作优化鼠标" };
@@ -200,6 +201,11 @@ public sealed partial class MainWindow : Window
         refreshDisplays = Action("读取主机屏幕", RefreshDisplays, "host");
         options.Children.Add(Flow(Label("分辨率", resolution), Label("帧率", fps), Label("码率 kbps", bitrate)));
         options.Children.Add(Flow(Label("窗口模式", displayMode), Label("视频编解码器", codec)));
+        if (OperatingSystem.IsMacOS())
+        {
+            ToolTip.SetTip(yuv444, "在主机和所选编解码器支持时，保留彩色文字和图形的边缘细节。");
+            options.Children.Add(yuv444);
+        }
         options.Children.Add(Flow(hdr, vsync, framePacing));
         options.Children.Add(Label("声道", audioMode));
         options.Children.Add(Flow(audioOnHost, muteOnBlur));
@@ -934,6 +940,7 @@ public sealed partial class MainWindow : Window
         SelectOption(codec, profile.VideoCodec);
         SelectOption(audioMode, profile.AudioConfiguration);
         hdr.IsChecked = profile.EnableHdr;
+        yuv444.IsChecked = profile.EnableYuv444;
         vsync.IsChecked = profile.EnableVsync;
         framePacing.IsChecked = profile.FramePacing;
         desktopMouse.IsChecked = profile.DesktopMouseMode;
@@ -954,6 +961,7 @@ public sealed partial class MainWindow : Window
             VideoCodec = OptionValue(codec.SelectedItem)!,
             AudioConfiguration = OptionValue(audioMode.SelectedItem)!,
             EnableHdr = hdr.IsChecked == true,
+            EnableYuv444 = OperatingSystem.IsMacOS() ? yuv444.IsChecked == true : host.StreamSettings?.EnableYuv444 ?? false,
             EnableVsync = vsync.IsChecked == true,
             FramePacing = framePacing.IsChecked == true,
             DesktopMouseMode = desktopMouse.IsChecked == true,

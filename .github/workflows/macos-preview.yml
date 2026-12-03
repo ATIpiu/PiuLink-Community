@@ -62,6 +62,15 @@ jobs:
             if [ "$arch" = "$(uname -m)" ]; then
               python3 apps/macos-client/tests/host-loopback.py "$app" --headless \
                 --ipv6 --verify-audio --verify-protected-access
+              codecs=" $("$host/Contents/MacOS/PiuLinkCapture" --encoder-capabilities) "
+              case "$codecs" in
+                *" hevc-444 "*)
+                  python3 apps/macos-client/tests/host-loopback.py "$app" --headless --codec hevc --verify-yuv444 ;;
+              esac
+              case "$codecs" in
+                *" hevc-444-main10 "*)
+                  python3 apps/macos-client/tests/host-loopback.py "$app" --headless --ipv6 --codec hevc --verify-yuv444 --verify-hdr ;;
+              esac
             fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

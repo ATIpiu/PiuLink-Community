@@ -406,15 +406,16 @@ fn probe_codecs(capture: &Path) -> CodecSupport {
 }
 
 fn codec_support(output: &[u8]) -> CodecSupport {
-    let codecs = output.split(u8::is_ascii_whitespace);
-    if codecs.clone().any(|value| value == b"h264") && codecs.clone().any(|value| value == b"hevc")
-    {
+    let supports = |name: &[u8]| {
+        output
+            .split(u8::is_ascii_whitespace)
+            .any(|value| value == name)
+    };
+    if supports(b"h264") && supports(b"hevc") {
         CodecSupport {
-            hevc: if codecs.into_iter().any(|value| value == b"hevc-main10") {
-                3
-            } else {
-                2
-            },
+            hevc: if supports(b"hevc-main10") { 3 } else { 2 },
+            yuv444: [false, supports(b"hevc-444"), false],
+            yuv444_10: [false, supports(b"hevc-444-main10"), false],
             ..CodecSupport::AVC_ONLY
         }
     } else {
@@ -4856,6 +4857,14 @@ mod tests {
         let support = codec_support(b"h264 hevc\n");
         assert_eq!(support.flags(), 0x101);
         assert_eq!(codec_support(b"h264 hevc hevc-main10\n").flags(), 0x301);
+        assert_eq!(
+            codec_support(b"h264 hevc hevc-main10 hevc-444").flags(),
+            0x80301
+        );
+        assert_eq!(
+            codec_support(b"h264 hevc hevc-main10 hevc-444-main10").flags(),
+            0x100301
+        );
         let mut description = String::new();
         support.describe(&mut description);
         assert_eq!(description, "sprop-parameter-sets=AAAAAU\n");

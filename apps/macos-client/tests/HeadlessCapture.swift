@@ -128,6 +128,8 @@ private func check(_ status: OSStatus, _ operation: String) throws {
 private enum Codec: String, CaseIterable {
     case h264, hevc
     case hevcMain10 = "hevc-main10"
+    case hevc444 = "hevc-444"
+    case hevc444Main10 = "hevc-444-main10"
 
     var type: CMVideoCodecType { self == .h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC }
     var profile: CFString {
@@ -135,10 +137,21 @@ private enum Codec: String, CaseIterable {
         case .h264: kVTProfileLevel_H264_Main_AutoLevel
         case .hevc: kVTProfileLevel_HEVC_Main_AutoLevel
         case .hevcMain10: kVTProfileLevel_HEVC_Main10_AutoLevel
+        case .hevc444: "HEVC_Main444_AutoLevel" as CFString
+        case .hevc444Main10: "HEVC_Main44410_AutoLevel" as CFString
         }
     }
 
-    var hdr: Bool { self == .hevcMain10 }
+    var hdr: Bool { self == .hevcMain10 || self == .hevc444Main10 }
+    var fullChroma: Bool { self == .hevc444 || self == .hevc444Main10 }
+    var pixelFormat: OSType {
+        switch self {
+        case .h264, .hevc: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        case .hevcMain10: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        case .hevc444: kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+        case .hevc444Main10: kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+        }
+    }
 
     func isKeyframe(_ first: UInt8) -> Bool {
         self == .h264 ? first & 31 == 5 : (16...21).contains((first >> 1) & 63)
@@ -154,7 +167,7 @@ private enum Codec: String, CaseIterable {
                 format, parameterSetIndex: index, parameterSetPointerOut: pointer,
                 parameterSetSizeOut: size, parameterSetCountOut: count, nalUnitHeaderLengthOut: header
             )
-        case .hevc, .hevcMain10:
+        case .hevc, .hevcMain10, .hevc444, .hevc444Main10:
             CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                 format, parameterSetIndex: index, parameterSetPointerOut: pointer,
                 parameterSetSizeOut: size, parameterSetCountOut: count, nalUnitHeaderLengthOut: header
@@ -179,7 +192,7 @@ private struct Options {
             case "--framed": framed = true
             case "--codec":
                 guard let value = iter.next(), let codec = Codec(rawValue: value) else {
-                    throw FixtureError("Expected --codec h264, hevc or hevc-main10")
+                    throw FixtureError("Unsupported fixture codec")
                 }
                 self.codec = codec
             case "--display-id", "--width", "--height", "--fps", "--frames":
@@ -229,14 +242,13 @@ private final class Encoder {
         self.fps = fps
         var image: CVPixelBuffer?
         try check(CVPixelBufferCreate(
-            nil, width, height, codec.hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
-                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            nil, width, height, codec.pixelFormat,
             [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &image
         ), "Allocate synthetic frame")
         guard let image else { throw FixtureError("Missing pixel buffer") }
         pixels = image
 
-        let hardware = codec.hdr ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+        let hardware = codec.hdr || codec.fullChroma ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
             as CFDictionary : nil
         var created: VTCompressionSession?
         try check(VTCompressionSessionCreate(
@@ -294,6 +306,12 @@ private final class Encoder {
             throw FixtureError("Missing YUV planes")
         }
         let stride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+        let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1)
+        let chromaHeight = CVPixelBufferGetHeightOfPlane(pixels, 1)
+        let chromaWidth = CVPixelBufferGetWidthOfPlane(pixels, 1)
+        guard chromaWidth <= chromaStride / (codec.hdr ? 4 : 2) else {
+            throw FixtureError("Invalid stride for the chroma plane")
+        }
         let stripe = width / 8
         let position = (index * 8) % (width - stripe)
         if codec.hdr {
@@ -305,9 +323,13 @@ private final class Encoder {
                     row[x] = UInt16(signal << 6)
                 }
             }
-            let chromaSamples = chroma.assumingMemoryBound(to: UInt16.self)
-            let count = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1) * (height / 2) / MemoryLayout<UInt16>.size
-            for index in 0..<count { chromaSamples[index] = 512 << 6 }
+            for y in 0..<chromaHeight {
+                let row = chroma.advanced(by: y * chromaStride).assumingMemoryBound(to: UInt16.self)
+                for x in 0..<chromaWidth {
+                    row[2*x] = UInt16(codec.fullChroma && x.isMultiple(of: 2) ? 640 : 512) << 6
+                    row[2*x+1] = UInt16(codec.fullChroma && y.isMultiple(of: 2) ? 384 : 512) << 6
+                }
+            }
             return
         }
         for y in 0..<height {
@@ -315,7 +337,13 @@ private final class Encoder {
             memset(row, y < height / 2 ? 45 : 110, stride)
             memset(row.advanced(by: position), 215, stripe)
         }
-        memset(chroma, 128, CVPixelBufferGetBytesPerRowOfPlane(pixels, 1) * (height / 2))
+        for y in 0..<chromaHeight {
+            let row = chroma.advanced(by: y * chromaStride).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<chromaWidth {
+                row[2*x] = codec.fullChroma && x.isMultiple(of: 2) ? 192 : 128
+                row[2*x+1] = codec.fullChroma && y.isMultiple(of: 2) ? 64 : 128
+            }
+        }
     }
 
     private func accessUnit(_ sample: CMSampleBuffer) throws -> (Data, Bool) {
@@ -358,6 +386,15 @@ private final class Encoder {
             offset += count
         }
         guard keyframe else { return (result, false) }
+        if codec.fullChroma {
+            let depth: UInt8 = codec.hdr ? 2 : 0
+            guard let atoms = CMFormatDescriptionGetExtension(
+                format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
+            ) as? [String: Data], let config = atoms["hvcC"], config.count >= 19,
+                  config[16] & 3 == 3, config[17] & 7 == depth, config[18] & 7 == depth else {
+                throw FixtureError("Unexpected HEVC chroma format or bit depth")
+            }
+        }
         var configured = Data()
         for index in 0..<parameterCount {
             var bytes: UnsafePointer<UInt8>?
@@ -401,6 +438,9 @@ private enum HeadlessCapture {
         if args == ["--encoder-capabilities"] {
             let supported = Codec.allCases.filter { codec in
                 if codec.hdr && ProcessInfo.processInfo.environment["PIULINK_TEST_HEADLESS_HDR"] != "1" {
+                    return false
+                }
+                if codec.fullChroma && ProcessInfo.processInfo.environment["PIULINK_TEST_HEADLESS_YUV444"] != "1" {
                     return false
                 }
                 if let encoder = try? Encoder(codec: codec, width: 1280, height: 720, fps: 30),

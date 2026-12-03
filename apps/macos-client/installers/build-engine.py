@@ -117,6 +117,7 @@ def main():
     run("git", "apply", Path(__file__).with_name("receiver-ipv6.patch").resolve(), cwd=source)
     run("git", "apply", Path(__file__).with_name("receiver-hdr-loopback.patch").resolve(), cwd=source)
     run("git", "apply", Path(__file__).with_name("receiver-surround-loopback.patch").resolve(), cwd=source)
+    run("git", "apply", Path(__file__).with_name("receiver-yuv444-loopback.patch").resolve(), cwd=source)
     lib = source / "PiuLinkCore"
     run(sys.executable, CORE / "apple.py", "macos", lib)
     with (source / "app/app.pro").open("a") as f:

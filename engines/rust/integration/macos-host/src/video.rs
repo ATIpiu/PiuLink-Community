@@ -11,6 +11,8 @@ pub enum Codec {
     Avc,
     Hevc,
     HevcMain10,
+    Hevc444,
+    Hevc444Main10,
 }
 
 impl Codec {
@@ -19,11 +21,17 @@ impl Codec {
             Self::Avc => "h264",
             Self::Hevc => "hevc",
             Self::HevcMain10 => "hevc-main10",
+            Self::Hevc444 => "hevc-444",
+            Self::Hevc444Main10 => "hevc-444-main10",
         }
     }
 
     pub fn is_hevc(self) -> bool {
         !matches!(self, Self::Avc)
+    }
+
+    pub fn is_hdr(self) -> bool {
+        matches!(self, Self::HevcMain10 | Self::Hevc444Main10)
     }
 }
 

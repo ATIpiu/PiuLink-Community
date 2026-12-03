@@ -883,15 +883,16 @@ impl Mode {
         if encryption & 7 != 7 {
             return Err(403);
         }
-        let codec = match (offer.codec, offer.hdr) {
-            (0, 0) => Codec::Avc,
-            (1, 0) if codecs.hevc >= 2 => Codec::Hevc,
-            (1, 1) if codecs.hevc >= 3 => Codec::HevcMain10,
+        let codec = match (offer.codec, offer.hdr, offer.chroma) {
+            (0, 0, 0) => Codec::Avc,
+            (1, 0, 0) if codecs.hevc >= 2 => Codec::Hevc,
+            (1, 1, 0) if codecs.hevc >= 3 => Codec::HevcMain10,
+            (1, 0, 1) if codecs.hevc >= 2 && codecs.yuv444[1] => Codec::Hevc444,
+            (1, 1, 1) if codecs.hevc >= 3 && codecs.yuv444_10[1] => Codec::Hevc444Main10,
             _ => return Err(461),
         };
         let audio = AudioLayout::negotiate(offer.channels, offer.mask, 8).ok_or(461u16)?;
-        if offer.chroma != 0
-            || offer.width != i64::from(self.width)
+        if offer.width != i64::from(self.width)
             || offer.height != i64::from(self.height)
             || offer.fps != i64::from(self.fps)
             || !(256..=1472).contains(&offer.packet_size)
@@ -1072,9 +1073,9 @@ impl Session {
                 "ANNOUNCE" if setup == 7 => {
                     match mode.negotiate(request.body, self.codecs).and_then(|mode| {
                         if mode.audio.channels() > self.audio_channels
-                            || self.hdr.is_some_and(|requested| {
-                                requested != (mode.codec == Codec::HevcMain10)
-                            })
+                            || self
+                                .hdr
+                                .is_some_and(|requested| requested != mode.codec.is_hdr())
                         {
                             Err(461)
                         } else {
@@ -1111,7 +1112,7 @@ impl Session {
             }
             if play {
                 self.control
-                    .activate(offer.is_some_and(|mode| mode.codec == Codec::HevcMain10));
+                    .activate(offer.is_some_and(|mode| mode.codec.is_hdr()));
                 return Ok(offer);
             }
         }
@@ -1138,7 +1139,7 @@ impl Session {
                 break target;
             }
         };
-        if offer.codec == Codec::HevcMain10 {
+        if offer.codec.is_hdr() {
             while !self.control.connected() {
                 if self.stop.load(Ordering::Acquire) {
                     return Ok(());
@@ -1573,7 +1574,7 @@ fn decoder_start(codec: Codec, frame: &[u8]) -> bool {
         Codec::Avc => {
             kinds.next() == Some(7) && kinds.next() == Some(8) && kinds.any(|kind| kind == 5)
         }
-        Codec::Hevc | Codec::HevcMain10 => {
+        Codec::Hevc | Codec::HevcMain10 | Codec::Hevc444 | Codec::Hevc444Main10 => {
             kinds.next() == Some(32)
                 && kinds.next() == Some(33)
                 && kinds.next() == Some(34)
@@ -1899,6 +1900,27 @@ pub(crate) mod tests {
         );
         let avc_hdr = format!("{offer}a=x-nv-video[0].dynamicRangeMode:1\n");
         assert_eq!(mode.negotiate(&avc_hdr, main10).err(), Some(461));
+        let chroma = "a=x-ss-video[0].chromaSamplingType:1\n";
+        let sdr_full = format!("{hevc_offer}{chroma}");
+        let hdr_full = format!("{hdr_offer}{chroma}");
+        let sdr_full_support = CodecSupport {
+            yuv444: [false, true, false],
+            ..main10
+        };
+        assert_eq!(mode.negotiate(&sdr_full, main10).err(), Some(461));
+        assert_eq!(
+            mode.negotiate(&sdr_full, sdr_full_support).unwrap().codec,
+            Codec::Hevc444
+        );
+        assert_eq!(mode.negotiate(&hdr_full, sdr_full_support).err(), Some(461));
+        let hdr_full_support = CodecSupport {
+            yuv444_10: [false, true, false],
+            ..sdr_full_support
+        };
+        assert_eq!(
+            mode.negotiate(&hdr_full, hdr_full_support).unwrap().codec,
+            Codec::Hevc444Main10
+        );
         let av1_offer = format!("{offer}a=x-nv-vqos[0].bitStreamFormat:2\n");
         assert_eq!(mode.negotiate(&av1_offer, hevc).err(), Some(461));
     }

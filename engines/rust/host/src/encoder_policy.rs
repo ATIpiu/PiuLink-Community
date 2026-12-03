@@ -122,6 +122,11 @@ pub fn select(
                 caps.yuv444[1] && (hevc < 3 || caps.yuv444_10[1]),
                 caps.yuv444[2] && (av1 < 3 || caps.yuv444_10[2]),
             ],
+            yuv444_10: [
+                false,
+                caps.yuv444[1] && caps.yuv444_10[1],
+                caps.yuv444[2] && caps.yuv444_10[2],
+            ],
             invalidate: caps.invalidate,
         },
     })

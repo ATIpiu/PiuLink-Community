@@ -48,7 +48,7 @@ internal static class Program
         var repository = new JsonHostRepository(Path.Combine(directory, "hosts.json"));
         var first = new HostProfile(Guid.NewGuid(), "示例主机 A", "192.0.2.1", DateTimeOffset.UtcNow,
             RecentApplications: ["Desktop"], DisplayId: "previous-screen",
-            StreamSettings: StreamProfile.Default with { DisplayMode = "borderless", EnableHdr = true },
+            StreamSettings: StreamProfile.Default with { DisplayMode = "borderless", EnableHdr = true, EnableYuv444 = true },
             MacAddress: "02:11:22:AA:BB:CC");
         var second = new HostProfile(Guid.NewGuid(), "示例主机 B", "192.0.2.2", DateTimeOffset.UtcNow.AddDays(-1));
         await repository.SaveAsync([first, second], token);
@@ -65,6 +65,16 @@ internal static class Program
             Check(Field<ComboBox>("hosts").SelectedIndex == 0, "recent computer and app restore");
             if (OperatingSystem.IsMacOS())
             {
+                var yuv444 = Field<CheckBox>("yuv444");
+                Check(yuv444.IsChecked == true, "Mac restores the selected host's 4:4:4 preference");
+                Field<ComboBox>("hosts").SelectedIndex = 1;
+                Check(yuv444.IsChecked == false, "4:4:4 defaults to off for another host");
+                Field<ComboBox>("hosts").SelectedIndex = 0;
+                yuv444.IsChecked = false;
+                var streamSettings = typeof(MainWindow).GetMethod("ReadStreamSettings", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                Check(streamSettings.Invoke(window, [first]) is StreamProfile { EnableYuv444: false },
+                    "the next Mac stream uses the explicitly selected 4:4:4 preference");
+                yuv444.IsChecked = true;
                 var discoveredId = Guid.NewGuid();
                 var ipv6 = new DiscoveredHost("Advertised computer", "[fe80::2%7]:41715") { HostId = discoveredId };
                 var ipv4 = new DiscoveredHost("Advertised computer", "192.0.2.2:41715") { HostId = discoveredId };

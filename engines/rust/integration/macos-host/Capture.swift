@@ -20,11 +20,13 @@ private enum Codec: String {
     case h264
     case hevc
     case hevcMain10 = "hevc-main10"
+    case hevc444 = "hevc-444"
+    case hevc444Main10 = "hevc-444-main10"
 
     var type: CMVideoCodecType {
         switch self {
         case .h264: kCMVideoCodecType_H264
-        case .hevc, .hevcMain10: kCMVideoCodecType_HEVC
+        case .hevc, .hevcMain10, .hevc444, .hevc444Main10: kCMVideoCodecType_HEVC
         }
     }
 
@@ -33,8 +35,15 @@ private enum Codec: String {
         case .h264: kVTProfileLevel_H264_Main_AutoLevel
         case .hevc: kVTProfileLevel_HEVC_Main_AutoLevel
         case .hevcMain10: kVTProfileLevel_HEVC_Main10_AutoLevel
+        // These VideoToolbox profile names are not declared by the public SDK.
+        // Only offer them after encoding a frame and checking its format description.
+        case .hevc444: "HEVC_Main444_AutoLevel" as CFString
+        case .hevc444Main10: "HEVC_Main44410_AutoLevel" as CFString
         }
     }
+
+    var hdr: Bool { self == .hevcMain10 || self == .hevc444Main10 }
+    var fullChroma: Bool { self == .hevc444 || self == .hevc444Main10 }
 
     static var supportsHDRCapture: Bool {
         #if arch(arm64)
@@ -44,31 +53,111 @@ private enum Codec: String {
     }
 
     var pixelFormat: OSType {
-        self == .hevcMain10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        switch self {
+        case .h264, .hevc: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        case .hevcMain10: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        case .hevc444: kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+        case .hevc444Main10: kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+        }
+    }
+
+    var capturePixelFormat: OSType {
+        switch self {
+        case .hevc444: kCVPixelFormatType_32BGRA
+        case .hevc444Main10: kCVPixelFormatType_ARGB2101010LEPacked
+        default: pixelFormat
+        }
     }
 
     var encoderSpecification: CFDictionary? {
-        self == .hevcMain10 ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] as CFDictionary : nil
+        hdr || fullChroma ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] as CFDictionary : nil
     }
 
     var imageBufferAttributes: CFDictionary? {
-        self == .hevcMain10 ? [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat] as CFDictionary : nil
+        hdr || fullChroma ? [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat] as CFDictionary : nil
     }
+
+    var primaries: CFString { hdr ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2 }
+    var transfer: CFString { hdr ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_709_2 }
+    var matrix: CFString { hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2 }
 
     func configureProfile(_ encoder: VTCompressionSession) throws {
         try setEncoderProperty(encoder, kVTCompressionPropertyKey_ProfileLevel, profile)
-        if self == .hevcMain10 {
-            try setEncoderProperty(encoder, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020)
-            try setEncoderProperty(encoder, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
-            try setEncoderProperty(encoder, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)
+        if hdr || fullChroma {
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_ColorPrimaries, primaries)
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_TransferFunction, transfer)
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_YCbCrMatrix, matrix)
         }
+    }
+
+    func matchesChroma(_ description: CMFormatDescription) -> Bool {
+        guard let atoms = CMFormatDescriptionGetExtension(
+            description, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
+        ) as? [String: Data], let config = atoms["hvcC"], config.count >= 19 else { return false }
+        // HEVCDecoderConfigurationRecord carries chroma_format_idc and both bit depths.
+        let depth: UInt8 = hdr ? 2 : 0
+        return config[16] & 3 == 3 && config[17] & 7 == depth && config[18] & 7 == depth
     }
 
     func isRandomAccess(_ firstByte: UInt8) -> Bool {
         switch self {
         case .h264: firstByte & 0x1f == 5
-        case .hevc, .hevcMain10: (16...21).contains((firstByte >> 1) & 0x3f)
+        case .hevc, .hevcMain10, .hevc444, .hevc444Main10: (16...21).contains((firstByte >> 1) & 0x3f)
         }
+    }
+}
+
+private final class FullChromaInput {
+    private let transfer: VTPixelTransferSession
+    private let pool: CVPixelBufferPool
+    private let codec: Codec
+
+    init(_ codec: Codec, width: Int, height: Int) throws {
+        self.codec = codec
+        var session: VTPixelTransferSession?
+        let status = VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &session)
+        guard status == noErr, let session else {
+            throw CaptureFailure("Unable to create a full-chroma pixel converter (\(status)).")
+        }
+        var buffers: CVPixelBufferPool?
+        let attributes = [
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferPixelFormatTypeKey as String: codec.pixelFormat,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+        ] as [String: Any]
+        let allocation = CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &buffers)
+        guard allocation == noErr, let buffers else {
+            throw CaptureFailure("Unable to create full-chroma pixel buffers (\(allocation)).")
+        }
+        for (key, value) in [
+            (kVTPixelTransferPropertyKey_DestinationColorPrimaries, codec.primaries),
+            (kVTPixelTransferPropertyKey_DestinationTransferFunction, codec.transfer),
+            (kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, codec.matrix),
+        ] {
+            let result = VTSessionSetProperty(session, key: key, value: value)
+            guard result == noErr else {
+                throw CaptureFailure("Unable to configure the full-chroma converter (\(result)).")
+            }
+        }
+        transfer = session
+        pool = buffers
+    }
+
+    func convert(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
+        guard CVPixelBufferGetPixelFormatType(image) == codec.capturePixelFormat else {
+            throw CaptureFailure("ScreenCaptureKit did not produce the required RGB input for 4:4:4 capture.")
+        }
+        var converted: CVPixelBuffer?
+        let allocation = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &converted)
+        guard allocation == noErr, let converted else {
+            throw CaptureFailure("Unable to allocate a full-chroma frame (\(allocation)).")
+        }
+        let result = VTPixelTransferSessionTransferImage(transfer, from: image, to: converted)
+        guard result == noErr else {
+            throw CaptureFailure("Unable to convert RGB to full-chroma video (\(result)).")
+        }
+        return converted
     }
 }
 
@@ -77,6 +166,11 @@ private func setEncoderProperty(_ encoder: VTCompressionSession, _ key: CFString
     guard status == noErr else {
         throw CaptureFailure("VideoToolbox rejected \(key) (\(status)).")
     }
+}
+
+private final class ChromaProbeResult: @unchecked Sendable {
+    let ready = DispatchSemaphore(value: 0)
+    var matches = false
 }
 
 private struct Options {
@@ -91,7 +185,7 @@ private struct Options {
 
     static let usage = """
     Usage: piulink-mac-capture [--display-id ID] [--width WIDTH --height HEIGHT]
-                               [--fps FPS] [--frames COUNT] [--codec h264|hevc|hevc-main10] [--framed] [--request-access]
+                               [--fps FPS] [--frames COUNT] [--codec CODEC] [--framed] [--request-access]
     Writes H.264 or HEVC Annex-B to stdout. With --framed, prefixes each access unit with
     its four-byte big-endian byte count.
     Use --encoder-capabilities or --list-displays to query the host without starting capture.
@@ -109,7 +203,7 @@ private struct Options {
                 requestAccess = true
             case "--codec":
                 guard let value = remaining.next(), let selected = Codec(rawValue: value) else {
-                    throw CaptureFailure("Codec must be h264, hevc, or hevc-main10.")
+                    throw CaptureFailure("Codec must be h264, hevc, hevc-main10, hevc-444, or hevc-444-main10.")
                 }
                 codec = selected
             default:
@@ -150,6 +244,7 @@ private struct Options {
 
 @available(macOS 13.0, *)
 private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private let chromaInput: FullChromaInput?
     private let dimensions: CGSize
     private let frameLimit: Int?
     private let framed: Bool
@@ -172,6 +267,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         self.framed = framed
         self.codec = codec
         self.completion = completion
+        chromaInput = codec.fullChroma ? try FullChromaInput(codec, width: width, height: height) : nil
         super.init()
 
         var encoder: VTCompressionSession?
@@ -230,12 +326,18 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             SCFrameStatus(rawValue: status) == .complete else { return }
 
         guard frameLimit.map({ submitted < $0 }) ?? true else { return }
-        if codec == .hevcMain10 && !Self.isHDRImage(image) {
-            fail("ScreenCaptureKit did not provide 10-bit BT.2020 PQ video.")
+        let encoderInput: CVPixelBuffer
+        do {
+            if codec.hdr && !hasHDRInput(image) {
+                throw CaptureFailure("ScreenCaptureKit did not provide 10-bit BT.2020 PQ video.")
+            }
+            encoderInput = try chromaInput?.convert(image) ?? image
+        } catch {
+            fail(error.localizedDescription)
             return
         }
         let statusCode = VTCompressionSessionEncodeFrame(
-            encoder, imageBuffer: image, presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sample),
+            encoder, imageBuffer: encoderInput, presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sample),
             duration: CMSampleBufferGetDuration(sample), frameProperties: nextFrameProperties(), sourceFrameRefcon: nil,
             infoFlagsOut: nil
         )
@@ -250,11 +352,14 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
     }
 
-    private static func isHDRImage(_ image: CVImageBuffer) -> Bool {
-        CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            && (CVBufferCopyAttachment(image, kCVImageBufferColorPrimariesKey, nil) as? String) == kCVImageBufferColorPrimaries_ITU_R_2020 as String
+    private func hasHDRInput(_ image: CVImageBuffer) -> Bool {
+        guard CVPixelBufferGetPixelFormatType(image) == codec.capturePixelFormat else { return false }
+        if codec.fullChroma,
+           CVImageBufferGetColorSpace(image)?.takeUnretainedValue().name == CGColorSpace.itur_2100_PQ { return true }
+        let taggedPQ = (CVBufferCopyAttachment(image, kCVImageBufferColorPrimariesKey, nil) as? String) == kCVImageBufferColorPrimaries_ITU_R_2020 as String
             && (CVBufferCopyAttachment(image, kCVImageBufferTransferFunctionKey, nil) as? String) == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String
-            && (CVBufferCopyAttachment(image, kCVImageBufferYCbCrMatrixKey, nil) as? String) == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String
+        return taggedPQ && (codec.fullChroma ||
+            (CVBufferCopyAttachment(image, kCVImageBufferYCbCrMatrixKey, nil) as? String) == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -319,7 +424,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
                 description, parameterSetIndex: index, parameterSetPointerOut: pointer, parameterSetSizeOut: size,
                 parameterSetCountOut: count, nalUnitHeaderLengthOut: length
             )
-        case .hevc, .hevcMain10:
+        case .hevc, .hevcMain10, .hevc444, .hevc444Main10:
             CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                 description, parameterSetIndex: index, parameterSetPointerOut: pointer, parameterSetSizeOut: size,
                 parameterSetCountOut: count, nalUnitHeaderLengthOut: length
@@ -372,6 +477,9 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
 
         guard idr else { return result }
+        if codec.fullChroma && !codec.matchesChroma(description) {
+            throw CaptureFailure("VideoToolbox did not encode the negotiated 4:4:4 format.")
+        }
         let visibleDimensions = CMVideoFormatDescriptionGetPresentationDimensions(
             description, usePixelAspectRatio: false, useCleanAperture: true
         )
@@ -626,6 +734,8 @@ private struct Capture {
                 var supported: [Codec] = [.h264]
                 if supportsEncoder(.hevc) { supported.append(.hevc) }
                 if Codec.supportsHDRCapture && supportsEncoder(.hevcMain10) { supported.append(.hevcMain10) }
+                if supportsEncoder(.hevc444) { supported.append(.hevc444) }
+                if Codec.supportsHDRCapture && supportsEncoder(.hevc444Main10) { supported.append(.hevc444Main10) }
                 print(supported.map(\.rawValue).joined(separator: " "))
                 return
             }
@@ -730,15 +840,40 @@ private struct Capture {
         defer { VTCompressionSessionInvalidate(session) }
         do {
             try codec.configureProfile(session)
-            return VTCompressionSessionPrepareToEncodeFrames(session) == noErr
+            guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else { return false }
+            guard codec.fullChroma else { return true }
+            return try probeFullChroma(codec, session)
         } catch {
             return false
         }
     }
 
+    private static func probeFullChroma(_ codec: Codec, _ encoder: VTCompressionSession) throws -> Bool {
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferCreate(nil, 1280, 720, codec.capturePixelFormat,
+                                  [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &buffer) == noErr,
+              let buffer else { return false }
+        let input = try FullChromaInput(codec, width: 1280, height: 720).convert(buffer)
+        let result = ChromaProbeResult()
+        let submission = VTCompressionSessionEncodeFrame(
+            encoder, imageBuffer: input, presentationTimeStamp: .zero, duration: CMTime(value: 1, timescale: 30),
+            frameProperties: nil, infoFlagsOut: nil
+        ) { status, _, sample in
+            if status == noErr, let sample, let description = CMSampleBufferGetFormatDescription(sample) {
+                result.matches = codec.matchesChroma(description)
+            }
+            result.ready.signal()
+        }
+        guard submission == noErr,
+              VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid) == noErr else {
+            return false
+        }
+        return result.ready.wait(timeout: .now() + .milliseconds(500)) == .success && result.matches
+    }
+
     @available(macOS 13.0, *)
     private static func run(_ options: Options) async throws {
-        if options.codec == .hevcMain10 && !Codec.supportsHDRCapture {
+        if options.codec.hdr && !Codec.supportsHDRCapture {
             throw CaptureFailure("HDR screen capture requires Apple Silicon and macOS 15 or newer.")
         }
         let allowed = CGPreflightScreenCaptureAccess()
@@ -759,18 +894,19 @@ private struct Capture {
         try Options.validateSize(width: width, height: height)
 
         let configuration: SCStreamConfiguration
-        if #available(macOS 15.0, *), options.codec == .hevcMain10 {
+        if #available(macOS 15.0, *), options.codec.hdr {
             configuration = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
             configuration.colorSpaceName = CGColorSpace.itur_2100_PQ
-            configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+            if !options.codec.fullChroma { configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020 }
         } else {
             configuration = SCStreamConfiguration()
+            if options.codec.fullChroma { configuration.colorSpaceName = CGColorSpace.itur_709 }
         }
         configuration.width = width
         configuration.height = height
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(options.fps))
         configuration.queueDepth = 4
-        configuration.pixelFormat = options.codec.pixelFormat
+        configuration.pixelFormat = options.codec.capturePixelFormat
         configuration.showsCursor = true
 
         let (events, completion) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))

@@ -24,6 +24,21 @@ import wave
 import xml.etree.ElementTree as ET
 
 
+def read_server_info(address, port):
+    connection = http.client.HTTPConnection(address, port, timeout=5)
+    try:
+        connection.request("GET", "/serverinfo")
+        reply = connection.getresponse()
+        body = reply.read(65_537)
+        if reply.status != 200 or len(body) > 65_536:
+            raise RuntimeError("Host did not provide a bounded serverinfo response.")
+        return ET.fromstring(body)
+    except (ValueError, OSError, http.client.HTTPException, ET.ParseError) as error:
+        raise RuntimeError("Could not read the fixture Host's serverinfo response.") from error
+    finally:
+        connection.close()
+
+
 class Process:
     def __init__(self, args, environment, directory):
         self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -132,6 +147,8 @@ def main():
     parser.add_argument("--codec", choices=("h264", "hevc"), default="h264")
     parser.add_argument("--verify-hdr", action="store_true",
                         help="verify authenticated HDR signaling and decode a synthetic HEVC Main10 PQ stream")
+    parser.add_argument("--verify-yuv444", action="store_true",
+                        help="verify HEVC RExt and decode actual YUV 4:4:4 at 8-bit, or 10-bit with --verify-hdr")
     parser.add_argument("--display-id", type=int, help="capture a specific active macOS display")
     parser.add_argument("--verify-audio", action="store_true",
                         help="verify decoded synthetic audio in headless mode, or play a brief quiet stereo system test tone")
@@ -157,6 +174,8 @@ def main():
         parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
     if args.verify_hdr and (not args.headless or args.codec != "hevc"):
         parser.error("HDR verification requires --headless and --codec hevc.")
+    if args.verify_yuv444 and (not args.headless or args.codec != "hevc"):
+        parser.error("4:4:4 verification requires --headless --codec hevc.")
     if not args.headless and args.audio_config != "stereo":
         parser.error("Surround verification requires --headless.")
     audio_channels = {"stereo": 2, "5.1-surround": 6, "7.1-surround": 8}[args.audio_config]
@@ -187,6 +206,9 @@ def main():
         env.pop("PIULINK_TEST_HEADLESS_HDR", None)
         if args.verify_hdr:
             env["PIULINK_TEST_HEADLESS_HDR"] = "1"
+        env.pop("PIULINK_TEST_HEADLESS_YUV444", None)
+        if args.verify_yuv444:
+            env["PIULINK_TEST_HEADLESS_YUV444"] = "1"
         mode_state = home / "fixture-display-mode"
         env.pop("PIULINK_TEST_PHYSICAL_MODE_STATE", None)
         if args.verify_physical_display_mode:
@@ -241,6 +263,15 @@ def main():
                         "--name", f"PiuLink Loopback {secrets.token_hex(4)}", *display, *test_mode)
         try:
             server.expect(r"^Host ready: ", 30)
+            if args.verify_yuv444:
+                bit_depth, required_codec = (10, 0x100000) if args.verify_hdr else (8, 0x80000)
+                info = read_server_info(address, port)
+                try:
+                    codecs = int(info.findtext("ServerCodecModeSupport") or "0", 10)
+                except ValueError as error:
+                    raise RuntimeError("Host advertised an invalid video codec mask.") from error
+                if codecs < 0 or not (codecs & required_codec):
+                    raise RuntimeError(f"Host did not advertise {bit_depth}-bit HEVC RExt 4:4:4.")
             if args.verify_virtual_displays:
                 request = str(uuid.uuid4())
                 server.send(f"virtual-create {request} 1920 1080 60")
@@ -292,9 +323,10 @@ def main():
                 decoder = ["--video-decoder", "software", "--no-vsync", "--no-frame-pacing",
                            "--audio-config", args.audio_config] if args.headless else []
                 hdr = ["--hdr"] if args.verify_hdr else []
+                chroma = ["--yuv444" if args.verify_yuv444 else "--no-yuv444"] if args.headless else []
                 process = launch(client, "stream", endpoint, "Desktop", "--720", "--fps", "30",
                                  "--video-codec", codec, "--display-mode", "windowed", "--no-quit-after",
-                                 *decoder, *hdr, qt_command=True, display_lease=lease)
+                                 *decoder, *hdr, *chroma, qt_command=True, display_lease=lease)
                 server.expect(r"^Streaming to ", 40)
                 if args.headless:
                     process.expect(r"^PIULINK_TEST_HEADLESS_FRAME_DECODED$", 20)
@@ -308,6 +340,8 @@ def main():
                     if args.verify_hdr:
                         process.expect(r"^PIULINK_TEST_HEADLESS_HDR_CONTROL$", 12, include_seen=True)
                         process.expect(r"^PIULINK_TEST_HEADLESS_HDR_FRAME_DECODED$", 12, include_seen=True)
+                    if args.verify_yuv444:
+                        process.expect(r"^PIULINK_TEST_HEADLESS_YUV444_FRAME_DECODED$", 12, include_seen=True)
                 return process, lease
 
             playback, lease = start_desktop()
@@ -319,6 +353,8 @@ def main():
                           flush=True)
                 if args.verify_hdr:
                     print("Client received authenticated HDR control and decoded 10-bit BT.2020 PQ video", flush=True)
+                if args.verify_yuv444:
+                    print(f"Client decoded {bit_depth}-bit HEVC RExt with three full-resolution YUV 4:4:4 planes", flush=True)
             else:
                 print(f"Loopback Client received and parsed the bundled Rust Host's {codec} desktop stream", flush=True)
             if args.verify_audio and not args.headless:
@@ -400,13 +436,7 @@ def main():
                     return response["devices"]
 
                 def require_idle():
-                    connection = http.client.HTTPConnection(address, port, timeout=5)
-                    try:
-                        connection.request("GET", "/serverinfo")
-                        info = ET.fromstring(connection.getresponse().read())
-                    finally:
-                        connection.close()
-                    if info.findtext("currentgame") != "0":
+                    if read_server_info(address, port).findtext("currentgame") != "0":
                         raise RuntimeError("Host still reports an active stream after device access changed")
 
                 paired = devices("devices")
