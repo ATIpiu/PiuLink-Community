@@ -1,0 +1,328 @@
+use std::{
+    ffi::{c_char, c_void, CStr},
+    slice,
+    sync::Arc,
+};
+
+use crate::{
+    platform::{register_platform_bridge, AudioSink, ClientPlatformBridge, VideoSink},
+    session::{self, StartParams},
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PlClientCallbacks {
+    pub context: *mut c_void,
+    pub stage_starting: Option<extern "C" fn(*mut c_void, i32)>,
+    pub stage_complete: Option<extern "C" fn(*mut c_void, i32)>,
+    pub stage_failed: Option<extern "C" fn(*mut c_void, i32, i32)>,
+    pub connection_started: Option<extern "C" fn(*mut c_void)>,
+    pub connection_terminated: Option<extern "C" fn(*mut c_void, i32)>,
+    pub connection_status_update: Option<extern "C" fn(*mut c_void, i32)>,
+    pub rumble: Option<extern "C" fn(*mut c_void, u16, u16, u16)>,
+    pub rumble_triggers: Option<extern "C" fn(*mut c_void, u16, u16, u16)>,
+    pub set_motion_event_state: Option<extern "C" fn(*mut c_void, u16, u8, u16)>,
+    pub set_controller_led: Option<extern "C" fn(*mut c_void, u16, u8, u8, u8)>,
+    pub set_hdr_mode: Option<extern "C" fn(*mut c_void, bool, *const u8, usize)>,
+    pub dr_setup: Option<extern "C" fn(*mut c_void, i32, i32, i32, i32) -> i32>,
+    pub dr_start: Option<extern "C" fn(*mut c_void)>,
+    pub dr_stop: Option<extern "C" fn(*mut c_void)>,
+    pub dr_cleanup: Option<extern "C" fn(*mut c_void)>,
+    pub dr_submit_decode_unit:
+        Option<extern "C" fn(*mut c_void, *const u8, usize, i32, i32, i32, u16, i64, i64) -> i32>,
+    pub ar_init: Option<extern "C" fn(*mut c_void, i32, i32, i32) -> i32>,
+    pub ar_start: Option<extern "C" fn(*mut c_void)>,
+    pub ar_stop: Option<extern "C" fn(*mut c_void)>,
+    pub ar_cleanup: Option<extern "C" fn(*mut c_void)>,
+    pub ar_play_sample: Option<extern "C" fn(*mut c_void, *const i16, usize)>,
+}
+
+unsafe impl Send for PlClientCallbacks {}
+unsafe impl Sync for PlClientCallbacks {}
+
+struct CVideoSink(PlClientCallbacks);
+impl VideoSink for CVideoSink {
+    fn submit_decode_unit(
+        &mut self,
+        data: &[u8],
+        unit_type: i32,
+        frame_number: i32,
+        frame_type: i32,
+        host_latency_100us: u16,
+        receive_time_ms: i64,
+        enqueue_time_ms: i64,
+    ) -> i32 {
+        match self.0.dr_submit_decode_unit {
+            Some(cb) => cb(
+                self.0.context,
+                data.as_ptr(),
+                data.len(),
+                unit_type,
+                frame_number,
+                frame_type,
+                host_latency_100us,
+                receive_time_ms,
+                enqueue_time_ms,
+            ),
+            None => 0,
+        }
+    }
+}
+
+struct CAudioSink(PlClientCallbacks);
+impl AudioSink for CAudioSink {
+    fn play_sample(&mut self, pcm: &[i16]) {
+        if let Some(cb) = self.0.ar_play_sample {
+            cb(self.0.context, pcm.as_ptr(), pcm.len());
+        }
+    }
+}
+
+struct CPlatformBridge(PlClientCallbacks);
+
+impl ClientPlatformBridge for CPlatformBridge {
+    fn cl_stage_starting(&self, stage: i32) {
+        if let Some(cb) = self.0.stage_starting {
+            cb(self.0.context, stage);
+        }
+    }
+    fn cl_stage_complete(&self, stage: i32) {
+        if let Some(cb) = self.0.stage_complete {
+            cb(self.0.context, stage);
+        }
+    }
+    fn cl_stage_failed(&self, stage: i32, error_code: i32) {
+        if let Some(cb) = self.0.stage_failed {
+            cb(self.0.context, stage, error_code);
+        }
+    }
+    fn cl_connection_started(&self) {
+        if let Some(cb) = self.0.connection_started {
+            cb(self.0.context);
+        }
+    }
+    fn cl_connection_terminated_async(&self, error_code: i32) {
+        let ctx_addr = self.0.context as usize;
+        let func = self.0.connection_terminated;
+        std::thread::spawn(move || {
+            if let Some(f) = func {
+                f(ctx_addr as *mut c_void, error_code);
+            }
+        });
+    }
+    fn cl_rumble(&self, controller: u16, low_freq: u16, high_freq: u16) {
+        if let Some(cb) = self.0.rumble {
+            cb(self.0.context, controller, low_freq, high_freq);
+        }
+    }
+    fn cl_connection_status_update(&self, status: i32) {
+        if let Some(cb) = self.0.connection_status_update {
+            cb(self.0.context, status);
+        }
+    }
+    fn cl_set_hdr_mode(&self, enabled: bool, metadata_le_bytes: Option<&[u8]>) {
+        if let Some(cb) = self.0.set_hdr_mode {
+            match metadata_le_bytes {
+                Some(b) => cb(self.0.context, enabled, b.as_ptr(), b.len()),
+                None => cb(self.0.context, enabled, std::ptr::null(), 0),
+            }
+        }
+    }
+    fn cl_rumble_triggers(&self, controller: u16, left: u16, right: u16) {
+        if let Some(cb) = self.0.rumble_triggers {
+            cb(self.0.context, controller, left, right);
+        }
+    }
+    fn cl_set_motion_event_state(&self, controller: u16, motion_type: u8, report_rate_hz: u16) {
+        if let Some(cb) = self.0.set_motion_event_state {
+            cb(self.0.context, controller, motion_type, report_rate_hz);
+        }
+    }
+    fn cl_set_controller_led(&self, controller: u16, r: u8, g: u8, b: u8) {
+        if let Some(cb) = self.0.set_controller_led {
+            cb(self.0.context, controller, r, g, b);
+        }
+    }
+    fn dr_setup(&self, video_format: i32, width: i32, height: i32, redraw_rate: i32) -> i32 {
+        self.0.dr_setup.map_or(0, |cb| {
+            cb(self.0.context, video_format, width, height, redraw_rate)
+        })
+    }
+    fn dr_start(&self) {
+        if let Some(cb) = self.0.dr_start {
+            cb(self.0.context);
+        }
+    }
+    fn dr_stop(&self) {
+        if let Some(cb) = self.0.dr_stop {
+            cb(self.0.context);
+        }
+    }
+    fn dr_cleanup(&self) {
+        if let Some(cb) = self.0.dr_cleanup {
+            cb(self.0.context);
+        }
+    }
+    fn open_video_sink(&self) -> Option<Box<dyn VideoSink>> {
+        Some(Box::new(CVideoSink(self.0)))
+    }
+    fn ar_init(&self, audio_config: i32, sample_rate: i32, samples_per_frame: i32) -> i32 {
+        self.0
+            .ar_init
+            .map_or(0, |cb| cb(self.0.context, audio_config, sample_rate, samples_per_frame))
+    }
+    fn ar_start(&self) {
+        if let Some(cb) = self.0.ar_start {
+            cb(self.0.context);
+        }
+    }
+    fn ar_stop(&self) {
+        if let Some(cb) = self.0.ar_stop {
+            cb(self.0.context);
+        }
+    }
+    fn ar_cleanup(&self) {
+        if let Some(cb) = self.0.ar_cleanup {
+            cb(self.0.context);
+        }
+    }
+    fn open_audio_sink(&self, _default_pcm_len: usize) -> Option<Box<dyn AudioSink>> {
+        Some(Box::new(CAudioSink(self.0)))
+    }
+}
+
+#[repr(C)]
+pub struct PlClientStartConfig {
+    pub address: *const c_char,
+    pub app_version: *const c_char,
+    pub rtsp_session_url: *const c_char,
+    pub server_codec_modes: u32,
+    pub width: i32,
+    pub height: i32,
+    pub fps: i32,
+    pub bitrate_kbps: i32,
+    pub packet_size: i32,
+    pub streaming_remotely: i32,
+    pub audio_configuration: i32,
+    pub supported_video_formats: u32,
+    pub client_refresh_rate_x100: i32,
+    pub ri_aes_key: [u8; 16],
+    pub ri_key_id: u32,
+    pub video_capabilities: i32,
+    pub color_space: i32,
+    pub color_range: i32,
+}
+
+unsafe fn opt_cstr(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        None
+    } else {
+        CStr::from_ptr(ptr).to_str().ok().map(str::to_owned)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_engine_register_callbacks(callbacks: *const PlClientCallbacks) -> bool {
+    if callbacks.is_null() {
+        return false;
+    }
+    register_platform_bridge(Arc::new(CPlatformBridge(*callbacks)));
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_engine_start(cfg: *const PlClientStartConfig) -> i32 {
+    if cfg.is_null() {
+        return -1;
+    }
+    let c = &*cfg;
+    let Some(address) = opt_cstr(c.address) else {
+        return -1;
+    };
+    let Some(app_version) = opt_cstr(c.app_version) else {
+        return -1;
+    };
+    session::start_connection(StartParams {
+        address,
+        app_version,
+        rtsp_session_url: opt_cstr(c.rtsp_session_url),
+        server_codec_modes: c.server_codec_modes,
+        width: c.width,
+        height: c.height,
+        fps: c.fps,
+        bitrate_kbps: c.bitrate_kbps,
+        packet_size: c.packet_size,
+        streaming_remotely: c.streaming_remotely,
+        audio_configuration: c.audio_configuration,
+        supported_video_formats: c.supported_video_formats,
+        client_refresh_rate_x100: c.client_refresh_rate_x100,
+        ri_aes_key: c.ri_aes_key,
+        ri_key_id: c.ri_key_id,
+        video_capabilities: c.video_capabilities,
+        color_space: c.color_space,
+        color_range: c.color_range,
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_stop() {
+    session::stop_connection();
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_interrupt() {
+    session::interrupt_connection();
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_mouse_move(dx: i16, dy: i16) {
+    session::send_mouse_move(dx, dy);
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_mouse_position(x: i16, y: i16, ref_w: i16, ref_h: i16) {
+    session::send_mouse_position(x, y, ref_w, ref_h);
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_mouse_button(event: u8, button: u8) {
+    session::send_mouse_button(event as i8, button as i8);
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_keyboard(code: i16, action: u8, modifiers: u8, flags: u8) {
+    session::send_keyboard_input(code, action as i8, modifiers as i8, flags as i8);
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_scroll(clicks: i16) {
+    session::send_high_res_scroll(clicks);
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_hscroll(clicks: i16) {
+    session::send_high_res_hscroll(clicks);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_engine_send_utf8(text: *const u8, len: usize) {
+    if text.is_null() || len == 0 {
+        return;
+    }
+    session::send_utf8_text(slice::from_raw_parts(text, len));
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_multi_controller(
+    slot: i16,
+    active_mask: i16,
+    buttons: i32,
+    lt: u8,
+    rt: u8,
+    lx: i16,
+    ly: i16,
+    rx: i16,
+    ry: i16,
+) {
+    session::send_multi_controller(slot, active_mask, buttons, lt, rt, lx, ly, rx, ry);
+}

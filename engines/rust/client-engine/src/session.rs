@@ -15,7 +15,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::{
     audio::AudioReceiver,
-    bridge,
+    platform,
     control::{ControlStream, IncomingControl},
     net_utils::{
         STAGE_AUDIO_STREAM_INIT, STAGE_AUDIO_STREAM_START, STAGE_CONTROL_STREAM_INIT,
@@ -83,8 +83,8 @@ pub fn stop_connection() {
     let session = ACTIVE_SESSION.lock().ok().and_then(|mut g| g.take());
     if let Some(mut s) = session {
         s.stopped.store(true, Ordering::Release);
-        bridge::dr_stop();
-        bridge::ar_stop();
+        platform::dr_stop();
+        platform::ar_stop();
         if let Some(h) = s.video_thread.take() {
             let _ = h.join();
         }
@@ -94,8 +94,8 @@ pub fn stop_connection() {
         if let Some(h) = s.control_thread.take() {
             let _ = h.join();
         }
-        bridge::dr_cleanup();
-        bridge::ar_cleanup();
+        platform::dr_cleanup();
+        platform::ar_cleanup();
     }
 }
 
@@ -194,32 +194,32 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         params.height &= !1;
     }
     let Some(version) = parse_version_quad(&params.app_version) else {
-        bridge::cl_stage_starting(STAGE_PLATFORM_INIT);
-        bridge::cl_stage_failed(STAGE_PLATFORM_INIT, -1);
+        platform::cl_stage_starting(STAGE_PLATFORM_INIT);
+        platform::cl_stage_failed(STAGE_PLATFORM_INIT, -1);
         return -1;
     };
 
     // Stage 1: Platform init
-    bridge::cl_stage_starting(STAGE_PLATFORM_INIT);
-    bridge::cl_stage_complete(STAGE_PLATFORM_INIT);
+    platform::cl_stage_starting(STAGE_PLATFORM_INIT);
+    platform::cl_stage_complete(STAGE_PLATFORM_INIT);
 
     // Stage 2: Name resolution
-    bridge::cl_stage_starting(STAGE_NAME_RESOLUTION);
+    platform::cl_stage_starting(STAGE_NAME_RESOLUTION);
     let peer_ip = match resolve_peer_ip(&params.address) {
         Ok(ip) => ip,
         Err(_) => {
-            bridge::cl_stage_failed(STAGE_NAME_RESOLUTION, -2);
+            platform::cl_stage_failed(STAGE_NAME_RESOLUTION, -2);
             return -2;
         }
     };
-    bridge::cl_stage_complete(STAGE_NAME_RESOLUTION);
+    platform::cl_stage_complete(STAGE_NAME_RESOLUTION);
 
     // Stage 3: Audio stream init
-    bridge::cl_stage_starting(STAGE_AUDIO_STREAM_INIT);
-    bridge::cl_stage_complete(STAGE_AUDIO_STREAM_INIT);
+    platform::cl_stage_starting(STAGE_AUDIO_STREAM_INIT);
+    platform::cl_stage_complete(STAGE_AUDIO_STREAM_INIT);
 
     // Stage 4: RTSP handshake
-    bridge::cl_stage_starting(STAGE_RTSP_HANDSHAKE);
+    platform::cl_stage_starting(STAGE_RTSP_HANDSHAKE);
     let rtsp_stop = Arc::clone(&stopped);
     let rtsp_req = AndroidRtspRequest {
         peer_ip,
@@ -250,11 +250,11 @@ pub fn start_connection(mut params: StartParams) -> i32 {
             } else {
                 -400
             };
-            bridge::cl_stage_failed(STAGE_RTSP_HANDSHAKE, err);
+            platform::cl_stage_failed(STAGE_RTSP_HANDSHAKE, err);
             return err;
         }
     };
-    bridge::cl_stage_complete(STAGE_RTSP_HANDSHAKE);
+    platform::cl_stage_complete(STAGE_RTSP_HANDSHAKE);
 
     // Stage 5, 6, 7: Control / Video / Input stream init
     for stage in [
@@ -262,23 +262,23 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         STAGE_VIDEO_STREAM_INIT,
         STAGE_INPUT_STREAM_INIT,
     ] {
-        bridge::cl_stage_starting(stage);
-        bridge::cl_stage_complete(stage);
+        platform::cl_stage_starting(stage);
+        platform::cl_stage_complete(stage);
     }
 
     let video_sock = match open_media_udp(&setup.video, net_handle) {
         Ok(s) => s,
         Err(_) => {
-            bridge::cl_stage_starting(STAGE_VIDEO_STREAM_START);
-            bridge::cl_stage_failed(STAGE_VIDEO_STREAM_START, -600);
+            platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
+            platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, -600);
             return -600;
         }
     };
     let audio_sock = match open_media_udp(&setup.audio, net_handle) {
         Ok(s) => s,
         Err(_) => {
-            bridge::cl_stage_starting(STAGE_AUDIO_STREAM_START);
-            bridge::cl_stage_failed(STAGE_AUDIO_STREAM_START, -700);
+            platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
+            platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, -700);
             return -700;
         }
     };
@@ -289,7 +289,7 @@ pub fn start_connection(mut params: StartParams) -> i32 {
     send_media_ping(&audio_sock, setup.audio.ping.as_ref(), &mut a_ping_seq);
 
     // Stage 8: Control stream start
-    bridge::cl_stage_starting(STAGE_CONTROL_STREAM_START);
+    platform::cl_stage_starting(STAGE_CONTROL_STREAM_START);
     let mut control = match ControlStream::connect(
         setup.control,
         setup.control_data,
@@ -302,64 +302,64 @@ pub fn start_connection(mut params: StartParams) -> i32 {
     ) {
         Ok(c) => c,
         Err(_) => {
-            bridge::cl_stage_failed(STAGE_CONTROL_STREAM_START, -500);
+            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, -500);
             return -500;
         }
     };
-    bridge::cl_stage_complete(STAGE_CONTROL_STREAM_START);
+    platform::cl_stage_complete(STAGE_CONTROL_STREAM_START);
 
     // Stage 9: Video stream start (configure MediaCodec)
-    bridge::cl_stage_starting(STAGE_VIDEO_STREAM_START);
+    platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
     let video_key = (setup.encryption_enabled & 2 != 0).then_some(&params.ri_aes_key);
     let Some(mut video_receiver) =
         VideoReceiver::for_codec(video_key, setup.packet_size, version, setup.codec)
     else {
-        bridge::cl_stage_failed(STAGE_VIDEO_STREAM_START, -601);
+        platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, -601);
         return -601;
     };
-    let dr_rc = bridge::dr_setup(
+    let dr_rc = platform::dr_setup(
         setup.negotiated_video_format,
         params.width,
         params.height,
         params.fps,
     );
     if dr_rc != 0 {
-        bridge::cl_stage_failed(STAGE_VIDEO_STREAM_START, dr_rc);
+        platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, dr_rc);
         return dr_rc;
     }
-    bridge::dr_start();
-    bridge::cl_stage_complete(STAGE_VIDEO_STREAM_START);
+    platform::dr_start();
+    platform::cl_stage_complete(STAGE_VIDEO_STREAM_START);
 
     // Stage 10: Audio stream start (configure AudioTrack + Opus decoder)
-    bridge::cl_stage_starting(STAGE_AUDIO_STREAM_START);
+    platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
     let audio_key =
         (setup.encryption_enabled & 4 != 0).then_some((&params.ri_aes_key, params.ri_key_id));
     let mut audio_receiver = match AudioReceiver::open(&setup.opus, audio_key) {
         Ok(a) => a,
         Err(_) => {
-            bridge::dr_stop();
-            bridge::dr_cleanup();
-            bridge::cl_stage_failed(STAGE_AUDIO_STREAM_START, -701);
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, -701);
             return -701;
         }
     };
-    let ar_rc = bridge::ar_init(
+    let ar_rc = platform::ar_init(
         params.audio_configuration,
         setup.opus.sample_rate as i32,
         setup.opus.samples_per_frame as i32,
     );
     if ar_rc != 0 {
-        bridge::dr_stop();
-        bridge::dr_cleanup();
-        bridge::cl_stage_failed(STAGE_AUDIO_STREAM_START, ar_rc);
+        platform::dr_stop();
+        platform::dr_cleanup();
+        platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, ar_rc);
         return ar_rc;
     }
-    bridge::ar_start();
-    bridge::cl_stage_complete(STAGE_AUDIO_STREAM_START);
+    platform::ar_start();
+    platform::cl_stage_complete(STAGE_AUDIO_STREAM_START);
 
     // Stage 11: Input stream start
-    bridge::cl_stage_starting(STAGE_INPUT_STREAM_START);
-    bridge::cl_stage_complete(STAGE_INPUT_STREAM_START);
+    platform::cl_stage_starting(STAGE_INPUT_STREAM_START);
+    platform::cl_stage_complete(STAGE_INPUT_STREAM_START);
 
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<SessionCommand>(512);
     let telemetry = Arc::new(SharedTelemetry {
@@ -445,7 +445,7 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         });
     }
 
-    bridge::cl_connection_started();
+    platform::cl_connection_started();
     0
 }
 
@@ -462,17 +462,9 @@ fn run_video_loop(
     telemetry: Arc<SharedTelemetry>,
     terminated: Arc<AtomicBool>,
 ) {
-    let Some(c) = bridge::cache() else {
+    let Some(mut video_sink) = platform::bridge().and_then(|b| b.open_video_sink()) else {
         return;
     };
-    let Ok(mut env) = c.jvm.attach_current_thread_as_daemon() else {
-        return;
-    };
-    let mut jbuf = match env.new_byte_array(512 * 1024) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-    let mut jbuf_cap = 512 * 1024usize;
 
     let started = Instant::now();
     let mut last_ping = started;
@@ -522,20 +514,7 @@ fn run_video_loop(
                         };
                         let mut failed_idr = false;
                         for (utype, payload) in slices {
-                            if payload.len() > jbuf_cap {
-                                let next_cap = payload.len().next_power_of_two().max(512 * 1024);
-                                if let Ok(nb) = env.new_byte_array(next_cap as i32) {
-                                    jbuf = nb;
-                                    jbuf_cap = next_cap;
-                                } else {
-                                    failed_idr = true;
-                                    break;
-                                }
-                            }
-                            let rc = bridge::dr_submit_decode_unit(
-                                &mut env,
-                                c,
-                                &jbuf,
+                            let rc = video_sink.submit_decode_unit(
                                 &payload,
                                 utype,
                                 unit.number as i32,
@@ -579,7 +558,7 @@ fn run_video_loop(
                             .is_ok()
                     {
                         let code = if any_traffic { -101 } else { -100 };
-                        bridge::cl_connection_terminated_async(code);
+                        platform::cl_connection_terminated_async(code);
                     }
                     return;
                 }
@@ -596,17 +575,9 @@ fn run_audio_loop(
     default_pcm_len: usize,
     stopped: Arc<AtomicBool>,
 ) {
-    let Some(c) = bridge::cache() else {
+    let Some(mut audio_sink) = platform::bridge().and_then(|b| b.open_audio_sink(default_pcm_len)) else {
         return;
     };
-    let Ok(mut env) = c.jvm.attach_current_thread_as_daemon() else {
-        return;
-    };
-    let mut jbuf = match env.new_short_array(default_pcm_len.max(480) as i32) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-    let mut jbuf_len = default_pcm_len.max(480);
 
     let mut last_ping = Instant::now();
     let mut pkt = [0u8; 2048];
@@ -618,15 +589,7 @@ fn run_audio_loop(
         if let Ok(n) = sock.recv(&mut pkt) {
             if n > 0 {
                 receiver.push(&pkt[..n], |pcm| {
-                    if pcm.len() != jbuf_len {
-                        if let Ok(nb) = env.new_short_array(pcm.len() as i32) {
-                            jbuf = nb;
-                            jbuf_len = pcm.len();
-                        } else {
-                            return;
-                        }
-                    }
-                    bridge::ar_play_sample(&mut env, c, &jbuf, pcm);
+                    audio_sink.play_sample(pcm);
                 });
             }
         }
@@ -687,25 +650,25 @@ fn run_control_loop(
                     controller,
                     low,
                     high,
-                } => bridge::cl_rumble(controller, low, high),
+                } => platform::cl_rumble(controller, low, high),
                 IncomingControl::RumbleTriggers {
                     controller,
                     left,
                     right,
-                } => bridge::cl_rumble_triggers(controller, left, right),
+                } => platform::cl_rumble_triggers(controller, left, right),
                 IncomingControl::MotionState {
                     controller,
                     motion_type,
                     rate_hz,
-                } => bridge::cl_set_motion_event_state(controller, motion_type, rate_hz),
+                } => platform::cl_set_motion_event_state(controller, motion_type, rate_hz),
                 IncomingControl::ControllerLed {
                     controller,
                     r,
                     g,
                     b,
-                } => bridge::cl_set_controller_led(controller, r, g, b),
+                } => platform::cl_set_controller_led(controller, r, g, b),
                 IncomingControl::HdrMode { enabled, metadata } => {
-                    bridge::cl_set_hdr_mode(enabled, metadata.as_ref().map(|m| &m[..]));
+                    platform::cl_set_hdr_mode(enabled, metadata.as_ref().map(|m| &m[..]));
                 }
                 IncomingControl::PiuLinkAck { op, value } => {
                     if let Some(slot) = telemetry.piulink_acks.get(op as usize) {
@@ -727,7 +690,7 @@ fn run_control_loop(
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
             {
-                bridge::cl_connection_terminated_async(code);
+                platform::cl_connection_terminated_async(code);
             }
             return;
         }

@@ -47,7 +47,7 @@ pub fn open(key: &[u8], host: bool, msg: &mut [u8]) -> bool {
     open_checked(key, host, msg).is_ok()
 }
 
-pub(crate) fn open_checked(key: &[u8], host: bool, msg: &mut [u8]) -> Result<(), OpenError> {
+pub fn open_checked(key: &[u8], host: bool, msg: &mut [u8]) -> Result<(), OpenError> {
     if msg.len() <= HEADER {
         return Err(OpenError::ShortHeader);
     }

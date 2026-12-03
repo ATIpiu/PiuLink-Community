@@ -1,10 +1,13 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use jni::{
-    objects::{GlobalRef, JClass, JFieldID, JMethodID, JStaticMethodID, JValue},
+    objects::{GlobalRef, JByteArray, JClass, JFieldID, JMethodID, JShortArray, JStaticMethodID, JValue},
     signature::{Primitive, ReturnType},
     sys::{jboolean, jchar, jint, jlong, jshort, jvalue, JNI_TRUE},
     JNIEnv, JavaVM,
+};
+use piulink_client_engine::platform::{
+    register_platform_bridge, AudioSink, ClientPlatformBridge, VideoSink,
 };
 
 pub struct BridgeCache {
@@ -38,12 +41,165 @@ pub struct BridgeCache {
     pub output_pts: Option<JFieldID>,
 }
 
-// SAFETY: JMethodID / JStaticMethodID / JFieldID are JVM-global opaque pointers valid
-// for the lifetime of the loaded classes, and GlobalRef + JavaVM are Send + Sync.
 unsafe impl Send for BridgeCache {}
 unsafe impl Sync for BridgeCache {}
 
 static BRIDGE: OnceLock<BridgeCache> = OnceLock::new();
+
+pub struct AndroidPlatformBridge;
+
+struct AndroidVideoSink {
+    cache: &'static BridgeCache,
+    jbuf: GlobalRef,
+    cap: usize,
+}
+
+impl VideoSink for AndroidVideoSink {
+    fn submit_decode_unit(
+        &mut self,
+        data: &[u8],
+        unit_type: i32,
+        frame_number: i32,
+        frame_type: i32,
+        host_latency_100us: u16,
+        receive_time_ms: i64,
+        enqueue_time_ms: i64,
+    ) -> i32 {
+        let Ok(mut env) = self.cache.jvm.attach_current_thread_as_daemon() else {
+            return -1;
+        };
+        if data.len() > self.cap {
+            let next_cap = data.len().next_power_of_two().max(512 * 1024);
+            let Ok(nb) = env.new_byte_array(next_cap as i32) else {
+                let _ = env.exception_clear();
+                return -1;
+            };
+            let Ok(gref) = env.new_global_ref(nb) else {
+                let _ = env.exception_clear();
+                return -1;
+            };
+            self.jbuf = gref;
+            self.cap = next_cap;
+        }
+        let arr: &JByteArray<'_> = self.jbuf.as_obj().into();
+        dr_submit_decode_unit(
+            &mut env,
+            self.cache,
+            arr,
+            data,
+            unit_type,
+            frame_number,
+            frame_type,
+            host_latency_100us,
+            receive_time_ms,
+            enqueue_time_ms,
+        )
+    }
+}
+
+struct AndroidAudioSink {
+    cache: &'static BridgeCache,
+    jbuf: GlobalRef,
+    len: usize,
+}
+
+impl AudioSink for AndroidAudioSink {
+    fn play_sample(&mut self, pcm: &[i16]) {
+        let Ok(mut env) = self.cache.jvm.attach_current_thread_as_daemon() else {
+            return;
+        };
+        if pcm.len() != self.len {
+            let Ok(nb) = env.new_short_array(pcm.len() as i32) else {
+                let _ = env.exception_clear();
+                return;
+            };
+            let Ok(gref) = env.new_global_ref(nb) else {
+                let _ = env.exception_clear();
+                return;
+            };
+            self.jbuf = gref;
+            self.len = pcm.len();
+        }
+        let arr: &JShortArray<'_> = self.jbuf.as_obj().into();
+        ar_play_sample(&mut env, self.cache, arr, pcm);
+    }
+}
+
+impl ClientPlatformBridge for AndroidPlatformBridge {
+    fn cl_stage_starting(&self, stage: i32) {
+        cl_stage_starting(stage);
+    }
+    fn cl_stage_complete(&self, stage: i32) {
+        cl_stage_complete(stage);
+    }
+    fn cl_stage_failed(&self, stage: i32, error_code: i32) {
+        cl_stage_failed(stage, error_code);
+    }
+    fn cl_connection_started(&self) {
+        cl_connection_started();
+    }
+    fn cl_connection_terminated_async(&self, error_code: i32) {
+        cl_connection_terminated_async(error_code);
+    }
+    fn cl_rumble(&self, controller: u16, low_freq: u16, high_freq: u16) {
+        cl_rumble(controller, low_freq, high_freq);
+    }
+    fn cl_connection_status_update(&self, status: i32) {
+        cl_connection_status_update(status);
+    }
+    fn cl_set_hdr_mode(&self, enabled: bool, metadata_le_bytes: Option<&[u8]>) {
+        cl_set_hdr_mode(enabled, metadata_le_bytes);
+    }
+    fn cl_rumble_triggers(&self, controller: u16, left: u16, right: u16) {
+        cl_rumble_triggers(controller, left, right);
+    }
+    fn cl_set_motion_event_state(&self, controller: u16, motion_type: u8, report_rate_hz: u16) {
+        cl_set_motion_event_state(controller, motion_type, report_rate_hz);
+    }
+    fn cl_set_controller_led(&self, controller: u16, r: u8, g: u8, b: u8) {
+        cl_set_controller_led(controller, r, g, b);
+    }
+    fn dr_setup(&self, video_format: i32, width: i32, height: i32, redraw_rate: i32) -> i32 {
+        dr_setup(video_format, width, height, redraw_rate)
+    }
+    fn dr_start(&self) {
+        dr_start();
+    }
+    fn dr_stop(&self) {
+        dr_stop();
+    }
+    fn dr_cleanup(&self) {
+        dr_cleanup();
+    }
+    fn open_video_sink(&self) -> Option<Box<dyn VideoSink>> {
+        let c = cache()?;
+        let env = c.jvm.attach_current_thread_as_daemon().ok()?;
+        let cap = 512 * 1024usize;
+        let nb = env.new_byte_array(cap as i32).ok()?;
+        let jbuf = env.new_global_ref(nb).ok()?;
+        Some(Box::new(AndroidVideoSink { cache: c, jbuf, cap }))
+    }
+    fn ar_init(&self, audio_config: i32, sample_rate: i32, samples_per_frame: i32) -> i32 {
+        ar_init(audio_config, sample_rate, samples_per_frame)
+    }
+    fn ar_start(&self) {
+        ar_start();
+    }
+    fn ar_stop(&self) {
+        ar_stop();
+    }
+    fn ar_cleanup(&self) {
+        ar_cleanup();
+    }
+    fn open_audio_sink(&self, default_pcm_len: usize) -> Option<Box<dyn AudioSink>> {
+        let c = cache()?;
+        let env = c.jvm.attach_current_thread_as_daemon().ok()?;
+        let len = default_pcm_len.max(480);
+        let nb = env.new_short_array(len as i32).ok()?;
+        let jbuf = env.new_global_ref(nb).ok()?;
+        Some(Box::new(AndroidAudioSink { cache: c, jbuf, len }))
+    }
+}
 
 pub fn init_bridge(env: &mut JNIEnv<'_>, clazz: &JClass<'_>) {
     let _ = BRIDGE.get_or_init(|| {
@@ -181,6 +337,7 @@ pub fn init_bridge(env: &mut JNIEnv<'_>, clazz: &JClass<'_>) {
             output_pts,
         }
     });
+    register_platform_bridge(Arc::new(AndroidPlatformBridge));
 }
 
 pub fn cache() -> Option<&'static BridgeCache> {
@@ -392,10 +549,11 @@ pub fn dr_cleanup() {
     with_env((), |env, c| unsafe { call_void(env, c, c.dr_cleanup, &[]) });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn dr_submit_decode_unit(
     env: &mut JNIEnv<'_>,
     c: &BridgeCache,
-    jbuf: &jni::objects::JByteArray<'_>,
+    jbuf: &JByteArray<'_>,
     data: &[u8],
     unit_type: i32,
     frame_number: i32,
@@ -404,8 +562,7 @@ pub fn dr_submit_decode_unit(
     receive_time_ms: i64,
     enqueue_time_ms: i64,
 ) -> i32 {
-    let i8_slice =
-        unsafe { std::slice::from_raw_parts(data.as_ptr() as *const i8, data.len()) };
+    let i8_slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const i8, data.len()) };
     if env.set_byte_array_region(jbuf, 0, i8_slice).is_err() {
         let _ = env.exception_clear();
         return -1;
@@ -462,12 +619,7 @@ pub fn ar_cleanup() {
     with_env((), |env, c| unsafe { call_void(env, c, c.ar_cleanup, &[]) });
 }
 
-pub fn ar_play_sample(
-    env: &mut JNIEnv<'_>,
-    c: &BridgeCache,
-    jbuf: &jni::objects::JShortArray<'_>,
-    pcm: &[i16],
-) {
+pub fn ar_play_sample(env: &mut JNIEnv<'_>, c: &BridgeCache, jbuf: &JShortArray<'_>, pcm: &[i16]) {
     if env.set_short_array_region(jbuf, 0, pcm).is_err() {
         let _ = env.exception_clear();
         return;

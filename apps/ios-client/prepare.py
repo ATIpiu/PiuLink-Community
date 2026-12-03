@@ -54,7 +54,7 @@ def main():
         rust_root = sources.parents[1] / "engines/rust"
         staged = checkout / "PiuLinkRust"
         shutil.copytree(rust_root / "integration", staged, ignore=shutil.ignore_patterns("target", "__pycache__", "*.pyc"))
-        for sibling in ("client-core", "tunnel"):
+        for sibling in ("client-core", "client-engine", "tunnel"):
             shutil.copytree(rust_root / sibling, checkout / sibling, ignore=shutil.ignore_patterns("target", "__pycache__", "*.pyc"))
         subprocess.run([sys.executable, staged / "portable/client.py", "ios",
                         checkout / "moonlight-common/moonlight-common-c/src"], check=True)

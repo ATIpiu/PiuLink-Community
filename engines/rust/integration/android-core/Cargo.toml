@@ -15,15 +15,10 @@ name = "evdev_reader"
 path = "src/bin/evdev_reader.rs"
 
 [dependencies]
-aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
-cbc = "0.1.2"
 jni = "0.21"
-opus-decoder = "0.1.1"
 piulink-client-core = { path = "../../client-core" }
+piulink-client-engine = { path = "../../client-engine" }
 piulink-wire = { path = "../wire" }
-rand = "0.8"
-rusty_enet = "0.4.1"
-socket2 = "0.6"
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]

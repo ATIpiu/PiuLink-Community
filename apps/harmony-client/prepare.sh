@@ -16,10 +16,11 @@ cp -- "$port/AccessPrompt.ets" entry/src/main/ets/components/
 core="$port/../../engines/rust/integration"
 native=nativelib/src/main/cpp
 "${PYTHON:-python3}" "$core/portable/client.py" harmony "$native/moonlight-common-c/src"
-mkdir -p "$native/rust/integration/portable" "$native/rust/integration/wire" "$native/rust/client-core" "$native/rust/tunnel"
+mkdir -p "$native/rust/integration/portable" "$native/rust/integration/wire" "$native/rust/client-core" "$native/rust/client-engine" "$native/rust/tunnel"
 cp "$core/portable/"{Cargo.toml,Cargo.lock,lib.rs} "$core/portable/"*.rs "$native/rust/integration/portable/"
-cp "$core/wire/"*.rs "$native/rust/integration/wire/"
+cp "$core/wire/"{Cargo.toml,Cargo.lock} "$core/wire/"*.rs "$native/rust/integration/wire/"
 cp -r "$port/../../engines/rust/client-core/"* "$native/rust/client-core/"
+cp -r "$port/../../engines/rust/client-engine/"* "$native/rust/client-engine/"
 cp -r "$port/../../engines/rust/tunnel/"* "$native/rust/tunnel/"
 cp "$core/portable/piulink_audio_playout.h" "$native/"
 cp "$port/rust-core.cmake" "$native/"

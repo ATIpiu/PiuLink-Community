@@ -50,3 +50,68 @@ int32_t pl_tunnel_mobile_prepare_desktop(const char *peer_host, int32_t https_po
                                          int32_t scale_percent, uint64_t network_handle,
                                          char **error_out);
 void pl_tunnel_free_string(char *ptr);
+
+/* Unified Cross-Platform Client Streaming Engine C ABI */
+typedef struct {
+    void *context;
+    void (*stage_starting)(void *ctx, int32_t stage);
+    void (*stage_complete)(void *ctx, int32_t stage);
+    void (*stage_failed)(void *ctx, int32_t stage, int32_t error_code);
+    void (*connection_started)(void *ctx);
+    void (*connection_terminated)(void *ctx, int32_t error_code);
+    void (*connection_status_update)(void *ctx, int32_t status);
+    void (*rumble)(void *ctx, uint16_t controller, uint16_t low_freq, uint16_t high_freq);
+    void (*rumble_triggers)(void *ctx, uint16_t controller, uint16_t left, uint16_t right);
+    void (*set_motion_event_state)(void *ctx, uint16_t controller, uint8_t motion_type, uint16_t report_rate_hz);
+    void (*set_controller_led)(void *ctx, uint16_t controller, uint8_t r, uint8_t g, uint8_t b);
+    void (*set_hdr_mode)(void *ctx, bool enabled, const uint8_t *metadata_le, size_t metadata_len);
+    int32_t (*dr_setup)(void *ctx, int32_t video_format, int32_t width, int32_t height, int32_t redraw_rate);
+    void (*dr_start)(void *ctx);
+    void (*dr_stop)(void *ctx);
+    void (*dr_cleanup)(void *ctx);
+    int32_t (*dr_submit_decode_unit)(void *ctx, const uint8_t *data, size_t len, int32_t unit_type,
+                                     int32_t frame_number, int32_t frame_type,
+                                     uint16_t host_latency_100us, int64_t receive_time_ms,
+                                     int64_t enqueue_time_ms);
+    int32_t (*ar_init)(void *ctx, int32_t audio_config, int32_t sample_rate, int32_t samples_per_frame);
+    void (*ar_start)(void *ctx);
+    void (*ar_stop)(void *ctx);
+    void (*ar_cleanup)(void *ctx);
+    void (*ar_play_sample)(void *ctx, const int16_t *pcm, size_t sample_count);
+} PlClientCallbacks;
+
+typedef struct {
+    const char *address;
+    const char *app_version;
+    const char *rtsp_session_url;
+    uint32_t server_codec_modes;
+    int32_t width;
+    int32_t height;
+    int32_t fps;
+    int32_t bitrate_kbps;
+    int32_t packet_size;
+    int32_t streaming_remotely;
+    int32_t audio_configuration;
+    uint32_t supported_video_formats;
+    int32_t client_refresh_rate_x100;
+    uint8_t ri_aes_key[16];
+    uint32_t ri_key_id;
+    int32_t video_capabilities;
+    int32_t color_space;
+    int32_t color_range;
+} PlClientStartConfig;
+
+bool pl_client_engine_register_callbacks(const PlClientCallbacks *callbacks);
+int32_t pl_client_engine_start(const PlClientStartConfig *cfg);
+void pl_client_engine_stop(void);
+void pl_client_engine_interrupt(void);
+void pl_client_engine_send_mouse_move(int16_t dx, int16_t dy);
+void pl_client_engine_send_mouse_position(int16_t x, int16_t y, int16_t ref_w, int16_t ref_h);
+void pl_client_engine_send_mouse_button(uint8_t event, uint8_t button);
+void pl_client_engine_send_keyboard(int16_t code, uint8_t action, uint8_t modifiers, uint8_t flags);
+void pl_client_engine_send_scroll(int16_t clicks);
+void pl_client_engine_send_hscroll(int16_t clicks);
+void pl_client_engine_send_utf8(const uint8_t *text, size_t len);
+void pl_client_engine_send_multi_controller(int16_t slot, int16_t active_mask, int32_t buttons,
+                                            uint8_t lt, uint8_t rt, int16_t lx, int16_t ly,
+                                            int16_t rx, int16_t ry);

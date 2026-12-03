@@ -258,6 +258,7 @@ def rustAndroid = tasks.register('buildPiuLinkRustCore', Exec) {
     inputs.files(fileTree(new File(rustRoot, 'integration/android-core')) { exclude 'target/**' })
     inputs.files(fileTree(new File(rustRoot, 'integration/wire')) { exclude 'target/**' })
     inputs.files(fileTree(new File(rustRoot, 'client-core')) { exclude 'target/**' })
+    inputs.files(fileTree(new File(rustRoot, 'client-engine')) { exclude 'target/**' })
     inputs.files(fileTree(new File(rustRoot, 'tunnel')) { exclude 'target/**' })
     inputs.file(new File(rustRoot, 'integration/android/build-core.py'))
     outputs.dir(rustJniOut)
