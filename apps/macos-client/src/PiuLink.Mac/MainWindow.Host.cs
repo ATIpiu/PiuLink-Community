@@ -984,24 +984,11 @@ public sealed partial class MainWindow
         path.TextChanged += (_, _) => Sync();
         published.SelectionChanged += (_, _) => Sync();
         refresh.Click += async (_, _) => await Refresh();
-        choose.Click += async (_, _) =>
+        choose.Click += (_, _) =>
         {
             try
             {
-                var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-                {
-                    Title = "选择要发布的 Mac 应用",
-                    FileTypeFilter = [new FilePickerFileType("macOS 应用")
-                    {
-                        AppleUniformTypeIdentifiers = ["com.apple.application-bundle"]
-                    }]
-                });
-                if (closed || files.Count != 1) return;
-                if (files[0].TryGetLocalPath() is not { } bundle)
-                {
-                    hint.Text = "请选择本机上的 Mac 应用。";
-                    return;
-                }
+                if (!OperatingSystem.IsMacOS() || MacApplicationPicker.SelectBundle() is not { } bundle || closed) return;
                 path.Text = Path.TrimEndingDirectorySeparator(bundle);
                 if (string.IsNullOrWhiteSpace(name.Text)) name.Text = Path.GetFileNameWithoutExtension(AppPath());
             }
