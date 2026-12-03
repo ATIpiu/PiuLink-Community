@@ -52,10 +52,11 @@ def main():
             key = "PLAppleDeviceKey." + ext
             shutil.copyfile(sources.parents[1] / "packages/client-core/qt-access" / key, checkout / "Limelight" / key)
         rust_root = sources.parents[1] / "engines/rust"
-        staged = checkout / "PiuLinkRust"
+        rust_staged = checkout / "PiuLinkRust"
+        staged = rust_staged / "integration"
         shutil.copytree(rust_root / "integration", staged, ignore=shutil.ignore_patterns("target", "__pycache__", "*.pyc"))
         for sibling in ("client-core", "client-engine", "tunnel"):
-            shutil.copytree(rust_root / sibling, checkout / sibling, ignore=shutil.ignore_patterns("target", "__pycache__", "*.pyc"))
+            shutil.copytree(rust_root / sibling, rust_staged / sibling, ignore=shutil.ignore_patterns("target", "__pycache__", "*.pyc"))
         subprocess.run([sys.executable, staged / "portable/client.py", "ios",
                         checkout / "moonlight-common/moonlight-common-c/src"], check=True)
         xcode = checkout / "Moonlight.xcodeproj/project.pbxproj"
