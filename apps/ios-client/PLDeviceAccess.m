@@ -15,7 +15,8 @@
 @interface PLDeviceAccess ()
 @property (strong) UIViewController *presenter;
 @property (strong) TemporaryHost *host;
-@property (copy) NSString *address, *pin, *secret;
+@property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret;
+@property (nonatomic) uint16_t httpsPort, companionPort;
 @property (copy) void (^done)(MobileAccessGrant *);
 @end
 
@@ -42,12 +43,15 @@
     request.host = host;
     request.presenter = presenter;
     request.done = completion;
-    request.address = [Utils addressPortStringToAddress:host.activeAddress];
+    request.gameStreamRoute = host.activeAddress;
+    request.address = [Utils addressPortStringToAddress:request.gameStreamRoute];
+    request.hostID = host.uuid;
+    request.httpsPort = host.httpsPort;
     NSString *link = [PiuLinkInvite savedLink:host.uuid];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         MobileAccessInvite *invite = link.length ? MobileParseAccessInvite(link, &error) : nil;
-        if (error || (invite && [invite.hostID caseInsensitiveCompare:host.uuid] != NSOrderedSame)) {
+        if (error || (invite && [invite.hostID caseInsensitiveCompare:request.hostID] != NSOrderedSame)) {
             [request fail:@"邀请与目标电脑不匹配。"]; return;
         }
         NSString *saved = host.serverCert.length ? MobileCertificatePin(host.serverCert, &error) : nil;
@@ -57,6 +61,10 @@
         request.secret = invite.secret;
         request.pin = saved.length ? saved : invite.hostKey;
         if (request.pin.length) { [request submit:nil once:NO]; return; }
+        if (request.httpsPort && request.httpsPort != PLDefaultGameStreamHTTPSPort) {
+            [request promptForCustomPortPin];
+            return;
+        }
         request.pin = MobileReadAccessPin(request.address, &error);
         if (error || request.pin.length != 64) { [request fail:@"无法读取主机标识。"]; return; }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -69,6 +77,46 @@
         });
     });
 }
+static NSString *PLConfirmedHostPin(NSString *text) {
+    NSString *value = [[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] uppercaseString];
+    if (value.length != 64 || [value rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"0123456789ABCDEF"].invertedSet].location != NSNotFound) return nil;
+    return value;
+}
+
+- (void)promptForCustomPortPin {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertController *dialog = [UIAlertController alertControllerWithTitle:@"核对主机标识"
+            message:[NSString stringWithFormat:@"请从 %@ 的主机设置复制完整的 64 位主机标识。核对后才会连接自定义端口。",
+                self.host.name ?: @"主机"]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [dialog addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.placeholder = @"64 位主机标识";
+            field.accessibilityIdentifier = @"piulink.hostFingerprint";
+            field.autocorrectionType = UITextAutocorrectionTypeNo;
+            field.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+            field.spellCheckingType = UITextSpellCheckingTypeNo;
+            field.keyboardType = UIKeyboardTypeASCIICapable;
+        }];
+        __weak UITextField *weakField = dialog.textFields.firstObject;
+        [dialog addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel
+            handler:^(UIAlertAction *action) { self.done(nil); }]];
+        UIAlertAction *verify = [UIAlertAction actionWithTitle:@"验证并连接" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) {
+                self.pin = PLConfirmedHostPin(weakField.text);
+                if (self.pin.length) [self submit:nil once:NO];
+                else self.done(nil);
+            }];
+        verify.enabled = NO;
+        __weak UIAlertAction *weakVerify = verify;
+        [weakField addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            weakVerify.enabled = PLConfirmedHostPin(weakField.text) != nil;
+        }] forControlEvents:UIControlEventEditingChanged];
+        [dialog addAction:verify];
+        [self.presenter presentViewController:dialog animated:YES completion:nil];
+    });
+}
+
 - (void)fail:(NSString *)message {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"连接未完成" message:message preferredStyle:UIAlertControllerStyleAlert];
@@ -79,14 +127,32 @@
 - (void)submit:(NSString *)password once:(BOOL)once {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
-        MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.pin, [CryptoManager readCertFromFile],
-            [CryptoManager readKeyFromFile], [PLDeviceSigner new], UIDevice.currentDevice.name, password, self.secret, once, &error);
+        NSData *certificate = [CryptoManager readCertFromFile];
+        NSData *key = [CryptoManager readKeyFromFile];
+        if (!self.companionPort) {
+            self.companionPort = PLResolveCompanionPort(self.address, self.httpsPort, self.hostID, self.pin,
+                certificate, key, &error);
+            if (!self.companionPort) {
+                [self fail:@"无法验证主机的服务端口。请核对主机标识和连接地址。"];
+                return;
+            }
+        }
+        MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
+            certificate, key, [PLDeviceSigner new], UIDevice.currentDevice.name, password, self.secret, once, &error);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (error) { [self fail:@"设备授权失败。请确认主机可达并已解锁此设备。"]; return; }
             if ([grant.status isEqual:@"Authorized"] && grant.certificate.length && grant.permit.length) {
                 if (self.host.serverCert.length && ![self.host.serverCert isEqual:grant.certificate]) {
                     [self fail:@"配对期间主机证书已改变。"]; return;
                 }
+                if (![self.gameStreamRoute isEqualToString:self.host.activeAddress] ||
+                    ![self.hostID isEqualToString:self.host.uuid] || self.httpsPort != self.host.httpsPort) {
+                    [self fail:@"主机地址已变更。请重新连接。"];
+                    return;
+                }
+                grant.gameStreamRoute = self.gameStreamRoute;
+                grant.companionPort = self.companionPort;
+                grant.gameStreamHTTPSPort = self.httpsPort;
                 [NSUserDefaults.standardUserDefaults setBool:YES forKey:[PLDeviceAccess marker:self.host]];
                 self.done(grant); return;
             }

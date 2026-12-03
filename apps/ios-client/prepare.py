@@ -61,6 +61,7 @@ def main():
         apply_patch("super-screen")
         apply_patch("live-mode-preference")
         apply_patch("shared-rust-session")
+        apply_patch("companion-port")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m"):

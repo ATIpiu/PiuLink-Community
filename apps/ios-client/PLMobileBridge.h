@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#include <stdint.h>
 
 @protocol MobileDeviceSigner <NSObject>
 - (NSData *)publicKey:(NSError **)error;
@@ -21,6 +22,8 @@
 @property (nonatomic, copy) NSString *status;
 @property (nonatomic, copy) NSData *certificate;
 @property (nonatomic, copy) NSString *permit;
+@property (nonatomic, copy) NSString *gameStreamRoute;
+@property (nonatomic) uint16_t companionPort, gameStreamHTTPSPort;
 @end
 
 @interface MobileHostDisplay : NSObject
@@ -45,12 +48,16 @@ MobileSession *MobileStartInvite(NSString *link, NSData *certificate, NSData *ke
 MobileAccessInvite *MobileParseAccessInvite(NSString *link, NSError **error);
 NSString *MobileCertificatePin(NSData *certificate, NSError **error);
 NSString *MobileReadAccessPin(NSString *host, NSError **error);
-MobileAccessGrant *MobileAuthorizeDevice(NSString *host, NSString *pin, NSData *certificate, NSData *key,
+extern const uint16_t PLDefaultCompanionPort;
+extern const uint16_t PLDefaultGameStreamHTTPSPort;
+uint16_t PLResolveCompanionPort(NSString *host, uint16_t httpsPort, NSString *expectedHostID,
+    NSString *pin, NSData *certificate, NSData *key, NSError **error);
+MobileAccessGrant *MobileAuthorizeDevice(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     id<MobileDeviceSigner> signer, NSString *name, NSString *password, NSString *secret, BOOL once, NSError **error);
-MobileDisplayInventory *MobileReadDisplayInventory(NSString *host, NSString *pin, NSData *certificate,
+MobileDisplayInventory *MobileReadDisplayInventory(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate,
     NSData *key, NSError **error);
-BOOL MobilePrepareDesktopOnDisplay(NSString *host, NSString *pin, NSData *certificate, NSData *key,
+BOOL MobilePrepareDesktopOnDisplay(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     NSString *permit, NSString *requestID, NSString *displayID, BOOL exclusive, NSError **error);
-BOOL MobileAbortDesktop(NSString *host, NSString *pin, NSData *certificate, NSData *key, NSString *requestID, NSError **error);
+BOOL MobileAbortDesktop(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key, NSString *requestID, NSError **error);
 NSString *MobileCheckUpdate(NSString *channel, NSString *installed, NSError **error);
 NSString *MobilePrepareUpdate(NSString *channel, NSString *installed, NSString *cache, NSString *seed, NSError **error);

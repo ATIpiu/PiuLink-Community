@@ -166,7 +166,12 @@ pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
     })
 }
 
+pub const DEFAULT_COMPANION_PORT: u16 = 48011;
+
 fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    if port == 0 {
+        return Err("invalid Host port".into());
+    }
     let addr_text = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -176,12 +181,14 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, St
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .collect();
-    let first = addrs.first().ok_or_else(|| "cannot resolve host".to_string())?;
+    let first = addrs
+        .first()
+        .ok_or_else(|| "cannot resolve host".to_string())?;
     TcpStream::connect_timeout(first, timeout).map_err(|e| e.to_string())
 }
 
 pub fn read_access_pin(host: &str) -> Result<String, String> {
-    let mut sock = connect_tcp(host, 48011, Duration::from_secs(3))?;
+    let mut sock = connect_tcp(host, DEFAULT_COMPANION_PORT, Duration::from_secs(3))?;
     let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
     sock.write_all(&[2]).map_err(|e| e.to_string())?;
@@ -312,6 +319,35 @@ pub fn authorize_device(
     name: &str,
     password: &str,
     secret: &str,
+    once: bool,
+) -> Result<AccessGrant, String> {
+    authorize_device_at(
+        host,
+        DEFAULT_COMPANION_PORT,
+        pin,
+        cert_pem,
+        key_pem,
+        pub_key,
+        sign_fn,
+        name,
+        password,
+        secret,
+        once,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_device_at(
+    host: &str,
+    companion_port: u16,
+    pin: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    pub_key: &[u8],
+    sign_fn: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    name: &str,
+    password: &str,
+    secret: &str,
     mut once: bool,
 ) -> Result<AccessGrant, String> {
     let (tls_cfg, client_cert_der) = pinned_tls_config(pin, cert_pem, key_pem)?;
@@ -323,7 +359,7 @@ pub fn authorize_device(
     } else {
         Zeroizing::new(Vec::new())
     };
-    let mut sock = connect_tcp(host, 48011, Duration::from_secs(5))?;
+    let mut sock = connect_tcp(host, companion_port, Duration::from_secs(5))?;
     if password.is_empty() {
         if let (Ok(SocketAddr::V4(l)), Ok(SocketAddr::V4(p))) =
             (sock.local_addr(), sock.peer_addr())
@@ -581,12 +617,14 @@ fn decode_display_inventory(body: &[u8]) -> Result<DisplayInventory, String> {
     })
 }
 
-fn desktop_call(
+fn pinned_http_call(
     host: &str,
+    port: u16,
     pin: &str,
     cert_pem: &[u8],
     key_pem: &[u8],
     path: &str,
+    accept: &str,
     payload: Option<&[u8]>,
     timeout: Duration,
     response_limit: usize,
@@ -598,7 +636,7 @@ fn desktop_call(
         return Err("invalid Host route".into());
     }
     let (config, _) = pinned_tls_config(pin, cert_pem, key_pem)?;
-    let sock = connect_tcp(host, 48011, timeout)?;
+    let sock = connect_tcp(host, port, timeout)?;
     sock.set_read_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
     sock.set_write_timeout(Some(timeout))
@@ -607,9 +645,9 @@ fn desktop_call(
         .map_err(|e| e.to_string())?;
     let mut tls = StreamOwned::new(conn, sock);
     let host_hdr = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:48011")
+        format!("[{host}]:{port}")
     } else {
-        format!("{host}:48011")
+        format!("{host}:{port}")
     };
     let method = if payload.is_some() { "POST" } else { "GET" };
     let content = payload.map_or_else(String::new, |body| {
@@ -619,7 +657,7 @@ fn desktop_call(
         )
     });
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\n{content}Connection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: {accept}\r\n{content}Connection: close\r\n\r\n"
     );
     tls.write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -669,18 +707,55 @@ fn decode_desktop_response(raw: &[u8], response_limit: usize) -> Result<(u16, Ve
     Ok((response.code.ok_or_else(invalid)?, body.to_vec()))
 }
 
+pub fn read_pinned_server_info(
+    host: &str,
+    https_port: u16,
+    pin: &str,
+    cert: &[u8],
+    key: &[u8],
+) -> Result<String, String> {
+    let (status, body) = pinned_http_call(
+        host,
+        https_port,
+        pin,
+        cert,
+        key,
+        "/serverinfo?uniqueid=0123456789ABCDEF",
+        "application/xml",
+        None,
+        Duration::from_secs(4),
+        64 * 1024,
+    )?;
+    if status != 200 {
+        return Err(format!("Host could not confirm its route ({status})"));
+    }
+    String::from_utf8(body).map_err(|_| "invalid Host server information".to_string())
+}
+
 pub fn read_display_inventory(
     host: &str,
     pin: &str,
     cert: &[u8],
     key: &[u8],
 ) -> Result<DisplayInventory, String> {
-    let (status, body) = desktop_call(
+    read_display_inventory_at(host, DEFAULT_COMPANION_PORT, pin, cert, key)
+}
+
+pub fn read_display_inventory_at(
+    host: &str,
+    companion_port: u16,
+    pin: &str,
+    cert: &[u8],
+    key: &[u8],
+) -> Result<DisplayInventory, String> {
+    let (status, body) = pinned_http_call(
         host,
+        companion_port,
         pin,
         cert,
         key,
         "/v1/displays",
+        "application/json",
         None,
         Duration::from_secs(5),
         128 * 1024,
@@ -699,11 +774,45 @@ pub fn prepare_desktop(
     permit: &str,
     request_id: &str,
 ) -> Result<(), String> {
-    prepare_desktop_on_display(host, pin, cert_pem, key_pem, permit, request_id, "", false)
+    prepare_desktop_on_display_at(
+        host,
+        DEFAULT_COMPANION_PORT,
+        pin,
+        cert_pem,
+        key_pem,
+        permit,
+        request_id,
+        "",
+        false,
+    )
 }
 
 pub fn prepare_desktop_on_display(
     host: &str,
+    pin: &str,
+    cert: &[u8],
+    key: &[u8],
+    permit: &str,
+    request_id: &str,
+    device_id: &str,
+    exclusive: bool,
+) -> Result<(), String> {
+    prepare_desktop_on_display_at(
+        host,
+        DEFAULT_COMPANION_PORT,
+        pin,
+        cert,
+        key,
+        permit,
+        request_id,
+        device_id,
+        exclusive,
+    )
+}
+
+pub fn prepare_desktop_on_display_at(
+    host: &str,
+    companion_port: u16,
     pin: &str,
     cert: &[u8],
     key: &[u8],
@@ -756,12 +865,14 @@ pub fn prepare_desktop_on_display(
         if timeout.is_zero() {
             return Err("Host did not confirm this desktop request".into());
         }
-        let (status, response) = desktop_call(
+        let (status, response) = pinned_http_call(
             host,
+            companion_port,
             pin,
             cert,
             key,
             "/v1/displays/select",
+            "application/json",
             Some(&body),
             timeout,
             4096,
@@ -801,18 +912,31 @@ pub fn abort_desktop(
     key: &[u8],
     request_id: &str,
 ) -> Result<(), String> {
+    abort_desktop_at(host, DEFAULT_COMPANION_PORT, pin, cert, key, request_id)
+}
+
+pub fn abort_desktop_at(
+    host: &str,
+    companion_port: u16,
+    pin: &str,
+    cert: &[u8],
+    key: &[u8],
+    request_id: &str,
+) -> Result<(), String> {
     if request_id.len() != 36 || Uuid::parse_str(request_id).is_err() {
         return Err("invalid desktop lease ID".into());
     }
     let payload =
         serde_json::to_vec(&serde_json::json!({"requestId": request_id, "action": "abort"}))
             .map_err(|e| e.to_string())?;
-    let (status, body) = desktop_call(
+    let (status, body) = pinned_http_call(
         host,
+        companion_port,
         pin,
         cert,
         key,
         "/v1/displays/lease",
+        "application/json",
         Some(&payload),
         Duration::from_secs(5),
         4096,
@@ -1000,6 +1124,164 @@ mod tests {
         assert_eq!(inventory.displays[0].width, 0);
         assert_eq!(inventory.displays[1].refresh_rate, 60.0);
         assert_eq!(inventory.displays[2].width, 1440);
+    }
+
+    #[test]
+    fn pinned_requests_use_the_exact_custom_port_and_preserve_lease_id() {
+        use std::io::BufRead;
+
+        let host = rcgen::generate_simple_self_signed(vec!["piulink".into()]).unwrap();
+        let client = rcgen::generate_simple_self_signed(vec!["client".into()]).unwrap();
+        let pin = certificate_pin(host.cert.der().as_ref()).unwrap();
+        let mut client_roots = rustls::RootCertStore::empty();
+        client_roots.add(client.cert.der().clone()).unwrap();
+        let authenticator = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
+            .build()
+            .unwrap();
+        let server_config = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(authenticator)
+            .with_single_cert(
+                vec![host.cert.der().clone()],
+                PrivateKeyDer::try_from(host.signing_key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Arc::new(server_config);
+        let request_id = "12345678-1234-1234-1234-123456789abc";
+        let peer = std::thread::spawn(move || {
+            let inventory = r#"{"exclusiveDisplay":false,"displays":[{"deviceId":"macos:12","width":1920,"height":1080}]}"#.to_string();
+            let ready = format!(r#"{{"status":"ready","requestId":"{request_id}"}}"#);
+            let info = format!(
+                r#"<root status_code="200"><uniqueid>{request_id}</uniqueid><PiuLinkCompanionPort>{port}</PiuLinkCompanionPort></root>"#
+            );
+            let replies = [
+                ("GET /serverinfo?uniqueid=0123456789ABCDEF HTTP/1.1", info),
+                ("GET /v1/displays HTTP/1.1", inventory),
+                ("POST /v1/displays/select HTTP/1.1", ready),
+                (
+                    "POST /v1/displays/lease HTTP/1.1",
+                    r#"{"status":"accepted"}"#.to_string(),
+                ),
+            ];
+            for (expected, reply) in replies {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let tls = StreamOwned::new(
+                    rustls::ServerConnection::new(config.clone()).unwrap(),
+                    socket,
+                );
+                let mut input = BufReader::new(tls);
+                let mut line = String::new();
+                input.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), expected);
+                let mut host_header = false;
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    assert!(input.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Host: ") {
+                        assert_eq!(value.trim_end(), format!("127.0.0.1:{port}"));
+                        host_header = true;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        len = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                assert!(host_header);
+                if len != 0 {
+                    let mut body = vec![0; len];
+                    input.read_exact(&mut body).unwrap();
+                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(json["requestId"], request_id);
+                    if expected.contains("select") {
+                        assert_eq!(json["deviceId"], "macos:12");
+                        assert_eq!(json["accessPermit"], "A".repeat(64));
+                    } else {
+                        assert_eq!(json["action"], "abort");
+                    }
+                }
+                write!(
+                    input.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+                input.get_mut().conn.send_close_notify();
+                input.get_mut().flush().unwrap();
+            }
+
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut opcode = [0u8; 1];
+            socket.read_exact(&mut opcode).unwrap();
+            assert_eq!(opcode, [1]);
+            let mut tls = StreamOwned::new(rustls::ServerConnection::new(config.clone()).unwrap(), socket);
+            let challenge = serde_json::to_vec(&serde_json::json!({"Nonce": "B".repeat(64)})).unwrap();
+            tls.write_all(&(challenge.len() as u32).to_be_bytes()).unwrap();
+            tls.write_all(&challenge).unwrap();
+            tls.flush().unwrap();
+            let proof: serde_json::Value = read_access_msg(&mut tls).unwrap();
+            assert_eq!(proof["directAddress"], false);
+            assert_eq!(proof["invitation"], STANDARD.encode([0xCC; 32]));
+            let reply = serde_json::to_vec(&serde_json::json!({
+                "Status": "Authorized", "Method": "once", "LaunchPermit": "A".repeat(64),
+            })).unwrap();
+            tls.write_all(&(reply.len() as u32).to_be_bytes()).unwrap();
+            tls.write_all(&reply).unwrap();
+            tls.flush().unwrap();
+
+            // A pinned client rejects a mismatch during TLS before sending serverinfo.
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut tls = rustls::ServerConnection::new(config).unwrap();
+            assert!(tls.complete_io(&mut socket).is_err());
+        });
+        let cert = client.cert.pem();
+        let key = client.signing_key.serialize_pem();
+        let (cert, key) = (cert.as_bytes(), key.as_bytes());
+        let info = read_pinned_server_info("127.0.0.1", port, &pin, cert, key).unwrap();
+        assert!(info.contains(&format!(
+            "<PiuLinkCompanionPort>{port}</PiuLinkCompanionPort>"
+        )));
+        assert_eq!(
+            read_display_inventory_at("127.0.0.1", port, &pin, cert, key)
+                .unwrap()
+                .displays[0]
+                .device_id,
+            "macos:12"
+        );
+        prepare_desktop_on_display_at(
+            "127.0.0.1",
+            port,
+            &pin,
+            cert,
+            key,
+            &"A".repeat(64),
+            request_id,
+            "macos:12",
+            false,
+        )
+        .unwrap();
+        abort_desktop_at("127.0.0.1", port, &pin, cert, key, request_id).unwrap();
+        let grant = authorize_device_at(
+            "127.0.0.1", port, &pin, cert, key, &[1, 2, 3],
+            |transcript| {
+                assert!(transcript.starts_with(format!("piulink-device-access-v1\n{pin}\n").as_bytes()));
+                Ok(vec![4, 5, 6])
+            },
+            "PiuLink test", "", &"C".repeat(64), true,
+        ).unwrap();
+        assert_eq!(grant.permit, "A".repeat(64));
+        assert_eq!(grant.certificate, host.cert.der().as_ref());
+        assert!(read_pinned_server_info("127.0.0.1", port, &"0".repeat(64), cert, key).is_err());
+        peer.join().unwrap();
+        assert!(connect_tcp("127.0.0.1", 0, Duration::from_secs(1)).is_err());
     }
 
     #[test]

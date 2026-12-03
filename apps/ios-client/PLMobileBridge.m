@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <libxml/parser.h>
 
 // Rust owns the session and every returned CString. Calls retaining no pointers take
 // immutable NSData/NSString inputs that are kept alive for the duration of the call.
@@ -16,14 +17,16 @@ extern void pl_tunnel_free_string(char *);
 extern char *pl_mobile_parse_access_invite(const char *, char **);
 extern char *pl_mobile_certificate_pin(const uint8_t *, size_t, char **);
 extern char *pl_mobile_read_access_pin(const char *, char **);
-extern char *pl_mobile_authorize_device(const char *, const char *, const uint8_t *, size_t,
+extern char *pl_mobile_read_pinned_server_info(const char *, uint16_t, const char *, const uint8_t *, size_t,
+    const uint8_t *, size_t, char **);
+extern char *pl_mobile_authorize_device_at(const char *, uint16_t, const char *, const uint8_t *, size_t,
     const uint8_t *, size_t, const uint8_t *, size_t, PLDeviceSignature, void *,
     const char *, const char *, const char *, int, char **);
-extern char *pl_mobile_read_display_inventory(const char *, const char *, const uint8_t *, size_t,
+extern char *pl_mobile_read_display_inventory_at(const char *, uint16_t, const char *, const uint8_t *, size_t,
     const uint8_t *, size_t, char **);
-extern int pl_mobile_prepare_desktop_on_display(const char *, const char *, const uint8_t *, size_t,
+extern int pl_mobile_prepare_desktop_on_display_at(const char *, uint16_t, const char *, const uint8_t *, size_t,
     const uint8_t *, size_t, const char *, const char *, const char *, int, char **);
-extern int pl_mobile_abort_desktop(const char *, const char *, const uint8_t *, size_t,
+extern int pl_mobile_abort_desktop_at(const char *, uint16_t, const char *, const uint8_t *, size_t,
     const uint8_t *, size_t, const char *, char **);
 extern char *pl_mobile_check_update(const char *, const char *, char **);
 extern char *pl_mobile_prepare_update(const char *, const char *, const char *, const char *, char **);
@@ -144,6 +147,95 @@ NSString *MobileReadAccessPin(NSString *host, NSError **error) {
     return PLTakeReply(raw, rawError, error);
 }
 
+const uint16_t PLDefaultCompanionPort = 48011;
+const uint16_t PLDefaultGameStreamHTTPSPort = 47984;
+
+static NSString *PLServerInfoField(xmlNodePtr root, const char *name, BOOL *valid) {
+    NSString *result = nil;
+    for (xmlNodePtr node = root->children; node; node = node->next) {
+        if (node->type != XML_ELEMENT_NODE || !xmlStrEqual(node->name, BAD_CAST name)) continue;
+        if (result != nil || node->ns != NULL) {
+            *valid = NO;
+            return nil;
+        }
+        for (xmlNodePtr value = node->children; value; value = value->next) {
+            if (value->type != XML_TEXT_NODE) {
+                *valid = NO;
+                return nil;
+            }
+        }
+        xmlChar *content = xmlNodeGetContent(node);
+        result = content ? [NSString stringWithUTF8String:(const char *)content] : @"";
+        xmlFree(content);
+        if (!result) *valid = NO;
+    }
+    return result;
+}
+
+static uint16_t PLParseCompanionPort(NSString *serverInfo, NSString *expectedHostID) {
+    const char *xml = serverInfo.UTF8String;
+    if (!xml) return 0;
+    size_t length = strlen(xml);
+    if (!length || length > 65536) return 0;
+    xmlDocPtr doc = xmlReadMemory(xml, (int)length, NULL, NULL, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    if (!doc) return 0;
+    xmlNodePtr root = xmlDocGetRootElement(doc);
+    BOOL valid = root && !root->ns && xmlStrEqual(root->name, BAD_CAST "root") && !doc->intSubset && !doc->extSubset;
+    uint16_t port = 0;
+    if (valid) {
+        xmlChar *status = xmlGetProp(root, BAD_CAST "status_code");
+        valid = xmlStrEqual(status, BAD_CAST "200");
+        xmlFree(status);
+        NSString *hostID = PLServerInfoField(root, "uniqueid", &valid);
+        NSString *advertised = PLServerInfoField(root, "PiuLinkCompanionPort", &valid);
+        if (valid && hostID.length && expectedHostID.length &&
+            [hostID caseInsensitiveCompare:expectedHostID] == NSOrderedSame) {
+            if (advertised == nil) {
+                port = PLDefaultCompanionPort;
+            } else if (advertised.length >= 1 && advertised.length <= 5) {
+                unsigned value = 0;
+                for (NSUInteger index = 0; index < advertised.length; index++) {
+                    unichar digit = [advertised characterAtIndex:index];
+                    if (digit < '0' || digit > '9') { value = 0; break; }
+                    value = value * 10 + (unsigned)(digit - '0');
+                }
+                if (value <= UINT16_MAX) port = (uint16_t)value;
+            }
+        }
+    }
+    xmlFreeDoc(doc);
+    return port;
+}
+
+uint16_t PLResolveCompanionPort(NSString *host, uint16_t httpsPort, NSString *expectedHostID,
+    NSString *pin, NSData *certificate, NSData *key, NSError **error) {
+    if (!host.length || !expectedHostID.length || pin.length != 64) {
+        PLFinishCall(NULL, NO, error);
+        return 0;
+    }
+
+    // Invitation tunnels bind their companion relay to the fixed local port.
+    NSString *route = [host.lowercaseString stringByTrimmingCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"[]"]];
+    if ([route isEqualToString:@"127.0.0.1"] || [route isEqualToString:@"::1"] ||
+        [route isEqualToString:@"localhost"]) return PLDefaultCompanionPort;
+
+    uint16_t servicePort = httpsPort ?: PLDefaultGameStreamHTTPSPort;
+    char *rawError = NULL;
+    char *raw = pl_mobile_read_pinned_server_info(host.UTF8String, servicePort, pin.UTF8String,
+        certificate.bytes, certificate.length, key.bytes, key.length, &rawError);
+    NSString *serverInfo = PLTakeRustString(raw);
+    if (!serverInfo) {
+        // Older standard-port Windows Hosts can still authorize through the pinned companion itself.
+        BOOL standard = servicePort == PLDefaultGameStreamHTTPSPort;
+        PLFinishCall(rawError, standard, error);
+        return standard ? PLDefaultCompanionPort : 0;
+    }
+    uint16_t port = PLParseCompanionPort(serverInfo, expectedHostID);
+    PLFinishCall(rawError, port != 0, error);
+    return port;
+}
+
 static int PLSignWithDeviceKey(void *context, const uint8_t *transcript, size_t length,
     uint8_t *signature, size_t capacity, size_t *written) {
     id<MobileDeviceSigner> signer = (__bridge id<MobileDeviceSigner>)context;
@@ -154,12 +246,12 @@ static int PLSignWithDeviceKey(void *context, const uint8_t *transcript, size_t 
     return 0;
 }
 
-MobileAccessGrant *MobileAuthorizeDevice(NSString *host, NSString *pin, NSData *certificate, NSData *key,
+MobileAccessGrant *MobileAuthorizeDevice(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     id<MobileDeviceSigner> signer, NSString *name, NSString *password, NSString *secret, BOOL once, NSError **error) {
     NSData *publicKey = [signer publicKey:error];
     if (!publicKey.length) return nil;
     char *rawError = NULL;
-    char *raw = pl_mobile_authorize_device(host.UTF8String, pin.UTF8String, certificate.bytes, certificate.length,
+    char *raw = pl_mobile_authorize_device_at(host.UTF8String, companionPort, pin.UTF8String, certificate.bytes, certificate.length,
         key.bytes, key.length, publicKey.bytes, publicKey.length, PLSignWithDeviceKey, (__bridge void *)signer,
         name.UTF8String, password.UTF8String, secret.UTF8String, once, &rawError);
     NSDictionary *result = PLReplyObject(raw, rawError, error);
@@ -171,10 +263,10 @@ MobileAccessGrant *MobileAuthorizeDevice(NSString *host, NSString *pin, NSData *
     return grant;
 }
 
-MobileDisplayInventory *MobileReadDisplayInventory(NSString *host, NSString *pin, NSData *certificate,
+MobileDisplayInventory *MobileReadDisplayInventory(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate,
     NSData *key, NSError **error) {
     char *rawError = NULL;
-    char *raw = pl_mobile_read_display_inventory(host.UTF8String, pin.UTF8String,
+    char *raw = pl_mobile_read_display_inventory_at(host.UTF8String, companionPort, pin.UTF8String,
         certificate.bytes, certificate.length, key.bytes, key.length, &rawError);
     NSDictionary *result = PLReplyObject(raw, rawError, error);
     if (!result) return nil;
@@ -197,20 +289,20 @@ MobileDisplayInventory *MobileReadDisplayInventory(NSString *host, NSString *pin
     return inventory;
 }
 
-BOOL MobilePrepareDesktopOnDisplay(NSString *host, NSString *pin, NSData *certificate, NSData *key,
+BOOL MobilePrepareDesktopOnDisplay(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     NSString *permit, NSString *requestID, NSString *displayID, BOOL exclusive, NSError **error) {
     char *rawError = NULL;
-    BOOL success = pl_mobile_prepare_desktop_on_display(host.UTF8String, pin.UTF8String,
+    BOOL success = pl_mobile_prepare_desktop_on_display_at(host.UTF8String, companionPort, pin.UTF8String,
         certificate.bytes, certificate.length, key.bytes, key.length, permit.UTF8String, requestID.UTF8String,
         displayID.UTF8String, exclusive, &rawError) == 0;
     PLFinishCall(rawError, success, error);
     return success;
 }
 
-BOOL MobileAbortDesktop(NSString *host, NSString *pin, NSData *certificate, NSData *key,
+BOOL MobileAbortDesktop(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     NSString *requestID, NSError **error) {
     char *rawError = NULL;
-    BOOL success = pl_mobile_abort_desktop(host.UTF8String, pin.UTF8String, certificate.bytes, certificate.length,
+    BOOL success = pl_mobile_abort_desktop_at(host.UTF8String, companionPort, pin.UTF8String, certificate.bytes, certificate.length,
         key.bytes, key.length, requestID.UTF8String, &rawError) == 0;
     PLFinishCall(rawError, success, error);
     return success;

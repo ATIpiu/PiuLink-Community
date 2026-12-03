@@ -218,6 +218,45 @@ pub unsafe extern "C" fn pl_mobile_authorize_device(
     once: c_int,
     error_out: *mut *mut c_char,
 ) -> *mut c_char {
+    pl_mobile_authorize_device_at(
+        host,
+        mobile_compat::DEFAULT_COMPANION_PORT,
+        pin,
+        cert_pem,
+        cert_len,
+        key_pem,
+        key_len,
+        pub_key,
+        pub_len,
+        sign_cb,
+        sign_ctx,
+        name,
+        password,
+        secret,
+        once,
+        error_out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_authorize_device_at(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert_pem: *const u8,
+    cert_len: usize,
+    key_pem: *const u8,
+    key_len: usize,
+    pub_key: *const u8,
+    pub_len: usize,
+    sign_cb: PlSignCallback,
+    sign_ctx: *mut c_void,
+    name: *const c_char,
+    password: *const c_char,
+    secret: *const c_char,
+    once: c_int,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
     let res = (|| -> Result<mobile_compat::AccessGrant, String> {
         let host_s = cstr_to_str(host)?;
         let pin_s = cstr_to_str(pin)?;
@@ -240,8 +279,9 @@ pub unsafe extern "C" fn pl_mobile_authorize_device(
             slice::from_raw_parts(pub_key, pub_len)
         };
         let cb = sign_cb.ok_or_else(|| "missing device signer".to_string())?;
-        mobile_compat::authorize_device(
+        mobile_compat::authorize_device_at(
             host_s,
+            companion_port,
             pin_s,
             cert,
             key,
@@ -376,9 +416,33 @@ pub unsafe extern "C" fn pl_mobile_read_display_inventory(
     key_len: usize,
     error_out: *mut *mut c_char,
 ) -> *mut c_char {
+    pl_mobile_read_display_inventory_at(
+        host,
+        mobile_compat::DEFAULT_COMPANION_PORT,
+        pin,
+        cert,
+        cert_len,
+        key,
+        key_len,
+        error_out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_read_display_inventory_at(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
     let result = (|| {
-        let inventory = mobile_compat::read_display_inventory(
+        let inventory = mobile_compat::read_display_inventory_at(
             cstr_to_str(host)?,
+            companion_port,
             cstr_to_str(pin)?,
             mobile_bytes(cert, cert_len),
             mobile_bytes(key, key_len),
@@ -410,9 +474,41 @@ pub unsafe extern "C" fn pl_mobile_prepare_desktop_on_display(
     exclusive: c_int,
     error_out: *mut *mut c_char,
 ) -> c_int {
+    pl_mobile_prepare_desktop_on_display_at(
+        host,
+        mobile_compat::DEFAULT_COMPANION_PORT,
+        pin,
+        cert,
+        cert_len,
+        key,
+        key_len,
+        permit,
+        request_id,
+        display_id,
+        exclusive,
+        error_out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_prepare_desktop_on_display_at(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    permit: *const c_char,
+    request_id: *const c_char,
+    display_id: *const c_char,
+    exclusive: c_int,
+    error_out: *mut *mut c_char,
+) -> c_int {
     let result = (|| {
-        mobile_compat::prepare_desktop_on_display(
+        mobile_compat::prepare_desktop_on_display_at(
             cstr_to_str(host)?,
+            companion_port,
             cstr_to_str(pin)?,
             mobile_bytes(cert, cert_len),
             mobile_bytes(key, key_len),
@@ -436,9 +532,35 @@ pub unsafe extern "C" fn pl_mobile_abort_desktop(
     request_id: *const c_char,
     error_out: *mut *mut c_char,
 ) -> c_int {
+    pl_mobile_abort_desktop_at(
+        host,
+        mobile_compat::DEFAULT_COMPANION_PORT,
+        pin,
+        cert,
+        cert_len,
+        key,
+        key_len,
+        request_id,
+        error_out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_abort_desktop_at(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    request_id: *const c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
     let result = (|| {
-        mobile_compat::abort_desktop(
+        mobile_compat::abort_desktop_at(
             cstr_to_str(host)?,
+            companion_port,
             cstr_to_str(pin)?,
             mobile_bytes(cert, cert_len),
             mobile_bytes(key, key_len),
@@ -446,6 +568,37 @@ pub unsafe extern "C" fn pl_mobile_abort_desktop(
         )
     })();
     mobile_result(result, error_out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_read_pinned_server_info(
+    host: *const c_char,
+    https_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let result = (|| {
+        mobile_compat::read_pinned_server_info(
+            cstr_to_str(host)?,
+            https_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+        )
+    })();
+    match result {
+        Ok(xml) => CString::new(xml)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        Err(err) => {
+            write_out_cstr(error_out, &err);
+            ptr::null_mut()
+        }
+    }
 }
 
 unsafe fn mobile_bytes<'a>(bytes: *const u8, length: usize) -> &'a [u8] {
