@@ -10,6 +10,7 @@ public sealed partial class MainWindow
     private RadioButton? macDevicesRoute;
 
     private string MacClientIdleStatus() => hosts.SelectedIndex < 0 ? "尚未保存电脑。"
+        : hostsRequiringAppAuthorization.Contains(SelectedHost().Id) ? "请重新授权，然后刷新应用列表。"
         : apps.SelectedIndex >= 0 ? "已选择应用，可以启动串流。"
         : "首次连接请配对或向主机申请授权。已有配对可刷新应用列表。";
 

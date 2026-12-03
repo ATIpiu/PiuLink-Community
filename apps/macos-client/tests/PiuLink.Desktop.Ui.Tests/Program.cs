@@ -306,8 +306,11 @@ internal static class Program
         host.Start();
         int port = ((IPEndPoint)host.LocalEndpoint).Port;
         var repository = new JsonHostRepository(Path.Combine(directory, "authorization-hosts.json"));
-        var profile = new HostProfile(Guid.NewGuid(), "授权测试主机", $"127.0.0.1:{port}", DateTimeOffset.UtcNow);
-        await repository.SaveAsync([profile], token);
+        var profile = new HostProfile(Guid.NewGuid(), "授权测试主机", $"127.0.0.1:{port}", DateTimeOffset.UtcNow,
+            RecentApplications: ["Desktop"]);
+        var other = new HostProfile(Guid.NewGuid(), "其他主机", "192.0.2.50", profile.CreatedAt.AddDays(-1),
+            RecentApplications: ["Other Desktop"]);
+        await repository.SaveAsync([profile, other], token);
         var advertise = Task.Run(async () =>
         {
             using var peer = await host.AcceptTcpClientAsync(token);
@@ -329,6 +332,10 @@ internal static class Program
             await WaitAsync(() => window.GetVisualDescendants().OfType<Button>().Any(button =>
                 Equals(button.Content, "刷新应用") && button.IsEffectivelyEnabled), token);
             var refresh = window.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "刷新应用"));
+            T Field<T>(string name) => (T)typeof(MainWindow)
+                .GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
+            Check(Field<Button>("connect").IsEnabled && Equals(Field<ComboBox>("apps").SelectedItem, "Desktop"),
+                "the protected host starts with its last-used app available");
             refresh.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitAsync(() => window.OwnedWindows.Count == 1, token);
             var dialog = window.OwnedWindows.Single();
@@ -338,6 +345,16 @@ internal static class Program
             await WaitAsync(() => refresh.IsEffectivelyEnabled, token);
             await advertise;
             Check(!host.Pending(), "canceling the local prompt sends no additional request");
+            Check(!Field<Button>("connect").IsEnabled && Field<ComboBox>("apps").SelectedItem is null,
+                "a protected host awaiting authorization no longer offers a stale app or connection");
+            Field<ComboBox>("hosts").SelectedIndex = 1;
+            Check(Equals(Field<ComboBox>("apps").SelectedItem, "Other Desktop"),
+                "another host keeps its remembered app");
+            Field<ComboBox>("hosts").SelectedIndex = 0;
+            Check(Field<ComboBox>("apps").SelectedItem is null && !Field<Button>("connect").IsEnabled,
+                "switching back does not restore the rejected host's stale list");
+            Check((await repository.LoadAsync(token)).Single(item => item.Id == profile.Id)
+                .RecentApplications?.SequenceEqual(["Desktop"]) == true, "authorization rejection preserves saved app history");
         }
         finally { window.Close(); }
     }

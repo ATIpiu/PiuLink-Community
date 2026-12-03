@@ -58,6 +58,7 @@ public sealed partial class MainWindow : Window
     private readonly Button refreshDisplays;
 
     private List<HostProfile> saved = [];
+    private readonly HashSet<Guid> hostsRequiringAppAuthorization = [];
     private (Guid HostId, HostEndpoint Endpoint, string Permit, long Issued)? pendingPermit;
     private bool loaded;
     private bool busy;
@@ -265,7 +266,8 @@ public sealed partial class MainWindow : Window
             if (hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count)
             {
                 var host = SelectedHost();
-                var recent = host.RecentApplications?.Where(n => !string.IsNullOrWhiteSpace(n) && !n.StartsWith('-'))
+                var recent = hostsRequiringAppAuthorization.Contains(host.Id) ? [] : host.RecentApplications?
+                    .Where(n => !string.IsNullOrWhiteSpace(n) && !n.StartsWith('-'))
                     .Distinct(StringComparer.Ordinal).ToArray() ?? [];
                 apps.ItemsSource = recent;
                 apps.SelectedIndex = recent.Length > 0 ? 0 : -1;
@@ -725,6 +727,7 @@ public sealed partial class MainWindow : Window
     private async Task RefreshApps(HostEndpoint endpoint, bool justAuthorized = false)
     {
         var selected = apps.SelectedItem as string;
+        var host = SelectedHost();
         status.Text = "正在获取应用…";
         bool mac = OperatingSystem.IsMacOS();
         var enrollment = UnixDeviceAccessEnrollment.NotRequired;
@@ -746,17 +749,23 @@ public sealed partial class MainWindow : Window
         if (mac && (justAuthorized || enrollment == UnixDeviceAccessEnrollment.Enrolled))
         {
             try { names = await ReadPairedApps(); }
-            catch (Exception error) when (!justAuthorized && IsPairingRejected(error))
+            catch (Exception error) when (IsPairingRejected(error))
             {
+                if (justAuthorized)
+                {
+                    RequireAppAuthorization(host.Id);
+                    throw;
+                }
                 existingPairRejected = true;
                 await LocalLog.WriteAsync($"Host rejected the paired app list for {endpoint.MoonlightTarget}.");
             }
         }
         if (enrollment == UnixDeviceAccessEnrollment.Required || existingPairRejected)
         {
+            RequireAppAuthorization(host.Id);
             string message = existingPairRejected
-                ? $"「{SelectedHost().Name}」未接受这台 Mac 的现有配对。重新授权后可读取应用列表。"
-                : $"请先获得「{SelectedHost().Name}」的授权，再读取它的应用列表。";
+                ? $"「{host.Name}」未接受这台 Mac 的现有配对。重新授权后可读取应用列表。"
+                : $"请先获得「{host.Name}」的授权，再读取它的应用列表。";
             if (!await ConfirmAsync(this, "需要主机授权", message, "配对或授权"))
             {
                 status.Text = "可点击「配对或授权」后重试。";
@@ -778,9 +787,22 @@ public sealed partial class MainWindow : Window
                 names = await ReadPairedApps();
             }
         }
+        hostsRequiringAppAuthorization.Remove(host.Id);
         apps.ItemsSource = names;
         apps.SelectedItem = names.FirstOrDefault(n => n == selected) ?? names.FirstOrDefault();
         status.Text = names.Count > 0 ? "选择应用即可连接。" : "主机尚未发布应用，请在 Host 中检查应用设置。";
+    }
+
+    private void RequireAppAuthorization(Guid hostId)
+    {
+        hostsRequiringAppAuthorization.Add(hostId);
+        if (hosts.SelectedIndex >= 0 && SelectedHost().Id == hostId)
+        {
+            accessNotice.IsVisible = false;
+            apps.ItemsSource = null;
+            apps.SelectedIndex = -1;
+            UpdateControls();
+        }
     }
 
     internal static bool IsPairingRejected(Exception error) => error is AuthenticationException or
