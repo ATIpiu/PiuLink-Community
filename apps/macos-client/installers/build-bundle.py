@@ -94,8 +94,8 @@ def app_info(bundle, executable, identifier, name, version, minimum, **extra):
 
 def check_receiver(bundle, architectures):
     executable = bundle / "Contents/MacOS/PiuLinkStream"
-    run("xcrun", "lipo", executable, "-verify_arch", *architectures)
     for arch in architectures:
+        run("xcrun", "lipo", executable, "-verify_arch", arch)
         symbols = subprocess.check_output(["xcrun", "nm", "-arch", arch, "-gUj", executable], text=True)
         if not CLIENT_SYMBOLS.issubset(symbols.splitlines()):
             raise RuntimeError(f"Rust receiver symbols missing from {arch}: {executable}")
