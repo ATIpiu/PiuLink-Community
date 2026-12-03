@@ -106,8 +106,8 @@ pub(super) fn display_can_stay_awake(display: u32) -> bool {
     let Some(session) = OwnedCf::new(unsafe { CGSessionCopyCurrentDictionary() }) else {
         return false;
     };
-    // These dictionary keys are strings, rather than exported framework symbols.
-    let Some(user) = session.get(c"kCGSessionUserIDKey") else {
+    // Use the dictionary values of the CoreGraphics session key macros.
+    let Some(user) = session.get(c"kCGSSessionUserIDKey") else {
         return false;
     };
     if user.is_null() {
@@ -116,7 +116,7 @@ pub(super) fn display_can_stay_awake(display: u32) -> bool {
     let mut uid = 0i64;
     const SINT64: isize = 4;
     unsafe {
-        session.get(c"kCGSessionOnConsoleKey") == Some(kCFBooleanTrue)
+        session.get(c"kCGSSessionOnConsoleKey") == Some(kCFBooleanTrue)
             && session.get(c"kCGSessionLoginDoneKey") == Some(kCFBooleanTrue)
             && session
                 .get(c"CGSSessionScreenIsLocked")
