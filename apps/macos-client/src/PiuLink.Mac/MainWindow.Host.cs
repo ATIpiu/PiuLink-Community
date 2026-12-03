@@ -991,10 +991,19 @@ public sealed partial class MainWindow
                 var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
                 {
                     Title = "选择要发布的 Mac 应用",
-                    FileTypeFilter = [new FilePickerFileType("macOS 应用") { Patterns = ["*.app"] }]
+                    FileTypeFilter = [new FilePickerFileType("macOS 应用")
+                    {
+                        Patterns = ["*.app"],
+                        AppleUniformTypeIdentifiers = ["com.apple.application-bundle"]
+                    }]
                 });
-                if (closed || files.Count != 1 || !files[0].Path.IsFile) return;
-                path.Text = files[0].Path.LocalPath;
+                if (closed || files.Count != 1) return;
+                if (files[0].TryGetLocalPath() is not { } bundle)
+                {
+                    hint.Text = "请选择本机上的 Mac 应用。";
+                    return;
+                }
+                path.Text = Path.TrimEndingDirectorySeparator(bundle);
                 if (string.IsNullOrWhiteSpace(name.Text)) name.Text = Path.GetFileNameWithoutExtension(AppPath());
             }
             catch (Exception error)
