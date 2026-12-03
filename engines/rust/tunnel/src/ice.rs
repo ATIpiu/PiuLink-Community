@@ -1,11 +1,12 @@
 use crate::{Role, SocketBinder};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{
     collections::HashSet,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -15,14 +16,21 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use webrtc_ice::{
     agent::{agent_config::AgentConfig, Agent},
-    candidate::{candidate_base::unmarshal_candidate, Candidate, CandidateType},
+    candidate::{
+        candidate_base::{unmarshal_candidate, CandidateBaseConfig},
+        candidate_server_reflexive::CandidateServerReflexiveConfig,
+        Candidate, CandidateType,
+    },
     mdns::MulticastDnsMode,
     network_type::NetworkType,
     udp_mux::{UDPMuxDefault, UDPMuxParams},
     udp_network::UDPNetwork,
     url::Url,
 };
-use webrtc_util::Conn;
+use webrtc_util::{
+    vnet::{interface::Interface, net::Net},
+    Conn,
+};
 use zeroize::Zeroize;
 
 const MAX_CANDIDATES: usize = 24;
@@ -140,23 +148,23 @@ pub async fn rendezvous(
     allow_loopback_test: bool,
     stopping: Arc<AtomicBool>,
 ) -> Result<Path, String> {
-    let urls = if allow_loopback_test {
-        Vec::new()
+    let stun_host = if allow_loopback_test {
+        None
+    } else if base == DEFAULT_SERVICE {
+        Some("172.245.182.117".to_owned())
     } else {
-        let stun_host = if base == DEFAULT_SERVICE {
-            "172.245.182.117".to_owned()
-        } else {
+        Some(
             ureq::http::Uri::try_from(base)
                 .ok()
                 .and_then(|uri| uri.host().map(str::to_owned))
-                .ok_or_else(|| "invalid service base URI".to_string())?
-        };
-        vec![Url::parse_url(&format!("stun:{stun_host}:3478"))
-            .map_err(|e| format!("invalid STUN URI: {e}"))?]
+                .ok_or_else(|| "invalid service base URI".to_string())?,
+        )
     };
 
     let mut udp_mux_holder = None;
-    let udp_network = if let Some((_iface, binder)) = bound {
+    let mut custom_net = None;
+    let mut bound_srflx = None;
+    let udp_network = if let Some((iface, binder)) = bound {
         let std_sock = std::net::UdpSocket::bind("0.0.0.0:0")
             .map_err(|e| format!("bind direct UDP socket: {e}"))?;
         std_sock
@@ -173,11 +181,37 @@ pub async fn rendezvous(
         }
         let tokio_sock = tokio::net::UdpSocket::from_std(std_sock)
             .map_err(|e| format!("wrap tokio UDP socket: {e}"))?;
+        let local_port = tokio_sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        let stun_server = if let Some(ref host) = stun_host {
+            resolve_stun_ipv4(host, 3478).await
+        } else {
+            None
+        };
+        let srflx = if let Some(server) = stun_server {
+            probe_stun_ipv4(&tokio_sock, server).await
+        } else {
+            None
+        };
+        let local_v4 = stun_server
+            .and_then(|server| probe_bound_local_ipv4(binder, server))
+            .or_else(|| srflx.map(|addr| addr.ip()));
+        custom_net = Some(ensure_bound_interface_net(iface, local_v4));
+        bound_srflx = srflx.map(|addr| (addr, local_v4, local_port));
+
         let mux = UDPMuxDefault::new(UDPMuxParams::new(tokio_sock));
         udp_mux_holder = Some(mux.clone());
         UDPNetwork::Muxed(mux)
     } else {
         UDPNetwork::default()
+    };
+
+    let urls = if bound.is_some() {
+        Vec::new()
+    } else if let Some(ref host) = stun_host {
+        vec![Url::parse_url(&format!("stun:{host}:3478"))
+            .map_err(|e| format!("invalid STUN URI: {e}"))?]
+    } else {
+        Vec::new()
     };
 
     let iface_only = bound.map(|(iface, _)| iface.to_owned());
@@ -198,15 +232,26 @@ pub async fn rendezvous(
         Arc::new(Some(Box::new(usable)))
     };
 
+    let network_types = if bound.is_some() {
+        vec![NetworkType::Udp4]
+    } else {
+        vec![NetworkType::Udp4, NetworkType::Udp6]
+    };
+
     let agent = Agent::new(AgentConfig {
         urls,
-        network_types: vec![NetworkType::Udp4, NetworkType::Udp6],
+        network_types,
         candidate_types: vec![CandidateType::Host, CandidateType::ServerReflexive],
         interface_filter,
         ip_filter,
         udp_network,
+        net: custom_net,
         include_loopback: allow_loopback_test,
         multicast_dns_mode: MulticastDnsMode::Disabled,
+        check_interval: Duration::from_millis(100),
+        host_acceptance_min_wait: Some(Duration::ZERO),
+        srflx_acceptance_min_wait: Some(Duration::from_millis(150)),
+        prflx_acceptance_min_wait: Some(Duration::from_millis(300)),
         ..Default::default()
     })
     .await
@@ -232,6 +277,7 @@ pub async fn rendezvous(
         role,
         host_fingerprint,
         bound.is_some(),
+        bound_srflx,
         allow_loopback_test,
         stopping,
         gathered,
@@ -267,6 +313,7 @@ async fn exchange_and_connect(
     role: Role,
     host_fingerprint: Option<&str>,
     bound_bearer: bool,
+    bound_srflx: Option<(SocketAddr, Option<IpAddr>, u16)>,
     allow_loopback: bool,
     stopping: Arc<AtomicBool>,
     gathered: oneshot::Receiver<()>,
@@ -280,7 +327,19 @@ async fn exchange_and_connect(
         .get_local_candidates()
         .await
         .map_err(|e| format!("read ICE candidates: {e}"))?;
-    let candidates = selected_candidates(local_cands, allow_loopback);
+    let mut candidates = selected_candidates(local_cands, allow_loopback);
+    if let Some((srflx, rel_ip, rel_port)) = bound_srflx {
+        if usable(srflx.ip()) {
+            if let Some(line) = marshal_srflx_candidate(srflx, rel_ip, rel_port) {
+                if !candidates.iter().any(|c| c == &line) {
+                    if candidates.len() >= MAX_CANDIDATES {
+                        candidates.pop();
+                    }
+                    candidates.insert(0, line);
+                }
+            }
+        }
+    }
     if candidates.is_empty() {
         return Err("no direct UDP candidates on physical interfaces".into());
     }
@@ -394,7 +453,7 @@ async fn exchange(
                 Ok(res) => return Err(format!("ICE signaling HTTP {}", res.status())),
                 Err(e) => return Err(format!("ICE signaling unavailable: {e}")),
             }
-            std::thread::sleep(Duration::from_millis(350));
+            std::thread::sleep(Duration::from_millis(150));
         }
         Err("ICE signaling cancelled".into())
     })
@@ -479,5 +538,241 @@ fn usable(ip: IpAddr) -> bool {
                 && !(a == 198 && matches!(b, 18 | 19))
         }
         IpAddr::V6(ip) => ip.octets()[0] >> 5 == 1 || ip.is_unique_local(),
+    }
+}
+
+async fn resolve_stun_ipv4(host: &str, port: u16) -> Option<SocketAddr> {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Some(SocketAddr::new(IpAddr::V4(ip), port));
+    }
+    tokio::net::lookup_host((host, port))
+        .await
+        .ok()?
+        .find(|addr| addr.is_ipv4())
+}
+
+fn probe_bound_local_ipv4(binder: &SocketBinder, target: SocketAddr) -> Option<IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        binder(sock.as_raw_fd()).ok()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = binder;
+    }
+    sock.connect(target).ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_ipv4() && usable(ip) {
+        Some(ip)
+    } else {
+        None
+    }
+}
+
+fn ensure_bound_interface_net(iface: &str, fallback_ip: Option<IpAddr>) -> Arc<Net> {
+    let mut net = Net::new(None);
+    if let Net::Ifs(ref mut ifs) = net {
+        let has_usable_v4 = ifs.iter().any(|entry| {
+            entry.name() == iface
+                && entry
+                    .addrs()
+                    .iter()
+                    .any(|net_addr| net_addr.addr().is_ipv4() && usable(net_addr.addr()))
+        });
+        if !has_usable_v4 {
+            if let Some(ip) = fallback_ip.filter(|ip| ip.is_ipv4() && usable(*ip)) {
+                if let Ok(ipnet) = Interface::convert(
+                    SocketAddr::new(ip, 0),
+                    Some(SocketAddr::new(Ipv4Addr::new(255, 255, 255, 255).into(), 0)),
+                ) {
+                    if let Some(existing) = ifs.iter_mut().find(|entry| entry.name() == iface) {
+                        existing.add_addr(ipnet);
+                    } else {
+                        ifs.push(Interface::new(iface.to_owned(), vec![ipnet]));
+                    }
+                }
+            }
+        }
+    }
+    Arc::new(net)
+}
+
+fn marshal_srflx_candidate(
+    srflx: SocketAddr,
+    rel_ip: Option<IpAddr>,
+    rel_port: u16,
+) -> Option<String> {
+    let rel = rel_ip
+        .filter(|ip| ip.is_ipv4())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let config = CandidateServerReflexiveConfig {
+        base_config: CandidateBaseConfig {
+            network: "udp".into(),
+            address: srflx.ip().to_string(),
+            port: srflx.port(),
+            component: 1,
+            ..Default::default()
+        },
+        rel_addr: rel.to_string(),
+        rel_port,
+    };
+    config
+        .new_candidate_server_reflexive()
+        .ok()
+        .map(|candidate| candidate.marshal())
+}
+
+async fn probe_stun_ipv4(sock: &tokio::net::UdpSocket, server: SocketAddr) -> Option<SocketAddr> {
+    let mut txid = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut txid);
+    let mut req = [0u8; 20];
+    req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+    req[2..4].copy_from_slice(&0u16.to_be_bytes());
+    req[4..8].copy_from_slice(&0x2112_a442u32.to_be_bytes());
+    req[8..20].copy_from_slice(&txid);
+
+    let mut buf = [0u8; 512];
+    for wait_ms in [150u64, 250, 400, 500] {
+        if sock.send_to(&req, server).await.is_err() {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, _src))) => {
+                    if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid) {
+                        return Some(mapped);
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+    None
+}
+
+fn parse_stun_binding_response(packet: &[u8], txid: &[u8; 12]) -> Option<SocketAddr> {
+    if packet.len() < 20
+        || packet[0..2] != [0x01, 0x01]
+        || packet[4..8] != [0x21, 0x12, 0xa4, 0x42]
+        || packet[8..20] != txid[..]
+    {
+        return None;
+    }
+    let msg_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    let end = 20usize.checked_add(msg_len)?.min(packet.len());
+    let mut mapped_fallback = None;
+    let mut pos = 20usize;
+    while pos + 4 <= end {
+        let attr_type = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let attr_len = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]) as usize;
+        let val_start = pos + 4;
+        let Some(val_end) = val_start.checked_add(attr_len) else {
+            break;
+        };
+        if val_end > end {
+            break;
+        }
+        let val = &packet[val_start..val_end];
+        if attr_type == 0x0020 && val.len() >= 8 && val[1] == 0x01 {
+            let port = u16::from_be_bytes([val[2], val[3]]) ^ 0x2112;
+            let ip = Ipv4Addr::new(
+                val[4] ^ 0x21,
+                val[5] ^ 0x12,
+                val[6] ^ 0xa4,
+                val[7] ^ 0x42,
+            );
+            return Some(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+        if attr_type == 0x0001 && val.len() >= 8 && val[1] == 0x01 && mapped_fallback.is_none() {
+            let port = u16::from_be_bytes([val[2], val[3]]);
+            let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
+            mapped_fallback = Some(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+        pos = val_start + ((attr_len + 3) & !3);
+    }
+    mapped_fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stun_probe_parses_xor_mapped_and_mapped_ipv4() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let srv = tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            let (n, peer) = server.recv_from(&mut req).await.unwrap();
+            assert_eq!(n, 20);
+            let mut resp = [0u8; 32];
+            resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+            resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+            resp[4..8].copy_from_slice(&0x2112_a442u32.to_be_bytes());
+            resp[8..20].copy_from_slice(&req[8..20]);
+            // XOR-MAPPED-ADDRESS for 203.0.113.45:54321
+            resp[20..22].copy_from_slice(&0x0020u16.to_be_bytes());
+            resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+            resp[24] = 0;
+            resp[25] = 0x01;
+            resp[26..28].copy_from_slice(&(54321u16 ^ 0x2112).to_be_bytes());
+            resp[28..32].copy_from_slice(&[203 ^ 0x21, 0 ^ 0x12, 113 ^ 0xa4, 45 ^ 0x42]);
+            server.send_to(&resp, peer).await.unwrap();
+        });
+
+        let mapped = probe_stun_ipv4(&client, server_addr).await;
+        srv.await.unwrap();
+        assert_eq!(
+            mapped,
+            Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 45)),
+                54321
+            ))
+        );
+
+        let txid = [7u8; 12];
+        let mut mapped_resp = [0u8; 32];
+        mapped_resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+        mapped_resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+        mapped_resp[4..8].copy_from_slice(&0x2112_a442u32.to_be_bytes());
+        mapped_resp[8..20].copy_from_slice(&txid);
+        mapped_resp[20..22].copy_from_slice(&0x0001u16.to_be_bytes());
+        mapped_resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+        mapped_resp[24] = 0;
+        mapped_resp[25] = 0x01;
+        mapped_resp[26..28].copy_from_slice(&40001u16.to_be_bytes());
+        mapped_resp[28..32].copy_from_slice(&[198, 51, 100, 9]);
+        assert_eq!(
+            parse_stun_binding_response(&mapped_resp, &txid),
+            Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+                40001
+            ))
+        );
+    }
+
+    #[test]
+    fn bound_srflx_candidate_marshals_and_roundtrips() {
+        let srflx = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 45)), 54321);
+        let line = marshal_srflx_candidate(
+            srflx,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))),
+            43210,
+        )
+        .expect("marshal srflx");
+        let parsed = unmarshal_candidate(&line).expect("unmarshal srflx");
+        assert_eq!(parsed.candidate_type(), CandidateType::ServerReflexive);
+        assert_eq!(parsed.address(), "203.0.113.45");
+        assert_eq!(parsed.port(), 54321);
+        assert!(eligible(&parsed, false));
     }
 }

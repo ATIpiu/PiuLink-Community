@@ -13,11 +13,22 @@ pub fn bind_android_socket(network: u64, fd: c_int) -> io::Result<()> {
     type SetSockNetworkFn = unsafe extern "C" fn(u64, c_int) -> c_int;
     static FN_PTR: std::sync::OnceLock<Option<SetSockNetworkFn>> = std::sync::OnceLock::new();
     let func = *FN_PTR.get_or_init(|| unsafe {
-        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"android_setsocknetwork".as_ptr());
+        let mut sym = libc::dlsym(libc::RTLD_DEFAULT, c"android_setsocknetwork".as_ptr());
+        if sym.is_null() {
+            let handle = libc::dlopen(
+                c"libandroid.so".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
+            if !handle.is_null() {
+                sym = libc::dlsym(handle, c"android_setsocknetwork".as_ptr());
+            }
+        }
         if sym.is_null() {
             None
         } else {
-            Some(std::mem::transmute::<*mut libc::c_void, SetSockNetworkFn>(sym))
+            Some(std::mem::transmute::<*mut libc::c_void, SetSockNetworkFn>(
+                sym,
+            ))
         }
     });
     let Some(f) = func else {
@@ -30,7 +41,7 @@ pub fn bind_android_socket(network: u64, fd: c_int) -> io::Result<()> {
     if rc == 0 {
         Ok(())
     } else {
-        Err(io::Error::from_raw_os_error(-rc))
+        Err(io::Error::last_os_error())
     }
 }
 

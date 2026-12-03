@@ -40,7 +40,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io
 ureq = { version = "3.5", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 webrtc-ice = "0.17.3"
-webrtc-util = { version = "0.17.3", default-features = false, features = ["conn"] }
+webrtc-util = { version = "0.17.3", default-features = false, features = ["conn", "vnet"] }
 x509-parser = "0.18"
 zeroize = "1"
 
