@@ -62,6 +62,7 @@ def main():
         apply_patch("live-mode-preference")
         apply_patch("shared-rust-session")
         apply_patch("companion-port")
+        apply_patch("manual-host-port")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m"):
