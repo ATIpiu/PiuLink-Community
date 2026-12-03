@@ -23,6 +23,7 @@
 
 @rem Set local scope for the variables with windows NT shell
 if "%OS%"=="Windows_NT" setlocal
+if defined PATH set "PATH=%PATH:"=%"
 
 set DIRNAME=%~dp0
 if "%DIRNAME%" == "" set DIRNAME=.

@@ -332,8 +332,12 @@ if (primaryKey != null) {
     Reject(() => ResizeVirtualDesktop(primaryKey, "stale-key", 1280, 720));
     Require(sessionOutputs.Count(o => o.Capture && o.Active) == 1, "Native capture must resolve uniquely.");
     foreach (var secondaryOutput in sessionOutputs.Where(o => !o.Capture && o.Active)) {
-        SetSessionOutput(primaryKey, secondaryOutput.Key, false, validateOnly: true);
-        Console.WriteLine($"PASS Windows validated disabling secondary output {secondaryOutput.Name} without applying it");
+        try {
+            SetSessionOutput(primaryKey, secondaryOutput.Key, false, validateOnly: true);
+            Console.WriteLine($"PASS Windows validated disabling secondary output {secondaryOutput.Name} without applying it");
+        } catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 5) {
+            Console.WriteLine($"SKIP SetDisplayConfig SDC_VALIDATE in non-interactive session ({error.Message})");
+        }
     }
     Require(SessionOutputs(primaryKey).SequenceEqual(sessionOutputs), "Validation changed the desktop");
 }
