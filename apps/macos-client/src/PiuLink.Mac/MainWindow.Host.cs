@@ -64,6 +64,7 @@ public sealed partial class MainWindow
         var refreshDevices = new Button { Content = "刷新设备", MinHeight = 40 };
         var toggleDevice = new Button { Content = "停用设备", MinHeight = 40 };
         var revokeDevice = new Button { Content = "撤销配对", MinHeight = 40 };
+        var revokeAllDevices = new Button { Content = "撤销全部配对", MinHeight = 40 };
         var sessionState = new TextBlock { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
         var sessionPeer = new SelectableTextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         var sessionHint = HostHint(string.Empty);
@@ -172,6 +173,7 @@ public sealed partial class MainWindow
             bool manageDevices = running && !changing && !updatingDevices;
             pairedDevices.IsEnabled = manageDevices && pairedDevices.Items.Count != 0;
             refreshDevices.IsEnabled = manageDevices;
+            revokeAllDevices.IsEnabled = manageDevices && pairedDevices.Items.Count != 0;
             RefreshDeviceSelection();
             if (!running && !changing)
             {
@@ -309,13 +311,13 @@ public sealed partial class MainWindow
             }
         }
 
-        async Task UpdateDeviceListAsync(MacHostDevice? device = null, bool? enabled = null)
+        async Task UpdateDeviceListAsync(MacHostDevice? device = null, bool? enabled = null, bool revokeAll = false)
         {
             if (closed || changing || updatingDevices || !host.IsRunning) return;
             updatingDevices = true;
             var selectedId = (pairedDevices.SelectedItem as MacHostDevice)?.Id;
             observedPairingRevision = host.PairingRevision;
-            string action = device is null ? "读取设备" : enabled switch
+            string action = revokeAll ? "撤销全部配对" : device is null ? "读取设备" : enabled switch
             {
                 true => "启用设备",
                 false => "停用设备",
@@ -325,17 +327,26 @@ public sealed partial class MainWindow
             RefreshHostState();
             try
             {
-                var devices = await host.UpdateDevicesAsync(device?.Id, lifetime.Token, enabled);
+                var devices = revokeAll
+                    ? await host.RevokeAllDevicesAsync(lifetime.Token)
+                    : await host.UpdateDevicesAsync(device?.Id, lifetime.Token, enabled);
                 if (closed) return;
                 pairedDevices.ItemsSource = devices;
                 pairedDevices.SelectedItem = devices.FirstOrDefault(item => item.Id == selectedId);
-                devicesHint.Text = device is not null ? enabled switch
+                devicesHint.Text = revokeAll ? "已撤销全部设备配对。"
+                    : device is not null ? enabled switch
                 {
                     true => $"已启用「{device.DisplayName}」。",
                     false => $"已停用「{device.DisplayName}」。",
                     null => $"已撤销「{device.DisplayName}」的配对。"
                 }
                     : devices.Count == 0 ? "还没有已配对设备。" : $"已配对 {devices.Count} 台设备。";
+                if (revokeAll)
+                {
+                    await UpdateSessionAsync();
+                    await refreshInvites();
+                    await refreshFiles();
+                }
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             catch (Exception error)
@@ -618,6 +629,16 @@ public sealed partial class MainWindow
             if (approved && pairedDevices.SelectedItem is MacHostDevice current && current.Id == device.Id)
                 await UpdateDeviceListAsync(device);
         };
+        revokeAllDevices.Click += async (_, _) =>
+        {
+            if (!revokeAllDevices.IsEnabled) return;
+            int count = pairedDevices.Items.Count;
+            bool approved = await ConfirmAsync(this, "撤销全部配对",
+                $"撤销这台 Mac 的全部设备配对（当前列表 {count} 台）？正在进行的串流将断开，所有设备需要重新配对。",
+                "撤销全部配对");
+            if (approved && revokeAllDevices.IsEnabled)
+                await UpdateDeviceListAsync(revokeAll: true);
+        };
         async Task DisconnectSessionAsync()
         {
             if (!disconnectSession.IsEnabled || activeSession is not { } session) return;
@@ -674,7 +695,7 @@ public sealed partial class MainWindow
         var network = new Control[]
         {
             inviteCard, accessCard, pinCard,
-            Card("已配对设备", devicesHint, Label("设备", pairedDevices), Flow(refreshDevices, toggleDevice, revokeDevice)),
+            Card("已配对设备", devicesHint, Label("设备", pairedDevices), Flow(refreshDevices, toggleDevice, revokeDevice, revokeAllDevices)),
             filesCard, CreateHostWakeCard(),
         };
         var diagnostics = new Control[]

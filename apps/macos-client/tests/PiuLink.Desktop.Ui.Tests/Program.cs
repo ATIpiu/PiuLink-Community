@@ -194,7 +194,7 @@ internal static class Program
                       !Control<Button>("取消发布").IsEnabled,
                     "Mac published-app management requires a running Host");
                 Check(!Control<Button>("刷新设备").IsEnabled && !Control<Button>("停用设备").IsEnabled &&
-                      !Control<Button>("撤销配对").IsEnabled,
+                      !Control<Button>("撤销配对").IsEnabled && !Control<Button>("撤销全部配对").IsEnabled,
                     "paired-device management requires a running host and a selected device");
                 Check(window.GetVisualDescendants().OfType<ComboBox>().Any(combo =>
                         combo.SelectedItem?.ToString() == "主屏幕（自动）"),

@@ -416,19 +416,31 @@ internal sealed class MacHostRuntime : IDisposable
         finally { lifecycle.Release(); }
     }
 
-    internal async Task<IReadOnlyList<MacHostDevice>> UpdateDevicesAsync(Guid? device, CancellationToken cancellationToken,
-        bool? enabled = null)
+    internal Task<IReadOnlyList<MacHostDevice>> UpdateDevicesAsync(Guid? device, CancellationToken cancellationToken,
+        bool? enabled = null) => RequestDevicesAsync(request => (device, enabled) switch
+        {
+            (null, null) => $"devices {request:D}",
+            (Guid id, null) => $"unpair {request:D} {id:D}",
+            (Guid id, bool access) => $"device-enabled {request:D} {id:D} {(access ? "true" : "false")}",
+            _ => throw new ArgumentException("设备状态更改需要指定设备。", nameof(device))
+        }, cancellationToken);
+
+    internal Task<IReadOnlyList<MacHostDevice>> RevokeAllDevicesAsync(CancellationToken cancellationToken) =>
+        RequestDevicesAsync(request => $"unpair-all {request:D}", cancellationToken);
+
+    private async Task<IReadOnlyList<MacHostDevice>> RequestDevicesAsync(Func<Guid, string> command,
+        CancellationToken cancellationToken)
     {
         try
         {
-            var reply = await RequestAdminAsync<DeviceReply>(DeviceReplyPrefix, request => (device, enabled) switch
+            var reply = await RequestAdminAsync<DeviceReply>(DeviceReplyPrefix, command, TimeSpan.FromSeconds(12),
+                cancellationToken).ConfigureAwait(false);
+            if (!reply.Ok) throw new IOException(reply.Error switch
             {
-                (null, null) => $"devices {request:D}",
-                (Guid id, null) => $"unpair {request:D} {id:D}",
-                (Guid id, bool access) => $"device-enabled {request:D} {id:D} {(access ? "true" : "false")}",
-                _ => throw new ArgumentException("设备状态更改需要指定设备。", nameof(device))
-            }, TimeSpan.FromSeconds(12), cancellationToken).ConfigureAwait(false);
-            if (!reply.Ok) throw new IOException(reply.Error ?? "主机未接受设备管理请求。");
+                "bulk_revocation_pending" => "主机将停止，并在下次启动时继续撤销。",
+                "bulk_revocation_unavailable" => "主机暂时无法保存本次撤销操作。",
+                _ => reply.Error ?? "主机未接受设备管理请求。",
+            });
             if (reply.Devices is not { } devices ||
                 devices.Any(device => device is null || device.Id == Guid.Empty) ||
                 devices.Select(device => device.Id).Distinct().Count() != devices.Length)
