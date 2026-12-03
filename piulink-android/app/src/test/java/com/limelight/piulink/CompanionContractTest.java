@@ -212,9 +212,13 @@ public class CompanionContractTest {
         JSONObject physicalResize = new JSONObject()
                 .put("captureDesktop", new JSONObject().put("key", "phys-1")
                         .put("current", new JSONObject().put("width", 1920).put("height", 1080).put("fps", 60)))
+                .put("virtualDesktop", new JSONObject().put("key", "vdd-ext")
+                        .put("current", new JSONObject().put("width", 1920).put("height", 1080).put("fps", 60)))
                 .put("outputs", new JSONArray()
-                        .put(new JSONObject().put("key", "phys-1").put("virtual", false).put("capture", true)));
+                        .put(new JSONObject().put("key", "phys-1").put("virtual", false).put("capture", true))
+                        .put(new JSONObject().put("key", "vdd-ext").put("virtual", true).put("capture", false)));
         assertFalse(SessionDisplayControls.isVirtualDesktopResult(physicalResize, "phys-1"));
+        assertFalse(SessionDisplayControls.isVirtualDesktopResult(physicalResize, ""));
 
         java.util.List<DisplayInventoryClient.Mode> modes = java.util.Arrays.asList(
                 new DisplayInventoryClient.Mode(1920, 1080, 60),

@@ -80,6 +80,10 @@ impl AudioSink for CAudioSink {
 
 struct CPlatformBridge(PlClientCallbacks);
 
+static ACTIVE_C_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TERMINATION_THREADS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
 impl ClientPlatformBridge for CPlatformBridge {
     fn cl_stage_starting(&self, stage: i32) {
         if let Some(cb) = self.0.stage_starting {
@@ -102,13 +106,22 @@ impl ClientPlatformBridge for CPlatformBridge {
         }
     }
     fn cl_connection_terminated_async(&self, error_code: i32) {
+        if !ACTIVE_C_SESSION.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let ctx_addr = self.0.context as usize;
         let func = self.0.connection_terminated;
-        std::thread::spawn(move || {
-            if let Some(f) = func {
-                f(ctx_addr as *mut c_void, error_code);
+        let handle = std::thread::spawn(move || {
+            if ACTIVE_C_SESSION.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(f) = func {
+                    f(ctx_addr as *mut c_void, error_code);
+                }
             }
         });
+        if let Ok(mut list) = TERMINATION_THREADS.lock() {
+            list.retain(|h| !h.is_finished());
+            list.push(handle);
+        }
     }
     fn cl_rumble(&self, controller: u16, low_freq: u16, high_freq: u16) {
         if let Some(cb) = self.0.rumble {
@@ -242,7 +255,8 @@ pub unsafe extern "C" fn pl_client_engine_start(cfg: *const PlClientStartConfig)
     let Some(app_version) = opt_cstr(c.app_version) else {
         return -1;
     };
-    session::start_connection(StartParams {
+    ACTIVE_C_SESSION.store(true, std::sync::atomic::Ordering::Release);
+    let rc = session::start_connection(StartParams {
         address,
         app_version,
         rtsp_session_url: opt_cstr(c.rtsp_session_url),
@@ -261,12 +275,27 @@ pub unsafe extern "C" fn pl_client_engine_start(cfg: *const PlClientStartConfig)
         video_capabilities: c.video_capabilities,
         color_space: c.color_space,
         color_range: c.color_range,
-    })
+    });
+    if rc != 0 {
+        ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
+    }
+    rc
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_stop() {
+    ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
     session::stop_connection();
+    let handles: Vec<_> = TERMINATION_THREADS
+        .lock()
+        .map(|mut g| g.drain(..).collect())
+        .unwrap_or_default();
+    let current_id = std::thread::current().id();
+    for h in handles {
+        if h.thread().id() != current_id {
+            let _ = h.join();
+        }
+    }
 }
 
 #[no_mangle]

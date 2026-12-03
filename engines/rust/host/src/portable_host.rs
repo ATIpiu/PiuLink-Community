@@ -119,7 +119,9 @@ impl PortableHost {
     ) -> Result<()> {
         let mut buf = [0u8; 16384];
         let mut used = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let header_end = loop {
+            ensure!(std::time::Instant::now() < deadline, "HTTP header read timed out");
             let n = stream.read(&mut buf[used..])?;
             if n == 0 {
                 return Ok(());
@@ -197,7 +199,7 @@ impl PortableHost {
                 }
                 let rtsp_port = self.port + 21;
                 let stopped = Arc::new(AtomicBool::new(false));
-                *self.pending_session.lock().unwrap() = Some(PortableSession {
+                if let Some(prev) = self.pending_session.lock().unwrap().replace(PortableSession {
                     ri_key,
                     ri_key_id,
                     width,
@@ -205,7 +207,9 @@ impl PortableHost {
                     fps,
                     bitrate_kbps: 10_000,
                     stopped,
-                });
+                }) {
+                    prev.stopped.store(true, Ordering::Release);
+                }
                 self.current_app.store(Self::desktop_id(), Ordering::Release);
                 let field = if path == "/resume" { "resume" } else { "gamesession" };
                 let host_fmt = match local.ip() {
@@ -265,7 +269,14 @@ impl PortableHost {
         let (tls_cfg, _) = self.identity.tls()?;
         let conn = ServerConnection::new(tls_cfg)?;
         let mut tls_stream = StreamOwned::new(conn, socket);
-        tls_stream.flush()?;
+        let hs_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while tls_stream.conn.is_handshaking() {
+            ensure!(std::time::Instant::now() < hs_deadline, "TLS handshake timed out");
+            let (rd, wr) = tls_stream.conn.complete_io(&mut tls_stream.sock)?;
+            if rd == 0 && wr == 0 && tls_stream.conn.is_handshaking() {
+                anyhow::bail!("TLS handshake EOF");
+            }
+        }
         let peer_cert = tls_stream
             .conn
             .peer_certificates()

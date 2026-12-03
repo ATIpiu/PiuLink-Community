@@ -19,14 +19,18 @@ import org.junit.runner.RunWith;
 /** Real-device regression for stream overlays and the monitor picker. */
 @RunWith(AndroidJUnit4.class)
 public final class StreamOverlayDeviceTest {
-    private static final String RELEASE_PACKAGE = "labs.atipiu.piulink";
+    private static String targetPackage() {
+        return InstrumentationRegistry.getInstrumentation().getTargetContext().getPackageName();
+    }
+
     private static final long TIMEOUT = 15_000;
 
     @Test(timeout = 90_000)
     public void overlaysDismissOutsideAndVirtualModeControlsStayInline() throws Exception {
+        String pkg = targetPackage();
         UiDevice device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation());
-        device.executeShellCommand("am force-stop " + RELEASE_PACKAGE);
-        device.executeShellCommand("monkey -p " + RELEASE_PACKAGE +
+        device.executeShellCommand("am force-stop " + pkg);
+        device.executeShellCommand("monkey -p " + pkg +
                 " -c android.intent.category.LAUNCHER 1");
 
         UiObject2 computer = device.wait(Until.findObject(By.textContains(androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("piulinkTestHost", "PiuLink-QA"))), TIMEOUT);
@@ -37,7 +41,7 @@ public final class StreamOverlayDeviceTest {
         desktop.click();
 
         UiObject2 rightHandle = device.wait(Until.findObject(
-                By.res(RELEASE_PACKAGE, "shortcutRailHandle")), TIMEOUT);
+                By.res(pkg, "shortcutRailHandle")), TIMEOUT);
         assertNotNull("Stream did not reach the shortcut rail", rightHandle);
         rightHandle.click();
         assertNotNull("Alt + Tab must be a horizontal shortcut label",
@@ -46,14 +50,14 @@ public final class StreamOverlayDeviceTest {
         assertTrue("Outside tap did not close the shortcut rail",
                 device.wait(Until.gone(By.textContains("Alt + Tab")), 3_000));
 
-        UiObject2 leftHandle = device.findObject(By.res(RELEASE_PACKAGE, "streamMenuHandle"));
+        UiObject2 leftHandle = device.findObject(By.res(pkg, "streamMenuHandle"));
         assertNotNull(leftHandle);
         leftHandle.click();
         assertNotNull("Left stream menu did not open",
                 device.wait(Until.findObject(By.textContains("串流操作")), 3_000));
         UiObject2 mic = device.wait(Until.findObject(By.desc("开启远端麦克风")), 3_000);
         assertNotNull("The remote microphone must start off and be reachable before scrolling", mic);
-        UiObject2 menuScroll = device.findObject(By.res(RELEASE_PACKAGE, "streamMenuScroll"));
+        UiObject2 menuScroll = device.findObject(By.res(pkg, "streamMenuScroll"));
         assertNotNull(menuScroll);
         for (int i = 0; i < 5 && !device.hasObject(By.desc("断开连接")); i++)
             menuScroll.scroll(androidx.test.uiautomator.Direction.DOWN, 0.8f);
@@ -62,7 +66,7 @@ public final class StreamOverlayDeviceTest {
         assertTrue("Outside tap did not close the stream menu",
                 device.wait(Until.gone(By.textContains("串流操作")), 3_000));
 
-        device.findObject(By.res(RELEASE_PACKAGE, "streamMenuHandle")).click();
+        device.findObject(By.res(pkg, "streamMenuHandle")).click();
         UiObject2 monitor = device.wait(Until.findObject(By.desc("屏幕设置")), 3_000);
         assertNotNull("Display settings action was not visible in the stream menu", monitor);
         monitor.click();

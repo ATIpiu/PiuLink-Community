@@ -688,6 +688,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             }
 
             menu.add(Menu.NONE, FULL_APP_LIST_ID, 4, getResources().getString(R.string.pcview_menu_app_list));
+            menu.add(Menu.NONE, UNPAIR_ID, 4, getResources().getString(R.string.pcview_menu_unpair_pc));
         }
 
         menu.add(Menu.NONE, TEST_NETWORK_ID, 5, getResources().getString(R.string.pcview_menu_connection_assistant));
