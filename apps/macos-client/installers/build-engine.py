@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[3]
 CORE = ROOT / "engines/rust/integration/portable"
 
 
-def run(*args, cwd=None):
-    subprocess.run(args, cwd=cwd, check=True)
+def run(*args, cwd=None, env=None):
+    subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
 def brand_engine(source, iconset):
@@ -56,13 +56,16 @@ def brand_engine(source, iconset):
 def compile_receiver(source, build, out):
     build.mkdir()
     qmake_options = ["QMAKE_APPLE_DEVICE_ARCHS=x86_64 arm64"]
+    make_env = None
     if sdk := os.environ.get("SDKROOT"):
         sdk_path = subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True).strip()
         sdk_version = subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-version"], text=True).strip()
         qmake_options.extend((f"QMAKE_MAC_SDK.macosx.Path={sdk_path}",
                               f"QMAKE_MAC_SDK.macosx.SDKVersion={sdk_version}"))
+        # Qt compares against xcrun's default SDK even when qmake was explicitly given another.
+        make_env = dict(os.environ, QT_MAC_SDK_NO_VERSION_CHECK="1")
     run("qmake", source / "moonlight-qt.pro", *qmake_options, cwd=build)
-    run("make", "-j4", "release", cwd=build)
+    run("make", "-j4", "release", cwd=build, env=make_env)
     app = build / "app/PiuLinkStream.app"
     # Check both slices of the actual process before shipping its dependencies.
     binary = app / "Contents/MacOS/PiuLinkStream"
