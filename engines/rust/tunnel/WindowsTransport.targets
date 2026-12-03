@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <DirectTransportBinary>$(MSBuildThisFileDirectory)../../work/direct-tunnel-build/piulink-direct.exe</DirectTransportBinary>
+    <DirectTransportBinary>$(MSBuildThisFileDirectory)../../../work/direct-tunnel-build/piulink-direct.exe</DirectTransportBinary>
   </PropertyGroup>
   <ItemGroup>
     <Content Include="$(DirectTransportBinary)" Link="piulink-direct.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

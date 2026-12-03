@@ -6,7 +6,7 @@ publish = false
 
 [lib]
 path = "android.rs"
-crate-type = ["staticlib"]
+crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 piulink-client-core = { path = "../../client-core" }
@@ -17,6 +17,9 @@ subtle = "2"
 zeroize = "1"
 cbc = "0.1.2"
 aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+piulink-tunnel = { path = "../../tunnel" }
 
 [profile.release]
 opt-level = 3

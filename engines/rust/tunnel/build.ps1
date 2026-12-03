@@ -4,7 +4,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $tunnelRoot = [IO.Path]::GetFullPath($PSScriptRoot)
-$repoRoot = [IO.Path]::GetFullPath((Join-Path $tunnelRoot '..\..'))
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $tunnelRoot '..\..\..'))
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = Join-Path $repoRoot 'work\direct-tunnel-build'
 }

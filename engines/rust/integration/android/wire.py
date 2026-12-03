@@ -6,25 +6,61 @@ import shutil
 import subprocess
 
 TARGETS = {
-    "arm64-v8a": "aarch64-linux-android",
-    "armeabi-v7a": "armv7-linux-androideabi",
-    "x86": "i686-linux-android",
-    "x86_64": "x86_64-linux-android",
+    "arm64-v8a": ("aarch64-linux-android", "aarch64-linux-android26-clang"),
+    "armeabi-v7a": ("armv7-linux-androideabi", "armv7a-linux-androideabi26-clang"),
+    "x86": ("i686-linux-android", "i686-linux-android26-clang"),
+    "x86_64": ("x86_64-linux-android", "x86_64-linux-android26-clang"),
 }
+
+
+def _find_ndk_llvm_bin(project):
+    ndk_version = "27.0.12077973"
+    candidates = []
+    if os.environ.get("ANDROID_NDK_ROOT"):
+        candidates.append(Path(os.environ["ANDROID_NDK_ROOT"]))
+    if os.environ.get("ANDROID_NDK_HOME"):
+        candidates.append(Path(os.environ["ANDROID_NDK_HOME"]))
+    local_props = project / "local.properties"
+    if local_props.is_file():
+        for line in local_props.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("sdk.dir="):
+                raw = line[len("sdk.dir="):].strip().replace("\\:", ":").replace("\\\\", "\\")
+                candidates.append(Path(raw) / "ndk" / ndk_version)
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        if os.environ.get(var):
+            candidates.append(Path(os.environ[var]) / "ndk" / ndk_version)
+    for ndk in candidates:
+        prebuilt = ndk / "toolchains/llvm/prebuilt"
+        if prebuilt.is_dir():
+            for host_dir in sorted(prebuilt.iterdir()):
+                bin_dir = host_dir / "bin"
+                if bin_dir.is_dir():
+                    return bin_dir
+    raise RuntimeError("Could not locate Android NDK 27.0.12077973 LLVM toolchain")
 
 
 def build_archives(project):
     wire = Path(__file__).resolve().parents[1] / "wire"
     core = project / "app/src/main/jni/moonlight-core"
-    native = core / "moonlight-common-c/src"
     suffix = ".exe" if os.name == "nt" else ""
+    clang_suffix = ".cmd" if os.name == "nt" else ""
     cargo = shutil.which("cargo") or Path.home() / ".cargo/bin" / ("cargo" + suffix)
+    llvm_bin = _find_ndk_llvm_bin(project)
+    ar_path = str(llvm_bin / ("llvm-ar" + suffix))
+    env = os.environ.copy()
+    for _abi, (target, clang_base) in TARGETS.items():
+        key = target.replace("-", "_")
+        clang_path = str(llvm_bin / (clang_base + clang_suffix))
+        env[f"CC_{key}"] = clang_path
+        env[f"AR_{key}"] = ar_path
+        env[f"CARGO_TARGET_{key.upper()}_LINKER"] = clang_path
     target_dir = (project / ".rust-build").resolve()
-    for abi, target in TARGETS.items():
+    for abi, (target, _clang_base) in TARGETS.items():
         output = core / "rust-wire" / abi
         output.mkdir(parents=True, exist_ok=True)
         subprocess.run([cargo, "build", "--locked", "--release", "--target", target,
-                        "--manifest-path", wire / "Cargo.toml", "--target-dir", target_dir], check=True)
+                        "--manifest-path", wire / "Cargo.toml", "--target-dir", target_dir],
+                       env=env, check=True)
         shutil.copy2(target_dir / target / "release/libpiulink_wire.a", output)
 
 

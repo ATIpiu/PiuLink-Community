@@ -6,8 +6,32 @@ use jni::{
 };
 use std::{ffi::c_int, io, ptr, sync::Arc};
 
-extern "C" {
-    fn android_setsocknetwork(network: u64, fd: c_int) -> c_int;
+pub fn bind_android_socket(network: u64, fd: c_int) -> io::Result<()> {
+    if network == 0 {
+        return Ok(());
+    }
+    type SetSockNetworkFn = unsafe extern "C" fn(u64, c_int) -> c_int;
+    static FN_PTR: std::sync::OnceLock<Option<SetSockNetworkFn>> = std::sync::OnceLock::new();
+    let func = *FN_PTR.get_or_init(|| unsafe {
+        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"android_setsocknetwork".as_ptr());
+        if sym.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut libc::c_void, SetSockNetworkFn>(sym))
+        }
+    });
+    let Some(f) = func else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "android_setsocknetwork unavailable",
+        ));
+    };
+    let rc = unsafe { f(network, fd) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(-rc))
+    }
 }
 
 fn jstr(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String> {
@@ -21,7 +45,7 @@ fn throw_io(env: &mut JNIEnv<'_>, msg: &str) {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStart<'local>(
+pub extern "system" fn pl_android_tunnel_start<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     config_json: JString<'local>,
@@ -46,7 +70,7 @@ pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStart<'loca
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStartOnNetwork<'local>(
+pub extern "system" fn pl_android_tunnel_start_on_network<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     config_json: JString<'local>,
@@ -68,14 +92,8 @@ pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStartOnNetw
     let ephemeral = input.role == Role::Source;
     let cfg = Config::from_input(input, ephemeral, 0);
     let handle_u64 = network_handle as u64;
-    let binder: Arc<crate::SocketBinder> = Arc::new(move |fd: i32| {
-        let rc = unsafe { android_setsocknetwork(handle_u64, fd as c_int) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(-rc))
-        }
-    });
+    let binder: Arc<crate::SocketBinder> =
+        Arc::new(move |fd: i32| bind_android_socket(handle_u64, fd as c_int));
     match TunnelSession::start_on_network(cfg, &iface, binder, None) {
         Ok(session) => Box::into_raw(Box::new(session)) as jlong,
         Err(err) => {
@@ -86,7 +104,7 @@ pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStartOnNetw
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeAlive(
+pub unsafe extern "system" fn pl_android_tunnel_alive(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -103,7 +121,7 @@ pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeAliv
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeFileTransferLocalPort(
+pub unsafe extern "system" fn pl_android_tunnel_file_transfer_local_port(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -116,7 +134,7 @@ pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeFile
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativePeerAddress<'local>(
+pub unsafe extern "system" fn pl_android_tunnel_peer_address<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -132,7 +150,7 @@ pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativePeer
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStatsJson<'local>(
+pub unsafe extern "system" fn pl_android_tunnel_stats_json<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -149,7 +167,7 @@ pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStat
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeDestroy(
+pub unsafe extern "system" fn pl_android_tunnel_destroy(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -161,7 +179,7 @@ pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeDest
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeCheckUpdate<'local>(
+pub extern "system" fn pl_android_tunnel_check_update<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     channel: JString<'local>,
@@ -186,7 +204,7 @@ pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeCheckUpdate
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativePrepareConfirmedUpdate<'local>(
+pub extern "system" fn pl_android_tunnel_prepare_confirmed_update<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     channel: JString<'local>,

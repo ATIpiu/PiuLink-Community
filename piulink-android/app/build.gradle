@@ -35,8 +35,8 @@ android {
         minSdk 26
         targetSdk 36
 
-        versionName "0.3.357"
-        versionCode = 377
+        versionName "0.3.358"
+        versionCode = 378
         buildConfigField "String", "UPDATE_CHANNEL", project.hasProperty("piulinkAbi") ? '"android-arm64"' : '"android-client"'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
@@ -270,6 +270,8 @@ tasks.withType(Test).configureEach {
 def rustSources = rootProject.file('../engines/rust/integration')
 def rustAndroid = tasks.register('buildPiuLinkRustArchives', Exec) {
     inputs.files(fileTree(new File(rustSources, 'wire')) { exclude 'target/**' })
+    inputs.files(fileTree(rootProject.file('../engines/rust/client-core')) { exclude 'target/**' })
+    inputs.files(fileTree(rootProject.file('../engines/rust/tunnel')) { exclude 'target/**' })
     inputs.file(new File(rustSources, 'portable/client_rtsp_enet.rs'))
     inputs.file(new File(rustSources, 'portable/client_sdp_offer.rs'))
     inputs.file(new File(rustSources, 'android/wire.py'))

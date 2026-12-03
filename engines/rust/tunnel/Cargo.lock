@@ -1112,6 +1112,7 @@ dependencies = [
  "hmac",
  "httparse",
  "jni",
+ "libc",
  "quinn",
  "rand 0.8.8",
  "rcgen",
