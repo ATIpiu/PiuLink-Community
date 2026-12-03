@@ -35,6 +35,14 @@ impl Viewport {
         }))
     }
 
+    pub fn screen_pixel(self, virtual_origin: [i32; 2], point: [f32; 2]) -> Option<[i32; 2]> {
+        let [dx, dy] = self.pointer_pixel(point)?;
+        Some([
+            virtual_origin[0].checked_add(dx)?,
+            virtual_origin[1].checked_add(dy)?,
+        ])
+    }
+
     pub fn absolute(self, point: [i32; 2], extent: [i32; 2]) -> Option<[i32; 2]> {
         if extent.iter().any(|&value| value <= 0) {
             return None;
@@ -63,5 +71,30 @@ impl Viewport {
             result[axis] = normalized.clamp(lo, hi);
         }
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_pixel_preserves_signed_virtual_desktop_origin_for_negative_monitors() {
+        // Left secondary monitor at [-1920..0, 0..1080] alongside primary [0..1920, 0..1080].
+        let left_monitor = Viewport {
+            origin: [0, 0],
+            display: [1920, 1080],
+            desktop: [3840, 1080],
+            video: [1920, 1080],
+        };
+        assert_eq!(left_monitor.pointer_pixel([0.5, 0.5]), Some([960, 540]));
+        assert_eq!(
+            left_monitor.screen_pixel([-1920, 0], [0.5, 0.5]),
+            Some([-960, 540])
+        );
+        assert_eq!(
+            left_monitor.screen_pixel([-1920, -200], [0.0, 0.0]),
+            Some([-1920, -200])
+        );
     }
 }

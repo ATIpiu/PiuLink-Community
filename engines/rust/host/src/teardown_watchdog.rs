@@ -172,13 +172,13 @@ impl Ticket {
     fn start_media(&self) {
         let _ =
             self.state
-                .compare_exchange(BEFORE_MEDIA, LIVE, Ordering::AcqRel, Ordering::Acquire);
+                .compare_exchange(BEFORE_MEDIA, LIVE, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     fn begin(&self, now: Instant) {
         if self
             .state
-            .compare_exchange(LIVE, STOPPING, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(LIVE, STOPPING, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
             let _ = self.changes.send(Change::Arm(Deadline {
@@ -230,7 +230,7 @@ impl SessionStop {
     }
 
     pub(crate) fn request(&self) {
-        self.requested.store(true, Ordering::Release);
+        self.requested.store(true, Ordering::SeqCst);
         self.begin_teardown();
     }
 
@@ -238,7 +238,7 @@ impl SessionStop {
         if let Some(ticket) = &self.ticket {
             ticket.start_media();
             // Cancellation may race with admission of the RTSP PLAY.
-            if self.requested.load(Ordering::Acquire) {
+            if self.requested.load(Ordering::SeqCst) {
                 ticket.begin(Instant::now());
             }
         }

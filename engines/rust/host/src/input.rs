@@ -37,10 +37,47 @@ impl Sequences {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingInput {
+    bytes: [u8; 36],
+    len: u8,
+}
+
+impl PendingInput {
+    fn from_slice(src: &[u8]) -> Self {
+        let mut bytes = [0u8; 36];
+        bytes[..src.len()].copy_from_slice(src);
+        Self {
+            bytes,
+            len: src.len() as u8,
+        }
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes[..self.len as usize]
+    }
+}
+
+impl PartialEq<[u8]> for PendingInput {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq for PendingInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for PendingInput {}
+
 #[derive(Default)]
 pub struct SessionInput {
     replay: Sequences,
-    pending: VecDeque<Vec<u8>>,
+    pending: VecDeque<PendingInput>,
     policy: policy::Policy,
     keys: key_state::Keyboard,
     display_shortcut: Option<usize>,
@@ -94,6 +131,10 @@ pub struct PointerTarget {
 
 impl PointerTarget {
     fn with_viewport<T>(&self, f: impl FnOnce(Option<Viewport>) -> T) -> T {
+        self.with_screen_viewport(|v| f(v.map(|(viewport, _)| viewport)))
+    }
+
+    fn with_screen_viewport<T>(&self, f: impl FnOnce(Option<(Viewport, [i32; 2])>) -> T) -> T {
         use windows_sys::Win32::{
             Graphics::Gdi::{GetMonitorInfoW, MONITORINFO},
             UI::{
@@ -117,11 +158,12 @@ impl PointerTarget {
             };
             let found = GetMonitorInfoW(self.monitor as _, &mut info);
             let r = info.rcMonitor;
+            let virtual_origin = [
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+            ];
             let viewport = Viewport {
-                origin: [
-                    r.left - GetSystemMetrics(SM_XVIRTUALSCREEN),
-                    r.top - GetSystemMetrics(SM_YVIRTUALSCREEN),
-                ],
+                origin: [r.left - virtual_origin[0], r.top - virtual_origin[1]],
                 display: [r.right - r.left, r.bottom - r.top],
                 desktop: [
                     GetSystemMetrics(SM_CXVIRTUALSCREEN),
@@ -129,7 +171,7 @@ impl PointerTarget {
                 ],
                 video: self.video,
             };
-            let result = f((found != 0).then_some(viewport));
+            let result = f((found != 0).then_some((viewport, virtual_origin)));
             SetThreadDpiAwarenessContext(previous);
             result
         }
@@ -305,11 +347,11 @@ fn submit_unicode(events: &[INPUT], mut submit: impl FnMut(&[INPUT]) -> usize) -
     Err(InputRejected.into())
 }
 
-fn next_input(queue: &mut VecDeque<Vec<u8>>) -> Option<Vec<u8>> {
+fn next_input(queue: &mut VecDeque<PendingInput>) -> Option<PendingInput> {
     let mut first = queue.pop_front()?;
     let mut index = 0;
     while let Some(next) = queue.get(index) {
-        match input_batch::batch(&mut first, next) {
+        match input_batch::batch(first.as_mut_slice(), next.as_slice()) {
             input_batch::Batch::Merged => {
                 queue.remove(index);
             }
@@ -374,8 +416,25 @@ impl SessionInput {
         if !(28..=65539).contains(&wire.len()) {
             return Ok(None);
         }
-        let mut record = wire.to_vec();
-        if !media_crypto::control(key_bytes, false, false, 0, &mut record) {
+        if wire.len() <= 128 {
+            let mut stack = [0u8; 128];
+            stack[..wire.len()].copy_from_slice(wire);
+            self.receive_in_place(key_bytes, &mut stack[..wire.len()])
+        } else {
+            let mut record = wire.to_vec();
+            self.receive_in_place(key_bytes, &mut record)
+        }
+    }
+
+    pub fn receive_in_place(
+        &mut self,
+        key_bytes: &[u8; 16],
+        record: &mut [u8],
+    ) -> Result<Option<crate::video_control::VideoRequest>> {
+        if !(28..=65539).contains(&record.len()) {
+            return Ok(None);
+        }
+        if !media_crypto::control(key_bytes, false, false, 0, record) {
             return Ok(None);
         }
         let seq = u32::from_le_bytes(record[4..8].try_into()?);
@@ -400,7 +459,7 @@ impl SessionInput {
             self.flush_input()?;
             self.deliver_input(body)?;
         } else {
-            self.pending.push_back(body.to_vec());
+            self.pending.push_back(PendingInput::from_slice(body));
             if self.pending.len() == 32 {
                 self.flush_input()?;
             }
@@ -410,7 +469,7 @@ impl SessionInput {
 
     pub fn flush_input(&mut self) -> Result<()> {
         while let Some(packet) = next_input(&mut self.pending) {
-            if !self.deliver_input(&packet)? {
+            if !self.deliver_input(packet.as_slice())? {
                 // For example, a rejected pointer move and the clicks that
                 // follow it cannot safely be delivered at the old position.
                 self.pending.clear();
@@ -526,7 +585,7 @@ impl SessionInput {
             pointer_packet::TOUCH | pointer_packet::PEN => {
                 if let (Some(pointers), Some(packet)) = (&mut self.pointers, pointer_packet::Packet::decode(body)) {
                     if let Some(target) = &self.target {
-                        target.with_viewport(|viewport| pointers.update(packet, viewport));
+                        target.with_screen_viewport(|viewport| pointers.update_screen(packet, viewport));
                     }
                 }
             }
@@ -609,13 +668,13 @@ mod tests {
     #[test]
     fn coalescing_preserves_other_touch_contacts_and_state_edges() {
         let report = |id: u32, event, position| {
-            let mut data = vec![0u8; 36];
+            let mut data = [0u8; 36];
             data[..4].copy_from_slice(&32u32.to_be_bytes());
             data[4..8].copy_from_slice(&0x55000002u32.to_le_bytes());
             data[8] = event;
             data[12..16].copy_from_slice(&id.to_le_bytes());
             data[16] = position;
-            data
+            PendingInput::from_slice(&data)
         };
         let mut pending = [
             report(1, 3, 10),

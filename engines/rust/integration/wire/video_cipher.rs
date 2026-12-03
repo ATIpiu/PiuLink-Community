@@ -4,6 +4,11 @@ use aes_gcm::{
 };
 use std::{ptr, slice};
 
+#[allow(dead_code)]
+pub(crate) fn hint_is_stale(hinted: u32, current: u32) -> bool {
+    hinted != 0 && hinted != current && hinted.wrapping_sub(current) > u32::MAX / 2
+}
+
 pub struct VideoCipher {
     aes: Aes128Gcm,
     counter: u64,
@@ -99,5 +104,16 @@ mod tests {
         }
         cipher.counter = u64::MAX;
         assert!(!cipher.seal(0, &mut [0; 32], &mut [0; 12]));
+    }
+    #[test]
+    fn frame_hint_staleness_handles_u32_wraparound() {
+        assert!(!hint_is_stale(0, 100));
+        assert!(!hint_is_stale(100, 100));
+        assert!(hint_is_stale(99, 100));
+        assert!(!hint_is_stale(101, 100));
+        // Across u32::MAX -> 1 wraparound, frame 1 is newer than u32::MAX, not stale!
+        assert!(!hint_is_stale(1, u32::MAX));
+        assert!(!hint_is_stale(2, u32::MAX));
+        assert!(hint_is_stale(u32::MAX - 5, 2));
     }
 }

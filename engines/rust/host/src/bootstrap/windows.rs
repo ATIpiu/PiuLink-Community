@@ -57,7 +57,7 @@ impl Drop for Certificate {
     }
 }
 
-pub(super) fn new_identity() -> Result<(Vec<u8>, Zeroizing<String>)> {
+pub(crate) fn new_identity() -> Result<(Vec<u8>, Zeroizing<String>)> {
     let mut provider = CngKey::default();
     HRESULT(unsafe { NCryptOpenStorageProvider(&mut provider.0, MS_KEY_STORAGE_PROVIDER, 0) })
         .ok()

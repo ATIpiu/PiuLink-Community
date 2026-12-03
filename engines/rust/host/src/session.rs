@@ -207,11 +207,25 @@ impl Launch {
 #[derive(Default)]
 struct Registry {
     stopping: bool,
+    launching: bool,
     rtsp: Option<TcpListener>,
     active: Vec<Active>,
     application: Option<Arc<ApplicationSession>>,
     local_playback: bool,
     used_keys: std::collections::HashSet<[u8; 32]>,
+}
+
+struct LaunchReservation<'a> {
+    registry: &'a Mutex<Registry>,
+    active: bool,
+}
+
+impl Drop for LaunchReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.registry.lock().unwrap().launching = false;
+        }
+    }
 }
 
 impl Registry {
@@ -432,7 +446,7 @@ impl Sessions {
             drop(retired);
             registry = self.registry.lock().unwrap();
         }
-        if registry.stopping {
+        if registry.stopping || registry.launching {
             return Ok(None);
         }
         let retained = registry
@@ -493,6 +507,12 @@ impl Sessions {
             .context("RTSP listener closed")?
             .try_clone()?;
         let port = listener.local_addr()?.port();
+        registry.launching = true;
+        drop(registry);
+        let mut reservation = LaunchReservation {
+            registry: &self.registry,
+            active: true,
+        };
         let stop = Arc::new(SessionStop::new(self.teardown_watchdog.as_ref()));
         let launch_app = launch.filter(|app| !app.desktop_only);
         let new_app = launch_app.map(|_| ApplicationSession::new(app_id, owner, &stop));
@@ -557,6 +577,16 @@ impl Sessions {
         let worker_playing = playing.clone();
         let worker_stop = stop.clone();
         let worker_done = done.clone();
+        let mut registry = self.registry.lock().unwrap();
+        registry.launching = false;
+        reservation.active = false;
+        if registry.stopping {
+            return Ok(None);
+        }
+        ensure!(
+            !registry.used_keys.contains(&fingerprint),
+            "session requires a fresh key"
+        );
         let mut ready = None;
         if let Some((app, runtime)) = launch_app.zip(new_app.as_ref()) {
             ready = Some(runtime.start(app, q, self.display_modes.on_application_exit(runtime, &app.name))?);
@@ -670,6 +700,7 @@ impl Sessions {
     pub fn can_save_configuration(&self) -> bool {
         let registry = self.registry.lock().unwrap();
         !registry.stopping
+            && !registry.launching
             && registry.active().next().is_none()
             && registry.application.as_ref().is_none_or(|a| a.done.load(Ordering::Acquire))
     }
@@ -872,18 +903,44 @@ impl Transport {
                     thread::sleep(Duration::from_millis(2));
                     continue;
                 }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             };
             if HostAddress::from(from) != peer {
                 continue;
             }
-            let read_timeout = deadline.remaining().min(Duration::from_secs(2));
-            if read_timeout.is_zero() {
+            let wait_first = deadline.remaining();
+            if wait_first.is_zero() {
                 break;
             }
             socket.set_nonblocking(false)?;
             socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-            let (seq, msg) = match read_request_with_timeout(&mut socket, key, read_timeout, stop) {
+            let Some(first_byte) = await_first_byte(&mut socket, wait_first, stop)? else {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                continue;
+            };
+            let read_timeout = deadline.remaining().min(Duration::from_secs(2));
+            if read_timeout.is_zero() {
+                break;
+            }
+            let (seq, msg) = match read_request_after_first_byte(
+                &mut socket,
+                first_byte,
+                key,
+                read_timeout,
+                stop,
+            ) {
                 Ok(request) => request,
                 Err(_) if stop.load(Ordering::Acquire) => break,
                 Err(e) => {
@@ -1102,6 +1159,62 @@ fn read_request(socket: &mut TcpStream, key: &[u8; 16]) -> Result<(u32, String)>
     read_request_with_timeout(socket, key, Duration::from_secs(2), &AtomicBool::new(false))
 }
 
+fn await_first_byte(
+    socket: &mut TcpStream,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> std::io::Result<Option<u8>> {
+    use std::io::ErrorKind;
+    let deadline = Instant::now() + timeout;
+    let mut byte = [0u8; 1];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        socket.set_read_timeout(Some(remaining.min(Duration::from_millis(50))))?;
+        match socket.read(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(byte[0])),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::Interrupted | ErrorKind::TimedOut | ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn read_request_after_first_byte(
+    socket: &mut TcpStream,
+    first_byte: u8,
+    key: &[u8; 16],
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<(u32, String)> {
+    let deadline = Instant::now() + timeout;
+    let mut header = [0; rtsp_record::HEADER];
+    header[0] = first_byte;
+    read_exact_before(socket, &mut header[1..], deadline, stop)?;
+    finish_request_record(socket, header, key, deadline, stop)
+}
+
+#[cfg(test)]
 fn read_request_with_timeout(
     socket: &mut TcpStream,
     key: &[u8; 16],
@@ -1111,6 +1224,16 @@ fn read_request_with_timeout(
     let deadline = Instant::now() + timeout;
     let mut header = [0; rtsp_record::HEADER];
     read_exact_before(socket, &mut header, deadline, stop)?;
+    finish_request_record(socket, header, key, deadline, stop)
+}
+
+fn finish_request_record(
+    socket: &mut TcpStream,
+    header: [u8; rtsp_record::HEADER],
+    key: &[u8; 16],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<(u32, String)> {
     let length = rtsp_record::encrypted_payload_length(header[..4].try_into()?)
         .context("unencrypted RTSP record")?;
     ensure!((1..=MAX_RTSP_PAYLOAD_SIZE).contains(&length), "invalid RTSP record size");
@@ -1954,5 +2077,73 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn preconnected_rtsp_socket_is_not_poisoned_across_two_second_control_handshake() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = SessionStop::default();
+        let key = [0x52; 16];
+        let mut transport = test_transport(
+            loopback(),
+            Selection {
+                backend: crate::encoder_policy::Backend::Nvenc,
+                support: crate::codec_support::CodecSupport::AVC_ONLY,
+            },
+        );
+        transport.ping_timeout = Duration::from_secs(5);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                transport.run(
+                    listener,
+                    loopback(),
+                    &key,
+                    0,
+                    &stop,
+                    &AtomicBool::new(false),
+                    &Diagnostics::default(),
+                )
+            });
+            let result = std::panic::catch_unwind(|| {
+                // Match Moonlight rtsp_tcp.rs wire order: connect #1 and send OPTIONS,
+                // immediately preconnect #2 before reading #1's reply, then wait >2s
+                // (simulating ENet connectControlStream retries) before sending DESCRIBE on #2.
+                let mut first = TcpStream::connect(addr).unwrap();
+                first.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut opt = vec![0; 24];
+                write!(opt, "OPTIONS / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n").unwrap();
+                assert!(rtsp_record::seal(&key, false, 1, &mut opt));
+                first.write_all(&opt).unwrap();
+
+                let mut preconnected = TcpStream::connect(addr).unwrap();
+                preconnected
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut opt_reply = Vec::new();
+                first.read_to_end(&mut opt_reply).unwrap();
+                assert!(rtsp_record::open(&key, true, &mut opt_reply));
+                assert!(String::from_utf8(opt_reply.split_off(24))
+                    .unwrap()
+                    .starts_with("RTSP/1.0 200 OK"));
+
+                thread::sleep(Duration::from_millis(2150));
+                let mut req = vec![0; 24];
+                write!(req, "DESCRIBE / RTSP/1.0\r\nCSeq: 2\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                assert!(rtsp_record::seal(&key, false, 2, &mut req));
+                preconnected.write_all(&req).unwrap();
+                let mut reply = Vec::new();
+                preconnected.read_to_end(&mut reply).unwrap();
+                assert!(rtsp_record::open(&key, true, &mut reply));
+                let text = String::from_utf8(reply.split_off(24)).unwrap();
+                assert!(text.starts_with("RTSP/1.0 200 OK\r\nCSeq: 2\r\n"), "got: {text}");
+            });
+            stop.request();
+            worker.join().unwrap().unwrap();
+            if let Err(failure) = result {
+                std::panic::resume_unwind(failure);
+            }
+        });
     }
 }

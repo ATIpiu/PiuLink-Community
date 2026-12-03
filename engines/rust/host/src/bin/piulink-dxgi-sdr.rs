@@ -1,6 +1,8 @@
 use anyhow::{ensure, Context, Result};
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, BufRead, BufWriter, Write},
+    mem::ManuallyDrop,
+    os::windows::io::{AsRawHandle, FromRawHandle},
     sync::{atomic::{AtomicBool, Ordering}, Arc},
 };
 use std::time::{Duration, Instant};
@@ -151,7 +153,9 @@ fn run() -> Result<()> {
     let (first, slice) = first_frame.texture()?;
     let color = colorspace::Colorspace::from_client(csc, i32::from(main10), pq);
     let converter = gpu::Converter::raw(&first, width, height, color, scale, rotation, chroma444)?;
-    let mut out = std::io::stdout().lock();
+    let stdout_lock = std::io::stdout().lock();
+    let raw_out = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(stdout_lock.as_raw_handle()) });
+    let mut out = BufWriter::with_capacity(256 * 1024, &*raw_out);
     converter.render(&first, slice)?;
     drop(first_frame);
     drop(first);
@@ -203,7 +207,9 @@ fn raw_cursor_control() -> Arc<AtomicBool> {
 }
 
 fn stream_gdi(desktop: &mut gdi::Desktop, period: Duration, cursor: Arc<AtomicBool>) -> Result<()> {
-    let mut out = std::io::stdout().lock();
+    let stdout_lock = std::io::stdout().lock();
+    let raw_out = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(stdout_lock.as_raw_handle()) });
+    let mut out = BufWriter::with_capacity(256 * 1024, &*raw_out);
     let mut due = Instant::now();
     loop {
         out.write_all(desktop.frame(cursor.load(Ordering::Relaxed))?)?;

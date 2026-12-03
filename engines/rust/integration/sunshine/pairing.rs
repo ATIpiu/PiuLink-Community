@@ -102,6 +102,16 @@ pub unsafe extern "C" fn pl_pair_free(pair: *mut Pair) {
 pub unsafe extern "C" fn pl_pair_fresh(pair: &Pair) -> bool {
     pair.phase == 0
 }
+unsafe fn raw_bytes<'a>(ptr: *const u8, n: usize) -> Option<&'a [u8]> {
+    if n == 0 {
+        Some(&[])
+    } else if ptr.is_null() {
+        None
+    } else {
+        Some(std::slice::from_raw_parts(ptr, n))
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pl_pair_begin(
     pair: &mut Pair,
@@ -109,7 +119,10 @@ pub unsafe extern "C" fn pl_pair_begin(
     pin: *const u8,
     n: usize,
 ) -> bool {
-    pair.begin(salt, std::slice::from_raw_parts(pin, n))
+    let Some(pin) = raw_bytes(pin, n) else {
+        return false;
+    };
+    pair.begin(salt, pin)
 }
 #[no_mangle]
 pub unsafe extern "C" fn pl_pair_challenge(
@@ -120,9 +133,10 @@ pub unsafe extern "C" fn pl_pair_challenge(
     random: &[u8; 32],
     out: &mut [u8; 48],
 ) -> bool {
-    if let Some(response) =
-        pair.respond(encrypted, std::slice::from_raw_parts(signature, n), random)
-    {
+    let Some(signature) = raw_bytes(signature, n) else {
+        return false;
+    };
+    if let Some(response) = pair.respond(encrypted, signature, random) {
         *out = response;
         true
     } else {
@@ -146,11 +160,10 @@ pub unsafe extern "C" fn pl_pair_finish(
     secret: &[u8; 16],
     signature_valid: bool,
 ) -> bool {
-    pair.finish(
-        std::slice::from_raw_parts(signature, n),
-        secret,
-        signature_valid,
-    )
+    let Some(signature) = raw_bytes(signature, n) else {
+        return false;
+    };
+    pair.finish(signature, secret, signature_valid)
 }
 #[cfg(test)]
 mod tests {
@@ -176,6 +189,21 @@ mod tests {
             }
             assert_eq!(pair.finish(b"client", &secret, signed), !corrupt && signed);
             assert!(!pair.finish(b"client", &secret, true));
+        }
+    }
+    #[test]
+    fn ffi_entry_points_handle_null_and_empty_slices_safely() {
+        let mut pair = Pair::default();
+        let salt = [0u8; 16];
+        let mut out = [0u8; 48];
+        unsafe {
+            assert!(!pl_pair_begin(&mut pair, &salt, std::ptr::null(), 0));
+            assert!(!pl_pair_begin(&mut pair, &salt, std::ptr::null(), 4));
+            assert!(pl_pair_begin(&mut pair, &salt, b"1234".as_ptr(), 4));
+            assert!(!pl_pair_challenge(&mut pair, &[0; 16], std::ptr::null(), 0, &[0; 32], &mut out));
+            assert!(!pl_pair_challenge(&mut pair, &[0; 16], std::ptr::null(), 4, &[0; 32], &mut out));
+            assert!(!pl_pair_finish(&mut pair, std::ptr::null(), 0, &[0; 16], true));
+            assert!(!pl_pair_finish(&mut pair, std::ptr::null(), 4, &[0; 16], true));
         }
     }
 }

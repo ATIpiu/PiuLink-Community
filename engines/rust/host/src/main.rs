@@ -252,6 +252,11 @@ impl Host {
             {
                 (200, "<paired>1</paired>".into())
             }
+            "/unpair" => {
+                self.enrollment
+                    .cancel(peer.ip(), q.get("uniqueid").map(String::as_str));
+                (200, String::new())
+            }
             "/applist" if authenticated => {
                 let mut body = String::new();
                 let hdr = u8::from(self.video_support()?.hevc >= 3);
@@ -674,4 +679,102 @@ fn main() -> Result<()> {
     let display_mode = display_modes::recover_pending();
     result?;
     restored.and(mouse_keys).and(display_mode)
+}
+
+#[cfg(test)]
+mod engine_benchmarks {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn median_us(loops: usize, mut f: impl FnMut()) -> f64 {
+        for _ in 0..(loops / 4).max(1) {
+            f();
+        }
+        let mut samples = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            for _ in 0..loops {
+                f();
+            }
+            samples.push(t0.elapsed().as_nanos() as f64 / 1000.0 / loops as f64);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[3]
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn engine_hotpath_benchmarks() {
+        // 1. Control AES-128-GCM seal + open (36-byte mouse motion packet)
+        let key = [0x42u8; 16];
+        let mut wire = [0u8; 36];
+        wire[24..28].copy_from_slice(&[0x06, 0x02, 8, 0]);
+        let mut seq = 1u32;
+        let ctrl_us = median_us(20_000, || {
+            wire[24..28].copy_from_slice(&[0x06, 0x02, 8, 0]);
+            assert!(media_crypto::control(black_box(&key), false, true, seq, &mut wire));
+            assert!(media_crypto::control(black_box(&key), false, false, 0, &mut wire));
+            seq = seq.wrapping_add(1);
+        });
+        println!("BENCH control-aes128gcm-roundtrip-36B: {:.3} us", ctrl_us);
+
+        // 2. Audio AES-128-CBC PKCS#7 seal + open (256-byte Opus packet)
+        let iv = [0x24u8; 16];
+        let opus_in = [0x7au8; 256];
+        let mut opus_enc = [0u8; 272];
+        let mut opus_dec = [0u8; 272];
+        let opus_us = median_us(10_000, || unsafe {
+            let n = media_crypto::pl_opus_crypt(
+                black_box(key.as_ptr()),
+                16,
+                iv.as_ptr(),
+                true,
+                opus_in.as_ptr(),
+                opus_in.len(),
+                opus_enc.as_mut_ptr(),
+                opus_enc.len(),
+            );
+            assert_eq!(n, 272);
+            let m = media_crypto::pl_opus_crypt(
+                black_box(key.as_ptr()),
+                16,
+                iv.as_ptr(),
+                false,
+                opus_enc.as_ptr(),
+                n as usize,
+                opus_dec.as_mut_ptr(),
+                opus_dec.len(),
+            );
+            assert_eq!(m, 256);
+        });
+        println!("BENCH audio-cbc-roundtrip-256B: {:.3} us", opus_us);
+
+        // 3. Identity::tls() + 2x Identity::authorized() per HTTPS request
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_pem, key_pem) = bootstrap::windows::new_identity().unwrap();
+        std::fs::write(dir.path().join("host.pem"), &cert_pem).unwrap();
+        std::fs::write(dir.path().join("host-key.pem"), key_pem.as_bytes()).unwrap();
+        let id = Identity::open(dir.path()).unwrap();
+        let (client_pem, _) = bootstrap::windows::new_identity().unwrap();
+        let client_str = std::str::from_utf8(&client_pem).unwrap();
+        id.authorize_named(client_str, "BenchClient").unwrap();
+        let client_der = identity::certificate(&client_pem).unwrap();
+        let id_us = median_us(40, || {
+            let (cfg, _) = id.tls().unwrap();
+            black_box(&cfg);
+            assert!(id.authorized(client_der.as_ref()).unwrap());
+            assert!(id.authorized(client_der.as_ref()).unwrap());
+        });
+        println!("BENCH identity-tls+2x-authorized: {:.3} us", id_us);
+
+        // 4. admin_browse on System32 (executable listing)
+        let browse_us = median_us(3, || {
+            let (status, body) =
+                admin_browse::response("path=C%3A%5CWindows%5CSystem32&type=executable");
+            assert_eq!(status, 200);
+            black_box(body);
+        });
+        println!("BENCH admin-browse-system32: {:.3} us ({:.2} ms)", browse_us, browse_us / 1000.0);
+    }
 }
