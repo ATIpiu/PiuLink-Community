@@ -385,6 +385,43 @@ fn parse_opus_layouts(
     ))
 }
 
+// This policy is narrower than the general decoder transport. Apple clients
+// select it only for a direct, certificate-verified GameStream connection.
+pub(crate) fn direct_lan_route(address: &str, http_port: u16, https_port: u16) -> bool {
+    http_port > 5
+        && http_port.checked_add(21).is_some()
+        && https_port == http_port - 5
+        && address
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_private())
+}
+
+pub(crate) fn verified_lan_route(
+    address: &str,
+    http_port: u16,
+    https_port: u16,
+    session_url: &str,
+) -> bool {
+    if !direct_lan_route(address, http_port, https_port)
+        || session_url.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || session_url.contains(['?', '#', '\\'])
+    {
+        return false;
+    }
+
+    let Some(authority_and_path) = session_url.strip_prefix("rtspenc://") else {
+        return false;
+    };
+    let authority = authority_and_path.split('/').next().unwrap_or_default();
+    let Some((host, port)) = authority.split_once(':') else {
+        return false;
+    };
+    host == address
+        && !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().ok() == http_port.checked_add(21)
+}
+
 fn resolve_rtsp_peer(
     peer_ip: std::net::IpAddr,
     url: Option<&str>,

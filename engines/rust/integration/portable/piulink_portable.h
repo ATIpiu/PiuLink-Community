@@ -101,6 +101,13 @@ typedef struct {
     int32_t color_range;
 } PlClientStartConfig;
 
+/* Apple direct-LAN eligibility. Call verified_lan_route only after the
+ * caller has authenticated the host and launch response through pinned HTTPS.
+ * These functions do not perform network I/O or authenticate the caller. */
+bool pl_client_engine_direct_lan_route(const char *address, uint16_t http_port, uint16_t https_port);
+bool pl_client_engine_verified_lan_route(const char *address, uint16_t http_port, uint16_t https_port,
+                                        const char *rtsp_session_url);
+
 /* Register a copied callback table while idle. Serialize registration, start,
  * and stop. Keep context valid until stop returns. Interrupt may be called
  * from another thread while start is pending. */

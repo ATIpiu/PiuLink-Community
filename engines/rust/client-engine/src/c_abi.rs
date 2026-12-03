@@ -235,6 +235,29 @@ unsafe fn opt_cstr(ptr: *const c_char) -> Option<String> {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn pl_client_engine_direct_lan_route(
+    address: *const c_char,
+    http_port: u16,
+    https_port: u16,
+) -> bool {
+    opt_cstr(address)
+        .is_some_and(|address| crate::rtsp::direct_lan_route(&address, http_port, https_port))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_engine_verified_lan_route(
+    address: *const c_char,
+    http_port: u16,
+    https_port: u16,
+    rtsp_session_url: *const c_char,
+) -> bool {
+    let (Some(address), Some(session_url)) = (opt_cstr(address), opt_cstr(rtsp_session_url)) else {
+        return false;
+    };
+    crate::rtsp::verified_lan_route(&address, http_port, https_port, &session_url)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn pl_client_engine_register_callbacks(callbacks: *const PlClientCallbacks) -> bool {
     if callbacks.is_null() {
         return false;
@@ -376,6 +399,40 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn apple_route_checks_require_the_same_private_host_and_port_family() {
+        let host = c"192.168.1.8".as_ptr();
+        unsafe {
+            assert!(pl_client_engine_direct_lan_route(host, 47989, 47984));
+            assert!(pl_client_engine_direct_lan_route(host, 45691, 45686));
+            assert!(pl_client_engine_verified_lan_route(
+                host, 45691, 45686, c"rtspenc://192.168.1.8:45712/".as_ptr()
+            ));
+            for url in [
+                c"rtsp://192.168.1.8:45712",
+                c"rtspenc://192.168.1.9:45712",
+                c"rtspenc://192.168.1.8:48010",
+                c"rtspenc://192.168.1.8:45712?other=1",
+                c"rtspenc://192.168.1.8:45712/#fragment",
+                c"rtspenc://guest@192.168.1.8:45712",
+                c"rtspenc://192.168.1.8:+45712",
+                c"rtspenc://192.168.1.8",
+            ] {
+                assert!(!pl_client_engine_verified_lan_route(host, 45691, 45686, url.as_ptr()));
+            }
+            assert!(!pl_client_engine_verified_lan_route(
+                host, 45691, 47984, c"rtspenc://192.168.1.8:45712".as_ptr()
+            ));
+            assert!(!pl_client_engine_verified_lan_route(host, 45691, 45686, std::ptr::null()));
+            for address in [c"127.0.0.1", c"192.168.01.8", c"203.0.113.1", c"host.local", c"fd00::8"] {
+                assert!(!pl_client_engine_direct_lan_route(address.as_ptr(), 47989, 47984));
+            }
+            assert!(pl_client_engine_direct_lan_route(c"10.1.2.3".as_ptr(), 65514, 65509));
+            assert!(!pl_client_engine_direct_lan_route(host, 65515, 65510));
+            assert!(!pl_client_engine_direct_lan_route(std::ptr::null(), 47989, 47984));
+        }
+    }
 
     static STAGES: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
 
