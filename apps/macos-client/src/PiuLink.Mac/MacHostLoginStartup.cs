@@ -105,7 +105,9 @@ internal sealed class MacHostLoginStartup(string settingsPath, Func<MacLoginItem
         internal static MacLoginItemStatus ReadStatus() => Service is var service && service != 0
             ? SendPointer(service, sel_registerName("status")) switch
             {
-                0 => MacLoginItemStatus.Off,
+                // ServiceManagement can report NotFound on a fresh main-app install.
+                // Registration can create the missing record for this bundle.
+                0 or 3 => MacLoginItemStatus.Off,
                 1 => MacLoginItemStatus.Enabled,
                 2 => MacLoginItemStatus.NeedsApproval,
                 _ => MacLoginItemStatus.Unavailable
