@@ -1,9 +1,6 @@
 --- a/Limelight/Stream/StreamManager.m
 +++ b/Limelight/Stream/StreamManager.m
-@@ -55,20 +55,8 @@
-                                                      serverCert:_config.serverCert];
-     
-     ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
+@@ -58,14 +58,2 @@
 -#if !TARGET_OS_TV
 -    BOOL verifiedServerInfo = NO;
 -    if ([self canUseSharedRustClient]) {
@@ -20,59 +17,29 @@
 -    }
 +    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp
 +        withUrlRequest:[hMan newServerInfoRequest:false] fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
-     NSString* pairStatus = [serverInfoResp getStringTag:@"PairStatus"];
-     NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
-     NSString* gfeVersion = [serverInfoResp getStringTag:@"GfeVersion"];
-@@ -185,13 +173,14 @@
-         _config.httpsPort, sessionUrl)) {
-         self.liveMacDisplays = verifiedLiveDisplays;
-     }
+@@ -188 +176,2 @@
 -    _config.useSharedRustClient = PLSharedRustVerifiedRoute(verifiedServerInfo,
 +    _config.useSharedRustClient = [self canUseSharedRustClient] &&
 +        PLSharedRustVerifiedRoute(serverInfoResp.authenticated,
-         [Utils addressPortStringToAddress:_config.host], [Utils addressPortStringToPort:_config.host],
-         _config.httpsPort, sessionUrl) &&
-         [appversion isEqualToString:@"7.1.431.-1"] && [serverState hasPrefix:@"SUNSHINE_"] &&
-         [serverInfoResp getStringTag:@"PiuLinkDeviceAccess"] != nil &&
+@@ -193,2 +182,2 @@
 -        _config.serverCert.length > 0 &&
 -        (([[serverInfoResp getStringTag:@"ServerCodecModeSupport"] intValue] & SCM_H264) != 0);
 +        PLSharedRustHostSupportsSelectedVideo(_config.supportedVideoFormats,
 +            [[serverInfoResp getStringTag:@"ServerCodecModeSupport"] intValue]);
- #endif
-     
-     // Initializing the renderer must be done on the main thread
-@@ -205,9 +194,9 @@
- 
- #if !TARGET_OS_TV
- - (BOOL)canUseSharedRustClient {
+@@ -208,3 +197,3 @@
 -    if (![NSUserDefaults.standardUserDefaults boolForKey:PLSharedRustClientPreference] ||
 -        !_config.serverCert.length || _config.supportedVideoFormats != VIDEO_FORMAT_H264 ||
 -        _config.audioConfiguration != AUDIO_CONFIGURATION_STEREO || [Utils isActiveNetworkVPN]) return NO;
 +    if (!PLSharedRustClientEnabled(NSUserDefaults.standardUserDefaults) || !_config.serverCert.length ||
 +        !PLSharedRustMediaEligible(_config.supportedVideoFormats, _config.audioConfiguration) ||
 +        [Utils isActiveNetworkVPN]) return NO;
- 
-     return PLSharedRustDirectRoute([Utils addressPortStringToAddress:_config.host],
-         [Utils addressPortStringToPort:_config.host], _config.httpsPort);
 --- a/Limelight/ViewControllers/SettingsViewController.m
 +++ b/Limelight/ViewControllers/SettingsViewController.m
-@@ -343,7 +343,7 @@
-     PLSettingsAddControl(advanced, PLClientText(@"Citrix X1 mouse", @"Citrix X1 鼠标"), self.btMouseSelector);
-     NSString *sharedEngineTitle = PLClientText(@"Shared Rust streaming engine", @"共享 Rust 串流引擎");
-     UISwitch *sharedEngine = [[UISwitch alloc] init];
+@@ -346 +346 @@
 -    sharedEngine.on = [NSUserDefaults.standardUserDefaults boolForKey:PLSharedRustClientPreference];
 +    sharedEngine.on = PLSharedRustClientEnabled(NSUserDefaults.standardUserDefaults);
-     sharedEngine.accessibilityIdentifier = @"piulink.settings.sharedRustClient";
-     sharedEngine.accessibilityLabel = sharedEngineTitle;
-     [sharedEngine addAction:[UIAction actionWithHandler:^(UIAction *action) {
-@@ -356,8 +356,8 @@
-     sharedRow.alignment = UIStackViewAlignmentCenter;
-     sharedRow.spacing = 8;
-     [advanced addArrangedSubview:sharedRow];
+@@ -359,2 +359,2 @@
 -    NSString *sharedHint = PLClientText(@"Uses H.264 SDR and stereo on compatible PiuLink hosts on your local network.",
 -        @"兼容的 PiuLink 局域网主机可用，需选择 H.264 SDR 和立体声。");
 +    NSString *sharedHint = PLClientText(@"Uses H.264 or HEVC SDR and stereo on compatible PiuLink hosts on your local network.",
 +        @"兼容的 PiuLink 局域网主机可用，支持 H.264 或 HEVC SDR 和立体声。");
-     [advanced addArrangedSubview:PLSettingsLabel(sharedHint, UIFontTextStyleFootnote, PLClientMuted())];
- 
-     UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[picture, sound, touch, devices, advanced]];
