@@ -1,17 +1,11 @@
+use piulink_client_core::{certificates_from_pem as certificates, generate_client_identity, PinVerifier};
 use rustls::{
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{
-        ring::default_provider, verify_tls12_signature, verify_tls13_signature, CryptoProvider,
-        WebPkiSupportedAlgorithms,
-    },
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    server::danger::{ClientCertVerified, ClientCertVerifier},
+    crypto::{ring::default_provider, CryptoProvider},
+    pki_types::CertificateDer,
     sign::{CertifiedKey, SingleCertAndKey},
-    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error, ServerConfig,
-    SignatureScheme,
+    ClientConfig, ServerConfig,
 };
 use std::sync::Arc;
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 #[cfg_attr(test, derive(Clone))]
@@ -84,10 +78,10 @@ impl Identity {
     }
 
     fn verifier(&self) -> PinVerifier {
-        PinVerifier {
-            certificate: self.pin.clone(),
-            algorithms: self.provider.signature_verification_algorithms,
-        }
+        PinVerifier::new(
+            self.pin.clone(),
+            self.provider.signature_verification_algorithms,
+        )
     }
 }
 
@@ -130,109 +124,6 @@ pub(crate) mod route_socket_fixture {
         let valid = identity(&client, &owner).server_config();
         let wrong = identity(&client, &other).server_config();
         (valid, wrong, fingerprint)
-    }
-}
-
-fn certificates(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, ()> {
-    let chain = rustls_pemfile::certs(&mut &bytes[..])
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ())?;
-    if chain.is_empty() {
-        Err(())
-    } else {
-        Ok(chain)
-    }
-}
-
-#[derive(Debug)]
-struct PinVerifier {
-    certificate: CertificateDer<'static>,
-    algorithms: WebPkiSupportedAlgorithms,
-}
-
-impl PinVerifier {
-    fn verify_pin(&self, presented: &CertificateDer<'_>) -> Result<(), Error> {
-        // The locally paired certificate is the trust anchor. The TLS signature
-        // checks below prove that the peer holds its private key.
-        if self.certificate.as_ref().ct_eq(presented.as_ref()).into() {
-            Ok(())
-        } else {
-            Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
-        }
-    }
-}
-
-impl ServerCertVerifier for PinVerifier {
-    fn verify_server_cert(
-        &self,
-        certificate: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, Error> {
-        self.verify_pin(certificate)?;
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(message, cert, dss, &self.algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(message, cert, dss, &self.algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algorithms.supported_schemes()
-    }
-}
-
-impl ClientCertVerifier for PinVerifier {
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        &[]
-    }
-
-    fn verify_client_cert(
-        &self,
-        certificate: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: UnixTime,
-    ) -> Result<ClientCertVerified, Error> {
-        self.verify_pin(certificate)?;
-        Ok(ClientCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(message, cert, dss, &self.algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(message, cert, dss, &self.algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algorithms.supported_schemes()
     }
 }
 
@@ -468,29 +359,11 @@ mod registry {
     }
 
     pub(super) fn generate_identity() -> Result<InviteCredentials, String> {
-        use rsa::{pkcs8::EncodePrivateKey, RsaPrivateKey};
-        let error = || "无法创建本地串流证书。".to_owned();
-        let rsa = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).map_err(|_| error())?;
-        let der = rsa.to_pkcs8_der().map_err(|_| error())?;
-        let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
-            &rustls::pki_types::PrivatePkcs8KeyDer::from(der.as_bytes()),
-            &rcgen::PKCS_RSA_SHA256,
-        )
-        .map_err(|_| error())?;
-        let mut params = rcgen::CertificateParams::new(Vec::new()).map_err(|_| error())?;
-        let now = time::OffsetDateTime::now_utc();
-        params.not_before = now - time::Duration::days(1);
-        params.not_after = now + time::Duration::days(365 * 20);
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, "NVIDIA GameStream Client");
-        let certificate = params.self_signed(&key).map_err(|_| error())?;
-        let private_key = Zeroizing::new(key.serialize_pem().into_bytes());
+        let generated = generate_client_identity(None, None)?;
         Ok(InviteCredentials {
             pin: None,
-            certificate: certificate.pem().into_bytes(),
-            private_key,
+            certificate: generated.cert_pem,
+            private_key: generated.pkcs8_pem,
         })
     }
 
