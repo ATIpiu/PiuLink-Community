@@ -68,6 +68,7 @@ def main():
         apply_patch("host-reachability")
         apply_patch("host-help")
         apply_patch("stream-keyboard-focus", "--unidiff-zero")
+        apply_patch("direct-first-invite")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m"):
