@@ -73,6 +73,7 @@ internal static class Program
             T Control<T>(string label) where T : ContentControl =>
                 window.GetVisualDescendants().OfType<T>().Single(item => Equals(item.Content, label));
             void Route(string label) => Control<RadioButton>(label).IsChecked = true;
+            Border ClientFooter() => ((Grid)window.Content!).Children.OfType<Border>().Single(border => border.Classes.Contains("status"));
             await WaitAsync(() => Field<Button>("connect").IsEffectivelyEnabled, token);
             Check(Field<ComboBox>("hosts").SelectedIndex == 0, "recent computer and app restore");
             if (OperatingSystem.IsMacOS())
@@ -153,7 +154,7 @@ internal static class Program
                 Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
                         text.Classes.Contains("page-title") && text.Text == "本机被控"),
                     "navigation opens the local Mac host page");
-                Check(!Field<TextBlock>("status").IsEffectivelyVisible &&
+                Check(!ClientFooter().IsVisible &&
                       window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
                           text.IsEffectivelyVisible && text.Text == "主机状态"),
                     "Mac Host shows its own status card without the client footer");
@@ -323,7 +324,7 @@ internal static class Program
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                 var grid = (Grid)window.Content!;
                 if (OperatingSystem.IsMacOS() && section == "我的设备")
-                    Check(Field<TextBlock>("status").IsEffectivelyVisible, "Client device management retains its status footer");
+                    Check(ClientFooter().IsVisible, "Client device management retains its status footer");
                 var viewport = grid.Children.OfType<ScrollViewer>().Single();
                 Check(viewport.Bounds.Right <= size.Width + 1 && viewport.Extent.Width <= viewport.Viewport.Width + 1,
                     section + " fits the compact content column");
