@@ -1,3 +1,4 @@
+import Network
 import XCTest
 
 final class ClientChecks: XCTestCase {
@@ -8,7 +9,7 @@ final class ClientChecks: XCTestCase {
         XCUIDevice.shared.orientation = .landscapeLeft
         if name.contains("testPairingAndApplicationLibrary") { app.launchEnvironment["PIULINK_QA_AUDIO"] = "1" }
         app.launch()
-        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.buttons["piulink.home.settings"].waitForExistence(timeout: 20))
     }
 
     func testDiagnosticsCancel() {
@@ -160,6 +161,88 @@ final class ClientChecks: XCTestCase {
     private func openDiagnostics() {
         app.buttons["More actions"].tap()
         app.buttons["Diagnostics"].firstMatch.tap()
+    }
+
+    func testCheckSelectedHostConnection() throws {
+        let name = "Reachability Fixture"
+        let hostID = UUID().uuidString
+        let queue = DispatchQueue(label: "piulink.test.reachability")
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        var responseHostID = hostID
+        let listening = expectation(description: "Custom loopback HTTP port is ready")
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { listening.fulfill() }
+        }
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            let method = "GET /serverinfo "
+            connection.receive(minimumIncompleteLength: method.utf8.count, maximumLength: 4096) { request, _, _, _ in
+                guard let request, String(decoding: request, as: UTF8.self).hasPrefix(method) else {
+                    connection.cancel()
+                    return
+                }
+                let xml = "<root status_code=\"200\"><hostname>\(name)</hostname><uniqueid>\(responseHostID)</uniqueid><PairStatus>0</PairStatus></root>"
+                let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: \(xml.utf8.count)\r\nConnection: close\r\n\r\n\(xml)"
+                connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        listener.start(queue: queue)
+        defer { listener.cancel() }
+        wait(for: [listening], timeout: 5)
+        let port = try XCTUnwrap(listener.port).rawValue
+
+        func button(_ english: String, _ chinese: String, in container: XCUIElement) -> XCUIElement {
+            container.buttons.matching(NSPredicate(format: "label IN %@", [english, chinese])).firstMatch
+        }
+        button("Add host", "添加电脑", in: app).tap()
+        let field = app.alerts.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("127.0.0.1:\(port)")
+        let submit = button("OK", "确定", in: app.alerts.firstMatch)
+        XCTAssertTrue(submit.isEnabled, app.debugDescription)
+        submit.tap()
+        // Some keyboard configurations commit composed text before submitting the alert.
+        if field.exists {
+            submit.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        let cardTitle = app.staticTexts[name]
+        XCTAssertTrue(cardTitle.waitForExistence(timeout: 15), app.debugDescription)
+
+        func openFixtureDetails() throws {
+            let details = app.buttons.matching(NSPredicate(format: "label IN %@", ["Details", "详情"]))
+                .allElementsBoundByIndex
+                .filter { $0.isHittable && $0.frame.minY > cardTitle.frame.maxY }
+                .min { $0.frame.minY < $1.frame.minY }
+            try XCTUnwrap(details, "The newly added card should be in view.").tap()
+            XCTAssertTrue(app.sheets[name].waitForExistence(timeout: 5), app.debugDescription)
+        }
+
+        func checkHost(_ english: String, _ chinese: String) throws {
+            try openFixtureDetails()
+            let action = button("Check Host Connection", "检查主机连接", in: app)
+            XCTAssertTrue(action.waitForExistence(timeout: 5), app.debugDescription)
+            action.tap()
+            let result = app.alerts.matching(NSPredicate(format: "label IN %@", [english, chinese])).firstMatch
+            XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
+            XCTAssertTrue(result.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "127.0.0.1:\(port)")).firstMatch.exists)
+            button("OK", "确定", in: result).tap()
+        }
+
+        try checkHost("Host Responded", "主机已响应")
+        queue.sync { responseHostID = UUID().uuidString }
+        try checkHost("Host Does Not Match", "响应的主机与所选主机不符")
+        let stopped = expectation(description: "The selected host stopped listening")
+        listener.stateUpdateHandler = { state in
+            if case .cancelled = state { stopped.fulfill() }
+        }
+        listener.cancel()
+        wait(for: [stopped], timeout: 5)
+        try checkHost("No Valid Host Response", "未收到有效的主机响应")
+        try openFixtureDetails()
+        button("Remove Host", "移除电脑", in: app).tap()
     }
 
     func testPairingAndApplicationLibrary() throws {
