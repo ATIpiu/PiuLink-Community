@@ -1156,6 +1156,7 @@ name = "piulink-tunnel"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "async-trait",
  "base64 0.22.1",
  "flate2",
  "hkdf",
@@ -1180,6 +1181,7 @@ dependencies = [
  "uuid",
  "webrtc-ice",
  "webrtc-util",
+ "windows-sys 0.52.0",
  "x509-parser",
  "zeroize",
 ]

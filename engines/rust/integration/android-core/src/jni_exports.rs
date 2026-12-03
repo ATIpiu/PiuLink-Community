@@ -1328,3 +1328,117 @@ pub extern "system" fn Java_com_limelight_binding_input_touch_RelativeTouchConte
     };
     if ok { JNI_TRUE } else { JNI_FALSE }
 }
+
+#[cfg(target_os = "android")]
+mod native_tunnel_jni {
+    use jni::{
+        objects::{JClass, JString},
+        sys::{jboolean, jint, jlong, jstring},
+        JNIEnv,
+    };
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStart<'local>(
+        env: JNIEnv<'local>,
+        class: JClass<'local>,
+        config_json: JString<'local>,
+    ) -> jlong {
+        piulink_tunnel::android_jni::pl_android_tunnel_start(env, class, config_json)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStartOnNetwork<'local>(
+        env: JNIEnv<'local>,
+        class: JClass<'local>,
+        config_json: JString<'local>,
+        iface_name: JString<'local>,
+        network_handle: jlong,
+    ) -> jlong {
+        piulink_tunnel::android_jni::pl_android_tunnel_start_on_network(
+            env,
+            class,
+            config_json,
+            iface_name,
+            network_handle,
+        )
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeAlive(
+        env: JNIEnv<'_>,
+        class: JClass<'_>,
+        handle: jlong,
+    ) -> jboolean {
+        piulink_tunnel::android_jni::pl_android_tunnel_alive(env, class, handle)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeFileTransferLocalPort(
+        env: JNIEnv<'_>,
+        class: JClass<'_>,
+        handle: jlong,
+    ) -> jint {
+        piulink_tunnel::android_jni::pl_android_tunnel_file_transfer_local_port(env, class, handle)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativePeerAddress<'local>(
+        env: JNIEnv<'local>,
+        class: JClass<'local>,
+        handle: jlong,
+    ) -> jstring {
+        piulink_tunnel::android_jni::pl_android_tunnel_peer_address(env, class, handle)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStatsJson<'local>(
+        env: JNIEnv<'local>,
+        class: JClass<'local>,
+        handle: jlong,
+    ) -> jstring {
+        piulink_tunnel::android_jni::pl_android_tunnel_stats_json(env, class, handle)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeDestroy(
+        env: JNIEnv<'_>,
+        class: JClass<'_>,
+        handle: jlong,
+    ) {
+        piulink_tunnel::android_jni::pl_android_tunnel_destroy(env, class, handle)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeCheckUpdate<'local>(
+        env: JNIEnv<'local>,
+        class: JClass<'local>,
+        channel: JString<'local>,
+        installed: JString<'local>,
+    ) -> jstring {
+        piulink_tunnel::android_jni::pl_android_tunnel_check_update(env, class, channel, installed)
+    }
+
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativePrepareConfirmedUpdate<'local>(
+        env: JNIEnv<'local>,
+        class: JClass<'local>,
+        channel: JString<'local>,
+        installed: JString<'local>,
+        cache: JString<'local>,
+        seed: JString<'local>,
+        version: JString<'local>,
+        sha256: JString<'local>,
+    ) -> jstring {
+        piulink_tunnel::android_jni::pl_android_tunnel_prepare_confirmed_update(
+            env,
+            class,
+            channel,
+            installed,
+            cache,
+            seed,
+            version,
+            sha256,
+        )
+    }
+}

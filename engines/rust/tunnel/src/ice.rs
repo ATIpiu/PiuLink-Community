@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{
     collections::HashSet,
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -164,6 +165,9 @@ pub async fn rendezvous(
     let mut udp_mux_holder = None;
     let mut custom_net = None;
     let mut bound_srflx = None;
+    let mut muxed_mode = false;
+    let mut iface_only: Option<String> = None;
+
     let udp_network = if let Some((iface, binder)) = bound {
         let std_sock = std::net::UdpSocket::bind("0.0.0.0:0")
             .map_err(|e| format!("bind direct UDP socket: {e}"))?;
@@ -179,6 +183,8 @@ pub async fn rendezvous(
         {
             let _ = binder;
         }
+        #[cfg(windows)]
+        disable_udp_connreset(&std_sock);
         let tokio_sock = tokio::net::UdpSocket::from_std(std_sock)
             .map_err(|e| format!("wrap tokio UDP socket: {e}"))?;
         let local_port = tokio_sock.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -197,15 +203,33 @@ pub async fn rendezvous(
             .or_else(|| srflx.map(|addr| addr.ip()));
         custom_net = Some(ensure_bound_interface_net(iface, local_v4));
         bound_srflx = srflx.map(|addr| (addr, local_v4, local_port));
+        muxed_mode = true;
+        iface_only = Some(iface.to_owned());
 
-        let mux = UDPMuxDefault::new(UDPMuxParams::new(tokio_sock));
+        let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket(tokio_sock)));
         udp_mux_holder = Some(mux.clone());
         UDPNetwork::Muxed(mux)
     } else {
-        UDPNetwork::default()
+        #[cfg(windows)]
+        if !allow_loopback_test {
+            let setup = setup_windows_physical_mux(stun_host.as_deref()).await?;
+            custom_net = Some(setup.net);
+            bound_srflx = setup.bound_srflx;
+            iface_only = Some(setup.iface_name);
+            muxed_mode = true;
+            let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket(setup.sock)));
+            udp_mux_holder = Some(mux.clone());
+            UDPNetwork::Muxed(mux)
+        } else {
+            UDPNetwork::default()
+        }
+        #[cfg(not(windows))]
+        {
+            UDPNetwork::default()
+        }
     };
 
-    let urls = if bound.is_some() {
+    let urls = if muxed_mode {
         Vec::new()
     } else if let Some(ref host) = stun_host {
         vec![Url::parse_url(&format!("stun:{host}:3478"))
@@ -214,7 +238,6 @@ pub async fn rendezvous(
         Vec::new()
     };
 
-    let iface_only = bound.map(|(iface, _)| iface.to_owned());
     let interface_filter: Arc<Option<Box<dyn Fn(&str) -> bool + Send + Sync>>> =
         if allow_loopback_test {
             Arc::new(None)
@@ -232,7 +255,7 @@ pub async fn rendezvous(
         Arc::new(Some(Box::new(usable)))
     };
 
-    let network_types = if bound.is_some() {
+    let network_types = if muxed_mode {
         vec![NetworkType::Udp4]
     } else {
         vec![NetworkType::Udp4, NetworkType::Udp6]
@@ -516,8 +539,17 @@ fn physical(name: &str) -> bool {
             "utun",
             "meta",
             "clash",
+            "mihomo",
+            "sing-box",
+            "singbox",
+            "wintun",
+            "wireguard",
+            "zerotier",
             "vethernet",
             "veth",
+            "vmware",
+            "virtualbox",
+            "vbox",
             "docker",
             "lo",
             "wg",
@@ -526,6 +558,321 @@ fn physical(name: &str) -> bool {
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+}
+
+struct ResilientUdpSocket(tokio::net::UdpSocket);
+
+fn is_transient_udp_recv_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(10054 | 10040 | 10051 | 10065)) {
+        return true;
+    }
+    false
+}
+
+#[async_trait::async_trait]
+impl Conn for ResilientUdpSocket {
+    async fn connect(&self, addr: SocketAddr) -> webrtc_util::Result<()> {
+        Ok(self.0.connect(addr).await?)
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
+        loop {
+            match self.0.recv(buf).await {
+                Ok(n) => return Ok(n),
+                Err(err) if is_transient_udp_recv_error(&err) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
+        loop {
+            match self.0.recv_from(buf).await {
+                Ok(pair) => return Ok(pair),
+                Err(err) if is_transient_udp_recv_error(&err) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
+        Ok(self.0.send(buf).await?)
+    }
+
+    async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
+        Ok(self.0.send_to(buf, target).await?)
+    }
+
+    fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
+        Ok(self.0.local_addr()?)
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    async fn close(&self) -> webrtc_util::Result<()> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
+#[cfg(windows)]
+fn disable_udp_connreset(sock: &std::net::UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET, SOCKET};
+
+    let enable: i32 = 0;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            sock.as_raw_socket() as SOCKET,
+            SIO_UDP_CONNRESET,
+            (&enable as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn windows_physical_ipv4s() -> Vec<(String, Ipv4Addr)> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
+        NetworkManagement::{
+            IpHelper::{
+                GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+                GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
+                IP_ADAPTER_ADDRESSES_LH,
+            },
+            Ndis::IfOperStatusUp,
+        },
+        Networking::WinSock::{AF_INET, SOCKADDR_IN},
+    };
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buf = vec![0u8; size as usize];
+
+    for _ in 0..4 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if rc == NO_ERROR {
+            break;
+        }
+        if rc == ERROR_BUFFER_OVERFLOW {
+            buf.resize(size as usize, 0);
+            continue;
+        }
+        return Vec::new();
+    }
+
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut seen = HashSet::new();
+    let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+
+    while !adapter.is_null() {
+        let entry = unsafe { &*adapter };
+        if entry.OperStatus == IfOperStatusUp
+            && entry.IfType != IF_TYPE_SOFTWARE_LOOPBACK
+            && entry.IfType != IF_TYPE_TUNNEL
+        {
+            let name = unsafe { decode_wide_cstr(entry.FriendlyName) };
+            if !name.is_empty() && physical(&name) {
+                let is_wsl = name.to_ascii_lowercase().starts_with("vethernet (wsl");
+                let mut unicast = entry.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    let u = unsafe { &*unicast };
+                    let sa = u.Address.lpSockaddr;
+                    if !sa.is_null()
+                        && unsafe { (*sa).sa_family } == AF_INET
+                        && (u.Address.iSockaddrLength as usize) >= std::mem::size_of::<SOCKADDR_IN>()
+                    {
+                        let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                        let ip = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
+                        if usable(IpAddr::V4(ip)) && seen.insert((name.clone(), ip)) {
+                            if is_wsl {
+                                secondary.push((name.clone(), ip));
+                            } else {
+                                primary.push((name.clone(), ip));
+                            }
+                        }
+                    }
+                    unicast = u.Next;
+                }
+            }
+        }
+        adapter = entry.Next;
+    }
+
+    primary.extend(secondary);
+    primary
+}
+
+#[cfg(windows)]
+unsafe fn decode_wide_cstr(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
+#[cfg(windows)]
+struct WindowsMuxSetup {
+    iface_name: String,
+    net: Arc<Net>,
+    sock: tokio::net::UdpSocket,
+    bound_srflx: Option<(SocketAddr, Option<IpAddr>, u16)>,
+}
+
+#[cfg(windows)]
+async fn setup_windows_physical_mux(stun_host: Option<&str>) -> Result<WindowsMuxSetup, String> {
+    let phys = windows_physical_ipv4s();
+    let stun_server = if let Some(host) = stun_host {
+        resolve_stun_ipv4(host, 3478).await
+    } else {
+        None
+    };
+
+    let mut chosen: Option<(String, Ipv4Addr, tokio::net::UdpSocket, Option<SocketAddr>)> = None;
+
+    if let Some(server) = stun_server {
+        if !phys.is_empty() {
+            let total = phys.len();
+            let (tx, mut rx) = mpsc::channel(total);
+            for (idx, (iface_name, ip)) in phys.iter().cloned().enumerate() {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let Ok(std_sock) = std::net::UdpSocket::bind(SocketAddr::from((ip, 0))) else {
+                        let _ = tx.send((idx, None)).await;
+                        return;
+                    };
+                    disable_udp_connreset(&std_sock);
+                    if std_sock.set_nonblocking(true).is_err() {
+                        let _ = tx.send((idx, None)).await;
+                        return;
+                    }
+                    let Ok(tokio_sock) = tokio::net::UdpSocket::from_std(std_sock) else {
+                        let _ = tx.send((idx, None)).await;
+                        return;
+                    };
+                    let srflx =
+                        probe_stun_ipv4_with_delays(&tokio_sock, server, &[150, 250, 400]).await;
+                    let res = srflx.map(|mapped| (iface_name, ip, tokio_sock, mapped));
+                    let _ = tx.send((idx, res)).await;
+                });
+            }
+            drop(tx);
+
+            let mut best: Option<(usize, String, Ipv4Addr, tokio::net::UdpSocket, SocketAddr)> =
+                None;
+            while let Some((idx, outcome)) = rx.recv().await {
+                if let Some((iface_name, ip, tokio_sock, mapped)) = outcome {
+                    if idx == 0 {
+                        chosen = Some((iface_name, ip, tokio_sock, Some(mapped)));
+                        break;
+                    }
+                    if best.as_ref().is_none_or(|(best_idx, ..)| idx < *best_idx) {
+                        best = Some((idx, iface_name, ip, tokio_sock, mapped));
+                    }
+                }
+            }
+            if chosen.is_none() {
+                if let Some((_, iface_name, ip, tokio_sock, mapped)) = best {
+                    chosen = Some((iface_name, ip, tokio_sock, Some(mapped)));
+                }
+            }
+        }
+    }
+
+    if chosen.is_none() {
+        if let Some((iface_name, ip)) = phys.first().cloned() {
+            let std_sock = std::net::UdpSocket::bind(SocketAddr::from((ip, 0)))
+                .map_err(|e| format!("bind physical UDP socket: {e}"))?;
+            disable_udp_connreset(&std_sock);
+            std_sock
+                .set_nonblocking(true)
+                .map_err(|e| format!("set nonblocking UDP socket: {e}"))?;
+            let tokio_sock = tokio::net::UdpSocket::from_std(std_sock)
+                .map_err(|e| format!("wrap tokio UDP socket: {e}"))?;
+            chosen = Some((iface_name, ip, tokio_sock, None));
+        } else {
+            let std_sock = std::net::UdpSocket::bind("0.0.0.0:0")
+                .map_err(|e| format!("bind fallback UDP socket: {e}"))?;
+            disable_udp_connreset(&std_sock);
+            std_sock
+                .set_nonblocking(true)
+                .map_err(|e| format!("set nonblocking UDP socket: {e}"))?;
+            let tokio_sock = tokio::net::UdpSocket::from_std(std_sock)
+                .map_err(|e| format!("wrap tokio UDP socket: {e}"))?;
+            let srflx = if let Some(server) = stun_server {
+                probe_stun_ipv4_with_delays(&tokio_sock, server, &[150, 250, 400]).await
+            } else {
+                None
+            };
+            let local_ip = stun_server
+                .and_then(probe_default_local_ipv4)
+                .or_else(|| {
+                    srflx.and_then(|addr| match addr.ip() {
+                        IpAddr::V4(ip) if usable(IpAddr::V4(ip)) => Some(ip),
+                        _ => None,
+                    })
+                })
+                .ok_or_else(|| "no direct UDP candidates on physical interfaces".to_string())?;
+            chosen = Some(("default".to_owned(), local_ip, tokio_sock, srflx));
+        }
+    }
+
+    let (iface_name, local_ip, sock, srflx) = chosen.expect("chosen socket must exist");
+    let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+    let net = single_ipv4_net(&iface_name, local_ip);
+    let bound_srflx = srflx.map(|mapped| (mapped, Some(IpAddr::V4(local_ip)), local_port));
+    Ok(WindowsMuxSetup {
+        iface_name,
+        net,
+        sock,
+        bound_srflx,
+    })
+}
+
+#[cfg(windows)]
+fn probe_default_local_ipv4(target: SocketAddr) -> Option<Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect(target).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if usable(IpAddr::V4(ip)) => Some(ip),
+        _ => None,
+    }
 }
 
 fn usable(ip: IpAddr) -> bool {
@@ -571,32 +918,44 @@ fn probe_bound_local_ipv4(binder: &SocketBinder, target: SocketAddr) -> Option<I
     }
 }
 
-fn ensure_bound_interface_net(iface: &str, fallback_ip: Option<IpAddr>) -> Arc<Net> {
-    let mut net = Net::new(None);
-    if let Net::Ifs(ref mut ifs) = net {
-        let has_usable_v4 = ifs.iter().any(|entry| {
-            entry.name() == iface
-                && entry
-                    .addrs()
-                    .iter()
-                    .any(|net_addr| net_addr.addr().is_ipv4() && usable(net_addr.addr()))
-        });
-        if !has_usable_v4 {
-            if let Some(ip) = fallback_ip.filter(|ip| ip.is_ipv4() && usable(*ip)) {
-                if let Ok(ipnet) = Interface::convert(
-                    SocketAddr::new(ip, 0),
-                    Some(SocketAddr::new(Ipv4Addr::new(255, 255, 255, 255).into(), 0)),
-                ) {
-                    if let Some(existing) = ifs.iter_mut().find(|entry| entry.name() == iface) {
-                        existing.add_addr(ipnet);
-                    } else {
-                        ifs.push(Interface::new(iface.to_owned(), vec![ipnet]));
-                    }
-                }
+fn single_ipv4_net(iface: &str, ip: Ipv4Addr) -> Arc<Net> {
+    let mut ifs = Vec::new();
+    if let Ok(ipnet) = Interface::convert(
+        SocketAddr::new(IpAddr::V4(ip), 0),
+        Some(SocketAddr::new(Ipv4Addr::new(255, 255, 255, 255).into(), 0)),
+    ) {
+        ifs.push(Interface::new(iface.to_owned(), vec![ipnet]));
+    }
+    Arc::new(Net::Ifs(ifs))
+}
+
+fn ensure_bound_interface_net(iface: &str, preferred_ip: Option<IpAddr>) -> Arc<Net> {
+    let preferred_v4 = match preferred_ip {
+        Some(IpAddr::V4(ip)) if usable(IpAddr::V4(ip)) => Some(ip),
+        _ => None,
+    };
+    if let Net::Ifs(ifs) = Net::new(None) {
+        if let Some(entry) = ifs.iter().find(|entry| entry.name() == iface) {
+            let entry_v4s: Vec<Ipv4Addr> = entry
+                .addrs()
+                .iter()
+                .filter_map(|net_addr| match net_addr.addr() {
+                    IpAddr::V4(ip) if usable(IpAddr::V4(ip)) => Some(ip),
+                    _ => None,
+                })
+                .collect();
+            if let Some(chosen) = preferred_v4
+                .filter(|ip| entry_v4s.contains(ip))
+                .or_else(|| entry_v4s.first().copied())
+            {
+                return single_ipv4_net(iface, chosen);
             }
         }
     }
-    Arc::new(net)
+    if let Some(ip) = preferred_v4 {
+        return single_ipv4_net(iface, ip);
+    }
+    Arc::new(Net::Ifs(Vec::new()))
 }
 
 fn marshal_srflx_candidate(
@@ -625,6 +984,14 @@ fn marshal_srflx_candidate(
 }
 
 async fn probe_stun_ipv4(sock: &tokio::net::UdpSocket, server: SocketAddr) -> Option<SocketAddr> {
+    probe_stun_ipv4_with_delays(sock, server, &[150, 250, 400, 500]).await
+}
+
+async fn probe_stun_ipv4_with_delays(
+    sock: &tokio::net::UdpSocket,
+    server: SocketAddr,
+    delays_ms: &[u64],
+) -> Option<SocketAddr> {
     let mut txid = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut txid);
     let mut req = [0u8; 20];
@@ -634,7 +1001,7 @@ async fn probe_stun_ipv4(sock: &tokio::net::UdpSocket, server: SocketAddr) -> Op
     req[8..20].copy_from_slice(&txid);
 
     let mut buf = [0u8; 512];
-    for wait_ms in [150u64, 250, 400, 500] {
+    for &wait_ms in delays_ms {
         if sock.send_to(&req, server).await.is_err() {
             return None;
         }
@@ -650,6 +1017,7 @@ async fn probe_stun_ipv4(sock: &tokio::net::UdpSocket, server: SocketAddr) -> Op
                         return Some(mapped);
                     }
                 }
+                Ok(Err(ref err)) if is_transient_udp_recv_error(err) => continue,
                 Ok(Err(_)) | Err(_) => break,
             }
         }
@@ -774,5 +1142,54 @@ mod tests {
         assert_eq!(parsed.address(), "203.0.113.45");
         assert_eq!(parsed.port(), 54321);
         assert!(eligible(&parsed, false));
+    }
+
+    #[tokio::test]
+    async fn resilient_udp_survives_icmp_port_unreachable() {
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        std_sock.set_nonblocking(true).unwrap();
+        #[cfg(windows)]
+        disable_udp_connreset(&std_sock);
+        let sock = ResilientUdpSocket(tokio::net::UdpSocket::from_std(std_sock).unwrap());
+        let local_addr = sock.local_addr().unwrap();
+
+        let _ = sock.send_to(b"probe-closed", dead_addr).await;
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        peer.send_to(b"ok-after-icmp", local_addr).await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, src) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+            .await
+            .expect("recv timed out")
+            .expect("recv failed after ICMP");
+        assert_eq!(&buf[..n], b"ok-after-icmp");
+        assert_eq!(src, peer_addr);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_physical_ipv4s_excludes_virtual_adapters() {
+        let entries = windows_physical_ipv4s();
+        for (name, ip) in entries {
+            assert!(physical(&name), "unexpected virtual adapter: {name}");
+            assert!(usable(IpAddr::V4(ip)), "unexpected unusable IP: {ip}");
+            let lower = name.to_ascii_lowercase();
+            assert!(!lower.starts_with("meta"), "Meta adapter leaked: {name}");
+            assert!(
+                !lower.starts_with("tailscale"),
+                "Tailscale adapter leaked: {name}"
+            );
+            assert!(
+                !lower.starts_with("vethernet (default"),
+                "Default Switch leaked: {name}"
+            );
+            assert_ne!(ip.octets()[0..2], [198, 18], "BENCHMARK/TUN IP leaked: {ip}");
+        }
     }
 }
