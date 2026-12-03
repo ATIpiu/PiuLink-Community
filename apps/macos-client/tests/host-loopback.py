@@ -144,7 +144,7 @@ def main():
     parser.add_argument("--port", type=int, help="port for the temporary Host (headless tests choose an isolated port)")
     parser.add_argument("--headless", action="store_true", help="decode synthetic video without a desktop display")
     parser.add_argument("--ipv6", action="store_true", help="run the Host and Client over IPv6 loopback")
-    parser.add_argument("--codec", choices=("h264", "hevc"), default="h264")
+    parser.add_argument("--codec", choices=("h264", "hevc", "av1"), default="h264")
     parser.add_argument("--verify-hdr", action="store_true",
                         help="verify authenticated HDR signaling and decode a synthetic HEVC Main10 PQ stream")
     parser.add_argument("--verify-yuv444", action="store_true",
@@ -167,11 +167,14 @@ def main():
     parser.add_argument("--verify-virtual-display-mode", action="store_true",
                         help="verify combined virtual desktop and encoder resize, rollback, and single-mode fallback")
     args = parser.parse_args()
+    av1 = args.codec == "av1"
     helpers = args.bundle.resolve() / "Contents/Helpers"
     host = helpers / "PiuLinkHost.app/Contents/MacOS"
     client = helpers / "PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
     if args.headless and (args.display_id is not None or args.port == 47989):
         parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
+    if av1 and not args.headless:
+        parser.error("AV1 Main8 verification requires --headless.")
     if args.verify_hdr and (not args.headless or args.codec != "hevc"):
         parser.error("HDR verification requires --headless and --codec hevc.")
     if args.verify_yuv444 and (not args.headless or args.codec != "hevc"):
@@ -209,6 +212,11 @@ def main():
         env.pop("PIULINK_TEST_HEADLESS_YUV444", None)
         if args.verify_yuv444:
             env["PIULINK_TEST_HEADLESS_YUV444"] = "1"
+        env.pop("PIULINK_TEST_HEADLESS_AV1", None)
+        env.pop("PIULINK_TEST_HEADLESS_AV1_CAPTURE", None)
+        if av1:
+            env["PIULINK_TEST_HEADLESS_AV1"] = "1"
+            env["PIULINK_TEST_HEADLESS_AV1_CAPTURE"] = str(host / "PiuLinkCapture")
         mode_state = home / "fixture-display-mode"
         env.pop("PIULINK_TEST_PHYSICAL_MODE_STATE", None)
         if args.verify_physical_display_mode:
@@ -263,15 +271,19 @@ def main():
                         "--name", f"PiuLink Loopback {secrets.token_hex(4)}", *display, *test_mode)
         try:
             server.expect(r"^Host ready: ", 30)
-            if args.verify_yuv444:
+            if args.verify_yuv444 or av1:
                 bit_depth, required_codec = (10, 0x100000) if args.verify_hdr else (8, 0x80000)
+                capability = f"{bit_depth}-bit HEVC RExt 4:4:4"
+                if av1:
+                    required_codec = 0x10000
+                    capability = "AV1 Main8"
                 info = read_server_info(address, port)
                 try:
                     codecs = int(info.findtext("ServerCodecModeSupport") or "0", 10)
                 except ValueError as error:
                     raise RuntimeError("Host advertised an invalid video codec mask.") from error
                 if codecs < 0 or not (codecs & required_codec):
-                    raise RuntimeError(f"Host did not advertise {bit_depth}-bit HEVC RExt 4:4:4.")
+                    raise RuntimeError(f"Host did not advertise {capability}.")
             if args.verify_virtual_displays:
                 request = str(uuid.uuid4())
                 server.send(f"virtual-create {request} 1920 1080 60")
@@ -313,7 +325,7 @@ def main():
                 first_lease = protected_access.verify_and_prepare()
                 print("Protected Host rejected denied or reused approval and accepted a one-time permit", flush=True)
 
-            codec, expected_slice = ("HEVC", "HEVC") if args.codec == "hevc" else ("H.264", "AVC")
+            codec, expected_slice = {"h264": ("H.264", "AVC"), "hevc": ("HEVC", "HEVC"), "av1": ("AV1", None)}[args.codec]
             def start_desktop():
                 nonlocal first_lease
                 lease = first_lease
@@ -322,7 +334,7 @@ def main():
                     lease = protected_access.prepare()
                 decoder = ["--video-decoder", "software", "--no-vsync", "--no-frame-pacing",
                            "--audio-config", args.audio_config] if args.headless else []
-                hdr = ["--hdr"] if args.verify_hdr else []
+                hdr = ["--hdr"] if args.verify_hdr else ["--no-hdr"] if av1 else []
                 chroma = ["--yuv444" if args.verify_yuv444 else "--no-yuv444"] if args.headless else []
                 process = launch(client, "stream", endpoint, "Desktop", "--720", "--fps", "30",
                                  "--video-codec", codec, "--display-mode", "windowed", "--no-quit-after",
@@ -331,9 +343,12 @@ def main():
                 if args.headless:
                     process.expect(r"^PIULINK_TEST_HEADLESS_FRAME_DECODED$", 20)
                 process.expect(r"Received first video packet", 20)
-                process.expect(f"Rust Annex B first reference slice: {expected_slice}", 20)
+                if expected_slice is not None:
+                    process.expect(f"Rust Annex B first reference slice: {expected_slice}", 20)
                 if args.headless:
                     server.expect(r"^PIULINK_TEST_HEADLESS_INPUT_RECEIVED$", 12)
+                    if av1:
+                        process.expect(r"^PIULINK_TEST_HEADLESS_AV1_FRAME_DECODED$", 12, include_seen=True)
                     if verify_headless_audio:
                         channel_suffix = "" if audio_channels == 2 else f" {audio_channels}"
                         process.expect(rf"^PIULINK_TEST_HEADLESS_AUDIO_DECODED{channel_suffix}$", 12, include_seen=True)
@@ -346,7 +361,10 @@ def main():
 
             playback, lease = start_desktop()
             if args.headless:
-                print(f"Loopback Client decoded synthetic {codec} video from the packaged Rust Host", flush=True)
+                if av1:
+                    print("Loopback Client decoded AV1 Main profile 8-bit planar YUV 4:2:0 video", flush=True)
+                else:
+                    print(f"Loopback Client decoded synthetic {codec} video from the packaged Rust Host", flush=True)
                 print("Host received the Client's authenticated synthetic mouse movement", flush=True)
                 if verify_headless_audio:
                     print(f"Loopback Client decoded distinct tones in all {audio_channels} {args.audio_config} channels without audio output",

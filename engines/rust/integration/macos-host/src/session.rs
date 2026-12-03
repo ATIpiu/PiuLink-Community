@@ -16,8 +16,8 @@ use crate::{
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use piulink_macos_capture::{
     input::Input,
-    read_access_unit,
-    video::{Codec, Packetizer},
+    read_access_unit_for_codec,
+    video::{av1_random_access, Codec, Packetizer},
 };
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
@@ -233,9 +233,6 @@ impl Active {
                 if target.display != current.display {
                     return Some(Err(DisplaySwitchError::OutputsChanged));
                 }
-                if !Mode::from(target).supported() {
-                    return Some(Err(DisplaySwitchError::InvalidMode));
-                }
                 (target, None)
             }
             Some(CaptureChange::DesktopMode {
@@ -251,12 +248,12 @@ impl Active {
                     height,
                     ..current
                 };
-                if !Mode::from(target).supported() {
-                    return Some(Err(DisplaySwitchError::InvalidMode));
-                }
                 (target, change.changes_display().then_some(change))
             }
         };
+        if !Mode::from(target).supported() {
+            return Some(Err(DisplaySwitchError::InvalidMode));
+        }
         if self.switching.load(Ordering::Acquire) {
             return Some(Err(DisplaySwitchError::Busy));
         }
@@ -883,9 +880,13 @@ impl Mode {
         if encryption & 7 != 7 {
             return Err(403);
         }
+        if !self.supported() {
+            return Err(461);
+        }
         let codec = match (offer.codec, offer.hdr, offer.chroma) {
             (0, 0, 0) => Codec::Avc,
             (1, 0, 0) if codecs.hevc >= 2 => Codec::Hevc,
+            (2, 0, 0) if codecs.av1 >= 2 => Codec::Av1,
             (1, 1, 0) if codecs.hevc >= 3 => Codec::HevcMain10,
             (1, 0, 1) if codecs.hevc >= 2 && codecs.yuv444[1] => Codec::Hevc444,
             (1, 1, 1) if codecs.hevc >= 3 && codecs.yuv444_10[1] => Codec::Hevc444Main10,
@@ -1200,7 +1201,7 @@ impl Session {
                             result = Err(failure);
                         }
                     }
-                    // The incumbent stays live. Refresh its NAL chain if the
+                    // The incumbent stays live. Request a new keyframe if the
                     // candidate used packet counters before losing its socket write.
                     if incumbent_lost && !self.stop.load(Ordering::Acquire) {
                         let current = self.capture_state.lock().unwrap().output;
@@ -1223,6 +1224,16 @@ impl Session {
             }
             match capture.frames.recv_timeout(Duration::from_millis(30)) {
                 Ok(Ok(frame)) => {
+                    if first_frame
+                        && offer.codec == Codec::Av1
+                        && !decoder_start(offer.codec, &frame)
+                    {
+                        ensure!(
+                            epoch.elapsed() < CAPTURE_TIMEOUT,
+                            "AV1 capture did not return an independently decodable frame"
+                        );
+                        continue;
+                    }
                     let timestamp = (epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u32;
                     let packets = packetizer.packetize(&frame, timestamp)?;
                     let sent = send_video(&packets, &self.stop, false, |packet| {
@@ -1553,7 +1564,7 @@ impl CaptureSwitch {
 }
 
 fn decoder_start(codec: Codec, frame: &[u8]) -> bool {
-    if !frame.starts_with(&[0, 0, 1]) && !frame.starts_with(&[0, 0, 0, 1]) {
+    if codec != Codec::Av1 && !frame.starts_with(&[0, 0, 1]) && !frame.starts_with(&[0, 0, 0, 1]) {
         return false;
     }
     // Keep the same decoder start contract used by the packetizer and by the
@@ -1571,6 +1582,7 @@ fn decoder_start(codec: Codec, frame: &[u8]) -> bool {
             })
     });
     match codec {
+        Codec::Av1 => av1_random_access(frame).is_ok_and(|random_access| random_access),
         Codec::Avc => {
             kinds.next() == Some(7) && kinds.next() == Some(8) && kinds.any(|kind| kind == 5)
         }
@@ -1620,7 +1632,7 @@ impl CaptureWorker {
         let mut output = BufReader::new(child.stdout.take().context("missing capture output")?);
         let (send, frames) = mpsc::sync_channel(2);
         thread::spawn(move || loop {
-            match read_access_unit(&mut output) {
+            match read_access_unit_for_codec(&mut output, codec) {
                 Ok(Some(frame)) => {
                     if send.send(Ok(frame)).is_err() {
                         break;
@@ -1637,7 +1649,7 @@ impl CaptureWorker {
     }
 
     fn request_keyframe(&self) {
-        // The helper catches SIGUSR1 and requests an IDR from VideoToolbox.
+        // The helper catches SIGUSR1 and requests a random-access picture.
         // The child is not reaped until this worker is dropped.
         let _ = unsafe { libc::kill(self.child.id() as i32, libc::SIGUSR1) };
     }
@@ -1923,6 +1935,21 @@ pub(crate) mod tests {
         );
         let av1_offer = format!("{offer}a=x-nv-vqos[0].bitStreamFormat:2\n");
         assert_eq!(mode.negotiate(&av1_offer, hevc).err(), Some(461));
+        let av1_support = CodecSupport { av1: 2, ..hevc };
+        assert_eq!(
+            mode.negotiate(&av1_offer, av1_support).unwrap().codec,
+            Codec::Av1
+        );
+        for option in ["a=x-nv-video[0].dynamicRangeMode:1\n", chroma] {
+            assert_eq!(
+                mode.negotiate(&format!("{av1_offer}{option}"), av1_support)
+                    .err(),
+                Some(461)
+            );
+        }
+        let unencrypted = av1_offer.replace("encryptionEnabled:7", "encryptionEnabled:1");
+        assert_ne!(unencrypted, av1_offer);
+        assert_eq!(mode.negotiate(&unencrypted, av1_support).err(), Some(403));
     }
 
     #[test]
@@ -2182,6 +2209,12 @@ pub(crate) mod tests {
                 fps: 60
             }
         );
+        assert!(Mode::parse("64x64x1").is_ok());
+        assert!(Mode::parse("3840x2160x120").is_ok());
+        assert!(Mode::parse("62x720x30").is_err());
+        assert!(Mode::parse("1280x62x30").is_err());
+        assert!(Mode::parse("3840x2162x120").is_err());
+        assert!(Mode::parse("3840x2160x121").is_err());
         assert!(Mode::parse("4096x720x60").is_err());
         assert!(Mode::parse("1281x720x60").is_err());
         assert!(Mode::parse("1280x720x60x1").is_err());

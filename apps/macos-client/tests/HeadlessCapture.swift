@@ -121,6 +121,50 @@ private struct FixtureError: Error {
     init(_ message: String) { self.message = message }
 }
 
+private enum AV1Fixture {
+    private static var capturePath: String? {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["PIULINK_TEST_HEADLESS_AV1"] == "1",
+              let path = environment["PIULINK_TEST_HEADLESS_AV1_CAPTURE"], path.hasPrefix("/"),
+              URL(fileURLWithPath: path).lastPathComponent == "PiuLinkCapture",
+              FileManager.default.isExecutableFile(atPath: path) else { return nil }
+        return path
+    }
+
+    static func isAvailable() -> Bool {
+        guard let path = capturePath else { return false }
+        let process = Process()
+        let output = Pipe()
+        let finished = DispatchSemaphore(value: 0)
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = ["--encoder-capabilities"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in finished.signal() }
+        guard (try? process.run()) != nil else { return false }
+        if finished.wait(timeout: .now() + .milliseconds(1300)) == .timedOut {
+            if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+            process.waitUntilExit()
+            return false
+        }
+        guard process.terminationStatus == 0,
+              let data = try? output.fileHandleForReading.read(upToCount: 1024),
+              data.count < 1024 else { return false }
+        return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isWhitespace).contains("av1")
+    }
+
+    static func run(_ args: [String]) throws {
+        guard let path = capturePath else { throw FixtureError("Packaged AV1 fixture capture is unavailable") }
+        var nativeArgs = ([path, "--av1-fixture"] + args).map { strdup($0) }
+        defer { nativeArgs.forEach { free($0) } }
+        guard nativeArgs.allSatisfy({ $0 != nil }) else { throw FixtureError("Could not build AV1 fixture arguments") }
+        nativeArgs.append(nil)
+        _ = nativeArgs.withUnsafeMutableBufferPointer { execv(path, $0.baseAddress!) }
+        throw FixtureError("Could not start packaged AV1 fixture capture (errno \(errno))")
+    }
+}
+
 private func check(_ status: OSStatus, _ operation: String) throws {
     guard status == noErr else { throw FixtureError("\(operation) failed (\(status))") }
 }
@@ -450,7 +494,13 @@ private enum HeadlessCapture {
                 return false
             }
             guard supported.contains(.h264) else { throw FixtureError("No H.264 encoder") }
-            print(supported.map(\.rawValue).joined(separator: " "))
+            var codecs = supported.map(\.rawValue)
+            if AV1Fixture.isAvailable() { codecs.append("av1") }
+            print(codecs.joined(separator: " "))
+            return
+        }
+        if let codec = args.firstIndex(of: "--codec"), args.indices.contains(codec + 1), args[codec + 1] == "av1" {
+            try AV1Fixture.run(args)
             return
         }
         let options = try Options(args)

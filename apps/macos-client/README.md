@@ -14,7 +14,7 @@
 6. 在「发布应用」可选择这台 Mac 上的 `.app`。已配对的客户端可以从应用列表打开它，并串流所选显示器的完整画面。取消发布会从列表移除该应用，已打开的应用会继续运行。
 7. 点击「停止主机」或退出 PiuLink 可结束主机及其会话。
 
-Host 使用 Rust 处理配对、串流会话和封包，使用 ScreenCaptureKit 采集屏幕，由 VideoToolbox 编码 H.264 或 HEVC 8 位视频。Host 会在本机探测到 HEVC 编码支持时向客户端提供这个选项。当前主要支持局域网桌面串流。
+Host 使用 Rust 处理配对、串流会话和封包，使用 ScreenCaptureKit 采集屏幕，用 VideoToolbox 编码 H.264 和 HEVC，用 SVT-AV1 编码 AV1。Host 会在探测相应编码能力后向客户端公布 HEVC 和 AV1。当前主要支持局域网桌面串流。
 
 「本机被控 → 本机连接诊断」可检查当前 Rust 主机的串流入口、活动屏幕和已监听的服务。导出的文本报告只包含各项检查结果，可用于排查端口未监听或当前屏幕不可用。
 
@@ -37,6 +37,8 @@ macOS 14.2 或更新版本可使用 Core Audio 采集 5.1 或 7.1 环绕声。�
 Apple Silicon 上运行 macOS 15 或更新版本的 Host 可以提供 HEVC Main10 HDR 串流。Host 会先检查 10 位硬件编码和 HDR 采集配置。使用支持 HDR 的接收设备时，可在客户端串流设置中开启 HDR。
 
 当 VideoToolbox 的试编码确认支持时，Mac Host 会公布 8 位 SDR 或 10 位 HDR 的 HEVC 4:4:4。客户端可在「串流设置」启用「色度采样 4:4:4」，保留小字号彩色文字和界面边缘的色度细节。当前所选 Host 和客户端解码器都需支持相应模式。
+
+AV1 支持 Main8、SDR 和 4:2:0，由 CPU 编码。可在客户端的「串流设置」选择 AV1。分辨率和帧率受 Mac 的实际编码速度限制。
 
 要在串流期间双向同步文字，在启动 Mac Host 前勾选「允许客户端共享文字剪贴板」，并在 Client 的「串流设置」勾选「串流时双向同步文字剪贴板」。Mac 默认关闭这项功能。共享仅在已认证的串流会话中生效，支持纯文本。
 
@@ -79,7 +81,7 @@ Mac Host 同时监听 IPv4 和 IPv6。另一台 Mac 可以通过「我的设备 
 python3 apps/macos-client/installers/build-bundle.py ./artifacts/mac-build --runtime osx-arm64
 ```
 
-原生整合包需要 .NET 8 SDK、Rust 和 macOS Swift 工具链。省略 `--runtime` 会构建 Apple Silicon 和 Intel 两种整合包，需安装 Rust 的 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 目标。从固定 Moonlight Qt 源码重建 Client 还需要 Xcode、Qt 的 qmake 与 macdeployqt。已有包含相应 Rust 模块的 PiuLinkStream.app 可通过 `--receiver-bundle` 重用。
+原生整合包需要 .NET 8 SDK、Rust、macOS Swift 工具链及 zstd（命令行工具或 Python 的 zstandard 模块）。构建会下载并核对固定版本的 SVT-AV1 包。省略 `--runtime` 会构建 Apple Silicon 和 Intel 两种整合包，需安装 Rust 的 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 目标。从固定 Moonlight Qt 源码重建 Client 还需要 Xcode、Qt 的 qmake 与 macdeployqt。已有包含相应 Rust 模块的 PiuLinkStream.app 可通过 `--receiver-bundle` 重用。
 
 重用接收器时，可通过 `--opus-archive <Moonlight Qt 检出>/libs/mac/lib/libopus.a` 加入 Host 环绕声编码器。该静态库需要包含所构建的架构。
 
@@ -98,6 +100,7 @@ python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64
 ```sh
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --verify-audio --verify-session-management --verify-device-management
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --codec hevc --verify-audio
+python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --ipv6 --codec av1 --verify-protected-access
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --ipv6 --verify-audio --verify-protected-access
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --ipv6 --codec hevc --verify-hdr --verify-audio --verify-protected-access
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --audio-config 5.1-surround

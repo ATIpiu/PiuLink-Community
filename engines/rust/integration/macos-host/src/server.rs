@@ -411,15 +411,22 @@ fn codec_support(output: &[u8]) -> CodecSupport {
             .split(u8::is_ascii_whitespace)
             .any(|value| value == name)
     };
-    if supports(b"h264") && supports(b"hevc") {
-        CodecSupport {
-            hevc: if supports(b"hevc-main10") { 3 } else { 2 },
-            yuv444: [false, supports(b"hevc-444"), false],
-            yuv444_10: [false, supports(b"hevc-444-main10"), false],
-            ..CodecSupport::AVC_ONLY
-        }
-    } else {
-        CodecSupport::AVC_ONLY
+    if !supports(b"h264") {
+        return CodecSupport::AVC_ONLY;
+    }
+    let hevc = supports(b"hevc");
+    CodecSupport {
+        hevc: if !hevc {
+            1
+        } else if supports(b"hevc-main10") {
+            3
+        } else {
+            2
+        },
+        av1: if supports(b"av1") { 2 } else { 1 },
+        yuv444: [false, hevc && supports(b"hevc-444"), false],
+        yuv444_10: [false, hevc && supports(b"hevc-444-main10"), false],
+        ..CodecSupport::AVC_ONLY
     }
 }
 
@@ -4844,13 +4851,16 @@ mod tests {
     }
 
     #[test]
-    fn capture_probe_enables_only_verified_hevc_profiles() {
+    fn capture_probe_enables_only_verified_codec_profiles() {
         for output in [
             b"".as_slice(),
             b"h264",
             b"hevc",
             b"h264 HEVC HDR",
             b"h264 hevc-main10",
+            b"av1",
+            b"h264 av1-main10",
+            b"h264 AV1",
         ] {
             assert_eq!(codec_support(output), CodecSupport::AVC_ONLY);
         }
@@ -4868,5 +4878,15 @@ mod tests {
         let mut description = String::new();
         support.describe(&mut description);
         assert_eq!(description, "sprop-parameter-sets=AAAAAU\n");
+        let av1 = codec_support(b"h264 av1\n");
+        assert_eq!(av1.flags(), 0x10001);
+        assert_eq!(
+            codec_support(b"h264 hevc hevc-main10 av1\n").flags(),
+            0x10301
+        );
+        assert_eq!(av1.max_hevc_luma(), 0);
+        description.clear();
+        av1.describe(&mut description);
+        assert_eq!(description, "a=rtpmap:98 AV1/90000\n");
     }
 }

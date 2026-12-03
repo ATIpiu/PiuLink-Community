@@ -13,6 +13,8 @@ import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 
+import svt_av1
+
 INSTALLERS = Path(__file__).resolve().parent
 ROOT = INSTALLERS.parents[2]
 HOST = ROOT / "engines/rust/integration/macos-host"
@@ -126,6 +128,29 @@ def give_apphost_build_uuid(executable):
     raise RuntimeError(f"Missing valid LC_UUID in {executable}")
 
 
+def build_capture(bundle, capture, arch, identity):
+    library = capture.with_name(svt_av1.LIBRARY)
+    notices = bundle / "Contents/Resources/ThirdParty/SVT-AV1"
+    with tempfile.TemporaryDirectory(prefix="piulink-av1-") as temporary:
+        scratch = Path(temporary)
+        headers = svt_av1.stage(arch, scratch, library, notices)
+        wrapper = scratch / "Av1Encoder.o"
+        target = f"{arch}-apple-macosx13.0"
+        includes = (f"-I{headers.parent}", f"-I{headers}")
+        run("xcrun", "clang", "-target", target, "-std=c11", "-O2", *includes,
+            "-c", HOST / "Av1Encoder.c", "-o", wrapper)
+        run("xcrun", "swiftc", "-swift-version", "6", "-target", target, "-parse-as-library", "-O", "-D", "PIULINK_AV1",
+            "-Xcc", includes[0], "-Xcc", includes[1], "-import-objc-header", HOST / "Av1Encoder.h",
+            HOST / "Capture.swift", HOST / "Av1Capture.swift", wrapper,
+            "-L", library.parent, "-lSvtAv1Enc", "-o", capture)
+    if svt_av1.INSTALL_NAME not in svt_av1.load_commands(capture):
+        raise RuntimeError("PiuLinkCapture is missing its local SVT-AV1 library reference.")
+    sign(library, identity)
+    sign(capture, identity, "--identifier", "labs.atipiu.piulink.mac.capture")
+    run("codesign", "--verify", "--strict", library)
+    run("codesign", "--verify", "--strict", capture)
+
+
 def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, preview_virtual_displays, opus_archive):
     target = f"{'aarch64' if arch == 'arm64' else arch}-apple-darwin"
     binaries = bundle / "Contents/MacOS"
@@ -141,8 +166,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
     microphone = binaries / "PiuLinkMicrophone"
     shutil.copy2(cargo_output / target / "release/PiuLinkHost", host)
     shutil.copy2(cargo_output / target / "release/PiuLinkDirectoryTransfer", directory_transfer)
-    run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
-        "-parse-as-library", "-O", HOST / "Capture.swift", "-o", capture)
+    build_capture(bundle, capture, arch, identity)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
         "-parse-as-library", "-O", HOST / "AudioCapture.swift", HOST / "SurroundCapture.swift", "-o", audio)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
@@ -156,7 +180,6 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
              NSLocalNetworkUsageDescription="Stream this Mac to a paired device on your network.")
     for executable in (host, directory_transfer, capture, audio, clipboard, microphone):
         run("xcrun", "lipo", executable, "-verify_arch", arch)
-    sign(capture, identity, "--identifier", "labs.atipiu.piulink.mac.capture")
     sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture")
     if opus_archive is not None:
         opus = binaries / "libPiuLinkOpus.dylib"

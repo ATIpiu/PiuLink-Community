@@ -26,6 +26,7 @@ jobs:
       - name: Prepare universal Qt and Rust targets
         run: |
           rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          command -v zstd >/dev/null || brew install zstd
           python3 -m venv "$RUNNER_TEMP/aqt"
           "$RUNNER_TEMP/aqt/bin/pip" install --quiet aqtinstall==3.3.0
           "$RUNNER_TEMP/aqt/bin/aqt" install-qt mac desktop 6.7.3 clang_64 -O "$RUNNER_TEMP/qt"
@@ -53,6 +54,9 @@ jobs:
             host="$app/Contents/Helpers/PiuLinkHost.app"
             lipo "$host/Contents/MacOS/PiuLinkHost" -verify_arch "$arch"
             lipo "$host/Contents/MacOS/PiuLinkCapture" -verify_arch "$arch"
+            lipo "$host/Contents/MacOS/libSvtAv1Enc.dylib" -verify_arch "$arch"
+            codesign --verify --strict "$host/Contents/MacOS/libSvtAv1Enc.dylib"
+            test -s "$host/Contents/Resources/ThirdParty/SVT-AV1/LICENSE.md"
             lipo "$host/Contents/MacOS/PiuLinkAudioCapture" -verify_arch "$arch"
             lipo "$host/Contents/MacOS/PiuLinkDirectoryTransfer" -verify_arch "$arch"
             codesign --verify --strict "$host/Contents/MacOS/PiuLinkDirectoryTransfer"
@@ -62,6 +66,7 @@ jobs:
             if [ "$arch" = "$(uname -m)" ]; then
               python3 apps/macos-client/tests/host-loopback.py "$app" --headless \
                 --ipv6 --verify-audio --verify-protected-access
+              python3 apps/macos-client/tests/host-loopback.py "$app" --headless --ipv6 --codec av1
               codecs=" $("$host/Contents/MacOS/PiuLinkCapture" --encoder-capabilities) "
               case "$codecs" in
                 *" hevc-444 "*)

@@ -7,7 +7,7 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 import VideoToolbox
 
-private struct CaptureFailure: LocalizedError {
+struct CaptureFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 
@@ -18,6 +18,7 @@ private struct CaptureFailure: LocalizedError {
 
 private enum Codec: String {
     case h264
+    case av1
     case hevc
     case hevcMain10 = "hevc-main10"
     case hevc444 = "hevc-444"
@@ -26,6 +27,7 @@ private enum Codec: String {
     var type: CMVideoCodecType {
         switch self {
         case .h264: kCMVideoCodecType_H264
+        case .av1: kCMVideoCodecType_AV1
         case .hevc, .hevcMain10, .hevc444, .hevc444Main10: kCMVideoCodecType_HEVC
         }
     }
@@ -33,6 +35,7 @@ private enum Codec: String {
     var profile: CFString {
         switch self {
         case .h264: kVTProfileLevel_H264_Main_AutoLevel
+        case .av1: "" as CFString
         case .hevc: kVTProfileLevel_HEVC_Main_AutoLevel
         case .hevcMain10: kVTProfileLevel_HEVC_Main10_AutoLevel
         // These VideoToolbox profile names are not declared by the public SDK.
@@ -54,7 +57,7 @@ private enum Codec: String {
 
     var pixelFormat: OSType {
         switch self {
-        case .h264, .hevc: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        case .h264, .hevc, .av1: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         case .hevcMain10: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
         case .hevc444: kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
         case .hevc444Main10: kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
@@ -102,6 +105,7 @@ private enum Codec: String {
     func isRandomAccess(_ firstByte: UInt8) -> Bool {
         switch self {
         case .h264: firstByte & 0x1f == 5
+        case .av1: false
         case .hevc, .hevcMain10, .hevc444, .hevc444Main10: (16...21).contains((firstByte >> 1) & 0x3f)
         }
     }
@@ -186,8 +190,8 @@ private struct Options {
     static let usage = """
     Usage: piulink-mac-capture [--display-id ID] [--width WIDTH --height HEIGHT]
                                [--fps FPS] [--frames COUNT] [--codec CODEC] [--framed] [--request-access]
-    Writes H.264 or HEVC Annex-B to stdout. With --framed, prefixes each access unit with
-    its four-byte big-endian byte count.
+    Writes H.264/HEVC Annex-B or AV1 low-overhead OBUs to stdout. With --framed,
+    prefixes each access unit with its four-byte big-endian byte count.
     Use --encoder-capabilities or --list-displays to query the host without starting capture.
     Use --display-modes ID to query desktop modes or --display-mode-command for a Host-owned mode lease.
     Use --application-cover /absolute/path/Application.app to write the app icon as a cover PNG.
@@ -203,7 +207,7 @@ private struct Options {
                 requestAccess = true
             case "--codec":
                 guard let value = remaining.next(), let selected = Codec(rawValue: value) else {
-                    throw CaptureFailure("Codec must be h264, hevc, hevc-main10, hevc-444, or hevc-444-main10.")
+                    throw CaptureFailure("Codec must be h264, hevc, hevc-main10, hevc-444, hevc-444-main10, or av1.")
                 }
                 codec = selected
             default:
@@ -242,6 +246,20 @@ private struct Options {
     }
 }
 
+private func writeAccessUnit(_ accessUnit: Data, framed: Bool) throws {
+    if framed {
+        guard let size = UInt32(exactly: accessUnit.count) else {
+            throw CaptureFailure("An encoded access unit exceeded the framing limit.")
+        }
+        var networkSize = size.bigEndian
+        var message = Data(bytes: &networkSize, count: MemoryLayout<UInt32>.size)
+        message.append(accessUnit)
+        try FileHandle.standardOutput.write(contentsOf: message)
+    } else {
+        try FileHandle.standardOutput.write(contentsOf: accessUnit)
+    }
+}
+
 @available(macOS 13.0, *)
 private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let chromaInput: FullChromaInput?
@@ -252,6 +270,9 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     private let completion: AsyncStream<Void>.Continuation
     private let lock = NSLock()
     private var session: VTCompressionSession?
+    #if PIULINK_AV1
+    private var av1Encoder: Av1Encoder?
+    #endif
     private var submitted = 0
     private var failure: CaptureFailure?
     // A new source must begin with a decodable frame, including when the host
@@ -269,6 +290,15 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         self.completion = completion
         chromaInput = codec.fullChroma ? try FullChromaInput(codec, width: width, height: height) : nil
         super.init()
+
+        if codec == .av1 {
+            #if PIULINK_AV1
+            av1Encoder = try Av1Encoder(width: width, height: height, fps: fps)
+            return
+            #else
+            throw CaptureFailure("This capture helper was built without SVT-AV1.")
+            #endif
+        }
 
         var encoder: VTCompressionSession?
         let status = VTCompressionSessionCreate(
@@ -310,22 +340,45 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         lock.unlock()
     }
 
-    private func nextFrameProperties() -> CFDictionary? {
+    private func consumeKeyframeRequest() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard needsKeyframe else { return nil }
+        let requested = needsKeyframe
         needsKeyframe = false
+        return requested
+    }
+
+    private func nextFrameProperties() -> CFDictionary? {
+        guard consumeKeyframeRequest() else { return nil }
         return [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
     }
 
+    private func frameSubmitted() {
+        submitted += 1
+        if submitted == frameLimit { completion.yield(()) }
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, let encoder = session, let image = CMSampleBufferGetImageBuffer(sample),
+        guard type == .screen, let image = CMSampleBufferGetImageBuffer(sample),
             let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
             let status = attachments.first?[.status] as? Int,
             SCFrameStatus(rawValue: status) == .complete else { return }
 
         guard frameLimit.map({ submitted < $0 }) ?? true else { return }
+        #if PIULINK_AV1
+        if let av1Encoder {
+            do {
+                let unit = try av1Encoder.encode(image, keyframe: consumeKeyframeRequest())
+                try writeAccessUnit(unit, framed: framed)
+                frameSubmitted()
+            } catch {
+                fail(error.localizedDescription)
+            }
+            return
+        }
+        #endif
+        guard let encoder = session else { return }
         let encoderInput: CVPixelBuffer
         do {
             if codec.hdr && !hasHDRInput(image) {
@@ -345,11 +398,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             fail("VideoToolbox could not encode a screen frame (\(statusCode)).")
             return
         }
-        submitted += 1
-        if submitted == frameLimit {
-            // VideoToolbox can hold the final frame until the session is flushed.
-            completion.yield(())
-        }
+        frameSubmitted()
     }
 
     private func hasHDRInput(_ image: CVImageBuffer) -> Bool {
@@ -367,6 +416,16 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
 
     func finish() throws {
+        #if PIULINK_AV1
+        if let encoder = av1Encoder {
+            av1Encoder = nil
+            do {
+                try encoder.finish { try writeAccessUnit($0, framed: framed) }
+            } catch {
+                fail(error.localizedDescription)
+            }
+        }
+        #endif
         if let encoder = session {
             let status = VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(encoder)
@@ -397,17 +456,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             lock.lock()
             defer { lock.unlock() }
             guard failure == nil else { return }
-            if framed {
-                guard let size = UInt32(exactly: accessUnit.count) else {
-                    throw CaptureFailure("An encoded access unit exceeded the framing limit.")
-                }
-                var networkSize = size.bigEndian
-                var message = Data(bytes: &networkSize, count: MemoryLayout<UInt32>.size)
-                message.append(accessUnit)
-                try FileHandle.standardOutput.write(contentsOf: message)
-            } else {
-                try FileHandle.standardOutput.write(contentsOf: accessUnit)
-            }
+            try writeAccessUnit(accessUnit, framed: framed)
         } catch {
             fail("Unable to write the encoded frame: \(error.localizedDescription)")
         }
@@ -419,6 +468,8 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         count: UnsafeMutablePointer<Int>?, length: UnsafeMutablePointer<Int32>?
     ) -> OSStatus {
         switch codec {
+        case .av1:
+            kCMFormatDescriptionError_InvalidParameter
         case .h264:
             CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
                 description, parameterSetIndex: index, parameterSetPointerOut: pointer, parameterSetSizeOut: size,
@@ -736,6 +787,9 @@ private struct Capture {
                 if Codec.supportsHDRCapture && supportsEncoder(.hevcMain10) { supported.append(.hevcMain10) }
                 if supportsEncoder(.hevc444) { supported.append(.hevc444) }
                 if Codec.supportsHDRCapture && supportsEncoder(.hevc444Main10) { supported.append(.hevc444Main10) }
+                #if PIULINK_AV1
+                if Av1Encoder.supportsCapture() { supported.append(.av1) }
+                #endif
                 print(supported.map(\.rawValue).joined(separator: " "))
                 return
             }
@@ -756,6 +810,21 @@ private struct Capture {
                 try renderApplicationCover(arguments[1])
                 return
             }
+            #if PIULINK_AV1
+            if arguments.first == "--av1-fixture",
+               ProcessInfo.processInfo.environment["PIULINK_TEST_HEADLESS_AV1"] == "1" {
+                let options = try Options(arguments: Array(arguments.dropFirst()))
+                guard options.codec == .av1, let width = options.width, let height = options.height else {
+                    throw CaptureFailure("The AV1 fixture requires dimensions and --codec av1.")
+                }
+                try Av1Encoder.runFixture(
+                    width: width, height: height, fps: options.fps, frames: options.frames ?? options.fps * 120
+                ) {
+                    try writeAccessUnit($0, framed: options.framed)
+                }
+                return
+            }
+            #endif
             try await run(Options(arguments: arguments))
         } catch {
             FileHandle.standardError.write(Data(("PiuLink capture: " + error.localizedDescription + "\n").utf8))

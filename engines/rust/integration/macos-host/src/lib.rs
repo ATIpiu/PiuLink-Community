@@ -34,6 +34,7 @@ const MAX_ACCESS_UNIT_BYTES: u32 = 32 * 1024 * 1024;
 pub struct Capture {
     child: Child,
     output: BufReader<ChildStdout>,
+    codec: video::Codec,
 }
 
 impl Capture {
@@ -45,13 +46,23 @@ impl Capture {
             .stdout(Stdio::piped())
             .spawn()?;
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
-        Ok(Self { child, output })
+        let codec = options
+            .windows(2)
+            .filter(|args| args[0] == "--codec")
+            .next_back()
+            .filter(|args| args[1] == "av1")
+            .map_or(video::Codec::Avc, |_| video::Codec::Av1);
+        Ok(Self {
+            child,
+            output,
+            codec,
+        })
     }
 
-    /// Reads the next complete H.264 or HEVC Annex-B access unit. A clean helper exit
+    /// Reads the next complete encoded access unit. A clean helper exit
     /// returns `None`. Malformed framing and failed capture return an error.
     pub fn read_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
-        if let Some(frame) = read_access_unit(&mut self.output)? {
+        if let Some(frame) = read_access_unit_for_codec(&mut self.output, self.codec)? {
             return Ok(Some(frame));
         }
         let status = self.child.wait()?;
@@ -73,6 +84,13 @@ impl Drop for Capture {
 }
 
 pub fn read_access_unit(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    read_access_unit_for_codec(reader, video::Codec::Avc)
+}
+
+pub fn read_access_unit_for_codec(
+    reader: &mut impl Read,
+    codec: video::Codec,
+) -> io::Result<Option<Vec<u8>>> {
     let mut size = [0; 4];
     match reader.read_exact(&mut size[..1]) {
         Ok(()) => reader.read_exact(&mut size[1..])?,
@@ -88,7 +106,9 @@ pub fn read_access_unit(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     }
     let mut frame = vec![0; size as usize];
     reader.read_exact(&mut frame)?;
-    if !has_nal(&frame) {
+    if codec == video::Codec::Av1 {
+        video::av1_random_access(&frame)?;
+    } else if !has_nal(&frame) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "missing Annex-B start code",
@@ -114,6 +134,27 @@ mod tests {
         assert_eq!(read_access_unit(&mut reader).unwrap().unwrap(), first);
         assert_eq!(read_access_unit(&mut reader).unwrap().unwrap(), second);
         assert!(read_access_unit(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn av1_uses_the_same_length_framing_with_a_distinct_payload_format() {
+        let av1 = [0, 0, 0, 6, 0x12, 0, 0x32, 2, 0x30, 0];
+        assert!(read_access_unit(&mut av1.as_slice()).is_err());
+        let mut reader = av1.as_slice();
+        assert_eq!(
+            read_access_unit_for_codec(&mut reader, video::Codec::Av1).unwrap(),
+            Some(av1[4..].to_vec())
+        );
+        assert!(read_access_unit_for_codec(&mut reader, video::Codec::Av1)
+            .unwrap()
+            .is_none());
+        let invalid = [0, 0, 0, 5, 0x12, 0, 0x32, 2, 0x30];
+        assert_eq!(
+            read_access_unit_for_codec(&mut invalid.as_slice(), video::Codec::Av1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
