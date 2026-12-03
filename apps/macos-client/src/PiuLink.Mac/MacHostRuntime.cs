@@ -167,7 +167,7 @@ internal sealed class MacHostRuntime : IDisposable
             trustedIdentity = running ? hostIdentity : null;
         }
         bool available = IsAvailable;
-        var displayCheck = CheckActiveDisplaysAsync(cancellationToken);
+        var displayCheck = CheckDisplayDiagnosticsAsync(cancellationToken);
         var networkCheck = MacHostLocalProbe.CheckAsync(Port, trustedIdentity, cancellationToken);
         var adminCheck = running && trustedIdentity is { } id && process is not null
             ? CheckDiagnosticsAdminAsync(process, id, cancellationToken)
@@ -177,7 +177,7 @@ internal sealed class MacHostRuntime : IDisposable
         if (!running && connection == MacHostLocalConnection.Refused)
             connection = MacHostLocalConnection.NotRunning;
         var diagnostics = await adminCheck.ConfigureAwait(false);
-        int? activeDisplays = await displayCheck.ConfigureAwait(false);
+        var displayDiagnostics = await displayCheck.ConfigureAwait(false);
         lock (state)
         {
             bool stillRunning = ready && !stopping && engine is not null;
@@ -186,25 +186,42 @@ internal sealed class MacHostRuntime : IDisposable
                 return new(MacHostLocalConnection.HostChanged, IsAvailable, stillRunning);
             return new(connection, available, running,
                 AdminReady: running ? diagnostics is not null : null,
-                ActiveDisplays: activeDisplays,
+                ActiveDisplays: displayDiagnostics?.ActiveDisplays,
                 FileTransferReady: diagnostics is null ? null : diagnostics.Listeners?.FileTransfer is not null,
                 InputAllowed: diagnostics?.Features?.InputAllowed,
                 Hevc: diagnostics?.Features?.Hevc,
                 Discovery: diagnostics?.Features?.Discovery,
                 CompanionReady: diagnostics is null ? null : diagnostics.Listeners?.Companion is not null,
-                DeviceAccess: diagnostics?.Features?.DeviceAccess);
+                DeviceAccess: diagnostics?.Features?.DeviceAccess,
+                ScreenCaptureAllowed: displayDiagnostics?.ScreenCaptureAllowed);
         }
     }
 
-    private async Task<int?> CheckActiveDisplaysAsync(CancellationToken cancellationToken)
+    private sealed record DisplayDiagnostics(int? ActiveDisplays, bool? ScreenCaptureAllowed);
+
+    private async Task<DisplayDiagnostics?> CheckDisplayDiagnosticsAsync(CancellationToken cancellationToken)
     {
         if (!CanListDisplays) return null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(3));
-        try { return (await ListDisplaysAsync(deadline.Token).ConfigureAwait(false)).Count; }
+        try
+        {
+            string output = await ReadCaptureJsonAsync("--display-diagnostics", deadline.Token).ConfigureAwait(false);
+            var result = JsonSerializer.Deserialize<DisplayDiagnostics>(output, ReplyJsonOptions);
+            return result is { ActiveDisplays: >= 0, ScreenCaptureAllowed: not null } ? result : null;
+        }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
-            error is IOException or InvalidOperationException or System.ComponentModel.Win32Exception or OperationCanceledException)
-        { return null; }
+            error is IOException or JsonException or InvalidOperationException or System.ComponentModel.Win32Exception or OperationCanceledException)
+        {
+            try
+            {
+                var displays = await ListDisplaysAsync(deadline.Token).ConfigureAwait(false);
+                return new(displays.Count, null);
+            }
+            catch (Exception fallbackError) when (!cancellationToken.IsCancellationRequested &&
+                fallbackError is IOException or InvalidOperationException or System.ComponentModel.Win32Exception or OperationCanceledException)
+            { return null; }
+        }
     }
 
     private async Task<DiagnosticsReply?> CheckDiagnosticsAdminAsync(Process process, Guid expectedIdentity,
@@ -229,6 +246,24 @@ internal sealed class MacHostRuntime : IDisposable
 
     internal async Task<IReadOnlyList<MacHostDisplay>> ListDisplaysAsync(CancellationToken cancellationToken)
     {
+        try
+        {
+            string output = await ReadCaptureJsonAsync("--list-displays", cancellationToken).ConfigureAwait(false);
+            var displays = JsonSerializer.Deserialize<MacHostDisplay[]>(output, ReplyJsonOptions);
+            if (displays is null || displays.Any(display => display is null || display.Id == 0 ||
+                display.Width <= 0 || display.Height <= 0 || !double.IsFinite(display.X) || !double.IsFinite(display.Y)) ||
+                displays.Select(display => display.Id).Distinct().Count() != displays.Length)
+                throw new IOException("采集引擎返回了无效的屏幕列表。");
+            return displays;
+        }
+        catch (JsonException error)
+        {
+            throw new IOException("无法读取采集引擎返回的屏幕列表。", error);
+        }
+    }
+
+    private async Task<string> ReadCaptureJsonAsync(string command, CancellationToken cancellationToken)
+    {
         if (!CanListDisplays) throw new IOException("此安装包缺少 macOS 采集引擎。");
         var start = new ProcessStartInfo(CapturePath)
         {
@@ -236,7 +271,7 @@ internal sealed class MacHostRuntime : IDisposable
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
-            ArgumentList = { "--list-displays" }
+            ArgumentList = { command }
         };
         using var process = Process.Start(start) ?? throw new IOException("无法启动屏幕检测。");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -246,21 +281,12 @@ internal sealed class MacHostRuntime : IDisposable
         try
         {
             await Task.WhenAll(output, stderr, process.WaitForExitAsync(deadline.Token)).ConfigureAwait(false);
-            if (process.ExitCode != 0) throw new IOException("采集引擎无法列出当前屏幕：" + (await stderr.ConfigureAwait(false)).Trim());
-            var displays = JsonSerializer.Deserialize<MacHostDisplay[]>(await output.ConfigureAwait(false), ReplyJsonOptions);
-            if (displays is null || displays.Any(display => display is null || display.Id == 0 ||
-                display.Width <= 0 || display.Height <= 0 || !double.IsFinite(display.X) || !double.IsFinite(display.Y)) ||
-                displays.Select(display => display.Id).Distinct().Count() != displays.Length)
-                throw new IOException("采集引擎返回了无效的屏幕列表。");
-            return displays;
+            if (process.ExitCode != 0) throw new IOException("采集引擎无法读取屏幕状态：" + (await stderr.ConfigureAwait(false)).Trim());
+            return await output.ConfigureAwait(false);
         }
         catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
         {
             throw new IOException("读取屏幕超时。", error);
-        }
-        catch (JsonException error)
-        {
-            throw new IOException("无法读取采集引擎返回的屏幕列表。", error);
         }
         finally
         {

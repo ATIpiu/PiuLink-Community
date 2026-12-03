@@ -21,7 +21,8 @@ internal enum MacHostLocalConnection
 
 internal sealed record MacHostLocalDiagnostics(MacHostLocalConnection Connection, bool IsAvailable, bool IsRunning,
     bool? AdminReady = null, int? ActiveDisplays = null, bool? FileTransferReady = null, bool? InputAllowed = null,
-    bool? Hevc = null, bool? Discovery = null, bool? CompanionReady = null, bool? DeviceAccess = null);
+    bool? Hevc = null, bool? Discovery = null, bool? CompanionReady = null, bool? DeviceAccess = null,
+    bool? ScreenCaptureAllowed = null);
 
 internal static class MacHostLocalProbe
 {

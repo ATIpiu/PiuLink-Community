@@ -70,11 +70,16 @@ public sealed partial class MainWindow
             };
             bool streamReady = result.Connection == MacHostLocalConnection.Ready && result.AdminReady == true &&
                 result.CompanionReady == true && result.ActiveDisplays > 0;
-            summary.Text = !streamReady ? "本机串流尚未就绪，请查看以下检查结果。" : result.InputAllowed switch
+            summary.Text = !streamReady ? "本机串流尚未就绪，请查看以下检查结果。" : result.ScreenCaptureAllowed switch
             {
-                true => "本机串流已就绪，远程键鼠已获授权。",
-                false => "本机串流已就绪。远程键鼠仍需辅助功能授权。",
-                null => "本机串流已就绪。尚未确认远程键鼠权限。"
+                false => "主机已响应。串流出画仍需屏幕录制授权。",
+                null => "主机已响应。尚未确认屏幕录制权限。",
+                true => result.InputAllowed switch
+                {
+                    true => "本机串流已就绪，远程键鼠已获授权。",
+                    false => "本机串流已就绪。远程键鼠仍需辅助功能授权。",
+                    null => "本机串流已就绪。尚未确认远程键鼠权限。"
+                }
             };
 
             static string Describe(bool? value, string yes, string no) => value switch
@@ -88,6 +93,7 @@ public sealed partial class MainWindow
                 $"Rust 主机 · {engine}",
                 $"串流入口 TCP 47989 · {connection}",
                 $"活动屏幕 · {displays}",
+                $"屏幕采集 · {Describe(result.ScreenCaptureAllowed, "屏幕录制已授权", "需要屏幕录制授权")}",
                 $"主机管理 · {Describe(result.AdminReady, "已响应", "未响应")}",
                 $"设备授权与屏幕 TCP 48011 · {Describe(result.CompanionReady, "已监听", "未监听")} · {Describe(result.DeviceAccess, "设备授权已启用", "设备授权未启用")}",
                 $"局域网发现 · {Describe(result.Discovery, "已向系统登记", "未登记")}",

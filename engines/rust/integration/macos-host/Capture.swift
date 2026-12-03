@@ -194,7 +194,7 @@ private struct Options {
                                [--codec CODEC] [--framed] [--request-access]
     Writes H.264/HEVC Annex-B or AV1 low-overhead OBUs to stdout. With --framed,
     prefixes each access unit with its four-byte big-endian byte count.
-    Use --encoder-capabilities or --list-displays to query the host without starting capture.
+    Use --encoder-capabilities, --list-displays or --display-diagnostics to query the host without starting capture.
     Use --display-modes ID to query desktop modes or --display-mode-command for a Host-owned mode lease.
     Use --application-cover /absolute/path/Application.app to write the app icon as a cover PNG.
     """
@@ -805,7 +805,13 @@ private struct Capture {
                 return
             }
             if arguments == ["--list-displays"] {
-                try listDisplays()
+                try writeJson(activeDisplays())
+                return
+            }
+            if arguments == ["--display-diagnostics"] {
+                let result = DisplayDiagnostics(activeDisplays: try activeDisplays().count,
+                                                screenCaptureAllowed: CGPreflightScreenCaptureAccess())
+                try writeJson(result)
                 return
             }
             if arguments.count == 2, arguments[0] == "--display-modes",
@@ -891,7 +897,12 @@ private struct Capture {
         let y: Double
     }
 
-    private static func listDisplays() throws {
+    private struct DisplayDiagnostics: Encodable {
+        let activeDisplays: Int
+        let screenCaptureAllowed: Bool
+    }
+
+    private static func activeDisplays() throws -> [Display] {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success else {
             throw CaptureFailure("Unable to enumerate active displays.")
@@ -901,12 +912,15 @@ private struct Capture {
             throw CaptureFailure("Unable to read the active display list.")
         }
         let main = CGMainDisplayID()
-        let displays = ids.prefix(Int(count)).map { id in
+        return ids.prefix(Int(count)).map { id in
             let origin = CGDisplayBounds(id).origin
             return Display(id: id, width: CGDisplayPixelsWide(id), height: CGDisplayPixelsHigh(id),
                            main: id == main, x: origin.x, y: origin.y)
         }
-        try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(displays))
+    }
+
+    private static func writeJson<T: Encodable>(_ result: T) throws {
+        try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(result))
         try FileHandle.standardOutput.write(contentsOf: Data([10]))
     }
 
