@@ -557,7 +557,8 @@ public sealed partial class MainWindow
                     await stopExternalInviteAsync();
                     if (start)
                         await host.StartAsync(selectedDisplay!.Id, lifetime.Token, useConfiguredMedia && shareClipboard.IsChecked == true,
-                            microphoneDeviceId: microphoneDeviceId);
+                            microphoneDeviceId: microphoneDeviceId,
+                            microphoneDefaultInput: useConfiguredMedia && microphone.UseAsDefaultInput);
                     else
                         await host.StopAsync(lifetime.Token);
                 }

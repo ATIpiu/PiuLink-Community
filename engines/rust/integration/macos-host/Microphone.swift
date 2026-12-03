@@ -1,4 +1,5 @@
 import CoreAudio
+import Darwin
 import Foundation
 
 private let loopbackUID = "BlackHole2ch_UID"
@@ -138,7 +139,108 @@ private let renderCallback: AudioDeviceIOProc = { _, _, _, _, output, _, context
 
 private enum HelperError: Error { case unavailable, badArguments }
 
-private func sendToLoopback(_ uid: String) throws {
+// A journal exists only for a change that this invocation was prepared to make.
+// The renderer and any recovery process serialize across the same profile lock.
+struct DefaultInputRoute {
+    let journal: URL
+    let current: () -> String?
+    let canSelect: (String) -> Bool
+    let select: (String, String) -> Bool
+    var now: () -> Date = { Date() }
+
+    private struct Snapshot: Codable {
+        let previous: String
+        let target: String
+        let created: Date
+    }
+
+    func recover() throws -> Bool {
+        guard FileManager.default.fileExists(atPath: journal.path) else { return true }
+        let contents = try Data(contentsOf: journal)
+        guard contents.count <= 8192 else { throw HelperError.unavailable }
+        let state = try JSONDecoder().decode(Snapshot.self, from: contents)
+        guard state.target == loopbackUID, !state.previous.isEmpty, state.previous != state.target else {
+            throw HelperError.unavailable
+        }
+        guard let observed = current() else { return false }
+        if observed == state.target {
+            guard canSelect(state.previous), select(state.previous, state.target) else { return false }
+        } else if observed == state.previous, now().timeIntervalSince(state.created) < 2 {
+            // A process can die while the asynchronous change is still pending.
+            return false
+        }
+        try FileManager.default.removeItem(at: journal)
+        return true
+    }
+
+    func acquire() throws -> Bool {
+        guard try recover(), let previous = current(), previous != loopbackUID,
+              canSelect(previous), canSelect(loopbackUID) else { return false }
+        // A helper killed after the HAL call can be recovered by another process.
+        let state = Snapshot(previous: previous, target: loopbackUID, created: now())
+        try JSONEncoder().encode(state).write(to: journal, options: .atomic)
+        if select(loopbackUID, previous) { return true }
+        // An asynchronous write that missed verification may still complete.
+        // Leave the durable record for route teardown or the next launch.
+        return false
+    }
+}
+
+private func deviceUID(_ device: AudioDeviceID) -> String? {
+    property(device, kAudioDevicePropertyDeviceUID, initial: nil as Unmanaged<CFString>?)?
+        .map { $0.takeRetainedValue() as String }
+}
+
+private let systemAudioObject = AudioObjectID(kAudioObjectSystemObject)
+
+private func currentInputUID() -> String? {
+    guard let device = property(systemAudioObject, kAudioHardwarePropertyDefaultInputDevice, initial: AudioDeviceID(0)),
+          device != 0 else { return nil }
+    return deviceUID(device)
+}
+
+private func selectableInput(_ uid: String) -> AudioDeviceID? {
+    if uid == loopbackUID, Loopback.find(uid) == nil { return nil }
+    let matches = audioIDs(systemAudioObject, kAudioHardwarePropertyDevices).filter { device in
+        deviceUID(device) == uid && property(device, kAudioDevicePropertyDeviceIsAlive, initial: UInt32(0)) == 1 &&
+            property(device, kAudioDevicePropertyDeviceCanBeDefaultDevice,
+                scope: kAudioObjectPropertyScopeInput, initial: UInt32(0)) == 1
+    }
+    return matches.count == 1 ? matches[0] : nil
+}
+
+private func selectInput(_ uid: String, replacing expected: String) -> Bool {
+    guard let device = selectableInput(uid), currentInputUID() == expected else { return false }
+    var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var target = device
+    guard AudioObjectSetPropertyData(systemAudioObject, &address, 0, nil,
+        UInt32(MemoryLayout<AudioDeviceID>.size), &target) == noErr else { return false }
+    // The HAL may accept a deferred property write. Read it back with a bounded wait.
+    for _ in 0..<40 {
+        if let observed = currentInputUID(), observed != expected { return observed == uid }
+        usleep(10_000)
+    }
+    return currentInputUID() == uid
+}
+
+private struct InputRouteLock {
+    let fd: Int32
+    let policy: DefaultInputRoute
+
+    init(_ path: String) throws {
+        guard path.hasPrefix("/"), URL(fileURLWithPath: path).lastPathComponent == "microphone-route.json" else {
+            throw HelperError.badArguments
+        }
+        fd = open(path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw HelperError.unavailable }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw HelperError.unavailable }
+        policy = DefaultInputRoute(journal: URL(fileURLWithPath: path), current: currentInputUID,
+            canSelect: { selectableInput($0) != nil }, select: selectInput)
+    }
+}
+
+private func sendToLoopback(_ uid: String, routePath: String? = nil) throws {
     guard let loopback = Loopback.find(uid) else { throw HelperError.unavailable }
     let voice = VoiceBuffer(rate: loopback.sampleRate)
     let context = Unmanaged.passRetained(voice)
@@ -157,10 +259,25 @@ private func sendToLoopback(_ uid: String) throws {
     defer { AudioDeviceStop(loopback.device, callback) }
     try FileHandle.standardOutput.write(contentsOf: Data("READY\n".utf8))
     var frame = Data()
+    var route: InputRouteLock?
+    var routeAttempted = false
+    defer {
+        if let route {
+            _ = try? route.policy.recover()
+            close(route.fd)
+        }
+    }
     var nextCheck = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
     while let bytes = try FileHandle.standardInput.read(upToCount: frameBytes - frame.count), !bytes.isEmpty {
         frame.append(bytes)
         guard frame.count == frameBytes else { continue }
+        // READY reports the renderer only. Rust relays a complete frame after
+        // its authenticated upgrade and rechecks that session before each write.
+        if !routeAttempted, let routePath {
+            routeAttempted = true
+            route = try? InputRouteLock(routePath)
+            _ = try? route?.policy.acquire()
+        }
         let now = DispatchTime.now().uptimeNanoseconds
         if now >= nextCheck {
             guard let current = Loopback.find(uid), current.device == loopback.device,
@@ -177,6 +294,12 @@ private struct MicrophoneHelper {
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
         do {
+#if PIULINK_MICROPHONE_ROUTE_TESTS
+            if arguments == ["--test-default-input-route"] {
+                try testDefaultInputRoute()
+                return
+            }
+#endif
             if arguments == ["--list"] {
                 let devices = Loopback.find(loopbackUID).map { _ in [["id": loopbackUID, "name": "BlackHole 2ch"]] } ?? []
                 try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(devices))
@@ -184,8 +307,14 @@ private struct MicrophoneHelper {
                 print(Loopback.find(arguments[1])?.inputIsInUse() ?? false)
             } else if arguments.count == 2, arguments[0] == "--device" {
                 try sendToLoopback(arguments[1])
+            } else if arguments.count == 4, arguments[0] == "--device", arguments[2] == "--default-input-route" {
+                try sendToLoopback(arguments[1], routePath: arguments[3])
+            } else if arguments.count == 2, arguments[0] == "--recover-default-input" {
+                let route = try InputRouteLock(arguments[1])
+                defer { close(route.fd) }
+                guard try route.policy.recover() else { throw HelperError.unavailable }
             } else if arguments == ["--help"] {
-                print("Usage: PiuLinkMicrophone --list | --in-use UID | --device UID")
+                print("Usage: PiuLinkMicrophone --list | --in-use UID | --device UID [--default-input-route JOURNAL] | --recover-default-input JOURNAL")
             } else {
                 throw HelperError.badArguments
             }

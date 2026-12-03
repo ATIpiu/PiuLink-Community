@@ -51,7 +51,7 @@ mod transfer_peers;
 use transfer_peers::{PairRequest, TransferPeers};
 
 const HELP: &str =
-    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--file-inbox DIR] [--microphone-device UID] [--virtual-displays true|false] [--headless-capture]";
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--file-inbox DIR] [--microphone-device UID] [--microphone-default-input true|false] [--virtual-displays true|false] [--headless-capture]";
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
 const MAX_ACCESS_CLIENTS: usize = 8;
@@ -87,6 +87,7 @@ struct Options {
     clipboard: bool,
     file_inbox: Option<PathBuf>,
     microphone_device: Option<String>,
+    microphone_default_input: bool,
     virtual_displays: bool,
     headless_capture: bool,
 }
@@ -103,6 +104,7 @@ impl Options {
         let mut clipboard = false;
         let mut file_inbox = None;
         let mut microphone_device = None;
+        let mut microphone_default_input = false;
         let mut virtual_displays = false;
         let mut headless_capture = false;
         while let Some(flag) = args.next() {
@@ -120,6 +122,7 @@ impl Options {
                 "--port" => port = value.parse()?,
                 "--name" => name = value,
                 "--microphone-device" => microphone_device = Some(value),
+                "--microphone-default-input" => microphone_default_input = value.parse()?,
                 "--virtual-displays" => {
                     virtual_displays = value
                         .parse()
@@ -160,6 +163,10 @@ impl Options {
             .context("capture helper not found")?;
         ensure!(capture.is_file(), "capture helper is not a regular file");
         let profile = profile.context(HELP)?;
+        ensure!(
+            !microphone_default_input || microphone_device.as_deref() == Some(microphone::SUPPORTED_UID),
+            "Default input routing requires the supported selected virtual microphone"
+        );
         if headless_capture {
             ensure!(
                 bind.is_some_and(|address: HostAddress| {
@@ -188,6 +195,7 @@ impl Options {
             clipboard,
             file_inbox,
             microphone_device,
+            microphone_default_input,
             virtual_displays,
             headless_capture,
         })
@@ -266,13 +274,21 @@ pub(crate) fn run() -> Result<()> {
         .clipboard
         .then(|| clipboard::helper(&options.capture))
         .flatten();
+    let microphone_helper = options.capture.with_file_name("PiuLinkMicrophone");
+    let route_journal = options.profile.canonicalize()?.join(microphone::ROUTE_JOURNAL);
+    if !options.headless_capture
+        && route_journal.exists()
+        && microphone::recover_default_input(&microphone_helper, &route_journal).is_err()
+    {
+        eprintln!("Default microphone restoration is pending.");
+    }
     let microphone = options.microphone_device.as_deref().and_then(|uid| {
-        let helper = options.capture.with_file_name("PiuLinkMicrophone");
-        match microphone::device(&helper, uid) {
+        match microphone::device(&microphone_helper, uid) {
             Ok(Some(name)) => Some(RemoteMicrophone {
-                helper,
+                helper: microphone_helper,
                 uid: uid.to_owned(),
                 name,
+                default_input_route: options.microphone_default_input.then_some(route_journal),
                 claimed: AtomicBool::new(false),
                 active: AtomicBool::new(false),
                 use_probe: Mutex::new(None),
@@ -644,6 +660,7 @@ struct RemoteMicrophone {
     helper: PathBuf,
     uid: String,
     name: String,
+    default_input_route: Option<PathBuf>,
     claimed: AtomicBool,
     active: AtomicBool,
     use_probe: Mutex<Option<(Instant, bool)>>,
@@ -2368,7 +2385,12 @@ impl Host {
         let Some(_connection) = device.claim() else {
             return reject(stream, 409, "microphone_busy");
         };
-        let mut output = match microphone::Output::open(&device.helper, &device.uid, &device.name) {
+        let mut output = match microphone::Output::open(
+            &device.helper,
+            &device.uid,
+            &device.name,
+            device.default_input_route.as_deref(),
+        ) {
             Ok(output) => output,
             Err(_) => return reject(stream, 503, "virtual_microphone_unavailable"),
         };
@@ -3652,6 +3674,7 @@ mod tests {
             helper: PathBuf::new(),
             uid: "test".into(),
             name: "Virtual input fixture".into(),
+            default_input_route: None,
             claimed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             use_probe: Mutex::new(None),
@@ -3727,7 +3750,11 @@ mod tests {
             "#!/bin/sh\ncase \"$1\" in\n",
             "--list) printf '%s\\n' '[{\"id\":\"BlackHole2ch_UID\",\"name\":\"Fixture loopback\"}]' ;;\n",
             "--in-use) printf 'true\\n' ;;\n",
-            "--device) printf 'READY\\n'; exec /bin/cat > \"${0%/*}/frames\" ;;\n",
+            "--device) [ \"$2\" = BlackHole2ch_UID ] && [ \"$3\" = --default-input-route ] || exit 1;\n",
+            "  : > \"${0%/*}/helper-started\"; printf 'READY\\n';\n",
+            "  /bin/dd bs=640 count=1 of=\"${0%/*}/frames\" 2>/dev/null;\n",
+            "  [ \"$(/usr/bin/wc -c < \"${0%/*}/frames\")\" -eq 640 ] || exit 0;\n",
+            "  : > \"$4\"; /bin/cat >/dev/null; /bin/rm -- \"$4\"; : > \"${0%/*}/restored\" ;;\n",
             "*) exit 1 ;;\nesac\n",
         )).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
@@ -3737,11 +3764,13 @@ mod tests {
             name: microphone::device(&helper, uid).unwrap().unwrap(),
             helper,
             uid: uid.into(),
+            default_input_route: Some(host_profile.join(microphone::ROUTE_JOURNAL)),
             claimed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             use_probe: Mutex::new(None),
         });
         let host = Arc::new(host);
+        let route = host_profile.join(microphone::ROUTE_JOURNAL);
         let address = network::loopback_v4();
         let channel = observed_channel(client_cert.as_ref(), address, address, Protocol::Companion);
         let session = Uuid::new_v4();
@@ -3829,6 +3858,8 @@ mod tests {
         let mut denial = String::new();
         stale.read_to_string(&mut denial).unwrap();
         assert_eq!(denial, r#"{"error":"microphone_session_inactive"}"#);
+        assert!(!fixture.path().join("helper-started").exists());
+        assert!(!route.exists());
 
         let (accepted, mut active) = request(session);
         assert!(accepted.starts_with("HTTP/1.1 101 Switching Protocols"));
@@ -3836,6 +3867,11 @@ mod tests {
             "X-PiuLink-Input: {}\r\n",
             BASE64.encode("Fixture loopback")
         )));
+        assert!(fixture.path().join("helper-started").exists());
+        assert!(
+            !route.exists(),
+            "an authorized upgrade without PCM does not route input"
+        );
         let frame = [0x65; microphone::FRAME_BYTES];
         active.get_mut().write_all(&frame).unwrap();
         active.get_mut().flush().unwrap();
@@ -3843,6 +3879,14 @@ mod tests {
         active.read_exact(&mut acknowledgement).unwrap();
         assert_eq!(acknowledgement, [1]);
         assert_eq!(host.microphone_status()["active"], true);
+        let until = Instant::now() + Duration::from_secs(1);
+        while !route.exists() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            route.exists(),
+            "authorized PCM reached the optional route helper"
+        );
 
         let paired = host.paired_devices().unwrap();
         host.change_client(paired_clients::Change::Enable(
@@ -3854,6 +3898,8 @@ mod tests {
         assert_eq!(active.read(&mut acknowledgement).unwrap(), 0);
         server.join().unwrap();
         assert_eq!(host.microphone_status()["active"], false);
+        assert!(!route.exists());
+        assert!(fixture.path().join("restored").exists());
         assert_eq!(fs::read(fixture.path().join("frames")).unwrap(), frame);
     }
 

@@ -274,7 +274,7 @@ internal sealed class MacHostRuntime : IDisposable
     }
 
     internal async Task StartAsync(uint? displayId, CancellationToken cancellationToken, bool shareClipboard = false,
-        string? microphoneDeviceId = null)
+        string? microphoneDeviceId = null, bool microphoneDefaultInput = false)
     {
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -316,6 +316,11 @@ internal sealed class MacHostRuntime : IDisposable
                 if (!ValidMicrophoneId(microphone)) throw new ArgumentException("请选择兼容的虚拟麦克风。", nameof(microphoneDeviceId));
                 start.ArgumentList.Add("--microphone-device");
                 start.ArgumentList.Add(microphone);
+                if (microphoneDefaultInput)
+                {
+                    start.ArgumentList.Add("--microphone-default-input");
+                    start.ArgumentList.Add("true");
+                }
             }
             if (File.Exists(VirtualDisplayPath))
             {

@@ -15,6 +15,7 @@ public sealed partial class MainWindow
         private readonly MacHostRuntime host;
         private readonly CancellationToken lifetime;
         private readonly CheckBox enable = new() { Content = "允许客户端回传麦克风", IsChecked = false };
+        private readonly CheckBox defaultInput = new() { Content = "回传期间临时设为系统默认麦克风", IsChecked = false };
         private readonly ComboBox devices = new() { PlaceholderText = "选择虚拟音频设备" };
         private readonly Button refresh = new() { Content = "刷新回传设备", MinHeight = 40 };
         private readonly TextBlock hint = HostHint(string.Empty);
@@ -34,10 +35,14 @@ public sealed partial class MainWindow
         {
             this.host = host;
             this.lifetime = lifetime;
-            View = Card("麦克风回传", HostHint("仅使用选定的虚拟音频设备。接收声音的 Mac 应用也需选用该设备作为麦克风。"),
-                enable, Label("虚拟音频设备", devices), hint, Flow(refresh));
+            View = Card("麦克风回传", HostHint("Mac 应用可手动选用虚拟设备。启用临时默认麦克风后，跟随系统默认输入的应用可直接接收回传声音，回传结束时恢复之前的输入设备。"),
+                enable, Label("虚拟音频设备", devices), defaultInput, hint, Flow(refresh));
             Avalonia.Automation.AutomationProperties.SetLiveSetting(hint, Avalonia.Automation.AutomationLiveSetting.Polite);
-            enable.IsCheckedChanged += (_, _) => NotifyChange();
+            enable.IsCheckedChanged += (_, _) =>
+            {
+                if (enable.IsChecked != true) defaultInput.IsChecked = false;
+                NotifyChange();
+            };
             devices.SelectionChanged += (_, _) => NotifyChange();
             refresh.Click += async (_, _) => await RefreshDevicesAsync();
             UpdateControls();
@@ -48,6 +53,7 @@ public sealed partial class MainWindow
         internal string? DeviceId => enable.IsChecked == true && devices.SelectedItem is DeviceChoice { Available: true } choice
             ? choice.Device.Id : null;
         internal bool CanStart => enable.IsChecked != true || (!readingDevices && DeviceId is not null);
+        internal bool UseAsDefaultInput => defaultInput.IsChecked == true && DeviceId is not null;
 
         internal void Sync(bool isRunning, bool isChanging)
         {
@@ -74,6 +80,7 @@ public sealed partial class MainWindow
             bool editing = !running && !changing && !readingDevices && host.IsAvailable;
             enable.IsEnabled = editing && (enable.IsChecked == true || choices.Any(choice => choice.Available));
             devices.IsEnabled = editing && enable.IsChecked == true && choices.Any(choice => choice.Available);
+            defaultInput.IsEnabled = editing && DeviceId is not null;
             refresh.IsEnabled = editing;
             hint.Text = running ? status switch
             {

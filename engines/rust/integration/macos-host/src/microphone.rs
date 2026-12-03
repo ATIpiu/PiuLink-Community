@@ -1,6 +1,7 @@
 //! The Windows/mobile microphone-v1 PCM stream and a supervised local renderer.
 use serde::Deserialize;
 use std::{
+    ffi::OsStr,
     io::{self, ErrorKind, Read, Write},
     os::fd::{AsRawFd, RawFd},
     path::Path,
@@ -10,6 +11,7 @@ use std::{
 };
 
 pub(crate) const SUPPORTED_UID: &str = "BlackHole2ch_UID";
+pub(crate) const ROUTE_JOURNAL: &str = "microphone-route.json";
 pub(crate) const FRAME_BYTES: usize = 640; // 20 ms, 16 kHz mono signed PCM16 LE.
 const FRAME_TIME: Duration = Duration::from_millis(20);
 const MAX_BURST: Duration = Duration::from_millis(160);
@@ -18,6 +20,7 @@ const IDLE: Duration = Duration::from_secs(5);
 const HELPER_STARTUP: Duration = Duration::from_secs(2);
 const HELPER_POLL: Duration = Duration::from_millis(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(150);
+const ROUTED_SHUTDOWN_GRACE: Duration = Duration::from_millis(700);
 const READY: &[u8] = b"READY\n";
 const DEVICE_LIST_LIMIT: usize = 8192;
 
@@ -75,7 +78,22 @@ fn microphone_in_use(bytes: &[u8]) -> io::Result<bool> {
     }
 }
 
-fn probe(helper: &Path, arguments: &[&str], limit: usize, budget: Duration) -> io::Result<Vec<u8>> {
+pub(crate) fn recover_default_input(helper: &Path, journal: &Path) -> io::Result<()> {
+    probe(
+        helper,
+        [OsStr::new("--recover-default-input"), journal.as_os_str()],
+        0,
+        HELPER_STARTUP,
+    )?;
+    Ok(())
+}
+
+fn probe(
+    helper: &Path,
+    arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    limit: usize,
+    budget: Duration,
+) -> io::Result<Vec<u8>> {
     let mut child = Helper(
         Command::new(helper)
             .args(arguments)
@@ -100,19 +118,29 @@ pub(crate) struct Output {
     name: String,
     input: Option<ChildStdin>,
     child: Helper,
+    routed: bool,
 }
 
 impl Output {
-    pub(crate) fn open(helper: &Path, uid: &str, name: &str) -> io::Result<Self> {
+    pub(crate) fn open(
+        helper: &Path,
+        uid: &str,
+        name: &str,
+        route: Option<&Path>,
+    ) -> io::Result<Self> {
         if uid != SUPPORTED_UID || !valid_name(name) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "unsupported microphone route",
             ));
         }
+        let mut command = Command::new(helper);
+        command.args(["--device", uid]);
+        if let Some(route) = route {
+            command.arg("--default-input-route").arg(route);
+        }
         let mut child = Helper(
-            Command::new(helper)
-                .args(["--device", uid])
+            command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -138,6 +166,7 @@ impl Output {
             name: name.to_owned(),
             input: Some(input),
             child,
+            routed: route.is_some(),
         })
     }
 
@@ -167,7 +196,12 @@ impl FrameSink for Output {
 impl Drop for Output {
     fn drop(&mut self) {
         self.input.take(); // EOF: release the render route and its queued PCM.
-        let _ = self.child.wait_success(Instant::now() + SHUTDOWN_GRACE);
+        let grace = if self.routed {
+            ROUTED_SHUTDOWN_GRACE
+        } else {
+            SHUTDOWN_GRACE
+        };
+        let _ = self.child.wait_success(Instant::now() + grace);
     }
 }
 
@@ -460,8 +494,8 @@ esac
         assert!(!in_use(&helper, "default").unwrap());
         let name = device(&helper, SUPPORTED_UID).unwrap().unwrap();
         assert!(in_use(&helper, SUPPORTED_UID).unwrap());
-        assert!(Output::open(&helper, "default", &name).is_err());
-        let mut output = Output::open(&helper, SUPPORTED_UID, &name).unwrap();
+        assert!(Output::open(&helper, "default", &name, None).is_err());
+        let mut output = Output::open(&helper, SUPPORTED_UID, &name, None).unwrap();
         assert_eq!(output.name(), "Loopback Fixture");
         output.write_frame(&[0x34; FRAME_BYTES]).unwrap();
         output.write_frame(&[0x72; FRAME_BYTES]).unwrap();
