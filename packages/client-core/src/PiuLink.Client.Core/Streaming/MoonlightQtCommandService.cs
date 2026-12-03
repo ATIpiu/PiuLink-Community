@@ -294,6 +294,7 @@ public sealed class MoonlightQtCommandService
         if (reportLiveStreamMode) process.StartInfo.Environment[ReportLiveStreamModeVariable] = "1";
         else process.StartInfo.Environment.Remove(ReportLiveStreamModeVariable);
         if (preferSharedRustClient) process.StartInfo.Environment["PIULINK_MAC_RUST_CLIENT"] = "1";
+        else process.StartInfo.Environment.Remove("PIULINK_MAC_RUST_CLIENT");
         process.StartInfo.Environment["PIULINK_QT_HEADLESS"] = "1";
         if (enginePipeName != null) process.StartInfo.Environment["PIULINK_ENGINE_PIPE"] = enginePipeName;
         process.StartInfo.Environment["PIULINK_SESSION_DISPLAY_CONTROL"] = sessionDisplayControl ? "1" : "0";

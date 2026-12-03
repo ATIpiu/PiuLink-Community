@@ -1,4 +1,5 @@
 #include "receiver-client-engine.h"
+#include "backend/nvhttp.h"
 
 extern "C" {
 #include "piulink_portable.h"
@@ -84,7 +85,8 @@ int submit(void*, const uint8_t* bytes, size_t size, int32_t type, int32_t numbe
 {
     std::lock_guard<std::mutex> lock(queueMutex);
     if (!bytes || size == 0 || size > maxFrameSize ||
-        (type != BUFFER_TYPE_PICDATA && type != BUFFER_TYPE_SPS && type != BUFFER_TYPE_PPS)) {
+        (type != BUFFER_TYPE_PICDATA && type != BUFFER_TYPE_SPS && type != BUFFER_TYPE_PPS &&
+         type != BUFFER_TYPE_VPS)) {
         return DR_NEED_IDR;
     }
     if (!assembling || assembling->unit.frameNumber != number) {
@@ -138,21 +140,55 @@ void resetQueue()
     haveFirstFrame = false;
     queued.notify_all();
 }
+
+bool wantsSharedRust(PSTREAM_CONFIGURATION config, PDECODER_RENDERER_CALLBACKS decoder)
+{
+    const char* selected = std::getenv("PIULINK_MAC_RUST_CLIENT");
+    return selected && std::strcmp(selected, "1") == 0 &&
+        (config->supportedVideoFormats == VIDEO_FORMAT_H264 || config->supportedVideoFormats == VIDEO_FORMAT_H265) &&
+        config->audioConfiguration == AUDIO_CONFIGURATION_STEREO &&
+        (decoder->capabilities & CAPABILITY_PULL_RENDERER);
+}
+}
+
+bool piulinkAuthenticateSharedRustHost(NvHTTP& http, const QString& appVersion,
+                                      PSTREAM_CONFIGURATION config, PDECODER_RENDERER_CALLBACKS decoder)
+{
+    if (!wantsSharedRust(config, decoder) || appVersion != QStringLiteral("7.1.431.-1") ||
+        http.serverCert().isNull()) return false;
+    const QByteArray address = http.address().address().toLatin1();
+    if (!pl_client_engine_direct_lan_route(address.constData(), http.httpPort(), http.httpsPort())) return false;
+
+    try {
+        const QString info = http.getServerInfo(NvHTTP::NVLL_ERROR, true);
+        const QString protection = NvHTTP::getXmlString(info, "PiuLinkDeviceAccess");
+        const int modes = NvHTTP::getXmlString(info, "ServerCodecModeSupport").toInt();
+        const int required = config->supportedVideoFormats == VIDEO_FORMAT_H265 ? SCM_HEVC : SCM_H264;
+        return http.authenticatedServerInfo() &&
+            NvHTTP::getXmlString(info, "PairStatus") == QStringLiteral("1") &&
+            NvHTTP::getXmlString(info, "appversion") == appVersion &&
+            NvHTTP::getXmlString(info, "state").startsWith(QStringLiteral("SUNSHINE_")) &&
+            (protection == QStringLiteral("0") || protection == QStringLiteral("1")) &&
+            (modes & required) != 0;
+    } catch (const GfeHttpResponseException&) {
+        return false;
+    } catch (const QtNetworkReplyException&) {
+        return false;
+    }
+}
+
+bool piulinkVerifiedSharedRustRoute(PSERVER_INFORMATION server, uint16_t httpPort, uint16_t httpsPort)
+{
+    return pl_client_engine_verified_lan_route(server->address, httpPort, httpsPort, server->rtspSessionUrl);
 }
 
 int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
                            PCONNECTION_LISTENER_CALLBACKS listener, PDECODER_RENDERER_CALLBACKS decoder,
-                           PAUDIO_RENDERER_CALLBACKS audioRenderer, PiulinkPcmInit pcmInit, PiulinkPcmPlay pcmPlay)
+                           PAUDIO_RENDERER_CALLBACKS audioRenderer, PiulinkPcmInit pcmInit, PiulinkPcmPlay pcmPlay,
+                           bool verifiedRoute)
 {
-    const char* selected = std::getenv("PIULINK_MAC_RUST_CLIENT");
-    bool preferRust = selected && std::strcmp(selected, "1") == 0;
-    bool compatible = config->supportedVideoFormats == VIDEO_FORMAT_H264 &&
-        config->audioConfiguration == AUDIO_CONFIGURATION_STEREO &&
-        (decoder->capabilities & CAPABILITY_PULL_RENDERER);
-    if (!preferRust || !compatible) {
-        if (preferRust) {
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "The shared Rust client requires standard H.264 and stereo audio");
-        }
+    if (!verifiedRoute || !wantsSharedRust(config, decoder)) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PiuLink compatibility client selected");
         return LiStartConnection(server, config, listener, decoder, audioRenderer, nullptr, 0, nullptr, 0);
     }
     resetQueue();
@@ -195,6 +231,12 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
     };
     callbacks.rumble_triggers = [](void*, uint16_t id, uint16_t left, uint16_t right) {
         if (connection.rumbleTriggers) connection.rumbleTriggers(id, left, right);
+    };
+    callbacks.set_motion_event_state = [](void*, uint16_t id, uint8_t type, uint16_t rate) {
+        if (connection.setMotionEventState) connection.setMotionEventState(id, type, rate);
+    };
+    callbacks.set_controller_led = [](void*, uint16_t id, uint8_t red, uint8_t green, uint8_t blue) {
+        if (connection.setControllerLED) connection.setControllerLED(id, red, green, blue);
     };
     callbacks.set_hdr_mode = [](void*, bool enabled, const uint8_t*, size_t) {
         if (connection.setHdrMode) connection.setHdrMode(enabled);
@@ -380,4 +422,55 @@ int piulinkSendMultiControllerEvent(short slot, short mask, int buttons, unsigne
     if (!usingRust) return LiSendMultiControllerEvent(slot, mask, buttons, lt, rt, lx, ly, rx, ry);
     pl_client_engine_send_multi_controller(slot, mask, buttons, lt, rt, lx, ly, rx, ry);
     return 0;
+}
+
+uint32_t piulinkGetHostFeatureFlags()
+{
+    return usingRust ? pl_client_engine_host_feature_flags() : LiGetHostFeatureFlags();
+}
+
+int piulinkSendTouchEvent(uint8_t event, uint32_t pointer, float x, float y, float pressure,
+                         float major, float minor, uint16_t rotation)
+{
+    return usingRust
+        ? pl_client_engine_send_touch(event, pointer, x, y, pressure, major, minor, rotation)
+        : LiSendTouchEvent(event, pointer, x, y, pressure, major, minor, rotation);
+}
+
+int piulinkSendPenEvent(uint8_t event, uint8_t tool, uint8_t buttons, float x, float y,
+                       float pressure, float major, float minor, uint16_t rotation, uint8_t tilt)
+{
+    return usingRust
+        ? pl_client_engine_send_pen(event, tool, buttons, x, y, pressure, major, minor, rotation, tilt)
+        : LiSendPenEvent(event, tool, buttons, x, y, pressure, major, minor, rotation, tilt);
+}
+
+int piulinkSendControllerArrivalEvent(uint8_t slot, uint16_t mask, uint8_t type, uint32_t buttons,
+                                     uint16_t capabilities)
+{
+    return usingRust
+        ? pl_client_engine_send_controller_arrival(slot, mask, type, buttons, capabilities)
+        : LiSendControllerArrivalEvent(slot, mask, type, buttons, capabilities);
+}
+
+int piulinkSendControllerBatteryEvent(uint8_t slot, uint8_t state, uint8_t percentage)
+{
+    return usingRust
+        ? pl_client_engine_send_controller_battery(slot, state, percentage)
+        : LiSendControllerBatteryEvent(slot, state, percentage);
+}
+
+int piulinkSendControllerMotionEvent(uint8_t slot, uint8_t type, float x, float y, float z)
+{
+    return usingRust
+        ? pl_client_engine_send_controller_motion(slot, type, x, y, z)
+        : LiSendControllerMotionEvent(slot, type, x, y, z);
+}
+
+int piulinkSendControllerTouchEvent(uint8_t slot, uint8_t event, uint32_t pointer, float x, float y,
+                                   float pressure)
+{
+    return usingRust
+        ? pl_client_engine_send_controller_touch(slot, event, pointer, x, y, pressure)
+        : LiSendControllerTouchEvent(slot, event, pointer, x, y, pressure);
 }

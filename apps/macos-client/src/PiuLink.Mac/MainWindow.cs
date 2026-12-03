@@ -221,7 +221,7 @@ public sealed partial class MainWindow : Window
             options.Children.Add(Card("输入", inputOptions, macClipboard, mappings));
             options.Children.Add(Card("接收器", sharedRustReceiver, new TextBlock
             {
-                Classes = { "hint" }, Text = "共享 Rust 链路适用于 H.264 SDR 立体声和基础键鼠输入。其他画面或声音模式会自动使用兼容接收链路。"
+                Classes = { "hint" }, Text = "已验证的 PiuLink 局域网连接优先使用共享 Rust，支持 H.264 或 HEVC SDR 和立体声。其他串流模式自动使用兼容接收器。"
             }, Label($"{EngineName}路径", engine)));
             options.Children.Add(Flow(saveSettings));
             settings.Children.Add(options);
@@ -867,7 +867,7 @@ public sealed partial class MainWindow : Window
                 canUseClipboard &= lease.Length != 0;
             }
             bool reportLiveMode = canUseLiveMode && !string.IsNullOrEmpty(lease);
-            bool preferSharedRust = mac && profile.MacSharedRustReceiver &&
+            bool preferSharedRust = mac && profile.MacSharedRustReceiver != false &&
                 string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
             Process launched;
             try
@@ -1001,7 +1001,7 @@ public sealed partial class MainWindow : Window
         muteOnBlur.IsChecked = profile.MuteOnFocusLoss;
         multipleGamepads.IsChecked = profile.MultiController;
         macClipboard.IsChecked = profile.MacClipboardOptIn;
-        sharedRustReceiver.IsChecked = profile.MacSharedRustReceiver;
+        sharedRustReceiver.IsChecked = profile.MacSharedRustReceiver != false;
     }
 
     private StreamProfile ReadStreamSettings(HostProfile host)
@@ -1023,7 +1023,7 @@ public sealed partial class MainWindow : Window
             MuteOnFocusLoss = muteOnBlur.IsChecked == true,
             MultiController = multipleGamepads.IsChecked == true,
             MacClipboardOptIn = OperatingSystem.IsMacOS() ? macClipboard.IsChecked == true : host.StreamSettings?.MacClipboardOptIn ?? false,
-            MacSharedRustReceiver = OperatingSystem.IsMacOS() ? sharedRustReceiver.IsChecked == true : host.StreamSettings?.MacSharedRustReceiver ?? false
+            MacSharedRustReceiver = OperatingSystem.IsMacOS() ? sharedRustReceiver.IsChecked == true : host.StreamSettings?.MacSharedRustReceiver
         };
         profile.Validate();
         return profile;

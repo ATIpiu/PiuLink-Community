@@ -151,7 +151,7 @@ def main():
     parser.add_argument("--port", type=int, help="port for the temporary Host (headless tests choose an isolated port)")
     parser.add_argument("--headless", action="store_true", help="decode synthetic video without a desktop display")
     parser.add_argument("--shared-rust-client", action="store_true",
-                        help="verify the shared Rust client transport with synthetic H.264 video and stereo PCM")
+                        help="verify the shared Rust client transport with synthetic H.264 or HEVC SDR and stereo PCM")
     parser.add_argument("--ipv6", action="store_true", help="run the Host and Client over IPv6 loopback")
     parser.add_argument("--codec", choices=("h264", "hevc", "av1"), default="h264")
     parser.add_argument("--verify-hdr", action="store_true",
@@ -182,8 +182,9 @@ def main():
     client = helpers / "PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
     if args.headless and (args.display_id is not None or args.port == 47989):
         parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
-    if args.shared_rust_client and (not args.headless or args.codec != "h264" or args.audio_config != "stereo"):
-        parser.error("The shared Rust client test requires --headless with H.264 and stereo.")
+    if args.shared_rust_client and (not args.headless or args.codec not in ("h264", "hevc")
+                                    or args.verify_hdr or args.verify_yuv444 or args.audio_config != "stereo"):
+        parser.error("The shared Rust client test requires --headless with H.264 or HEVC SDR and stereo.")
     if av1 and not args.headless:
         parser.error("AV1 Main8 verification requires --headless.")
     if args.verify_hdr and (not args.headless or args.codec != "hevc"):

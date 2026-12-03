@@ -96,6 +96,57 @@ def compile_receiver(source, build, out):
     run("ditto", app, out / "PiuLinkStream.app")
 
 
+def replace_once(path, old, new):
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise ValueError(f"Missing expected Qt receiver source in {path}: {old}")
+    path.write_text(text.replace(old, new))
+
+
+def route_client_calls(path, methods):
+    text = path.read_text()
+    for method in methods:
+        text, count = re.subn(rf"\bLi{method}\(", f"piulink{method}(", text)
+        if not count:
+            raise ValueError(f"Missing Li{method} in Qt receiver source {path}")
+    path.write_text(text)
+
+
+def integrate_client_engine_input(source):
+    inputs = source / "app/streaming/input"
+    route_client_calls(inputs / "abstouch.cpp", ("GetHostFeatureFlags", "SendTouchEvent", "SendPenEvent"))
+    route_client_calls(inputs / "gamepad.cpp", ("SendControllerArrivalEvent", "SendControllerBatteryEvent",
+                                               "SendControllerMotionEvent", "SendControllerTouchEvent"))
+
+
+def integrate_client_engine_route(source):
+    session = source / "app/streaming/session.cpp"
+    replace_once(session, "    QString rtspSessionUrl;\n\n    try {\n        NvHTTP http(m_Computer);",
+                 "    QString rtspSessionUrl;\n"
+                 "    QByteArray authenticatedRustAddress;\n"
+                 "    uint16_t rustHttpPort = 0;\n"
+                 "    uint16_t rustHttpsPort = 0;\n\n"
+                 "    try {\n"
+                 "        NvHTTP http(m_Computer);\n"
+                 "        if (!piulinkHeadlessLoopback() &&\n"
+                 "            piulinkAuthenticateSharedRustHost(http, m_Computer->appVersion,\n"
+                 "                                              &m_StreamConfig, &m_VideoCallbacks)) {\n"
+                 "            authenticatedRustAddress = http.address().address().toLatin1();\n"
+                 "            rustHttpPort = http.httpPort();\n"
+                 "            rustHttpsPort = http.httpsPort();\n"
+                 "        }")
+    replace_once(session, "    SERVER_INFORMATION hostInfo;", "    SERVER_INFORMATION hostInfo = {};")
+    replace_once(session, "    int err = piulinkStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,\n"
+                 "                                     &m_VideoCallbacks, &m_AudioCallbacks,\n"
+                 "                                     arInitRustPcm, arPlayRustPcm);",
+                 "    const bool verifiedRustRoute = piulinkHeadlessLoopback() ||\n"
+                 "        (!authenticatedRustAddress.isEmpty() && authenticatedRustAddress == hostnameStr &&\n"
+                 "         piulinkVerifiedSharedRustRoute(&hostInfo, rustHttpPort, rustHttpsPort));\n"
+                 "    int err = piulinkStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,\n"
+                 "                                     &m_VideoCallbacks, &m_AudioCallbacks,\n"
+                 "                                     arInitRustPcm, arPlayRustPcm, verifiedRustRoute);")
+
+
 def integrate_client_engine(source):
     app = source / "app"
     streaming = app / "streaming"
@@ -103,12 +154,6 @@ def integrate_client_engine(source):
     for name in (header, "receiver-client-engine.cpp"):
         shutil.copy2(INSTALLERS / name, streaming / name)
     shutil.copy2(CORE / "piulink_portable.h", streaming)
-
-    def replace_once(path, old, new):
-        text = path.read_text()
-        if text.count(old) != 1:
-            raise ValueError(f"Missing expected Qt receiver source in {path}: {old}")
-        path.write_text(text.replace(old, new))
 
     with (app / "app.pro").open("a") as project:
         project.write("\nmacx: SOURCES += streaming/receiver-client-engine.cpp\n")
@@ -119,6 +164,7 @@ def integrate_client_engine(source):
                  "int err = piulinkStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,\n"
                  "                                     &m_VideoCallbacks, &m_AudioCallbacks,\n"
                  "                                     arInitRustPcm, arPlayRustPcm);")
+    integrate_client_engine_route(source)
     replace_once(streaming / "session.h", "    static\n    int arInit(int audioConfiguration,",
                  "    static int arInitRustPcm(int sampleRate, int samplesPerFrame);\n"
                  "    static void arPlayRustPcm(const int16_t* data, size_t samples);\n\n"
@@ -143,14 +189,10 @@ def integrate_client_engine(source):
     }
     for name, methods in routes.items():
         path = streaming / name
-        text = path.read_text()
-        for method in methods:
-            pattern = rf"\bLi{method}\("
-            text, count = re.subn(pattern, f"piulink{method}(", text)
-            if not count:
-                raise ValueError(f"Missing Li{method} in Qt receiver source {path}")
+        route_client_calls(path, methods)
         relative_header = "../" + header if "/" in name else header
-        path.write_text(f'#include "{relative_header}"\n' + text)
+        path.write_text(f'#include "{relative_header}"\n' + path.read_text())
+    integrate_client_engine_input(source)
 
 
 def main():

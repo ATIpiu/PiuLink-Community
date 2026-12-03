@@ -243,8 +243,8 @@ internal static class Program
                 Check(clipboard.IsChecked == false, "Mac clipboard sharing defaults off for previously saved settings");
                 clipboard.IsChecked = true;
                 var rust = Control<CheckBox>("优先使用共享 Rust 接收器");
-                Check(rust.IsChecked == false, "Mac shared Rust receiver defaults off for previously saved settings");
-                rust.IsChecked = true;
+                Check(rust.IsChecked == true, "Mac shared Rust receiver defaults on for previously saved settings without a preference");
+                rust.IsChecked = false;
             }
             var codec = Field<ComboBox>("codec");
             codec.SelectedItem = codec.Items.Single(item => item?.ToString() == "HEVC");
@@ -265,9 +265,9 @@ internal static class Program
                       saved.Single(host => host.Id == second.Id).StreamSettings?.MacClipboardOptIn == true,
                     "Mac clipboard opt-in is stored only for the selected Host");
             if (OperatingSystem.IsMacOS())
-                Check(Control<CheckBox>("优先使用共享 Rust 接收器").IsChecked == false &&
-                      saved.Single(host => host.Id == second.Id).StreamSettings?.MacSharedRustReceiver == true,
-                    "Mac shared Rust receiver opt-in is stored only for the selected host");
+                Check(Control<CheckBox>("优先使用共享 Rust 接收器").IsChecked == true &&
+                      saved.Single(host => host.Id == second.Id).StreamSettings?.MacSharedRustReceiver == false,
+                    "Mac shared Rust receiver opt-out is stored only for the selected host");
             var displayPicker = Field<ComboBox>("hostDisplay");
             Check(!displayPicker.IsEnabled && displayPicker.SelectedItem?.ToString() == "上次保存的屏幕",
                 "stored explicit screen remains selected until host inventory is available");

@@ -44,7 +44,7 @@ public sealed record StreamProfile(
     public bool MacClipboardOptIn { get; init; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool MacSharedRustReceiver { get; init; }
+    public bool? MacSharedRustReceiver { get; init; }
 
     public void Validate()
     {
