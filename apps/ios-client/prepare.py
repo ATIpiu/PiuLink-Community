@@ -69,9 +69,10 @@ def main():
         apply_patch("host-help")
         apply_patch("stream-keyboard-focus", "--unidiff-zero")
         apply_patch("direct-first-invite")
+        apply_patch("scan-host-invitation", "--unidiff-zero")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
-                     "PLStreamEngine.h", "PLStreamEngine.m"):
+                     "PLStreamEngine.h", "PLStreamEngine.m", "PLInviteScanner.h", "PLInviteScanner.m"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         shutil.copytree(sources / "PLHostCover.imageset", checkout / "Limelight/Images.xcassets/PLHostCover.imageset")
         for ext in ("h", "m"):
@@ -93,7 +94,8 @@ def main():
                    line.replace("PLUpdate.m", "PLAppleDeviceKey.m").replace("504C55504454", "504C41504B59"),
                    line.replace("PLUpdate.m", "PLKeyMappings.m").replace("504C55504454", "504C4B45594D"),
                    line.replace("PLUpdate.m", "PLMobileBridge.m").replace("504C55504454", "504C4D4F424C"),
-                   line.replace("PLUpdate.m", "PLStreamEngine.m").replace("504C55504454", "504C5354524D")]
+                   line.replace("PLUpdate.m", "PLStreamEngine.m").replace("504C55504454", "504C5354524D"),
+                   line.replace("PLUpdate.m", "PLInviteScanner.m").replace("504C55504454", "504C51525343")]
                   if "PLUpdate.m" in line else [line])]
         # Set the iOS build number in the editable project as well as CI.
         project_text = "".join(lines)

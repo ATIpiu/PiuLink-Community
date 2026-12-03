@@ -1,0 +1,216 @@
+#import "PLInviteScanner.h"
+#import "PLAndroidTheme.h"
+#import "PLMobileBridge.h"
+@import AVFoundation;
+
+static NSString *PLInvitationFromQRCode(NSString *text) {
+    NSString *link = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!link.length || link.length > 2048) return nil;
+    NSURLComponents *url = [NSURLComponents componentsWithString:link];
+    if (![url.scheme isEqualToString:@"https"] || !url.host.length ||
+        url.user || url.password || url.query || ![url.percentEncodedPath isEqualToString:@"/piulink/join"]) {
+        return nil;
+    }
+    return MobileParseAccessInvite(link, nil).hostID.length ? link : nil;
+}
+
+@interface PLInviteScanner () <AVCaptureMetadataOutputObjectsDelegate>
+@end
+
+@implementation PLInviteScanner {
+    void (^_result)(NSString *, BOOL);
+    dispatch_queue_t _cameraQueue;
+    AVCaptureSession *_session;
+    AVCaptureVideoPreviewLayer *_preview;
+    UILabel *_message;
+    BOOL _requestedCamera;
+    BOOL _finished;
+}
+
+- (instancetype)initWithResult:(void (^)(NSString *, BOOL))result {
+    self = [super initWithNibName:nil bundle:nil];
+    if (self) {
+        _result = [result copy];
+        _session = [AVCaptureSession new];
+        _cameraQueue = dispatch_queue_create("labs.atipiu.piulink.invite-camera", DISPATCH_QUEUE_SERIAL);
+        self.modalPresentationStyle = UIModalPresentationFullScreen;
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+    _preview = [AVCaptureVideoPreviewLayer layerWithSession:_session];
+    _preview.videoGravity = AVLayerVideoGravityResizeAspectFill;
+    [self.view.layer addSublayer:_preview];
+
+    UIButton *close = PLClientButton(PLClientText(@"Cancel", @"取消"), @"xmark", NO);
+    close.accessibilityIdentifier = @"piulink.invite.scan.cancel";
+    [close addTarget:self action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *paste = PLClientButton(PLClientText(@"Paste Invitation", @"粘贴邀请"), @"doc.on.clipboard", NO);
+    paste.accessibilityIdentifier = @"piulink.invite.scan.paste";
+    [paste addTarget:self action:@selector(paste) forControlEvents:UIControlEventTouchUpInside];
+
+    _message = [UILabel new];
+    _message.accessibilityIdentifier = @"piulink.invite.scan.status";
+    _message.textColor = UIColor.whiteColor;
+    _message.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.8];
+    _message.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    _message.adjustsFontForContentSizeCategory = YES;
+    _message.textAlignment = NSTextAlignmentCenter;
+    _message.numberOfLines = 0;
+    _message.text = PLClientText(@"Point the camera at a PiuLink Host invitation QR code.",
+                                @"将摄像头对准 PiuLink 主机的邀请二维码。");
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    for (UIView *view in @[close, paste, _message]) {
+        view.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.view addSubview:view];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [close.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+        [close.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [paste.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [paste.topAnchor constraintEqualToAnchor:close.topAnchor],
+        [_message.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [_message.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [_message.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+    ]];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(cameraFailed:)
+        name:AVCaptureSessionRuntimeErrorNotification object:_session];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    _preview.frame = self.view.bounds;
+    AVCaptureConnection *connection = _preview.connection;
+    if (!connection.isVideoOrientationSupported) return;
+
+    switch (self.view.window.windowScene.interfaceOrientation) {
+        case UIInterfaceOrientationLandscapeLeft:
+            connection.videoOrientation = AVCaptureVideoOrientationLandscapeLeft;
+            break;
+        case UIInterfaceOrientationLandscapeRight:
+            connection.videoOrientation = AVCaptureVideoOrientationLandscapeRight;
+            break;
+        case UIInterfaceOrientationPortraitUpsideDown:
+            connection.videoOrientation = AVCaptureVideoOrientationPortraitUpsideDown;
+            break;
+        default:
+            connection.videoOrientation = AVCaptureVideoOrientationPortrait;
+            break;
+    }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (_requestedCamera) return;
+    _requestedCamera = YES;
+
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (status == AVAuthorizationStatusAuthorized) {
+        [self startCamera];
+    } else if (status == AVAuthorizationStatusNotDetermined) {
+        __weak typeof(self) weakSelf = self;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL allowed) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PLInviteScanner *owner = weakSelf;
+                if (allowed) [owner startCamera];
+                else [owner showCameraDenied];
+            });
+        }];
+    } else {
+        [self showCameraDenied];
+    }
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    AVCaptureSession *session = _session;
+    dispatch_async(_cameraQueue, ^{ [session stopRunning]; });
+}
+
+- (void)startCamera {
+    if (_finished || !self.viewIfLoaded.window) return;
+
+    AVCaptureSession *session = _session;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_cameraQueue, ^{
+        AVCaptureDevice *camera = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                                    mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionBack];
+        AVCaptureDeviceInput *input = camera ? [AVCaptureDeviceInput deviceInputWithDevice:camera error:nil] : nil;
+        AVCaptureMetadataOutput *output = [AVCaptureMetadataOutput new];
+        [session beginConfiguration];
+        BOOL available = input && [session canAddInput:input];
+        if (available) {
+            [session addInput:input];
+            available = [session canAddOutput:output];
+        }
+        if (available) {
+            [session addOutput:output];
+            available = [output.availableMetadataObjectTypes containsObject:AVMetadataObjectTypeQRCode];
+        }
+        if (available) {
+            [output setMetadataObjectsDelegate:weakSelf queue:dispatch_get_main_queue()];
+            output.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
+        }
+        [session commitConfiguration];
+        if (available) [session startRunning];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (available && session.isRunning) [weakSelf.viewIfLoaded setNeedsLayout];
+            else [weakSelf showCameraUnavailable];
+        });
+    });
+}
+
+- (void)cameraFailed:(NSNotification *)notification {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf showCameraUnavailable]; });
+}
+
+- (void)showCameraDenied {
+    [self showMessage:PLClientText(@"Camera access is off. Enable it in Settings or paste the invitation.",
+                                  @"摄像头权限未开启。可前往系统设置开启权限，或粘贴邀请。")];
+}
+
+- (void)showCameraUnavailable {
+    [self showMessage:PLClientText(@"Camera unavailable. Paste the invitation to continue.",
+                                  @"摄像头不可用。请粘贴邀请继续。")];
+}
+
+- (void)showMessage:(NSString *)message {
+    if (_finished || !self.viewIfLoaded.window || [_message.text isEqualToString:message]) return;
+    _message.text = message;
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)objects
+       fromConnection:(AVCaptureConnection *)connection {
+    if (_finished || !self.viewIfLoaded.window) return;
+
+    for (AVMetadataMachineReadableCodeObject *object in objects) {
+        if (![object.type isEqualToString:AVMetadataObjectTypeQRCode]) continue;
+        NSString *invitation = PLInvitationFromQRCode(object.stringValue);
+        if (invitation) {
+            [self finish:invitation paste:NO];
+            return;
+        }
+        [self showMessage:PLClientText(@"This QR code is not a PiuLink Host invitation.",
+                                      @"这个二维码不是 PiuLink 主机邀请。")];
+    }
+}
+
+- (void)cancel { [self finish:nil paste:NO]; }
+- (void)paste { [self finish:nil paste:YES]; }
+
+- (void)finish:(NSString *)invitation paste:(BOOL)paste {
+    if (_finished) return;
+    _finished = YES;
+    void (^result)(NSString *, BOOL) = _result;
+    _result = nil;
+    [self dismissViewControllerAnimated:YES completion:^{ result(invitation, paste); }];
+}
+
+@end
