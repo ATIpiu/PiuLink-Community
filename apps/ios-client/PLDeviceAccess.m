@@ -38,6 +38,11 @@
     return host.requiresDeviceAccess || [NSUserDefaults.standardUserDefaults boolForKey:[self marker:host]] ||
         (link.length && MobileParseAccessInvite(link, nil).hostKey.length > 0);
 }
++ (BOOL)hasConfirmedProtectedIdentityForHost:(TemporaryHost *)host {
+    // The marker is written after successful authorization with the pinned Host key.
+    return host.uuid.length && host.serverCert.length &&
+        [NSUserDefaults.standardUserDefaults boolForKey:[self marker:host]];
+}
 + (void)authorizeHost:(TemporaryHost *)host from:(UIViewController *)presenter completion:(void (^)(MobileAccessGrant *))completion {
     PLDeviceAccess *request = [self new];
     request.host = host;
