@@ -16,7 +16,7 @@
 @property (strong) UIViewController *presenter;
 @property (strong) TemporaryHost *host;
 @property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret;
-@property (nonatomic) uint16_t httpsPort, companionPort;
+@property (nonatomic) uint16_t httpsPort, companionPort, unpairedPortHint;
 @property (copy) void (^done)(MobileAccessGrant *);
 @end
 
@@ -47,6 +47,11 @@
     request.address = [Utils addressPortStringToAddress:request.gameStreamRoute];
     request.hostID = host.uuid;
     request.httpsPort = host.httpsPort;
+    NSData *pairedCertificate = host.serverCert;
+    NSDictionary *discovered = host.companionPortDiscoveryHint;
+    if (!pairedCertificate.length && [request.gameStreamRoute isEqual:discovered[@"route"]]) {
+        request.unpairedPortHint = [discovered[@"port"] unsignedShortValue];
+    }
     NSString *link = [PiuLinkInvite savedLink:host.uuid];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
@@ -54,7 +59,7 @@
         if (error || (invite && [invite.hostID caseInsensitiveCompare:request.hostID] != NSOrderedSame)) {
             [request fail:@"邀请与目标电脑不匹配。"]; return;
         }
-        NSString *saved = host.serverCert.length ? MobileCertificatePin(host.serverCert, &error) : nil;
+        NSString *saved = pairedCertificate.length ? MobileCertificatePin(pairedCertificate, &error) : nil;
         if (error || (invite.hostKey.length && saved.length && ![saved isEqual:invite.hostKey])) {
             [request fail:@"主机身份与保存的配对记录不符。"]; return;
         }
@@ -130,8 +135,10 @@ static NSString *PLConfirmedHostPin(NSString *text) {
         NSData *certificate = [CryptoManager readCertFromFile];
         NSData *key = [CryptoManager readKeyFromFile];
         if (!self.companionPort) {
-            self.companionPort = PLResolveCompanionPort(self.address, self.httpsPort, self.hostID, self.pin,
-                certificate, key, &error);
+            // A saved certificate always uses the authenticated GameStream route.
+            uint16_t hint = self.host.serverCert.length ? 0 : self.unpairedPortHint;
+            self.companionPort = PLResolveEnrollmentCompanionPort(self.address, self.httpsPort, self.hostID, self.pin,
+                certificate, key, hint, &error);
             if (!self.companionPort) {
                 [self fail:@"无法验证主机的服务端口。请核对主机标识和连接地址。"];
                 return;

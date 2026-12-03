@@ -172,7 +172,7 @@ static NSString *PLServerInfoField(xmlNodePtr root, const char *name, BOOL *vali
     return result;
 }
 
-static uint16_t PLParseCompanionPort(NSString *serverInfo, NSString *expectedHostID) {
+static uint16_t PLParseCompanionPort(NSString *serverInfo, NSString *expectedHostID, BOOL requireAdvertisement) {
     const char *xml = serverInfo.UTF8String;
     if (!xml) return 0;
     size_t length = strlen(xml);
@@ -191,7 +191,7 @@ static uint16_t PLParseCompanionPort(NSString *serverInfo, NSString *expectedHos
         if (valid && hostID.length && expectedHostID.length &&
             [hostID caseInsensitiveCompare:expectedHostID] == NSOrderedSame) {
             if (advertised == nil) {
-                port = PLDefaultCompanionPort;
+                if (!requireAdvertisement) port = PLDefaultCompanionPort;
             } else if (advertised.length >= 1 && advertised.length <= 5) {
                 unsigned value = 0;
                 for (NSUInteger index = 0; index < advertised.length; index++) {
@@ -207,8 +207,14 @@ static uint16_t PLParseCompanionPort(NSString *serverInfo, NSString *expectedHos
     return port;
 }
 
-uint16_t PLResolveCompanionPort(NSString *host, uint16_t httpsPort, NSString *expectedHostID,
-    NSString *pin, NSData *certificate, NSData *key, NSError **error) {
+uint16_t PLExtractCompanionPortHint(NSData *serverInfo, NSString *expectedHostID) {
+    if (serverInfo.length > 65536) return 0;
+    NSString *xml = [[NSString alloc] initWithData:serverInfo encoding:NSUTF8StringEncoding];
+    return PLParseCompanionPort(xml, expectedHostID, YES);
+}
+
+uint16_t PLResolveEnrollmentCompanionPort(NSString *host, uint16_t httpsPort, NSString *expectedHostID,
+    NSString *pin, NSData *certificate, NSData *key, uint16_t sameHostHint, NSError **error) {
     if (!host.length || !expectedHostID.length || pin.length != 64) {
         PLFinishCall(NULL, NO, error);
         return 0;
@@ -226,14 +232,24 @@ uint16_t PLResolveCompanionPort(NSString *host, uint16_t httpsPort, NSString *ex
         certificate.bytes, certificate.length, key.bytes, key.length, &rawError);
     NSString *serverInfo = PLTakeRustString(raw);
     if (!serverInfo) {
-        // Older standard-port Windows Hosts can still authorize through the pinned companion itself.
-        BOOL standard = servicePort == PLDefaultGameStreamHTTPSPort;
-        PLFinishCall(rawError, standard, error);
-        return standard ? PLDefaultCompanionPort : 0;
+        // The GameStream TLS listener may reject a first-time client before its device
+        // is authorized. A same-host discovery hint is usable only for the companion
+        // handshake, which verifies the supplied SPKI before producing a device proof.
+        uint16_t fallback = sameHostHint ?: (servicePort == PLDefaultGameStreamHTTPSPort ? PLDefaultCompanionPort : 0);
+        PLFinishCall(rawError, fallback != 0, error);
+        if (sameHostHint) {
+            Log(LOG_I, @"First-use Host enrollment will verify the certificate on companion port %u", (unsigned)fallback);
+        }
+        return fallback;
     }
-    uint16_t port = PLParseCompanionPort(serverInfo, expectedHostID);
+    uint16_t port = PLParseCompanionPort(serverInfo, expectedHostID, NO);
     PLFinishCall(rawError, port != 0, error);
     return port;
+}
+
+uint16_t PLResolveCompanionPort(NSString *host, uint16_t httpsPort, NSString *expectedHostID,
+    NSString *pin, NSData *certificate, NSData *key, NSError **error) {
+    return PLResolveEnrollmentCompanionPort(host, httpsPort, expectedHostID, pin, certificate, key, 0, error);
 }
 
 static int PLSignWithDeviceKey(void *context, const uint8_t *transcript, size_t length,

@@ -52,6 +52,9 @@ extern const uint16_t PLDefaultCompanionPort;
 extern const uint16_t PLDefaultGameStreamHTTPSPort;
 uint16_t PLResolveCompanionPort(NSString *host, uint16_t httpsPort, NSString *expectedHostID,
     NSString *pin, NSData *certificate, NSData *key, NSError **error);
+uint16_t PLExtractCompanionPortHint(NSData *serverInfo, NSString *expectedHostID);
+uint16_t PLResolveEnrollmentCompanionPort(NSString *host, uint16_t httpsPort, NSString *expectedHostID,
+    NSString *pin, NSData *certificate, NSData *key, uint16_t sameHostHint, NSError **error);
 MobileAccessGrant *MobileAuthorizeDevice(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     id<MobileDeviceSigner> signer, NSString *name, NSString *password, NSString *secret, BOOL once, NSError **error);
 MobileDisplayInventory *MobileReadDisplayInventory(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate,
