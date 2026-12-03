@@ -60,9 +60,9 @@ Windows 主链路和 Android 已有真机串流验证。直连邀请在部分家
 | [Windows Client](apps/windows-client/README.md) · [命令行](docs/CLI.md) | Windows 控制端、原生播放器、配对与串流命令 |
 | [Android](apps/android/README.md) | 随仓库提供的 Android 源码、原生依赖和签名构建入口 |
 | [Linux Host](apps/linux-host/README.md) · [Linux Client](apps/linux-client/README.md) · [macOS](apps/macos-client/README.md) · [iPhone](apps/ios-client/README.md) | 平台要求、实现及打包入口 |
-| [共享客户端库](packages/client-core/README.md) · [直连传输](packages/direct-tunnel) · [邀请服务](services/rendezvous) | 主机记录、连接协议、客户端与服务端实现 |
+| [共享客户端库](packages/client-core/README.md) · [直连传输](engines/rust/tunnel/README.md) · [邀请服务](services/rendezvous) | 主机记录、连接协议、客户端与服务端实现 |
 
-在 Windows 安装 .NET 8 SDK、PowerShell 7 和 Go（直连传输使用 Go 1.26.6 工具链）后，从仓库根目录执行：
+在 Windows 安装 .NET 8 SDK、PowerShell 7 和 Rust 工具链后，从仓库根目录执行：
 
 ```powershell
 pwsh ./tools/Check-Project.ps1

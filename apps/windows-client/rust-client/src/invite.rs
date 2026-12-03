@@ -27,11 +27,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-mod forward;
-mod ice;
 mod native;
-mod quic;
-mod raw;
 
 const CANCELLED: &str = "操作已取消。";
 const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(6);

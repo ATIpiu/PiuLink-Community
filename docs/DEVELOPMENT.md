@@ -27,7 +27,6 @@ Android 工程在本仓库的 `piulink-android/`。修改过的 moonlight-common
 准备 JDK（本项目开发环境使用 21）、Android SDK 36、NDK 27.0.12077973 和 Go 工具链。在 Android 工程的本地 `local.properties` 中设置 `sdk.dir`，用自己的签名密钥配置发行构建。从主工程根目录运行：
 
 ```powershell
-pwsh ./packages/direct-tunnel/build.ps1 -Android
 cd piulink-android
 .\gradlew.bat :app:verifyReleaseSigningConfiguration :app:testNonRootReleaseUnitTest :app:lintNonRootRelease :app:assembleNonRootRelease
 ```

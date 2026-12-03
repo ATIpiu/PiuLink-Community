@@ -73,27 +73,14 @@ def main():
         if count != 2:
             raise ValueError("Unexpected iOS build version settings")
         project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.12;")
-        lines = project_text.splitlines(keepends=True)
-        refs = [line for line in lines if "Mobile.xcframework" in line]
-        if len(refs) != 4:
-            raise ValueError("Unexpected iOS Frameworks build phase")
-        xcode.write_text("".join(line + (line.replace("Mobile.xcframework", "PiuLinkCore.xcframework")
-                            .replace("5049554C494E4B000000000", "5049554C525553540000000") if line in refs else "")
-                            for line in lines))
+        project_text = project_text.replace("Mobile.xcframework", "PiuLinkCore.xcframework")
+        xcode.write_text(project_text)
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")
             subprocess.run([sys.executable, staged / "portable/apple.py", "ios", Path(temp) / "apple-core"], check=True)
             shutil.copytree(Path(temp) / "apple-core/PiuLinkCore.xcframework", checkout / "PiuLinkCore.xcframework")
-            transport = sources.parents[1] / "packages/direct-tunnel"
-            tools = Path(temp) / "bin"
-            tools.mkdir()
-            env = dict(os.environ, GOBIN=str(tools), PATH=str(tools) + os.pathsep + os.environ["PATH"])
-            for name in ("gobind", "gomobile"):
-                subprocess.run(["go", "install", "golang.org/x/mobile/cmd/" + name], cwd=transport, env=env, check=True)
-            subprocess.run(["gomobile", "bind", "-target=ios,iossimulator", "-iosversion=15.0",
-                            "-ldflags=-s -w", "-o", str(checkout / "Mobile.xcframework"), "./mobile"],
-                           cwd=transport, env=env, check=True)
+            transport = sources.parents[1] / "engines/rust/tunnel"
             shutil.copytree(transport / "licenses", checkout / "PiuLink-Transport-Licenses")
         shutil.copyfile(sources / "PiuLink.png", checkout / "Limelight/Images.xcassets/AppIcon.appiconset/PiuLink.png")
         shutil.move(str(checkout), str(dest))

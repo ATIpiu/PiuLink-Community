@@ -2,14 +2,13 @@
 
 克隆 [PiuLink 公开仓库](https://github.com/ATIpiu/PiuLink-Community)，或解压同一 Release 的完整源码包。Android 及其原生依赖位于 `piulink-android/`，下列命令从主工程根目录开始执行。
 
-本工程使用 Gradle wrapper 8.13、Android Gradle Plugin 8.13.2、SDK Platform 36 和 NDK 27.0.12077973。Java 编译语言级别为 17。Go 直连库使用主工程 `packages/direct-tunnel/go.mod` 固定的工具链。将 Android SDK 路径写入本地 `local.properties` 的 `sdk.dir`。
+本工程使用 Gradle wrapper 8.13、Android Gradle Plugin 8.13.2、SDK Platform 36 和 NDK 27.0.12077973。Java 编译语言级别为 17。直连传输库统一由主工程 `engines/rust/tunnel` 编译链接。将 Android SDK 路径写入本地 `local.properties` 的 `sdk.dir`。
 
 ## 签名与构建
 
 按 `keystore.properties.example` 配置自己的本地签名信息，或使用 Gradle 属性、`PIULINK_UPLOAD_*` 环境变量。在主工程根目录运行：
 
 ```powershell
-pwsh ./packages/direct-tunnel/build.ps1 -Android
 cd piulink-android
 .\gradlew.bat :app:verifyReleaseSigningConfiguration :app:testNonRootReleaseUnitTest :app:lintNonRootRelease :app:assembleNonRootRelease
 ```

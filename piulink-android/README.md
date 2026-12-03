@@ -10,10 +10,9 @@ Android 0.3.222 正式签名版的应用 ID 为 `labs.atipiu.piulink`，版本�
 
 ## 构建
 
-Android 及原生核心、enet 源码已随本仓库提供。Go 直连传输的源码和许可证位于主工程的 `packages/direct-tunnel/`；协议测试使用主工程的 `contracts/`。配置本地 SDK 和自己的签名信息后，从主工程根目录执行：
+Android 及原生核心、enet 源码已随本仓库提供。Rust 直连传输的源码和许可证位于主工程的 `engines/rust/tunnel/`；协议测试使用主工程的 `contracts/`。配置本地 SDK 和自己的签名信息后，从主工程根目录执行：
 
 ```powershell
-pwsh ./packages/direct-tunnel/build.ps1 -Android
 cd piulink-android
 .\gradlew.bat :app:verifyReleaseSigningConfiguration :app:assembleNonRootRelease
 ```

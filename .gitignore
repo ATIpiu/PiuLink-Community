@@ -1,6 +1,7 @@
 # Build outputs and local state
 bin/
 obj/
+target/
 __pycache__/
 *.pyc
 .gradle/

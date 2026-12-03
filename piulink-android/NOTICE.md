@@ -10,7 +10,7 @@ Sunshine runs separately on the user's Windows computer and is not bundled in th
 
 ## Android 0.3.206 runtime dependencies
 
-The release resolves the following Maven artifacts for the nonRoot release runtime classpath. Native inputs are pinned in the source tree and the Go transport dependencies in [go.mod](../packages/direct-tunnel/go.mod). The Protobuf runtime license is included in the APK and in the [source distribution](../licenses/Protobuf-3.25.5.txt).
+The release resolves the following Maven artifacts for the nonRoot release runtime classpath. Native inputs are pinned in the source tree and the Rust transport dependencies in [Cargo.toml](../engines/rust/tunnel/Cargo.toml). The Protobuf runtime license is included in the APK and in the [source distribution](../licenses/Protobuf-3.25.5.txt).
 
 - `com.github.cgutman:ShieldControllerExtensions:1.0.1`
 - `com.github.mwiede:jsch:2.28.0`

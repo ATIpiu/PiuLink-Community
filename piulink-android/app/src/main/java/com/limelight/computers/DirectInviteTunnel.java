@@ -5,7 +5,8 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.LinkProperties;
-import android.os.ParcelFileDescriptor;
+import com.limelight.piulink.NativeTunnel;
+import com.limelight.piulink.NativeTunnel.Session;
 import com.limelight.utils.NetHelper;
 import android.os.SystemClock;
 import android.util.Base64;
@@ -20,8 +21,6 @@ import com.limelight.nvstream.http.PairingManager;
 import org.json.JSONObject;
 import org.json.JSONException;
 import org.xmlpull.v1.XmlPullParserException;
-import mobile.Mobile;
-import mobile.Session;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
@@ -397,11 +396,7 @@ public final class DirectInviteTunnel {
             if (link != null && link.getInterfaceName() != null) {
                 final Network physical = network;
                 try {
-                    session = Mobile.startOnNetwork(config, link.getInterfaceName(), fd -> {
-                        try (ParcelFileDescriptor duplicate = ParcelFileDescriptor.fromFd(Math.toIntExact(fd))) {
-                            physical.bindSocket(duplicate.getFileDescriptor());
-                        }
-                    });
+                    session = NativeTunnel.startOnNetwork(config, link.getInterfaceName(), physical.getNetworkHandle());
                     route = Route.BOUND;
                 } catch (Exception unavailable) {
                     if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
@@ -439,7 +434,7 @@ public final class DirectInviteTunnel {
     private static Session startTransport(String config, HostInvite invite, X509Certificate cert, String publicDirect)
             throws IOException, InterruptedException {
         try {
-            return Mobile.start(config);
+            return NativeTunnel.start(config);
         } catch (Exception failure) {
             if (Thread.currentThread().isInterrupted() || failure instanceof InterruptedException) throw new InterruptedException();
             if (invite.hostKey != null) {

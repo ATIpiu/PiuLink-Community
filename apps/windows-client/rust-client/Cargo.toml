@@ -26,6 +26,7 @@ hkdf = "0.12"
 hmac = "0.12"
 httparse = "1"
 piulink-file-transfer = { path = "../file-transfer" }
+piulink-tunnel = { path = "../../../engines/rust/tunnel" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 roxmltree = "0.21"
 rcgen = "0.14"

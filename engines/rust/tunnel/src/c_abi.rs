@@ -1,0 +1,367 @@
+//! Portable C ABI for `piulink-tunnel` (used by iOS, macOS, HarmonyOS, and C/ObjC/Swift shells).
+
+use crate::{mobile_compat, updates, Config, InputConfig, Role, TunnelSession};
+use std::{
+    ffi::{c_char, c_int, c_void, CStr, CString},
+    ptr, slice,
+};
+
+fn cstr_to_str<'a>(p: *const c_char) -> Result<&'a str, String> {
+    if p.is_null() {
+        return Ok("");
+    }
+    unsafe { CStr::from_ptr(p) }
+        .to_str()
+        .map_err(|_| "invalid UTF-8 string".to_string())
+}
+
+fn write_out_cstr(out: *mut *mut c_char, value: &str) {
+    if out.is_null() {
+        return;
+    }
+    let clean = value.replace('\0', " ");
+    if let Ok(cs) = CString::new(clean) {
+        unsafe { *out = cs.into_raw() };
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_tunnel_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(CString::from_raw(ptr));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_tunnel_start_json(
+    config_json: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut TunnelSession {
+    let res = (|| -> Result<TunnelSession, String> {
+        let raw = cstr_to_str(config_json)?;
+        let input: InputConfig =
+            serde_json::from_str(raw).map_err(|_| "invalid PiuLink tunnel configuration".to_string())?;
+        let ephemeral = input.role == Role::Source;
+        let cfg = Config::from_input(input, ephemeral, 0);
+        TunnelSession::start(cfg, None)
+    })();
+    match res {
+        Ok(s) => Box::into_raw(Box::new(s)),
+        Err(e) => {
+            write_out_cstr(error_out, &e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_tunnel_start_invite(
+    link: *const c_char,
+    cert_pem: *const u8,
+    cert_len: usize,
+    key_pem: *const u8,
+    key_len: usize,
+    pinned_der: *const u8,
+    pinned_len: usize,
+    error_out: *mut *mut c_char,
+) -> *mut TunnelSession {
+    let res = (|| -> Result<TunnelSession, String> {
+        let link_str = cstr_to_str(link)?;
+        let cert = if cert_pem.is_null() || cert_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(cert_pem, cert_len)
+        };
+        let key = if key_pem.is_null() || key_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(key_pem, key_len)
+        };
+        let pinned = if pinned_der.is_null() || pinned_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(pinned_der, pinned_len)
+        };
+        mobile_compat::start_invite(link_str, cert, key, pinned)
+    })();
+    match res {
+        Ok(s) => Box::into_raw(Box::new(s)),
+        Err(e) => {
+            write_out_cstr(error_out, &e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_tunnel_alive(session: *const TunnelSession) -> c_int {
+    if session.is_null() {
+        0
+    } else {
+        i32::from((*session).alive())
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_tunnel_file_transfer_port(session: *const TunnelSession) -> c_int {
+    if session.is_null() {
+        0
+    } else {
+        (*session).file_transfer_local_port() as c_int
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_tunnel_peer_address(session: *const TunnelSession) -> *mut c_char {
+    let s = if session.is_null() {
+        ""
+    } else {
+        (*session).peer_address()
+    };
+    CString::new(s).map(CString::into_raw).unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_tunnel_stats_json(session: *const TunnelSession) -> *mut c_char {
+    let json = if session.is_null() {
+        "{}".to_owned()
+    } else {
+        serde_json::to_string(&(*session).stats()).unwrap_or_else(|_| "{}".into())
+    };
+    CString::new(json).map(CString::into_raw).unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_tunnel_stop(session: *mut TunnelSession) {
+    if !session.is_null() {
+        let boxed = Box::from_raw(session);
+        boxed.stop();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_parse_access_invite(
+    link: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    match cstr_to_str(link).and_then(mobile_compat::parse_access_invite) {
+        Ok(inv) => CString::new(serde_json::to_string(&inv).unwrap_or_default())
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        Err(e) => {
+            write_out_cstr(error_out, &e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_certificate_pin(
+    der: *const u8,
+    der_len: usize,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let bytes = if der.is_null() || der_len == 0 {
+        &[][..]
+    } else {
+        slice::from_raw_parts(der, der_len)
+    };
+    match mobile_compat::certificate_pin(bytes) {
+        Ok(pin) => CString::new(pin).map(CString::into_raw).unwrap_or(ptr::null_mut()),
+        Err(e) => {
+            write_out_cstr(error_out, &e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_read_access_pin(
+    host: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    match cstr_to_str(host).and_then(mobile_compat::read_access_pin) {
+        Ok(pin) => CString::new(pin).map(CString::into_raw).unwrap_or(ptr::null_mut()),
+        Err(e) => {
+            write_out_cstr(error_out, &e);
+            ptr::null_mut()
+        }
+    }
+}
+
+pub type PlSignCallback = Option<
+    unsafe extern "C" fn(
+        ctx: *mut c_void,
+        transcript: *const u8,
+        transcript_len: usize,
+        sig_out: *mut u8,
+        sig_cap: usize,
+        sig_len_out: *mut usize,
+    ) -> c_int,
+>;
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_authorize_device(
+    host: *const c_char,
+    pin: *const c_char,
+    cert_pem: *const u8,
+    cert_len: usize,
+    key_pem: *const u8,
+    key_len: usize,
+    pub_key: *const u8,
+    pub_len: usize,
+    sign_cb: PlSignCallback,
+    sign_ctx: *mut c_void,
+    name: *const c_char,
+    password: *const c_char,
+    secret: *const c_char,
+    once: c_int,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let res = (|| -> Result<mobile_compat::AccessGrant, String> {
+        let host_s = cstr_to_str(host)?;
+        let pin_s = cstr_to_str(pin)?;
+        let name_s = cstr_to_str(name)?;
+        let pass_s = cstr_to_str(password)?;
+        let sec_s = cstr_to_str(secret)?;
+        let cert = if cert_pem.is_null() || cert_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(cert_pem, cert_len)
+        };
+        let key = if key_pem.is_null() || key_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(key_pem, key_len)
+        };
+        let pk = if pub_key.is_null() || pub_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(pub_key, pub_len)
+        };
+        let cb = sign_cb.ok_or_else(|| "missing device signer".to_string())?;
+        mobile_compat::authorize_device(
+            host_s,
+            pin_s,
+            cert,
+            key,
+            pk,
+            |transcript| {
+                let mut buf = vec![0u8; 512];
+                let mut written = 0usize;
+                let rc = cb(
+                    sign_ctx,
+                    transcript.as_ptr(),
+                    transcript.len(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut written,
+                );
+                if rc != 0 || written == 0 || written > buf.len() {
+                    return Err("device key signature failed".into());
+                }
+                buf.truncate(written);
+                Ok(buf)
+            },
+            name_s,
+            pass_s,
+            sec_s,
+            once != 0,
+        )
+    })();
+    match res {
+        Ok(grant) => CString::new(serde_json::to_string(&grant).unwrap_or_default())
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        Err(e) => {
+            write_out_cstr(error_out, &e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_prepare_desktop(
+    host: *const c_char,
+    pin: *const c_char,
+    cert_pem: *const u8,
+    cert_len: usize,
+    key_pem: *const u8,
+    key_len: usize,
+    permit: *const c_char,
+    request_id: *const c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let res = (|| -> Result<(), String> {
+        let cert = if cert_pem.is_null() || cert_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(cert_pem, cert_len)
+        };
+        let key = if key_pem.is_null() || key_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(key_pem, key_len)
+        };
+        mobile_compat::prepare_desktop(
+            cstr_to_str(host)?,
+            cstr_to_str(pin)?,
+            cert,
+            key,
+            cstr_to_str(permit)?,
+            cstr_to_str(request_id)?,
+        )
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            write_out_cstr(error_out, &e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_check_update(
+    channel: *const c_char,
+    installed: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let res = (|| -> Result<String, String> {
+        let rel = updates::check(cstr_to_str(channel)?, cstr_to_str(installed)?)?;
+        serde_json::to_string(&rel).map_err(|e| e.to_string())
+    })();
+    match res {
+        Ok(json) => CString::new(json).map(CString::into_raw).unwrap_or(ptr::null_mut()),
+        Err(e) => {
+            write_out_cstr(error_out, &e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_prepare_update(
+    channel: *const c_char,
+    installed: *const c_char,
+    cache: *const c_char,
+    seed: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let res = (|| -> Result<String, String> {
+        let out = updates::prepare(
+            cstr_to_str(channel)?,
+            cstr_to_str(installed)?,
+            cstr_to_str(cache)?,
+            cstr_to_str(seed)?,
+        )?;
+        serde_json::to_string(&out).map_err(|e| e.to_string())
+    })();
+    match res {
+        Ok(json) => CString::new(json).map(CString::into_raw).unwrap_or(ptr::null_mut()),
+        Err(e) => {
+            write_out_cstr(error_out, &e);
+            ptr::null_mut()
+        }
+    }
+}

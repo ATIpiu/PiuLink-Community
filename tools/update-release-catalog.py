@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import subprocess
+import shutil, subprocess
 import sys
 import tempfile
 
@@ -53,7 +53,7 @@ def main(tag):
     with tempfile.TemporaryDirectory() as folder:
         temp = Path(folder)
         builder = temp / ("mkmap.exe" if sys.platform == "win32" else "mkmap")
-        subprocess.run(["go", "build", "-o", builder, "./cmd/piulink-update-map"], cwd=ROOT/"packages/direct-tunnel", check=True)
+        subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path", str(ROOT/"engines/rust/tunnel/Cargo.toml"), "--bin", "piulink-update-map", "--target-dir", str(temp/"target")], check=True); shutil.copy2(temp/"target/release"/("piulink-update-map.exe" if sys.platform == "win32" else "piulink-update-map"), builder)
         for asset in release["assets"]:
             name = asset["name"]
             for channel, pattern in FORMATS.items():

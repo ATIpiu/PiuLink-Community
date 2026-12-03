@@ -6,7 +6,7 @@ on:
     paths:
       - 'apps/ios-client/**'
       - 'packages/client-core/key-mapping/**'
-      - 'packages/direct-tunnel/**'
+      - 'engines/rust/tunnel/**'
       - '.github/workflows/ios-preview.yml'
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
           go-version: '1.26.6'
-          cache-dependency-path: packages/direct-tunnel/go.sum
+          cache-dependency-path: engines/rust/tunnel/Cargo.lock
       - name: Prepare pinned PiuLink sources
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios

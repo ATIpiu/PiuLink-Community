@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: 1.26.6
-          cache-dependency-path: packages/direct-tunnel/go.sum
+          cache-dependency-path: engines/rust/tunnel/Cargo.lock
       - name: Build pinned Qt receiver and native ARM64 packages
         run: |
           set -eu

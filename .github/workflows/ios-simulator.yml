@@ -6,7 +6,7 @@ on:
     paths:
       - 'apps/ios-client/**'
       - 'packages/client-core/key-mapping/**'
-      - 'packages/direct-tunnel/**'
+      - 'engines/rust/tunnel/**'
       - '.github/workflows/ios-simulator.yml'
 permissions:
   contents: read
@@ -21,13 +21,13 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
           go-version: '1.26.6'
-          cache-dependency-path: packages/direct-tunnel/go.sum
+          cache-dependency-path: engines/rust/tunnel/Cargo.lock
       - name: Cache simulator application across UI test revisions
         id: sim-app
         uses: actions/cache@v4
         with:
           path: ~/piulink-simulator-app.zip
-          key: ios-sim-macos15-v1-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.png', 'packages/direct-tunnel/**') }}
+          key: ios-sim-macos15-v1-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.png', 'engines/rust/tunnel/**') }}
       - name: Prepare pinned PiuLink sources
         if: steps.sim-app.outputs.cache-hit != 'true'
         run: |
@@ -70,7 +70,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/piulink-simulator-app.zip
-          key: ios-sim-macos15-v1-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.png', 'packages/direct-tunnel/**') }}
+          key: ios-sim-macos15-v1-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.png', 'engines/rust/tunnel/**') }}
       - name: Exercise native controls with XCTest
         working-directory: apps/ios-client/simulator-tests
         run: |
