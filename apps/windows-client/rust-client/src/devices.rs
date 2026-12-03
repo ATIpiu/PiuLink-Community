@@ -1,0 +1,562 @@
+use crate::commands::{Action, Device, Reply, StreamSettings};
+use std::{
+    net::{IpAddr, Ipv6Addr},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub(crate) mod cli;
+mod network;
+mod repository;
+pub(crate) mod routes;
+
+pub(crate) use network::{is_local_approval_route, DirectInviteError, Invite};
+use repository::Repository;
+
+const DEFAULT_PORT: u16 = 47_989;
+const CANCELLED: &str = "操作已取消。";
+pub(crate) const DUPLICATE_ADDRESS: &str = "这个地址已在设备列表中。";
+
+pub(crate) struct Endpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Endpoint {
+    pub(crate) fn parse(input: &str) -> Result<Self, String> {
+        let input = input.trim();
+        let invalid = || "请输入有效的 IP 地址、主机名或 PiuLink 邀请链接。".to_owned();
+        let parse_port = |value: &str| {
+            value
+                .parse::<u16>()
+                .ok()
+                .filter(|&port| port != 0)
+                .ok_or_else(|| "请输入 1–65535 之间的端口。".to_owned())
+        };
+        let (host, port) = if let Some(input) = input.strip_prefix('[') {
+            let (host, suffix) = input.split_once(']').ok_or_else(invalid)?;
+            if !is_ipv6(host) {
+                return Err(invalid());
+            }
+            let port = if suffix.is_empty() {
+                DEFAULT_PORT
+            } else {
+                parse_port(suffix.strip_prefix(':').ok_or_else(invalid)?)?
+            };
+            (host, port)
+        } else if is_ipv6(input) {
+            (input, DEFAULT_PORT)
+        } else if let Some((host, port)) = input.split_once(':') {
+            (host, parse_port(port)?)
+        } else {
+            (input, DEFAULT_PORT)
+        };
+        if !is_ipv6(host) && host.parse::<IpAddr>().is_err() && !is_hostname(host) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+        })
+    }
+
+    pub(crate) fn moonlight_target(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == DEFAULT_PORT {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+}
+
+fn is_ipv6(value: &str) -> bool {
+    match value.split_once('%') {
+        Some((address, scope)) => {
+            address.parse::<Ipv6Addr>().is_ok() && scope.parse::<u32>().is_ok()
+        }
+        None => value.parse::<Ipv6Addr>().is_ok(),
+    }
+}
+
+fn is_hostname(host: &str) -> bool {
+    host.len() <= 253
+        && host.trim_end_matches('.').split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && label
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || ch == '-' || ch == '_')
+        })
+        && !host.ends_with("..")
+}
+
+pub(crate) struct TargetMetadata {
+    pub raw_address: String,
+    pub invite_link: Option<Zeroizing<String>>,
+    expected_host: Option<Uuid>,
+}
+
+#[derive(Debug)]
+pub(crate) enum SaveError {
+    InviteRouteUnavailable,
+    Other(String),
+}
+
+impl SaveError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::InviteRouteUnavailable => {
+                "主机已登记，当前网络无法直连。请尝试同一局域网或已可达的组网地址。".into()
+            }
+            Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for SaveError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for SaveError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
+
+pub(crate) fn target_metadata(target: &str) -> Result<TargetMetadata, String> {
+    if target.trim().contains("://") {
+        // Validate before the caller handles the invitation or selects a transport.
+        network::Invite::parse(target)?;
+        return Ok(TargetMetadata {
+            raw_address: String::new(),
+            invite_link: Some(Zeroizing::new(target.trim().to_owned())),
+            expected_host: None,
+        });
+    }
+    let repository = Repository::local()?;
+    let profiles = repository.load()?;
+    if let Some(profile) = repository::find(&profiles, target)? {
+        return profile.target_metadata();
+    }
+    Ok(TargetMetadata {
+        raw_address: target.to_owned(),
+        invite_link: None,
+        expected_host: None,
+    })
+}
+
+pub(crate) fn resolve_metadata(
+    metadata: TargetMetadata,
+    cancelled: &AtomicBool,
+) -> Result<(String, Option<crate::invite::Route>), String> {
+    let (address, route) = match metadata.invite_link {
+        Some(link) => {
+            if let Some(expected) = metadata.expected_host {
+                if Invite::parse(&link)?.host_id != expected {
+                    return Err(routes::WRONG_HOST.into());
+                }
+            }
+            let route = crate::invite::resolve(&link, &metadata.raw_address, cancelled)?;
+            (route.address().to_owned(), Some(route))
+        }
+        None => (
+            Endpoint::parse(&metadata.raw_address)?.moonlight_target(),
+            None,
+        ),
+    };
+    if let Some(expected) = metadata.expected_host {
+        routes::verify_paired_host(&address, Some(expected), cancelled)?;
+    }
+    Ok((address, route))
+}
+
+pub(crate) fn record_activity(
+    profile_id: Uuid,
+    route_id: Option<Uuid>,
+    host_id: Uuid,
+    app: crate::commands::Application,
+    cancel: &AtomicBool,
+) -> Result<Device, String> {
+    Repository::local()?.mutate(cancel, |profiles| {
+        let stamp = repository::now()?;
+        let profile = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(profile_id))
+            .ok_or(repository::MISSING)?;
+        if profile
+            .target_metadata()?
+            .expected_host
+            .is_some_and(|expected| host_id != expected)
+        {
+            return Err(routes::WRONG_HOST.into());
+        }
+        if let Some(route_id) = route_id {
+            routes::record_used(profile, route_id, host_id, &stamp)?;
+        }
+        profile.record_activity(app, &stamp);
+        profile.device()
+    })
+}
+
+pub(crate) fn handle(action: Action, cancelled: &AtomicBool) -> Result<Reply, String> {
+    let result = handle_device_action(action, cancelled);
+    match result {
+        Err(ref error) if error == CANCELLED => Ok(Reply::Cancelled),
+        result => result,
+    }
+}
+
+fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply, String> {
+    check_cancelled(cancelled)?;
+    match action {
+        Action::Discover => network::discover(cancelled).map(Reply::Discovered),
+        Action::LoadDevices => {
+            let devices = Repository::local()?
+                .load()?
+                .iter()
+                .map(repository::Profile::device)
+                .collect::<Result<Vec<_>, _>>()?;
+            check_cancelled(cancelled)?;
+            Ok(Reply::Devices(devices))
+        }
+        Action::Save(name, input) => {
+            let input = Zeroizing::new(input);
+            save(&name, &input, cancelled).map_err(SaveError::message)
+        }
+        Action::Configure(id, settings, display) => {
+            validate_settings(&settings)?;
+            if display
+                .as_deref()
+                .is_some_and(|v| v.trim().is_empty() || v.starts_with('-'))
+            {
+                return Err("请选择有效的远程显示器。".into());
+            }
+            let id = id
+                .parse::<Uuid>()
+                .map_err(|_| repository::MISSING.to_owned())?;
+            Repository::local()?.mutate(cancelled, |profiles| {
+                let profile = profiles
+                    .iter_mut()
+                    .find(|profile| profile.id() == Some(id))
+                    .ok_or(repository::MISSING)?;
+                profile.configure(&settings);
+                profile.set_display(display);
+                profile.device().map(Reply::Configured)
+            })
+        }
+        Action::SetAppFavorite {
+            profile,
+            host_id,
+            app_id,
+            favorite,
+        } => Repository::local()?
+            .set_app_favorite(profile, &host_id, app_id, favorite, cancelled)
+            .map(|device| Reply::AppFavoriteSaved { device, favorite }),
+        Action::Remove(id) => {
+            let id = id
+                .parse::<Uuid>()
+                .map_err(|_| repository::MISSING.to_owned())?;
+            Repository::local()?.mutate(cancelled, |profiles| {
+                let index = profiles
+                    .iter()
+                    .position(|profile| profile.id() == Some(id))
+                    .ok_or(repository::MISSING)?;
+                profiles.remove(index);
+                Ok(Reply::Removed)
+            })
+        }
+        Action::Wake(target) => {
+            let profiles = Repository::local()?.load()?;
+            let profile = repository::find(&profiles, &target)?.ok_or(repository::MISSING)?;
+            let mac = profile
+                .string("macAddress")
+                .ok_or("设备没有可用于唤醒的 MAC 地址。请在设备在线时重新连接一次。")?;
+            // Use the saved address even when the Host is offline and its invite cannot resolve.
+            let endpoint = Endpoint::parse(&profile.device()?.address)?;
+            network::wake(&endpoint, mac, cancelled)?;
+            Ok(Reply::Woken)
+        }
+        _ => Err("此操作不属于设备管理。".into()),
+    }
+}
+
+pub(crate) fn save(name: &str, input: &str, cancelled: &AtomicBool) -> Result<Reply, SaveError> {
+    let result = save_device(name, input, cancelled);
+    match result {
+        Err(SaveError::Other(ref error)) if error == CANCELLED => Ok(Reply::Cancelled),
+        result => result,
+    }
+}
+
+fn save_device(name: &str, input: &str, cancelled: &AtomicBool) -> Result<Reply, SaveError> {
+    check_cancelled(cancelled)?;
+    let name = validate_name(name)?;
+    let link = input.trim().contains("://").then_some(input.trim());
+    let endpoint = if let Some(link) = link {
+        network::Invite::parse(link)?.resolve(cancelled)?
+    } else {
+        Endpoint::parse(input)?
+    };
+    store_device(name, &endpoint, link, cancelled).map_err(Into::into)
+}
+
+pub(crate) fn save_invite_route(
+    name: &str,
+    link: &str,
+    route: &crate::invite::Route,
+    cancelled: &AtomicBool,
+) -> Result<Reply, String> {
+    let result: Result<Reply, String> = (|| {
+        check_cancelled(cancelled)?;
+        let invite = Invite::parse(link)?;
+        if invite.host_id != route.host_id() {
+            return Err("该连接与邀请中的主机不符。".into());
+        }
+        let endpoint = Endpoint::parse(route.address())?;
+        store_device(
+            validate_name(name)?,
+            &endpoint,
+            Some(link.trim()),
+            cancelled,
+        )
+    })();
+    match result {
+        Err(ref error) if error == CANCELLED => Ok(Reply::Cancelled),
+        result => result,
+    }
+}
+
+fn store_device(
+    name: &str,
+    endpoint: &Endpoint,
+    link: Option<&str>,
+    cancelled: &AtomicBool,
+) -> Result<Reply, String> {
+    let address = endpoint.moonlight_target();
+    let mac = network::read_mac(endpoint, cancelled);
+    Repository::local()?.mutate(cancelled, |profiles| {
+        ensure_address_available(profiles, &address, None)?;
+        let profile = repository::Profile::new(name, &address, link, mac.as_deref())?;
+        let device = profile.device()?;
+        profiles.push(profile);
+        Ok(Reply::Saved(device))
+    })
+}
+
+pub(crate) fn edit(
+    id: &str,
+    name: &str,
+    address: &str,
+    cancelled: &AtomicBool,
+) -> Result<Reply, String> {
+    let edit = || {
+        check_cancelled(cancelled)?;
+        let id = id
+            .parse::<Uuid>()
+            .map_err(|_| repository::MISSING.to_owned())?;
+        let name = validate_name(name)?;
+        let endpoint = Endpoint::parse(address)?;
+        let address = endpoint.moonlight_target();
+        Repository::local()?.mutate(cancelled, |profiles| {
+            edit_profile(profiles, id, name, &endpoint, &address).map(Reply::Saved)
+        })
+    };
+    match edit() {
+        Err(ref error) if error == CANCELLED => Ok(Reply::Cancelled),
+        result => result,
+    }
+}
+
+fn edit_profile(
+    profiles: &mut [repository::Profile],
+    id: Uuid,
+    name: &str,
+    endpoint: &Endpoint,
+    address: &str,
+) -> Result<Device, String> {
+    let index = profiles
+        .iter()
+        .position(|profile| profile.id() == Some(id))
+        .ok_or(repository::MISSING)?;
+    let previous = profiles[index].device()?;
+    let previous_address = Endpoint::parse(&previous.address)?;
+    let address_changed = !previous_address
+        .moonlight_target()
+        .eq_ignore_ascii_case(address);
+    if address_changed {
+        if profiles[index]
+            .string("inviteLink")
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return Err("邀请设备的地址由 PiuLink 更新。可在此修改设备名称。".into());
+        }
+        ensure_address_available(profiles, address, Some(id))?;
+        routes::record_address_edit(&mut profiles[index], address)?;
+    }
+    profiles[index].edit(
+        name,
+        address,
+        !previous_address.host.eq_ignore_ascii_case(&endpoint.host),
+    );
+    profiles[index].device()
+}
+
+fn ensure_address_available(
+    profiles: &[repository::Profile],
+    address: &str,
+    except: Option<Uuid>,
+) -> Result<(), String> {
+    if profiles.iter().any(|profile| {
+        profile.id() != except
+            && profile.string("address").is_some_and(|value| {
+                Endpoint::parse(value)
+                    .is_ok_and(|endpoint| endpoint.moonlight_target().eq_ignore_ascii_case(address))
+            })
+    }) {
+        Err(DUPLICATE_ADDRESS.into())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() || name.encode_utf16().count() > 128 {
+        Err("设备名称须为 1–128 个字符。".into())
+    } else {
+        Ok(name)
+    }
+}
+
+pub(crate) fn validate_settings(settings: &StreamSettings) -> Result<(), String> {
+    let valid_dimension = |value: &str| {
+        matches!(value.parse::<u32>(), Ok(100..=99_999))
+            && value.bytes().all(|b| b.is_ascii_digit())
+            && !value.starts_with('0')
+    };
+    if !settings
+        .resolution
+        .split_once('x')
+        .is_some_and(|(width, height)| valid_dimension(width) && valid_dimension(height))
+    {
+        return Err("分辨率请使用 WIDTHxHEIGHT 格式，例如 1920x1080。".into());
+    }
+    if !(10..=480).contains(&settings.frames_per_second)
+        || !(500..=500_000).contains(&settings.bitrate_kbps)
+    {
+        return Err("帧率须为 10–480，码率须为 500–500000 Kbps。".into());
+    }
+    if !matches!(
+        settings.auto_bitrate_preference.as_str(),
+        "balanced" | "stable" | "quality"
+    ) || !matches!(
+        settings.video_codec.as_str(),
+        "auto" | "H.264" | "HEVC" | "AV1"
+    ) || !matches!(
+        settings.display_mode.as_str(),
+        "fullscreen" | "windowed" | "borderless"
+    ) || !matches!(
+        settings.audio_configuration.as_str(),
+        "stereo" | "5.1-surround" | "7.1-surround"
+    ) {
+        return Err("请检查串流编码、显示、声音和自动码率设置。".into());
+    }
+    Ok(())
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(CANCELLED.into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_legacy_endpoint_format() {
+        for (input, canonical) in [
+            (" PC.local:47989 ", "PC.local"),
+            ("192.168.1.42:48001", "192.168.1.42:48001"),
+            ("2001:db8::7", "[2001:db8::7]"),
+            ("[fd00::1234]:48003", "[fd00::1234]:48003"),
+            ("[fe80::5%4]", "[fe80::5%4]"),
+        ] {
+            assert_eq!(
+                Endpoint::parse(input).unwrap().moonlight_target(),
+                canonical
+            );
+        }
+        for input in [
+            "https://desk.local",
+            "desk.local:0",
+            "[desk.local]",
+            "-command",
+            "PC /path",
+        ] {
+            assert!(Endpoint::parse(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn active_job_returns_cancellation_before_opening_the_store() {
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            handle(Action::LoadDevices, &cancelled),
+            Ok(Reply::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn profile_edit_can_rename_an_invite_and_update_only_direct_addresses() {
+        let invited =
+            repository::Profile::new("Invited", "192.168.10.2", Some("fixture-invite"), None)
+                .unwrap();
+        let invited_id = invited.id().unwrap();
+        let direct =
+            repository::Profile::new("Desk", "192.168.10.3", None, Some("00:11:22:33:44:55"))
+                .unwrap();
+        let direct_id = direct.id().unwrap();
+        let mut profiles = vec![invited, direct];
+        let edit = |profiles: &mut [_], id, name, address| {
+            let endpoint = Endpoint::parse(address).unwrap();
+            edit_profile(profiles, id, name, &endpoint, &endpoint.moonlight_target())
+        };
+        assert_eq!(
+            edit(&mut profiles, invited_id, "Renamed invite", "192.168.10.2")
+                .unwrap()
+                .name,
+            "Renamed invite"
+        );
+        assert!(edit(&mut profiles, invited_id, "Invalid", "192.168.10.6").is_err());
+        assert_eq!(profiles[0].string("inviteLink"), Some("fixture-invite"));
+        assert!(edit(&mut profiles, direct_id, "Duplicate", "192.168.10.2:47989").is_err());
+        assert_eq!(
+            edit(&mut profiles, direct_id, "New port", "192.168.10.3:48000")
+                .unwrap()
+                .address,
+            "192.168.10.3:48000"
+        );
+        assert_eq!(profiles[1].string("macAddress"), Some("00:11:22:33:44:55"));
+        assert_eq!(
+            edit(&mut profiles, direct_id, "New address", "192.168.10.6")
+                .unwrap()
+                .address,
+            "192.168.10.6"
+        );
+        assert_eq!(profiles[1].string("macAddress"), None);
+        assert_eq!(profiles[1].id(), Some(direct_id));
+    }
+}

@@ -48,8 +48,7 @@ try {
     if ($Tests) {
         $testProjects = @(
             'packages/client-core/tests/PiuLink.Client.Core.Tests',
-            'apps/windows-host/tests/PiuLink.Host.Core.Tests',
-            'services/activation/tests/PiuLink.Activation.Tests'
+            'apps/windows-host/tests/PiuLink.Host.Core.Tests'
         )
         if ($IsWindows) {
             $testProjects += 'apps/windows-host/tests/PiuLink.Host.Display.Tests'

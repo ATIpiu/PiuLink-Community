@@ -1,0 +1,245 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Text.Json;
+using System.Windows.Threading;
+using Microsoft.Win32.SafeHandles;
+using PiuLink.Host.Core.Sunshine;
+using PiuLink.Host.Localization;
+using PiuLink.Rendezvous;
+
+namespace PiuLink.Host.Services;
+
+/// <summary>Receiver operations for the adjacent native controller in this Windows user session.</summary>
+internal sealed class LocalAccessServer : IDisposable
+{
+    private const string PipeName = "ATIPiuLabs.PiuLink.Host.LocalAccess.v1";
+    private const int FrameLimit = 4096;
+    private const int DeviceFrameLimit = 96 * 1024;
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private sealed record Request(int Version, string Command, string? Pin, string? Name, string? Approval,
+        string? LanguageCode, string? DeviceFingerprint);
+    private sealed record Approval(Guid Id, string Label);
+    private sealed record Languages(string Selected, IReadOnlyList<LanguageOption> Options);
+    private sealed record Device(string Fingerprint, string Name, bool Trusted, DateTimeOffset LastConnected);
+    private sealed record State(bool Ready, bool Enabled, string? Link, Approval? Approval, ulong InvitationPresentations,
+        Languages? Languages = null, Device[]? Devices = null, string? DeviceOutcome = null);
+    private sealed record Reply(int Version, State? State, string? Error);
+
+    private readonly MainWindow _window;
+    private readonly CancellationTokenSource _stop = new();
+    private readonly Task _listener;
+    private readonly string _controller = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+        "..", "PiuLink Client", "PiuLink.Client.Rust.exe"));
+    private readonly int _session;
+
+    internal LocalAccessServer(MainWindow window)
+    {
+        _window = window;
+        using var current = Process.GetCurrentProcess();
+        _session = current.SessionId;
+        _listener = Task.Run(() => ListenAsync(_stop.Token));
+    }
+
+    private async Task ListenAsync(CancellationToken stop)
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                await pipe.WaitForConnectionAsync(stop).ConfigureAwait(false);
+                if (!IsController(pipe.SafePipeHandle))
+                    continue;
+
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                deadline.CancelAfter(TimeSpan.FromSeconds(10));
+                var length = new byte[sizeof(int)];
+                await pipe.ReadExactlyAsync(length, deadline.Token).ConfigureAwait(false);
+                int frameSize = BinaryPrimitives.ReadInt32LittleEndian(length);
+                if (frameSize is <= 0 or > FrameLimit)
+                    continue;
+
+                var frame = new byte[frameSize];
+                Request? request;
+                try
+                {
+                    await pipe.ReadExactlyAsync(frame, deadline.Token).ConfigureAwait(false);
+                    request = JsonSerializer.Deserialize<Request>(frame, Json);
+                }
+                finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(frame); }
+                if (request is not { Version: 1 })
+                    continue;
+
+                var mutation = request.Command is "trustDevice" or "revokeDeviceTrust" or "removeDevice";
+                if (mutation) deadline.CancelAfter(TimeSpan.FromSeconds(100));
+                using var watchStop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+                Task monitor = mutation ? WatchRequesterAsync(pipe, deadline, watchStop.Token) : Task.CompletedTask;
+                Reply reply;
+                try
+                {
+                    var action = await _window.Dispatcher.InvokeAsync(() => DispatchAsync(request, deadline.Token),
+                        DispatcherPriority.Normal, deadline.Token);
+                    reply = await action.WaitAsync(deadline.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    watchStop.Cancel();
+                    await monitor.ConfigureAwait(false);
+                }
+                var response = JsonSerializer.SerializeToUtf8Bytes(reply, Json);
+                try
+                {
+                    if (response.Length > (mutation || request.Command == "devices" ? DeviceFrameLimit : FrameLimit))
+                        continue;
+                    BinaryPrimitives.WriteInt32LittleEndian(length, response.Length);
+                    await pipe.WriteAsync(length, deadline.Token).ConfigureAwait(false);
+                    await pipe.WriteAsync(response, deadline.Token).ConfigureAwait(false);
+                }
+                finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(response); }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or SecurityException)
+            {
+                if (!stop.IsCancellationRequested)
+                {
+                    try { await Task.Delay(150, stop).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { }
+                }
+            }
+        }
+    }
+
+    // Mutations wait for the same local owner confirmation as the Host UI. A closed
+    // controller connection must invalidate that pending confirmation.
+    private static async Task WatchRequesterAsync(
+        NamedPipeServerStream pipe, CancellationTokenSource operation, CancellationToken stop)
+    {
+        try
+        {
+            // This protocol allows exactly one request per pipe connection.
+            await pipe.ReadAsync(new byte[1], stop).ConfigureAwait(false);
+            if (!stop.IsCancellationRequested) operation.Cancel();
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (IOException)
+        {
+            if (!stop.IsCancellationRequested) operation.Cancel();
+        }
+    }
+
+    private bool IsController(SafePipeHandle pipe)
+    {
+        if (!GetNamedPipeClientProcessId(pipe, out uint id) || id is 0 or > int.MaxValue)
+            return false;
+        try
+        {
+            using var process = Process.GetProcessById((int)id);
+            return process.SessionId == _session && string.Equals(process.MainModule?.FileName,
+                _controller, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or
+            System.ComponentModel.Win32Exception or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<Reply> DispatchAsync(Request request, CancellationToken stop)
+    {
+        try
+        {
+            stop.ThrowIfCancellationRequested();
+            if (request.Command is "language" or "setLanguage")
+            {
+                var localization = LocalizationService.Instance;
+                if (request.Command == "setLanguage")
+                {
+                    var selected = localization.SupportedLanguages.FirstOrDefault(option =>
+                        string.Equals(option.Code, request.LanguageCode, StringComparison.Ordinal));
+                    if (selected == null) return new(1, null, "请选择本机服务支持的语言。");
+                    HostPreferences.Language = selected.Code;
+                    if (!string.Equals(HostPreferences.Language, selected.Code, StringComparison.Ordinal))
+                        return new(1, null, "无法保存本机服务语言。");
+                    localization.SetLanguage(selected.Code);
+                }
+                return new(1, new(false, false, null, null, 0,
+                    new(localization.SelectedCode, localization.SupportedLanguages)), null);
+            }
+            if (request.Command is "devices" or "trustDevice" or "revokeDeviceTrust" or "removeDevice")
+            {
+                string? outcome = null;
+                if (request.Command != "devices")
+                {
+                    if (request.DeviceFingerprint is not { } fingerprint || !DeviceProof.IsFingerprint(fingerprint))
+                        return new(1, null, "请选择有效的设备标识。");
+                    bool? trusted = request.Command switch {
+                        "trustDevice" => true,
+                        "revokeDeviceTrust" => false,
+                        _ => null
+                    };
+                    var changed = await _window.ChangeNativeDeviceAsync(fingerprint, trusted, stop);
+                    if (changed == MainWindow.NativeDeviceResult.Stale)
+                        return new(1, null, "设备状态已更改，或本机接收组件未完成操作。请刷新后重试。");
+                    outcome = changed == MainWindow.NativeDeviceResult.Changed ? "changed" : "declined";
+                }
+                var devices = _window.NativeAuthorizedDevices().Select(device =>
+                    new Device(device.KeyFingerprint, device.Name, device.Trusted, device.LastConnected)).ToArray();
+                return new(1, new(false, false, null, null, 0, Devices: devices, DeviceOutcome: outcome), null);
+            }
+            var initial = _window.NativeAccessState();
+            switch (request.Command)
+            {
+                case "status":
+                    break;
+                case "enableInvite" when initial.Ready:
+                    _window.EnableInvitation();
+                    break;
+                case "disableInvite":
+                    _window.DisableInvitation();
+                    break;
+                case "pair" when initial.Ready && request.Pin is { Length: 4 } pin &&
+                    SunshineApiClient.IsValidPairingPin(pin) &&
+                    request.Name is { Length: > 0 and <= 80 } name &&
+                    !string.IsNullOrWhiteSpace(name) && !name.Any(char.IsControl):
+                    await _window.AllowNewDeviceAsync(pin, name.Trim());
+                    break;
+                case "approve" when Guid.TryParseExact(request.Approval, "D", out Guid approval) &&
+                    _window.ApproveNativeNetworkRequest(approval):
+                    break;
+                case "approve":
+                    return new(1, null, "该请求已结束。请刷新后核对新的请求。");
+                default:
+                    return new(1, null, "本机接收服务未就绪，或操作参数无效。");
+            }
+            var (ready, enabled, link, id, label, presentations) = _window.NativeAccessState();
+            return new(1, new(ready, enabled, link, id is { } pending && label is { Length: > 0 }
+                ? new(pending, label.Length <= 140 ? label : label[..140]) : null, presentations), null);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception)
+        {
+            return new(1, null, "本机接收服务没有完成操作。请刷新状态后重试。");
+        }
+    }
+
+    public void Dispose()
+    {
+        _stop.Cancel();
+        // DispatchAsync may be queued to the application's dispatcher. Do not
+        // synchronously wait for it while that dispatcher is shutting down.
+        _ = _listener.ContinueWith(_ => _stop.Dispose(), TaskScheduler.Default);
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
+}

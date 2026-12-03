@@ -8,7 +8,7 @@
 
 ### 早期 Windows Host 迁移基线
 
-下表记录了第一个独立进程阶段。后续 Windows Host 的功能级进展和实播证据见 [Sunshine 对照核验](../engines/rust/host/audit/README.md)。
+下表记录了第一个独立进程阶段。后续 Windows Host 的功能级进展和实播证据见 [Rust Host 说明](../engines/rust/host/README.md)。
 
 | Windows 功能 | 已有证据 | 独立 Host 还需验证 |
 |---|---|---|
@@ -306,7 +306,7 @@ The pinned C shutdown and send paths matched 24 and 51 differential traces,
 respectively. Using the production sender and ENet on the tablet, the emulator
 received and authenticated all four test records over Wi-Fi. This independent
 native test covered controls only. See the
-[control-send device test](../engines/rust/integration/android/audit/control-send/README.md).
+[wire 模块](../engines/rust/integration/wire/android_control_send.rs).
 
 ## Networked Windows Sandbox and Android 0.3.342
 

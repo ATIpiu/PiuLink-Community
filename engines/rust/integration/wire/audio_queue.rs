@@ -110,6 +110,7 @@ impl Queue {
             if self.cache.len() < 4 {
                 self.cache.push(head.storage);
             }
+            self.skip_missing(self.last_admitted);
         }
     }
     fn skip_missing(&mut self, now: u64) {
@@ -123,11 +124,16 @@ impl Queue {
         if before(self.next, head.h.base) {
             self.next = head.h.base;
             self.first = Some(self.next);
-        } else if count > 1
+        }
+        let head = self.blocks.front().unwrap();
+        let ready = head.h.base.wrapping_add(head.cursor as u16) == self.next
+            && (head.discontinuity || head.missing[head.cursor] == 0);
+        if !ready
+            && count > 1
             && (self.last_late.is_none()
                 || now.saturating_sub(head.queued_at) > u64::from(self.duration) * 4 + 10)
         {
-            head.discontinuity = true;
+            self.blocks.front_mut().unwrap().discontinuity = true;
         }
     }
     // The receive thread already converted the outer RTP fields to host byte order.
@@ -507,5 +513,37 @@ mod tests {
         let mut legacy = Queue::new(true);
         assert_eq!(legacy.add(&p[0], 5, 30), DIRECT);
         assert_eq!(legacy.add(&p[4], 5, 30), 0);
+    }
+
+    #[test]
+    fn burst_loss_across_multiple_blocks_drains_without_stalling() {
+        let mut q = Queue::new(false);
+        let b0 = packets(0, 0);
+        let b8 = packets(8, 40);
+        let b12 = packets(12, 60);
+        assert_eq!(q.add(&b0[0], 5, 0), DIRECT);
+        // Lose seq 1..=7 (rest of block 0 and all of block 4), then receive seq 8.
+        assert_eq!(q.add(&b8[0], 5, 45), READY);
+        let drained = drain(&mut q);
+        assert_eq!(drained.len(), 4);
+        assert_eq!(drained[0], Vec::<u8>::new());
+        assert_eq!(drained[1], Vec::<u8>::new());
+        assert_eq!(drained[2], Vec::<u8>::new());
+        assert_eq!(drained[3], b8[0]);
+        assert_eq!(q.next, 9);
+
+        // Cascading incomplete blocks: lose rest of block 8, receive only shard 1 of block 12
+        // (which immediately triggers concealment of block 8's tail), then receive block 16 shard 0
+        // which conceals block 12's missing slots and delivers block 12 shard 1 + block 16 shard 0.
+        let b16 = packets(16, 80);
+        assert_eq!(q.add(&b12[1], 5, 65), READY);
+        assert_eq!(drain(&mut q).len(), 3);
+        assert_eq!(q.next, 12);
+        assert_eq!(q.add(&b16[0], 5, 110), READY);
+        let drained2 = drain(&mut q);
+        assert_eq!(drained2.len(), 5);
+        assert_eq!(drained2[1], b12[1]);
+        assert_eq!(drained2[4], b16[0]);
+        assert_eq!(q.next, 17);
     }
 }

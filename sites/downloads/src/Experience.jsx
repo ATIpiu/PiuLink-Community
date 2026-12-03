@@ -366,6 +366,18 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 纯 Rust 引擎与原生控制端统一",
+    tag: "windows-0.2.240",
+    date: "2026-12-03",
+    changes: ["Windows 整合版切换至单轨纯 Rust 串流引擎与原生 Rust 控制端，移除旧版运行组件，体积缩减至 114 MiB。", "直连隧道、增量更新与浏览器辅助服务全部迁移为纯 Rust 实现，支持目录树直传。"],
+  },
+  {
+    title: "Android 纯 Rust 直连隧道与增量更新",
+    tag: "android-0.3.358",
+    date: "2026-12-03",
+    changes: ["直连隧道与增量更新引擎迁移至纯 Rust，移除 Go 运行时依赖并显著精简 APK 体积。", "统一提取跨平台核心身份与连接逻辑至 Rust 原生库。"],
+  },
+  {
     title: "Android 后台保活与界面更新",
     tag: "android-0.3.357",
     date: "2026-12-02",

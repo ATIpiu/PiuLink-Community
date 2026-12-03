@@ -105,7 +105,8 @@ public sealed class MoonlightQtCommandService
         HostEndpoint endpoint,
         string appName,
         StreamProfile profile,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool sessionDisplayControl = false)
     {
         var channel = new PiuLinkEngineChannel();
         MoonlightQtStreamSession? session = null;
@@ -120,7 +121,7 @@ public sealed class MoonlightQtCommandService
             }
             var codecPolicy = AutoCodecPolicy.Decide(endpoint, profile);
             var process = StartInteractiveProcess(arguments, channel.PipeName, profile, endpoint, codecPolicy,
-                GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""));
+                GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""), sessionDisplayControl: sessionDisplayControl);
             session = new MoonlightQtStreamSession(process, channel);
             using var startupWaitCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var pipeWait = channel.WaitForConnectionAsync(TimeSpan.FromSeconds(10), startupWaitCancellation.Token);
@@ -171,7 +172,7 @@ public sealed class MoonlightQtCommandService
         bool reportLiveStreamMode = false) =>
         StartInteractiveProcess(MoonlightCommandBuilder.Stream(endpoint, app, profile, integratedEngine: false), null, profile, endpoint,
             AutoCodecPolicy.Decide(endpoint, profile), displayLease ?? GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""),
-            reportLiveStreamMode);
+            reportLiveStreamMode: reportLiveStreamMode);
 
     public Task<MoonlightCommandResult> ExecuteAsync(
         IReadOnlyList<string> arguments,
@@ -276,7 +277,8 @@ public sealed class MoonlightQtCommandService
     }
 
     private Process StartInteractiveProcess(IReadOnlyList<string> arguments, string? enginePipeName, StreamProfile profile,
-        HostEndpoint endpoint, AutoCodecDecision codecPolicy, string displayLease, bool reportLiveStreamMode = false)
+        HostEndpoint endpoint, AutoCodecDecision codecPolicy, string displayLease,
+        bool sessionDisplayControl = false, bool reportLiveStreamMode = false)
     {
         var process = new Process
         {
@@ -293,6 +295,7 @@ public sealed class MoonlightQtCommandService
         else process.StartInfo.Environment.Remove(ReportLiveStreamModeVariable);
         process.StartInfo.Environment["PIULINK_QT_HEADLESS"] = "1";
         if (enginePipeName != null) process.StartInfo.Environment["PIULINK_ENGINE_PIPE"] = enginePipeName;
+        process.StartInfo.Environment["PIULINK_SESSION_DISPLAY_CONTROL"] = sessionDisplayControl ? "1" : "0";
         process.StartInfo.Environment["PIULINK_AUTO_BITRATE"] = profile.AutoBitrate ? "1" : "0";
         process.StartInfo.Environment["PIULINK_AUTO_BITRATE_ROUTE"] = AutoBitrateRoute(endpoint);
         process.StartInfo.Environment["PIULINK_AUTO_BITRATE_PREFERENCE"] = profile.AutoBitratePreference switch

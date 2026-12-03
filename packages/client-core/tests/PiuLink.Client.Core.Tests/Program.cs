@@ -59,6 +59,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Transient invitation lookup falls back to P2P and respects caller cancellation", TestInviteDirectoryFallback),
     ("Windows device identity produces verifiable signatures without exporting its key", DeviceKeyTests.Run),
     ("Matches Host companion contract and preserves desktop preferences", CompanionTests.Run),
+    ("Changes a live stream only after the Host confirms the requested mode", CompanionTests.VerifyLiveStreamModes),
+    ("Switches and resizes live displays by their confirmed session identity", CompanionTests.VerifyLiveDisplays),
     ("Times out on incomplete serverinfo without treating caller cancellation as timeout", CompanionTests.IncompleteServerInfo),
     ("macOS retries a read-only serverinfo request after a stale network route", CompanionTests.RetryMacRouteRefresh),
     ("Clipboard keeps newer copies and does not echo remotely applied text", StreamClipboardTests.Run),
@@ -619,6 +621,15 @@ static async Task PersistHosts()
         var actual = await repository.LoadAsync();
         Equal(1, actual.Count);
         Equal(expected, actual[0]);
+        var additional = Enumerable.Range(1, 6)
+            .Select(i => new HostProfile(Guid.NewGuid(), $"PC {i}", $"desk-{i}.local", DateTimeOffset.UtcNow))
+            .ToArray();
+        await Task.WhenAll(additional.Select(host =>
+            new JsonHostRepository(repository.FilePath).MutateAsync(current => [.. current, host])));
+        var updated = await repository.LoadAsync();
+        Equal(1 + additional.Length, updated.Count);
+        True(updated.Any(host => host.Id == expected.Id));
+        True(additional.All(added => updated.Any(host => host.Id == added.Id)));
     }
     finally
     {
@@ -658,6 +669,10 @@ static Task PiuLinkEngineCommands()
     True(bitrate.Contains("\"value\":45000", StringComparison.Ordinal));
     var adaptive = PiuLinkEngineProtocol.SerializeCommand(PiuLinkEngineCommand.SetContentAdaptive(true));
     True(adaptive.Contains("\"command\":\"setContentAdaptive\"", StringComparison.Ordinal));
+    var displayResult = PiuLinkEngineProtocol.SerializeCommand(PiuLinkEngineCommand.ReportDisplayModeResult(120));
+    True(displayResult.Contains("\"value\":120", StringComparison.Ordinal));
+    Throws<InvalidDataException>(() => PiuLinkEngineProtocol.SerializeCommand(
+        PiuLinkEngineCommand.ReportDisplayModeResult(241)));
     var gamepad = PiuLinkEngineProtocol.SerializeCommand(PiuLinkEngineCommand.SetVirtualGamepad(0x9001, -32767, 32767, 0, 1, 255, 0));
     True(gamepad.Contains("\"command\":\"setVirtualGamepad\"", StringComparison.Ordinal));
     True(gamepad.Contains("\"leftTrigger\":255", StringComparison.Ordinal));
@@ -680,6 +695,13 @@ static Task PiuLinkEngineTelemetry()
     Equal("static-reduced", telemetry.ContentAdaptiveState);
     True(Math.Abs(telemetry.ReceivedMbps - 23.8) < 0.001);
     Equal<int?>(null, telemetry.HistoricalReceivedKbps);
+    Equal(0, telemetry.DisplayModeRequest);
+    Equal<bool?>(null, telemetry.AutoBitrateActive);
+    var toolbar = json.Replace("\"sequence\":7", "\"sequence\":7,\"displayModeRequest\":-1920,\"autoBitrateActive\":false",
+        StringComparison.Ordinal);
+    var toolbarSample = PiuLinkEngineProtocol.ParseTelemetry(toolbar);
+    Equal(-1920, toolbarSample.DisplayModeRequest);
+    Equal<bool?>(false, toolbarSample.AutoBitrateActive);
     var withHistory = json.Replace("\"receivedMbps\":23.8", "\"receivedMbps\":23.8,\"historicalReceivedKbps\":18000",
         StringComparison.Ordinal);
     Equal<int?>(18000, PiuLinkEngineProtocol.ParseTelemetry(withHistory).HistoricalReceivedKbps);

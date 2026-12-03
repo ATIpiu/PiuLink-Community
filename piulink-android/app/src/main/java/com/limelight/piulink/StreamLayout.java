@@ -32,7 +32,6 @@ public enum StreamLayout {
     public static final String HIDE_BAR = "stream.layout.hideBarWithKeyboard";
     public static final String FUNCTION_ROW = "stream.layout.functionRow";
     public static final String LOCK_MODS = "stream.layout.lockModifiers";
-    public static final String REVERSE_DOCK = "stream.layout.reverseDock";
 
     final int group, min, max, standard;
     final String unit;

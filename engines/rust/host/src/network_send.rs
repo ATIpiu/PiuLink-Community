@@ -84,6 +84,80 @@ mod pacing_tests {
         verify(&unequal);
     }
 }
+pub fn send_one(
+    socket: &UdpSocket,
+    source: IpAddr,
+    target: SocketAddr,
+    packet: &[u8],
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(50);
+    loop {
+        if crate::udp::send_datagram(socket, source, target, packet) {
+            return Ok(());
+        }
+        let wsa = unsafe { windows_sys::Win32::Networking::WinSock::WSAGetLastError() };
+        if wsa == windows_sys::Win32::Networking::WinSock::WSAEWOULDBLOCK
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        match socket.send_to(packet, target) {
+            Ok(n) => {
+                ensure!(n == packet.len(), "incomplete video datagram");
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(1))
+            }
+            Err(e) => return Err(e).context("sending video datagram"),
+        }
+    }
+}
+
+pub fn send_slab(
+    socket: &UdpSocket,
+    source: IpAddr,
+    target: SocketAddr,
+    slab: &[u8],
+    stride: usize,
+    lengths: &[usize],
+    uso_supported: &mut Option<bool>,
+) -> Result<()> {
+    if lengths.is_empty() {
+        return Ok(());
+    }
+    let first = lengths[0];
+    let uniform = first > 0 && lengths.len() <= 64 && lengths.iter().all(|&l| l == first);
+    if uniform && *uso_supported != Some(false) {
+        if lengths.len() == 1 {
+            if crate::udp::send_datagram(socket, source, target, &slab[..first]) {
+                return Ok(());
+            }
+        } else if first == stride {
+            if crate::udp::send_slab_datagrams(socket, source, target, slab, first, lengths.len()) {
+                *uso_supported = Some(true);
+                return Ok(());
+            }
+            let wsa = unsafe { windows_sys::Win32::Networking::WinSock::WSAGetLastError() };
+            if matches!(
+                wsa,
+                windows_sys::Win32::Networking::WinSock::WSAEOPNOTSUPP
+                    | windows_sys::Win32::Networking::WinSock::WSAEINVAL
+                    | windows_sys::Win32::Networking::WinSock::WSAENOPROTOOPT
+            ) {
+                *uso_supported = Some(false);
+            }
+        }
+    }
+    for (i, &len) in lengths.iter().enumerate() {
+        let start = i * stride;
+        send_one(socket, source, target, &slab[start..start + len])?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn send(
     socket: &UdpSocket,
     source: IpAddr,
@@ -93,21 +167,9 @@ pub fn send(
     if crate::udp::send_datagrams(socket, source, target, packets) {
         return Ok(());
     }
-    // If the adapter rejects segmented sends, preserve the sealed bytes and sequence.
+    // If the adapter rejects segmented sends, preserve the sealed bytes, sequence, and source IP.
     for packet in packets {
-        let deadline = Instant::now() + Duration::from_millis(50);
-        loop {
-            match socket.send_to(packet, target) {
-                Ok(n) => {
-                    ensure!(n == packet.len(), "incomplete video datagram");
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(1))
-                }
-                Err(e) => return Err(e).context("sending video datagram"),
-            }
-        }
+        send_one(socket, source, target, packet)?;
     }
     Ok(())
 }

@@ -22,7 +22,7 @@ def releaseSigningConfigured = !releaseStoreFilePath.isBlank() &&
         !releaseKeyAlias.isBlank() &&
         !releaseKeyPassword.isBlank()
 android {
-    sourceSets.main.assets.srcDir('../../packages/direct-tunnel/licenses')
+    sourceSets.main.assets.srcDir('../../engines/rust/tunnel/licenses')
     sourceSets.main.assets.srcDir('../../sites/downloads/static/help')
     ndkVersion "27.0.12077973"
     testBuildType (project.hasProperty('piulinkDebugDeviceTests') ? "debug" : "release")
@@ -35,8 +35,8 @@ android {
         minSdk 26
         targetSdk 36
 
-        versionName "0.3.357"
-        versionCode = 377
+        versionName "0.3.358"
+        versionCode = 378
         buildConfigField "String", "UPDATE_CHANNEL", project.hasProperty("piulinkAbi") ? '"android-arm64"' : '"android-client"'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
@@ -102,6 +102,8 @@ android {
     packaging {
         resources {
             excludes += 'META-INF/versions/9/OSGI-INF/MANIFEST.MF'
+            // JSch's BC backends use ML-KEM and SNTRUP, without Picnic.
+            excludes += 'org/bouncycastle/pqc/legacy/picnic/lowmc*.bin.properties'
         }
     }
 
@@ -202,12 +204,11 @@ android {
 dependencies {
     implementation "androidx.core:core:1.13.1"
     implementation "com.journeyapps:zxing-android-embedded:4.3.0"
-    implementation files('libs/piulink-direct.aar')
     implementation 'com.github.mwiede:jsch:2.28.0'
     implementation 'org.bouncycastle:bcprov-jdk18on:1.84'
-    implementation 'org.bouncycastle:bcpkix-jdk18on:1.84'
+    // The JVM TLS fixture generates a self-signed certificate for its local test server.
+    testImplementation 'org.bouncycastle:bcpkix-jdk18on:1.84'
     implementation 'org.jcodec:jcodec:0.2.5'
-    implementation 'com.google.protobuf:protobuf-java:3.25.5'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'org.jmdns:jmdns:3.5.9'
     implementation 'com.github.cgutman:ShieldControllerExtensions:1.0.1'
@@ -269,6 +270,8 @@ tasks.withType(Test).configureEach {
 def rustSources = rootProject.file('../engines/rust/integration')
 def rustAndroid = tasks.register('buildPiuLinkRustArchives', Exec) {
     inputs.files(fileTree(new File(rustSources, 'wire')) { exclude 'target/**' })
+    inputs.files(fileTree(rootProject.file('../engines/rust/client-core')) { exclude 'target/**' })
+    inputs.files(fileTree(rootProject.file('../engines/rust/tunnel')) { exclude 'target/**' })
     inputs.file(new File(rustSources, 'portable/client_rtsp_enet.rs'))
     inputs.file(new File(rustSources, 'portable/client_sdp_offer.rs'))
     inputs.file(new File(rustSources, 'android/wire.py'))

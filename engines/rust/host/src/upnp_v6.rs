@@ -238,5 +238,5 @@ pub fn refresh(bind: SocketAddrV6, mappings: &[Mapping; 6], stop: &AtomicBool) -
 }
 
 #[cfg(test)]
-#[path = "../audit/upnp/loopback-v6.rs"]
+#[path = "tests/upnp_loopback_v6.rs"]
 mod tests;

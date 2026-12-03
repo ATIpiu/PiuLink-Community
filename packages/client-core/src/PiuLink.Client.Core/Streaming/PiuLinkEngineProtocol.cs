@@ -40,12 +40,19 @@ public sealed record PiuLinkEngineCommand(
     int? RightX = null,
     int? RightY = null,
     int? LeftTrigger = null,
-    int? RightTrigger = null)
+    int? RightTrigger = null,
+    string? Data = null)
 {
     public static PiuLinkEngineCommand SetBitrate(int bitrateKbps) =>
         new(PiuLinkEngineProtocol.CurrentVersion, "setBitrateKbps", bitrateKbps);
     public static PiuLinkEngineCommand SetContentAdaptive(bool enabled) =>
         new(PiuLinkEngineProtocol.CurrentVersion, "setContentAdaptive", enabled ? 1 : 0);
+    public static PiuLinkEngineCommand ReportDisplayModeResult(int? appliedFps) =>
+        new(PiuLinkEngineProtocol.CurrentVersion, "displayModeResult", appliedFps ?? 0);
+    public static PiuLinkEngineCommand ReportDisplayActionResult(bool applied, int? appliedFps = null) =>
+        new(PiuLinkEngineProtocol.CurrentVersion, "displayModeResult", applied ? appliedFps ?? -1 : 0);
+    public static PiuLinkEngineCommand SetDisplayMenuSnapshot(string data) =>
+        new(PiuLinkEngineProtocol.CurrentVersion, "displayMenuSnapshot", Data: data);
     public static PiuLinkEngineCommand SetVirtualGamepad(
         int buttons, int leftX, int leftY, int rightX, int rightY, int leftTrigger, int rightTrigger) =>
         new(PiuLinkEngineProtocol.CurrentVersion, "setVirtualGamepad", null,
@@ -55,8 +62,13 @@ public sealed record PiuLinkEngineCommand(
     {
         if (ProtocolVersion != PiuLinkEngineProtocol.CurrentVersion)
             throw new InvalidDataException($"Unsupported PiuLink engine protocol version: {ProtocolVersion}.");
+        if (Command == "displayMenuSnapshot" && Value is null && Data is { Length: <= 55_000 } &&
+            Data.All(character => char.IsAsciiHexDigit(character) || character is ',' or ';')) return;
+        if (Data is not null)
+            throw new InvalidDataException("Invalid display menu snapshot.");
         if ((Command == "setBitrateKbps" && Value is >= 500 and <= 500000) ||
-            (Command == "setContentAdaptive" && Value is 0 or 1)) return;
+            (Command == "setContentAdaptive" && Value is 0 or 1) ||
+            (Command == "displayModeResult" && Value is -1 or 0 or (>= 15 and <= 240))) return;
         if (Command == "setVirtualGamepad" && Buttons is >= 0 and <= 0x00FF_FFFF &&
             LeftX is >= short.MinValue and <= short.MaxValue && LeftY is >= short.MinValue and <= short.MaxValue &&
             RightX is >= short.MinValue and <= short.MaxValue && RightY is >= short.MinValue and <= short.MaxValue &&
@@ -71,7 +83,8 @@ public sealed record PiuLinkEngineTelemetry(
     bool ContentAdaptiveRequested, bool ContentAdaptiveConfirmed, string ContentAdaptiveState,
     double FramesPerSecond, double NetworkDroppedPercent, double JitterDroppedPercent,
     int RoundTripTimeMs, int RoundTripVarianceMs, double DecodeTimeMs, double RenderTimeMs,
-    string? Error = null, int? HistoricalReceivedKbps = null)
+    string? Error = null, int? HistoricalReceivedKbps = null, int DisplayModeRequest = 0,
+    bool? AutoBitrateActive = null, bool DisplayMenuSupported = false)
 {
     public void Validate()
     {

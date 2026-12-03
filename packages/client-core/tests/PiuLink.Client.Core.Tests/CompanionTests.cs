@@ -1,4 +1,6 @@
+using System.IO.Pipes;
 using System.Net;
+using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -977,6 +979,216 @@ internal static class CompanionTests
         }
         catch (IOException) { }
     }
+    internal static async Task VerifyLiveStreamModes()
+    {
+        var sessionId = Guid.NewGuid().ToString("D");
+        var key = new string('a', 64);
+        var endpoint = HostEndpoint.Parse("127.0.0.1");
+        var writes = new List<HostDisplayMode>();
+        var echoActual = true;
+        using var http = new HttpClient(new Handler(async request =>
+        {
+            Check(request.Method == HttpMethod.Post &&
+                request.RequestUri?.AbsoluteUri == "https://127.0.0.1:48011/v1/displays/session", "paired display route");
+            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync())!;
+            Check(body["sessionId"]!.GetValue<string>() == sessionId, "use the current session lease");
+            if (body["action"]!.GetValue<string>() == "list")
+                return new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = JsonContent.Create(new {
+                        outputs = new[] { new { key, active = true, capture = true }, new { key = new string('b', 64), active = true, capture = false } },
+                        encodedVideo = new { width = 1600, height = 1000, fps = 60 }
+                    })
+                };
+            Check(body["action"]!.GetValue<string>() == "stream-mode" &&
+                body["key"]!.GetValue<string>() == key, "apply to the current capture output");
+            var requested = new HostDisplayMode(body["width"]!.GetValue<int>(), body["height"]!.GetValue<int>(),
+                body["fps"]!.GetValue<int>());
+            writes.Add(requested);
+            return new HttpResponseMessage(HttpStatusCode.OK) {
+                Content = JsonContent.Create(new { encodedVideo = new {
+                    width = requested.Width, height = requested.Height, fps = echoActual ? requested.Fps : 59
+                } })
+            };
+        }));
+        using var client = new HostCompanionClient(http);
+        var resized = await client.RequestLiveStreamModeAsync(endpoint, sessionId, -1920, default);
+        Check(resized == new HostDisplayMode(1920, 1200, 60), "retain aspect ratio and current frame rate");
+        var changedFps = await client.RequestLiveStreamModeAsync(endpoint, sessionId, 120, default);
+        Check(changedFps == new HostDisplayMode(1600, 1000, 120), "retain current encoded dimensions");
+        await client.RequestLiveStreamModeAsync(endpoint, sessionId, 60, default);
+        Check(writes.SequenceEqual([resized, changedFps]), "skip an unchanged mode");
+        echoActual = false;
+        try
+        {
+            await client.RequestLiveStreamModeAsync(endpoint, sessionId, 30, default);
+            throw new Exception("the client accepted an unconfirmed frame rate");
+        }
+        catch (IOException) { }
+    }
+
+    internal static async Task VerifyLiveDisplays()
+    {
+        var endpoint = HostEndpoint.Parse("127.0.0.1");
+        var sessionId = Guid.NewGuid().ToString("D");
+        var idA = Guid.NewGuid().ToString("D");
+        var idB = Guid.NewGuid().ToString("D");
+        var keyA = new string('a', 64);
+        var keyB = new string('b', 64);
+        var before = new HostDisplayMode(1920, 1080, 60);
+        var after = new HostDisplayMode(1600, 900, 60);
+        var active = keyA;
+        var desktopMode = before;
+        var encodedMode = before;
+        var hasKeys = true;
+        var sameLabels = true;
+        var virtualB = false;
+        var legacyDesktop = false;
+        var wrongCapture = false;
+        var wrongResize = false;
+        var mutations = new List<(string Action, string Key)>();
+
+        HttpResponseMessage JsonReply(object payload) =>
+            new(HttpStatusCode.OK) { Content = JsonContent.Create(payload) };
+
+        using var http = new HttpClient(new Handler(async request =>
+        {
+            Check(request.RequestUri?.Scheme == "https" && request.RequestUri.Port == 48011, "paired TLS companion");
+            var nameA = "Studio Panel";
+            var nameB = sameLabels ? nameA : "Editing Panel";
+            if (request.Method == HttpMethod.Get)
+            {
+                Check(request.RequestUri!.AbsolutePath == "/v1/displays", "live display inventory route");
+                return JsonReply(new {
+                    supportsSessionDisplays = true, supportsSessionOutputKeys = hasKeys,
+                    virtualResolutions = Array.Empty<HostResolution>(), virtualRefreshRates = Array.Empty<int>(),
+                    displays = new[] {
+                        new { captureIndex = 0, deviceId = idA, name = nameA, isVirtual = false, sessionOutputKey = hasKeys ? keyA : null, width = 1920, height = 1080 },
+                        new { captureIndex = 1, deviceId = idB, name = nameB, isVirtual = virtualB, sessionOutputKey = hasKeys ? keyB : null, width = 1920, height = 1080 }
+                    }
+                });
+            }
+            Check(request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/v1/displays/session",
+                "mutations use the authenticated session route");
+            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync())!;
+            Check(body["sessionId"]!.GetValue<string>() == sessionId, "every action must carry the active lease");
+            var action = body["action"]!.GetValue<string>();
+            if (action != "list")
+            {
+                var key = body["key"]!.GetValue<string>();
+                mutations.Add((action, key));
+                if (action == "capture")
+                {
+                    Check(key == idB, "switch must use native DeviceId and not the topology key");
+                    if (!wrongCapture) active = keyB;
+                }
+                else
+                {
+                    Check(action == (legacyDesktop ? "resize-stream" : "resize-display-stream") && key == keyB,
+                        "resize must use the live topology key and the supported endpoint action");
+                    Check(body["width"]!.GetValue<int>() == after.Width && body["height"]!.GetValue<int>() == after.Height &&
+                        body["fps"] is null, "resize must preserve the desktop refresh rate");
+                    desktopMode = after;
+                    if (!wrongResize) encodedMode = after;
+                }
+            }
+            var desktop = new { key = active, current = desktopMode, modes = new[] {
+                before, after, new HostDisplayMode(1900, 1080, 120), new HostDisplayMode(321, 240, 60)
+            } };
+            return JsonReply(new {
+                outputs = new[] {
+                    new { key = keyA, capture = active == keyA, active = true, name = nameA, @virtual = false },
+                    new { key = keyB, capture = active == keyB, active = true, name = nameB, @virtual = virtualB }
+                },
+                encodedVideo = encodedMode,
+                captureDesktop = legacyDesktop ? null : desktop,
+                virtualDesktop = legacyDesktop ? desktop : null
+            });
+        }));
+
+        using var client = new HostCompanionClient(http);
+        var initial = await client.GetLiveDisplayMenuAsync(endpoint, sessionId, default);
+        Check(initial.Captures.Count == 2 && initial.Captures.Single(c => c.IsCurrent).DeviceId == idA,
+            "same-name physical displays must be distinguished by stable identity");
+        Check(initial.Desktop is { } offered && offered.Key == keyA && offered.Modes.SequenceEqual(new[] { after, before }),
+            "host-advertised modes preserve the current display clock and valid video dimensions");
+
+        var second = initial.Captures.Single(c => c.DeviceId == idB);
+        wrongCapture = true;
+        await RejectAsync(() => client.SwitchLiveCaptureAsync(endpoint, sessionId, second, default), "unconfirmed capture");
+        wrongCapture = false;
+        var switched = await client.SwitchLiveCaptureAsync(endpoint, sessionId, second, default);
+        Check(switched.Capture.IsCurrent && switched.Capture.Key == keyB, "switch reports the Host-confirmed capture");
+        var writes = mutations.Count;
+        await RejectAsync(() => client.ResizeLiveDesktopAsync(endpoint, sessionId, keyA, after, default), "stale desktop");
+        Check(mutations.Count == writes, "stale capture key must fail before a resize write");
+
+        wrongResize = true;
+        await RejectAsync(() => client.ResizeLiveDesktopAsync(endpoint, sessionId, keyB, after, default), "unconfirmed video size");
+        wrongResize = false;
+        var resized = await client.ResizeLiveDesktopAsync(endpoint, sessionId, keyB, after, default);
+        Check(resized.Current == after && resized.EncodedVideo == after, "accept only aligned desktop and encoder dimensions");
+        writes = mutations.Count;
+        await client.ResizeLiveDesktopAsync(endpoint, sessionId, keyB, after, default);
+        Check(mutations.Count == writes, "already applied desktop mode must not write again");
+
+        hasKeys = false;
+        var ambiguous = await client.GetLiveDisplayMenuAsync(endpoint, sessionId, default);
+        Check(ambiguous.Captures.Count == 0, "old Host with ambiguous display names must not allow switching by guesswork");
+        sameLabels = false;
+        virtualB = true;
+        legacyDesktop = true;
+        desktopMode = encodedMode = before;
+        var legacy = await client.GetLiveDisplayMenuAsync(endpoint, sessionId, default);
+        Check(legacy.Captures.Count == 2 && legacy.Desktop is { IsVirtual: true }, "unique older displays and virtual desktop remain usable");
+        await client.ResizeLiveDesktopAsync(endpoint, sessionId, keyB, after, default);
+        Check(mutations.Last() == ("resize-stream", keyB), "older Host uses its coupled virtual resize action");
+
+        active = keyA;
+        hasKeys = true;
+        sameLabels = true;
+        legacyDesktop = false;
+        desktopMode = encodedMode = before;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        await using var channel = new PiuLinkEngineChannel();
+        using var peer = new NamedPipeClientStream(".", channel.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        var waiting = channel.WaitForConnectionAsync(TimeSpan.FromSeconds(4), deadline.Token);
+        await peer.ConnectAsync(deadline.Token);
+        await waiting;
+        using var reader = new StreamReader(peer, leaveOpen: true);
+        var coordinator = new LiveDisplayCoordinator(client, endpoint, sessionId);
+        var sample = new PiuLinkEngineTelemetry(1, 1, "streaming", "HEVC", 0, 0, 0, 0, false, false, "off",
+            60, 0, 0, 0, 0, 0, 0, DisplayMenuSupported: true);
+        var initialRead = ReadPipeCommand();
+        await coordinator.HandleTelemetryAsync(channel, sample, deadline.Token);
+        var snapshot = await initialRead;
+        Check(snapshot["command"]!.GetValue<string>() == "displayMenuSnapshot", "first telemetry publishes menu");
+        var firstSnapshot = snapshot["data"]!.GetValue<string>();
+        var token = int.Parse(firstSnapshot.Split(';').Select(row => row.Split(','))
+            .Single(row => row[1] == "1" && row[2] == "0")[0]);
+        var appliedRead = ReadPipeCommandPair();
+        var status = await coordinator.HandleTelemetryAsync(channel, sample with { DisplayModeRequest = token }, deadline.Token);
+        var (updatedSnapshot, result) = await appliedRead;
+        Check(status?.Contains("已切换") == true && result["value"]?.GetValue<int>() == 60 &&
+            updatedSnapshot["data"]!.GetValue<string>() != firstSnapshot && active == keyB, "pipe confirms actual capture and updates menu");
+        writes = mutations.Count;
+        var rejectedRead = ReadPipeCommandPair();
+        await coordinator.HandleTelemetryAsync(channel, sample with { DisplayModeRequest = token }, deadline.Token);
+        var (_, denied) = await rejectedRead;
+        Check(denied["value"]?.GetValue<int>() == 0 && mutations.Count == writes, "a stale menu token cannot mutate the host");
+
+        async Task<JsonNode> ReadPipeCommand() =>
+            JsonNode.Parse(await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("Engine pipe closed."))!;
+
+        async Task<(JsonNode, JsonNode)> ReadPipeCommandPair() => (await ReadPipeCommand(), await ReadPipeCommand());
+
+        static async Task RejectAsync(Func<Task> action, string operation)
+        {
+            try { await action(); }
+            catch (IOException) { return; }
+            throw new Exception("Client accepted " + operation);
+        }
+    }
+
     private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) { token.ThrowIfCancellationRequested(); return send(request); }
     }

@@ -15,6 +15,7 @@ pub(crate) use shared::{ControlHost, Endpoint, Incoming};
 
 struct ControlSocket<'a> {
     socket: &'a UdpSocket,
+    registered: HashMap<SocketAddr, usize>,
     clients: HashMap<SocketAddr, usize>,
     tags: HashMap<SocketAddr, PeerQos<'a>>,
 }
@@ -28,16 +29,33 @@ impl<'a> ControlSocket<'a> {
     fn new(socket: &'a UdpSocket) -> Self {
         Self {
             socket,
+            registered: HashMap::new(),
             clients: HashMap::new(),
             tags: HashMap::new(),
         }
     }
 
+    fn register_client(&mut self, client: HostAddress) {
+        *self.registered.entry(client.with_port(0)).or_default() += 1;
+    }
+
+    fn unregister_client(&mut self, client: HostAddress) {
+        let addr = client.with_port(0);
+        if let Some(count) = self.registered.get_mut(&addr) {
+            *count -= 1;
+            if *count == 0 {
+                self.registered.remove(&addr);
+            }
+        }
+    }
+
     fn allow(&mut self, client: HostAddress) {
+        *self.registered.entry(client.with_port(0)).or_default() += 1;
         *self.clients.entry(client.with_port(0)).or_default() += 1;
     }
 
     fn remove_client(&mut self, client: HostAddress) {
+        self.unregister_client(client);
         let addr = client.with_port(0);
         if let Some(count) = self.clients.get_mut(&addr) {
             *count -= 1;
@@ -87,10 +105,11 @@ impl Socket for ControlSocket<'_> {
     }
 
     fn send(&mut self, peer: SocketAddr, packet: &[u8]) -> io::Result<usize> {
-        let verify = self
-            .clients
-            .contains_key(&HostAddress::from(peer).with_port(0))
-            && verification(packet);
+        let addr = HostAddress::from(peer).with_port(0);
+        if !self.registered.contains_key(&addr) {
+            return Ok(packet.len());
+        }
+        let verify = self.clients.contains_key(&addr) && verification(packet);
         let mut tag = verify.then(|| {
             self.tags.entry(peer).or_insert_with(|| PeerQos {
                 handshake: Handshake::Starting,
@@ -127,20 +146,30 @@ impl Socket for ControlSocket<'_> {
         &mut self,
         buffer: &mut [u8; MTU_MAX],
     ) -> io::Result<Option<(SocketAddr, PacketReceived)>> {
-        match self.socket.recv_from(buffer) {
-            Ok((size, peer)) => Ok(Some((peer, PacketReceived::Complete(size)))),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::Interrupted
-                ) || error.raw_os_error() == Some(10040) =>
-            {
-                Ok(None)
+        loop {
+            match self.socket.recv_from(buffer) {
+                Ok((size, peer)) => {
+                    if !self
+                        .registered
+                        .contains_key(&HostAddress::from(peer).with_port(0))
+                    {
+                        continue;
+                    }
+                    return Ok(Some((peer, PacketReceived::Complete(size))));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::Interrupted
+                    ) || error.raw_os_error() == Some(10040) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => Err(error),
         }
     }
 }
@@ -267,5 +296,55 @@ mod tests {
             "ENet did not recover after losing {} responses",
             client.socket().1
         );
+    }
+
+    #[test]
+    fn unauthenticated_connect_flood_cannot_exhaust_enet_peer_slots() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let now = Rc::new(Cell::new(Duration::ZERO));
+        let settings = |limit| {
+            let now = now.clone();
+            HostSettings {
+                peer_limit: limit,
+                time: Box::new(move || now.get()),
+                ..Default::default()
+            }
+        };
+        let mut server = Host::new(ControlSocket::new(&socket), settings(1)).unwrap();
+        server.socket_mut().allow("127.0.0.1:0".parse::<SocketAddr>().unwrap().into());
+
+        // Flood from 127.0.0.2 (unregistered IP) trying to grab the single ENet peer slot.
+        let mut attackers = Vec::new();
+        for i in 0..4 {
+            if let Ok(atk_sock) = UdpSocket::bind("127.0.0.2:0") {
+                let mut atk = Host::new(atk_sock, settings(1)).unwrap();
+                atk.connect(address, 1, 900 + i).unwrap();
+                let _ = atk.service();
+                attackers.push(atk);
+            }
+        }
+        let _ = server.service().unwrap();
+
+        // Authorized 127.0.0.1 client must still connect immediately on peer_limit = 1.
+        let legit_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let legit_addr = legit_sock.local_addr().unwrap();
+        let mut legit = Host::new(legit_sock, settings(1)).unwrap();
+        legit.connect(address, 1, 777).unwrap();
+        let mut connected = false;
+        for tick in 1..20 {
+            now.set(Duration::from_millis(tick * 10));
+            let _ = legit.service().unwrap();
+            while let Some(ev) = server.service().unwrap() {
+                if let Event::Connect { peer, data } = ev {
+                    assert_eq!((peer.address(), data), (Some(legit_addr), 777));
+                    connected = true;
+                }
+            }
+            if connected {
+                return;
+            }
+        }
+        panic!("Authorized client failed to connect under unauthenticated flood");
     }
 }

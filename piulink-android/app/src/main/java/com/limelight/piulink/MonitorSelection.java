@@ -22,6 +22,7 @@ import android.widget.TextView;
 
 import com.limelight.R;
 import com.limelight.LimeLog;
+import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.ArrayList;
@@ -36,6 +37,8 @@ public final class MonitorSelection {
     private static final String REFRESH_RATE_SUFFIX = ":virtual_refresh_rate";
     private static final String STREAM_RESOLUTION_SUFFIX = ":stream_resolution:";
     private static final String EXCLUSIVE_SUFFIX = ":exclusive";
+    private static final String SUPER_SCREEN_SUFFIX = ":super_screen";
+    private static final int CAPTURE_LIVE = 1, PREPARE_TOPOLOGY = 2, TOGGLE_EXCLUSIVE = 3;
     private static final String SCALE_SUFFIX = ":windows_scale:";
 
     private MonitorSelection() { }
@@ -87,10 +90,11 @@ public final class MonitorSelection {
     private static final class GuardedSelection implements Selected {
         final Activity activity; final Selected delegate; final int generation;
         Boolean gatherDraft;
+        boolean preserveSavedDisplay;
         StreamSwitch streamSwitch;
+        StreamDisplaySelected streamDisplaySelected;
         CaptureChanged captureChanged;
         StreamMode streamMode;
-        java.util.function.BiPredicate<Integer,Integer> canDecodeSize;
         String session;
         String address;
         ReminderNotifications.Progress progress;
@@ -193,12 +197,17 @@ public final class MonitorSelection {
                 int width = 0, height = 0, fps = 0;
                 if (virtualApp && target.virtual) {
                     DisplayInventoryClient.Mode mode = preferredMode(activity, host, supportedModes(activity, target));
-                    if (mode == null) {
+                    if (mode == null && !target.managedVirtual) {
                         loading.dismiss();
                         showVirtualResolution(activity, host, address, selected, target,
-                            inventory.virtualResolutions, inventory.virtualRefreshRates, true); return;
+                            inventory.virtualResolutions, inventory.virtualRefreshRates, true);
+                        return;
                     }
-                    width = mode.width; height = mode.height; fps = mode.fps;
+                    if (mode != null) {
+                        width = mode.width;
+                        height = mode.height;
+                        fps = mode.fps;
+                    }
                 } else {
                     // A previously selected virtual mode must not dictate the stream size
                     // when returning to a physical monitor. Keep its Windows mode intact.
@@ -268,40 +277,70 @@ public final class MonitorSelection {
     }
     private static void chooseRequest(Activity activity, String hostId, String hostAddress,
                                       boolean beforeConnection, Selected selected) {
-        loadChoices(activity, hostId, hostAddress, beforeConnection, selected, false, null);
+        loadChoices(activity, hostId, hostAddress, beforeConnection, selected, false, null, null);
     }
 
     public interface StreamMode {
         boolean supports(int width, int height, int fps);
         void applied(int fps);
-        default void resolutionApplied(int width, int height, String revision) {}
+        default void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {}
     }
 
     public interface CaptureChanged { void move(int width, int height); }
+
+    public interface StreamDisplaySelected {
+        void accept(int index, int width, int height, int fps, String requestId, boolean superScreen);
+    }
+
+    public interface StreamDisplayAttachment extends AutoCloseable {
+        void revealMonitors();
+        @Override void close();
+    }
+
+    public static StreamDisplayAttachment attachStreamDisplays(Activity activity, String host, String address,
+            String session, CaptureChanged captureChanged, StreamMode streamMode, StreamSwitch callback,
+            StreamDisplaySelected onReady, LinearLayout panel) {
+        GuardedSelection selection = streamSelection(activity, host, address, session, captureChanged,
+                streamMode, callback, onReady, false);
+        SessionDisplayControls controls = showSessionPanel(activity, host, address, selection, panel);
+        return new StreamDisplayAttachment() {
+            @Override public void revealMonitors() { controls.revealMonitors(); }
+            @Override public void close() { controls.close(); }
+        };
+    }
+
     private static final java.util.Set<Activity> liveChanges = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
 
-    public static void openStreamDisplays(Activity activity, String host, String address, String session,
-            boolean quick, int dx, int dy, CaptureChanged captureChanged, java.util.function.BiPredicate<Integer,Integer> canDecodeSize,
-            StreamMode streamMode, StreamSwitch callback, Selected onReady) {
+    public static void quickSwitchStreamDisplay(Activity activity, String host, String address, String session,
+            int dx, int dy, CaptureChanged captureChanged, StreamMode streamMode, StreamSwitch callback,
+            StreamDisplaySelected onReady, Runnable revealMonitors) {
         if (liveChanges.contains(activity)) return;
-        GuardedSelection selection = guard(activity, onReady);
+        GuardedSelection selection = streamSelection(activity, host, address, session, captureChanged,
+                streamMode, callback, onReady, true);
+        DesktopLayout.Direction direction = dx < 0 ? DesktopLayout.Direction.LEFT : dx > 0 ? DesktopLayout.Direction.RIGHT :
+                dy < 0 ? DesktopLayout.Direction.UP : dy > 0 ? DesktopLayout.Direction.DOWN : null;
+        loadChoices(activity, host, address, false, selection, true, direction, revealMonitors);
+    }
+
+    private static GuardedSelection streamSelection(Activity activity, String host, String address, String session,
+            CaptureChanged captureChanged, StreamMode streamMode, StreamSwitch callback, StreamDisplaySelected onReady,
+            boolean resetSelection) {
+        Selected selected = (index, width, height, fps, requestId) ->
+                onReady.accept(index, width, height, fps, requestId, isSuperScreenProfile(host));
+        // Closing and reopening the inline view must preserve acknowledgements from the active stream.
+        GuardedSelection selection = resetSelection ? guard(activity, selected) :
+                new GuardedSelection(activity, selected, generation(activity));
+        selection.streamDisplaySelected = onReady;
         selection.address = address;
         selection.streamSwitch = callback;
         selection.session = session;
         selection.captureChanged = captureChanged;
-        selection.canDecodeSize = canDecodeSize;
         selection.streamMode = streamMode;
-        if (!quick) {
-            showSessionPanel(activity, host, address, selection, null);
-            return;
-        }
-        DesktopLayout.Direction direction = dx < 0 ? DesktopLayout.Direction.LEFT : dx > 0 ? DesktopLayout.Direction.RIGHT :
-                dy < 0 ? DesktopLayout.Direction.UP : dy > 0 ? DesktopLayout.Direction.DOWN : null;
-        loadChoices(activity, host, address, false, selection, true, direction);
+        return selection;
     }
 
     private static void loadChoices(Activity activity, String hostId, String hostAddress, boolean beforeConnection,
-            Selected selected, boolean quick, DesktopLayout.Direction direction) {
+            Selected selected, boolean quick, DesktopLayout.Direction direction, Runnable revealMonitors) {
         ReminderNotifications.Progress loading = quick ? null : ReminderNotifications.progress(activity,
                 R.string.screen_connecting, activity.getText(R.string.monitor_select_title),
                 activity.getText(R.string.monitor_loading), () -> {
@@ -323,12 +362,11 @@ public final class MonitorSelection {
             activity.runOnUiThread(() -> {
                 if (loading != null) loading.dismiss();
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) return;
-                if (quick && (result == null || result.displays.isEmpty())) {
-                    showSessionPanel(activity, hostId, hostAddress, (GuardedSelection)selected, null);
+                if (quick) {
+                    if (result == null || result.displays.isEmpty()) revealMonitors.run();
+                    else switchQuickDisplay(activity, hostId, (GuardedSelection)selected, result, direction, revealMonitors);
                 } else if (result == null || result.displays.isEmpty()) {
                     showUnavailable(activity, hostId, hostAddress, beforeConnection, selected);
-                } else if (quick) {
-                    showQuickScreens(activity, hostId, hostAddress, selected, result, direction);
                 } else {
                         showDisplays(activity, hostId, hostAddress, beforeConnection, selected, result.exclusive,
                                 result.displays, result.virtualResolutions,
@@ -338,27 +376,28 @@ public final class MonitorSelection {
         }, "PiuLink display inventory").start();
     }
 
-    private static void showQuickScreens(Activity activity, String host, String address, Selected selected,
-            DisplayInventoryClient.Inventory inventory, DesktopLayout.Direction direction) {
-        List<DisplayInventoryClient.Display> screens = inventory.displays;
-        GuardedSelection selection = (GuardedSelection)selected;
-        if (!inventory.supportsSessionDisplays) {
-            showSessionPanel(activity, host, address, selection, inventory);
+    private static void switchQuickDisplay(Activity activity, String host, GuardedSelection selection,
+            DisplayInventoryClient.Inventory inventory, DesktopLayout.Direction direction, Runnable revealMonitors) {
+        if (!inventory.supportsSessionDisplays || inventory.exclusive || isSuperScreenProfile(host)) {
+            revealMonitors.run();
             return;
         }
+        List<DisplayInventoryClient.Display> screens = new ArrayList<>();
+        for (DisplayInventoryClient.Display display : inventory.displays)
+            if (!display.virtual && display.isActive()) screens.add(display);
         int current = currentScreen(activity, host, screens);
         if (direction != null && current >= 0 && screens.get(current).bounds != null) {
             int next = DesktopLayout.neighbor(screens, current, direction);
-            if (next >= 0) switchTo(activity, host, selection, screens.get(next));
+            if (next >= 0) switchTo(activity, host, selection, screens.get(next), null);
             else android.widget.Toast.makeText(activity, R.string.no_screen_direction, android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
         int other = DesktopLayout.onlyOtherActive(screens, current);
         if (direction == null && other >= 0) {
-            switchTo(activity, host, selection, screens.get(other));
+            switchTo(activity, host, selection, screens.get(other), null);
             return;
         }
-        showSessionPanel(activity, host, address, selection, inventory);
+        revealMonitors.run();
     }
 
     private static int currentScreen(Activity activity, String host, List<DisplayInventoryClient.Display> screens) {
@@ -373,7 +412,13 @@ public final class MonitorSelection {
         return savedIndex >= 0 ? savedIndex : primary;
     }
 
-    private static void switchTo(Activity activity, String host, GuardedSelection selection, DisplayInventoryClient.Display target) {
+    private static void switchTo(Activity activity, String host, GuardedSelection selection,
+            DisplayInventoryClient.Display target, Runnable onCaptured) {
+        switchTo(activity, host, selection, target, onCaptured, true);
+    }
+
+    private static void switchTo(Activity activity, String host, GuardedSelection selection,
+            DisplayInventoryClient.Display target, Runnable onCaptured, boolean remember) {
         if (liveChanges.contains(activity)) return;
         liveChanges.add(activity);
         new Thread(() -> {
@@ -394,16 +439,19 @@ public final class MonitorSelection {
                     return;
                 }
                 selection.captureChanged.move(target.width, target.height);
-                preferences(activity).edit().putString(key(host) + DEVICE_SUFFIX, target.deviceId)
-                        .putBoolean(key(host) + ":virtual", target.virtual)
-                        .putBoolean(key(host) + EXCLUSIVE_SUFFIX, false).apply();
+                if (remember) {
+                    preferences(activity).edit().putString(key(host) + DEVICE_SUFFIX, target.deviceId)
+                            .putBoolean(key(host) + ":virtual", target.virtual)
+                            .putBoolean(key(host) + EXCLUSIVE_SUFFIX, false).apply();
+                }
                 android.widget.Toast.makeText(activity, target.name, android.widget.Toast.LENGTH_SHORT).show();
+                if (onCaptured != null) onCaptured.run();
             });
         }, "PiuLink live capture").start();
     }
 
-    private static void showSessionPanel(Activity activity, String host, String address, GuardedSelection selection,
-            DisplayInventoryClient.Inventory initial) {
+    private static SessionDisplayControls showSessionPanel(Activity activity, String host, String address,
+            GuardedSelection selection, LinearLayout parent) {
         StreamMode streamMode = new StreamMode() {
             @Override public boolean supports(int width, int height, int fps) {
                 return selection.streamMode.supports(width, height, fps);
@@ -411,29 +459,110 @@ public final class MonitorSelection {
             @Override public void applied(int fps) {
                 selection.streamMode.applied(fps);
             }
-            @Override public void resolutionApplied(int width, int height, String revision) {
-                if (isCurrent(activity, selection))
-                    rememberPhysicalResolution(activity, host, width, height, revision);
+            @Override public void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {
+                if (!isCurrent(activity, selection)) return;
+                selection.captureChanged.move(desktop.width, desktop.height);
+                if (virtual) {
+                    preferences(activity).edit().putString(key(host) + RESOLUTION_SUFFIX, desktop.resolution())
+                            .putInt(key(host) + REFRESH_RATE_SUFFIX, desktop.fps).apply();
+                } else {
+                    rememberPhysicalResolution(activity, host, desktop.width, desktop.height, revision);
+                }
             }
         };
-        SessionDisplayControls.show(activity, address, selection.session, initial, streamMode, selection.canDecodeSize, (mode, virtual) -> {
-            if (!isCurrent(activity, selection)) return;
-            selection.captureChanged.move(mode.width, mode.height);
-            if (virtual) preferences(activity).edit().putString(key(host) + RESOLUTION_SUFFIX, mode.resolution())
-                    .putInt(key(host) + REFRESH_RATE_SUFFIX, mode.fps).apply();
-        }, (panel, inventory) -> {
-            int current = currentScreen(activity, host, inventory.displays);
-            if (current >= 0) panel.addTarget(inventory.displays.get(current), true, null);
-            for (int i = 0; i < inventory.displays.size(); i++) {
-                if (i == current) continue;
-                DisplayInventoryClient.Display display = inventory.displays.get(i);
-                panel.addTarget(display, false, inventory.supportsSessionDisplays
-                        ? () -> switchTo(activity, host, selection, display) : null);
+        return SessionDisplayControls.open(activity, address, selection.session, streamMode, (panel, inventory) -> {
+            int currentIndex = currentScreen(activity, host, inventory.displays);
+            DisplayInventoryClient.Display current = currentIndex < 0 ? null : inventory.displays.get(currentIndex);
+            String physicalProfile = baseDisplayProfile(host);
+            String savedPhysical = preferences(activity).getString(key(physicalProfile) + DEVICE_SUFFIX, "");
+            String savedVirtual = preferences(activity).getString(key(displayProfile(physicalProfile, true)) + DEVICE_SUFFIX, "");
+            DisplayInventoryClient.Display virtual = DisplayInventoryClient.defaultDisplay(inventory, savedVirtual, true);
+            boolean superScreen = current != null && current.virtual && inventory.exclusive;
+            boolean canPrepare = selection.session != null && !selection.session.isEmpty();
+            DisplayInventoryClient.Display physical = physicalReturnTarget(inventory.displays, savedPhysical);
+            Runnable useSuperScreen = null;
+            if (virtual != null && MoonBridge.rustDisplayRouteAction(true, superScreen, inventory.exclusive,
+                    isSuperScreenProfile(host), virtual.isActive(), inventory.supportsSessionDisplays,
+                    canPrepare) == PREPARE_TOPOLOGY)
+                useSuperScreen = () -> panel.trackConfirmation(changeStreamTopology(activity, host, selection, virtual, true));
+            if (canPrepare && superScreen)
+                useSuperScreen = () -> panel.trackConfirmation(changeStreamTopology(activity, host, selection, physical, false));
+            panel.addSuperScreen(superScreen, virtual != null, useSuperScreen);
+            panel.addVirtualExtension(inventory, target -> switchTo(activity, host, selection, target, panel::refresh, false));
+
+            for (DisplayInventoryClient.Display display : inventory.displays) {
+                if (display.virtual) continue;
+                boolean captured = display == current;
+                int action = MoonBridge.rustDisplayRouteAction(false, captured, inventory.exclusive,
+                        isSuperScreenProfile(host), display.isActive(), inventory.supportsSessionDisplays, canPrepare);
+                Runnable select = switch (action) {
+                    case CAPTURE_LIVE -> () -> switchTo(activity, host, selection, display, panel::refresh);
+                    case PREPARE_TOPOLOGY -> () ->
+                            panel.trackConfirmation(changeStreamTopology(activity, host, selection, display, false));
+                    default -> null;
+                };
+                panel.addTarget(display, captured, select, !inventory.exclusive);
+                if (action == TOGGLE_EXCLUSIVE) {
+                    panel.addSingleDisplayOption(inventory.exclusive, () -> panel.trackConfirmation(
+                            changeStreamTopology(activity, host, selection, display, !inventory.exclusive)));
+                }
             }
-            if (current >= 0 && !inventory.displays.get(current).virtual) showDisplays(activity, host, address, false, selection, inventory.exclusive,
-                    java.util.Collections.singletonList(inventory.displays.get(current)),
-                    inventory.virtualResolutions, inventory.virtualRefreshRates, panel);
-        });
+        }, parent);
+    }
+
+    private static DisplayInventoryClient.Display physicalReturnTarget(
+            List<DisplayInventoryClient.Display> displays, String saved) {
+        DisplayInventoryClient.Display first = null, primary = null;
+        for (DisplayInventoryClient.Display display : displays) {
+            if (display.virtual) continue;
+            if (display.deviceId.equalsIgnoreCase(saved)) return display;
+            if (first == null) first = display;
+            if (display.primary) primary = display;
+        }
+        return primary != null ? primary : first;
+    }
+
+    private static AlertDialog changeStreamTopology(Activity activity, String currentProfile, GuardedSelection current,
+            DisplayInventoryClient.Display target, boolean exclusive) {
+        if (!isCurrent(activity, current) || activity.isFinishing() || activity.isDestroyed() ||
+                current.streamSwitch == null) return null;
+
+        boolean superScreen = target != null && target.virtual && exclusive;
+        String nextProfile = displayProfile(baseDisplayProfile(currentProfile), superScreen);
+        DisplayInventoryClient.Mode preferred = target == null ? null : target.virtual
+                ? preferredMode(activity, nextProfile, supportedModes(activity, target))
+                : physicalMode(activity, nextProfile, current.address, target);
+        // Legacy inventory may omit virtual modes or the inactive physical screens.
+        // With no explicit mode the Host chooses the Windows mode after restoring the original desktop.
+        DisplayInventoryClient.Mode mode = preferred == null ? new DisplayInventoryClient.Mode(0, 0, 0) : preferred;
+
+        int title = superScreen ? R.string.stream_enable_super_screen :
+                exclusive ? R.string.stream_only_display : R.string.stream_restore_displays;
+        int message = superScreen ? R.string.stream_super_screen_transition :
+                exclusive ? R.string.stream_only_display_transition : R.string.stream_restore_displays_transition;
+        AlertDialog confirmation = new TouchDialog(activity)
+                .setTitle(title)
+                .setMessage(message)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.stream_switch_display_now, (dialog, which) -> {
+                    if (!isCurrent(activity, current) || activity.isFinishing() || activity.isDestroyed() ||
+                            current.streamSwitch == null) return;
+                    GuardedSelection next = new GuardedSelection(activity, (index, width, height, fps, requestId) ->
+                            current.streamDisplaySelected.accept(index, width, height, fps, requestId, superScreen),
+                            current.generation);
+                    next.gatherDraft = false;
+                    next.preserveSavedDisplay = target == null;
+                    StreamSwitch switcher = current.streamSwitch;
+                    current.streamSwitch = null;
+                    // The protected Host lease cannot change topology while its old application is retained.
+                    switcher.apply(true, () -> {
+                        if (isCurrent(activity, next) && !activity.isFinishing() && !activity.isDestroyed())
+                            prepareAndAccept(activity, nextProfile, current.address, next, target, exclusive,
+                                    mode.width, mode.height, mode.fps, 0);
+                    });
+                }).show();
+        TouchDialog.positionOnStreamLeft(confirmation, activity);
+        return confirmation;
     }
 
     private static void showDisplays(Activity activity, String hostId, String hostAddress,
@@ -441,19 +570,10 @@ public final class MonitorSelection {
                                      List<DisplayInventoryClient.Display> displays,
                                      List<DisplayInventoryClient.Resolution> virtualResolutions,
                                      List<Integer> virtualRefreshRates) {
-        showDisplays(activity, hostId, hostAddress, beforeConnection, selected, hostExclusive, displays,
-                virtualResolutions, virtualRefreshRates, null);
-    }
-
-    private static void showDisplays(Activity activity, String hostId, String hostAddress,
-                                     boolean beforeConnection, Selected selected, boolean hostExclusive,
-                                     List<DisplayInventoryClient.Display> displays,
-                                     List<DisplayInventoryClient.Resolution> virtualResolutions,
-                                     List<Integer> virtualRefreshRates, SessionDisplayControls panel) {
         SharedPreferences preferences = preferences(activity);
         String savedDevice = preferences.getString(key(hostId) + DEVICE_SUFFIX, "");
         List<DisplayInventoryClient.Display> choices = new ArrayList<>();
-        boolean superScreen = hostId != null && hostId.endsWith(":super_screen");
+        boolean superScreen = isSuperScreenProfile(hostId);
         for (DisplayInventoryClient.Display display : displays) {
             if (superScreen ? display.virtual : !display.virtual || display.isActive()) choices.add(display);
         }
@@ -538,7 +658,7 @@ public final class MonitorSelection {
 
         LinearLayout selectors = new LinearLayout(activity);
         android.util.DisplayMetrics windowMetrics = activity.getResources().getDisplayMetrics();
-        boolean compactWidth = panel != null || windowMetrics.widthPixels / windowMetrics.density < 600;
+        boolean compactWidth = windowMetrics.widthPixels / windowMetrics.density < 600;
         selectors.setOrientation(compactWidth ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         int displayListHeight = Math.max(Math.round((compactWidth ? 176 : 220) * windowMetrics.density),
                 Math.min(Math.round((compactWidth ? 300 : 420) * windowMetrics.density),
@@ -616,20 +736,6 @@ public final class MonitorSelection {
                     exclusive, mode.width, mode.height, rate, scalePercent);
         });
 
-        if (panel != null) {
-            refreshButton.setVisibility(View.GONE);
-            summary.setVisibility(View.GONE);
-            selectors.removeView(virtualOptions);
-            selectors.setVisibility(View.GONE);
-            content.addView(virtualOptions, 0);
-            content.setPadding(0, padding / 2, 0, padding / 2);
-            scaleHint.setVisibility(View.GONE);
-            applyButton.setText(R.string.screen_apply_options);
-            panel.styleAction(applyButton, R.drawable.ic_computer);
-            dialogReference[0] = panel.dialog;
-            panel.setOptions(content);
-            return;
-        }
         ScrollView scrollContent = new ScrollView(activity);
         scrollContent.setFillViewport(true);
         scrollContent.addView(content);
@@ -669,7 +775,14 @@ public final class MonitorSelection {
             List<DisplayInventoryClient.Resolution> ignoredSizes, List<Integer> ignoredRates, boolean beforeConnection) {
         List<DisplayInventoryClient.Mode> modes = supportedModes(activity, display);
         if (modes.isEmpty()) {
-            com.limelight.utils.Dialog.displayTip(activity, R.string.reminder_screen, R.string.monitor_resolution_title, R.string.monitor_resolution_unavailable, () -> {});
+            // A powered-down managed adapter has no Windows mode list until it is attached.
+            if (display.managedVirtual) {
+                if (beforeConnection) prepareAndAccept(activity, hostId, hostAddress, selected, display, true, 0, 0, 0, 0);
+                else saveAndAccept(activity, hostId, selected, display, true, 0, 0, 0, 0);
+            } else {
+                com.limelight.utils.Dialog.displayTip(activity, R.string.reminder_screen,
+                        R.string.monitor_resolution_title, R.string.monitor_resolution_unavailable, () -> {});
+            }
             return;
         }
         final int[] chosen = {modes.indexOf(preferredMode(activity, hostId, modes))};
@@ -730,7 +843,7 @@ public final class MonitorSelection {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         AlertDialog dialog = connectionDialog(activity, beforeConnection)
-                .setTitle(display.name)
+                .setTitle(R.string.stream_super_screen)
                 .setView(scrollContent)
                 .create();
         applyButton.setOnClickListener(view -> {
@@ -864,6 +977,7 @@ public final class MonitorSelection {
         new Thread(() -> {
             long preparationStarted = android.os.SystemClock.elapsedRealtime();
             Exception failure = null;
+            DisplayInventoryClient.Mode startupMode = new DisplayInventoryClient.Mode(width, height, fps);
             try {
                 if (!isCurrent(activity, selected)) throw new java.io.IOException("Display request cancelled");
                 if (display != null && !display.virtual && !exclusive && desiredGather(activity, hostId, selected) &&
@@ -933,6 +1047,8 @@ public final class MonitorSelection {
                         Thread.sleep(busy.recovering && waiting < 1_200 ? 150 : 500);
                     }
                 }
+                if (display != null && display.managedVirtual && exclusive && width == 0)
+                    startupMode = DisplayInventoryClient.preparedManagedMode(activity, hostAddress, display.deviceId);
                 LimeLog.info("PiuLink display prepared in " +
                         (android.os.SystemClock.elapsedRealtime() - preparationStarted) + " ms");
             } catch (Exception exception) {
@@ -941,6 +1057,7 @@ public final class MonitorSelection {
                 failure = exception;
             }
             Exception result = failure;
+            DisplayInventoryClient.Mode preparedMode = startupMode;
             activity.runOnUiThread(() -> {
                 preparing.dismiss();
                 synchronized (MonitorSelection.class) {
@@ -952,7 +1069,7 @@ public final class MonitorSelection {
                 if (result == null) {
                     ((GuardedSelection) selected).preparedId = lease.requestId;
                     saveAndAccept(activity, hostId, selected, display, exclusive,
-                            width, height, fps, scalePercent);
+                            preparedMode.width, preparedMode.height, preparedMode.fps, scalePercent);
                 } else if (result instanceof com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) {
                     String status = ((com.limelight.piulink.access.DeviceAccessFlow.AuthRequired) result).status;
                     int prompt = com.limelight.piulink.access.DeviceAccessFlow.passwordPrompt(status);
@@ -1055,9 +1172,8 @@ public final class MonitorSelection {
     }
 
     private static String format(Activity activity, DisplayInventoryClient.Display display) {
-        String kind = display.virtual
-                ? activity.getString(R.string.monitor_virtual)
-                : activity.getString(R.string.monitor_physical);
+        if (display.virtual) return formatMerge(activity, display);
+        String kind = activity.getString(R.string.monitor_physical);
         String badges = display.primary
                 ? kind + " · " + activity.getString(R.string.monitor_primary)
                 : kind;
@@ -1085,7 +1201,7 @@ public final class MonitorSelection {
         String current = display.selected
                 ? " · " + activity.getString(R.string.monitor_current)
                 : "";
-        return activity.getString(R.string.monitor_merge_windows, display.name, current);
+        return activity.getString(R.string.stream_super_screen) + current;
     }
 
     private static void saveAndAccept(Activity activity, String host, Selected selected,
@@ -1114,7 +1230,7 @@ public final class MonitorSelection {
             boolean wasExclusive = preferences(activity).getBoolean(key(host) + EXCLUSIVE_SUFFIX, false);
             if (routeChanged && !wasExclusive && display.isActive() && !display.virtual && !exclusive &&
                     !desiredGather(activity, host, selected) && (scalePercent == 0 || scalePercent == display.scalePercent)) {
-                switchTo(activity, host, guarded, display);
+                switchTo(activity, host, guarded, display, null);
                 return;
             }
             if (!routeChanged && sameMode && sameGather && scalePercent == preferredScale(activity, host, display) &&
@@ -1138,9 +1254,13 @@ public final class MonitorSelection {
             } else change.run();
             return;
         }
+        String preparedId = guarded.preparedId;
+        if (guarded.preserveSavedDisplay) {
+            selected.accept(-1, 0, 0, 0, preparedId);
+            return;
+        }
         SharedPreferences.Editor editor = preferences(activity).edit();
         editor.putBoolean(key(host) + ":gather_windows", desiredGather(activity, host, selected));
-        String preparedId = selected instanceof GuardedSelection ? ((GuardedSelection) selected).preparedId : null;
         if (display != null && display.virtual && width > 0 && height > 0 && fps > 0) {
             editor.putString(key(host) + RESOLUTION_SUFFIX, width + "x" + height)
                     .putInt(key(host) + REFRESH_RATE_SUFFIX, fps);
@@ -1170,7 +1290,16 @@ public final class MonitorSelection {
     }
 
     public static String displayProfile(String host, boolean superScreen) {
-        return superScreen ? host + ":super_screen" : host;
+        return superScreen ? host + SUPER_SCREEN_SUFFIX : host;
+    }
+
+    private static boolean isSuperScreenProfile(String profile) {
+        return profile != null && profile.endsWith(SUPER_SCREEN_SUFFIX);
+    }
+
+    private static String baseDisplayProfile(String profile) {
+        return isSuperScreenProfile(profile)
+                ? profile.substring(0, profile.length() - SUPER_SCREEN_SUFFIX.length()) : profile;
     }
 
     private static String key(String host) { return host == null ? "" : host; }

@@ -1,8 +1,14 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:firewall="http://wixtoolset.org/schemas/v4/wxs/firewall"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Id="ATIPiuLabs.PiuLink.Client" Name="PiuLink Client" Manufacturer="ATIPiu Labs"
-           Version="$(var.ClientVersion)" Scope="perMachine">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of PiuLink Client is already installed." />
+           Version="$(var.ClientVersion)" Scope="perMachine" Language="2052" Codepage="936">
+    <MajorUpgrade IgnoreLanguage="yes" DowngradeErrorMessage="已安装较新版本的 PiuLink 控制端。" />
+    <ui:WixUI Id="WixUI_Minimal" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="PiuLinkIcon" SourceFile="$(var.PublishDir)\PiuLink.ico" />
     <Property Id="INSTALLFOLDER" Secure="yes">
       <RegistrySearch Id="PreviousClientInstallFolder" Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client"
                       Name="InstallLocation" Type="raw" Bitness="always64" />
@@ -15,6 +21,12 @@
             <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client" Name="InstallLocation"
                            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
           </Component>
+          <Component Id="NativeClientFileTransferFirewall" Guid="1C2A05F7-D16E-4E15-B749-EA00D24291FE">
+            <firewall:FirewallException Id="NativeClientFileTransferTcp" Name="PiuLink native file transfer"
+                Program="[INSTALLFOLDER]PiuLink.Client.Rust.exe" Port="48012-48013" Protocol="tcp" Profile="all" Scope="any" />
+            <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client"
+                           Name="NativeFileTransferFirewall" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
           <Files Include="$(var.PublishDir)\**" />
         </Directory>
       </Directory>
@@ -23,8 +35,8 @@
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="ClientMenuFolder" Name="PiuLink">
         <Component Id="ClientMenuShortcut" Guid="78609B5B-39AD-4913-B20D-13DC53B00D66">
-          <Shortcut Id="ClientShortcut" Name="PiuLink" Target="[INSTALLFOLDER]PiuLink.Client.exe" WorkingDirectory="INSTALLFOLDER" />
-          <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="PiuLink" Target="[INSTALLFOLDER]PiuLink.Client.exe" WorkingDirectory="INSTALLFOLDER" />
+          <Shortcut Id="ClientShortcut" Name="PiuLink" Target="[INSTALLFOLDER]PiuLink.Client.Rust.exe" WorkingDirectory="INSTALLFOLDER" Icon="PiuLinkIcon" />
+          <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="PiuLink" Target="[INSTALLFOLDER]PiuLink.Client.Rust.exe" WorkingDirectory="INSTALLFOLDER" Icon="PiuLinkIcon" />
           <RemoveFolder Id="RemoveClientMenu" On="uninstall" />
           <RegistryValue Root="HKCU" Key="Software\ATIPiu Labs\PiuLink Client" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
         </Component>

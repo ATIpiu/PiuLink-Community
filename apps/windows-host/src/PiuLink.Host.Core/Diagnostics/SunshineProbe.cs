@@ -4,6 +4,7 @@ namespace PiuLink.Host.Core.Diagnostics;
 
 public sealed class SunshineProbe
 {
+    public const string IndependentSunshine = "Waiting for independent Sunshine";
     private static readonly string[] KnownServiceNames = ["SunshineService", "sunshinesvc"];
     private readonly IProcessRunner _processRunner;
     private readonly Func<string?> _executableLocator;
@@ -39,6 +40,17 @@ public sealed class SunshineProbe
 
             if (result.StandardOutput.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
             {
+                if (rustHost)
+                {
+                    var service = Path.Combine(Path.GetDirectoryName(executable)!, "piulink-stream-service.exe");
+                    if (File.Exists(service))
+                    {
+                        var conflict = await _processRunner.RunAsync(service, ["--check-sunshine-conflict"],
+                            TimeSpan.FromSeconds(3), cancellationToken);
+                        if (conflict.Succeeded && conflict.StandardOutput.Trim() == "blocked")
+                            return new ComponentHealth(label, ComponentState.NeedsAttention, IndependentSunshine);
+                    }
+                }
                 var configuration = await _processRunner.RunAsync(
                     "sc.exe",
                     ["qc", serviceName],

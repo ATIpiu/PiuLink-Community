@@ -23,7 +23,7 @@ pub struct ThroughputHistory {
 }
 
 impl ThroughputHistory {
-    fn observe(&mut self, now_ms: u64, received_kbps: u32) -> u32 {
+    pub(crate) fn observe(&mut self, now_ms: u64, received_kbps: u32) -> u32 {
         while self
             .samples
             .front()
@@ -142,7 +142,7 @@ impl AutoBitrate {
         Self::new_with_options(initial, ceiling, fps, false)
     }
 
-    fn new_with_options(
+    pub(crate) fn new_with_options(
         initial: u32,
         ceiling: u32,
         fps: u32,
@@ -174,6 +174,17 @@ impl AutoBitrate {
         })
     }
 
+    pub(crate) fn set_fps(&mut self, fps: u32) {
+        if !(15..=240).contains(&fps) || self.fps == fps {
+            return;
+        }
+        self.fps = fps;
+        self.pressure.clear();
+        self.healthy = 0;
+        self.queue_delay.reset_windows();
+    }
+
+    #[cfg(test)]
     fn observe(
         &mut self,
         now_ms: u64,
@@ -200,7 +211,7 @@ impl AutoBitrate {
         )
     }
 
-    fn observe_with_received_fps(
+    pub(crate) fn observe_with_received_fps(
         &mut self,
         now_ms: u64,
         acknowledged: u32,
@@ -459,6 +470,13 @@ pub extern "C" fn pl_client_auto_bitrate_new_with_options(
 pub unsafe extern "C" fn pl_client_auto_bitrate_free(state: *mut c_void) {
     if !state.is_null() {
         drop(Box::from_raw(state.cast::<AutoBitrate>()));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_auto_bitrate_set_fps(state: *mut c_void, fps: u32) {
+    if let Some(state) = state.cast::<AutoBitrate>().as_mut() {
+        state.set_fps(fps);
     }
 }
 

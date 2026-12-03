@@ -4,12 +4,15 @@ using System.Net;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace PiuLink.Host.Services;
 
 internal sealed class FileTransferPairingStore(string registryPath = @"Software\ATIPiu Labs\PiuLink Host")
 {
-    internal sealed record Peer(string DeviceId, string Name, string Address, string ProtectedToken, string[]? Addresses = null, string? CertificateFingerprint = null);
+    internal sealed record Peer(string DeviceId, string Name, string Address, string ProtectedToken, string[]? Addresses = null,
+        string? CertificateFingerprint = null, int? ReceiverPort = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool DirectoryV1 = false);
     private static readonly object Gate = new();
 
     public List<Peer> Peers()
@@ -23,7 +26,7 @@ internal sealed class FileTransferPairingStore(string registryPath = @"Software\
                     ? (JsonSerializer.Deserialize<List<Peer>>(json) ?? [])
                         .Where(peer => peer is not null && ValidDeviceId(peer.DeviceId) &&
                             (peer.CertificateFingerprint is not null || !string.IsNullOrWhiteSpace(peer.Address)) &&
-                            !string.IsNullOrWhiteSpace(peer.ProtectedToken)).ToList()
+                            !string.IsNullOrWhiteSpace(peer.ProtectedToken) && FileTransferPairRequest.ValidReceiverPort(peer.ReceiverPort)).ToList()
                     : [];
             }
             catch (JsonException error) { throw new IOException("已保存的文件传输设备列表无法读取。", error); }
@@ -35,7 +38,8 @@ internal sealed class FileTransferPairingStore(string registryPath = @"Software\
     public string? Bind(FileTransferPairRequest request, Func<string, bool> isStillPaired)
     {
         if (!ValidDeviceId(request.DeviceId) || request.CertificateFingerprint.Length != 64 ||
-            !request.CertificateFingerprint.All(char.IsAsciiHexDigit) || !IPAddress.TryParse(request.RemoteAddress, out _))
+            !request.CertificateFingerprint.All(char.IsAsciiHexDigit) || !IPAddress.TryParse(request.RemoteAddress, out _) ||
+            !FileTransferPairRequest.ValidReceiverPort(request.ReceiverPort))
             throw new ArgumentException("Invalid file-transfer identity.");
         lock (Gate)
         {
@@ -59,8 +63,11 @@ internal sealed class FileTransferPairingStore(string registryPath = @"Software\
             var protectedToken = bound?.ProtectedToken ?? Convert.ToBase64String(ProtectedData.Protect(
                 Encoding.UTF8.GetBytes(token), null, DataProtectionScope.CurrentUser));
             if (previous is not null) peers.Remove(previous);
+            // A regular upload does not describe its receiver. An explicit receiver
+            // registration replaces the capability even when an older client sends it.
+            var directoryV1 = request.ReceiverPort is null ? bound?.DirectoryV1 == true : request.DirectoryV1;
             peers.Add(new(request.DeviceId, request.DeviceName, routes.FirstOrDefault() ?? "", protectedToken,
-                routes, request.CertificateFingerprint));
+                routes, request.CertificateFingerprint, request.ReceiverPort ?? bound?.ReceiverPort, directoryV1));
             using var key = Registry.CurrentUser.CreateSubKey(registryPath);
             key.SetValue("FileTransferPeers", JsonSerializer.Serialize(peers), RegistryValueKind.String);
             return token;

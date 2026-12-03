@@ -95,6 +95,31 @@ public class CompanionContractTest {
         assertSame(virtual, DisplayInventoryClient.defaultDisplay(inventory, "reinstalled", true));
         assertNull(DisplayInventoryClient.defaultDisplay(inventory, "old", false));
     }
+    @Test public void managedSuperScreenIsSelectableWhileWindowsHasNoModeForIt() throws Exception {
+        final String logical = "2be77985-808d-4ab4-8d1a-4428aa45642c";
+        JSONObject wire = fixture().getJSONObject("inventory");
+        JSONArray displays = wire.getJSONArray("displays");
+        JSONObject legacy = displays.getJSONObject(2);
+        JSONObject managed = new JSONObject().put("deviceId", logical).put("name", "Super Screen")
+                .put("isVirtual", true).put("captureIndex", displays.length());
+        displays.put(managed);
+        wire.put("managedVirtualDisplay", new JSONObject().put("deviceId", logical).put("enabled", false));
+        DisplayInventoryClient.Inventory idle = DisplayInventoryClient.parseInventory(wire.toString());
+        DisplayInventoryClient.Display choice = DisplayInventoryClient.defaultDisplay(idle, legacy.getString("deviceId"), true);
+        assertEquals(logical, choice.deviceId);
+        assertTrue(choice.managedVirtual);
+        assertFalse(choice.isActive());
+        assertTrue(choice.modes.isEmpty());
+        assertFalse(DisplayInventoryClient.buildSelection(choice.deviceId, true, 0, 0, 0).has("width"));
+
+        managed.put("isSelected", true).put("width", 2560).put("height", 1440).put("refreshRate", 143.97)
+                .put("bounds", new JSONObject().put("x", 0).put("y", 0).put("width", 2560).put("height", 1440));
+        DisplayInventoryClient.Inventory active = DisplayInventoryClient.parseInventory(wire.toString());
+        choice = DisplayInventoryClient.defaultDisplay(active, "", true);
+        assertTrue(choice.selected && choice.isActive());
+        assertEquals(144, choice.refreshRate);
+    }
+
     @Test public void liveControlsRequireTheCapabilityAdvertisedByTheHost() throws Exception {
         JSONObject legacy = fixture().getJSONObject("inventory");
         legacy.remove("supportsSessionDisplays");
@@ -102,6 +127,33 @@ public class CompanionContractTest {
         legacy.put("supportsSessionDisplays", true);
         assertTrue(DisplayInventoryClient.parseInventory(legacy.toString()).supportsSessionDisplays);
     }
+
+    @Test public void windowsSessionOutputKeysDoNotChangeAndroidCaptureTargets() throws Exception {
+        JSONObject legacy = fixture().getJSONObject("inventory");
+        legacy.remove("supportsSessionOutputKeys");
+        JSONArray oldDisplays = legacy.getJSONArray("displays");
+        for (int i = 0; i < oldDisplays.length(); i++) oldDisplays.getJSONObject(i).remove("sessionOutputKey");
+        DisplayInventoryClient.Inventory original = DisplayInventoryClient.parseInventory(legacy.toString());
+
+        JSONObject extended = new JSONObject(legacy.toString()).put("supportsSessionOutputKeys", true);
+        JSONArray outputs = extended.getJSONArray("displays");
+        outputs.getJSONObject(0).put("sessionOutputKey", "A".repeat(64));
+        outputs.getJSONObject(1).put("sessionOutputKey", "B".repeat(64));
+        outputs.getJSONObject(2).put("sessionOutputKey", JSONObject.NULL);
+        DisplayInventoryClient.Inventory received = DisplayInventoryClient.parseInventory(extended.toString());
+
+        assertEquals(original.supportsSessionDisplays, received.supportsSessionDisplays);
+        assertEquals(original.displays.size(), received.displays.size());
+        for (int i = 0; i < original.displays.size(); i++) {
+            DisplayInventoryClient.Display before = original.displays.get(i);
+            DisplayInventoryClient.Display after = received.displays.get(i);
+            assertEquals(before.deviceId, after.deviceId);
+            assertEquals(before.captureIndex, after.captureIndex);
+            assertEquals(before.selected, after.selected);
+        }
+        assertEquals(original.displays.get(0).deviceId, DisplayInventoryClient.defaultDisplay(received, "", false).deviceId);
+    }
+
     private JSONObject fixture() throws Exception {
         return new JSONObject(new String(Files.readAllBytes(Paths.get(System.getProperty("piulink.companionContract"))), StandardCharsets.UTF_8));
     }

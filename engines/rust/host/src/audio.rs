@@ -223,10 +223,10 @@ impl Drop for Worker {
 
 type Encode = unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut u8, i32) -> i32;
 #[cfg(test)]
-#[path = "../audit/surround/roundtrip.rs"]
+#[path = "tests/surround_roundtrip.rs"]
 mod roundtrip;
 #[cfg(test)]
-#[path = "../audit/opus-encode-error/worker.rs"]
+#[path = "tests/opus_worker.rs"]
 mod encode_error;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 // Moonlight reads a maximum of 1400 bytes per audio datagram. Allow for the

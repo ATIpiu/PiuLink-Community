@@ -24,7 +24,7 @@ struct Role {
     bool resume = false;
 };
 
-Role roles[] = {{L"Host", L"PiuLink.Host.exe", L"--silent"}, {L"Client", L"PiuLink.Client.exe", L""}};
+Role roles[] = {{L"Host", L"PiuLink.Host.exe", L"--silent"}, {L"Client", L"PiuLink.Client.Rust.exe", L""}};
 ComPtr<IBootstrapperEngine> engine;
 bool removingHost = false;
 bool interactive = false;
@@ -54,12 +54,9 @@ void CancelInvalidLocation(BOOL& cancel) {
     engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR,
         L"The installation directory is not protected or has an unregistered component directory.");
     if (interactive) {
-        const bool chinese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
         const auto message = keepInstallFolder
-            ? (chinese ? L"当前安装的位置不符合权限要求。请让管理员检查原安装目录及其父目录的权限，再重试升级。现有安装已保留。"
-                       : L"The existing installation folder does not meet the permission requirements. Have an administrator check the folder and its parent folders, then retry the upgrade. The existing installation was kept.")
-            : (chinese ? L"请选择固定本地磁盘上仅管理员可修改的程序目录，或使用默认安装位置。"
-                       : L"Choose a protected folder on a fixed local drive, or use the default installation location.");
+            ? L"当前安装的位置不符合权限要求。请让管理员检查原安装目录及其父目录的权限，再重试升级。现有安装已保留。"
+            : L"请选择固定本地磁盘上仅管理员可修改的程序目录，或使用默认安装位置。";
         MessageBoxW(setupWindow, message, L"PiuLink Windows", MB_OK | MB_ICONERROR);
     }
     cancel = TRUE;
@@ -84,10 +81,7 @@ bool ValidateInstallRoot(std::wstring& root, const Role& role) {
 }
 
 bool ConfirmDefaultFolder() {
-    const bool chinese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
-    const auto explanation = chinese
-        ? L"所选目录无法安全安装。是否改用默认安装位置？\n\n"
-        : L"The selected folder is not suitable for a secure installation. Use the default folder instead?\n\n";
+    const auto explanation = L"所选目录无法安全安装。是否改用默认安装位置？\n\n";
     const auto message = std::wstring(explanation) + defaultInstallFolder;
     return MessageBoxW(setupWindow, message.c_str(), L"PiuLink Windows",
                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
@@ -134,6 +128,9 @@ void RemoveOwnedStartup() {
 }
 
 HRESULT DetectLocalHost() {
+    LONGLONG rustHost = 0;
+    const HRESULT engineType = engine->GetVariableNumeric(L"PiuLinkSuiteUsesRust", &rustHost);
+    if (FAILED(engineType)) return engineType;
     constexpr auto key = L"SYSTEM\\CurrentControlSet\\Services\\SunshineService";
     HKEY service = nullptr;
     auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_QUERY_VALUE, &service);
@@ -153,13 +150,28 @@ HRESULT DetectLocalHost() {
     const bool ours = !_wcsicmp(image.c_str(), (tools + L"PiuLink.Engine.Service.exe").c_str()) ||
                       !_wcsicmp(image.c_str(), (tools + L"sunshinesvc.exe").c_str());
     if (!ours) {
-        engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"Independent streaming service detected; preserving it and installing the remote controller.");
-        // An older Host MSI has service removal actions. Do not plan its removal
-        // if another product has since taken over its service registration.
-        if (GetFileAttributesW(roles[0].path.c_str()) != INVALID_FILE_ATTRIBUTES)
+        // The legacy MSI removes SunshineService during a major upgrade.
+        // Preserve another product's registration if it has taken over that name.
+        const bool installedHost = GetFileAttributesW(roles[0].path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        const auto rustService = InstalledRoleFolder(roles[0]) + L"\\engine\\piulink-stream-service.exe";
+        const bool installedRust = GetFileAttributesW(rustService.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (installedHost && (!rustHost || !installedRust)) {
+            engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR,
+                L"The legacy PiuLink Host and an independent Sunshine installation share a service name. The upgrade cannot safely remove the legacy Host.");
+            if (interactive) MessageBoxW(setupWindow,
+                L"旧版 PiuLink 被控端和独立 Sunshine 共用服务名。请先核对旧版服务归属，再升级，以免中断现有串流。",
+                L"PiuLink Windows", MB_OK | MB_ICONERROR);
             return HRESULT_FROM_WIN32(ERROR_SERVICE_EXISTS);
+        }
+        if (rustHost) {
+            engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD,
+                L"Preserving the independent Sunshine registration and installing both PiuLink components.");
+        } else {
+            engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD,
+                L"Preserving the independent Sunshine registration and installing the legacy remote controller.");
+        }
     }
-    return engine->SetVariableNumeric(L"PiuLinkInstallHost", ours ? 1 : 0);
+    return engine->SetVariableNumeric(L"PiuLinkInstallHost", ours || rustHost ? 1 : 0);
 }
 
 DWORD RunningInThisSession(const Role& role) {
@@ -172,13 +184,15 @@ DWORD RunningInThisSession(const Role& role) {
     DWORD found = 0;
     for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
         DWORD otherSession = 0;
-        if (_wcsicmp(entry.szExeFile, role.executable) != 0 ||
+        const bool legacyClient = &role == &roles[1] && _wcsicmp(entry.szExeFile, L"PiuLink.Client.exe") == 0;
+        if ((!legacyClient && _wcsicmp(entry.szExeFile, role.executable) != 0) ||
             !ProcessIdToSessionId(entry.th32ProcessID, &otherSession) || otherSession != session) continue;
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
         if (!process) continue;
         wchar_t path[32768];
         DWORD length = ARRAYSIZE(path);
-        if (QueryFullProcessImageNameW(process, 0, path, &length) && !_wcsicmp(role.path.c_str(), path))
+        const auto installedPath = legacyClient ? InstalledRoleFolder(role) + L"\\PiuLink.Client.exe" : role.path;
+        if (QueryFullProcessImageNameW(process, 0, path, &length) && !_wcsicmp(installedPath.c_str(), path))
             found = entry.th32ProcessID;
         CloseHandle(process);
         if (found) break;

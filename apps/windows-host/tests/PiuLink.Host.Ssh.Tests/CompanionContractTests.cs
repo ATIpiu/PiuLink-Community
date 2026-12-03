@@ -38,22 +38,7 @@ internal static class CompanionContractTests
             Obsolete(displays, [missing], displays[0].DeviceId, virtualId) || Obsolete(displays, [], virtualId) ||
             Obsolete(displays, ["invalid"], virtualId) || Obsolete([displays[2]], [missing], virtualId))
             throw new Exception("Only an obsolete recovery job for the selected Super Screen may be archived.");
-        string? pairedName = null;
-        string? authenticatedPeer = null;
-        using var transfer = new DisplayCompanionServer(_ => Task.FromResult<SunshineDisplayState?>(null),
-            (_, _, _, _, _) => Task.FromResult(true), pairFileTransfer: (request, _) => {
-                pairedName = request.DeviceName;
-                authenticatedPeer = request.CertificateFingerprint;
-                return Task.FromResult<FileTransferPairResponse?>(new("paired", "test-token", 48012));
-            });
-        const string legacy = "{\"deviceId\":\"android-test-device\",\"deviceName\":\"我的手机 📱\"}";
-        if ((await Request(transfer, "POST", "/v1/transfer/pair", legacy)).Code != 409 || authenticatedPeer is not null)
-            throw new Exception("Unversioned transfer pairing should request an update");
-        var pairResult = await Request(transfer, "POST", "/v1/transfer/pair",
-            "{\"deviceId\":\"android-test-device\",\"deviceName\":\"我的手机 📱\",\"transport\":\"tls-v2\"}");
-        if (pairResult.Code != 200 || pairedName != "我的手机 📱" || pairResult.Body["transport"]?.GetValue<string>() != "tls-v2" ||
-            authenticatedPeer != Convert.ToHexString(SHA256.HashData(ClientCertificate.RawData)))
-            throw new Exception("Authenticated certificate did not reach transfer pairing");
+        await RunTransferPairAsync();
         int? selectedScale = null;
         using var server = new DisplayCompanionServer(_ => Task.FromResult<SunshineDisplayState?>(new(displays, virtualId, true, true)),
             (id, exclusive, width, height, gather, scale, _) => {
@@ -91,6 +76,32 @@ internal static class CompanionContractTests
                 throw new Exception("Malformed selection was accepted: " + request);
         }
         if (selected != 4) throw new Exception("Invalid input changed display state");
+        if (inventory.Body.ContainsKey("managedVirtualDisplay"))
+            throw new Exception("A legacy engine advertised managed virtual display control.");
+        var logicalId = DisplayCompanionServer.ManagedVirtualDisplayId;
+        server.ManagedVirtualDisplay = (_, _) => Task.FromResult<DisplayCompanionServer.ManagedVirtualInventory?>(
+            new(false, null, false));
+        var off = await Request(server, "GET", "/v1/displays", null);
+        if (off.Code != 200 || off.Body["managedVirtualDisplay"]?["deviceId"]?.GetValue<string>() != logicalId ||
+            off.Body["managedVirtualDisplay"]?["enabled"]?.GetValue<bool>() != false ||
+            off.Body["displays"]?[0]?["deviceId"]?.GetValue<string>() != logicalId ||
+            off.Body["displays"]?[0]?["isVirtual"]?.GetValue<bool>() != true ||
+            off.Body["displays"]?[0]?["width"] != null)
+            throw new Exception("The idle logical Super Screen must be selectable without an active CCD path.");
+        var logicalOnly = System.Text.Json.JsonSerializer.Serialize(new { deviceId = logicalId.ToUpperInvariant(), exclusive = true });
+        var logicalExtended = System.Text.Json.JsonSerializer.Serialize(new { deviceId = logicalId, exclusive = false });
+        if ((await Request(server, "POST", "/v1/displays/select", logicalOnly)).Code != 200 ||
+            (await Request(server, "POST", "/v1/displays/select", logicalExtended)).Code != 400)
+            throw new Exception("The logical ID must select only Super Screen; extensions are owned live actions.");
+        server.ManagedVirtualDisplay = (_, _) => Task.FromResult<DisplayCompanionServer.ManagedVirtualInventory?>(
+            new(true, displays[2], true));
+        var on = await Request(server, "GET", "/v1/displays", null);
+        if (on.Body["displays"]?.AsArray().Count != displays.Length ||
+            on.Body["displays"]?[0]?["deviceId"]?.GetValue<string>() != logicalId ||
+            on.Body["displays"]?[0]?["isSelected"]?.GetValue<bool>() != true)
+            throw new Exception("The active managed output must be represented by its logical ID exactly once.");
+        server.ManagedVirtualDisplay = null;
+        Console.WriteLine("PASS logical Super Screen inventory, stable selection and legacy compatibility");
         var gatherRequest = "{\"deviceId\":\"11111111-1111-1111-1111-111111111111\",\"exclusive\":false,\"gatherWindows\":true}";
         bool gathered = false;
         using var physicalOnly = new DisplayCompanionServer(_ => Task.FromResult<SunshineDisplayState?>(new(displays[..2], null, false, false)),
@@ -151,6 +162,23 @@ internal static class CompanionContractTests
             (await Request(busy, "POST", sessionPath, Body("list"))).Code != 404 || mutations != 3)
             throw new Exception("Display state or create replay contract changed.");
         Console.WriteLine("PASS live outputs: paired session, enable, disable, protected capture and compare-and-set creation");
+        physicalOnly.SessionDisplays = (owner, cmd, token) => {
+            if (owner != Convert.ToHexString(SHA256.HashData(ClientCertificate.RawData)) || cmd.SessionId != session)
+                throw new UnauthorizedAccessException();
+            var active = cmd.Action == "extend-virtual";
+            return Task.FromResult(new DisplayCompanionServer.SessionDisplayState([], null, "managed",
+                VirtualExtension: new(true, active, false, active ? virtualId : null)));
+        };
+        var extension = await Request(physicalOnly, "POST", sessionPath, Body("extend-virtual"));
+        var closedExtension = await Request(physicalOnly, "POST", sessionPath, Body("close-virtual-extension"));
+        if (extension.Code != 200 || extension.Body["virtualExtension"]?["active"]?.GetValue<bool>() != true ||
+            extension.Body["virtualExtension"]?["deviceId"]?.GetValue<string>() != virtualId ||
+            closedExtension.Code != 200 || closedExtension.Body["virtualExtension"]?["active"]?.GetValue<bool>() != false ||
+            (await Request(physicalOnly, "POST", sessionPath, Body("extend-virtual", key))).Code != 400 ||
+            (await Request(physicalOnly, "POST", sessionPath, Body("extend-virtual", expected: 1))).Code != 400 ||
+            (await Request(physicalOnly, "POST", sessionPath, Body("extend-virtual", id: Guid.NewGuid().ToString()))).Code != 403)
+            throw new Exception("The managed extension command must be keyless, session-owned, and report the real capture target.");
+        Console.WriteLine("PASS managed virtual extension commands and capture identity");
         var activeMode = new DisplayTopologyService.DisplayMode(1920, 1080, 60);
         var largerMode = new DisplayTopologyService.DisplayMode(2560, 1440, 60);
         var available = new[] { activeMode, largerMode };
@@ -303,6 +331,39 @@ internal static class CompanionContractTests
             throw new Exception("Display lease endpoint must return structured HTTP error codes instead of dropping connections.");
         Console.WriteLine("PASS companion wire contract: actual HTTP inventory/selection, malformed input, 409, 503 and lease errors");
     }
+    internal static async Task RunTransferPairAsync()
+    {
+        FileTransferPairRequest? pairing = null;
+        bool hostSupportsDirectories = false;
+        using var transfer = new DisplayCompanionServer(_ => Task.FromResult<SunshineDisplayState?>(null),
+            (_, _, _, _, _) => Task.FromResult(true), pairFileTransfer: (request, _) => {
+                pairing = request;
+                return Task.FromResult<FileTransferPairResponse?>(new("paired", "test-token", 48012, DirectoryV1: hostSupportsDirectories));
+            });
+        const string endpoint = "/v1/transfer/pair";
+        const string legacy = """{"deviceId":"android-test-device","deviceName":"我的手机 📱"}""";
+        if ((await Request(transfer, "POST", endpoint, legacy)).Code != 409 || pairing is not null)
+            throw new Exception("Unversioned transfer pairing should request an update.");
+        const string android = """{"deviceId":"android-test-device","deviceName":"我的手机 📱","transport":"tls-v2"}""";
+        var pairResult = await Request(transfer, "POST", endpoint, android);
+        if (pairResult.Code != 200 || pairing is not { DeviceName: "我的手机 📱", DirectoryV1: false } ||
+            pairing.CertificateFingerprint != Convert.ToHexString(SHA256.HashData(ClientCertificate.RawData)) ||
+            pairResult.Body["transport"]?.GetValue<string>() != "tls-v2" || pairResult.Body.ContainsKey("directoryV1"))
+            throw new Exception("Authenticated certificate did not reach legacy file transfer pairing.");
+
+        hostSupportsDirectories = true;
+        const string receive = """{"deviceId":"windows-test-device","deviceName":"Desktop","transport":"tls-v2","directoryV1":true""";
+        var sendOnly = await Request(transfer, "POST", endpoint, receive + "}");
+        if (sendOnly.Code != 200 || pairing is not { ReceiverPort: null, DirectoryV1: false } ||
+            sendOnly.Body["directoryV1"]?.GetValue<bool>() != true)
+            throw new Exception("A sender should see the Host capability without claiming it accepts directories.");
+        var directoryResult = await Request(transfer, "POST", endpoint, receive + ",\"receiverPort\":48013}");
+        if (directoryResult.Code != 200 || pairing is not { ReceiverPort: 48013, DirectoryV1: true } ||
+            directoryResult.Body["directoryV1"]?.GetValue<bool>() != true)
+            throw new Exception("The authenticated desktop receiver did not negotiate directory transfer.");
+        Console.WriteLine("PASS directory transport is an optional paired receiver capability; legacy companion contract is unchanged");
+    }
+
     private static async Task<(int Code, JsonObject Body)> Request(DisplayCompanionServer server, string method, string path, string? body, bool secure = true)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();

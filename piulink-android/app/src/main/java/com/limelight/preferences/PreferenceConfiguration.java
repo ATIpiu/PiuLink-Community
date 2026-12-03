@@ -180,7 +180,6 @@ public class PreferenceConfiguration {
     public int vibrateFallbackToDeviceStrength;
     public boolean autoTextKeyboard;
     public boolean touchscreenTrackpad;
-    public boolean remotePinchScroll;
     public static final String TOUCHPAD_SPEED_PREF = "list_touchpad_pointer_speed";
     public int touchpadSpeedPercent;
     public MoonBridge.AudioConfiguration audioConfiguration;
@@ -746,7 +745,6 @@ public class PreferenceConfiguration {
         config.vibrateFallbackToDeviceStrength = prefs.getInt(VIBRATE_FALLBACK_STRENGTH_PREF_STRING, DEFAULT_VIBRATE_FALLBACK_STRENGTH);
         config.flipFaceButtons = prefs.getBoolean(FLIP_FACE_BUTTONS_PREF_STRING, DEFAULT_FLIP_FACE_BUTTONS);
         config.autoTextKeyboard = prefs.getBoolean("checkbox_auto_text_keyboard", true);
-        config.remotePinchScroll = prefs.getBoolean("checkbox_remote_pinch_scroll", false);
         config.touchscreenTrackpad = prefs.getBoolean(TOUCHSCREEN_TRACKPAD_PREF_STRING, DEFAULT_TOUCHSCREEN_TRACKPAD);
         String speed = prefs.getString(TOUCHPAD_SPEED_PREF, "100");
         String[] supportedSpeeds = context.getResources().getStringArray(R.array.touchpad_pointer_speed_values);

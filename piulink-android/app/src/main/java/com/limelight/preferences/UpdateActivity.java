@@ -11,7 +11,7 @@ import android.widget.Button;
 import android.widget.TextView;
 import com.limelight.BuildConfig;
 import com.limelight.R;
-import mobile.Mobile;
+import com.limelight.piulink.NativeTunnel;
 import org.json.JSONObject;
 import java.io.File;
 import java.io.FileInputStream;
@@ -49,7 +49,7 @@ public class UpdateActivity extends ThemedActivity {
         busy(getString(R.string.update_checking));
         new Thread(() -> {
             try {
-                String json = Mobile.checkUpdate(channel, BuildConfig.VERSION_NAME);
+                String json = NativeTunnel.checkUpdate(channel, BuildConfig.VERSION_NAME);
                 if ("null".equals(json)) runOnUiThread(() -> offer(getString(R.string.update_current), getString(android.R.string.ok), this::finish));
                 else {
                     JSONObject release = new JSONObject(json);
@@ -64,7 +64,7 @@ public class UpdateActivity extends ThemedActivity {
         busy(getString(R.string.update_preparing));
         new Thread(() -> {
             try {
-                JSONObject result = new JSONObject(Mobile.prepareConfirmedUpdate(channel, BuildConfig.VERSION_NAME,
+                JSONObject result = new JSONObject(NativeTunnel.prepareConfirmedUpdate(channel, BuildConfig.VERSION_NAME,
                         new File(getCacheDir(), "updates").getAbsolutePath(), getApplicationInfo().sourceDir, version, sha256));
                 File apk = new File(result.getString("path"));
                 String text = getString(R.string.update_available, version) + "\n" + getString(R.string.update_verified,

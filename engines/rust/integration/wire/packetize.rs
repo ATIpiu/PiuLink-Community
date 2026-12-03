@@ -51,18 +51,40 @@ pub unsafe extern "C" fn pl_packetize(
     } else {
         slice::from_raw_parts(frame, frame_len)
     };
-    let mut dst = slice::from_raw_parts_mut(out, size);
-    while !dst.is_empty() {
-        let (reserved, rest) = dst.split_at_mut(prefix);
-        reserved.fill(0);
+    let mut ptr = out;
+    while !h.is_empty() {
+        if prefix != 0 {
+            core::ptr::write_bytes(ptr, 0, prefix);
+            ptr = ptr.add(prefix);
+        }
         let hlen = h.len().min(capacity);
-        let flen = f.len().min(capacity - hlen);
-        let (packet, remaining) = rest.split_at_mut(hlen + flen);
-        packet[..hlen].copy_from_slice(&h[..hlen]);
-        packet[hlen..].copy_from_slice(&f[..flen]);
+        core::ptr::copy_nonoverlapping(h.as_ptr(), ptr, hlen);
+        ptr = ptr.add(hlen);
         h = &h[hlen..];
-        f = &f[flen..];
-        dst = remaining;
+        let flen = f.len().min(capacity - hlen);
+        if flen != 0 {
+            core::ptr::copy_nonoverlapping(f.as_ptr(), ptr, flen);
+            ptr = ptr.add(flen);
+            f = &f[flen..];
+        }
+    }
+    let full = f.len() / capacity;
+    let src = f.as_ptr();
+    for i in 0..full {
+        if prefix != 0 {
+            core::ptr::write_bytes(ptr, 0, prefix);
+            ptr = ptr.add(prefix);
+        }
+        core::ptr::copy_nonoverlapping(src.add(i * capacity), ptr, capacity);
+        ptr = ptr.add(capacity);
+    }
+    let tail = f.len() - full * capacity;
+    if tail != 0 {
+        if prefix != 0 {
+            core::ptr::write_bytes(ptr, 0, prefix);
+            ptr = ptr.add(prefix);
+        }
+        core::ptr::copy_nonoverlapping(src.add(full * capacity), ptr, tail);
     }
     true
 }

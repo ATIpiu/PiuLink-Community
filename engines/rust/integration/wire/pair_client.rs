@@ -8,10 +8,10 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const LIMIT: usize = 16 * 1024;
-const PAIRED: i32 = 1;
-const WRONG_PIN: i32 = 2;
+pub(crate) const PAIRED: i32 = 1;
+pub(crate) const WRONG_PIN: i32 = 2;
 const FAILED: i32 = 3;
-const BUSY: i32 = 4;
+pub(crate) const BUSY: i32 = 4;
 type Backend = unsafe extern "C" fn(*mut c_void, i32, *const u8, usize, *mut u8, usize) -> i32;
 
 fn digest(modern: bool, parts: &[&[u8]]) -> Vec<u8> {
@@ -43,12 +43,12 @@ fn blocks(cipher: &Aes128, data: &[u8], encrypt: bool) -> Zeroizing<Vec<u8>> {
     result
 }
 
-fn pair(
+pub(crate) fn pair<E>(
     modern: bool,
     pin: &[u8],
-    mut op: impl FnMut(i32, &[u8]) -> Result<Zeroizing<Vec<u8>>, ()>,
-) -> Result<i32, ()> {
-    // Java supplies Android's SecureRandom, certificate store, signatures and HTTP transport.
+    mut op: impl FnMut(i32, &[u8]) -> Result<Zeroizing<Vec<u8>>, E>,
+) -> Result<i32, E> {
+    // The platform supplies entropy, the local identity, signatures and HTTP.
     let entropy = op(0, &[])?;
     if entropy.len() != 48 || pin.len() != 4 || !pin.iter().all(u8::is_ascii_digit) {
         return Ok(FAILED);
@@ -71,7 +71,7 @@ fn pair(
     }
     let response = op(2, &blocks(&cipher, challenge, true))?;
     let n = if modern { 32 } else { 20 };
-    let fail = |op: &mut dyn FnMut(i32, &[u8]) -> Result<Zeroizing<Vec<u8>>, ()>, reason| {
+    let fail = |op: &mut dyn FnMut(i32, &[u8]) -> Result<Zeroizing<Vec<u8>>, E>, reason| {
         op(8, &[])?;
         Ok(reason)
     };
@@ -120,11 +120,40 @@ pub unsafe extern "C" fn pl_client_pair(
         output.truncate(count as usize);
         Ok(output)
     };
-    pair(modern, std::slice::from_raw_parts(pin, n), call).unwrap_or(FAILED)
+    let pin = if n == 0 {
+        &[]
+    } else if pin.is_null() {
+        return FAILED;
+    } else {
+        std::slice::from_raw_parts(pin, n)
+    };
+    pair(modern, pin, call).unwrap_or(FAILED)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ffi_client_pair_handles_null_pin_safely() {
+        unsafe extern "C" fn noop(
+            _: *mut c_void,
+            step: i32,
+            _: *const u8,
+            _: usize,
+            out: *mut u8,
+            _: usize,
+        ) -> i32 {
+            if step == 0 {
+                std::ptr::write_bytes(out, 0, 48);
+                48
+            } else {
+                0
+            }
+        }
+        unsafe {
+            assert_eq!(pl_client_pair(true, std::ptr::null(), 0, std::ptr::null_mut(), noop), FAILED);
+            assert_eq!(pl_client_pair(true, std::ptr::null(), 4, std::ptr::null_mut(), noop), FAILED);
+        }
+    }
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
             .step_by(2)
@@ -138,7 +167,7 @@ mod tests {
             (false,"74835d5e27e70f2e39548f80ad3cbff8","2a0ebfe2b17f4d37b090e6799f733572b947b4e8df49e71f6e51c45c66df1fd3d20d8294ee24cd72613b23287e812fb2","45b38aab6b05934974b7b540d8743f99352532679acd10a11c7621db86141e48")] {
             for corrupt in [false,true] {
                 let mut signed=false;
-                let status=pair(modern,b"1234",|step,input|Ok(Zeroizing::new(match step {
+                let status=pair::<()>(modern,b"1234",|step,input|Ok(Zeroizing::new(match step {
                     0=>(0..48).collect(),1=>vec![1],
                     2=>{assert_eq!(input,hex(challenge));hex(reply)},
                     3=>b"client".to_vec(),

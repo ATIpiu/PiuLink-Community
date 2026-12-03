@@ -258,6 +258,9 @@ def main():
             for entry in binaries.iterdir():
                 if entry.name != "PiuLink.Mac":
                     entry.rename(managed / entry.name)
+            tunnel = managed / "piulink-direct"
+            run("xcrun", "lipo", tunnel, "-verify_arch", arch)
+            sign(tunnel, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.direct-tunnel")
             (binaries / "PiuLink.Mac.dll").symlink_to("../Resources/managed/PiuLink.Mac.dll")
             app_info(bundle, "PiuLink.Mac", "labs.atipiu.piulink.mac", "PiuLink", version, "12.0",
                      NSAudioCaptureUsageDescription="Capture system audio from the default playback device for streaming.",

@@ -41,7 +41,6 @@ public final class StreamLayoutSettings {
                 toggle(group, StreamLayout.FUNCTION_ROW, R.string.layout_function_row, true);
                 toggle(group, StreamLayout.LOCK_MODS, R.string.layout_lock_mods, false);
             } else if (i == 3) {
-                toggle(group, StreamLayout.REVERSE_DOCK, R.string.layout_reverse_dock, false);
             }
             for (StreamLayout field : StreamLayout.values()) {
                 if (field.group != i) continue;

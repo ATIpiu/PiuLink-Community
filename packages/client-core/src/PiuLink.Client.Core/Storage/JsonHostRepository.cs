@@ -61,7 +61,44 @@ public sealed class JsonHostRepository
         IReadOnlyCollection<HostProfile> hosts,
         CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        await using var writer = await AcquireWriterAsync(cancellationToken).ConfigureAwait(false);
+        await WriteAsync(hosts, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task MutateAsync(Func<IReadOnlyList<HostProfile>, IReadOnlyCollection<HostProfile>> mutate,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(mutate);
+        await using var writer = await AcquireWriterAsync(cancellationToken).ConfigureAwait(false);
+        var previous = await LoadAsync(cancellationToken).ConfigureAwait(false);
+        await WriteAsync(mutate(previous), cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<FileStream> AcquireWriterAsync(CancellationToken token)
+    {
+        var directory = Path.GetDirectoryName(FilePath)
+            ?? throw new InvalidOperationException("Host repository path has no parent directory.");
+        Directory.CreateDirectory(directory);
+        for (var attempt = 0; ; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            try { return new FileStream(FilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException error) when (attempt < 60 && IsWriterBusy(error))
+            {
+                await Task.Delay(50, token).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static bool IsWriterBusy(IOException error)
+    {
+        int code = error.HResult & 0xffff;
+        // FileStream reports EWOULDBLOCK when the Unix lock cannot be acquired.
+        return OperatingSystem.IsWindows() ? code is 32 or 33 : code == (OperatingSystem.IsMacOS() ? 35 : 11);
+    }
+
+    private async Task WriteAsync(IReadOnlyCollection<HostProfile> hosts, CancellationToken cancellationToken)
+    {
         Validate(hosts);
         var directory = Path.GetDirectoryName(FilePath)
             ?? throw new InvalidOperationException("Host repository path has no parent directory.");

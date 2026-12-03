@@ -8,7 +8,7 @@ on:
       - 'engines/rust/integration/**'
       - 'engines/rust/host/src/**'
       - 'packages/client-security/**'
-      - 'packages/direct-tunnel/**'
+      - 'engines/rust/tunnel/**'
       - 'packages/client-core/**'
       - 'packages/rendezvous/**'
       - '.github/workflows/macos-preview.yml'
@@ -22,10 +22,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
-        with:
-          go-version: '1.26.6'
-          cache-dependency-path: packages/direct-tunnel/go.sum
       - name: Prepare universal Qt and Rust targets
         run: |
           rustup target add x86_64-apple-darwin aarch64-apple-darwin

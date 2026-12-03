@@ -43,6 +43,15 @@ impl Enrollment {
         self.0.lock().unwrap().take();
     }
 
+    pub fn cancel(&self, addr: IpAddr, client_id: Option<&str>) {
+        let mut slot = self.0.lock().unwrap();
+        if slot.as_ref().is_some_and(|a| {
+            a.address == addr && client_id.is_none_or(|id| a.client_id == id)
+        }) {
+            *slot = None;
+        }
+    }
+
     pub fn approve(&self, nonce: &str, pin: &str) -> Result<()> {
         let mut slot = self.0.lock().unwrap();
         let attempt = slot.as_mut().context("no pending request")?;
@@ -165,7 +174,10 @@ impl Enrollment {
         {
             let mut slot = self.0.lock().unwrap();
             ensure!(
-                slot.as_ref().is_none_or(|a| a.expires <= Instant::now()),
+                slot.as_ref().is_none_or(|a| {
+                    a.expires <= Instant::now()
+                        || (a.client_id == client_id && a.address == addr)
+                }),
                 "pairing in progress"
             );
             *slot = Some(Attempt {
@@ -233,5 +245,14 @@ mod tests {
         let attempt = slot.as_ref().unwrap();
         assert_eq!(attempt.name.as_deref(), Some("QA"));
         assert!(attempt.expires < now + DEADLINE);
+        drop(slot);
+
+        // Only the owning peer/client_id can cancel an active pairing attempt.
+        enrollment.cancel(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)), Some("qa"));
+        assert!(enrollment.0.lock().unwrap().is_some());
+        enrollment.cancel(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), Some("other"));
+        assert!(enrollment.0.lock().unwrap().is_some());
+        enrollment.cancel(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), Some("qa"));
+        assert!(enrollment.0.lock().unwrap().is_none());
     }
 }

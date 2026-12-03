@@ -59,9 +59,9 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     source = out / "source"
-    manifest = json.loads((ROOT / "apps/windows-client/engine/upstream.json").read_text())
+    manifest = json.loads(Path(__file__).with_name("receiver-upstream.json").read_text())
     run("git", "init", "-q", source)
-    run("git", "fetch", "--depth=1", manifest["upstreamRepository"], manifest["upstreamCommit"], cwd=source)
+    run("git", "fetch", "--depth=1", manifest["repository"], manifest["commit"], cwd=source)
     run("git", "checkout", "--detach", "FETCH_HEAD", cwd=source)
     run("git", "submodule", "update", "--init", "--recursive", "--depth=1", cwd=source)
     run("git", "apply", Path(__file__).with_name("receiver-geometry.patch").resolve(), cwd=source)

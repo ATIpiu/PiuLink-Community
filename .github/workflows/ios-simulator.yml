@@ -7,9 +7,10 @@ on:
       - 'apps/ios-client/**'
       - 'engines/rust/integration/**'
       - 'packages/client-core/key-mapping/**'
+      - 'engines/rust/tunnel/**'
+      - 'engines/rust/client-core/**'
       - 'packages/client-core/qt-access/PLAppleDeviceKey.*'
       - 'packages/client-security/**'
-      - 'packages/direct-tunnel/**'
       - '.github/workflows/ios-simulator.yml'
 permissions:
   contents: read
@@ -21,16 +22,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
-        with:
-          go-version: '1.26.6'
-          cache-dependency-path: packages/direct-tunnel/go.sum
       - name: Cache simulator application across UI test revisions
         id: sim-app
         uses: actions/cache/restore@v4
         with:
           path: ~/piulink-simulator-app.zip
-          key: ios-sim-macos15-v2-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.png', 'engines/rust/integration/**', 'packages/client-core/key-mapping/**', 'packages/client-core/qt-access/PLAppleDeviceKey.*', 'packages/client-security/**', 'packages/direct-tunnel/**') }}
+          key: ios-sim-macos15-v3-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.png', 'engines/rust/integration/**', 'packages/client-core/key-mapping/**', 'packages/client-core/qt-access/PLAppleDeviceKey.*', 'packages/client-security/**', 'engines/rust/tunnel/**', 'engines/rust/client-core/**') }}
       - name: Prepare pinned PiuLink sources
         if: steps.sim-app.outputs.cache-hit != 'true'
         run: |

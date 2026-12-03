@@ -101,7 +101,8 @@ function Get-Inventory {
         ReceiverFirewallRules = @(& $receiverFirewallRules -Root $clientRoot).Count
         EngineProgram = Test-Path -LiteralPath "$hostRoot\engine\PiuLink.Engine.exe"
         HostProgram = Test-Path -LiteralPath "$hostRoot\PiuLink.Host.exe"
-        ClientProgram = Test-Path -LiteralPath "$clientRoot\PiuLink.Client.exe" }
+        ClientProgram = [bool]@('PiuLink.Client.Rust.exe','PiuLink-Stream-Rust.exe','PiuLink.Client.exe' |
+            Where-Object { Test-Path -LiteralPath (Join-Path $clientRoot $_) }) }
 }
 function Remove-RegisteredRoles {
     # Windows Installer retains product registrations independently of the Apps list.

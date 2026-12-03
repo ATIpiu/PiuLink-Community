@@ -81,6 +81,67 @@ public partial class MainWindow
         AutomationProperties.SetHelpText(allowPublic, (string)allowPublic.ToolTip);
         var publicStatus = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         publicStatus.SetResourceReference(TextBlock.ForegroundProperty, "WarningBrush");
+        var prepareRecovery = new Button { Content = "生成或更换恢复码" };
+        var useRecovery = new Button { Content = "使用恢复码开启" };
+        var revokeRecovery = new Button { Content = "作废恢复码" };
+        var recoveryStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var recoverySettings = Disclosure(HostSymbol.Shield, Stack(recoveryStatus, Buttons(prepareRecovery, useRecovery, revokeRecovery)));
+        recoverySettings.Header = "公网直连恢复码";
+        bool changingPublic = false;
+        recoverySettings.Expanded += (_, _) => RefreshRecovery();
+
+        void PublicMessage(string message)
+        {
+            publicStatus.Text = message;
+            publicStatus.Visibility = Visibility.Visible;
+        }
+
+        void RefreshRecovery()
+        {
+            allowPublic.IsEnabled = prepareRecovery.IsEnabled = !changingPublic;
+            useRecovery.IsEnabled = revokeRecovery.IsEnabled = false;
+            if (!recoverySettings.IsExpanded) return;
+            try
+            {
+                var prepared = GetDeviceAccess().Authority.HasPublicRecoveryCode;
+                useRecovery.IsEnabled = !changingPublic && prepared && allowPublic.IsChecked != true;
+                revokeRecovery.IsEnabled = !changingPublic && prepared;
+                recoveryStatus.Text = prepared
+                    ? "已准备一个一次性恢复码。离开电脑后可以用它开启公网直连。"
+                    : "可提前准备一个一次性恢复码，供离开电脑后开启公网直连。";
+            }
+            catch (Exception error)
+            {
+                recoveryStatus.Text = "暂时无法读取恢复码状态。";
+                _ = _log.ErrorAsync("access.public_recovery_status_failed", "access", "Could not read public access recovery status", error);
+            }
+        }
+
+        async Task ChangePublicAsync(Func<Task> change)
+        {
+            if (changingPublic) return;
+            changingPublic = true;
+            publicStatus.Visibility = Visibility.Collapsed;
+            RefreshRecovery();
+            try { await change(); }
+            catch (Exception error)
+            {
+                PublicMessage("操作失败。请在「本机服务与诊断」查看运行日志。");
+                _ = _log.ErrorAsync("access.public_settings_failed", "access", "Could not change public access settings", error);
+            }
+            finally
+            {
+                changingPublic = false;
+                allowPublic.IsChecked = _deviceAccess?.PublicEnabled == true;
+                RefreshRecovery();
+            }
+        }
+
+        async Task ApplyPublicAsync(bool enable)
+        {
+            await GetDeviceAccess().SetPublicAsync(enable, CancellationToken.None);
+            RefreshInviteRoute();
+        }
         var devices = new ComboBox { HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch, DisplayMemberPath = nameof(ConnectedDevice.DisplayLabel) };
         var deviceStatus = new TextBlock();
         var trust = new Button { Content = "设为信任", IsEnabled = false };
@@ -94,6 +155,7 @@ public partial class MainWindow
                 var previous = (devices.SelectedItem as ConnectedDevice)?.KeyFingerprint;
                 var access = GetDeviceAccess();
                 allowPublic.IsChecked = access.PublicEnabled;
+                RefreshRecovery();
                 var addresses = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
                     .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up &&
                         n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback)
@@ -160,25 +222,56 @@ public partial class MainWindow
                 save.Visibility = applied ? Visibility.Collapsed : Visibility.Visible;
             }
         };
-        allowPublic.Click += async (_, _) =>
+        allowPublic.Click += async (_, _) => await ChangePublicAsync(async () =>
         {
-            allowPublic.IsEnabled = false;
-            publicStatus.Visibility = Visibility.Collapsed;
+            bool enable = allowPublic.IsChecked == true;
+            if (!await ConfirmSettingsChangeAsync(enable ? "允许公网直连" : "关闭公网直连",
+                    enable ? "允许从公网地址请求连接这台电脑。" : "停止从公网地址请求直连。"))
+            {
+                PublicMessage("公网直连设置未更改。请完成 Windows 身份验证或在本机确认。");
+                return;
+            }
+            await ApplyPublicAsync(enable);
+        });
+        prepareRecovery.Click += async (_, _) => await ChangePublicAsync(async () =>
+        {
+            if (!await ConfirmSettingsChangeAsync("生成一次性恢复码", "生成后请由电脑机主妥善保存。使用新恢复码将替换旧码。", warnBeforeHello: true))
+                return;
+            var code = new System.Windows.Controls.TextBox { Text = GetDeviceAccess().Authority.PreparePublicRecoveryCode(), IsReadOnly = true, IsUndoEnabled = false };
+            var close = new Button { Content = "关闭", IsCancel = true };
+            var dialog = PiuLink.Desktop.DesktopDialog.Create(InteractionWindow, "一次性恢复码",
+                Stack(new TextBlock { Text = "此码只显示一次。请保存到自己的密码管理器。", TextWrapping = TextWrapping.Wrap }, code, close));
+            try { dialog.ShowDialog(); }
+            finally { code.Clear(); }
+        });
+        useRecovery.Click += async (_, _) => await ChangePublicAsync(async () =>
+        {
+            var input = new PasswordBox { MaxLength = 32 };
+            var confirm = new Button { Content = "开启公网直连", IsDefault = true };
+            var cancel = new Button { Content = "取消", IsCancel = true };
+            var dialog = PiuLink.Desktop.DesktopDialog.Create(InteractionWindow, "使用一次性恢复码",
+                Stack(new TextBlock { Text = "输入机主此前保存的恢复码。开启后，公网设备可以请求连接。", TextWrapping = TextWrapping.Wrap },
+                    input, Buttons(cancel, confirm)));
+            confirm.Click += (_, _) => dialog.DialogResult = true;
+            dialog.Loaded += (_, _) => input.Focus();
             try
             {
-                bool enable = allowPublic.IsChecked == true;
-                if (!await ConfirmSettingsChangeAsync(enable ? "允许公网直连" : "关闭公网直连",
-                        enable ? "允许从公网地址请求连接这台电脑。" : "停止从公网地址请求直连。")) return;
-                await GetDeviceAccess().SetPublicAsync(enable, CancellationToken.None);
+                if (dialog.ShowDialog() != true) return;
+                if (!await GetDeviceAccess().EnablePublicWithRecoveryCodeAsync(input.Password, CancellationToken.None))
+                {
+                    PublicMessage("恢复码无效或已使用，公网直连设置未更改。");
+                    return;
+                }
                 RefreshInviteRoute();
+                _ = _log.InfoAsync("access.public_recovery_used", "access", "Public direct access enabled using a recovery code");
             }
-            catch (Exception error) {
-                publicStatus.Text = "公网直连设置未能保存。";
-                publicStatus.Visibility = Visibility.Visible;
-                _ = _log.WriteAsync(error.GetType().Name);
-            }
-            finally { allowPublic.IsChecked = _deviceAccess?.PublicEnabled == true; allowPublic.IsEnabled = true; }
-        };
+            finally { input.Clear(); }
+        });
+        revokeRecovery.Click += async (_, _) => await ChangePublicAsync(async () =>
+        {
+            if (await ConfirmSettingsChangeAsync("作废恢复码", "之前保存的恢复码将立即失效。"))
+                GetDeviceAccess().Authority.RevokePublicRecoveryCode();
+        });
         trust.Click += async (_, _) =>
         {
             if (devices.SelectedItem is not ConnectedDevice selected) return;
@@ -243,7 +336,7 @@ public partial class MainWindow
         System.Windows.Input.KeyboardNavigation.SetIsTabStop(_identityFields, false);
         AutomationProperties.SetName(_identityFields, "本机地址与标识");
         var settings = Stack(
-            Heading("连接权限"), allowPublic, publicStatus,
+            Heading("连接权限"), allowPublic, publicStatus, recoverySettings,
             Field("连接密码", passwordFields),
             _identityFields, trustSettings);
         AutomationProperties.SetName(password, "连接密码");
@@ -263,16 +356,49 @@ public partial class MainWindow
             (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31));
     }
 
-    private async Task<bool> ConfirmSettingsChangeAsync(string action, string description, bool warnBeforeHello = false)
+    internal enum NativeDeviceResult { Changed, Declined, Stale }
+
+    internal ConnectedDevice[] NativeAuthorizedDevices() => GetDeviceAccess().Authority.GetDevices();
+
+    internal async Task<NativeDeviceResult> ChangeNativeDeviceAsync(
+        string fingerprint, bool? trusted, CancellationToken token)
+    {
+        var access = GetDeviceAccess();
+        var device = access.Authority.GetDevices().FirstOrDefault(row => row.KeyFingerprint == fingerprint);
+        if (device is null || trusted == device.Trusted) return NativeDeviceResult.Stale;
+        var action = trusted switch { true => "设为信任", false => "取消信任", null => "移除设备" };
+        var effect = trusted switch {
+            true => "这台设备以后可以免密远控本机。只信任自己管理的设备。",
+            false => "这台设备下次连接需要重新授权。",
+            null => "这台设备的连接和文件传输配对会被移除。"
+        };
+        var displayName = new string(device.Name.Select(character =>
+            char.IsControl(character) || character is '\u061c' or '\u200e' or '\u200f' or
+            >= '\u202a' and <= '\u202e' or >= '\u2066' and <= '\u2069' ? ' ' : character).ToArray());
+        if (!await ConfirmSettingsChangeAsync(action, $"{displayName} · 设备标识 {fingerprint[..12]}。{effect}",
+            warnBeforeHello: true, cancellationToken: token))
+            return NativeDeviceResult.Declined;
+        token.ThrowIfCancellationRequested();
+        var changed = trusted is bool decision
+            ? await access.ChangeTrustAsync(fingerprint, decision, token, expectedTrust: device.Trusted)
+            : await access.RemoveAsync(fingerprint, token, expectedTrust: device.Trusted);
+        return changed ? NativeDeviceResult.Changed : NativeDeviceResult.Stale;
+    }
+
+    private async Task<bool> ConfirmSettingsChangeAsync(string action, string description, bool warnBeforeHello = false,
+        CancellationToken cancellationToken = default)
     {
         var mode = await OwnerConfirmation.GetModeAsync();
+        if (cancellationToken.IsCancellationRequested) return false;
         if (mode == OwnerConfirmationMode.Blocked) {
-            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "Windows 身份验证暂不可用。请稍后重试或检查系统策略。", action);
+            if (!cancellationToken.CanBeCanceled)
+                PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "Windows 身份验证暂不可用。请稍后重试或检查系统策略。", action);
             return false;
         }
         if ((mode == OwnerConfirmationMode.LocalClick || warnBeforeHello) &&
-            !ConfirmAccess(action, description, action, false, mode: mode)) return false;
-        return await CompleteOwnerConfirmationAsync(mode);
+            !ConfirmAccess(action, description, action, false, cancellationToken, mode: mode)) return false;
+        if (cancellationToken.IsCancellationRequested) return false;
+        return await CompleteOwnerConfirmationAsync(mode) && !cancellationToken.IsCancellationRequested;
     }
 
     private async Task<bool> CompleteOwnerConfirmationAsync(OwnerConfirmationMode mode)
@@ -285,8 +411,16 @@ public partial class MainWindow
             var handle = new WindowInteropHelper(InteractionWindow).EnsureHandle();
             var verification = await UserConsentVerifierInterop.RequestVerificationForWindowAsync(handle,
                 "验证 Windows 用户身份以更改 PiuLink 连接权限。");
+            if (verification != UserConsentVerificationResult.Verified)
+                _ = _log.InfoAsync("access.hello_result", "access", "Windows Hello did not verify",
+                    fields: new Dictionary<string, object?> { ["result"] = verification.ToString() });
             return verification == UserConsentVerificationResult.Verified;
         }
-        catch (Exception) { return false; }
+        catch (Exception error)
+        {
+            _ = _log.ErrorAsync("access.hello_failed", "access", "Could not request Windows Hello verification", error,
+                fields: new Dictionary<string, object?> { ["hresult"] = $"0x{error.HResult:X8}" });
+            return false;
+        }
     }
 }

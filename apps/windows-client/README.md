@@ -4,14 +4,38 @@ PiuLink Client is a native Windows viewer/controller for a PiuLink Host. It supp
 saved and discovered Hosts, pairing, application launch, embedded interactive streaming, audio,
 display selection, codec/bitrate controls, clean disconnect, and abnormal-session recovery.
 
-The MSI and portable distributions include `piulink.exe` for discovery, pairing, streaming,
+The Windows suite includes `piulink.exe` for discovery, pairing, streaming,
 and automation. See the [Windows CLI guide](../../docs/CLI.md) for usage and examples.
 
-Open **设置 → 窗口模式** to start streaming in a movable window, full screen, or borderless full
-screen. In either full-screen mode, **退出全屏** at the top of the video restores the stream's
-window without disconnecting. Relative mouse mode can release the pointer with `Ctrl+Alt+Shift+Z`.
-The Windows receiver was tested with its existing pairing in all three modes. Clicking the bar from
-exclusive and borderless full screen restored a decorated window while the original stream was active.
+Install through the [Windows suite](../windows-suite/README.md) and open **PiuLink** from Start
+or the desktop. The Rust control window shares the saved device list and paired identity with
+existing installations. Choose a device to enter its desktop, connect to a published application,
+or transfer files. Use **连接设置** for per-device video, audio, and input settings. **允许连接本机**
+opens the Host access and invitation panel. **连接设置 → 整合端设置** opens the suite settings for
+the local service, diagnostics, and updates.
+
+Choose **连接设置 → 窗口模式** to stream in a movable window, full screen, or borderless full
+screen. The connection window shows setup progress, cancellation, and connection errors.
+During playback, open **串流控制** in the title bar or press `Ctrl+Alt+Shift+O`.
+In full screen, move the pointer to the center of the top edge to open the controls.
+The menu controls full screen, minimize, stream audio mute, performance statistics, and the local
+cursor in desktop mouse mode. **断开连接** is available in the menu and in the full screen controls. In relative mouse
+mode, `Ctrl+Alt+Shift+Z` releases the pointer.
+
+On a compatible paired Host, **串流分辨率** and **帧率** use the same live video-mode endpoint as
+Android. Resolution choices preserve the current aspect ratio. The client checks the Host's
+returned width, height, and FPS before reporting success. Bitrate choices respect the session's
+negotiated ceiling. A session started with automatic bitrate can use a fixed rate temporarily and
+return to automatic. These changes apply to the current session.
+
+For Hosts that support live display management, **切换显示器** enumerates active capture targets
+and **桌面分辨率** changes the captured screen and encoded video together. The menu updates from
+the Host's confirmed state. On Hosts that expose stable output IDs, identical monitor names can
+still be selected individually. The session needs the usual paired access and an active capture.
+
+Open **文件传输** on a paired device to send files or receive files from the Host. Direct transfers
+use mutual TLS with the existing Host pin. A received file is acknowledged after it is saved
+under the Windows Downloads folder in `PiuLink`. The same transfer window supports invite routes.
 
 **键盘与鼠标 → 共享文本剪贴板** enables normal copy and paste of newly copied Unicode text
 between the Windows client and an updated Windows Host. The choice is saved per Host for the next
@@ -20,57 +44,33 @@ the paired stream and carries up to 32,768 UTF-16 code units per copy.
 
 ## Architecture
 
-- `PiuLink.Client` (WPF) owns profiles, display preparation, pairing UX and session lifecycle.
-- The bundled `PiuLink-Moonlight.exe` is the Qt Moonlight engine for manual PIN pairing and
-  authenticated application-list retrieval. WPF displays the PIN and launches the headless Qt
-  command; the Host-side PIN confirmation remains manual. Qt therefore retains the client
-  identity and pairing certificate it uses for these operations.
-- `GameStreamHttpClient` follows the same split as the Android client: it owns the persistent client
-  certificate, pins the Host certificate, executes the five-stage GameStream pairing exchange, reads
-  `serverinfo`/`applist`, and performs authenticated `launch`/`resume` negotiation.
-- Pairing and streaming use the same Qt Moonlight identity. WPF prepares the Host display and starts
-  the Qt engine's native stream window, so a successful Qt PIN pairing is immediately usable for
-  application launch. The Windows Client package uses this Qt engine for pairing, application
-  discovery and streaming. `PiuLink.Native.dll` can be built separately for the embedded-stream
-  E2E harness.
-- The Windows Qt engine uses the Rust core for connection startup and rollback, RTSP handshake scheduling, request construction, DESCRIBE and SETUP response metadata, SDP offer generation, video profile selection, RTSP TCP and ENet exchanges, RTSP record encryption and parsing, Opus channel negotiation,
-  video packet assembly, audio/video repair, the receive-side audio jitter queue and packet
-  recovery, decoder frame tracking and recovery, decoded-frame scheduling, audio device recovery
-  timing, SDL audio queue control, libsoundio buffering and validation of bitrate and
-  content-adaptive control messages.
-  Moonlight C supplies the response metadata to the native streaming workers and opens the legacy ENet connection. The bundled ENet library handles UDP reliability. C++ owns
-  Qt frame presentation and the embedded compatibility engine. WPF and Qt provide the
-  Windows interface. FFmpeg and Direct3D provide the codec and graphics APIs.
-  [Frame pacing verification](engine/audit/frame-pacer/README.md) ·
-  [Decoder state verification](engine/audit/decoder-state/README.md) ·
-  [Audio playback verification](engine/audit/audio-playback/README.md) ·
-  [libsoundio verification](engine/audit/soundio-playback/README.md) ·
-  [Connection lifecycle verification](engine/audit/connection-lifecycle/README.md) ·
-  [Session termination verification](engine/audit/session-termination/README.md) ·
-  [RTSP TCP verification](engine/audit/rtsp-tcp/README.md) ·
-  [RTSP record verification](engine/audit/rtsp-record/README.md) ·
-  [RTSP handshake verification](engine/audit/rtsp-handshake/README.md) ·
-  [RTSP ENet verification](engine/audit/rtsp-enet/README.md) ·
-  [RTSP request verification](engine/audit/rtsp-request/README.md) ·
-  [SDP offer verification](engine/audit/sdp-offer/README.md) ·
-  [Opus negotiation verification](engine/audit/opus-sdp/README.md)
+- `PiuLink.Client.Rust.exe` and `piulink.exe` share device storage, GameStream PIN pairing,
+  authenticated launch and resume, and ICE and QUIC invitation routing. The controller window also
+  handles paired file transfers, authorization and stream display controls. Both binaries read the
+  installed user's existing Moonlight certificate and saved Host pins.
+- `PiuLink-Stream-Rust.exe` negotiates encrypted RTSP and ENet, repairs media packets, decodes
+  video through Media Foundation, and plays Opus audio through WASAPI. It owns the connection
+  window, the stream controls, and the keyboard mapping editor. The controller passes the per-session
+  media configuration over inherited stdin. Live control travels through a Windows pipe scoped to
+  the same user and checked against the player process.
+- The local access and settings panels run in the Rust controller. The installed Host process
+  continues to own local service state, authorize incoming requests, and provide language choices.
 
-The source remains GPL-3.0-only because it incorporates Moonlight components. The packaged Qt
-engine includes the corresponding license and notice files.
+The source remains GPL-3.0-only. The legacy Qt adapter and its audit fixtures remain under
+`engine` for comparison and maintenance of older versions.
 
 ## Reproducible build
 
 From the repository root on the pinned Windows/MSVC machine:
 
 ```powershell
-.\apps\windows-client\engine\Build-Engine.ps1
-dotnet build .\apps\windows-client\PiuLink.Client.sln -c Release
 dotnet build .\apps\windows-client\installers\PiuLink.Client.Setup -c Release
 ```
 
-The Qt payload is written to `artifacts/windows-engine/PiuLink-Client-<version>-x64`.
-The Client MSI is written under
-`apps/windows-client/installers/PiuLink.Client.Setup/bin/x64/Release`.
+The Client MSI under `apps/windows-client/installers/PiuLink.Client.Setup/bin/x64/Release`
+is an input to the [Windows suite build](../windows-suite/README.md).
+
+## Legacy receiver verification history
 
 The Qt .35 receiver used an existing Windows pairing against an isolated Rust Host that omitted
 30 audio data datagrams. The Rust queue recovered all 30 and reported zero concealment. The
@@ -287,7 +287,7 @@ feedback, keyframe requests, and reference invalidation. RustAnything matched
 rendered at 60.1 and 60.0 FPS and decoded both stereo markers. Under injected
 frame loss, the receiver sent both keyframe and reference-invalidation requests,
 confirmed a lower bitrate with the Host, and returned to 59.8 FPS. These were
-isolated loopback tests. [Frame feedback verification](engine/audit/frame-feedback/README.md)
+isolated loopback tests.
 
 ## Physical-host smoke test
 

@@ -52,6 +52,7 @@ public partial class MainWindow : Window
     private readonly PhysicalDisplayRecoveryPolicy _physicalDisplayRecovery = new();
     private DisplayTopologyService.Snapshot? _physicalDesktopSnapshot;
     private bool _physicalDisplayRecoveryBusy;
+    private string? _bundledIdleLayoutChecked;
     private bool _remoteDisplaySettingsBusy;
     private readonly Forms.NotifyIcon _trayIcon;
     private readonly Forms.ToolStripMenuItem _trayNetworkStatus;
@@ -167,6 +168,7 @@ public partial class MainWindow : Window
         _displayCompanion.MicrophoneInUse = DisplayRecoveryJournal.ProbeVirtualMicrophone;
         _displayCompanion.EnsureMicrophone = DisplayRecoveryJournal.EnsureSessionMicrophone;
         _displayCompanion.SessionDisplays = HandleSessionDisplaysAsync;
+        _displayCompanion.ManagedVirtualDisplay = GetManagedVirtualDisplayInventoryAsync;
         _displayCompanion.SessionClipboard = async (owner, sessionId, sequence, text, token) =>
         {
             var credential = ReadSunshineCredential();
@@ -319,7 +321,8 @@ public partial class MainWindow : Window
         cancellationToken.ThrowIfCancellationRequested();
         var token = _fileTransferPairings.Bind(request,
             fingerprint => PairedDisplaySecurity.ReadPairedFingerprints()?.Contains(fingerprint) == true);
-        return Task.FromResult<FileTransferPairResponse?>(token is null ? null : new("ready", token, FileTransferServer.Port));
+        return Task.FromResult<FileTransferPairResponse?>(token is null ? null : new("ready", token, FileTransferServer.Port,
+            ReceiverPort: request.ReceiverPort, DirectoryV1: DirectoryFileTransfer.IsAvailable));
     }
 
     private static bool IsTrustedPairingRequest(string remoteAddress) =>
@@ -722,8 +725,10 @@ public partial class MainWindow : Window
         var refreshItem = new Forms.ToolStripMenuItem("Refresh status");
         var recoverItem = new Forms.ToolStripMenuItem("Recover hidden windows");
         var logsItem = new Forms.ToolStripMenuItem("View logs");
-        var sendItem = new Forms.ToolStripMenuItem("发送文件到手机…");
+        var sendItem = new Forms.ToolStripMenuItem("发送文件到设备…");
         sendItem.Click += (_, _) => Dispatcher.Invoke(() => SendFilesToPhone());
+        var sendFolderItem = new Forms.ToolStripMenuItem("发送文件夹到设备…");
+        sendFolderItem.Click += (_, _) => Dispatcher.Invoke(() => SendFilesToPhone(pickFolders: true));
         var autoStartItem = new Forms.ToolStripMenuItem("Launch at sign-in") { CheckOnClick = true, Checked = StartupService.IsEnabled };
         var silentItem = new Forms.ToolStripMenuItem("Start silently in tray") { CheckOnClick = true, Checked = HostPreferences.StartSilently };
         var exitItem = new Forms.ToolStripMenuItem("Exit PiuLink");
@@ -737,6 +742,7 @@ public partial class MainWindow : Window
         exitItem.Click += (_, _) => Dispatcher.Invoke(RequestExit);
         menu.Items.Add(openItem);
         menu.Items.Add(sendItem);
+        if (DirectoryFileTransfer.IsAvailable) menu.Items.Add(sendFolderItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add(networkItem);
         menu.Items.Add(sunshineItem);
@@ -764,26 +770,39 @@ public partial class MainWindow : Window
         return (icon, networkItem, sunshineItem, autoStartItem, silentItem);
     }
 
-    internal void SendFilesToPhone(string[]? paths = null)
+    internal void SendFilesToPhone(string[]? paths = null, bool pickFolders = false)
     {
         ShowFromTray();
-        if (paths is null)
+        if (paths is null && pickFolders)
         {
-            var picker = new Microsoft.Win32.OpenFileDialog { Title = "选择发送到手机的文件", Multiselect = true };
+            var picker = new Microsoft.Win32.OpenFolderDialog { Title = "选择要发送的文件夹", Multiselect = true };
+            if (picker.ShowDialog(InteractionWindow) != true) return;
+            paths = picker.FolderNames;
+        }
+        else if (paths is null)
+        {
+            var picker = new Microsoft.Win32.OpenFileDialog { Title = "选择要发送的文件", Multiselect = true };
             if (picker.ShowDialog(InteractionWindow) != true) return;
             paths = picker.FileNames;
         }
+        if (paths.Length == 0) return;
+        var containsFolders = paths.Any(Directory.Exists);
+        var kind = containsFolders ? "项目" : "文件";
+        string Name(string path) => Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
         var allPeers = _fileTransferPairings.Peers();
         var paired = PairedDisplaySecurity.ReadPairedFingerprints();
         var peers = allPeers.Where(peer => peer.CertificateFingerprint is not null &&
-            paired?.Contains(peer.CertificateFingerprint) == true).ToList();
+            paired?.Contains(peer.CertificateFingerprint) == true && (!containsFolders || peer.DirectoryV1)).ToList();
         if (peers.Count == 0)
         {
-            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "请在已配对的手机上打开 PiuLink 并连接这台电脑，然后再发送文件。", "PiuLink 文件传输");
+            var message = containsFolders
+                ? "请在已配对的设备上更新 PiuLink 并开启目录接收。"
+                : "请在已配对的设备上打开 PiuLink 并启用文件接收，然后再发送文件。";
+            PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, message, "PiuLink 文件传输");
             return;
         }
         var panel = new System.Windows.Controls.StackPanel { Margin = new Thickness(24, 20, 24, 20) };
-        var dialog = PiuLink.Desktop.DesktopDialog.Create(InteractionWindow, "发送到哪台手机？",
+        var dialog = PiuLink.Desktop.DesktopDialog.Create(InteractionWindow, "发送到哪台设备？",
             new System.Windows.Controls.ScrollViewer { Content = panel });
         var dialogLifetime = new CancellationTokenSource();
         bool dialogClosed = false;
@@ -796,20 +815,20 @@ public partial class MainWindow : Window
         };
         panel.Children.Add(new System.Windows.Controls.TextBlock
         {
-            Text = $"已选择 {paths.Length} 个文件",
+            Text = $"已选择 {paths.Length} 个{kind}",
             FontSize = 20,
             FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(0, 0, 0, 16),
         });
         var progressBar = new System.Windows.Controls.ProgressBar { Height = 8, Maximum = 100 };
         var status = new System.Windows.Controls.TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 8) };
-        var cancel = new System.Windows.Controls.Button { Content = "取消当前文件", IsEnabled = false };
+        var cancel = new System.Windows.Controls.Button { Content = $"取消当前{kind}", IsEnabled = false };
         var destinations = new List<System.Windows.Controls.Button>();
         CancellationTokenSource? sending = null;
         cancel.Click += (_, _) => { cancel.IsEnabled = false; sending?.Cancel(); };
         panel.Children.Add(progressBar); panel.Children.Add(status); panel.Children.Add(cancel);
         var files = paths.Select(path => new System.Windows.Controls.TextBlock {
-            Text = Path.GetFileName(path) + " · 等待发送", TextWrapping = TextWrapping.Wrap
+            Text = Name(path) + " · 等待发送", TextWrapping = TextWrapping.Wrap
         }).ToArray();
         foreach (var label in files) panel.Children.Add(label);
         foreach (var peer in peers) {
@@ -821,40 +840,40 @@ public partial class MainWindow : Window
                 foreach (var choice in destinations) choice.IsEnabled = false;
                 int nextFile = 0;
                 for (int i = 0; i < files.Length; i++)
-                    files[i].Text = Path.GetFileName(paths[i]) + (acknowledged.Contains(i) ? " · 手机已保存" : " · 等待发送");
+                    files[i].Text = Name(paths[i]) + (acknowledged.Contains(i) ? " · 对方已保存" : " · 等待发送");
                 try {
                     for (; nextFile < paths.Length; nextFile++) {
                         if (acknowledged.Contains(nextFile)) continue;
                         dialogLifetime.Token.ThrowIfCancellationRequested();
                         var row = files[nextFile];
-                        string path = paths[nextFile], file = Path.GetFileName(path);
+                        string path = paths[nextFile], file = Name(paths[nextFile]);
                         string label = $"{nextFile + 1}/{paths.Length} · {file}";
                         using var current = CancellationTokenSource.CreateLinkedTokenSource(dialogLifetime.Token);
                         sending = current; cancel.IsEnabled = true; progressBar.Value = 0;
                         var clock = Stopwatch.StartNew();
-                        row.Text = status.Text = label + " · 正在连接";
+                        row.Text = status.Text = label + (Directory.Exists(path) ? " · 正在准备文件夹" : " · 正在连接");
                         var progress = new Progress<(long Sent, long Total)>(value => {
                             if (dialogClosed || !ReferenceEquals(current, sending)) return;
                             progressBar.Value = value.Total == 0 ? 100 : 100.0 * value.Sent / value.Total;
                             row.Text = status.Text = $"{label} · {value.Sent / 1048576.0:F1}/{value.Total / 1048576.0:F1} MiB · " +
-                                (value.Sent == value.Total ? "等待手机保存确认" : $"{value.Sent / 1048576.0 / Math.Max(0.1, clock.Elapsed.TotalSeconds):F1} MiB/s");
+                                (value.Sent == value.Total ? "等待对方确认保存" : $"{value.Sent / 1048576.0 / Math.Max(0.1, clock.Elapsed.TotalSeconds):F1} MiB/s");
                         });
                         try {
                             await FileTransferSender.SendAsync(peer, path, current.Token, progress);
                             acknowledged.Add(nextFile);
-                            row.Text = file + " · 手机已保存";
+                            row.Text = file + " · 对方已保存";
                         }
                         catch (OperationCanceledException) when (current.IsCancellationRequested && !dialogClosed) {
                             row.Text = file + " · 已取消";
                         }
                     }
-                    status.Text = $"手机已确认保存 {acknowledged.Count}/{paths.Length} 个文件。";
+                    status.Text = $"对方已确认保存 {acknowledged.Count}/{paths.Length} 个{kind}。";
                     if (acknowledged.Count == paths.Length) button.Content = "发送完成";
-                    else status.Text += " 点击设备可重试未完成的文件。";
+                    else status.Text += $" 点击设备可重试未完成的{kind}。";
                 } catch (OperationCanceledException) when (dialogClosed) {
                 } catch (Exception error) {
-                    if (nextFile < files.Length) files[nextFile].Text = Path.GetFileName(paths[nextFile]) + " · 未收到确认";
-                    status.Text = $"第 {nextFile + 1} 个文件未确认。{error.Message} 点击设备可重试。";
+                    if (nextFile < files.Length) files[nextFile].Text = Name(paths[nextFile]) + " · 未收到确认";
+                    status.Text = $"第 {nextFile + 1} 个{kind}未确认。{error.Message} 点击设备可重试。";
                     await _log.WriteAsync($"File transfer failed to {peer.Name}: {error.Message}");
                 } finally {
                     sendInFlight = false;
@@ -1964,12 +1983,28 @@ public partial class MainWindow : Window
                 // A stale cached overview must never authorize changing the active stream's monitors.
                 var overview = await GetSunshineOverviewWithRetryAsync(credential);
                 observedActiveStreams = overview.HasActiveStreams;
+                if (_displaySettingsBusy || _virtualDisplayBusy || _remoteDisplaySettingsBusy) return;
+                var current = DisplayTopologyService.ReadDesktopState();
+                if (!overview.HasActiveStreams && !overview.HasCurrentApplication && !current.PhysicalOnly &&
+                    current.Layout != _bundledIdleLayoutChecked && !DisplayRecoveryJournal.Pending)
+                {
+                    if (VirtualDisplayControlService.IsBundledAdapter())
+                    {
+                        using var writer = DisplayRecoveryJournal.AcquireSessionWriter();
+                        if (DisplayRecoveryJournal.Pending) return;
+                        if (DisplayTopologyService.DetachBundledIdleDisplay(VirtualDisplaySetup.InstanceId))
+                            current = DisplayTopologyService.ReadDesktopState();
+                    }
+                    _bundledIdleLayoutChecked = current.Layout;
+                }
+                if (!overview.HasActiveStreams && !overview.HasCurrentApplication)
+                    await NormalizeIdleManagedDisplayAsync(credential);
                 if (!_virtualApplicationsRegistered && !overview.HasActiveStreams) {
                     await _sunshineApi.RemoveManagedVirtualApplicationsAsync(credential.Username, credential.Secret);
                     _virtualApplicationsRegistered = true;
+                    if (_displaySettingsBusy || _virtualDisplayBusy || _remoteDisplaySettingsBusy) return;
+                    current = DisplayTopologyService.ReadDesktopState();
                 }
-                if (_displaySettingsBusy || _virtualDisplayBusy || _remoteDisplaySettingsBusy) return;
-                var current = DisplayTopologyService.ReadDesktopState();
                 WindowPlacementService.RestoreLocalApplications(!overview.HasActiveStreams && current.PhysicalOnly, current.Layout, Environment.TickCount64);
 
             }
@@ -2647,13 +2682,23 @@ public partial class MainWindow : Window
             if (entry == null || !DisplayRecoveryJournal.OwnsStream(owner, command.SessionId) ||
                 status.Streams != 1) throw new UnauthorizedAccessException();
             var key = entry.CaptureKey;
+            var managedStatus = await ProbeManagedDisplayAsync(credential, token);
             SunshineApiClient.VideoSize? encoded = null;
             Task<SunshineApiClient.VideoSize> VideoMode(SunshineApiClient.VideoSize? size) =>
                 _sunshineApi.LiveVideoModeAsync(command.SessionId, owner, credential.Username, credential.Secret, size, CancellationToken.None);
             if (command.Action != "list")
             {
                 if (key == null) throw new InvalidOperationException("output_protected");
-                if (command.Action == "capture") {
+                if (entry.ManagedVirtual?.SuperScreen == true && command.Action is "capture" or "enable")
+                    throw new InvalidOperationException("output_protected");
+                if (command.Action is "extend-virtual" or "close-virtual-extension") {
+                    if (!await _sunshineApi.MatchesLiveSessionAsync(command.SessionId, owner, credential.Username, credential.Secret, token))
+                        throw new UnauthorizedAccessException();
+                    entry = command.Action == "extend-virtual"
+                        ? await OpenManagedVirtualExtensionAsync(entry, key, credential, token)
+                        : await CloseManagedVirtualExtensionAsync(entry, key, credential);
+                }
+                else if (command.Action == "capture") {
                     var state = await _sunshineApi.GetDisplayStateAsync(credential.Username, credential.Secret, token);
                     var target = state.Displays.SingleOrDefault(d => d.Bounds != null &&
                         string.Equals(d.DeviceId, command.Key, StringComparison.OrdinalIgnoreCase));
@@ -2703,11 +2748,24 @@ public partial class MainWindow : Window
                         throw new InvalidOperationException("display_mode_unavailable", resizeError);
                     }
                 }
-                else if (command.Action == "create") await _virtualDisplayControl.CreateOutputAsync(key, command.ExpectedCount!.Value, token);
-                else DisplayTopologyService.SetSessionOutput(key, command.Key!, command.Action == "enable", original: entry.Desktop);
+                else if (command.Action == "create")
+                {
+                    if (managedStatus.Available) throw new InvalidOperationException("output_protected");
+                    await _virtualDisplayControl.CreateOutputAsync(key, command.ExpectedCount!.Value, token);
+                }
+                else
+                {
+                    if ((managedStatus.Available || entry.ManagedVirtual != null) &&
+                        DisplayTopologyService.ManagedVirtualTargets(DisplayRecoveryJournal.ManagedVirtualAdapterInstance)
+                            .Any(target => target.Key == command.Key))
+                        throw new InvalidOperationException("output_protected");
+                    DisplayTopologyService.SetSessionOutput(key, command.Key!, command.Action == "enable", original: entry.Desktop);
+                }
             }
             var outputs = DisplayTopologyService.SessionOutputs(key);
-            var capability = _virtualDisplayControl.GetCreationCapability(outputs);
+            var capability = managedStatus.Available
+                ? (Count: (int?)null, Status: "managed")
+                : _virtualDisplayControl.GetCreationCapability(outputs);
             var capture = outputs.SingleOrDefault(o => o.Capture && o.Active);
             var desktop = capture != null && (status.LiveVideoResize || capture.Virtual)
                 ? DisplayTopologyService.GetCaptureDesktopMode(key) : null;
@@ -2716,7 +2774,9 @@ public partial class MainWindow : Window
                 try { encoded = await VideoMode(null); }
                 catch (HttpRequestException) { /* The first encoded keyframe may still be pending. */ }
             }
-            return new(outputs, capability.Count, capability.Status, virtualDesktop, encoded, status.LiveVideoResize ? desktop : null);
+            var extension = ReadManagedVirtualExtension(entry, outputs, managedStatus.Available);
+            return new(outputs, capability.Count, capability.Status, virtualDesktop, encoded,
+                status.LiveVideoResize ? desktop : null, extension);
         }
         finally { _remoteDisplayApplyGate.Release(); }
     }
@@ -2798,13 +2858,16 @@ public partial class MainWindow : Window
             if (preparation.ActiveStreams != 0) return false;
             var retained = preparation.CurrentApplicationId != 0;
             var state = preparation.State;
-            var target = string.IsNullOrWhiteSpace(deviceId)
+            var managedSuperScreen = string.Equals(deviceId, DisplayCompanionServer.ManagedVirtualDisplayId, StringComparison.OrdinalIgnoreCase);
+            var target = string.IsNullOrWhiteSpace(deviceId) || managedSuperScreen
                 ? null
                 : state.Displays.FirstOrDefault(display => string.Equals(
                     display.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
-            if (deviceId is not null && target is null)
+            if (deviceId is not null && target is null && !managedSuperScreen)
                 throw new InvalidOperationException("The requested display is no longer available.");
-            if (width.HasValue && target?.IsVirtual != true)
+            if (managedSuperScreen && (!exclusive || !preparation.SupportsSessionOutput))
+                throw new InvalidOperationException("This engine cannot prepare a managed Super Screen.");
+            if (width.HasValue && target?.IsVirtual != true && !managedSuperScreen)
                 throw new InvalidOperationException("Custom display dimensions require a virtual display.");
             if (gatherWindows && (target is null || target.IsVirtual || exclusive ||
                 !System.Windows.Forms.Screen.AllScreens.Any(screen =>
@@ -2826,13 +2889,24 @@ public partial class MainWindow : Window
                 DisplayRecoveryJournal.WakeGuardianIfMissing();
                 throw new DisplayRecoveryInProgressException();
             }
-            var sameRetainedRoute = pending?.PreparedDeviceId is { } previousDevice
-                ? string.Equals(previousDevice, deviceId, StringComparison.OrdinalIgnoreCase) && pending.Exclusive == exclusive
-                : settingsMatch;
+            var extensionWasCapture = pending is { Phase: "AwaitingApplication", ManagedVirtual: { SuperScreen: false,
+                TargetDeviceId: not null } managed } &&
+                string.Equals(pending.PreparedDeviceId, managed.TargetDeviceId, StringComparison.OrdinalIgnoreCase);
+            // The guardian has retired the extension. Its previous runtime CCD identity
+            // is no longer a valid route for resuming the retained application.
+            var sameRetainedRoute = managedSuperScreen
+                ? pending?.ManagedVirtual?.SuperScreen == true && pending.Exclusive
+                : extensionWasCapture && !exclusive && target?.IsVirtual != true ||
+                    (pending?.PreparedDeviceId is { } previousDevice
+                        ? string.Equals(previousDevice, deviceId, StringComparison.OrdinalIgnoreCase) && pending.Exclusive == exclusive
+                        : settingsMatch);
             if (retained && !sameRetainedRoute) throw new RetainedDisplayRouteException();
             var before = DisplayTopologyService.CaptureDesktop();
             if (before.Paths.Length == 0) throw new InvalidOperationException("No recoverable desktop is available.");
-            if (width.HasValue && !DisplayTopologyService.ValidateDisplayMode(
+            if (managedSuperScreen && pending?.ManagedVirtual?.SuperScreen != true &&
+                !DisplayTopologyService.HasKnownPhysicalDisplay())
+                throw new InvalidOperationException("A verified physical display is required before opening Super Screen.");
+            if (width.HasValue && !managedSuperScreen && !DisplayTopologyService.ValidateDisplayMode(
                 DisplayTopologyService.ResolveDisplaySource(target!.DisplayName, target.FriendlyName),
                 width.Value, height!.Value, DisplayRequestContext.FramesPerSecond.Value ?? 60))
                 throw new InvalidOperationException("The selected target does not support this resolution and refresh rate.");
@@ -2856,6 +2930,11 @@ public partial class MainWindow : Window
             transactionStarted = true;
             await _sunshineApi.RegisterPreparedDisplayLeaseAsync(DisplayRequestContext.RequestId.Value!, DisplayRequestContext.Owner.Value!,
                 credential.Username, credential.Secret, cancellationToken, ready: false, mode: DisplayRequestContext.Mode.Value ?? "");
+            if (managedSuperScreen)
+            {
+                await PrepareManagedSuperScreenAsync(credential, width, height, scalePercent, idleDesktop, cancellationToken);
+                return true;
+            }
             if (!retained && pending == null && exclusive && target?.IsVirtual == true)
                 await DisplayRecoveryJournal.RetireObsoleteSuperScreenStateAsync(_sunshineApi, credential, target.DeviceId,
                     state.Displays.ToArray(), cancellationToken);
@@ -3304,7 +3383,7 @@ public partial class MainWindow : Window
 
     private async void CreateVirtualDisplay_Click(object sender, RoutedEventArgs e)
     {
-        if (_virtualDisplayBusy || _remoteDisplaySettingsBusy)
+        if (_virtualDisplayBusy || _remoteDisplaySettingsBusy || DisplayRecoveryJournal.Read()?.ManagedVirtual != null)
         {
             return;
         }
@@ -3354,7 +3433,7 @@ public partial class MainWindow : Window
 
     private async void DisableVirtualDisplay_Click(object sender, RoutedEventArgs e)
     {
-        if (_virtualDisplayBusy || _remoteDisplaySettingsBusy)
+        if (_virtualDisplayBusy || _remoteDisplaySettingsBusy || DisplayRecoveryJournal.Read()?.ManagedVirtual != null)
         {
             return;
         }

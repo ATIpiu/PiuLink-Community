@@ -72,7 +72,7 @@ Mac Host 同时监听 IPv4 和 IPv6。另一台 Mac 可以通过「我的设备 
 python3 apps/macos-client/installers/build-bundle.py ./artifacts/mac-build --runtime osx-arm64
 ```
 
-原生整合包需要 .NET 8 SDK、Go、Rust 和 macOS Swift 工具链。省略 `--runtime` 会构建 Apple Silicon 和 Intel 两种整合包，需安装 Rust 的 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 目标。从固定 Moonlight Qt 源码重建 Client 还需要 Xcode、Qt 的 qmake 与 macdeployqt。已有包含相应 Rust 模块的 PiuLinkStream.app 可通过 `--receiver-bundle` 重用。
+原生整合包需要 .NET 8 SDK、Rust 和 macOS Swift 工具链。省略 `--runtime` 会构建 Apple Silicon 和 Intel 两种整合包，需安装 Rust 的 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 目标。从固定 Moonlight Qt 源码重建 Client 还需要 Xcode、Qt 的 qmake 与 macdeployqt。已有包含相应 Rust 模块的 PiuLinkStream.app 可通过 `--receiver-bundle` 重用。
 
 重用接收器时，可通过 `--opus-archive <Moonlight Qt 检出>/libs/mac/lib/libopus.a` 加入 Host 环绕声编码器。该静态库需要包含所构建的架构。
 

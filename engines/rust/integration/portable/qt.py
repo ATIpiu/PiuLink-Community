@@ -33,6 +33,8 @@ def prepare(platform, source, build):
         shutil.copyfile(HERE / "piulink_client_render_color.h", stage / "piulink_client_render_color.h")
         shutil.copyfile(HERE / "piulink_client_soundio.h", stage / "piulink_client_soundio.h")
         shutil.copyfile(HERE / "piulink_client_termination.h", stage / "piulink_client_termination.h")
+        shutil.copyfile(HERE / "piulink_client_stream_bar.h", stage / "piulink_client_stream_bar.h")
+        shutil.copyfile(HERE / "piulink_client_headless_launch.h", stage / "piulink_client_headless_launch.h")
     src = stage / "src"
     shutil.copytree(common / "src", src, dirs_exist_ok=True)
     integrate(src, platform)

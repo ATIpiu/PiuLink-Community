@@ -11,8 +11,14 @@ public sealed class StreamClipboardSync(uint localSequence, uint? initialRemoteS
     // The caller runs one exchange at a time and supplies the platform's clipboard access.
     public Task PollAsync(uint currentLocalSequence, Func<uint, string?, Snapshot?> localClipboard,
         Func<uint?, string?, CancellationToken, Task<Snapshot?>> remoteClipboard, CancellationToken token) =>
-        PollAsync((sequence, text, _) => Task.FromResult(text is null && currentLocalSequence == sequence
-            ? new Snapshot(sequence, null, false) : localClipboard(sequence, text)), remoteClipboard, token);
+        PollAsync(currentLocalSequence, (sequence, text, _) => Task.FromResult(localClipboard(sequence, text)),
+            remoteClipboard, token);
+
+    public Task PollAsync(uint currentLocalSequence, Func<uint, string?, CancellationToken, Task<Snapshot?>> localClipboard,
+        Func<uint?, string?, CancellationToken, Task<Snapshot?>> remoteClipboard, CancellationToken token) =>
+        PollAsync((sequence, text, ct) => text is null && currentLocalSequence == sequence
+            ? Task.FromResult<Snapshot?>(new Snapshot(sequence, null, false))
+            : localClipboard(sequence, text, ct), remoteClipboard, token);
 
     public async Task PollAsync(Func<uint, string?, CancellationToken, Task<Snapshot?>> localClipboard,
         Func<uint?, string?, CancellationToken, Task<Snapshot?>> remoteClipboard, CancellationToken token)

@@ -155,6 +155,52 @@ impl Gate {
     }
 }
 
+fn change_owned_display(
+    host: &Host, obj: &Value,
+) -> Result<crate::owned_vdd_client::State> {
+    use crate::owned_vdd_client::{Action, State};
+    let values = obj.as_object().context("invalid virtual display request")?;
+    let action = match obj["action"].as_str() {
+        Some("status") if values.len() == 1 => Action::Status,
+        Some("enable") if values.len() == 3 => Action::Enable,
+        Some("disable") if values.len() == 1 => Action::Disable,
+        _ => anyhow::bail!("invalid virtual display command"),
+    };
+    let Some(client) = host.owned_vdd.as_ref() else {
+        if action == Action::Status { return Ok(State::Absent); }
+        anyhow::bail!("owned virtual display supervisor is unavailable");
+    };
+
+    match action {
+        Action::Status => client.request(action).map_err(Into::into),
+        Action::Disable => {
+            // A missing or already stopped device requires no privileged mutation.
+            let state = client.request(Action::Status)?;
+            if matches!(state, State::Absent | State::Disabled) {
+                return Ok(state);
+            }
+            ensure!(crate::display::safe_owned_monitor_detach()?,
+                "restore the physical display topology before stopping the owned virtual display");
+            client.request(action).map_err(Into::into)
+        }
+        Action::Enable => {
+            let id = obj["requestId"].as_str().context("missing display request ID")?;
+            ensure!(id.len() == 36 && uuid::Uuid::parse_str(id).is_ok(), "invalid display request ID");
+            let owner = digest(obj["owner"].as_str().context("missing owner")?)?;
+            let gate = host.gate.as_ref().context("device access is unavailable")?;
+            let grants = gate.0.lock().unwrap();
+            if grants.display.as_ref().is_some_and(|lease|
+                lease.id == id && lease.owner == owner && lease.expires > Instant::now()) {
+                ensure!(!host.sessions.display_busy(&owner), "another stream owns the desktop");
+                return client.request(action).map_err(Into::into);
+            }
+            drop(grants);
+            host.sessions.with_live_capture(id, &owner, |_| client.request(action).map_err(Into::into))
+        }
+    }
+}
+
+
 fn digest(s: &str) -> Result<[u8; 32]> {
     let mut result = [0; 32];
     hex::decode_to_slice(s, &mut result)?;
@@ -308,6 +354,9 @@ fn handle<R: BufRead>(
     let mut headers = [httparse::EMPTY_HEADER; 40];
     let mut req = httparse::Request::new(&mut headers);
     ensure!(req.parse(&data)?.is_complete(), "incomplete headers");
+    let raw_target = req.path.unwrap_or_default();
+    let (route_path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let req_path = (!route_path.is_empty()).then_some(route_path);
     let field = |name: &str| -> Result<Option<&str>> {
         let mut matches = req
             .headers
@@ -320,16 +369,16 @@ fn handle<R: BufRead>(
             .transpose()?
             .map(str::trim))
     };
-    let upload_cover = req.method == Some("POST") && req.path == Some("/api/covers/upload");
+    let upload_cover = req.method == Some("POST") && req_path == Some("/api/covers/upload");
     let cover_limit = crate::app_catalog::cover_upload::MAX_REQUEST;
     let discard_cover_body = |input: &mut R| -> Result<()> {
         // Drain valid framing before closing a rejected Windows TLS connection.
         // The bounded discard does not retain unauthorized payloads in memory.
         transfer_body(input, field("Content-Length")?, field("Transfer-Encoding")?, cover_limit, &mut io::sink())
     };
-    let change_password = req.method == Some("POST") && req.path == Some("/api/password");
-    let submit_pin = req.method == Some("POST") && req.path == Some("/api/pin");
-    let csrf_token = req.method == Some("GET") && req.path == Some("/api/csrf-token");
+    let change_password = req.method == Some("POST") && req_path == Some("/api/password");
+    let submit_pin = req.method == Some("POST") && req_path == Some("/api/pin");
+    let csrf_token = req.method == Some("GET") && req_path == Some("/api/csrf-token");
     if host.gate.is_none() && !submit_pin && !csrf_token {
         return Ok((404, json!({"status":false})).into());
     }
@@ -337,14 +386,14 @@ fn handle<R: BufRead>(
         .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
     let password_body = change_password
         .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
-    let save_app = req.method == Some("POST") && req.path == Some("/api/apps");
-    let save_config = req.method == Some("POST") && req.path == Some("/api/config");
-    let restart_route = req.method == Some("POST") && req.path == Some("/api/restart");
-    let client_change = req.path.filter(|path| req.method == Some("POST") &&
+    let save_app = req.method == Some("POST") && req_path == Some("/api/apps");
+    let save_config = req.method == Some("POST") && req_path == Some("/api/config");
+    let restart_route = req.method == Some("POST") && req_path == Some("/api/restart");
+    let client_change = req_path.filter(|path| req.method == Some("POST") &&
         matches!(*path, "/api/clients/update" | "/api/clients/unpair" | "/api/clients/unpair-all"));
     let clear_clients = client_change == Some("/api/clients/unpair-all");
-    let reset_display = req.method == Some("POST") && req.path == Some("/api/reset-display-device-persistence");
-    let install_gamepad_driver = req.method == Some("POST") && req.path == Some("/api/vigembus/install");
+    let reset_display = req.method == Some("POST") && req_path == Some("/api/reset-display-device-persistence");
+    let install_gamepad_driver = req.method == Some("POST") && req_path == Some("/api/vigembus/install");
     // Consume known, bounded management bodies before closing rejected connections.
     let body = (save_app || save_config || restart_route || client_change.is_some()).then(|| {
         let length = field("Content-Length")?;
@@ -384,6 +433,21 @@ fn handle<R: BufRead>(
         }
         Ok(None)
     };
+    if req.method == Some("POST") && req_path == Some("/api/piulink/virtual-display") {
+        if let Some(rejection) = mutation_rejection()? { return Ok(rejection); }
+        admin_password::require_json(field("Content-Type")?)?;
+        let body = read_body_limited(r, field("Content-Length")?, field("Transfer-Encoding")?, 512)?;
+        let request = serde_json::from_slice(&body)?;
+        let result = change_owned_display(host, &request);
+        let (status, value) = match result {
+            Ok(state) => (200, json!({"status":true,"available":state.available(),"enabled":state.enabled()})),
+            Err(error) => {
+                eprintln!("Owned virtual display: {error:#}");
+                (409, json!({"status":false,"error":"managed_virtual_display_unavailable"}))
+            }
+        };
+        return Ok(Response(status, Body::Json { value, deny_frames: true }));
+    }
     if install_gamepad_driver {
         if let Some(rejection) = mutation_rejection()? {
             return Ok(rejection);
@@ -431,16 +495,14 @@ fn handle<R: BufRead>(
         return Ok(Response(status, Body::Json { value, deny_frames: true }));
     }
     if req.method == Some("GET") {
-        let target = req.path.unwrap_or_default();
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        if path == "/api/logs" {
+        if route_path == "/api/logs" {
             return Ok(Response(200, Body::Text(host.sessions.diagnostics().snapshot())));
         }
-        if path == "/api/browse" {
+        if route_path == "/api/browse" {
             let (status, value) = crate::admin_browse::response(query);
             return Ok(Response(status, Body::Json { value, deny_frames: true }));
         }
-        if let Some(index) = req.path.and_then(|path| path.strip_prefix("/api/covers/"))
+        if let Some(index) = req_path.and_then(|path| path.strip_prefix("/api/covers/"))
             .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
         {
             return Ok(match host.catalog.cover(index) {
@@ -449,7 +511,7 @@ fn handle<R: BufRead>(
                 Err(error) => (400, json!({"status":false,"status_code":400,"error":error.to_string()})).into(),
             });
         }
-        return Ok(match req.path {
+        return Ok(match req_path {
             Some("/api/csrf-token") => {
                 if !origins_allowed()? {
                     return Ok((403, json!({"status":false})).into());
@@ -463,7 +525,7 @@ fn handle<R: BufRead>(
                 (
                     200,
                     json!({"activeStreams":playing,"currentApplicationId":current_app.unwrap_or(0),
-                    "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
+                    "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::management_displays()}),
                 )
             }
             Some("/api/config") => (200, host.catalog.configuration()?),
@@ -522,9 +584,8 @@ fn handle<R: BufRead>(
             && crate::display_persistence::reset(host.identity.profile()).is_ok();
         return Ok((200, json!({"status":status})).into());
     }
-    let close_app = req.method == Some("POST") && req.path == Some("/api/apps/close");
-    let delete_app = req
-        .path
+    let close_app = req.method == Some("POST") && req_path == Some("/api/apps/close");
+    let delete_app = req_path
         .filter(|_| req.method == Some("DELETE"))
         .and_then(|path| path.strip_prefix("/api/apps/"))
         .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()));
@@ -610,7 +671,7 @@ fn handle<R: BufRead>(
     }
     if req.method != Some("POST")
         || !matches!(
-            req.path,
+            req_path,
             Some("/api/piulink/device-access" | "/api/piulink/prepared")
         )
     {
@@ -627,7 +688,7 @@ fn handle<R: BufRead>(
     let obj: Value = serde_json::from_slice(&data)?;
     let get = |k: &str| obj[k].as_str().context("missing device-access field");
     let gate = host.gate.as_ref().context("device access is unavailable")?;
-    if req.path == Some("/api/piulink/prepared") {
+    if req_path == Some("/api/piulink/prepared") {
         let owner = digest(obj["owner"].as_str().context("missing owner")?)?;
         if obj["action"] == "check-live-session" {
             let id = get("requestId")?;
@@ -773,7 +834,7 @@ pub fn start(host: Arc<Host>, listener: TcpListener, credentials: CredentialMode
     Ok(())
 }
 #[cfg(test)]
-#[path = "../audit/admin-password/managed_wire.rs"]
+#[path = "tests/admin_managed_wire.rs"]
 mod managed_wire;
 
 #[cfg(test)]

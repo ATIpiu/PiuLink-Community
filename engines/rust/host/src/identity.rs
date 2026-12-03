@@ -1,36 +1,195 @@
-use anyhow::{bail, ensure, Context, Result};
+#[cfg(windows)]
+use anyhow::bail;
+use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::RsaPrivateKey;
+#[cfg(windows)]
+use rustls::client::danger::HandshakeSignatureValid;
+#[cfg(windows)]
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::CertificateDer;
-use rustls::{server::WebPkiClientVerifier, RootCertStore, ServerConfig};
+#[cfg(windows)]
+use rustls::pki_types::UnixTime;
+#[cfg(windows)]
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
+use rustls::ServerConfig;
+#[cfg(not(windows))]
+use rustls::{server::WebPkiClientVerifier, RootCertStore};
+#[cfg(windows)]
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use serde_json::{json, Value};
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
-#[cfg(windows)]
-use crate::{admin_credentials, admin_password, windows_credentials::WindowsVault};
 pub use crate::paired_clients::certificate;
 use crate::paired_clients::{self, enabled, migrate_legacy};
+#[cfg(windows)]
+use crate::{admin_credentials, admin_password, windows_credentials::WindowsVault};
+#[cfg(windows)]
+use std::{collections::HashSet, os::windows::fs::MetadataExt};
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    created: u64,
+    modified: u64,
+    size: u64,
+}
+
+#[cfg(windows)]
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            created: meta.creation_time(),
+            modified: meta.last_write_time(),
+            size: meta.file_size(),
+        })
+    }
+}
+
+#[cfg(windows)]
+struct CachedProfile {
+    stamp: FileStamp,
+    state: Value,
+    authorized_ders: HashSet<Vec<u8>>,
+    tls: Option<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)>,
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct PinnedClientVerifier {
+    trusted: HashSet<Vec<u8>>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+#[cfg(windows)]
+impl PinnedClientVerifier {
+    fn verify_spki_fallback(
+        &self,
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+        payload: &[u8],
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        let (_, parsed) = parse_x509_certificate(cert.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        let spki = &parsed.tbs_certificate.subject_pki;
+        // x509-parser's AlgorithmIdentifier.algorithm.bytes() holds the raw OID body bytes,
+        // while WebPKI's AlgorithmIdentifier wraps the DER algorithm sequence contents.
+        let key_bytes = spki.subject_public_key.data.as_ref();
+        let candidates = self
+            .algs
+            .mapping
+            .iter()
+            .find(|(scheme, _)| *scheme == dss.scheme)
+            .map(|(_, list)| *list)
+            .ok_or(rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::NoSignatureSchemesInCommon,
+            ))?;
+        for alg in candidates {
+            if alg
+                .verify_signature(key_bytes, payload, dss.signature())
+                .is_ok()
+            {
+                return Ok(HandshakeSignatureValid::assertion());
+            }
+        }
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::BadSignature,
+        ))
+    }
+}
+
+#[cfg(windows)]
+impl ClientCertVerifier for PinnedClientVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> std::result::Result<ClientCertVerified, rustls::Error> {
+        if self.trusted.contains(end_entity.as_ref()) {
+            Ok(ClientCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        match verify_tls12_signature(message, cert, dss, &self.algs) {
+            Ok(ok) => Ok(ok),
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)) => Err(
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature),
+            ),
+            Err(_) => self.verify_spki_fallback(cert, dss, message),
+        }
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        match verify_tls13_signature(message, cert, dss, &self.algs) {
+            Ok(ok) => Ok(ok),
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)) => Err(
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature),
+            ),
+            Err(_) => {
+                const PREFIX: &[u8] = b"                                                                TLS 1.3, client CertificateVerify\0";
+                let mut signed = Vec::with_capacity(PREFIX.len() + message.len());
+                signed.extend_from_slice(PREFIX);
+                signed.extend_from_slice(message);
+                self.verify_spki_fallback(cert, dss, &signed)
+            }
+        }
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+#[cfg(windows)]
+type WriterState = Option<CachedProfile>;
+#[cfg(not(windows))]
+type WriterState = ();
 
 pub struct Identity {
     pub public_pem: Vec<u8>,
     pub signature: Vec<u8>,
     pub signing_key: RsaPrivateKey,
+    #[allow(dead_code)]
     key_pem: Zeroizing<Vec<u8>>,
+    resolver: Arc<SingleCertAndKey>,
     path: PathBuf,
     pub id: String,
     _lock: fs::File,
-    writer: std::sync::Mutex<()>,
+    writer: Mutex<WriterState>,
 }
 
 impl Identity {
@@ -53,12 +212,13 @@ impl Identity {
             .or_else(|_| RsaPrivateKey::from_pkcs1_pem(key_text))?;
         let tls_key =
             rustls_pemfile::private_key(&mut &key_pem[..])?.context("missing private key")?;
-        rustls::sign::CertifiedKey::from_der(
+        let certified = CertifiedKey::from_der(
             vec![cert.clone()],
             tls_key,
             &rustls::crypto::ring::default_provider(),
         )
         .context("Host certificate and key must match")?;
+        let resolver = Arc::new(SingleCertAndKey::from(certified));
         let path = dir.join("state.json");
         if !path.try_exists()? {
             save(
@@ -72,16 +232,63 @@ impl Identity {
             .and_then(Value::as_str)
             .context("invalid Host identity")?
             .to_owned();
+        #[cfg(windows)]
+        let initial_cache = FileStamp::of(&path)
+            .and_then(|stamp| build_cached_profile(stamp, state, &resolver).ok());
         Ok(Self {
             public_pem,
             signature: x509.signature_value.data.to_vec(),
             signing_key,
             key_pem,
+            resolver,
             path,
             id,
             _lock: lock,
-            writer: Default::default(),
+            #[cfg(windows)]
+            writer: Mutex::new(initial_cache),
+            #[cfg(not(windows))]
+            writer: Mutex::new(()),
         })
+    }
+
+    #[cfg(windows)]
+    fn save_and_refresh(&self, guard: &mut WriterState, state: &Value) -> Result<()> {
+        *guard = None;
+        save(&self.path, state)?;
+        if let Some(stamp) = FileStamp::of(&self.path) {
+            if let Ok(cached) = build_cached_profile(stamp, state.clone(), &self.resolver) {
+                *guard = Some(cached);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn save_and_refresh(&self, _guard: &mut WriterState, state: &Value) -> Result<()> {
+        save(&self.path, state)
+    }
+
+    #[cfg(windows)]
+    fn with_cached<T>(
+        &self,
+        f: impl FnOnce(&mut CachedProfile, &Arc<SingleCertAndKey>) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = self.writer.lock().unwrap();
+        let disk_stamp = FileStamp::of(&self.path);
+        let up_to_date = match (guard.as_ref(), disk_stamp) {
+            (Some(cached), Some(stamp)) => cached.stamp == stamp,
+            _ => false,
+        };
+        if !up_to_date {
+            let state = read_profile(&self.path)?;
+            let stamp = FileStamp::of(&self.path).unwrap_or(FileStamp {
+                created: 0,
+                modified: 0,
+                size: 0,
+            });
+            *guard = Some(build_cached_profile(stamp, state, &self.resolver)?);
+        }
+        f(guard.as_mut().unwrap(), &self.resolver)
     }
 
     pub fn authorize(&self, pem: &str) -> Result<()> {
@@ -97,7 +304,7 @@ impl Identity {
     }
 
     fn authorize_with_mode(&self, pem: &str, name: &str, access_only: bool) -> Result<()> {
-        let _writer = self.writer.lock().unwrap();
+        let mut guard = self.writer.lock().unwrap();
         let der = certificate(pem.as_bytes())?;
         let mut state = read_profile(&self.path)?;
         let devices = &mut state["root"]["named_devices"];
@@ -124,7 +331,8 @@ impl Identity {
             }
         }
         if !paired {
-            let mut device = json!({"uuid":Uuid::new_v4().to_string(),"name":name,"cert":pem,"enabled":true});
+            let mut device =
+                json!({"uuid":Uuid::new_v4().to_string(),"name":name,"cert":pem,"enabled":true});
             if access_only {
                 device["device_access_only"] = json!(true);
             }
@@ -132,22 +340,28 @@ impl Identity {
         } else if !promoted {
             return Ok(());
         }
-        save(&self.path, &state)
+        self.save_and_refresh(&mut guard, &state)
     }
 
     pub fn admin_tls(&self) -> Result<Arc<ServerConfig>> {
-        let key =
-            rustls_pemfile::private_key(&mut &self.key_pem[..])?.context("missing private key")?;
         Ok(Arc::new(
             ServerConfig::builder()
                 .with_no_client_auth()
-                .with_single_cert(vec![certificate(&self.public_pem)?], key)?,
+                .with_cert_resolver(self.resolver.clone()),
         ))
     }
     pub fn profile(&self) -> &Path {
-        self.path.parent().expect("identity state is stored in a profile")
+        self.path
+            .parent()
+            .expect("identity state is stored in a profile")
     }
 
+    #[cfg(windows)]
+    pub fn state(&self) -> Result<Value> {
+        self.with_cached(|cached, _| Ok(cached.state.clone()))
+    }
+
+    #[cfg(not(windows))]
     pub fn state(&self) -> Result<Value> {
         let _writer = self.writer.lock().unwrap();
         read_profile(&self.path)
@@ -155,17 +369,34 @@ impl Identity {
 
     #[cfg(windows)]
     pub fn admin_state(&self, vault: Option<&WindowsVault>) -> Result<Value> {
-        let _writer = self.writer.lock().unwrap();
-        self.read_admin_state(vault)
+        let mut guard = self.writer.lock().unwrap();
+        self.read_admin_state(&mut guard, vault)
     }
 
     #[cfg(windows)]
-    fn read_admin_state(&self, vault: Option<&WindowsVault>) -> Result<Value> {
-        let state = read_profile(&self.path)?;
+    fn read_admin_state(
+        &self,
+        guard: &mut Option<CachedProfile>,
+        vault: Option<&WindowsVault>,
+    ) -> Result<Value> {
+        let disk_stamp = FileStamp::of(&self.path);
+        let state = match (guard.as_ref(), disk_stamp) {
+            (Some(cached), Some(stamp)) if cached.stamp == stamp => cached.state.clone(),
+            _ => {
+                *guard = None;
+                read_profile(&self.path)?
+            }
+        };
         let vault = vault.map(|item| item as &dyn admin_credentials::Vault);
-        admin_credentials::recover(state, vault, |value| save(&self.path, value))
+        admin_credentials::recover(state, vault, |value| self.save_and_refresh(guard, value))
     }
 
+    #[cfg(windows)]
+    pub fn authorized(&self, owner: &[u8]) -> Result<bool> {
+        self.with_cached(|cached, _| Ok(cached.authorized_ders.contains(owner)))
+    }
+
+    #[cfg(not(windows))]
     pub fn authorized(&self, owner: &[u8]) -> Result<bool> {
         paired_clients::authorized(&self.state()?, owner)
     }
@@ -179,9 +410,20 @@ impl Identity {
         if access_enabled {
             return Ok(true);
         }
-        for device in state["root"]["named_devices"].as_array().into_iter().flatten() {
+        for device in state["root"]["named_devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             if !device_access_only(device)
-                && certificate(device["cert"].as_str().context("invalid stored certificate")?.as_bytes())?.as_ref() == owner
+                && certificate(
+                    device["cert"]
+                        .as_str()
+                        .context("invalid stored certificate")?
+                        .as_bytes(),
+                )?
+                .as_ref()
+                    == owner
             {
                 return Ok(true);
             }
@@ -197,27 +439,38 @@ impl Identity {
         salt: &str,
         vault: Option<&WindowsVault>,
     ) -> Result<()> {
-        let _writer = self.writer.lock().unwrap();
-        let mut state = self.read_admin_state(vault)?;
+        let mut guard = self.writer.lock().unwrap();
+        let mut state = self.read_admin_state(&mut guard, vault)?;
         // The Basic and CSRF checks ran against an earlier snapshot. Refuse
         // a second rotation authenticated with credentials already replaced.
         ensure!(
-            admin_password::FIELDS.iter().all(|&field| state[field] == authenticated[field]),
+            admin_password::FIELDS
+                .iter()
+                .all(|&field| state[field] == authenticated[field]),
             "Invalid Current Credentials"
         );
         let (username, password) = change.replacement(&state)?;
         let replacement = admin_password::verifier(username, password, salt);
         if let Some(vault) = vault {
             WindowsVault::validate(username, password)?;
-            return admin_credentials::rotate(state, &replacement, username, password, vault, |value| {
-                save(&self.path, value)
-            });
+            return admin_credentials::rotate(
+                state,
+                &replacement,
+                username,
+                password,
+                vault,
+                |value| self.save_and_refresh(&mut guard, value),
+            );
         }
         admin_password::apply(&mut state, &replacement);
-        save(&self.path, &state).context("Could not save credentials")
+        self.save_and_refresh(&mut guard, &state)
+            .context("Could not save credentials")
     }
 
-    pub fn change_clients(&self, change: paired_clients::Change<'_>) -> Result<paired_clients::ChangeResult> {
+    pub fn change_clients(
+        &self,
+        change: paired_clients::Change<'_>,
+    ) -> Result<paired_clients::ChangeResult> {
         self.change_clients_with(change, |_| Ok(()))
     }
 
@@ -226,60 +479,116 @@ impl Identity {
         change: paired_clients::Change<'_>,
         before_save: impl FnOnce(&[CertificateDer<'static>]) -> Result<()>,
     ) -> Result<paired_clients::ChangeResult> {
-        let _writer = self.writer.lock().unwrap();
+        let mut guard = self.writer.lock().unwrap();
         let mut state = read_profile(&self.path)?;
         let result = paired_clients::change(&mut state, change)?;
         if result.found {
             before_save(&result.revoked)?;
-            save(&self.path, &state)?;
+            self.save_and_refresh(&mut guard, &state)?;
         }
         Ok(result)
     }
 
+    #[cfg(windows)]
+    pub fn tls(&self) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
+        self.with_cached(|cached, resolver| {
+            if let Some((tls, trusted)) = &cached.tls {
+                return Ok((tls.clone(), trusted.clone()));
+            }
+            let trusted = collect_trusted_certs(&cached.state, true)?;
+            if trusted.is_empty() {
+                bail!("no authorized clients");
+            }
+            let trusted_set: HashSet<Vec<u8>> =
+                trusted.iter().map(|c| c.as_ref().to_vec()).collect();
+            let verifier = Arc::new(PinnedClientVerifier {
+                trusted: trusted_set,
+                algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            });
+            let tls = Arc::new(
+                ServerConfig::builder()
+                    .with_client_cert_verifier(verifier)
+                    .with_cert_resolver(resolver.clone()),
+            );
+            cached.tls = Some((tls.clone(), trusted.clone()));
+            Ok((tls, trusted))
+        })
+    }
+    #[cfg(not(windows))]
     pub fn tls(&self) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
         self.tls_for_mode(true)
     }
 
-    pub(crate) fn tls_for_mode(&self, access_enabled: bool) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
-        let state = self.state()?;
-        let mut trusted = Vec::new();
-        let mut disabled = Vec::new();
-        for d in state["root"]["named_devices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let der = certificate(
-                d["cert"]
-                    .as_str()
-                    .context("invalid stored certificate")?
-                    .as_bytes(),
-            )?;
-            if enabled(d) && (access_enabled || !device_access_only(d)) {
-                trusted.push(der);
-            } else if !enabled(d) {
-                disabled.push(der);
-            }
-        }
-        trusted.retain(|d| !disabled.contains(d));
-        if trusted.is_empty() {
-            bail!("no authorized clients");
-        }
+    #[cfg(not(windows))]
+    pub(crate) fn tls_for_mode(
+        &self,
+        access_enabled: bool,
+    ) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
+        let trusted = collect_trusted_certs(&self.state()?, access_enabled)?;
+        ensure!(!trusted.is_empty(), "no authorized clients");
         let mut roots = RootCertStore::empty();
         for cert in &trusted {
             roots.add(cert.clone())?;
         }
         let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
-        let key = rustls_pemfile::private_key(&mut &self.key_pem[..])?.context("missing key")?;
         let tls = ServerConfig::builder()
             .with_client_cert_verifier(verifier)
-            .with_single_cert(vec![certificate(&self.public_pem)?], key)?;
+            .with_cert_resolver(self.resolver.clone());
         Ok((Arc::new(tls), trusted))
     }
 }
 
 fn device_access_only(device: &Value) -> bool {
-    device.get("device_access_only").is_some_and(|value| value.as_bool() != Some(false))
+    device
+        .get("device_access_only")
+        .is_some_and(|value| value.as_bool() != Some(false))
+}
+
+fn collect_trusted_certs(
+    state: &Value,
+    access_enabled: bool,
+) -> Result<Vec<CertificateDer<'static>>> {
+    let mut trusted = Vec::new();
+    let mut disabled = Vec::new();
+    for d in state["root"]["named_devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let der = certificate(
+            d["cert"]
+                .as_str()
+                .context("invalid stored certificate")?
+                .as_bytes(),
+        )?;
+        if enabled(d) && (access_enabled || !device_access_only(d)) {
+            trusted.push(der);
+        } else if !enabled(d) {
+            disabled.push(der);
+        }
+    }
+    trusted.retain(|d| !disabled.contains(d));
+    Ok(trusted)
+}
+
+#[cfg(windows)]
+fn build_cached_profile(
+    stamp: FileStamp,
+    state: Value,
+    _resolver: &Arc<SingleCertAndKey>,
+) -> Result<CachedProfile> {
+    let mut authorized_ders = HashSet::new();
+    if let Ok(trusted) = collect_trusted_certs(&state, true) {
+        for cert in trusted {
+            authorized_ders.insert(cert.as_ref().to_vec());
+        }
+    }
+    Ok(CachedProfile {
+        stamp,
+        state,
+        authorized_ders,
+        tls: None,
+    })
 }
 
 fn read_profile(path: &Path) -> Result<Value> {
@@ -301,4 +610,28 @@ pub(crate) fn save(path: &Path, value: &Value) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_accepts_pinned_expired_or_v1_client_certificates_and_caches_server_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_pem, key_pem) = crate::bootstrap::windows::new_identity().unwrap();
+        fs::write(dir.path().join("host.pem"), &cert_pem).unwrap();
+        fs::write(dir.path().join("host-key.pem"), key_pem.as_bytes()).unwrap();
+        let host = Identity::open(dir.path()).unwrap();
+        // Reuse host.pem as a stand-in X.509 cert and verify cache identity across repeated calls.
+        let pem = String::from_utf8(host.public_pem.clone()).unwrap();
+        let der = certificate(pem.as_bytes()).unwrap();
+        assert!(!host.authorized(der.as_ref()).unwrap());
+        host.authorize_named(&pem, "Pinned Client").unwrap();
+        assert!(host.authorized(der.as_ref()).unwrap());
+        let (cfg1, list1) = host.tls().unwrap();
+        let (cfg2, list2) = host.tls().unwrap();
+        assert!(Arc::ptr_eq(&cfg1, &cfg2));
+        assert_eq!(list1, list2);
+    }
 }

@@ -17,22 +17,24 @@ internal static partial class FileTransferSender
     internal static async Task SendToPeerAsync(Stream input, long size, string filename, string deviceId,
         string transferToken, string fingerprint, IEnumerable<string> addresses, X509Certificate2 identity,
         Func<X509Certificate?, bool> isPaired, CancellationToken token, IProgress<(long Sent, long Total)>? progress = null,
-        IEnumerable<int>? tunnelPorts = null)
+        IEnumerable<int>? tunnelPorts = null, int receiverPort = TransferPort, bool directory = false)
     {
-        if (size is < 0 or > MaximumFileBytes) throw new IOException("文件不能超过 2 GiB。");
+        var maximum = TransferLimit(directory);
+        if (size < 0 || size > maximum) throw new IOException(directory ? "单个文件夹不能超过 16 GiB。" : "文件不能超过 2 GiB。");
         var endpoints = (tunnelPorts ?? []).Select(port => new IPEndPoint(IPAddress.Loopback, port))
             .Concat(addresses.Where(address => IPAddress.TryParse(address, out _))
-                .Select(address => new IPEndPoint(IPAddress.Parse(address), TransferPort)));
+                .Select(address => new IPEndPoint(IPAddress.Parse(address), receiverPort)));
         var connection = await ConnectToKnownAddressAsync(endpoints, fingerprint, identity, isPaired, token).ConfigureAwait(false);
         using var socket = connection.Client;
         await using var stream = connection.Stream;
         socket.NoDelay = true;
         socket.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-        await SendPayloadAsync(stream, input, size, filename, deviceId, transferToken, token, progress).ConfigureAwait(false);
+        await SendPayloadAsync(stream, input, size, filename, deviceId, transferToken, token, progress, directory).ConfigureAwait(false);
     }
 
     internal static async Task SendPayloadAsync(SslStream stream, Stream input, long size, string filename,
-        string deviceId, string transferToken, CancellationToken token, IProgress<(long Sent, long Total)>? progress = null)
+        string deviceId, string transferToken, CancellationToken token, IProgress<(long Sent, long Total)>? progress = null,
+        bool directory = false)
     {
         var device = Encoding.UTF8.GetBytes(deviceId);
         var secret = Encoding.UTF8.GetBytes(transferToken);
@@ -42,7 +44,12 @@ internal static partial class FileTransferSender
         if (name.Length is < 1 or > 512) throw new IOException("文件名过长。");
         using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
         var header = new byte[22];
-        Encoding.ASCII.GetBytes("PIULINK1").CopyTo(header, 0);
+#if WINDOWS
+        (directory ? DirectoryFileTransfer.Magic : "PIULINK1"u8).CopyTo(header);
+#else
+        if (directory) throw new NotSupportedException("当前发送端不支持文件夹传输。");
+        "PIULINK1"u8.CopyTo(header);
+#endif
         BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(8), (ushort)device.Length);
         BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(10), (ushort)secret.Length);
         BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(12), (ushort)name.Length);
@@ -73,15 +80,29 @@ internal static partial class FileTransferSender
             await stream.FlushAsync(idle.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        { throw new IOException("传输连续 2 分钟没有进展，已中止连接；请检查网络和对方设备的存储空间。"); }
+        { throw new IOException("传输连续 2 分钟没有进展，连接已中止。请检查网络和接收设备的存储空间。"); }
         var ack = new byte[1];
+#if WINDOWS
+        idle.CancelAfter(directory ? DirectoryFileTransfer.SaveTimeout : TimeSpan.FromMinutes(3));
+#else
         idle.CancelAfter(TimeSpan.FromMinutes(3));
+#endif
         try { await stream.ReadExactlyAsync(ack, idle.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        { throw new IOException("未收到对方的保存确认。可以重试，新版接收端会校验已经保存的内容。"); }
+        { throw new IOException("未收到对方的保存确认。请先核对接收设备上的文件，再决定是否重试。"); }
         catch (EndOfStreamException)
-        { throw new IOException("对方关闭连接且没有返回保存确认。请检查接收日志和存储空间。"); }
-        if (ack[0] != 1) throw new IOException("对方未能保存文件，请检查接收日志。");
+        { throw new IOException("对方关闭连接且尚未确认保存。请检查接收日志和存储空间。"); }
+        if (ack[0] != 1) throw new IOException("对方拒绝或无法保存文件，请检查接收日志。");
+    }
+
+    private static long TransferLimit(bool directory)
+    {
+        if (!directory) return MaximumFileBytes;
+#if WINDOWS
+        return DirectoryFileTransfer.MaximumBytes;
+#else
+        throw new NotSupportedException("当前发送端不支持文件夹传输。");
+#endif
     }
 
     private static async Task<(TcpClient Client, SslStream Stream)> ConnectToKnownAddressAsync(
@@ -115,7 +136,7 @@ internal static partial class FileTransferSender
                     lastError = error;
                 }
             }
-            throw new IOException("无法通过当前 P2P 连接或已保存的网络地址连接手机。请确认手机上的 PiuLink 接收服务正在运行。", lastError);
+            throw new IOException("无法连接对方的文件接收服务。请确认接收设备已打开 PiuLink 的文件接收。", lastError);
         }
         finally
         {

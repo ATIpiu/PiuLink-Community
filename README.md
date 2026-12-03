@@ -18,14 +18,14 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.235](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.235) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.357](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.357) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.240](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.240) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.358](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.358) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
 | Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
 
-Android 0.3.357 改进 P2P 后台保活和返回应用时的在线显示，新增 HyperOS 省电设置提示，并修正手动添加电脑、系统分享、日志界面和公告语言。Windows 0.2.235 调整 NVIDIA 被控端的关键帧和静止画面发送策略，减少高帧率串流时细字周期性变糊的现象，并修正 SDR 桌面的亮度曲线标记。
+Android 0.3.358 与 Windows 0.2.240 全面统一至纯 Rust 直连隧道与增量更新引擎，移除 Go 运行时依赖；Windows 切换至单轨纯 Rust 串流引擎与原生 Rust 控制端并精简安装包体积。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。
@@ -56,13 +56,13 @@ Windows 主链路和 Android 已有真机串流验证。直连邀请在部分家
 
 | 入口 | 内容 |
 | --- | --- |
-| [Windows 整合版](apps/windows-suite/README.md) · [Windows Host](apps/windows-host/README.md) · [串流引擎](apps/stream-engine/README.md) | 主机源码、引擎固定版本及补丁、安装器和验证脚本 |
-| [Windows Client](apps/windows-client/README.md) · [命令行](docs/CLI.md) | Windows 客户端、Qt 引擎集成、配对与串流命令 |
+| [Windows 整合版](apps/windows-suite/README.md) · [Windows Host](apps/windows-host/README.md) · [串流引擎](engines/rust/host/README.md) | 主机源码、引擎固定版本及补丁、安装器和验证脚本 |
+| [Windows Client](apps/windows-client/README.md) · [命令行](docs/CLI.md) | Windows 控制端、原生播放器、配对与串流命令 |
 | [Android](apps/android/README.md) | 随仓库提供的 Android 源码、原生依赖和签名构建入口 |
 | [Linux Host](apps/linux-host/README.md) · [Linux Client](apps/linux-client/README.md) · [macOS](apps/macos-client/README.md) · [iPhone](apps/ios-client/README.md) | 平台要求、实现及打包入口 |
-| [共享客户端库](packages/client-core/README.md) · [直连传输](packages/direct-tunnel) · [邀请服务](services/rendezvous) | 主机记录、连接协议、客户端与服务端实现 |
+| [共享客户端库](packages/client-core/README.md) · [直连传输](engines/rust/tunnel/README.md) · [邀请服务](services/rendezvous) | 主机记录、连接协议、客户端与服务端实现 |
 
-在 Windows 安装 .NET 8 SDK、PowerShell 7 和 Go（直连传输使用 Go 1.26.6 工具链）后，从仓库根目录执行：
+在 Windows 安装 .NET 8 SDK、PowerShell 7 和 Rust 工具链后，从仓库根目录执行：
 
 ```powershell
 pwsh ./tools/Check-Project.ps1

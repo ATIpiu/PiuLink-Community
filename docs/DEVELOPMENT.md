@@ -13,7 +13,7 @@ pwsh ./tools/Check-Project.ps1 -Build -Tests
 
 ```powershell
 dotnet build apps/windows-host/PiuLink.Host.sln -c Release
-dotnet build apps/windows-client/PiuLink.Client.sln -c Release
+pwsh ./apps/windows-client/installers/Build-Client.ps1 -Configuration Release -SkipArchive
 dotnet build apps/macos-client/src/PiuLink.Mac/PiuLink.Mac.csproj -c Release
 dotnet run --project packages/client-core/tests/PiuLink.Client.Core.Tests -c Release
 ```
@@ -27,7 +27,6 @@ Android 工程在本仓库的 `piulink-android/`。修改过的 moonlight-common
 准备 JDK（本项目开发环境使用 21）、Android SDK 36、NDK 27.0.12077973 和 Go 工具链。在 Android 工程的本地 `local.properties` 中设置 `sdk.dir`，用自己的签名密钥配置发行构建。从主工程根目录运行：
 
 ```powershell
-pwsh ./packages/direct-tunnel/build.ps1 -Android
 cd piulink-android
 .\gradlew.bat :app:verifyReleaseSigningConfiguration :app:testNonRootReleaseUnitTest :app:lintNonRootRelease :app:assembleNonRootRelease
 ```
@@ -44,7 +43,7 @@ cd piulink-android
 
 | 目标 | 入口 |
 | --- | --- |
-| Windows 集成 Host | [引擎、安装器与验证](../apps/stream-engine/README.md) |
+| Windows 集成 Host | [引擎、安装器与验证](../engines/rust/host/README.md) |
 | Windows Client | [Windows 客户端](../apps/windows-client/README.md) |
 | macOS | [Mac 客户端](../apps/macos-client/README.md) |
 | Linux Host / Client | [主机端](../apps/linux-host/README.md) · [客户端](../apps/linux-client/README.md) |

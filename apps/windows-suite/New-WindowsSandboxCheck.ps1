@@ -16,7 +16,9 @@ $inputs = Join-Path $work 'input'
 $results = Join-Path $work 'results'
 $null = New-Item -ItemType Directory -Path $inputs, $results
 Copy-Item -LiteralPath $installer.FullName -Destination (Join-Path $inputs 'PiuLink-Windows.exe')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Test-WindowsSandboxInstall.ps1') -Destination $inputs
+$testName = 'Test-WindowsSandboxInstall.ps1'
+$testScript = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $testName))
+[IO.File]::WriteAllText((Join-Path $inputs $testName), $testScript, [Text.UTF8Encoding]::new($true))
 $version | Set-Content -LiteralPath (Join-Path $inputs 'suite-version.txt') -Encoding ascii
 
 $inputXml = [Security.SecurityElement]::Escape($inputs)

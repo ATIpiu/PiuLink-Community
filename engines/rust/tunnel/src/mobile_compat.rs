@@ -1,0 +1,688 @@
+//! Cross-platform device-access, invite discovery, and desktop preparation (replacing Go `mobile/*.go`).
+
+use crate::{service_base, Config, InputConfig, Lease, Role, TunnelSession};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
+use rand::{rngs::OsRng, RngCore};
+use rsa::{
+    pkcs1::DecodeRsaPrivateKey,
+    pkcs8::{DecodePrivateKey, DecodePublicKey},
+    traits::PublicKeyParts,
+    Oaep, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey,
+};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{
+        ring::default_provider, verify_tls12_signature, verify_tls13_signature,
+        WebPkiSupportedAlgorithms,
+    },
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+    CertificateError, ClientConnection, DigitallySignedStruct, Error, SignatureScheme, StreamOwned,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{BufReader, Read, Write},
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+use x509_parser::parse_x509_certificate;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessInvite {
+    pub host_id: String,
+    pub host_key: String,
+    pub secret: String,
+    pub hints: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessGrant {
+    pub status: String,
+    pub method: String,
+    #[serde(with = "b64_bytes")]
+    pub certificate: Vec<u8>,
+    pub permit: String,
+}
+
+mod b64_bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let txt = String::deserialize(d)?;
+        if txt.is_empty() {
+            return Ok(Vec::new());
+        }
+        STANDARD.decode(txt).map_err(serde::de::Error::custom)
+    }
+}
+
+pub fn hex_upper(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02X}");
+    }
+    s
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+pub fn valid_pin(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+pub fn certificate_pin(der: &[u8]) -> Result<String, String> {
+    let (_, cert) = parse_x509_certificate(der)
+        .map_err(|_| "invalid saved Host certificate".to_string())?;
+    Ok(hex_upper(&Sha256::digest(cert.public_key().raw)))
+}
+
+pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
+    let (prefix, fragment) = link
+        .split_once("join#")
+        .ok_or_else(|| "invalid Host invitation".to_string())?;
+    if prefix.is_empty() {
+        return Err("invalid Host invitation".into());
+    }
+    service_base(prefix, false).map_err(|_| "invalid Host invitation".to_string())?;
+    let parts: Vec<&str> = fragment.splitn(5, '.').collect();
+    if parts.len() != 2 && parts.len() != 5 {
+        return Err("invalid invitation format".into());
+    }
+    let room = parts[0];
+    if room.len() != 64 || !room.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("invalid invitation format".into());
+    }
+    let host_uuid = Uuid::parse_str(parts[1]).map_err(|_| "invalid invitation format".to_string())?;
+    if parts.len() == 2 {
+        return Ok(AccessInvite {
+            host_id: host_uuid.to_string(),
+            host_key: String::new(),
+            secret: String::new(),
+            hints: String::new(),
+        });
+    }
+    if !valid_pin(parts[2]) || !valid_pin(parts[3]) || parts[4].len() > 192 {
+        return Err("invalid device invitation".into());
+    }
+    if !parts[4].is_empty() {
+        let hints: Vec<&str> = parts[4].split('~').collect();
+        if hints.len() > 4 {
+            return Err("invalid device invitation".into());
+        }
+        for h in hints {
+            if h.contains('%') {
+                return Err("invalid local address hint".into());
+            }
+            let ip: IpAddr = h.parse().map_err(|_| "invalid local address hint".to_string())?;
+            let ok = match ip {
+                IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]))
+                }
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none() && v6.is_unique_local(),
+            };
+            if !ok {
+                return Err("invalid local address hint".into());
+            }
+        }
+    }
+    Ok(AccessInvite {
+        host_id: parts[1].to_owned(),
+        host_key: parts[2].to_owned(),
+        secret: parts[3].to_owned(),
+        hints: parts[4].to_owned(),
+    })
+}
+
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    let addr_text = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let addrs: Vec<SocketAddr> = addr_text
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .collect();
+    let first = addrs.first().ok_or_else(|| "cannot resolve host".to_string())?;
+    TcpStream::connect_timeout(first, timeout).map_err(|e| e.to_string())
+}
+
+pub fn read_access_pin(host: &str) -> Result<String, String> {
+    let mut sock = connect_tcp(host, 48011, Duration::from_secs(3))?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
+    sock.write_all(&[2]).map_err(|e| e.to_string())?;
+    let mut pin = [0u8; 64];
+    sock.read_exact(&mut pin).map_err(|e| e.to_string())?;
+    let s = std::str::from_utf8(&pin).map_err(|_| "invalid Host key".to_string())?;
+    if !valid_pin(s) {
+        return Err("invalid Host key".into());
+    }
+    Ok(s.to_owned())
+}
+
+#[derive(Debug)]
+struct SpkiPinVerifier {
+    expected_spki_upper: String,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for SpkiPinVerifier {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        _chain: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let Ok((_, parsed)) = parse_x509_certificate(leaf.as_ref()) else {
+            return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
+        };
+        let actual = hex_upper(&Sha256::digest(parsed.public_key().raw));
+        if bool::from(actual.as_bytes().ct_eq(self.expected_spki_upper.as_bytes())) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(message, cert, signed, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, cert, signed, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+fn load_pem_identity(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), String> {
+    let mut cert_reader = BufReader::new(cert_pem);
+    let cert = rustls_pemfile::certs(&mut cert_reader)
+        .next()
+        .transpose()
+        .map_err(|_| "invalid streaming identity".to_string())?
+        .ok_or_else(|| "invalid streaming identity".to_string())?;
+    let mut key_reader = BufReader::new(key_pem);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|_| "invalid streaming identity".to_string())?
+        .ok_or_else(|| "invalid streaming identity".to_string())?;
+    Ok((cert, key))
+}
+
+fn pinned_tls_config(
+    pin: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<(Arc<rustls::ClientConfig>, Vec<u8>), String> {
+    if !valid_pin(pin) {
+        return Err("missing verified Host key".into());
+    }
+    let (cert, key) = load_pem_identity(cert_pem, key_pem)?;
+    let cert_der = cert.as_ref().to_vec();
+    let provider = Arc::new(default_provider());
+    let verifier = SpkiPinVerifier {
+        expected_spki_upper: pin.to_owned(),
+        algorithms: provider.signature_verification_algorithms,
+    };
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|_| "invalid TLS configuration".to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_client_auth_cert(vec![cert], key)
+        .map_err(|_| "invalid streaming identity".to_string())?;
+    Ok((Arc::new(cfg), cert_der))
+}
+
+fn read_access_msg<T: DeserializeOwned, R: Read>(r: &mut R) -> Result<T, std::io::Error> {
+    let mut len_bytes = [0u8; 4];
+    r.read_exact(&mut len_bytes)?;
+    let len = u32::from_be_bytes(len_bytes) as usize;
+    if len == 0 || len > 4096 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid access message length",
+        ));
+    }
+    let mut data = Zeroizing::new(vec![0u8; len]);
+    r.read_exact(&mut data)?;
+    serde_json::from_slice(&data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_device(
+    host: &str,
+    pin: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    pub_key: &[u8],
+    sign_fn: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    name: &str,
+    password: &str,
+    secret: &str,
+    mut once: bool,
+) -> Result<AccessGrant, String> {
+    let (tls_cfg, client_cert_der) = pinned_tls_config(pin, cert_pem, key_pem)?;
+    let invite_bytes = if !secret.is_empty() {
+        if !valid_pin(secret) {
+            return Err("invalid device invitation".into());
+        }
+        Zeroizing::new(decode_hex(secret).ok_or_else(|| "invalid device invitation".to_string())?)
+    } else {
+        Zeroizing::new(Vec::new())
+    };
+    let mut sock = connect_tcp(host, 48011, Duration::from_secs(5))?;
+    if password.is_empty() {
+        if let (Ok(SocketAddr::V4(l)), Ok(SocketAddr::V4(p))) =
+            (sock.local_addr(), sock.peer_addr())
+        {
+            let lo = l.ip().octets();
+            let po = p.ip().octets();
+            if lo[0] == 192 && lo[1] == 168 && po[0] == 192 && po[1] == 168 && lo[2] == po[2] {
+                once = true;
+            }
+        }
+    }
+    let timeout = if once {
+        Duration::from_secs(32)
+    } else {
+        Duration::from_secs(8)
+    };
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+    sock.write_all(&[1]).map_err(|e| e.to_string())?;
+
+    let server_name = ServerName::try_from("piulink").unwrap();
+    let conn = ClientConnection::new(tls_cfg, server_name).map_err(|e| e.to_string())?;
+    let mut tls = StreamOwned::new(conn, sock);
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Challenge {
+        #[serde(alias = "nonce")]
+        nonce: String,
+    }
+    let challenge: Challenge = read_access_msg(&mut tls).map_err(|e| e.to_string())?;
+    if !valid_pin(&challenge.nonce) {
+        return Err("Host has no active device challenge".into());
+    }
+    let transcript = format!(
+        "piulink-device-access-v1\n{pin}\n{}\n{}",
+        challenge.nonce,
+        hex_upper(&Sha256::digest(&client_cert_der))
+    );
+    let sig = sign_fn(transcript.as_bytes())?;
+    let mut proof = serde_json::json!({
+        "key": STANDARD.encode(pub_key),
+        "signature": STANDARD.encode(&sig),
+        "name": name,
+        "invitation": if invite_bytes.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(STANDARD.encode(&*invite_bytes)) },
+        "requestApproval": once,
+        "directAddress": invite_bytes.is_empty(),
+    });
+    if !password.is_empty() {
+        proof["password"] = serde_json::Value::String(password.to_owned());
+    }
+    let payload = Zeroizing::new(serde_json::to_vec(&proof).map_err(|e| e.to_string())?);
+    if payload.len() > 4096 {
+        return Err("device proof is too large".into());
+    }
+    tls.write_all(&(payload.len() as u32).to_be_bytes())
+        .map_err(|e| e.to_string())?;
+    tls.write_all(&payload).map_err(|e| e.to_string())?;
+    tls.flush().map_err(|e| e.to_string())?;
+
+    let wait_start = std::time::Instant::now();
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Reply {
+        #[serde(alias = "status", default)]
+        status: String,
+        #[serde(alias = "method", default)]
+        method: String,
+        #[serde(alias = "launchPermit", default)]
+        launch_permit: String,
+    }
+    match read_access_msg::<Reply, _>(&mut tls) {
+        Ok(reply) => {
+            let mut grant = AccessGrant {
+                status: reply.status.clone(),
+                method: reply.method,
+                certificate: Vec::new(),
+                permit: String::new(),
+            };
+            if reply.status == "Authorized" {
+                if !valid_pin(&reply.launch_permit) {
+                    return Err("invalid Host permit".into());
+                }
+                let peer_certs = tls
+                    .conn
+                    .peer_certificates()
+                    .ok_or_else(|| "missing Host certificate".to_string())?;
+                grant.permit = reply.launch_permit;
+                grant.certificate = peer_certs[0].as_ref().to_vec();
+            } else if !reply.launch_permit.is_empty() {
+                return Err("unexpected Host permit".into());
+            }
+            Ok(grant)
+        }
+        Err(err) => {
+            let timed_out = matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            );
+            let eof = matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            );
+            if once && (timed_out || eof) {
+                let status = if timed_out || wait_start.elapsed() >= Duration::from_secs(27) {
+                    "ApprovalTimedOut"
+                } else {
+                    "ApprovalInterrupted"
+                };
+                return Ok(AccessGrant {
+                    status: status.into(),
+                    method: String::new(),
+                    certificate: Vec::new(),
+                    permit: String::new(),
+                });
+            }
+            Err(err.to_string())
+        }
+    }
+}
+
+pub fn prepare_desktop(
+    host: &str,
+    pin: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    permit: &str,
+    request_id: &str,
+) -> Result<(), String> {
+    if !valid_pin(permit) || request_id.len() != 36 {
+        return Err("invalid desktop preparation".into());
+    }
+    let (tls_cfg, _) = pinned_tls_config(pin, cert_pem, key_pem)?;
+    let sock = connect_tcp(host, 48011, Duration::from_secs(15))?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(15)));
+    let server_name = ServerName::try_from("piulink").unwrap();
+    let conn = ClientConnection::new(tls_cfg, server_name).map_err(|e| e.to_string())?;
+    let mut tls = StreamOwned::new(conn, sock);
+    let body = Zeroizing::new(
+        serde_json::to_vec(&serde_json::json!({
+            "exclusive": false,
+            "requestId": request_id,
+            "accessPermit": permit,
+        }))
+        .map_err(|e| e.to_string())?,
+    );
+    let host_hdr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:48011")
+    } else {
+        format!("{host}:48011")
+    };
+    let req = format!(
+        "POST /v1/displays/select HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    tls.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    tls.write_all(&body).map_err(|e| e.to_string())?;
+    tls.flush().map_err(|e| e.to_string())?;
+
+    let mut raw_resp = Vec::new();
+    tls.take(8192).read_to_end(&mut raw_resp).map_err(|e| e.to_string())?;
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut parsed = httparse::Response::new(&mut headers);
+    let hdr_len = match parsed.parse(&raw_resp) {
+        Ok(httparse::Status::Complete(n)) => n,
+        _ => return Err("invalid desktop response".into()),
+    };
+    let code = parsed.code.unwrap_or(0);
+    if code != 200 {
+        return Err(format!("Host could not prepare the desktop ({code})"));
+    }
+    let resp_body = &raw_resp[hdr_len..];
+    if resp_body.len() > 4096 {
+        return Err("Host did not confirm this desktop request".into());
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SelectReply {
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        request_id: String,
+    }
+    let reply: SelectReply = serde_json::from_slice(resp_body)
+        .map_err(|_| "Host did not confirm this desktop request".to_string())?;
+    if reply.status != "ready" || !reply.request_id.eq_ignore_ascii_case(request_id) {
+        return Err("Host did not confirm this desktop request".into());
+    }
+    Ok(())
+}
+
+pub fn start_invite(
+    link: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    pinned_der: &[u8],
+) -> Result<TunnelSession, String> {
+    let (prefix, fragment) = link
+        .split_once("join#")
+        .ok_or_else(|| "invalid PiuLink invitation".to_string())?;
+    let base = service_base(prefix, false).map_err(|_| "invalid PiuLink invitation".to_string())?;
+    let details = parse_access_invite(link).map_err(|_| "invalid PiuLink invitation".to_string())?;
+    let room = fragment
+        .split('.')
+        .next()
+        .ok_or_else(|| "invalid PiuLink invitation".to_string())?;
+
+    let (client_cert_der, _) = load_pem_identity(cert_pem, key_pem)?;
+    let key_str = std::str::from_utf8(key_pem).map_err(|_| "invalid Moonlight identity".to_string())?;
+    let signer = RsaPrivateKey::from_pkcs8_pem(key_str)
+        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(key_str))
+        .map_err(|_| "Moonlight identity must use RSA".to_string())?;
+
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(7)))
+        .build()
+        .into();
+    let auth_hdr = format!("Bearer {room}");
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PeerIdentity {
+        #[serde(with = "b64_bytes")]
+        cert: Vec<u8>,
+        #[serde(default)]
+        public_direct: String,
+    }
+    let peer: PeerIdentity = client
+        .post(&format!("{base}v2/identity"))
+        .header("Authorization", &auth_hdr)
+        .send_empty()
+        .map_err(|_| "could not contact the invitation service".to_string())?
+        .into_body()
+        .into_with_config()
+        .limit(8192)
+        .read_json()
+        .map_err(|_| "invalid invitation response".to_string())?;
+
+    if !pinned_der.is_empty() && pinned_der != peer.cert.as_slice() {
+        return Err("Host certificate differs from the saved pairing".into());
+    }
+    let (_, parsed_cert) =
+        parse_x509_certificate(&peer.cert).map_err(|_| "invalid Host certificate".to_string())?;
+    if !details.host_key.is_empty()
+        && hex_upper(&Sha256::digest(parsed_cert.public_key().raw)) != details.host_key
+    {
+        return Err("Host certificate differs from the invitation".into());
+    }
+    if !details.host_key.is_empty() && peer.public_direct == "disabled" {
+        return Err("主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".into());
+    }
+    let host_pub = RsaPublicKey::from_public_key_der(parsed_cert.public_key().raw)
+        .map_err(|_| "invalid Host public key".to_string())?;
+    if host_pub.size() < 256 {
+        return Err("invalid Host public key".into());
+    }
+
+    let mut key = Zeroizing::new([0u8; 32]);
+    let mut id_bytes = [0u8; 16];
+    OsRng.fill_bytes(key.as_mut());
+    OsRng.fill_bytes(&mut id_bytes);
+    let wrapped = host_pub
+        .encrypt(&mut OsRng, Oaep::new::<Sha256>(), key.as_ref())
+        .map_err(|_| "encrypt session key failed".to_string())?;
+    let request_id = hex_lower(&id_bytes);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock error".to_string())?
+        .as_secs();
+    let wrapped_b64 = STANDARD.encode(&wrapped);
+    let digest = Sha256::digest(
+        format!("piulink-punch-v2\n{room}\n{request_id}\n{now}\n{wrapped_b64}").as_bytes(),
+    );
+    let sig = signer
+        .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
+        .map_err(|_| "sign punch request failed".to_string())?;
+
+    let offer = serde_json::to_vec(&serde_json::json!({
+        "id": request_id,
+        "time": now,
+        "wrapped": wrapped_b64,
+        "cert": STANDARD.encode(client_cert_der.as_ref()),
+        "signature": STANDARD.encode(&sig),
+    }))
+    .map_err(|e| e.to_string())?;
+
+    #[derive(Deserialize)]
+    struct OpenReply {
+        ticket: String,
+    }
+    let reply: OpenReply = client
+        .post(&format!("{base}v2/open"))
+        .header("Authorization", &auth_hdr)
+        .content_type("application/json")
+        .send(offer.as_slice())
+        .map_err(|_| "could not contact the invitation service".to_string())?
+        .into_body()
+        .into_with_config()
+        .limit(8192)
+        .read_json()
+        .map_err(|_| "invalid invitation response".to_string())?;
+
+    let cfg = Config::from_input(
+        InputConfig {
+            lease: Lease {
+                service_base: base,
+                lease_id: request_id,
+                ticket: reply.ticket,
+                transport_key: URL_SAFE_NO_PAD.encode(key.as_ref()),
+                source_client_id: "source".into(),
+                host_client_id: "host".into(),
+                expires_at: None,
+            },
+            client_id: "source".into(),
+            role: Role::Source,
+            listen_host: "127.0.0.1".into(),
+            forward_host: "127.0.0.1".into(),
+            private_companion: false,
+            private_file_transfer_port: 0,
+            ephemeral_file_port: false,
+            reverse_file_target_port: 0,
+            tcp_ports: Vec::new(),
+            udp_ports: Vec::new(),
+            reverse_file_transfer: false,
+        },
+        true,
+        0,
+    );
+
+    TunnelSession::start(cfg, None).map_err(|_| {
+        if !details.host_key.is_empty() && peer.public_direct == "enabled" {
+            "主机报告公网入口已开启，但本次 P2P 打洞未成功。请尝试切换网络，并检查当前网络是否允许 UDP".into()
+        } else {
+            "本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」".into()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_legacy_and_extended_access_invites() {
+        let room = "a".repeat(64);
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let short = format!("https://atipiu.org:8443/piulink/join#{room}.{id}");
+        let parsed = parse_access_invite(&short).unwrap();
+        assert_eq!(parsed.host_id, id);
+        assert!(parsed.host_key.is_empty());
+
+        let key = "B".repeat(64);
+        let secret = "C".repeat(64);
+        let full = format!("https://atipiu.org:8443/piulink/join#{room}.{id}.{key}.{secret}.192.168.1.8~100.70.102.126");
+        let parsed2 = parse_access_invite(&full).unwrap();
+        assert_eq!(parsed2.host_key, key);
+        assert_eq!(parsed2.secret, secret);
+        assert_eq!(parsed2.hints, "192.168.1.8~100.70.102.126");
+    }
+}

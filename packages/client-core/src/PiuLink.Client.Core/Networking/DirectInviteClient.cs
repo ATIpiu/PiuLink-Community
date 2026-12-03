@@ -18,10 +18,12 @@ public sealed class PublicConnectionException(string message, Exception? inner =
 
 internal static class DirectInviteClient
 {
+    internal sealed record FileRoute(int Port, bool CanReceive);
     private sealed record PathSession(Process Process, IPAddress Address, HostInvite Invite,
         int? FileTransferPort, byte[] HostCertificate)
     {
         internal CancellationTokenSource Closed { get; } = new();
+        internal FileRoute? WindowsFiles { get; init; }
     }
     private static readonly SemaphoreSlim Gate = new(1);
     private static readonly Dictionary<Guid, PathSession> Sessions = new();
@@ -72,6 +74,20 @@ internal static class DirectInviteClient
                 throw new IOException("当前邀请连接没有文件通道。请断开并重新连接邀请。");
             return new PairedFileSender.InviteRoute(invite.HostId, endpoint, port, active.HostCertificate,
                 active.Closed.Token);
+        }
+        finally { Gate.Release(); }
+    }
+
+    internal static async Task<FileRoute?> ActiveFileRouteAsync(HostEndpoint endpoint, string hostId, CancellationToken token)
+    {
+        if (!Guid.TryParse(hostId, out var id) || !IPAddress.TryParse(endpoint.Host, out var address))
+            return null;
+        await Gate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            return Sessions.TryGetValue(id, out var session) && session.Address.Equals(address) &&
+                endpoint.Port == HostEndpoint.DefaultSunshineHttpPort && !session.Closed.IsCancellationRequested &&
+                !session.Process.HasExited ? session.WindowsFiles : null;
         }
         finally { Gate.Release(); }
     }
@@ -156,8 +172,12 @@ internal static class DirectInviteClient
         bool publicEntryReportedEnabled, CancellationToken token, IProgress<InviteConnectionStage>? progress)
     {
         var exe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "piulink-direct.exe" : "piulink-direct");
-        var process = Process.Start(new ProcessStartInfo(exe) {RedirectStandardInput=true,RedirectStandardOutput=true,
-            UseShellExecute=false,CreateNoWindow=true}) ?? throw new IOException("无法启动 P2P 传输服务。");
+        var start = new ProcessStartInfo(exe) {RedirectStandardInput=true,RedirectStandardOutput=true,
+            UseShellExecute=false,CreateNoWindow=true};
+        // Older sidecars ignore non-update arguments, so this feature request is
+        // compatible without putting unsupported keys in their strict JSON schema.
+        if (OperatingSystem.IsWindows()) start.ArgumentList.Add("--windows-file-transfer");
+        var process = Process.Start(start) ?? throw new IOException("无法启动 P2P 传输服务。");
         try
         {
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -182,8 +202,14 @@ internal static class DirectInviteClient
             {
                 throw new PublicConnectionException("P2P 通道已建立，但未能确认通道里的主机。请检查 Host 是否正常运行，并使用它当前的邀请。", failure);
             }
-            int? filePort = OperatingSystem.IsMacOS() ? ReadFileTransferPort(ready.RootElement) : null;
-            return new PathSession(process,address,invite,filePort,hostCertificate);
+            var readyState = ready.RootElement;
+            int? filePort = ReadFileTransferPort(readyState);
+            return new PathSession(process, address, invite, OperatingSystem.IsMacOS() ? filePort : null, hostCertificate)
+            {
+                WindowsFiles = OperatingSystem.IsWindows() && filePort is int port && port != PairedFileTransfer.DesktopPort
+                    ? new FileRoute(port, readyState.TryGetProperty("reverseFileTransfer", out var reverse)
+                        && reverse.ValueKind == JsonValueKind.True) : null
+            };
         }
         catch (OperationCanceledException failure) when (!token.IsCancellationRequested)
         {

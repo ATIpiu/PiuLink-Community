@@ -28,6 +28,7 @@ PlClientAutoBitrate *pl_client_auto_bitrate_new_with_options(uint32_t initialBud
                                                              uint32_t fps,
                                                              uint32_t options);
 void pl_client_auto_bitrate_free(PlClientAutoBitrate *state);
+void pl_client_auto_bitrate_set_fps(PlClientAutoBitrate *state, uint32_t fps);
 uint32_t pl_client_auto_bitrate_observe(PlClientAutoBitrate *state,
                                         uint64_t nowMs,
                                         uint32_t acknowledgedKbps,

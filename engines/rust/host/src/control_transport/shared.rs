@@ -6,6 +6,7 @@ use std::{
     io::{self, ErrorKind},
     net::{SocketAddr, UdpSocket},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError},
         Arc, Mutex, Weak,
     },
@@ -29,7 +30,7 @@ pub(crate) enum Incoming {
 
 struct IncomingQueue<T> {
     channel: T,
-    aborted: Arc<Mutex<bool>>,
+    aborted: Arc<AtomicBool>,
 }
 
 fn incoming_queue(
@@ -39,7 +40,7 @@ fn incoming_queue(
     IncomingQueue<Receiver<Incoming>>,
 ) {
     let (sender, receiver) = mpsc::sync_channel(capacity);
-    let aborted = Arc::new(Mutex::new(false));
+    let aborted = Arc::new(AtomicBool::new(false));
     (
         IncomingQueue {
             channel: sender,
@@ -54,39 +55,47 @@ fn incoming_queue(
 
 impl IncomingQueue<SyncSender<Incoming>> {
     fn try_send(&self, event: Incoming) -> bool {
-        // Mark overflow under the same lock as dequeue admission. A packet
-        // already returned to the media worker can finish without holding up ENet.
-        let mut aborted = self.aborted.lock().unwrap();
-        if *aborted {
+        if self.aborted.load(Ordering::Acquire) {
             return false;
         }
         let sent = self.channel.try_send(event);
         if matches!(sent, Err(TrySendError::Full(_))) {
-            *aborted = true;
+            self.aborted.store(true, Ordering::Release);
         }
         sent.is_ok()
     }
 
     fn abort(&self) {
-        *self.aborted.lock().unwrap() = true;
+        self.aborted.store(true, Ordering::Release);
     }
 }
 
 impl IncomingQueue<Receiver<Incoming>> {
     fn poll(&self) -> Option<Incoming> {
-        let aborted = self.aborted.lock().unwrap();
-        if *aborted {
+        if self.aborted.load(Ordering::Acquire) {
             return Some(Incoming::Aborted);
         }
         match self.channel.try_recv() {
-            Ok(event) => Some(event),
-            Err(TryRecvError::Empty) => None,
+            Ok(event) => {
+                if self.aborted.load(Ordering::Acquire) {
+                    Some(Incoming::Aborted)
+                } else {
+                    Some(event)
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                if self.aborted.load(Ordering::Acquire) {
+                    Some(Incoming::Aborted)
+                } else {
+                    None
+                }
+            }
             Err(TryRecvError::Disconnected) => Some(Incoming::Disconnected),
         }
     }
 
     fn is_aborted(&self) -> bool {
-        *self.aborted.lock().unwrap()
+        self.aborted.load(Ordering::Acquire)
     }
 }
 
@@ -353,6 +362,7 @@ impl Routes {
             Command::Register(token, route, reply) => {
                 let result = match self.by_token.entry(token) {
                     Entry::Vacant(entry) => {
+                        host.socket_mut().register_client(route.client);
                         entry.insert(route);
                         Ok(())
                     }
@@ -401,8 +411,11 @@ impl Routes {
                 {
                     self.detach(host, peer, true);
                 }
-                if let Some(route) = self.by_token.remove(&token).filter(|route| route.accepting) {
-                    host.socket_mut().remove_client(route.client);
+                if let Some(route) = self.by_token.remove(&token) {
+                    if route.accepting {
+                        host.socket_mut().remove_client(route.client);
+                    }
+                    host.socket_mut().unregister_client(route.client);
                 }
                 let _ = reply.send(Ok(()));
             }

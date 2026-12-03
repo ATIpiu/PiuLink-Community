@@ -10,6 +10,11 @@ if (args.Contains("--probe-ssh")) {
     Console.WriteLine(JsonSerializer.Serialize(await SshTerminalSetup.ProbeAsync()));
     return;
 }
+if (args is ["--transfer-pair-self-test"])
+{
+    await CompanionContractTests.RunTransferPairAsync();
+    return;
+}
 await RemoteMicrophoneTests.Run(args.Contains("--microphone-device-test"));
 var repository = new DirectoryInfo(AppContext.BaseDirectory);
 while (repository != null && !File.Exists(Path.Combine(repository.FullName, "PiuLink.sln"))) repository = repository.Parent;

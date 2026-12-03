@@ -60,14 +60,21 @@ pub fn response(query: &str) -> (u16, Value) {
 
     let mut entries = Vec::new();
     if let Ok(items) = fs::read_dir(directory) {
-        for entry in items.map_while(Result::ok) {
-            let path = entry.path();
-            let Ok(metadata) = fs::metadata(&path) else {
+        for entry in items.flatten() {
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            let is_dir = metadata.is_dir();
+            let path = entry.path();
+            let (is_dir, is_file) = if ft.is_symlink() {
+                let Ok(metadata) = fs::metadata(&path) else {
+                    continue;
+                };
+                (metadata.is_dir(), metadata.is_file())
+            } else {
+                (ft.is_dir(), ft.is_file())
+            };
             if !is_dir
-                && (!metadata.is_file()
+                && (!is_file
                     || kind == "directory"
                     || (kind == "executable" && !executable(&path)))
             {

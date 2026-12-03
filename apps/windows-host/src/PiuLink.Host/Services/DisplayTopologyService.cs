@@ -91,15 +91,57 @@ internal static partial class DisplayTopologyService
         return CaptureSnapshot(paths, modes) with { PersistIdleLayout = true };
     }
 
+    internal static bool DetachBundledIdleDisplay(string instanceId)
+    {
+        var (paths, modes) = ReadActive();
+        var virtualPaths = paths.Select(IsVirtual).ToArray();
+        var adapterPaths = paths.Select((path, index) => virtualPaths[index]
+            ? GetAdapterDevicePath(path.Target.Adapter) : "").ToArray();
+        var selected = SelectBundledVirtualPaths(virtualPaths, adapterPaths, instanceId);
+        if (!selected.Any(remove => remove)) return false;
+
+        var (remaining, adjustedModes) = PrepareIdleTopology(paths, modes, virtualPaths, selected);
+        var idle = CaptureSnapshot(remaining, adjustedModes) with { PersistIdleLayout = true };
+        if (!RestoreDesktop(idle, forceRedrive: false, requirePhysicalPath: true))
+            throw new InvalidOperationException("Windows did not confirm the physical idle desktop.");
+        return true;
+    }
+
+    internal static bool[] SelectBundledVirtualPaths(bool[] virtualPaths, string[] adapterPaths, string instanceId)
+    {
+        if (virtualPaths.Length != adapterPaths.Length)
+            throw new ArgumentException("Display classification does not match the active adapters.");
+        var selected = new bool[virtualPaths.Length];
+        if (virtualPaths.All(isVirtual => isVirtual)) return selected;
+
+        // Compare the complete adapter instance portion of the Windows interface name.
+        // An identical monitor name or hardware ID cannot establish installer ownership.
+        for (var index = 0; index < virtualPaths.Length; index++)
+            selected[index] = virtualPaths[index] && IsAdapterInstance(adapterPaths[index], instanceId);
+        return selected;
+    }
+
+    internal static bool IsAdapterInstance(string path, string instanceId)
+    {
+        var ownedInterface = @"\\?\" + instanceId.Replace('\\', '#');
+        var separator = path.LastIndexOf('#');
+        return separator > 0 && path.AsSpan(0, separator).Equals(ownedInterface, StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParseExact(path.AsSpan(separator + 1), "B", out _);
+    }
+
     public static bool RestorePhysicalDesktop(Snapshot snapshot) => RestoreDesktop(snapshot, forceRedrive: false);
 
-    internal static bool RestoreDesktop(Snapshot snapshot, bool forceRedrive)
+    internal static bool RestoreDesktop(Snapshot snapshot, bool forceRedrive, bool requirePhysicalPath = false)
     {
         if (CanSkipRestore(snapshot, forceRedrive, CaptureDesktop)) return true;
         var (available, _) = ReadTopology(AllPaths); // QDC_ALL_PATHS includes connected but disabled monitors.
-        var names = available.Where(path => path.Target.Available != 0)
-            .Select(path => GetTargetName(path).DevicePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var paths = snapshot.Paths.Where((path, index) => names.Contains(snapshot.TargetNames[index])).ToArray();
+        var availableByName = available.Where(path => path.Target.Available != 0)
+            .ToLookup(path => GetTargetName(path).DevicePath, StringComparer.OrdinalIgnoreCase);
+        var routes = snapshot.Paths.Select((path, index) =>
+                (Saved: path, Candidates: availableByName[snapshot.TargetNames[index]].ToArray()))
+            .Where(route => route.Candidates.Length != 0).ToArray();
+        var paths = routes.Select(route => route.Saved).ToArray();
+        if (requirePhysicalPath && !paths.Any(path => !IsVirtual(path))) return false;
         if (paths.Length == 0) {
             // Another display driver can remove every saved output before recovery.
             // Keep a verified replacement physical desktop; the journal will retain
@@ -125,28 +167,12 @@ internal static partial class DisplayTopologyService
         }
         var modeList = snapshot.Modes.ToList();
         var claimedSourceModes = new Dictionary<uint, (Luid Adapter, uint Id)>();
+        var reboundPaths = MatchRestoreSources(routes);
+        if (reboundPaths is null) return false;
         var originalPaths = (DisplayPath[])paths.Clone();
         for (var index = 0; index < paths.Length; index++) {
-            var originalIndex = Array.FindIndex(snapshot.Paths, path => path.Equals(paths[index]));
-            var name = snapshot.TargetNames[originalIndex];
             var saved = originalPaths[index];
-            var candidates = available.Where(path => path.Target.Available != 0 &&
-                string.Equals(GetTargetName(path).DevicePath, name, StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (candidates.Length == 0) return false;
-            bool SameSource(DisplayPath left, DisplayPath right) =>
-                left.Source.Id == right.Source.Id && left.Source.Adapter.Equals(right.Source.Adapter);
-            var rebound = candidates.FirstOrDefault(path => SameSource(path, saved));
-            if (rebound.Equals(default(DisplayPath))) {
-                // Do not turn two different saved desktops into clones when PnP renumbers sources.
-                rebound = candidates.OrderByDescending(path => (path.Flags & PathActive) != 0)
-                    .FirstOrDefault(path => !paths.Take(index).Any(used => SameSource(used, path)) &&
-                        !originalPaths.Skip(index + 1).Any(other => SameSource(other, path)));
-                if (rebound.Equals(default(DisplayPath))) {
-                    rebound = candidates.OrderByDescending(path => (path.Flags & PathActive) != 0)
-                        .FirstOrDefault(path => !paths.Take(index).Any(used => SameSource(used, path)));
-                }
-                if (rebound.Equals(default(DisplayPath))) rebound = candidates[0];
-            }
+            var rebound = reboundPaths[index];
             paths[index].Source.Adapter = rebound.Source.Adapter;
             paths[index].Source.Id = rebound.Source.Id;
             paths[index].Target.Adapter = rebound.Target.Adapter;
@@ -202,7 +228,7 @@ internal static partial class DisplayTopologyService
             if (snapshot.Scales.TryGetValue(GetTargetName(path).DevicePath, out var scale) &&
                 !SetDisplayScale(GetSourceName(path), scale)) return false;
         }
-        if (snapshot.TargetNames.All(names.Contains)) {
+        if (snapshot.TargetNames.All(availableByName.Contains)) {
             if (!LayoutMatches(actual.Paths, actual.Modes, snapshot)) return false;
             if (snapshot.PersistIdleLayout) {
                 // Save only the complete, verified idle layout. Session-only modes and
@@ -217,6 +243,50 @@ internal static partial class DisplayTopologyService
         // A missing monitor must not prevent restoring the still-connected output.
         return actual.Paths.Length > 0 && actual.Paths.All(path => snapshot.TargetNames.Contains(
             GetTargetName(path).DevicePath, StringComparer.OrdinalIgnoreCase));
+    }
+
+    internal static DisplayPath[]? MatchRestoreSources(
+        IReadOnlyList<(DisplayPath Saved, DisplayPath[] Candidates)> routes)
+    {
+        static (Luid Adapter, uint Id) SourceIdentity(DisplayPath path) => (path.Source.Adapter, path.Source.Id);
+
+        // Saved clones share a source. Extended displays must keep distinct sources even when
+        // Windows has reassigned their original source IDs to different monitor paths.
+        var groups = Enumerable.Range(0, routes.Count).GroupBy(index => SourceIdentity(routes[index].Saved))
+            .Select(group => (Routes: group.ToArray(), Sources: routes[group.First()].Candidates
+                .OrderByDescending(path => SourceIdentity(path).Equals(group.Key))
+                .ThenByDescending(path => (path.Flags & PathActive) != 0)
+                .Select(SourceIdentity).Distinct().Where(source =>
+                    group.All(index => routes[index].Candidates.Any(path => SourceIdentity(path).Equals(source))))
+                .ToArray()))
+            .OrderBy(group => group.Sources.Length).ToArray();
+
+        var owners = new Dictionary<(Luid Adapter, uint Id), int>();
+        bool Assign(int group, HashSet<(Luid Adapter, uint Id)> visited)
+        {
+            foreach (var source in groups[group].Sources)
+            {
+                if (owners.ContainsKey(source) || !visited.Add(source)) continue;
+                owners[source] = group;
+                return true;
+            }
+            foreach (var source in groups[group].Sources)
+            {
+                if (!visited.Add(source) || !Assign(owners[source], visited)) continue;
+                owners[source] = group;
+                return true;
+            }
+            return false;
+        }
+
+        for (var group = 0; group < groups.Length; group++)
+            if (!Assign(group, [])) return null;
+
+        var rebound = new DisplayPath[routes.Count];
+        foreach (var (source, group) in owners)
+            foreach (var index in groups[group].Routes)
+                rebound[index] = routes[index].Candidates.First(path => SourceIdentity(path).Equals(source));
+        return rebound;
     }
 
     internal static bool CanSkipRestore(Snapshot saved, bool forceRedrive, Func<Snapshot> readCurrent)
@@ -443,18 +513,18 @@ internal static partial class DisplayTopologyService
     {
         if (IsVirtualDesktopOnly(displayName, friendlyName)) return false;
         var (paths, _) = ReadTopology(AllPaths);
-        var virtualPaths = paths.Select(IsVirtual).ToArray();
-        var selectedPaths = paths.Select(path => MatchesRequestedDisplay(
-                GetSourceName(path), GetTargetName(path).FriendlyName, displayName, friendlyName))
-            .ToArray();
-        var availablePaths = paths.Select(path => path.Target.Available != 0).ToArray();
-        var targetGroups = paths.Select((path, index) => (path, index))
-            .Where(item => selectedPaths[item.index] && availablePaths[item.index] && virtualPaths[item.index])
-            .GroupBy(item => (item.path.Target.Adapter.Low, item.path.Target.Adapter.High, item.path.Target.Id)).ToArray();
+        return ActivateExclusiveTarget(paths, path => IsVirtual(path) && MatchesRequestedDisplay(
+            GetSourceName(path), GetTargetName(path).FriendlyName, displayName, friendlyName));
+    }
+
+    private static bool ActivateExclusiveTarget(DisplayPath[] paths, Func<DisplayPath, bool> select)
+    {
+        var targetGroups = paths.Where(path => path.Target.Available != 0 && select(path))
+            .GroupBy(path => (path.Target.Adapter.Low, path.Target.Adapter.High, path.Target.Id)).ToArray();
         if (targetGroups.Length != 1) throw new InvalidOperationException("The selected virtual target is ambiguous or missing.");
         DisplayPath[]? activated = null;
-        foreach (var candidate in targetGroups[0].OrderByDescending(item => (item.path.Flags & PathActive) != 0)) {
-            var path = candidate.path; path.Flags |= PathActive;
+        foreach (var candidate in targetGroups[0].OrderByDescending(path => (path.Flags & PathActive) != 0)) {
+            var path = candidate; path.Flags |= PathActive;
             path.Source.ModeIndex = InvalidModeIndex; path.Target.ModeIndex = InvalidModeIndex;
             DisplayPath[] route = [path];
             if (SetDisplayConfig(1, route, 0, null!, Supplied | Validate | AllowChanges) == 0) { activated = route; break; }
@@ -812,6 +882,16 @@ internal static partial class DisplayTopologyService
         return new DisplayDevice();
     }
 
+    private static string GetAdapterDevicePath(Luid adapter)
+    {
+        var name = new AdapterName
+        {
+            Header = new DeviceHeader { Type = 4, Size = (uint)Marshal.SizeOf<AdapterName>(), Adapter = adapter }
+        };
+        Check(DisplayConfigGetDeviceInfo(ref name));
+        return name.DevicePath;
+    }
+
     private static TargetName GetTargetName(DisplayPath path)
     {
         var name = new TargetName
@@ -878,6 +958,12 @@ internal static partial class DisplayTopologyService
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
     }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct AdapterName
+    {
+        public DeviceHeader Header;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DevicePath;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct TargetName
     {
         public DeviceHeader Header;
@@ -924,6 +1010,8 @@ internal static partial class DisplayTopologyService
     private static extern int DisplayConfigGetDeviceInfo(ref SourceName name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int DisplayConfigGetDeviceInfo(ref TargetName name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int DisplayConfigGetDeviceInfo(ref AdapterName name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool EnumDisplayDevices(

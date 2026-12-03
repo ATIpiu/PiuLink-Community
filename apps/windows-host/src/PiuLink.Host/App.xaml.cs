@@ -8,6 +8,7 @@ namespace PiuLink.Host;
 public partial class App : System.Windows.Application
 {
     private SingleInstanceService? _instance;
+    private LocalAccessServer? _localAccess;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -141,6 +142,7 @@ public partial class App : System.Windows.Application
 
         var window = new MainWindow();
         MainWindow = window;
+        _localAccess = new LocalAccessServer(window);
         ShutdownMode = ShutdownMode.OnMainWindowClose;
         // Run the existing Loaded handlers without exposing the background control window.
         window.ShowActivated = false;
@@ -176,6 +178,7 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _localAccess?.Dispose();
         _instance?.Dispose();
         base.OnExit(e);
     }

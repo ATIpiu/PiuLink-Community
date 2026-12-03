@@ -18,6 +18,12 @@ use windows_sys::Win32::{
     System::{Environment::*, JobObjects::*, RemoteDesktop::*, Services::*, Threading::*},
 };
 
+#[path = "../owned_vdd_broker.rs"]
+mod owned_vdd_broker;
+use owned_vdd_broker::{OwnedDisplayBroker, OwnedDisplayPipe};
+#[path = "../service_sunshine_conflict.rs"]
+mod sunshine_conflict;
+
 static STOP: AtomicBool = AtomicBool::new(false);
 static ALLOW_SINGLE_ACTIVE_WTS: AtomicBool = AtomicBool::new(false);
 
@@ -132,6 +138,7 @@ struct Worker {
     token: OwnedHandle,
     stop_event: OwnedHandle,
     child: Option<Child>,
+    display_broker: Option<OwnedDisplayBroker>,
 }
 
 struct Child {
@@ -215,12 +222,19 @@ impl Worker {
         if status == ERROR_ALREADY_EXISTS {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
+        // Create the first pipe instance before revealing the worker generation ID.
+        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
         let child = Child::start(&token, &format!("--installed --service-stop {id}"))?;
+        // A broker bind error disables device operations for this generation.
+        let display_broker = display_pipe
+            .and_then(|pipe| pipe.serve(&child.process))
+            .ok();
         Ok(Self {
             session,
             token,
             stop_event,
             child: Some(child),
+            display_broker,
         })
     }
 
@@ -244,6 +258,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        drop(self.display_broker.take());
         let Some(child) = self.child.take() else {
             return;
         };
@@ -314,7 +329,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         if let Some(session) =
             session.filter(|_| worker.is_none() && std::time::Instant::now() >= retry)
         {
-            worker = Worker::start(session).ok();
+            if !sunshine_conflict::present() {
+                worker = Worker::start(session).ok();
+            }
             retry = std::time::Instant::now() + Duration::from_secs(5);
         }
         if let Some(worker) = worker.as_ref().filter(|w| Some(w.session) != tray_session) {
@@ -329,6 +346,20 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     report(SERVICE_STOPPED, 0, 0);
 }
 fn main() -> io::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--check-sunshine-conflict")
+    {
+        println!(
+            "{}",
+            if sunshine_conflict::present() {
+                "blocked"
+            } else {
+                "clear"
+            }
+        );
+        return Ok(());
+    }
     ALLOW_SINGLE_ACTIVE_WTS.store(
         std::env::args_os()
             .skip(1)
