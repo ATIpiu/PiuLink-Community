@@ -4,13 +4,15 @@
     <Platform>x64</Platform>
     <DefaultCompressionLevel Condition="'$(HostCacheId)' != ''">none</DefaultCompressionLevel>
     <OutputName>PiuLink-Windows-$(SuiteVersion)-win-x64</OutputName>
-    <DefineConstants>SuiteVersion=$(SuiteVersion);HostMsi=$(HostMsi);ClientMsi=$(ClientMsi)</DefineConstants>
+    <RustHost Condition="'$(RustHost)' == ''">0</RustHost>
+    <DefineConstants>SuiteVersion=$(SuiteVersion);HostMsi=$(HostMsi);ClientMsi=$(ClientMsi);RustHost=$(RustHost);SuiteLocalization=$(MSBuildThisFileDirectory)HyperlinkTheme.zh-CN.wxl</DefineConstants>
     <DefineConstants Condition="'$(HostCacheId)' != ''">$(DefineConstants);HostCacheId=$(HostCacheId);ClientCacheId=$(ClientCacheId)</DefineConstants>
     <CMakeExe Condition="'$(CMakeExe)' == ''">cmake</CMakeExe>
     <ResumeBuildDir Condition="'$(ResumeBuildDir)' == ''">$(MSBuildProjectDirectory)/obj/resume-x64</ResumeBuildDir>
     <DefineConstants>$(DefineConstants);ResumeDll=$(ResumeBuildDir)/Release/PiuLinkSuiteResume.dll</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Remove="HyperlinkTheme.zh-CN.wxl" />
     <PackageDownload Include="WixToolset.WixStandardBootstrapperApplicationFunctionApi" Version="[6.0.0]" />
     <PackageDownload Include="WixToolset.BootstrapperApplicationApi" Version="[6.0.0]" />
     <PackageReference Include="WixToolset.Bal.wixext" Version="6.0.0" />

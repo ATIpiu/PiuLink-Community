@@ -1,8 +1,12 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
-     xmlns:firewall="http://wixtoolset.org/schemas/v4/wxs/firewall">
+     xmlns:firewall="http://wixtoolset.org/schemas/v4/wxs/firewall"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Id="ATIPiuLabs.PiuLink.Client" Name="PiuLink Client" Manufacturer="ATIPiu Labs"
-           Version="$(var.ClientVersion)" Scope="perMachine" Codepage="65001">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of PiuLink Client is already installed." />
+           Version="$(var.ClientVersion)" Scope="perMachine" Language="2052" Codepage="936">
+    <MajorUpgrade IgnoreLanguage="yes" DowngradeErrorMessage="已安装较新版本的 PiuLink 控制端。" />
+    <ui:WixUI Id="WixUI_Minimal" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="PiuLinkIcon" SourceFile="$(var.PublishDir)\PiuLink.ico" />
     <Property Id="INSTALLFOLDER" Secure="yes">

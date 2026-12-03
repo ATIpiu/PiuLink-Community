@@ -49,6 +49,13 @@ internal sealed class DeviceAccessCoordinator
         finally { _changes.Release(); }
     }
 
+    public async Task<bool> EnablePublicWithRecoveryCodeAsync(string code, CancellationToken token)
+    {
+        await _changes.WaitAsync(token);
+        try { return Authority.EnablePublicWithRecoveryCode(code); }
+        finally { _changes.Release(); }
+    }
+
     public string? DiscoverKey(IPEndPoint peer, IPEndPoint local) =>
         !IsPublic(Normalize(peer.Address), local.Address) || PublicEnabled ? HostKey : null;
 
