@@ -1,7 +1,7 @@
 use crate::{
     announce,
     applications::{Application, DESKTOP},
-    audio::{Audio, AudioInput},
+    audio::{self, Audio, AudioInput, Layout as AudioLayout},
     codec_support::CodecSupport,
     control::Control,
     device_access::Channel,
@@ -689,6 +689,7 @@ impl Sessions {
             resumable: resumable.clone(),
             codecs: self.codecs,
             hdr,
+            audio_channels: audio::supported_channels(&self.capture, self.headless),
             capture_state: capture_state.clone(),
             switch_requests,
             key,
@@ -888,6 +889,7 @@ impl Mode {
             (1, 1) if codecs.hevc >= 3 => Codec::HevcMain10,
             _ => return Err(461),
         };
+        let audio = AudioLayout::negotiate(offer.channels, offer.mask, 8).ok_or(461u16)?;
         if offer.chroma != 0
             || offer.width != i64::from(self.width)
             || offer.height != i64::from(self.height)
@@ -896,7 +898,7 @@ impl Mode {
             || !(0..=255).contains(&offer.fec_min)
             || offer.control != 13
             || !matches!(offer.packet_duration, 5 | 10 | 20)
-            || offer.channels != 2
+            || (audio != AudioLayout::Stereo && offer.quality != 0)
         {
             return Err(461);
         }
@@ -905,6 +907,7 @@ impl Mode {
             packet_size: offer.packet_size as usize,
             min_fec: offer.fec_min as u32,
             audio_ms: offer.packet_duration as u32,
+            audio,
         })
     }
 }
@@ -915,6 +918,7 @@ struct Offer {
     packet_size: usize,
     min_fec: u32,
     audio_ms: u32,
+    audio: AudioLayout,
 }
 
 struct Session {
@@ -926,6 +930,7 @@ struct Session {
     resumable: Arc<AtomicBool>,
     codecs: CodecSupport,
     hdr: Option<bool>,
+    audio_channels: usize,
     capture_state: Arc<Mutex<CaptureState>>,
     switch_requests: mpsc::Receiver<SwitchRequest>,
     key: Zeroizing<[u8; 16]>,
@@ -964,6 +969,7 @@ impl Session {
             *self.key,
             self.key_id,
             offer.audio_ms,
+            offer.audio,
             self.stop.clone(),
         ) {
             Ok(audio) => Some(audio),
@@ -1028,6 +1034,7 @@ impl Session {
                     described = true;
                     payload.push_str("a=x-ss-general.featureFlags:0\na=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:7\n");
                     self.codecs.describe(&mut payload);
+                    AudioLayout::describe(self.audio_channels, &mut payload);
                     200
                 }
                 "SETUP" if described => {
@@ -1064,9 +1071,10 @@ impl Session {
                 }
                 "ANNOUNCE" if setup == 7 => {
                     match mode.negotiate(request.body, self.codecs).and_then(|mode| {
-                        if self
-                            .hdr
-                            .is_some_and(|requested| requested != (mode.codec == Codec::HevcMain10))
+                        if mode.audio.channels() > self.audio_channels
+                            || self.hdr.is_some_and(|requested| {
+                                requested != (mode.codec == Codec::HevcMain10)
+                            })
                         {
                             Err(461)
                         } else {

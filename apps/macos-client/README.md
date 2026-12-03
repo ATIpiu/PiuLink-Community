@@ -24,6 +24,8 @@ Host 使用 Rust 处理配对、串流会话和封包，使用 ScreenCaptureKit 
 
 Mac Host 可将当前串流的手柄按键、方向键、摇杆和扳机映射为系统虚拟 HID 手柄。需为 Host 的签名申请 Apple 的虚拟 HID 授权。可在「本机被控 → macOS 权限」查看签名状态。游戏对通用 HID 手柄的兼容性因应用而异。
 
+macOS 14.2 或更新版本可使用 Core Audio 采集 5.1 或 7.1 环绕声。将支持 48 kHz 多声道且提供扬声器布局的设备设为系统默认输出，在客户端选择对应的声道设置，并在 macOS 提示时允许系统音频录制。主机在双声道路由上提供立体声。
+
 麦克风回传默认关闭。已安装 BlackHole 2ch 时，可在「本机被控 → 麦克风回传」开启并选择它，然后启动 Host。在需要录音的 Mac 应用里把输入设备选为 BlackHole 2ch，再在有麦克风回传功能的客户端开启麦克风。PiuLink 不会更改系统默认音频设备。macOS 14.2 或更新版本可让支持的客户端确认该虚拟麦克风是否正在被应用使用。
 
 在包含虚拟显示器助手的预览版中，解锁 Mac 并启动 Host 后，可从「本机被控 → 虚拟屏幕（预览）」创建额外屏幕。当前串流获授权后，客户端也可以在「调整当前串流画面」创建临时虚拟屏幕并切换到它。切换回其他屏幕后，可以移除本次会话创建的屏幕。断开会移除会话创建的屏幕，停止 Host 会移除本次运行创建的全部虚拟屏幕。
@@ -53,7 +55,7 @@ Mac Host 同时监听 IPv4 和 IPv6。另一台 Mac 可以通过「我的设备 
 1. macOS 12 或更新版本。选择 `osx-arm64`（Apple Silicon）或 `osx-x64`（Intel）包。
 2. macOS 原生构建内置支持设备签名的 PiuLinkStream。仅含界面的交叉构建包需要在「串流引擎」里选择同版本的 PiuLinkStream 可执行文件。
 3. 解压，将 PiuLink.app 放到“应用程序”。打开「我的设备」，粘贴 Host 复制的直连邀请链接，或填写局域网 IP、Tailscale 地址。手动指定 Sunshine HTTP 端口时，默认值为 47989。保存后回到「远程控制」选择电脑和应用。
-4. 首次 IP 直连时，与电脑主人核对主机首页的标识。核对后可输入连接密码，或请主人点击「仅允许本次」。只有选择信任的设备可以在后续连接时免密。旧版 PIN 主机仍在电脑端输入四位配对码。
+4. 首次 IP 直连时，与电脑主人核对主机首页的标识。核对后可输入连接密码，或点击「请求主机授权」，由电脑主人在 Host 的「远程连接请求」中确认。只有选择信任的设备可以在后续连接时免密。旧版 PIN 主机仍在电脑端输入四位配对码。
 5. 「串流设置」可保存所选电脑的画面、音频和输入偏好。配对后可读取 Host 的屏幕列表并为下次连接选屏。Host 和引擎必须支持对应功能。
 6. 选择已配对的 PiuLink Host，点击「发送文件到所选电脑」并确认发送。可使用局域网或已连接且支持文件传输的 P2P 邀请。主机使用已有配对授权接收文件。接收端保存到「下载 → PiuLink」后，发送窗口会显示已确认的文件数。
 7. 在「我的设备 → 远程唤醒」选择电脑，从已配对主机读取或手动保存网卡 MAC 地址，再点击「发送唤醒包」。电脑和网卡需支持远程唤醒。
@@ -72,6 +74,8 @@ python3 apps/macos-client/installers/build-bundle.py ./artifacts/mac-build --run
 
 原生整合包需要 .NET 8 SDK、Go、Rust 和 macOS Swift 工具链。省略 `--runtime` 会构建 Apple Silicon 和 Intel 两种整合包，需安装 Rust 的 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 目标。从固定 Moonlight Qt 源码重建 Client 还需要 Xcode、Qt 的 qmake 与 macdeployqt。已有包含相应 Rust 模块的 PiuLinkStream.app 可通过 `--receiver-bundle` 重用。
 
+重用接收器时，可通过 `--opus-archive <Moonlight Qt 检出>/libs/mac/lib/libopus.a` 加入 Host 环绕声编码器。该静态库需要包含所构建的架构。
+
 在 Mac 图形会话中可用随包的两个引擎做同机回环，验证 PIN 配对、音视频传输和设备管理。测试使用临时主机配置，仅绑定到回环地址。运行前请停止正在监听默认端口的 Host。
 
 ```sh
@@ -87,6 +91,20 @@ python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --codec hevc --verify-audio
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --ipv6 --verify-audio --verify-protected-access
 python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --ipv6 --codec hevc --verify-hdr --verify-audio --verify-protected-access
+python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --audio-config 5.1-surround
+python3 apps/macos-client/tests/host-loopback.py ./artifacts/mac-build/osx-arm64/PiuLink.app --headless --audio-config 7.1-surround
+```
+
+环绕声测试为每个声道生成不同的测试音，并核对随包客户端解码出的声道顺序。真实设备采集需要另用配有多声道输出的 Mac 验证。
+
+可单独验证 Core Audio 扬声器布局的解析和排序。
+
+```sh
+scratch=$(mktemp -d)
+xcrun swiftc -swift-version 6 -parse-as-library -O \
+  engines/rust/integration/macos-host/SurroundCapture.swift apps/macos-client/tests/SurroundLayout.swift \
+  -o "$scratch/SurroundLayout"
+"$scratch/SurroundLayout"
 ```
 
 加入 `--verify-protected-access` 可验证受保护设备授权。测试在临时配置里批准一次，使用许可启动实际串流，并在断开后确认同一启动租约无法重用。

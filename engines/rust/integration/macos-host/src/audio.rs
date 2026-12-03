@@ -1,4 +1,4 @@
-//! Session-owned stereo Opus audio over the existing encrypted GameStream wire.
+//! Session-owned Opus audio over the encrypted GameStream wire.
 use crate::{control::media_crypto, media_udp::Endpoint};
 use anyhow::{ensure, Context, Result};
 use piulink_macos_capture::pl_audio_encode;
@@ -20,8 +20,8 @@ use zeroize::Zeroizing;
 #[path = "../../wire/audio_sender.rs"]
 mod audio_sender;
 mod headless_tone;
+mod opus;
 
-const AUDIO_BITRATE: u32 = 128_000;
 const DATAGRAM_BYTES: usize = 1400;
 const RTP_BYTES: usize = 12;
 const REPAIR_BYTES: usize = 24;
@@ -38,6 +38,108 @@ pub(crate) enum AudioInput {
     HeadlessTone,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Layout {
+    Stereo,
+    Surround51,
+    Surround71,
+}
+
+impl Layout {
+    pub(crate) fn channels(self) -> usize {
+        match self {
+            Self::Stereo => 2,
+            Self::Surround51 => 6,
+            Self::Surround71 => 8,
+        }
+    }
+
+    fn streams(self) -> (i32, i32) {
+        match self {
+            Self::Stereo => (1, 1),
+            Self::Surround51 => (4, 2),
+            Self::Surround71 => (5, 3),
+        }
+    }
+
+    fn bitrate(self) -> u32 {
+        // Whole bytes per millisecond keep the encrypted FEC shards uniform.
+        match self {
+            Self::Stereo => 128_000,
+            Self::Surround51 => 256_000,
+            Self::Surround71 => 448_000,
+        }
+    }
+
+    pub(crate) fn negotiate(channels: i64, mask: i64, supported: usize) -> Option<Self> {
+        match (channels, mask) {
+            (2, _) => Some(Self::Stereo),
+            (6, 0x003f) if supported >= 6 => Some(Self::Surround51),
+            (8, 0x063f) if supported >= 8 => Some(Self::Surround71),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn describe(supported: usize, sdp: &mut String) {
+        // The normal-quality Moonlight decoder moves the last mapping to its LFE slot.
+        if supported >= 6 {
+            sdp.push_str("a=fmtp:97 surround-params=642012453\n");
+        }
+        if supported >= 8 {
+            sdp.push_str("a=fmtp:97 surround-params=85301245673\n");
+        }
+    }
+}
+
+fn opus_library() -> Option<PathBuf> {
+    let path = std::env::current_exe()
+        .ok()?
+        .with_file_name("libPiuLinkOpus.dylib");
+    path.is_file().then_some(path)
+}
+
+pub(crate) fn supported_channels(capture: &Path, headless: bool) -> usize {
+    if opus_library().is_none() {
+        return 2;
+    }
+    if headless {
+        return 8;
+    }
+    let Ok(mut child) = Command::new(capture.with_file_name("PiuLinkAudioCapture"))
+        .arg("--surround-capabilities")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return 2;
+    };
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return child
+                    .wait_with_output()
+                    .ok()
+                    .and_then(|output| {
+                        std::str::from_utf8(&output.stdout)
+                            .ok()?
+                            .trim()
+                            .parse()
+                            .ok()
+                    })
+                    .filter(|value| matches!(value, 6 | 8))
+                    .unwrap_or(2)
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    2
+}
+
 impl Audio {
     pub(crate) fn start(
         input: AudioInput,
@@ -45,6 +147,7 @@ impl Audio {
         key: [u8; 16],
         key_id: u32,
         packet_ms: u32,
+        layout: Layout,
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
         if let AudioInput::SystemCapture(helper) = &input {
@@ -53,7 +156,7 @@ impl Audio {
                 "macOS system audio capture helper is missing"
             );
         }
-        let mut packetizer = Packetizer::new(key, key_id, packet_ms)?;
+        let mut packetizer = Packetizer::new(key, key_id, packet_ms, layout)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let running = cancelled.clone();
         let worker = thread::Builder::new()
@@ -64,7 +167,14 @@ impl Audio {
                     let deadline = Instant::now() + ENDPOINT_TIMEOUT;
                     while active() {
                         if let Some(target) = endpoint.wait(Duration::from_millis(40))? {
-                            return transmit(input, &endpoint, target, &mut packetizer, &active);
+                            return transmit(
+                                input,
+                                &endpoint,
+                                target,
+                                &mut packetizer,
+                                layout,
+                                &active,
+                            );
                         }
                         ensure!(Instant::now() < deadline, "no authenticated audio endpoint");
                     }
@@ -96,18 +206,47 @@ fn transmit(
     endpoint: &Endpoint,
     target: SocketAddr,
     packetizer: &mut Packetizer,
+    layout: Layout,
     active: &impl Fn() -> bool,
 ) -> Result<()> {
-    let mut source = match input {
-        AudioInput::SystemCapture(helper) => Source::Capture(Capture::start(
-            &helper,
+    let mut source = if layout == Layout::Stereo {
+        match input {
+            AudioInput::SystemCapture(helper) => Source::Capture(Capture::start(
+                &helper,
+                ["--packet-ms", &packetizer.milliseconds.to_string()],
+                packetizer.opus_bytes,
+                true,
+            )?),
+            AudioInput::HeadlessTone => Source::Tone(headless_tone::Tone::new(
+                packetizer.milliseconds,
+                packetizer.opus_bytes,
+            )?),
+        }
+    } else {
+        let path = opus_library().context("packaged libopus is missing")?;
+        let encoder = opus::Encoder::open(
+            &path,
+            layout,
             packetizer.milliseconds,
             packetizer.opus_bytes,
-        )?),
-        AudioInput::HeadlessTone => Source::Tone(headless_tone::Tone::new(
-            packetizer.milliseconds,
-            packetizer.opus_bytes,
-        )?),
+        )?;
+        let samples = packetizer.milliseconds as usize * 48 * layout.channels();
+        let capture = match input {
+            AudioInput::SystemCapture(helper) => Some(Capture::start(
+                &helper,
+                ["--surround-pcm", &layout.channels().to_string()],
+                samples * 4,
+                false,
+            )?),
+            AudioInput::HeadlessTone => None,
+        };
+        Source::Surround {
+            capture,
+            encoder,
+            pcm: vec![0.0; samples],
+            layout,
+            phase: 0,
+        }
     };
     let period = Duration::from_millis(u64::from(packetizer.milliseconds));
     let mut next = Instant::now();
@@ -144,6 +283,13 @@ fn transmit(
 enum Source {
     Capture(Capture),
     Tone(headless_tone::Tone),
+    Surround {
+        capture: Option<Capture>,
+        encoder: opus::Encoder,
+        pcm: Vec<f32>,
+        layout: Layout,
+        phase: u32,
+    },
 }
 
 impl Source {
@@ -151,6 +297,28 @@ impl Source {
         match self {
             Self::Capture(capture) => capture.packet().map(|packet| packet.map(Cow::Owned)),
             Self::Tone(tone) => Ok(Some(Cow::Borrowed(tone.packet()))),
+            Self::Surround {
+                capture,
+                encoder,
+                pcm,
+                layout,
+                phase,
+            } => {
+                if let Some(capture) = capture {
+                    let Some(bytes) = capture.packet()? else {
+                        return Ok(None);
+                    };
+                    for (sample, value) in pcm.iter_mut().zip(bytes.chunks_exact(4)) {
+                        *sample = f32::from_le_bytes(value.try_into().unwrap());
+                        if !sample.is_finite() {
+                            *sample = 0.0;
+                        }
+                    }
+                } else {
+                    headless_tone::surround_pcm(pcm, layout.channels(), phase);
+                }
+                Ok(Some(Cow::Borrowed(encoder.encode(pcm)?)))
+            }
         }
     }
 }
@@ -162,10 +330,9 @@ struct Capture {
 }
 
 impl Capture {
-    fn start(helper: &Path, packet_ms: u32, bytes: usize) -> Result<Self> {
+    fn start(helper: &Path, arguments: [&str; 2], bytes: usize, framed: bool) -> Result<Self> {
         let mut child = Command::new(helper)
-            .arg("--packet-ms")
-            .arg(packet_ms.to_string())
+            .args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -177,7 +344,15 @@ impl Capture {
             .spawn(move || {
                 let mut stdout = BufReader::new(stdout);
                 loop {
-                    let packet = read_packet(&mut stdout, bytes);
+                    let packet = if framed {
+                        read_packet(&mut stdout, bytes)
+                    } else {
+                        let mut data = vec![0; bytes];
+                        stdout
+                            .read_exact(&mut data)
+                            .context("read multichannel PCM")
+                            .map(|()| data)
+                    };
                     let failed = packet.is_err();
                     if sender.send(packet).is_err() || failed {
                         break;
@@ -259,12 +434,12 @@ struct Packetizer {
 }
 
 impl Packetizer {
-    fn new(key: [u8; 16], key_id: u32, milliseconds: u32) -> Result<Self> {
+    fn new(key: [u8; 16], key_id: u32, milliseconds: u32, layout: Layout) -> Result<Self> {
         ensure!(
             matches!(milliseconds, 5 | 10 | 20 | 40 | 60),
             "unsupported Opus packet duration"
         );
-        let opus_bytes = (AUDIO_BITRATE / 8_000 * milliseconds) as usize;
+        let opus_bytes = (layout.bitrate() / 8_000 * milliseconds) as usize;
         ensure!(
             opus_bytes < CIPHER_BYTES,
             "Opus packet exceeds the audio datagram size"
@@ -344,6 +519,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn surround_requires_the_advertised_speaker_mask_and_equal_size_fec_shards() {
+        let mut sdp = String::new();
+        Layout::describe(2, &mut sdp);
+        assert!(sdp.is_empty());
+        Layout::describe(8, &mut sdp);
+        assert_eq!(sdp, "a=fmtp:97 surround-params=642012453\na=fmtp:97 surround-params=85301245673\n");
+        assert_eq!(Layout::negotiate(8, 0x3f, 8), None);
+        assert_eq!(Layout::negotiate(8, 0x63f, 6), None);
+        assert_eq!(Layout::negotiate(6, 0x3f, 8), Some(Layout::Surround51));
+        let surround = Packetizer::new([0; 16], 1, 20, Layout::Surround71).unwrap();
+        assert_eq!(surround.opus_bytes, 1120);
+        assert!(surround.opus_bytes < CIPHER_BYTES);
+    }
+
+    #[test]
     fn headless_tone_uses_the_same_authenticated_udp_audio_path() -> Result<()> {
         use crate::media_udp::MediaUdp;
         use std::net::UdpSocket;
@@ -363,6 +553,7 @@ mod tests {
             key,
             key_id,
             duration,
+            Layout::Stereo,
             Arc::new(AtomicBool::new(false)),
         )?;
         let mut ping = [0; 20];
@@ -411,7 +602,7 @@ mod tests {
     #[test]
     fn encrypted_opus_data_and_repair_use_matching_shard_sizes() {
         let key = [8; 16];
-        let mut packetizer = Packetizer::new(key, 99, 5).unwrap();
+        let mut packetizer = Packetizer::new(key, 99, 5, Layout::Stereo).unwrap();
         for sequence in 0..4u16 {
             let opus = vec![sequence as u8; 80];
             let datagrams = packetizer.packetize(&opus).unwrap();

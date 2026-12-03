@@ -126,7 +126,7 @@ def give_apphost_build_uuid(executable):
     raise RuntimeError(f"Missing valid LC_UUID in {executable}")
 
 
-def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, preview_virtual_displays):
+def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, preview_virtual_displays, opus_archive):
     target = f"{'aarch64' if arch == 'arm64' else arch}-apple-darwin"
     binaries = bundle / "Contents/MacOS"
     binaries.mkdir(parents=True)
@@ -141,19 +141,28 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
         "-parse-as-library", "-O", HOST / "Capture.swift", "-o", capture)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
-        "-parse-as-library", "-O", HOST / "AudioCapture.swift", "-o", audio)
+        "-parse-as-library", "-O", HOST / "AudioCapture.swift", HOST / "SurroundCapture.swift", "-o", audio)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
         "-parse-as-library", "-O", HOST / "Clipboard.swift", "-o", clipboard)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
         "-parse-as-library", "-O", HOST / "Microphone.swift", "-o", microphone)
     app_info(bundle, "PiuLinkHost", HOST_ID, "PiuLink Host", version, "13.0",
              LSBackgroundOnly=True,
+             NSAudioCaptureUsageDescription="Capture system audio from the default playback device for streaming.",
              NSBonjourServices=["_nvstream._tcp"],
              NSLocalNetworkUsageDescription="Stream this Mac to a paired device on your network.")
     for executable in (host, capture, audio, clipboard, microphone):
         run("xcrun", "lipo", executable, "-verify_arch", arch)
     sign(capture, identity, "--identifier", "labs.atipiu.piulink.mac.capture")
     sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture")
+    if opus_archive is not None:
+        opus = binaries / "libPiuLinkOpus.dylib"
+        exports = ("encoder_create", "encoder_ctl", "encode_float", "encoder_destroy", "packet_pad")
+        export_flags = [item for name in exports for item in ("-Xlinker", "-exported_symbol", "-Xlinker", "_opus_multistream_" + name)]
+        run("xcrun", "clang", "-target", f"{arch}-apple-macos13.0", "-dynamiclib", "-Xlinker", "-force_load",
+            "-Xlinker", opus_archive, "-install_name", "@loader_path/libPiuLinkOpus.dylib", *export_flags, "-o", opus)
+        run("xcrun", "lipo", opus, "-verify_arch", arch)
+        sign(opus, identity)
     sign(clipboard, identity, "--identifier", "labs.atipiu.piulink.mac.clipboard")
     sign(microphone, identity, "--identifier", "labs.atipiu.piulink.mac.microphone")
     if preview_virtual_displays:
@@ -183,6 +192,8 @@ def main():
                         help="repeat to build multiple architectures (default: both)")
     parser.add_argument("--receiver-bundle", type=Path,
                         help="reuse a previously built PiuLinkStream.app with the required Rust symbols")
+    parser.add_argument("--opus-archive", type=Path,
+                        help="pinned Moonlight libopus.a to enable Host surround when reusing a receiver bundle")
     parser.add_argument("--sign-identity", default="-",
                         help="local codesign identity (defaults to an ad hoc signature)")
     parser.add_argument("--host-gamepad-profile", type=Path,
@@ -211,12 +222,15 @@ def main():
     version = ET.parse(PROJECT).findtext("./PropertyGroup/Version")
     if not version:
         raise RuntimeError(f"Missing app version in {PROJECT}")
+    opus_archive = args.opus_archive.resolve(strict=True) if args.opus_archive is not None else None
     if args.receiver_bundle:
         receiver = args.receiver_bundle.resolve()
     else:
         native = output / "native"
         run("python3", INSTALLERS / "build-engine.py", native)
         receiver = native / "PiuLinkStream.app"
+        if opus_archive is None:
+            opus_archive = native / "source/libs/mac/lib/libopus.a"
     check_receiver(receiver, [RUNTIMES[rid] for rid in runtimes])
     for rid in runtimes:
         arch = RUNTIMES[rid]
@@ -246,6 +260,7 @@ def main():
                     entry.rename(managed / entry.name)
             (binaries / "PiuLink.Mac.dll").symlink_to("../Resources/managed/PiuLink.Mac.dll")
             app_info(bundle, "PiuLink.Mac", "labs.atipiu.piulink.mac", "PiuLink", version, "12.0",
+                     NSAudioCaptureUsageDescription="Capture system audio from the default playback device for streaming.",
                      NSBonjourServices=["_nvstream._tcp"],
                      NSLocalNetworkUsageDescription="Connect to PiuLink devices on the local network.")
             shutil.copy2(INSTALLERS.parent / "README.md", resources)
@@ -257,7 +272,7 @@ def main():
                 "-parse-as-library", "-O", INSTALLERS / "DeviceSigner.swift", "-o", signer)
             sign(signer, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.device-signer")
             build_host(helpers / "PiuLinkHost.app", version, arch, output / "rust-target", args.sign_identity,
-                       gamepad_profile, args.preview_virtual_displays)
+                       gamepad_profile, args.preview_virtual_displays, opus_archive)
             sign(bundle, args.sign_identity)
             run("codesign", "--verify", "--deep", "--strict", bundle)
             temporary_archive = stage / archive.name

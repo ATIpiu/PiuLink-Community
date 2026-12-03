@@ -193,9 +193,24 @@ private struct AudioCapture {
                 throw AudioFailure("System audio capture requires macOS 13 or newer.")
             }
             let arguments = CommandLine.arguments
+            if Array(arguments.dropFirst()) == ["--surround-capabilities"] {
+                if #available(macOS 14.2, *) {
+                    print(SurroundCapture.channelCount())
+                } else {
+                    print(2)
+                }
+                return
+            }
+            if arguments.count == 3, arguments[1] == "--surround-pcm" {
+                guard #available(macOS 14.2, *), let channels = Int(arguments[2]), channels == 6 || channels == 8 else {
+                    throw AudioFailure("Surround capture requires macOS 14.2 or newer and 6 or 8 channels.")
+                }
+                try SurroundCapture.run(channels: channels)
+                return
+            }
             guard arguments.count == 3, arguments[1] == "--packet-ms",
                 let duration = Int(arguments[2]), [5, 10, 20, 40, 60].contains(duration) else {
-                throw AudioFailure("Usage: PiuLinkAudioCapture --packet-ms 5|10|20|40|60")
+                throw AudioFailure("Usage: PiuLinkAudioCapture --packet-ms 5|10|20|40|60 | --surround-capabilities | --surround-pcm 6|8")
             }
             try await run(milliseconds: duration)
         } catch {

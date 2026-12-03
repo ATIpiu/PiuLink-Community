@@ -103,6 +103,7 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
         resumable: Arc::new(AtomicBool::new(true)),
         codecs: CodecSupport::AVC_ONLY,
         hdr: None,
+        audio_channels: 2,
         capture_state: capture_state.clone(),
         switch_requests,
         key: Zeroizing::new(KEY),

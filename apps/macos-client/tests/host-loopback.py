@@ -134,7 +134,9 @@ def main():
                         help="verify authenticated HDR signaling and decode a synthetic HEVC Main10 PQ stream")
     parser.add_argument("--display-id", type=int, help="capture a specific active macOS display")
     parser.add_argument("--verify-audio", action="store_true",
-                        help="verify decoded synthetic stereo audio in headless mode, or play a brief quiet system test tone")
+                        help="verify decoded synthetic audio in headless mode, or play a brief quiet stereo system test tone")
+    parser.add_argument("--audio-config", choices=("stereo", "5.1-surround", "7.1-surround"), default="stereo",
+                        help="request and verify the exact surround layout with the headless fixture")
     parser.add_argument("--verify-device-management", action="store_true",
                         help="disable, re-enable, and revoke the temporary paired client")
     parser.add_argument("--verify-session-management", action="store_true",
@@ -155,6 +157,10 @@ def main():
         parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
     if args.verify_hdr and (not args.headless or args.codec != "hevc"):
         parser.error("HDR verification requires --headless and --codec hevc.")
+    if not args.headless and args.audio_config != "stereo":
+        parser.error("Surround verification requires --headless.")
+    audio_channels = {"stereo": 2, "5.1-surround": 6, "7.1-surround": 8}[args.audio_config]
+    verify_headless_audio = args.verify_audio or audio_channels > 2
     if args.verify_protected_access and not args.headless:
         parser.error("Protected-access verification requires --headless and a temporary profile.")
     if args.verify_physical_display_mode and not args.verify_protected_access:
@@ -284,7 +290,7 @@ def main():
                 if protected_access is not None and lease is None:
                     lease = protected_access.prepare()
                 decoder = ["--video-decoder", "software", "--no-vsync", "--no-frame-pacing",
-                           "--audio-config", "stereo"] if args.headless else []
+                           "--audio-config", args.audio_config] if args.headless else []
                 hdr = ["--hdr"] if args.verify_hdr else []
                 process = launch(client, "stream", endpoint, "Desktop", "--720", "--fps", "30",
                                  "--video-codec", codec, "--display-mode", "windowed", "--no-quit-after",
@@ -296,8 +302,9 @@ def main():
                 process.expect(f"Rust Annex B first reference slice: {expected_slice}", 20)
                 if args.headless:
                     server.expect(r"^PIULINK_TEST_HEADLESS_INPUT_RECEIVED$", 12)
-                    if args.verify_audio:
-                        process.expect(r"^PIULINK_TEST_HEADLESS_AUDIO_DECODED$", 12, include_seen=True)
+                    if verify_headless_audio:
+                        channel_suffix = "" if audio_channels == 2 else f" {audio_channels}"
+                        process.expect(rf"^PIULINK_TEST_HEADLESS_AUDIO_DECODED{channel_suffix}$", 12, include_seen=True)
                     if args.verify_hdr:
                         process.expect(r"^PIULINK_TEST_HEADLESS_HDR_CONTROL$", 12, include_seen=True)
                         process.expect(r"^PIULINK_TEST_HEADLESS_HDR_FRAME_DECODED$", 12, include_seen=True)
@@ -307,8 +314,9 @@ def main():
             if args.headless:
                 print(f"Loopback Client decoded synthetic {codec} video from the packaged Rust Host", flush=True)
                 print("Host received the Client's authenticated synthetic mouse movement", flush=True)
-                if args.verify_audio:
-                    print("Loopback Client decoded the Host's distinct synthetic stereo tones without audio output", flush=True)
+                if verify_headless_audio:
+                    print(f"Loopback Client decoded distinct tones in all {audio_channels} {args.audio_config} channels without audio output",
+                          flush=True)
                 if args.verify_hdr:
                     print("Client received authenticated HDR control and decoded 10-bit BT.2020 PQ video", flush=True)
             else:

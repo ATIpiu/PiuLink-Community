@@ -7,6 +7,16 @@
 use anyhow::{bail, ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
+pub(super) fn surround_pcm(pcm: &mut [f32], channels: usize, phase: &mut u32) {
+    let frequencies = [440.0, 660.0, 880.0, 100.0, 1100.0, 1320.0, 1540.0, 1760.0];
+    for frame in pcm.chunks_exact_mut(channels) {
+        for (sample, frequency) in frame.iter_mut().zip(frequencies) {
+            *sample = 0.10 * (std::f32::consts::TAU * frequency * (*phase as f32 / 48_000.0)).sin();
+        }
+        *phase = (*phase + 1) % 48_000;
+    }
+}
+
 pub(super) struct Tone {
     encoded: Vec<u8>,
     packet_bytes: usize,
