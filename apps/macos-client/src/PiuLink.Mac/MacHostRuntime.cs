@@ -21,7 +21,13 @@ internal sealed record MacHostMicrophoneDevice(string Id, string Name);
 internal sealed record MacHostMicrophoneStatus(bool Enabled, string? DeviceId, string? DeviceName, bool Active);
 internal sealed record MacHostVirtualDisplay(uint Id, int Width, int Height, int Fps);
 internal sealed record MacHostVirtualDisplayState(bool Ok, bool Available, MacHostVirtualDisplay[] Displays, string? Error);
-internal sealed record MacHostAccessSettings(bool Enabled, bool HasPassword, string HostFingerprint);
+internal sealed record MacHostTrustedDevice(string Fingerprint, string Name)
+{
+    public override string ToString() => $"{Name} · {Fingerprint[..16]}";
+}
+
+internal sealed record MacHostAccessSettings(bool Enabled, bool HasPassword, string HostFingerprint,
+    MacHostTrustedDevice[]? TrustedDevices = null);
 internal sealed record MacHostAccessApproval(Guid Id, string Name, string Address, string? Fingerprint, bool CanTrust);
 internal sealed record MacHostInvitation(Guid Id, Guid HostId, string HostFingerprint, string[] Addresses,
     long ExpiresAtUnixSeconds, string? Secret, string? Mode)
@@ -527,6 +533,14 @@ internal sealed class MacHostRuntime : IDisposable
         }, cancellationToken);
     }
 
+    internal Task<MacHostAccessSettings> RevokeDeviceTrustAsync(string fingerprint, CancellationToken cancellationToken)
+    {
+        if (!IsFingerprint(fingerprint))
+            throw new ArgumentException("无效的设备标识。", nameof(fingerprint));
+        return UpdateDeviceAccessAsync(request => $"device-access-revoke-trust {request:D} {fingerprint.ToUpperInvariant()}",
+            cancellationToken);
+    }
+
     private async Task<MacHostAccessSettings> UpdateDeviceAccessAsync(Func<Guid, string> command, CancellationToken cancellationToken)
     {
         AccessReply reply;
@@ -542,6 +556,12 @@ internal sealed class MacHostRuntime : IDisposable
         if (!reply.Ok) throw new IOException(reply.Error ?? "主机未接受设备授权操作。");
         if (reply.Settings is not { } settings || !IsFingerprint(settings.HostFingerprint))
             throw new IOException("主机返回了无效的设备授权状态。");
+        if (settings.TrustedDevices is { } trusted &&
+            (trusted.Length > 128 ||
+             trusted.Any(device => device is null || !IsFingerprint(device.Fingerprint) ||
+                 string.IsNullOrWhiteSpace(device.Name) || device.Name.Length > 80 || device.Name.Any(char.IsControl)) ||
+             trusted.Select(device => device.Fingerprint).Distinct(StringComparer.OrdinalIgnoreCase).Count() != trusted.Length))
+            throw new IOException("主机返回了无效的受信设备列表。");
         return settings;
     }
 

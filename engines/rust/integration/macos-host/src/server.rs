@@ -1105,7 +1105,10 @@ impl Host {
                     }
                 }
                 Some(
-                    command @ ("device-access" | "device-access-set" | "device-access-decide"),
+                    command @ ("device-access"
+                    | "device-access-set"
+                    | "device-access-decide"
+                    | "device-access-revoke-trust"),
                 ) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let payload = command_payload(&line, command, request);
@@ -1645,6 +1648,17 @@ impl Host {
                     self.enrollment.cancel_pending();
                 }
             }
+            "device-access-revoke-trust" => {
+                let owner = self.authority.revoke_trust(payload)?;
+                access.pending_display.take_if(|lease| lease.owner == owner);
+                if let Some(approval) = access
+                    .approval
+                    .as_mut()
+                    .filter(|approval| approval.owner == owner)
+                {
+                    approval.sender.take();
+                }
+            }
             "device-access-decide" => {
                 let mut fields = payload.split_ascii_whitespace();
                 let id = fields
@@ -1680,6 +1694,7 @@ impl Host {
             "enabled": self.authority.enabled(),
             "hasPassword": self.authority.has_password(),
             "hostFingerprint": self.authority.host_pin(),
+            "trustedDevices": self.authority.trusted_devices(),
         }))
     }
 
@@ -4144,6 +4159,78 @@ mod tests {
             revocation_pending: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn revoke_remembered_trust_keeps_the_pinned_client_and_clears_its_prepared_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("host");
+        let identity = prepare_profile(&profile).unwrap();
+        let client = prepare_profile(&directory.path().join("fixture-client")).unwrap();
+        let certificate = crate::identity::certificate(&client.public_pem).unwrap();
+        let owner = certificate_owner(certificate.as_ref());
+        let fingerprint = "AB".repeat(32);
+        // Materialize a remembered signing-key binding in a disposable profile.
+        let authority =
+            Authority::open(&profile, &enrollment_transport::host_spki(&identity).unwrap()).unwrap();
+        authority.configure(true, None).unwrap();
+        let state_path = profile.join("device-access.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        state["devices"] = json!([{
+            "key": fingerprint,
+            "certificate": owner,
+            "name": "Fixture client",
+            "trusted": true
+        }]);
+        fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+        let host = fixture_host(identity, &profile);
+        host.identity
+            .authorize_device_access(
+                std::str::from_utf8(&client.public_pem).unwrap(),
+                "Fixture client",
+            )
+            .unwrap();
+        let loopback = network::loopback_v4();
+        let channel = observed_channel(certificate.as_ref(), loopback, loopback, Protocol::Companion);
+        let request = Uuid::new_v4();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        {
+            let mut access = host.access.lock().unwrap();
+            access.prepare(request, channel, 7);
+            access.approval = Some(PendingApproval {
+                id: Uuid::new_v4(),
+                owner,
+                can_trust: true,
+                sender: Some(sender),
+            });
+        }
+        assert_eq!(
+            host.device_access_command("device-access", "").unwrap()["trustedDevices"],
+            json!([{"fingerprint": fingerprint, "name": "Fixture client"}]),
+        );
+        let updated = host
+            .device_access_command("device-access-revoke-trust", &fingerprint)
+            .unwrap();
+        assert_eq!(updated["trustedDevices"], json!([]));
+        assert_eq!(updated["enabled"], true);
+        assert!(host.admitted(certificate.as_ref()).unwrap());
+        assert_eq!(host.paired_devices().unwrap().len(), 1);
+        assert!(host.access.lock().unwrap().pending_display.is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        let launch = Query::from([
+            ("appid".into(), "1".into()),
+            ("piulinkprepared".into(), request.to_string()),
+        ]);
+        assert_eq!(
+            host.launch(certificate.as_ref(), loopback, loopback, launch, false)
+                .unwrap()
+                .0,
+            403
+        );
     }
 
     #[test]

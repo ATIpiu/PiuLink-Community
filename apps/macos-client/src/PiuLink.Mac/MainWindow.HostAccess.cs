@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Threading;
@@ -18,6 +19,14 @@ public sealed partial class MainWindow
         var fingerprintField = Label("主机标识", fingerprint);
         var save = new Button { Content = "保存授权设置", MinHeight = 40 };
         var refresh = new Button { Content = "刷新授权状态", MinHeight = 40 };
+        var trusted = new ComboBox { PlaceholderText = "选择受信设备", MinWidth = 180 };
+        var revokeTrust = new Button { Content = "撤销信任", MinHeight = 40 };
+        var trustedEmpty = HostHint("没有记住的受信设备。");
+        var trustedActions = Flow(trusted, revokeTrust);
+        var trustedField = Label("已记住的设备信任", new StackPanel { Children = { trustedEmpty, trustedActions } });
+        IReadOnlyList<MacHostTrustedDevice> trustedSnapshot = [];
+        string? pendingTrustFingerprint = null;
+        long pendingTrustAt = 0;
         MacHostAccessSettings? verified = null;
         bool updating = false;
         Window? approvalDialog = null;
@@ -49,27 +58,44 @@ public sealed partial class MainWindow
             fingerprintField.IsVisible = verified?.Enabled == true;
             fingerprint.Text = verified?.HostFingerprint;
             feedback.IsVisible = !string.IsNullOrEmpty(feedback.Text);
+            var devices = verified?.TrustedDevices;
+            trustedField.IsVisible = devices is not null;
+            var current = devices ?? [];
+            if (!trustedSnapshot.SequenceEqual(current))
+            {
+                var selection = (trusted.SelectedItem as MacHostTrustedDevice)?.Fingerprint;
+                trustedSnapshot = current;
+                trusted.ItemsSource = current;
+                trusted.SelectedItem = current.FirstOrDefault(item => item.Fingerprint == selection);
+            }
+            trustedEmpty.IsVisible = current.Length == 0;
+            trustedActions.IsVisible = current.Length > 0;
+            trusted.IsEnabled = editable;
+            revokeTrust.IsEnabled = editable && trusted.SelectedItem is MacHostTrustedDevice;
             return verified?.Enabled == true;
         }
 
-        async Task UpdateAsync(Func<CancellationToken, Task<MacHostAccessSettings>> action, string progress)
+        async Task UpdateAsync(Func<CancellationToken, Task<MacHostAccessSettings>> action, string? progress)
         {
             if (closed || !host.IsRunning || updating) return;
             updating = true;
-            feedback.Text = progress;
+            if (progress is not null) feedback.Text = progress;
             Sync();
             try
             {
                 var settings = await action(lifetime.Token);
                 if (closed) return;
                 verified = settings;
-                enabled.IsChecked = settings.Enabled;
-                feedback.Text = "";
+                if (progress is not null)
+                {
+                    enabled.IsChecked = settings.Enabled;
+                    feedback.Text = "";
+                }
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             catch (Exception error)
             {
-                if (!closed)
+                if (!closed && progress is not null)
                 {
                     verified = null;
                     feedback.Text = "无法核对设备授权状态。" + error.Message;
@@ -87,6 +113,17 @@ public sealed partial class MainWindow
         async Task PollApproval()
         {
             var active = host.PendingAccessApproval;
+            if (active is null && pendingTrustFingerprint is { } expected)
+            {
+                if (closed || !host.IsRunning || Stopwatch.GetElapsedTime(pendingTrustAt) > TimeSpan.FromSeconds(5))
+                    pendingTrustFingerprint = null;
+                else if (!updating && approvalDialog is null)
+                {
+                    await UpdateAsync(host.ReadDeviceAccessAsync, null);
+                    if (verified?.TrustedDevices?.Any(device => device.Fingerprint == expected) == true)
+                        pendingTrustFingerprint = null;
+                }
+            }
             if (approvalDialog is { } current)
             {
                 if (active?.Id != shownApproval || verified?.Enabled != true || !host.IsRunning)
@@ -169,6 +206,12 @@ public sealed partial class MainWindow
                 var snapshot = await host.DecideDeviceAccessAsync(active.Id, decision ?? "deny", lifetime.Token);
                 if (closed) return;
                 verified = snapshot;
+                // Enrollment commits only after the local approval reply is sent.
+                if (decision == "trust")
+                {
+                    pendingTrustFingerprint = active.Fingerprint;
+                    pendingTrustAt = Stopwatch.GetTimestamp();
+                }
                 feedback.Text = (decision is "once" or "trust") ? "已提交允许连接的决定。" : "已拒绝这次请求。";
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
@@ -187,6 +230,15 @@ public sealed partial class MainWindow
         enabled.IsCheckedChanged += (_, _) => Sync();
         password.TextChanged += (_, _) => Sync();
         refresh.Click += async (_, _) => await Refresh();
+        trusted.SelectionChanged += (_, _) => Sync();
+        revokeTrust.Click += async (_, _) =>
+        {
+            if (!revokeTrust.IsEnabled || trusted.SelectedItem is not MacHostTrustedDevice device) return;
+            if (!await ConfirmAsync(this, "撤销设备信任",
+                $"「{device.Name}」下次连接需要密码或机主批准。原有串流配对会保留。", "撤销信任"))
+                return;
+            await UpdateAsync(token => host.RevokeDeviceTrustAsync(device.Fingerprint, token), "正在撤销设备信任…");
+        };
         save.Click += async (_, _) =>
         {
             if (!save.IsEnabled) return;
@@ -196,7 +248,7 @@ public sealed partial class MainWindow
             await UpdateAsync(token => saveAccessAsync(useAccess, replacement, token), "正在保存授权设置…");
         };
         var view = Card("设备授权", status, enabled,
-            Label("连接密码（8 至 128 字符）", password), fingerprintField, feedback, Flow(save, refresh));
+            Label("连接密码（8 至 128 字符）", password), fingerprintField, trustedField, feedback, Flow(save, refresh));
         Sync();
         return (view, Sync, () => verified is { Enabled: true, HasPassword: true }, Refresh, PollApproval);
     }

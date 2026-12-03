@@ -256,6 +256,12 @@ struct Device {
     trusted: bool,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct TrustedDevice {
+    fingerprint: String,
+    name: String,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
@@ -467,6 +473,12 @@ impl State {
             .is_none_or(|digest| self.invitation_valid(digest, entry.channel, now))
     }
 
+    fn clear_owner_grants(&mut self, owner: [u8; 32]) {
+        self.entries.retain(|_, entry| entry.channel.owner != owner);
+        self.permits
+            .retain(|_, permit| permit.channel.owner != owner);
+    }
+
     fn binding_status(&self, device: &Device) -> Option<&'static str> {
         if self
             .settings
@@ -633,6 +645,44 @@ impl Authority {
         self.state.lock().unwrap().clear_pending();
     }
 
+    pub fn trusted_devices(&self) -> Vec<TrustedDevice> {
+        let state = self.state.lock().unwrap();
+        let mut devices: Vec<_> = state
+            .settings
+            .devices
+            .iter()
+            .filter(|device| device.trusted)
+            .map(|device| TrustedDevice {
+                fingerprint: device.key.clone(),
+                name: device.name.clone(),
+            })
+            .collect();
+        devices.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.fingerprint.cmp(&right.fingerprint))
+        });
+        devices
+    }
+
+    /// Revokes future passwordless grants without changing the stream certificate binding.
+    pub fn revoke_trust(&self, fingerprint: &str) -> Result<[u8; 32]> {
+        ensure!(is_token(fingerprint), "Invalid trusted device fingerprint");
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.settings.clone();
+        let device = next
+            .devices
+            .iter_mut()
+            .find(|device| device.key == fingerprint && device.trusted)
+            .context("Device trust is no longer active")?;
+        device.trusted = false;
+        let owner = device.certificate;
+        self.save_settings(&next)?;
+        state.settings = next;
+        state.clear_owner_grants(owner);
+        Ok(owner)
+    }
+
     pub fn revoke(&self, owner: [u8; 32]) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         if state
@@ -648,12 +698,7 @@ impl Authority {
             self.save_settings(&settings)?;
             state.settings = settings;
         }
-        state
-            .entries
-            .retain(|_, entry| entry.channel.owner != owner);
-        state
-            .permits
-            .retain(|_, permit| permit.channel.owner != owner);
+        state.clear_owner_grants(owner);
         Ok(())
     }
 
@@ -1313,6 +1358,83 @@ mod tests {
             )
             .unwrap(),
             "PasswordRequired",
+        );
+    }
+
+    #[test]
+    fn revoking_remembered_trust_clears_grants_without_erasing_the_certificate_binding() {
+        let profile = tempfile::tempdir().unwrap();
+        let host = Authority::open(profile.path(), b"trust fixture").unwrap();
+        host.configure(true, None).unwrap();
+        let client = channel(6, "192.168.1.10");
+        let other = channel(7, "192.168.1.11");
+        let key = Signer::new();
+        let other_key = Signer::new();
+        let remember = |channel, signer: &Signer| {
+            let request = host.begin(channel, true).unwrap();
+            let proof = signer.proof(&host, &request, channel, None, true);
+            let allow = approval(host.evaluate(&request, proof).unwrap());
+            let fingerprint = allow.fingerprint.clone();
+            let enrolled = enrollment(host.decide(allow, Decision::Trust).unwrap());
+            let reply = host.enroll(enrolled, |_| Ok(())).unwrap();
+            assert_eq!(reply.method, Some("trusted"));
+            (fingerprint, reply.launch_permit.unwrap())
+        };
+        let (fingerprint, permit) = remember(client, &key);
+        let (other_fingerprint, other_permit) = remember(other, &other_key);
+        assert_eq!(host.trusted_devices().len(), 2);
+        let request = Uuid::new_v4();
+        assert!(host.reserve(&permit, client, request));
+        let challenge = host.begin(client, true).unwrap();
+        let proof = key.proof(&host, &challenge, client, None, false);
+        let stale_grant = enrollment(host.evaluate(&challenge, proof).unwrap());
+        let waiting = host.begin(client, true).unwrap();
+
+        assert!(host.revoke_trust("not a fingerprint").is_err());
+        assert_eq!(host.revoke_trust(&fingerprint).unwrap(), client.owner);
+        assert!(host.revoke_trust(&fingerprint).is_err());
+        assert!(!host.consume(&permit, client, request));
+        assert!(host.reserve(&other_permit, other, Uuid::new_v4()));
+        assert_eq!(
+            host.enroll(stale_grant, |_| panic!("revoked grant re-enrolled"))
+                .unwrap()
+                .status,
+            "Unavailable",
+        );
+        rejected(
+            host.evaluate(&waiting, key.proof(&host, &waiting, client, None, true))
+                .unwrap(),
+            "ProofRejected",
+        );
+        drop(host);
+
+        let reloaded = Authority::open(profile.path(), b"trust fixture").unwrap();
+        assert_eq!(
+            reloaded.trusted_devices(),
+            [TrustedDevice {
+                fingerprint: other_fingerprint,
+                name: "Mac 客户端".into(),
+            }]
+        );
+        let challenge = reloaded.begin(client, true).unwrap();
+        rejected(
+            reloaded
+                .evaluate(
+                    &challenge,
+                    key.proof(&reloaded, &challenge, client, None, false),
+                )
+                .unwrap(),
+            "PasswordRequired",
+        );
+        let mismatched = reloaded.begin(other, true).unwrap();
+        rejected(
+            reloaded
+                .evaluate(
+                    &mismatched,
+                    key.proof(&reloaded, &mismatched, other, None, false),
+                )
+                .unwrap(),
+            "ProofRejected",
         );
     }
 
