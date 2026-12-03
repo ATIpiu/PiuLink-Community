@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 
 pub const FILE_TRANSFER_PORT: u16 = 48012;
 pub const DESKTOP_FILE_RECEIVE_PORT: u16 = 48013;
+const COMPANION_PORT: u16 = 48011;
 pub const DEFAULT_TCP_PORTS: [u16; 4] = [47984, 47989, 48010, 48011];
 pub const DEFAULT_UDP_PORTS: [u16; 4] = [47998, 47999, 48000, 48010];
 
@@ -126,6 +127,14 @@ pub struct InputConfig {
     #[serde(default)]
     pub forward_host: String,
     #[serde(default)]
+    pub private_companion: bool,
+    #[serde(default)]
+    pub private_file_transfer_port: u16,
+    #[serde(default)]
+    pub ephemeral_file_port: bool,
+    #[serde(default)]
+    pub reverse_file_target_port: u16,
+    #[serde(default)]
     pub tcp_ports: Vec<u16>,
     #[serde(default)]
     pub udp_ports: Vec<u16>,
@@ -140,6 +149,8 @@ pub struct Config {
     pub role: Role,
     pub listen_host: String,
     pub forward_host: String,
+    pub private_companion: bool,
+    pub private_file_transfer_port: u16,
     pub ephemeral_file_port: bool,
     pub reverse_file_transfer: bool,
     pub reverse_file_target_port: u16,
@@ -158,9 +169,15 @@ impl Config {
             role: input.role,
             listen_host: input.listen_host,
             forward_host: input.forward_host,
-            ephemeral_file_port,
+            private_companion: input.private_companion,
+            private_file_transfer_port: input.private_file_transfer_port,
+            ephemeral_file_port: ephemeral_file_port || input.ephemeral_file_port,
             reverse_file_transfer: input.reverse_file_transfer,
-            reverse_file_target_port: reverse_target,
+            reverse_file_target_port: if reverse_target == 0 {
+                input.reverse_file_target_port
+            } else {
+                reverse_target
+            },
             tcp_ports: input.tcp_ports,
             udp_ports: input.udp_ports,
             startup_timeout: Duration::ZERO,
@@ -169,7 +186,10 @@ impl Config {
         }
     }
 
-    pub fn normalize(&mut self, bound_bearer: bool) -> Result<(String, Zeroizing<[u8; 32]>), String> {
+    pub fn normalize(
+        &mut self,
+        bound_bearer: bool,
+    ) -> Result<(String, Zeroizing<[u8; 32]>), String> {
         if self.listen_host.is_empty() {
             self.listen_host = "127.0.0.1".into();
         }
@@ -242,8 +262,50 @@ impl Config {
         }
         validate_ports(&self.tcp_ports).map_err(|e| format!("TCP ports: {e}"))?;
         validate_ports(&self.udp_ports).map_err(|e| format!("UDP ports: {e}"))?;
+        if self.ephemeral_file_port
+            && (self.role != Role::Source || !self.tcp_ports.contains(&FILE_TRANSFER_PORT))
+        {
+            return Err(
+                "ephemeral file forwarding requires virtual TCP port 48012 on the source".into(),
+            );
+        }
+        if (self.private_companion || self.private_file_transfer_port != 0)
+            && (self.role != Role::Host || forward_ip != IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        {
+            return Err("private forwarding requires the local IPv4 Host".into());
+        }
+        if self.private_companion
+            && (!self.tcp_ports.contains(&COMPANION_PORT)
+                || self.tcp_ports.contains(&DESKTOP_FILE_RECEIVE_PORT))
+        {
+            return Err(
+                "private companion forwarding requires virtual TCP port 48011 and excludes 48013"
+                    .into(),
+            );
+        }
+        let file_port = self.private_file_transfer_port;
+        if file_port != 0
+            && (!self.tcp_ports.contains(&FILE_TRANSFER_PORT)
+                || file_port < 1024
+                || file_port == DESKTOP_FILE_RECEIVE_PORT
+                || self.tcp_ports.contains(&file_port)
+                || DEFAULT_TCP_PORTS.contains(&file_port))
+        {
+            return Err("private file forwarding requires virtual TCP port 48012 and a distinct local endpoint".into());
+        }
         let base = service_base(&self.lease.service_base, self.allow_loopback_test)?;
         Ok((base, secret))
+    }
+
+    fn host_tcp_mappings(&self) -> impl Iterator<Item = (u16, u16)> {
+        [
+            self.private_companion
+                .then_some((COMPANION_PORT, DESKTOP_FILE_RECEIVE_PORT)),
+            (self.private_file_transfer_port != 0)
+                .then_some((FILE_TRANSFER_PORT, self.private_file_transfer_port)),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub fn peer_client_id(&self) -> &str {
@@ -580,9 +642,7 @@ async fn establish(
         let (endpoint, connection) = tokio::time::timeout(Duration::from_secs(8), async {
             match cfg.role {
                 Role::Source => quic::connect(socket, &path.fingerprint, cfg.idle_timeout).await,
-                Role::Host => {
-                    quic::accept(socket, host_cert.unwrap(), cfg.idle_timeout).await
-                }
+                Role::Host => quic::accept(socket, host_cert.unwrap(), cfg.idle_timeout).await,
             }
         })
         .await
@@ -712,7 +772,9 @@ mod tests {
     use std::{
         collections::HashMap,
         io::{Read, Write},
-        net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream, UdpSocket as StdUdpSocket},
+        net::{
+            TcpListener as StdTcpListener, TcpStream as StdTcpStream, UdpSocket as StdUdpSocket,
+        },
     };
 
     #[test]
@@ -738,8 +800,7 @@ mod tests {
                             Ok(0) => break,
                             Ok(n) => {
                                 req.extend_from_slice(&buf[..n]);
-                                if let Some(hdr_end) =
-                                    req.windows(4).position(|w| w == b"\r\n\r\n")
+                                if let Some(hdr_end) = req.windows(4).position(|w| w == b"\r\n\r\n")
                                 {
                                     let hdr = String::from_utf8_lossy(&req[..hdr_end]);
                                     let clen = hdr
@@ -788,7 +849,7 @@ mod tests {
             }
         });
 
-        // Mock Host TCP service + UDP echo on 127.0.0.201
+        // Keep the private IPv4 Host services separate from the IPv6 source listeners.
         let host_tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let tcp_port = host_tcp.local_addr().unwrap().port();
         thread::spawn(move || {
@@ -827,7 +888,11 @@ mod tests {
                 role: Role::Host,
                 listen_host: "127.0.0.1".into(),
                 forward_host: "127.0.0.1".into(),
-                tcp_ports: vec![tcp_port],
+                private_companion: false,
+                private_file_transfer_port: tcp_port,
+                ephemeral_file_port: false,
+                reverse_file_target_port: 0,
+                tcp_ports: vec![FILE_TRANSFER_PORT],
                 udp_ports: vec![udp_port],
                 reverse_file_transfer: false,
             },
@@ -841,9 +906,13 @@ mod tests {
                 lease,
                 client_id: "source".into(),
                 role: Role::Source,
-                listen_host: "127.44.55.66".into(),
+                listen_host: "::1".into(),
                 forward_host: "127.0.0.1".into(),
-                tcp_ports: vec![tcp_port],
+                private_companion: false,
+                private_file_transfer_port: 0,
+                ephemeral_file_port: true,
+                reverse_file_target_port: 0,
+                tcp_ports: vec![FILE_TRANSFER_PORT],
                 udp_ports: vec![udp_port],
                 reverse_file_transfer: false,
             },
@@ -854,30 +923,27 @@ mod tests {
 
         let host_handle = thread::spawn(move || TunnelSession::start(host_cfg, None));
         let src_session = TunnelSession::start(src_cfg, None).expect("source tunnel start");
-        let host_session = host_handle
-            .join()
-            .unwrap()
-            .expect("host tunnel start");
+        let host_session = host_handle.join().unwrap().expect("host tunnel start");
 
         assert!(src_session.alive());
         assert!(host_session.alive());
 
         // Verify TCP stream forwarding over QUIC
-        let mut client_tcp = StdTcpStream::connect(("127.44.55.66", tcp_port)).unwrap();
+        let source_port = src_session.file_transfer_local_port();
+        assert_ne!(source_port, FILE_TRANSFER_PORT);
+        let mut client_tcp = StdTcpStream::connect(("::1", source_port)).unwrap();
         client_tcp.write_all(&[1, 2, 3, 4]).unwrap();
         let mut tcp_reply = [0u8; 4];
         client_tcp.read_exact(&mut tcp_reply).unwrap();
         assert_eq!(tcp_reply, [4, 3, 2, 1]);
 
         // Verify fragmented RawUDP AES-256-GCM forwarding over ICE
-        let client_udp = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_udp = StdUdpSocket::bind("[::1]:0").unwrap();
         client_udp
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let big_payload = vec![0xABu8; 1380];
-        client_udp
-            .send_to(&big_payload, ("127.44.55.66", udp_port))
-            .unwrap();
+        client_udp.send_to(&big_payload, ("::1", udp_port)).unwrap();
         let mut udp_reply = vec![0u8; 2048];
         let (n, _) = client_udp.recv_from(&mut udp_reply).unwrap();
         assert_eq!(&udp_reply[..n], big_payload.as_slice());

@@ -365,3 +365,103 @@ pub unsafe extern "C" fn pl_mobile_prepare_update(
         }
     }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_read_display_inventory(
+    host: *const c_char,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let result = (|| {
+        let inventory = mobile_compat::read_display_inventory(
+            cstr_to_str(host)?,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+        )?;
+        serde_json::to_string(&inventory).map_err(|err| err.to_string())
+    })();
+    match result {
+        Ok(json) => CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        Err(err) => {
+            write_out_cstr(error_out, &err);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_prepare_desktop_on_display(
+    host: *const c_char,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    permit: *const c_char,
+    request_id: *const c_char,
+    display_id: *const c_char,
+    exclusive: c_int,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        mobile_compat::prepare_desktop_on_display(
+            cstr_to_str(host)?,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+            cstr_to_str(permit)?,
+            cstr_to_str(request_id)?,
+            cstr_to_str(display_id)?,
+            exclusive != 0,
+        )
+    })();
+    mobile_result(result, error_out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_abort_desktop(
+    host: *const c_char,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    request_id: *const c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        mobile_compat::abort_desktop(
+            cstr_to_str(host)?,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+            cstr_to_str(request_id)?,
+        )
+    })();
+    mobile_result(result, error_out)
+}
+
+unsafe fn mobile_bytes<'a>(bytes: *const u8, length: usize) -> &'a [u8] {
+    if bytes.is_null() || length == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(bytes, length)
+    }
+}
+
+fn mobile_result(result: Result<(), String>, error_out: *mut *mut c_char) -> c_int {
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            write_out_cstr(error_out, &err);
+            -1
+        }
+    }
+}

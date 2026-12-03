@@ -5,8 +5,13 @@ on:
     branches: [main, codex/in-app-incremental-updates, codex/ios-download, codex/p2p-apple-clients]
     paths:
       - 'apps/ios-client/**'
+      - 'engines/rust/integration/**'
       - 'packages/client-core/key-mapping/**'
       - 'engines/rust/tunnel/**'
+      - 'engines/rust/client-core/**'
+      - 'engines/rust/client-engine/**'
+      - 'packages/client-core/qt-access/PLAppleDeviceKey.*'
+      - 'packages/client-security/**'
       - '.github/workflows/ios-preview.yml'
 permissions:
   contents: read
@@ -29,7 +34,8 @@ jobs:
           xcodebuild -quiet -project Moonlight.xcodeproj -scheme Moonlight \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/derived" \
-            MARKETING_VERSION=0.1.12 CURRENT_PROJECT_VERSION=112 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS=arm64 build
+            MARKETING_VERSION=0.1.12 CURRENT_PROJECT_VERSION=112 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            COPY_PHASE_STRIP=NO STRIP_INSTALLED_PRODUCT=NO ARCHS=arm64 build
       - name: Verify and package unsigned IPA
         shell: bash
         run: |
@@ -44,6 +50,7 @@ jobs:
           version=$(value CFBundleShortVersionString)
           binary="$app/$(value CFBundleExecutable)"
           lipo "$binary" -verify_arch arm64
+          bash apps/ios-client/verify-rust-link.sh "$app"
           stage=$(mktemp -d)
           mkdir "$stage/Payload"
           cp -R "$app" "$stage/Payload/"

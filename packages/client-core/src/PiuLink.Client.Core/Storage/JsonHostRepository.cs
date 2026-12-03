@@ -83,11 +83,18 @@ public sealed class JsonHostRepository
         {
             token.ThrowIfCancellationRequested();
             try { return new FileStream(FilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-            catch (IOException error) when (attempt < 60 && (error.HResult & 0xffff) is 11 or 32 or 33)
+            catch (IOException error) when (attempt < 60 && IsWriterBusy(error))
             {
                 await Task.Delay(50, token).ConfigureAwait(false);
             }
         }
+    }
+
+    private static bool IsWriterBusy(IOException error)
+    {
+        int code = error.HResult & 0xffff;
+        // FileStream reports EWOULDBLOCK when the Unix lock cannot be acquired.
+        return OperatingSystem.IsWindows() ? code is 32 or 33 : code == (OperatingSystem.IsMacOS() ? 35 : 11);
     }
 
     private async Task WriteAsync(IReadOnlyCollection<HostProfile> hosts, CancellationToken cancellationToken)
@@ -98,15 +105,19 @@ public sealed class JsonHostRepository
         Directory.CreateDirectory(directory);
 
         var temporaryPath = Path.Combine(directory, $"hosts-{Guid.NewGuid():N}.tmp");
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            Options = FileOptions.Asynchronous | FileOptions.WriteThrough
+        };
+        // The profile may contain invitation secrets. Restrict the file before writing any bytes.
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         try
         {
-            await using (var stream = new FileStream(
-                temporaryPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                4096,
-                FileOptions.Asynchronous | FileOptions.WriteThrough))
+            await using (var stream = new FileStream(temporaryPath, options))
             {
                 await JsonSerializer.SerializeAsync(
                     stream,

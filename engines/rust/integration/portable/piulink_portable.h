@@ -105,6 +105,8 @@ bool pl_client_engine_register_callbacks(const PlClientCallbacks *callbacks);
 int32_t pl_client_engine_start(const PlClientStartConfig *cfg);
 void pl_client_engine_stop(void);
 void pl_client_engine_interrupt(void);
+void pl_client_engine_request_idr(void);
+int64_t pl_client_engine_estimated_rtt(void);
 void pl_client_engine_send_mouse_move(int16_t dx, int16_t dy);
 void pl_client_engine_send_mouse_position(int16_t x, int16_t y, int16_t ref_w, int16_t ref_h);
 void pl_client_engine_send_mouse_button(uint8_t event, uint8_t button);

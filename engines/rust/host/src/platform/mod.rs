@@ -3,8 +3,6 @@ use std::process::Child;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
-#[cfg(target_os = "macos")]
-pub mod macos;
 
 #[derive(Clone, Debug)]
 pub struct DisplayInfo {
@@ -49,11 +47,6 @@ pub trait HostPlatformBackend: Send + Sync {
 #[cfg(target_os = "linux")]
 pub fn active_backend() -> Box<dyn HostPlatformBackend> {
     Box::new(linux::LinuxHostBackend::default())
-}
-
-#[cfg(target_os = "macos")]
-pub fn active_backend() -> Box<dyn HostPlatformBackend> {
-    Box::new(macos::MacosHostBackend::default())
 }
 
 #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]

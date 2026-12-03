@@ -71,6 +71,30 @@ internal static class StreamClipboardTests
         local.Copy(null);
         await Poll();
         Require(local.Text is null, "Remote text replaced a concurrent non-text copy");
+
+        var mac = new StreamClipboardSync(local.Sequence, remote.Sequence);
+        Task<Snapshot?> ReadLocal(uint seq, string? text, CancellationToken _) => Task.FromResult(local.Exchange(seq, text));
+        Task<Snapshot?> ReadRemote(uint? seq, string? text, CancellationToken _) => Task.FromResult(remote.Exchange(seq, text));
+        remote.Copy("mac remote copy");
+        await mac.PollAsync(ReadLocal, ReadRemote, CancellationToken.None);
+        Require(local.Text == remote.Text, "Asynchronous Mac exchange did not apply the remote copy");
+        var remoteSequence = remote.Sequence;
+        await mac.PollAsync(ReadLocal, ReadRemote, CancellationToken.None);
+        Require(remoteSequence == remote.Sequence, "Asynchronous Mac exchange echoed a remote copy");
+
+        using var closed = new CancellationTokenSource();
+        remote.Copy("copy after session closes");
+        try
+        {
+            await mac.PollAsync(ReadLocal, (seq, text, _) =>
+            {
+                closed.Cancel();
+                return ReadRemote(seq, text, closed.Token);
+            }, closed.Token);
+            throw new Exception("The clipboard exchange ignored stream cancellation");
+        }
+        catch (OperationCanceledException) when (closed.IsCancellationRequested) { }
+        Require(local.Text == "mac remote copy", "A reply changed the Mac clipboard after cancellation");
     }
 
     private static void Require(bool condition, string message)

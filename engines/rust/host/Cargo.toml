@@ -5,6 +5,10 @@ edition = "2021"
 publish = false
 default-run = "piulink-stream-host"
 
+[[test]]
+name = "macos-host-protocol"
+path = "../integration/macos-host/tests/headless_protocol.rs"
+
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
@@ -33,6 +37,9 @@ ureq = { version = "=3.5.2", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+piulink-macos-capture = { path = "../integration/macos-host" }
 
 [target.'cfg(windows)'.dependencies]
 mini-nvcodec = "=0.1.0"

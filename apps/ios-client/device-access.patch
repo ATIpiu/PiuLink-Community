@@ -6,7 +6,7 @@
  #import "PiuLinkInvite.h"
 +#import <Security/Security.h>
  #if !TARGET_OS_TV
- #import <Mobile/Mobile.h>
+ #import "../PLMobileBridge.h"
  static MobileSession* directSession;
 @@ -28,7 +29,43 @@
  
@@ -79,7 +79,7 @@
      for (NSString* ip in ips) {
          if (![ip isKindOfClass:NSString.class]) continue;
          struct in_addr v4;
-@@ -339,7 +382,9 @@
+@@ -339,9 +382,11 @@
              }
          }
          
@@ -88,8 +88,12 @@
 +            callback(nil, @"无法安全保存此邀请，请解锁设备后重试。"); return;
 +        }
          if (![self addHostToDiscovery:host]) {
-             if (invitation) { callback([self getHostInDiscovery:host.uuid], nil); return; }
-             callback(nil, @"Host information updated");
+-            if (invitation) { callback([self getHostInDiscovery:host.uuid], nil); return; }
+-            callback(nil, @"Host information updated");
++            TemporaryHost *existing = [self getHostInDiscovery:host.uuid];
++            callback(existing, existing ? nil : @"The host did not return a valid device identifier.");
+         } else {
+             callback(host, nil);
 @@ -447,7 +492,7 @@
  
  - (void) removeHostFromDiscovery:(TemporaryHost *)host {
@@ -265,31 +269,59 @@
  #import "StreamManager.h"
  #import "CryptoManager.h"
 +#if !TARGET_OS_TV
-+#import <Mobile/Mobile.h>
++#import "../PLMobileBridge.h"
 +#endif
  #import "HttpManager.h"
  #import "Utils.h"
  
-@@ -80,6 +83,19 @@
+@@ -80,16 +83,38 @@
      _config.appVersion = appversion;
      _config.gfeVersion = gfeVersion;
      
 +#if !TARGET_OS_TV
++    void (^releaseDesktop)(void) = nil;
 +    if (_config.accessPermit.length || [[serverInfoResp getStringTag:@"PiuLinkDeviceAccess"] isEqual:@"1"]) {
 +        NSError *error = nil;
 +        NSString *pin = MobileCertificatePin(_config.serverCert, &error);
-+        NSString *request = NSUUID.UUID.UUIDString;
++        NSString *request = NSUUID.UUID.UUIDString.lowercaseString;
 +        NSString *address = [Utils addressPortStringToAddress:_config.host];
-+        BOOL ready = !error && _config.accessPermit.length && MobilePrepareDesktop(address, pin, [CryptoManager readCertFromFile],
-+            [CryptoManager readKeyFromFile], _config.accessPermit, request, &error);
++        NSData *certificate = [CryptoManager readCertFromFile];
++        NSData *key = [CryptoManager readKeyFromFile];
++        BOOL ready = !error && _config.accessPermit.length && MobilePrepareDesktop(address, pin, certificate,
++            key, _config.accessPermit, request, &error);
 +        _config.accessPermit = nil;
 +        if (!ready) { [_callbacks launchFailed:@"主机未确认本次桌面请求，请返回后重新连接。"]; return; }
 +        _config.preparedRequest = request;
++        releaseDesktop = ^{
++            if (!MobileAbortDesktop(address, pin, certificate, key, request, NULL)) {
++                Log(LOG_W, @"Host did not confirm release of the unused PiuLink desktop lease.");
++            }
++        };
 +    }
 +#endif
      // resumeApp and launchApp handle calling launchFailed
      NSString* sessionUrl;
-     if ([serverState hasSuffix:@"_SERVER_BUSY"]) {
+-    if ([serverState hasSuffix:@"_SERVER_BUSY"]) {
+-        // App already running, resume it
+-        if (![self resumeApp:hMan receiveSessionUrl:&sessionUrl]) {
+-            return;
++    BOOL started = [serverState hasSuffix:@"_SERVER_BUSY"]
++        ? [self resumeApp:hMan receiveSessionUrl:&sessionUrl]
++        : [self launchApp:hMan receiveSessionUrl:&sessionUrl];
++    if (!started) {
++#if !TARGET_OS_TV
++        if (releaseDesktop) {
++            releaseDesktop();
++            _config.preparedRequest = nil;
+         }
+-    } else {
+-        // Start app
+-        if (![self launchApp:hMan receiveSessionUrl:&sessionUrl]) {
+-            return;
+-        }
++#endif
++        return;
+     }
 --- a/Limelight/Network/HttpManager.m
 +++ b/Limelight/Network/HttpManager.m
 @@ -291,7 +291,7 @@

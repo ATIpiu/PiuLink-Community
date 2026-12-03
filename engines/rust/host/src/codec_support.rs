@@ -5,6 +5,7 @@ pub struct CodecSupport {
     pub hevc: i32,
     pub av1: i32,
     pub yuv444: [bool; 3],
+    pub yuv444_10: [bool; 3],
     pub invalidate: bool,
 }
 
@@ -13,6 +14,7 @@ impl CodecSupport {
         hevc: 1,
         av1: 1,
         yuv444: [false; 3],
+        yuv444_10: [false; 3],
         invalidate: false,
     };
 
@@ -29,7 +31,7 @@ impl CodecSupport {
         }
         if self.hevc >= 3 {
             mask |= 0x200;
-            if self.yuv444[1] {
+            if self.yuv444_10[1] {
                 mask |= 0x100000;
             }
         }
@@ -41,7 +43,7 @@ impl CodecSupport {
         }
         if self.av1 >= 3 {
             mask |= 0x20000;
-            if self.yuv444[2] {
+            if self.yuv444_10[2] {
                 mask |= 0x400000;
             }
         }

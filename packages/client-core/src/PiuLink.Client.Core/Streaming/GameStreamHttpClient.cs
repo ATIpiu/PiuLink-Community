@@ -105,9 +105,11 @@ public sealed class GameStreamHttpClient
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
-    public async Task<IReadOnlyList<(int Id, string Name)>> GetAppsAsync(CancellationToken token)
+    public async Task<IReadOnlyList<(int Id, string Name)>> GetAppsAsync(CancellationToken token) =>
+        ParseAppList(await GetRawAppListAsync(token));
+
+    internal static IReadOnlyList<(int Id, string Name)> ParseAppList(string xml)
     {
-        var xml = await GetRawAppListAsync(token);
         var doc = XDocument.Parse(xml);
         return doc.Descendants("App").Select(a => ((int?)a.Element("ID") ?? 0, (string?)a.Element("AppTitle") ?? ""))
             .Where(a => a.Item1 != 0 && a.Item2.Length != 0).ToArray();

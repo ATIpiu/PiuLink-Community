@@ -6,7 +6,7 @@ using PiuLink.Client.Core.Networking;
 
 namespace PiuLink.Client.Core.Streaming;
 
-/// <summary>Ends a session using the same Host certificate and client identity as the packaged Qt engine.</summary>
+/// <summary>Uses the same paired Host certificate and client identity as the packaged Qt engine.</summary>
 public sealed class GameStreamSessionControl : IDisposable
 {
     private readonly string _hostId;
@@ -32,6 +32,40 @@ public sealed class GameStreamSessionControl : IDisposable
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
         var advertised = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, timeout.Token).ConfigureAwait(false);
         return new(endpoint, advertised.Id, advertised.HttpsPort, QtCompanionIdentity.CreateClient(advertised.Id));
+    }
+
+    public async Task<IReadOnlyList<string>> ListAppsAsync(CancellationToken token)
+    {
+        int port = _httpsPort ?? (Endpoint.Port == HostEndpoint.DefaultSunshineHttpPort
+            ? HostEndpoint.DefaultSunshineHttpPort - 5
+            : throw new IOException("Host 未公布有效的 HTTPS 应用列表端口。"));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        using var response = await SendRequestAsync(port, "applist", deadline.Token).ConfigureAwait(false);
+        var xml = await ReadSuccessXmlAsync(response, deadline.Token).ConfigureAwait(false);
+        return GameStreamHttpClient.ParseAppList(xml).Select(app => app.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    public async Task<string?> ReadWakeAddressAsync(CancellationToken token)
+    {
+        var root = await ReadServerInfoAsync(token).ConfigureAwait(false);
+        if (root.Element("PairStatus")?.Value != "1" ||
+            !string.Equals(root.Element("uniqueid")?.Value, _hostId, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Host 没有确认当前配对身份。");
+        return root.Element("mac")?.Value;
+    }
+
+    internal async Task<XElement> ReadServerInfoAsync(CancellationToken token)
+    {
+        int port = _httpsPort ?? (Endpoint.Port == HostEndpoint.DefaultSunshineHttpPort
+            ? HostEndpoint.DefaultSunshineHttpPort - 5
+            : throw new IOException("Host 未公布有效的 HTTPS 控制端口。"));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        using var response = await SendRequestAsync(port, "serverinfo", deadline.Token).ConfigureAwait(false);
+        var xml = await ReadSuccessXmlAsync(response, deadline.Token).ConfigureAwait(false);
+        return XDocument.Parse(xml).Root ?? throw new IOException("Host 没有返回有效的串流状态。");
     }
 
     public async Task QuitAsync(CancellationToken token)

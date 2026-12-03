@@ -275,6 +275,16 @@ pub extern "C" fn pl_client_engine_interrupt() {
 }
 
 #[no_mangle]
+pub extern "C" fn pl_client_engine_request_idr() {
+    session::request_idr();
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_estimated_rtt() -> i64 {
+    session::estimated_rtt_info()
+}
+
+#[no_mangle]
 pub extern "C" fn pl_client_engine_send_mouse_move(dx: i16, dy: i16) {
     session::send_mouse_move(dx, dy);
 }

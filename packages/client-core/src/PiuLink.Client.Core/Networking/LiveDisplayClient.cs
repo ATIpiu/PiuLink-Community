@@ -13,9 +13,9 @@ public sealed record LiveCaptureResult(LiveCaptureTarget Capture, HostDisplayMod
 
 public sealed partial class HostCompanionClient
 {
-    private sealed record LiveSessionDisplayState(LiveSessionOutput[]? Outputs, HostDisplayMode? EncodedVideo,
+    private sealed record LiveSessionDisplayState(LiveSessionOutputResponse[]? Outputs, HostDisplayMode? EncodedVideo,
         VirtualDesktopSettings? CaptureDesktop, VirtualDesktopSettings? VirtualDesktop);
-    private sealed record LiveSessionOutput(string? Key, bool Capture, bool Active, string? Name, bool Virtual);
+    private sealed record LiveSessionOutputResponse(string? Key, bool Capture, bool Active, string? Name, bool Virtual);
 
     public async Task<LiveDisplayMenu> GetLiveDisplayMenuAsync(HostEndpoint endpoint, string sessionId,
         CancellationToken token)
@@ -137,10 +137,10 @@ public sealed partial class HostCompanionClient
             .Where(group => group.Count() == 1).Select(group => group.Single()).ToArray();
     }
 
-    private static bool SameOutputLabel(LiveSessionOutput output, string? name, bool isVirtual) =>
+    private static bool SameOutputLabel(LiveSessionOutputResponse output, string? name, bool isVirtual) =>
         output.Virtual == isVirtual && !string.IsNullOrWhiteSpace(name) && SameId(output.Name, name);
 
-    private static LiveSessionOutput? FindActiveCapture(LiveSessionDisplayState state)
+    private static LiveSessionOutputResponse? FindActiveCapture(LiveSessionDisplayState state)
     {
         if (state.Outputs is not { } outputs) return null;
         var reported = outputs.Where(output => output is { Capture: true, Active: true }).Take(2).ToArray();

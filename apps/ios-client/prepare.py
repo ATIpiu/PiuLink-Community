@@ -34,20 +34,36 @@ def main():
         git("fetch", "--depth=1", "origin", REVISION)
         git("checkout", "--detach", REVISION)
         git("submodule", "update", "--init", "--recursive", "--depth", "1")
-        def apply_patch(name):
+        def apply_patch(name, *options):
             patch = Path(temp) / (name + ".patch")
             patch.write_bytes((sources / patch.name).read_bytes().replace(b"\r\n", b"\n"))
-            git("apply", str(patch))
+            git("apply", *options, str(patch))
 
         for name in ("piulink-ios", "rendezvous", "p2p", "diagnostics", "updates", "peer-confirmation"):
             apply_patch(name)
         subprocess.run([sys.executable, sources.parents[1] / "packages/client-security/prepare.py", "ios", checkout], check=True)
         apply_patch("device-access")
         apply_patch("presentation")
-        apply_patch("video-size")
+        apply_patch("video-size", "--unidiff-zero")
+        apply_patch("scene-lifecycle")
+        apply_patch("android-home")
         subprocess.run([sys.executable, sources / "prepare-key-mapping.py", checkout], check=True)
-        for name in ("PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m", "PLDeviceAccess.h", "PLDeviceAccess.m"):
+        apply_patch("android-settings")
+        apply_patch("video-mode-persistence")
+        apply_patch("android-stream-menu")
+        apply_patch("android-stream-touchpad")
+        apply_patch("android-device-layout")
+        apply_patch("display-selection")
+        apply_patch("android-stream-video-mode")
+        apply_patch("video-mode-reconnect")
+        apply_patch("ui-audit")
+        apply_patch("trackpad-zoom")
+        apply_patch("super-screen")
+        apply_patch("live-mode-preference")
+        for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
+                     "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
+        shutil.copytree(sources / "PLHostCover.imageset", checkout / "Limelight/Images.xcassets/PLHostCover.imageset")
         for ext in ("h", "m"):
             key = "PLAppleDeviceKey." + ext
             shutil.copyfile(sources.parents[1] / "packages/client-core/qt-access" / key, checkout / "Limelight" / key)
@@ -65,7 +81,8 @@ def main():
         lines = [entry for line in lines for entry in
                  ([line, line.replace("PLUpdate.m", "PLDeviceAccess.m").replace("504C55504454", "504C41434353"),
                    line.replace("PLUpdate.m", "PLAppleDeviceKey.m").replace("504C55504454", "504C41504B59"),
-                   line.replace("PLUpdate.m", "PLKeyMappings.m").replace("504C55504454", "504C4B45594D")]
+                   line.replace("PLUpdate.m", "PLKeyMappings.m").replace("504C55504454", "504C4B45594D"),
+                   line.replace("PLUpdate.m", "PLMobileBridge.m").replace("504C55504454", "504C4D4F424C")]
                   if "PLUpdate.m" in line else [line])]
         # Set the iOS build number in the editable project as well as CI.
         project_text = "".join(lines)
@@ -76,6 +93,14 @@ def main():
         if count != 2:
             raise ValueError("Unexpected iOS build version settings")
         project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.12;")
+        # Xcode's recommended deployment target changes across SDKs. Keep the iOS
+        # app target in sync with the Rust library and documented minimum.
+        project_text, count = re.subn(
+            r'IPHONEOS_DEPLOYMENT_TARGET = "\$\(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET\)";'
+            r'(?=(?:(?![{}]).)*?PRODUCT_BUNDLE_IDENTIFIER = labs\.atipiu\.piulink\.ios;)',
+            'IPHONEOS_DEPLOYMENT_TARGET = 15.0;', project_text, flags=re.DOTALL)
+        if count != 2:
+            raise ValueError("Unexpected iOS deployment target settings")
         project_text = project_text.replace("Mobile.xcframework", "PiuLinkCore.xcframework")
         xcode.write_text(project_text)
         if not args.sources_only:

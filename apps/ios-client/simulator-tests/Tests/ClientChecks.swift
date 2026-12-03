@@ -12,7 +12,7 @@ final class ClientChecks: XCTestCase {
     }
 
     func testDiagnosticsCancel() {
-        app.buttons["日志"].tap()
+        openDiagnostics()
         let alert = app.alerts.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(alert.buttons["上传"].exists)
@@ -21,10 +21,11 @@ final class ClientChecks: XCTestCase {
     }
 
     func testManualHostCancel() {
-        let tile = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Add Host Manually")).firstMatch
+        let tile = app.buttons["Add host"].firstMatch
         XCTAssertTrue(tile.waitForExistence(timeout: 10))
         tile.tap()
         XCTAssertTrue(app.alerts.firstMatch.textFields.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.alerts.buttons["OK"].isEnabled)
         app.alerts.buttons["Cancel"].tap()
         XCTAssertFalse(app.alerts.firstMatch.exists)
     }
@@ -85,7 +86,6 @@ final class ClientChecks: XCTestCase {
         XCTAssertTrue(p720.waitForExistence(timeout: 10), app.debugDescription)
         p720.tap()
         fps.tap()
-        app.buttons["Settings"].tap()
         app.terminate()
         app.launch()
         app.buttons["Settings"].tap()
@@ -130,17 +130,22 @@ final class ClientChecks: XCTestCase {
         XCTAssertGreaterThan(checked.count, 10)
     }
     func testUploadReceipt() {
-        app.buttons["日志"].tap()
+        openDiagnostics()
         app.alerts.buttons["上传"].tap()
         XCTAssertTrue(app.alerts["上传成功"].waitForExistence(timeout: 30), app.debugDescription)
         app.alerts.buttons["好"].tap()
+    }
+
+    private func openDiagnostics() {
+        app.buttons["More actions"].tap()
+        app.buttons["Diagnostics"].firstMatch.tap()
     }
 
     func testPairingAndApplicationLibrary() throws {
         let label = "PiuLink Simulator Host"
         let host = app.staticTexts[label].firstMatch
         if !host.waitForExistence(timeout: 4) {
-            let tile = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Add Host Manually")).firstMatch
+            let tile = app.buttons["Add host"].firstMatch
             tile.tap()
             let field = app.alerts.textFields.firstMatch
             field.tap()
@@ -148,7 +153,19 @@ final class ClientChecks: XCTestCase {
             app.alerts.buttons["OK"].tap()
             XCTAssertTrue(host.waitForExistence(timeout: 25), app.debugDescription)
         }
-        host.tap()
+        // Refresh a reachable Host that is already listed without presenting a connection failure.
+        app.buttons["Add host"].firstMatch.tap()
+        let duplicate = app.alerts.textFields.firstMatch
+        XCTAssertTrue(duplicate.waitForExistence(timeout: 5))
+        duplicate.tap()
+        duplicate.typeText("127.0.0.1")
+        app.alerts.buttons["OK"].tap()
+        let library = app.buttons["piulink.home.library"].firstMatch
+        let ready = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: library)
+        wait(for: [ready], timeout: 15)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertEqual(app.staticTexts.matching(identifier: label).count, 1)
+        library.tap()
         let alert = app.alerts["Pairing"]
         XCTAssertTrue(alert.waitForExistence(timeout: 15))
         let message = alert.staticTexts.allElementsBoundByIndex.map(\.label).joined(separator: " ")

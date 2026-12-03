@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using PiuLink.Client.Core.Streaming;
+using PiuLink.Host.Services;
 using PiuLink.Rendezvous;
 
 namespace PiuLink.Client.Core.Networking;
@@ -18,7 +19,12 @@ public sealed class PublicConnectionException(string message, Exception? inner =
 internal static class DirectInviteClient
 {
     internal sealed record FileRoute(int Port, bool CanReceive);
-    private sealed record PathSession(Process Process, IPAddress Address, HostInvite Invite, FileRoute? Files);
+    private sealed record PathSession(Process Process, IPAddress Address, HostInvite Invite,
+        int? FileTransferPort, byte[] HostCertificate)
+    {
+        internal CancellationTokenSource Closed { get; } = new();
+        internal FileRoute? WindowsFiles { get; init; }
+    }
     private static readonly SemaphoreSlim Gate = new(1);
     private static readonly Dictionary<Guid, PathSession> Sessions = new();
 
@@ -53,6 +59,25 @@ internal static class DirectInviteClient
         finally { Gate.Release(); }
     }
 
+    internal static async Task<PairedFileSender.InviteRoute> GetFileRouteAsync(
+        HostInvite invite, HostEndpoint endpoint, CancellationToken token)
+    {
+        await Gate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (!Sessions.TryGetValue(invite.HostId, out var active) || active.Invite != invite ||
+                active.Closed.IsCancellationRequested || active.Process.HasExited ||
+                endpoint.Port != HostEndpoint.DefaultSunshineHttpPort ||
+                !IPAddress.TryParse(endpoint.Host, out var address) || !address.Equals(active.Address))
+                throw new IOException("邀请连接已断开。请重新连接后再发送。");
+            if (active.FileTransferPort is not int port)
+                throw new IOException("当前邀请连接没有文件通道。请断开并重新连接邀请。");
+            return new PairedFileSender.InviteRoute(invite.HostId, endpoint, port, active.HostCertificate,
+                active.Closed.Token);
+        }
+        finally { Gate.Release(); }
+    }
+
     internal static async Task<FileRoute?> ActiveFileRouteAsync(HostEndpoint endpoint, string hostId, CancellationToken token)
     {
         if (!Guid.TryParse(hostId, out var id) || !IPAddress.TryParse(endpoint.Host, out var address))
@@ -61,8 +86,8 @@ internal static class DirectInviteClient
         try
         {
             return Sessions.TryGetValue(id, out var session) && session.Address.Equals(address) &&
-                endpoint.Port == HostEndpoint.DefaultSunshineHttpPort && !session.Process.HasExited
-                ? session.Files : null;
+                endpoint.Port == HostEndpoint.DefaultSunshineHttpPort && !session.Closed.IsCancellationRequested &&
+                !session.Process.HasExited ? session.WindowsFiles : null;
         }
         finally { Gate.Release(); }
     }
@@ -114,9 +139,11 @@ internal static class DirectInviteClient
                     IPAddress.Parse($"127.{1+tag[0]%254}.{tag[1]}.{1+tag[2]%254}");
                 var lease = new {serviceBase=invite.ServiceBase,leaseId=id,ticket,transportKey=Convert.ToBase64String(secret).TrimEnd('=').Replace('+','-').Replace('/','_'),
                     sourceClientId="source",hostClientId="host"};
-                var config = JsonSerializer.Serialize(new {role="source",clientId="source",listenHost=address.ToString(),lease});
+                var config = OperatingSystem.IsMacOS()
+                    ? JsonSerializer.Serialize(new {role="source",clientId="source",listenHost=address.ToString(),lease,ephemeralFilePort=true})
+                    : JsonSerializer.Serialize(new {role="source",clientId="source",listenHost=address.ToString(),lease});
                 progress?.Report(InviteConnectionStage.NegotiateTunnel);
-                var session = await StartAsync(config,address,invite,publicDirect == "enabled",token,progress).ConfigureAwait(false);
+                var session = await StartAsync(config,address,invite,der,publicDirect == "enabled",token,progress).ConfigureAwait(false);
                 Sessions[invite.HostId] = session;
                 _ = WatchAsync(invite.HostId,session);
                 return address.ToString();
@@ -132,6 +159,7 @@ internal static class DirectInviteClient
         try {
             if (Sessions.TryGetValue(invite.HostId, out var active) && active.Invite == invite) {
                 Sessions.Remove(invite.HostId);
+                active.Closed.Cancel();
                 active.Process.StandardInput.Close();
                 try { await active.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
                 catch (TimeoutException) { if (!active.Process.HasExited) active.Process.Kill(); }
@@ -140,7 +168,7 @@ internal static class DirectInviteClient
         finally { Gate.Release(); }
     }
 
-    private static async Task<PathSession> StartAsync(string config, IPAddress address, HostInvite invite,
+    private static async Task<PathSession> StartAsync(string config, IPAddress address, HostInvite invite, byte[] hostCertificate,
         bool publicEntryReportedEnabled, CancellationToken token, IProgress<InviteConnectionStage>? progress)
     {
         var exe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "piulink-direct.exe" : "piulink-direct");
@@ -175,12 +203,13 @@ internal static class DirectInviteClient
                 throw new PublicConnectionException("P2P 通道已建立，但未能确认通道里的主机。请检查 Host 是否正常运行，并使用它当前的邀请。", failure);
             }
             var readyState = ready.RootElement;
-            var files = OperatingSystem.IsWindows() && readyState.TryGetProperty("fileTransferPort", out var port)
-                && port.ValueKind == JsonValueKind.Number && port.TryGetInt32(out var localPort)
-                && localPort is >= 1024 and <= 65535 and not (PairedFileTransfer.StandardPort or PairedFileTransfer.DesktopPort)
-                ? new FileRoute(localPort, readyState.TryGetProperty("reverseFileTransfer", out var reverse)
-                    && reverse.ValueKind == JsonValueKind.True) : null;
-            return new PathSession(process, address, invite, files);
+            int? filePort = ReadFileTransferPort(readyState);
+            return new PathSession(process, address, invite, OperatingSystem.IsMacOS() ? filePort : null, hostCertificate)
+            {
+                WindowsFiles = OperatingSystem.IsWindows() && filePort is int port && port != PairedFileTransfer.DesktopPort
+                    ? new FileRoute(port, readyState.TryGetProperty("reverseFileTransfer", out var reverse)
+                        && reverse.ValueKind == JsonValueKind.True) : null
+            };
         }
         catch (OperationCanceledException failure) when (!token.IsCancellationRequested)
         {
@@ -189,6 +218,11 @@ internal static class DirectInviteClient
         }
         catch { Close(process); throw; }
     }
+
+    internal static int? ReadFileTransferPort(JsonElement ready) =>
+        ready.TryGetProperty("fileTransferPort", out var file) && file.ValueKind == JsonValueKind.Number &&
+        file.TryGetInt32(out int port) && port is >= 1024 and <= ushort.MaxValue &&
+        port != FileTransferSender.TransferPort ? port : null;
 
     private static PublicConnectionException PunchFailure(bool publicEntryReportedEnabled, Exception? inner = null,
         string? diagnosticReason = null) =>
@@ -210,8 +244,14 @@ internal static class DirectInviteClient
         catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException) { }
         finally
         {
+            session.Closed.Cancel();
             await Gate.WaitAsync().ConfigureAwait(false);
-            try { if (Sessions.GetValueOrDefault(id) == session) Sessions.Remove(id); Close(session.Process); }
+            try
+            {
+                if (ReferenceEquals(Sessions.GetValueOrDefault(id), session)) Sessions.Remove(id);
+                session.Closed.Dispose();
+                Close(session.Process);
+            }
             finally { Gate.Release(); }
         }
     }

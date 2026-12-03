@@ -1,6 +1,7 @@
+using System.IO.Pipes;
 using System.Net;
 using System.Net.Http.Json;
-using System.IO.Pipes;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using PiuLink.Client.Core.Models;
@@ -10,6 +11,584 @@ using PiuLink.Client.Core.Streaming;
 
 internal static class CompanionTests
 {
+    public static async Task VerifyPairedWakeAddress()
+    {
+        var endpoint = HostEndpoint.Parse("127.0.0.1:49189");
+        const string mac = "02:11:22:AB:CD:EF";
+        int requests = 0;
+        using var control = new GameStreamSessionControl(endpoint, "paired-host", 49184,
+            new HttpClient(new Handler(request =>
+            {
+                Check(request.Method == HttpMethod.Get && request.RequestUri is { Scheme: "https", Port: 49184, AbsolutePath: "/serverinfo" },
+                    "MAC address must come from paired HTTPS on the announced port");
+                string id = ++requests == 1 ? "paired-host" : "different-host";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                    $$"""<root status_code="200"><uniqueid>{{id}}</uniqueid><PairStatus>1</PairStatus><mac>{{mac}}</mac></root>""") });
+            })));
+        Check(await control.ReadWakeAddressAsync(default) == mac, "paired connection returned the remote MAC address");
+        try { await control.ReadWakeAddressAsync(default); }
+        catch (IOException) { return; }
+        throw new Exception("A different Host identity must not update the wake address.");
+    }
+
+    public static async Task VerifyFileTransferRegistration()
+    {
+        var endpoint = HostEndpoint.Parse("127.0.0.1");
+        string device = new('A', 64);
+        string secret = new('B', 44);
+        int requests = 0;
+        using var companion = new HttpClient(new Handler(async request =>
+        {
+            Check(request.Method == HttpMethod.Post &&
+                request.RequestUri?.AbsoluteUri == "https://127.0.0.1:48011/v1/transfer/pair",
+                "file registration uses the paired companion route");
+            var body = request.Content!;
+            Check(body.Headers.ContentLength is > 20 and <= 4096, "Windows requires a bounded Content-Length");
+            var json = JsonNode.Parse(await body.ReadAsStringAsync())!.AsObject();
+            Check(json.Count == 3 && json["deviceId"]?.GetValue<string>() == device &&
+                json["deviceName"]?.GetValue<string>() == "Mac" && json["transport"]?.GetValue<string>() == "tls-v2",
+                "registration sends identity and transport but no file content");
+            return ++requests switch
+            {
+                1 => new(HttpStatusCode.OK) { Content = new StringContent(
+                    $$"""{"status":"ready","transport":"tls-v2","port":48012,"token":"{{secret}}"}""") },
+                2 => new(HttpStatusCode.OK) { Content = new StringContent(
+                    $$"""{"status":"ready","transport":"tls-v2","port":48012,"token":"{{secret}}","directoryV1":true}""") },
+                3 => new(HttpStatusCode.OK) { Content = new StringContent(
+                    $$"""{"status":"ready","transport":"tls-v2","port":48012,"token":"{{secret}}","directoryV1":"true"}""") },
+                4 => new(HttpStatusCode.OK) { Content = new StringContent(
+                    $$"""{"status":"ready","transport":"tls-v2","port":48013,"token":"{{secret}}","directoryV1":true}""") },
+                _ => new(HttpStatusCode.Forbidden)
+            };
+        }));
+        var legacy = await PairedFileSender.RegisterWithCapabilityAsync(companion, endpoint, device, "Mac\n", default);
+        Check(legacy.Token == secret && !legacy.DirectoryV1, "legacy tls-v2 authorization keeps file-only sending available");
+        var folders = await PairedFileSender.RegisterWithCapabilityAsync(companion, endpoint, device, "Mac", default);
+        Check(folders.Token == secret && folders.DirectoryV1, "only authenticated Host grants enable folder sending");
+        var invalidCapability = await PairedFileSender.RegisterWithCapabilityAsync(companion, endpoint, device, "Mac", default);
+        Check(!invalidCapability.DirectoryV1, "folder transfer requires a Boolean capability");
+        for (int denied = 0; denied < 2; denied++)
+        {
+            try { await PairedFileSender.RegisterAsync(companion, endpoint, device, "Mac", default); }
+            catch (IOException) { continue; }
+            throw new Exception("A mismatched port or denied registration must prevent sending.");
+        }
+    }
+
+    public static async Task VerifyClipboardSession()
+    {
+        var endpoint = HostEndpoint.Parse("127.0.0.1");
+        string activeSession = Guid.NewGuid().ToString("D");
+        int requests = 0;
+        using var control = new GameStreamSessionControl(endpoint, "paired-host", 47984, new HttpClient(new Handler(async request =>
+        {
+            Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://127.0.0.1:48011/v1/displays/clipboard",
+                "clipboard exchange uses the authenticated companion route");
+            var content = request.Content!;
+            Check(content.Headers.ContentLength > 0, "clipboard request is bounded by Content-Length for Windows Host");
+            var data = JsonNode.Parse(await content.ReadAsStringAsync())!.AsObject();
+            string session = data["sessionId"]!.GetValue<string>();
+            if (++requests <= 2)
+            {
+                Check(Guid.TryParseExact(session, "D", out _) && session != activeSession && data.Count == 1,
+                    "clipboard discovery uses an inactive ID and contains no clipboard data");
+                return requests == 1 ? new(HttpStatusCode.Forbidden) { Content = new StringContent("{\"error\":\"session_required\"}") }
+                    : new(HttpStatusCode.NotFound) { Content = new StringContent("{\"error\":\"unsupported\"}") };
+            }
+            Check(session == activeSession && data["sequence"]?.GetValue<uint>() == 22 && data["text"]?.GetValue<string>() == "fixture",
+                "clipboard text uses the exact prepared stream ID");
+            return new(HttpStatusCode.OK) { Content = new StringContent("{\"sequence\":23,\"text\":null,\"applied\":true}") };
+        })));
+        using var companion = new HostCompanionClient();
+        Check(await companion.SupportsSessionClipboardAsync(control, default), "the Windows inactive-session response advertises support");
+        Check(!await companion.SupportsSessionClipboardAsync(control, default), "a disabled clipboard stays unavailable");
+        using var channel = companion.OpenClipboard(control, activeSession);
+        Check(await channel.ExchangeAsync(22, "fixture", default) is { Applied: true, Sequence: 23 }, "clipboard response was acknowledged");
+    }
+
+    public static async Task VerifyLiveStreamMode()
+    {
+        var endpoint = HostEndpoint.Parse("paired.example");
+        var session = Guid.NewGuid().ToString("D");
+        var key = new string('A', 64);
+        var stale = new string('B', 64);
+        var requested = new HostDisplayMode(1920, 1080, 60);
+        var recentProbe = new HashSet<string>();
+        using var fallback = new HttpClient(new Handler(_ => throw new Exception("Unexpected unpaired HTTP fallback")));
+        using var companion = new HostCompanionClient(fallback);
+        var replies = new Queue<(bool Probe, bool Change, HttpStatusCode Status, string Body)>();
+        using var control = new GameStreamSessionControl(endpoint, "pinned-host", 47984, new HttpClient(new Handler(async request =>
+        {
+            var reply = replies.Dequeue();
+            Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://paired.example:48011/v1/displays/session",
+                "live mode requests use the paired companion HTTPS endpoint");
+            Check(request.Content?.Headers.ContentLength is > 0 and <= 1024, "live mode requests include a bounded Content-Length");
+            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync())!.AsObject();
+            var lease = body["sessionId"]!.GetValue<string>();
+            if (reply.Probe)
+            {
+                Check(Guid.TryParseExact(lease, "D", out _) && lease != session && recentProbe.Add(lease),
+                    "capability probes use distinct inactive IDs");
+            }
+            else Check(lease == session, "the request uses the exact prepared session");
+            if (reply.Change)
+                Check(body.Count == 6 && body["action"]?.GetValue<string>() == "stream-mode" &&
+                    body["key"]?.GetValue<string>() == key && body["width"]?.GetValue<int>() == requested.Width &&
+                    body["height"]?.GetValue<int>() == requested.Height && body["fps"]?.GetValue<int>() == requested.Fps,
+                    "the mode mutation uses the Windows wire request shape");
+            else Check(body.Count == 2 && body["action"]?.GetValue<string>() == "list", "probes and readbacks only list");
+            return new HttpResponseMessage(reply.Status) { Content = new StringContent(reply.Body) };
+        })));
+
+        foreach (var (status, body, supported) in new[]
+        {
+            (HttpStatusCode.Forbidden, """{"error":"session_required"}""", true),
+            (HttpStatusCode.Forbidden, """{"error":"device_not_paired"}""", false),
+            (HttpStatusCode.Forbidden, """{"error":"session_required","error":"session_required"}""", false),
+            (HttpStatusCode.Forbidden, "<html>Forbidden</html>", false),
+            (HttpStatusCode.NotFound, """{"error":"unsupported"}""", false),
+            (HttpStatusCode.OK, "{}", false)
+        })
+        {
+            replies.Enqueue((true, false, status, body));
+            Check(await companion.SupportsSessionDisplayAsync(control, default) == supported,
+                "only an exact inactive-session denial establishes route support");
+        }
+
+        string State(string output, string mode, bool enabled = true) => JsonSerializer.Serialize(new
+        {
+            outputs = new[] { new { key = output, active = enabled, capture = true } },
+            encodedVideo = JsonNode.Parse(mode)
+        });
+        foreach (var (invalidSession, invalidKey, invalidMode) in new[]
+        {
+            ($" {session}", key, requested),
+            (Guid.Empty.ToString("D"), key, requested),
+            (session, "macos:12", requested),
+            (session, key, requested with { Width = 1921 }),
+            (session, key, requested with { Fps = 241 })
+        })
+        {
+            try { await companion.ChangeLiveStreamModeAsync(control, invalidSession, invalidKey, invalidMode, default); }
+            catch (ArgumentException) { continue; }
+            throw new Exception("A malformed local mode change must be rejected before sending it.");
+        }
+        const string actualMode = """{"width":1920,"height":1080,"fps":60}""";
+        replies.Enqueue((false, false, HttpStatusCode.OK, State(key, actualMode)));
+        Check(await companion.ReadLiveStreamModeAsync(control, session, default) == new HostCompanionClient.LiveStreamMode(key, requested),
+            "reads the active captured display and exact mode");
+        foreach (var (status, body) in new[]
+        {
+            (HttpStatusCode.Forbidden, """{"error":"session_required"}"""),
+            (HttpStatusCode.Conflict, """{"error":"outputs_changed"}"""),
+            (HttpStatusCode.OK, State(key, """{"width":1920,"height":1080,"fps":null}""")),
+            (HttpStatusCode.OK, State(key, """{"width":1920,"height":1080,"fps":0}""")),
+            (HttpStatusCode.OK, State(key, "null")),
+            (HttpStatusCode.OK, State(key, actualMode, enabled: false)),
+            (HttpStatusCode.OK, State("macos:12", actualMode))
+        })
+        {
+            replies.Enqueue((false, false, status, body));
+            Check(await companion.ReadLiveStreamModeAsync(control, session, default) is null, "an inactive or unsupported mode is unavailable");
+        }
+
+        replies.Enqueue((false, true, HttpStatusCode.OK, State(key.ToLowerInvariant(), actualMode)));
+        Check((await companion.ChangeLiveStreamModeAsync(control, session, key, requested, default)).Mode == requested,
+            "the confirmed mode and stable hex output key must match");
+        foreach (string body in new[]
+        {
+            State(stale, actualMode),
+            State(key, """{"width":1920,"height":1080,"fps":30}"""),
+            State(key, """{"width":1920,"height":1080,"fps":0}"""),
+            State(key, """{"width":1919,"height":1080,"fps":60}"""),
+            State(key, """{"width":1280,"width":1920,"height":1080,"fps":60}"""),
+            $$"""{"outputs":[{"key":"{{key}}","active":true,"capture":true},{"key":"{{stale}}","active":true,"capture":true}],"encodedVideo":{{actualMode}}}"""
+        })
+        {
+            replies.Enqueue((false, true, HttpStatusCode.OK, body));
+            try { await companion.ChangeLiveStreamModeAsync(control, session, key, requested, default); }
+            catch (IOException) { continue; }
+            throw new Exception("A stale, ambiguous, or malformed mode acknowledgment succeeded.");
+        }
+        replies.Enqueue((false, true, HttpStatusCode.Conflict, """{"error":"display_mode_unavailable"}"""));
+        try { await companion.ChangeLiveStreamModeAsync(control, session, key, requested, default); }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Conflict)
+        {
+            Check(replies.Count == 0, "a failed mode change must not be retried");
+            return;
+        }
+        throw new Exception("A mode conflict did not preserve the Host response status.");
+    }
+
+    public static async Task VerifyLivePhysicalDisplay()
+    {
+        var endpoint = HostEndpoint.Parse("paired.example");
+        string session = Guid.NewGuid().ToString("D"), key = new('A', 64), otherKey = new('B', 64);
+        var before = new HostDisplayMode(1280, 720, 60);
+        var desired = new HostDisplayMode(1920, 1080, 60);
+        var replies = new Queue<(bool Resize, HttpStatusCode Status, string Body)>();
+        using var companion = new HostCompanionClient();
+        using var control = new GameStreamSessionControl(endpoint, "pinned-host", 47984, new HttpClient(new Handler(async request =>
+        {
+            var reply = replies.Dequeue();
+            Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://paired.example:48011/v1/displays/session",
+                "physical mode uses the authenticated display companion route");
+            using var input = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var command = input.RootElement;
+            Check(command.GetProperty("sessionId").GetString() == session, "physical mode uses current prepared session");
+            if (reply.Resize)
+                Check(command.EnumerateObject().Count() == 5 && command.GetProperty("action").GetString() == "resize-display-stream" &&
+                    command.GetProperty("key").GetString() == key && command.GetProperty("width").GetInt32() == desired.Width &&
+                    command.GetProperty("height").GetInt32() == desired.Height,
+                    "physical resize uses exact Windows action and leaves refresh settings off the wire");
+            else
+                Check(command.EnumerateObject().Count() == 2 && command.GetProperty("action").GetString() == "list",
+                    "physical discovery is only a read");
+            return new HttpResponseMessage(reply.Status) { Content = new StringContent(reply.Body) };
+        })));
+
+        object Mode(HostDisplayMode mode) => new { width = mode.Width, height = mode.Height, fps = mode.Fps };
+        string State(HostDisplayMode display, HostDisplayMode? encoded, string? desktopKey = null, bool virtualDisplay = false,
+            bool advertise = true) => JsonSerializer.Serialize(new
+            {
+                outputs = new[] { new { key, active = true, capture = true, @virtual = virtualDisplay } },
+                encodedVideo = encoded is null ? null : Mode(encoded),
+                captureDesktop = !advertise ? null : new
+                {
+                    key = desktopKey ?? key,
+                    current = Mode(display),
+                    modes = new[] { Mode(before with { Fps = display.Fps }), Mode(desired with { Fps = display.Fps }),
+                        Mode(desired with { Fps = display.Fps }), Mode(desired with { Fps = 120 }),
+                        Mode(desired with { Width = 1921 }) }
+                }
+            });
+
+        var paired = before with { Fps = 30 };
+        foreach (var body in new[] { State(before, paired, desktopKey: otherKey), State(before, paired, virtualDisplay: true),
+            State(before, paired, advertise: false) })
+        {
+            replies.Enqueue((false, HttpStatusCode.OK, body));
+            var state = await companion.ReadLiveSessionModesAsync(control, session, default);
+            Check(state?.Physical is null && state?.Stream?.Mode == paired, "physical controls need matching advertised physical capture");
+        }
+        replies.Enqueue((false, HttpStatusCode.OK, State(before, paired)));
+        var current = await companion.ReadLiveSessionModesAsync(control, session, default)
+            ?? throw new Exception("Missing modes.");
+        Check(current.Physical?.Modes.SequenceEqual(new[] { before, desired }) == true,
+            "only unique, bounded choices at the captured display's current refresh rate are available");
+        try { await companion.ChangeLivePhysicalDisplayAsync(control, session, current, desired with { Fps = 120 }, default); }
+        catch (ArgumentException) { }
+        Check(replies.Count == 0, "unadvertised mode is rejected without network traffic");
+
+        var confirmed = desired with { Fps = 30 };
+        replies.Enqueue((true, HttpStatusCode.OK, State(desired, confirmed)));
+        var result = await companion.ChangeLivePhysicalDisplayAsync(control, session, current, desired, default);
+        Check(result.Physical?.Current == desired && result.Stream?.Mode == confirmed,
+            "readback confirms physical and encoded resolution with unchanged rates at each layer");
+        foreach (string body in new[] { State(desired, paired), State(before, confirmed), State(desired, confirmed with { Fps = 60 }),
+            State(desired, confirmed, desktopKey: otherKey), State(desired, null) })
+        {
+            replies.Enqueue((true, HttpStatusCode.OK, body));
+            try { await companion.ChangeLivePhysicalDisplayAsync(control, session, current, desired, default); }
+            catch (IOException) { continue; }
+            throw new Exception("Unexpected physical resize acknowledgement.");
+        }
+
+        replies.Enqueue((false, HttpStatusCode.OK, State(before, paired with { Fps = 0 })));
+        var legacy = await companion.ReadLiveSessionModesAsync(control, session, default)
+            ?? throw new Exception("Missing legacy modes.");
+        Check(legacy.Stream is null && legacy.Physical?.Current == before, "only physical mode is available when encoded fps is unknown");
+        replies.Enqueue((true, HttpStatusCode.OK, State(desired, confirmed with { Fps = 0 })));
+        result = await companion.ChangeLivePhysicalDisplayAsync(control, session, legacy, desired, default);
+        Check(result.Physical?.Current == desired, "size-only Windows encoded acknowledgement remains compatible");
+
+        var systemBefore = before with { Fps = 0 };
+        var systemDesired = desired with { Fps = 0 };
+        replies.Enqueue((false, HttpStatusCode.OK, State(systemBefore, paired)));
+        var systemRefresh = await companion.ReadLiveSessionModesAsync(control, session, default)
+            ?? throw new Exception("Missing system-managed desktop modes.");
+        Check(systemRefresh.Physical?.Modes.SequenceEqual(new[] { systemBefore, systemDesired }) == true &&
+            systemRefresh.Stream?.Mode.Fps == 30, "system-managed desktop modes do not alter encoder limits");
+        replies.Enqueue((true, HttpStatusCode.OK, State(systemDesired, confirmed)));
+        result = await companion.ChangeLivePhysicalDisplayAsync(control, session, systemRefresh, systemDesired, default);
+        Check(result.Physical?.Current == systemDesired && result.Stream?.Mode == confirmed,
+            "system-managed refresh remains unchanged and encoded fps stays positive");
+
+        var highRefresh = new HostDisplayMode(8193, 2161, 360);
+        var highRefreshDesired = desired with { Fps = highRefresh.Fps };
+        replies.Enqueue((false, HttpStatusCode.OK, State(highRefresh, paired)));
+        var oversizedDesktop = await companion.ReadLiveSessionModesAsync(control, session, default)
+            ?? throw new Exception("Missing high-refresh desktop modes.");
+        Check(oversizedDesktop.Physical?.Current == highRefresh &&
+            oversizedDesktop.Physical.Modes.Contains(highRefreshDesired) && oversizedDesktop.Stream?.Mode == paired,
+            "native physical timings and current geometry are independent of encoder limits");
+        replies.Enqueue((true, HttpStatusCode.OK, State(highRefreshDesired, confirmed)));
+        result = await companion.ChangeLivePhysicalDisplayAsync(control, session, oversizedDesktop, highRefreshDesired, default);
+        Check(result.Physical?.Current == highRefreshDesired && result.Stream?.Mode == confirmed,
+            "high physical refresh never changes encoded frame rate");
+
+        foreach (int invalidRefresh in new[] { -1, 481 })
+        {
+            replies.Enqueue((false, HttpStatusCode.OK, State(before with { Fps = invalidRefresh }, paired)));
+            var invalid = await companion.ReadLiveSessionModesAsync(control, session, default);
+            Check(invalid?.Physical is null && invalid?.Stream?.Mode == paired,
+                "unusable native timings leave encoded mode controls available");
+        }
+    }
+
+    public static async Task VerifyLiveVirtualDisplayMode()
+    {
+        string session = Guid.NewGuid().ToString("D"), key = new('A', 64), other = new('B', 64);
+        var initial = new HostDisplayMode(1280, 720, 60);
+        var requested = new HostDisplayMode(1920, 1080, 60);
+        var encoded = initial with { Fps = 30 };
+        var resized = requested with { Fps = 30 };
+        var replies = new Queue<(bool Resize, string Body)>();
+        using var companion = new HostCompanionClient();
+        using var control = new GameStreamSessionControl(HostEndpoint.Parse("paired.example"), "pinned-host", 47984,
+            new HttpClient(new Handler(async request =>
+            {
+                var reply = replies.Dequeue();
+                Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://paired.example:48011/v1/displays/session",
+                    "virtual resize uses the paired display companion");
+                using var input = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                var command = input.RootElement;
+                Check(command.GetProperty("sessionId").GetString() == session, "virtual resize uses the active lease");
+                if (reply.Resize)
+                    Check(command.EnumerateObject().Count() == 5 && command.GetProperty("action").GetString() == "resize-stream" &&
+                        command.GetProperty("key").GetString() == key && command.GetProperty("width").GetInt32() == requested.Width &&
+                        command.GetProperty("height").GetInt32() == requested.Height,
+                        "virtual resize sends desktop and encoder dimensions with refresh unchanged");
+                else
+                    Check(command.EnumerateObject().Count() == 2 && command.GetProperty("action").GetString() == "list",
+                        "virtual resize discovery is only a read");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(reply.Body) };
+            })));
+
+        object Mode(HostDisplayMode mode) => new { width = mode.Width, height = mode.Height, fps = mode.Fps };
+        string State(HostDisplayMode desktop, HostDisplayMode video, bool? allowed = true, bool alias = false,
+            string? virtualKey = null, bool virtualCapture = true)
+        {
+            var modes = new[] { Mode(initial), Mode(requested), Mode(requested with { Fps = 120 }) };
+            var setting = new Dictionary<string, object> { ["key"] = virtualKey ?? key, ["current"] = Mode(desktop), ["modes"] = modes };
+            if (allowed.HasValue) setting["resizeStreamAllowed"] = allowed.Value;
+            return JsonSerializer.Serialize(new
+            {
+                outputs = new[] { new { key, active = true, capture = true, @virtual = virtualCapture } },
+                virtualDesktop = setting,
+                captureDesktop = alias ? new { key, current = Mode(desktop), modes } : null,
+                encodedVideo = Mode(video)
+            });
+        }
+
+        async Task<HostCompanionClient.LiveSessionModes> Read(string body)
+        {
+            replies.Enqueue((false, body));
+            return await companion.ReadLiveSessionModesAsync(control, session, default) ?? throw new Exception("Missing mode state.");
+        }
+
+        foreach (string body in new[] { State(initial, encoded, allowed: null), State(initial, encoded, allowed: false, alias: true),
+            State(initial, encoded, virtualKey: other), State(initial, encoded, virtualCapture: false) })
+        {
+            var unsupported = await Read(body);
+            Check(unsupported.Virtual is null && unsupported.Stream?.Mode == encoded, "noncombined or wrong-output evidence blocks virtual resizing");
+        }
+
+        var windows = await Read(State(initial, encoded, allowed: null, alias: true));
+        Check(windows.Virtual?.Current == initial && windows.Physical is null, "Windows live resize alias enables its captured virtual desktop");
+        var mac = await Read(State(initial, encoded));
+        Check(mac.Virtual?.Modes.SequenceEqual(new[] { initial, requested }) == true && mac.Physical is null,
+            "explicit capability works on Mac and offers only the same refresh");
+        try
+        {
+            await companion.ChangeLiveVirtualDisplayModeAsync(control, session, mac, requested with { Fps = 120 }, default);
+            throw new Exception("An unadvertised refresh was accepted.");
+        }
+        catch (ArgumentException) { }
+
+        foreach (string body in new[] { State(initial, resized), State(requested, encoded), State(requested, resized with { Fps = 60 }),
+            State(requested, resized, virtualKey: other), State(requested, resized, allowed: null) })
+        {
+            replies.Enqueue((true, body));
+            try { await companion.ChangeLiveVirtualDisplayModeAsync(control, session, mac, requested, default); }
+            catch (IOException) { continue; }
+            throw new Exception("Unexpected virtual resize acknowledgement.");
+        }
+
+        replies.Enqueue((true, State(requested, resized)));
+        var result = await companion.ChangeLiveVirtualDisplayModeAsync(control, session, mac, requested, default);
+        Check(result.Virtual?.Current == requested && result.Stream?.Mode == resized,
+            "virtual resize succeeds after exact desktop and encoded geometry return");
+    }
+
+    public static async Task VerifyLiveVirtualDisplays()
+    {
+        string session = Guid.NewGuid().ToString("D"), physical = new('A', 64), created = new('B', 64), existing = new('C', 64);
+        var endpoint = HostEndpoint.Parse("paired.example");
+        var replies = new Queue<(string Action, string? Key, int? Count, HttpStatusCode Status, string Body)>();
+        using var companion = new HostCompanionClient();
+        using var control = new GameStreamSessionControl(endpoint, "pinned-host", 47984, new HttpClient(new Handler(async request =>
+        {
+            var reply = replies.Dequeue();
+            Check(request.Method == HttpMethod.Post && request.RequestUri?.AbsoluteUri == "https://paired.example:48011/v1/displays/session",
+                "virtual screens use the paired display companion route");
+            using var input = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var wire = input.RootElement;
+            Check(wire.GetProperty("sessionId").GetString() == session && wire.GetProperty("action").GetString() == reply.Action,
+                "virtual display command uses the exact active session");
+            if (reply.Count is { } expected)
+                Check(wire.EnumerateObject().Count() == 3 && wire.GetProperty("expectedCount").GetInt32() == expected,
+                    "create uses only the authoritative count");
+            else if (reply.Key is { } key)
+                Check(wire.EnumerateObject().Count() == 3 && wire.GetProperty("key").GetString() == key,
+                    "capture and remove use only the advertised key");
+            else
+                Check(wire.EnumerateObject().Count() == 2, "list is read-only");
+            return new HttpResponseMessage(reply.Status) { Content = new StringContent(reply.Body) };
+        })));
+
+        string State(string selected, bool added, string status, int? count, bool mac = true, int encodedWidth = 1280)
+        {
+            var keys = added ? new[] { physical, existing, created } : [physical, existing];
+            var rows = keys.Select(key =>
+            {
+                var row = new Dictionary<string, object> {
+                    ["key"] = key, ["name"] = key == physical ? "Main" : "Virtual",
+                    ["active"] = true, ["virtual"] = key != physical, ["capture"] = key == selected
+                };
+                if (mac)
+                {
+                    row["captureAllowed"] = true;
+                    row["removeAllowed"] = key == created; // Malformed claim on a captured output is still ignored by mutation validation.
+                }
+                return row;
+            });
+            return JsonSerializer.Serialize(new { outputs = rows, createStatus = status, virtualCount = count,
+                encodedVideo = new { width = encodedWidth, height = 720, fps = 60 } });
+        }
+
+        async Task<HostCompanionClient.LiveSessionModes> Read(string body)
+        {
+            replies.Enqueue(("list", null, null, HttpStatusCode.OK, body));
+            return await companion.ReadLiveSessionModesAsync(control, session, default) ?? throw new Exception("Missing screen state.");
+        }
+
+        static async Task Reject(Func<Task> action)
+        {
+            try { await action(); }
+            catch (ArgumentException) { return; }
+            throw new Exception("The command was accepted without capability.");
+        }
+
+        var windows = await Read(State(physical, false, "available", 6, mac: false));
+        Check(windows.CanCreateVirtualDisplay && windows.Outputs.All(row => !row.CaptureAllowed && !row.RemoveAllowed),
+            "Windows creation uses its reported count and hashed legacy rows offer no Mac commands");
+        await Reject(() => companion.CaptureLiveSessionOutputAsync(control, session, windows, existing, default));
+        var unavailable = await Read(State(physical, false, "limit_reached", null));
+        await Reject(() => companion.CreateLiveVirtualDisplayAsync(control, session, unavailable, default));
+        var start = await Read(State(physical, false, "available", 1));
+        await Reject(() => companion.RemoveLiveVirtualDisplayAsync(control, session, start, existing, default));
+
+        replies.Enqueue(("create", null, 1, HttpStatusCode.OK, State(physical, false, "available", 2)));
+        try
+        {
+            await companion.CreateLiveVirtualDisplayAsync(control, session, start, default);
+            throw new Exception("Creation advanced without a new display.");
+        }
+        catch (IOException) { }
+
+        replies.Enqueue(("create", null, 1, HttpStatusCode.OK, State(physical, true, "limit_reached", null)));
+        var added = await companion.CreateLiveVirtualDisplayAsync(control, session, start, default);
+        Check(!added.CanCreateVirtualDisplay && added.Outputs.Any(row => row.Key == created && row.RemoveAllowed),
+            "new output is confirmed and a capacity limit can omit the count");
+
+        replies.Enqueue(("capture", created, null, HttpStatusCode.OK,
+            State(created, true, "physical_capture_required", null, encodedWidth: 1920)));
+        try
+        {
+            await companion.CaptureLiveSessionOutputAsync(control, session, added, created, default);
+            throw new Exception("Capture switching unexpectedly changed encoder geometry.");
+        }
+        catch (IOException) { }
+
+        replies.Enqueue(("capture", created, null, HttpStatusCode.OK, State(created, true, "physical_capture_required", null)));
+        var capturing = await companion.CaptureLiveSessionOutputAsync(control, session, added, created, default);
+        await Reject(() => companion.RemoveLiveVirtualDisplayAsync(control, session, capturing, created, default));
+
+        replies.Enqueue(("capture", physical, null, HttpStatusCode.OK, State(physical, true, "limit_reached", null)));
+        var switchedBack = await companion.CaptureLiveSessionOutputAsync(control, session, capturing, physical, default);
+        replies.Enqueue(("disable", created, null, HttpStatusCode.Conflict, """{"error":"outputs_changed"}"""));
+        try
+        {
+            await companion.RemoveLiveVirtualDisplayAsync(control, session, switchedBack, created, default);
+            throw new Exception("Stale screen state was accepted.");
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Conflict) { }
+        replies.Enqueue(("disable", created, null, HttpStatusCode.OK, State(physical, false, "available", 1)));
+        var removed = await companion.RemoveLiveVirtualDisplayAsync(control, session, switchedBack, created, default);
+        Check(removed.Outputs.All(row => row.Key != created) && removed.CaptureKey == physical && removed.CanCreateVirtualDisplay,
+            "removal is confirmed and preserves the active capture");
+    }
+
+    public static async Task RetryMacRouteRefresh()
+    {
+        var uri = new Uri("http://127.0.0.1:47989/serverinfo");
+        int calls = 0;
+        using var http = new HttpClient(new Handler(request =>
+        {
+            Check(request.Method == HttpMethod.Get && request.RequestUri == uri, "retry is the same discovery request");
+            if (++calls == 1) throw new HttpRequestException("No route to host", new SocketException((int)SocketError.HostUnreachable));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        }));
+        try
+        {
+            using var result = await QtCompanionIdentity.FetchAdvertisementAsync(http, uri, default);
+            Check(OperatingSystem.IsMacOS() && calls == 2 && result.IsSuccessStatusCode,
+                "macOS retries exactly once after the route refresh");
+        }
+        catch (HttpRequestException) when (!OperatingSystem.IsMacOS() && calls == 1) { }
+
+        calls = 0;
+        using var forbidden = new HttpClient(new Handler(_ =>
+        {
+            ++calls;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        }));
+        using var rejected = await QtCompanionIdentity.FetchAdvertisementAsync(forbidden, uri, default);
+        Check(calls == 1 && rejected.StatusCode == HttpStatusCode.Forbidden, "HTTP rejection is never retried");
+    }
+
+    public static async Task VerifyGameStreamAppList()
+    {
+        var endpoint = HostEndpoint.Parse("127.0.0.1:49189");
+        var reply = """
+            <root status_code="200">
+                <App><ID>2</ID><AppTitle>Steam</AppTitle></App>
+                <App><ID>1</ID><AppTitle>Desktop</AppTitle></App>
+                <App><ID>1</ID><AppTitle>desktop</AppTitle></App>
+                <App><ID>0</ID><AppTitle>Invalid</AppTitle></App>
+            </root>
+            """;
+        int calls = 0;
+        using var paired = new GameStreamSessionControl(endpoint, "paired-host", 49184, new HttpClient(new Handler(request =>
+        {
+            var uri = request.RequestUri!;
+            Check(uri.Scheme == "https" && uri.Host == endpoint.Host && uri.Port == 49184 && uri.AbsolutePath == "/applist",
+                "list must use the host's authenticated HTTPS route");
+            ++calls;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(reply) });
+        })));
+        var apps = await paired.ListAppsAsync(default);
+        Check(calls == 1 && apps.SequenceEqual(new[] { "Desktop", "Steam" }), "paired list preserves valid distinct app names");
+        reply = """<root status_code="401"/>""";
+        try
+        {
+            await paired.ListAppsAsync(default);
+            throw new Exception("GameStream app list ignored rejected authorization.");
+        }
+        catch (IOException) { }
+    }
+
     public static async Task IncompleteServerInfo()
     {
         using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
@@ -48,6 +627,8 @@ internal static class CompanionTests
             catch (InvalidOperationException) { rejected = true; }
             Check(rejected, "privacy must reject an unavailable virtual mode");
         }
+        Check(inventory.Displays[2].SupportsExclusiveCapture, "older Windows inventories retain virtual exclusive capture");
+        await VerifyMacVirtualCapture(privacyProfile);
         var unnamed = fixture["inventory"]!.DeepClone();
         unnamed["displays"]![0]!["name"] = "";
         Check(HostCompanionClient.ParseInventory(unnamed.ToJsonString()).Displays[0].Name == "Display 1",
@@ -129,6 +710,49 @@ internal static class CompanionTests
             Check(loaded.StreamSettings == updated.StreamSettings && loaded.DisplayId == updated.DisplayId && loaded.RecentApplications!.SequenceEqual(updated.RecentApplications), "per-host preferences roundtrip");
         } finally { File.Delete(file); }
     }
+
+    private static async Task VerifyMacVirtualCapture(StreamProfile profile)
+    {
+        var inventory = HostCompanionClient.ParseInventory("""
+            {
+              "exclusiveDisplay": false,
+              "displays": [{
+                "captureIndex": 0, "deviceId": "macos:314159265", "name": "Fixture virtual",
+                "isVirtual": true, "supportsExclusiveCapture": false, "width": 1280, "height": 720
+              }],
+              "virtualResolutions": [], "virtualRefreshRates": []
+            }
+            """);
+        var display = HostCompanionClient.ResolveStreamDisplay(inventory, "macos:314159265", profile)
+            ?? throw new Exception("Mac virtual output was unavailable");
+        Check(display.IsVirtual && !display.SupportsExclusiveCapture && display.Modes?.Length == 0,
+            "Mac virtual capture is selectable without a Windows desktop mode");
+        bool privacyDenied = false;
+        try
+        {
+            HostCompanionClient.ResolvePrivacyDisplay(
+                inventory with { Displays = [display with { Modes = [new(1920, 1080, 60)] }] }, profile);
+        }
+        catch (InvalidOperationException) { privacyDenied = true; }
+        Check(privacyDenied, "a nonexclusive virtual output must never qualify as a privacy display");
+
+        var endpoint = HostEndpoint.Parse("192.0.2.83");
+        const string permit = "fixture-permit";
+        using var http = new HttpClient(new Handler(async request =>
+        {
+            Check(request.RequestUri?.AbsoluteUri == "https://192.0.2.83:48011/v1/displays/select",
+                "Mac virtual capture uses the existing companion lease");
+            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync())!.AsObject();
+            Check(Guid.TryParse(body["requestId"]?.GetValue<string>(), out _), "Mac uses a fresh lease UUID");
+            body.Remove("requestId");
+            Check(JsonNode.DeepEquals(body, JsonNode.Parse("""
+                {"deviceId":"macos:314159265","exclusive":false,"accessPermit":"fixture-permit"}
+                """)), "Mac virtual lease must carry the output and permit without desktop overrides");
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"status\":\"ready\"}") };
+        }));
+        using var client = new HostCompanionClient(http);
+        await client.PrepareAsync(endpoint, display, profile with { DisplayScalePercent = 150 }, default, permit);
+    }
     public static async Task DiscoverMixedResponses()
     {
         using var http = new HttpClient(new Handler(request => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
@@ -136,6 +760,27 @@ internal static class CompanionTests
                 "<root><appversion>7.1</appversion><hostname>Test Host</hostname></root>") })));
         var hosts = await LanHostDiscoveryService.ProbeAddressesAsync(http, ["127.0.0.2", "127.0.0.3"], default);
         Check(hosts.Count == 1 && hosts[0] == new DiscoveredHost("Test Host", "127.0.0.3"), "Mixed discovery results");
+        var identity = Guid.NewGuid();
+        const int advertisedPort = 41715;
+        var advertised = new HostEndpoint("fe80::2%7", advertisedPort);
+        var refused = new HostEndpoint("127.0.0.1", advertisedPort + 1);
+        int requests = 0;
+        using var bonjourHttp = new HttpClient(new Handler(request =>
+        {
+            ++requests;
+            if (request.RequestUri is { Port: advertisedPort, AbsolutePath: "/serverinfo" } uri)
+            {
+                Check(uri.DnsSafeHost == advertised.Host, "discovery preserves the advertised IPv6 scope");
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                    $"<root status_code=\"200\"><appversion>7.1</appversion><hostname>Bonjour Host</hostname><uniqueid>{identity:D}</uniqueid></root>") });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                "<root status_code=\"403\"><appversion>7.1</appversion><hostname>Refused</hostname></root>") });
+        }));
+        var bonjour = await LanHostDiscoveryService.ProbeEndpointsAsync(bonjourHttp, [advertised, refused, advertised], default);
+        Check(requests == 2 && bonjour.Count == 1 && bonjour[0].HostId == identity &&
+            bonjour[0].Address == "[fe80::2%7]:41715" && bonjour[0].Name == "Bonjour Host",
+            "advertised endpoint, port, protocol status and host identity must agree");
         using var stopped = new CancellationTokenSource();
         stopped.Cancel();
         try { await LanHostDiscoveryService.ProbeAddressesAsync(http, ["127.0.0.3"], stopped.Token); throw new Exception("Discovery ignored cancellation"); }
@@ -280,7 +925,7 @@ internal static class CompanionTests
         var endpoint = HostEndpoint.Parse("paired.example:49189");
         using var unrelated = new HttpClient(new Handler(_ => throw new InvalidOperationException("Unexpected credential fallback")));
         using var companion = new HostCompanionClient(unrelated);
-        foreach (var scenario in new[] { "success", "forbidden", "tls-failure" })
+        foreach (var scenario in new[] { "success", "forbidden", "tls-failure", "scoped" })
         {
             var paths = new List<string>();
             string? prepared = null;
@@ -306,15 +951,20 @@ internal static class CompanionTests
                 return new HttpResponseMessage(scenario == "forbidden" ? HttpStatusCode.Forbidden : HttpStatusCode.OK);
             })));
             await companion.AbortAsync(control);
-            var id = await companion.PrepareAsync(control, null, StreamProfile.Default, default, "test-permit");
-            Check(id == prepared, "prepared request must match the selection the paired Host received");
-            // Another launch may publish a newer ID while this control is closing.
+            bool scoped = scenario == "scoped";
             var newer = Guid.NewGuid().ToString();
+            if (scoped) GameStreamHttpClient.PreparedRequests[endpoint.Host] = newer;
+            var id = await companion.PrepareAsync(control, null, StreamProfile.Default, default, "test-permit", registerForEngine: !scoped);
+            Check(id == prepared, "prepared request must match the selection the paired Host received");
+            if (scoped)
+                Check(GameStreamHttpClient.PreparedRequests[endpoint.Host] == newer,
+                    "a launch-scoped preparation must not replace the host-wide entry");
+            // Another launch may publish a newer ID while this control is closing.
             GameStreamHttpClient.PreparedRequests[endpoint.Host] = newer;
             try
             {
                 await companion.AbortAsync(control);
-                Check(scenario == "success", "an unavailable or denying paired channel must fail");
+                Check(scenario is "success" or "scoped", "an unavailable or denying paired channel must fail");
             }
             catch (HttpRequestException error) when (
                 (scenario == "forbidden" && error.StatusCode == HttpStatusCode.Forbidden) ||

@@ -1,6 +1,6 @@
 use crate::{
     app_catalog::Application, app_lifecycle::ApplicationSession, encoder_policy::Selection, enrollment::Query, media,
-    rtsp_record,
+    rtsp_record, rtsp_request,
 };
 use crate::{
     audio_route::{AudioRouteCoordinator, Route},
@@ -829,7 +829,8 @@ struct Transport {
     connect: u32,
     id: String,
 }
-const MAX_RTSP_PAYLOAD_SIZE: u32 = 65_536;
+#[cfg(test)]
+use crate::rtsp_request::MAX_PAYLOAD_SIZE as MAX_RTSP_PAYLOAD_SIZE;
 
 #[cfg(all(test, windows))]
 #[path = "../tests/live-capture/switch_fixture.rs"]
@@ -1240,20 +1241,10 @@ fn finish_request_record(
     deadline: Instant,
     stop: &AtomicBool,
 ) -> Result<(u32, String)> {
-    let length = rtsp_record::encrypted_payload_length(header[..4].try_into()?)
-        .context("unencrypted RTSP record")?;
-    ensure!((1..=MAX_RTSP_PAYLOAD_SIZE).contains(&length), "invalid RTSP record size");
-    let seq = u32::from_be_bytes(header[4..8].try_into()?);
-    let mut record = header.to_vec();
-    record.resize(rtsp_record::HEADER + length as usize, 0);
-    read_exact_before(socket, &mut record[rtsp_record::HEADER..], deadline, stop)?;
-    ensure!(
-        rtsp_record::open(key, false, &mut record),
-        "RTSP authentication failed"
-    );
-    let msg = String::from_utf8(record.split_off(rtsp_record::HEADER))
-        .map_err(|_| anyhow!("invalid RTSP text"))?;
-    Ok((seq, msg))
+    rtsp_request::decode(header, key, |body| {
+        read_exact_before(socket, body, deadline, stop)?;
+        Ok(())
+    })
 }
 
 fn read_exact_before(

@@ -15,6 +15,11 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(target_os = "macos")]
+mod apple;
+#[cfg(target_os = "macos")]
+use apple::SourceDirectory;
+
 pub const MAX_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 const MAGIC: &[u8; 8] = b"PIUTREE1";
@@ -29,10 +34,9 @@ const MAX_ROOT_NAME: usize = 512;
 pub fn pack_directory(source: &Path, output: &Path, alive: impl Fn() -> bool) -> io::Result<u64> {
     check_alive(&alive)?;
     let source = SourceDirectory::open(source)?;
-    let root = fs::canonicalize(source.path)?;
     let parent = output.parent().filter(|path| !path.as_os_str().is_empty());
     let parent = fs::canonicalize(parent.unwrap_or(Path::new(".")))?;
-    if inside_source(&parent, &root) {
+    if source.contains(&parent)? {
         return Err(invalid("the archive cannot be written inside its source"));
     }
     let output = parent.join(
@@ -42,6 +46,11 @@ pub fn pack_directory(source: &Path, output: &Path, alive: impl Fn() -> bool) ->
     );
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     let output_file = options.open(&output)?;
     let mut partial = PartialFile(Some(&output));
     let mut writer = ArchiveWriter {
@@ -51,7 +60,7 @@ pub fn pack_directory(source: &Path, output: &Path, alive: impl Fn() -> bool) ->
         alive,
     };
     writer.output.write_all(MAGIC)?;
-    writer.children(&root, "")?;
+    writer.children(&source, "")?;
     check_alive(&writer.alive)?;
     writer.output.write_all(&[0])?;
     writer.output.flush()?;
@@ -69,7 +78,7 @@ fn inside_source(candidate: &Path, root: &Path) -> bool {
         .any(|entry| entry.as_os_str().to_string_lossy().to_uppercase() == root)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn inside_source(candidate: &Path, root: &Path) -> bool {
     candidate.starts_with(root)
 }
@@ -80,10 +89,17 @@ pub fn unpack_directory(
     name: &str,
     alive: impl Fn() -> bool,
 ) -> io::Result<PathBuf> {
-    if name.len() > MAX_ROOT_NAME || name.encode_utf16().count() > 240 {
-        return Err(invalid("the transferred directory name is too long"));
-    }
-    validate_component(name)?;
+    unpack_directory_with_commit(input, inbox, name, alive, || true)
+}
+
+pub fn unpack_directory_with_commit(
+    input: &Path,
+    inbox: &Path,
+    name: &str,
+    alive: impl Fn() -> bool,
+    can_commit: impl Fn() -> bool,
+) -> io::Result<PathBuf> {
+    validate_directory_name(name)?;
     check_alive(&alive)?;
     let file = open_regular(input)?;
     let length = file.metadata()?.len();
@@ -100,7 +116,7 @@ pub fn unpack_directory(
     let inbox = fs::canonicalize(inbox)?;
     let staging = PrivateDirectory::new(&inbox)?;
     let tree = staging.0.join("contents");
-    fs::create_dir(&tree)?;
+    create_private_directory(&tree)?;
     let mut budget = Budget::new(length);
     let mut dirs = HashSet::new();
     let mut entries = HashSet::new();
@@ -141,10 +157,14 @@ pub fn unpack_directory(
             .split('/')
             .fold(tree.clone(), |parent, component| parent.join(component));
         if let Some(size) = size {
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(destination)?;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut output = options.open(destination)?;
             copy_exact(&mut input, &mut output, size, &mut data, &alive)?;
             output.sync_all()?;
         } else {
@@ -164,6 +184,12 @@ pub fn unpack_directory(
         } else {
             inbox.join(format!("{name} ({index})"))
         };
+        if !can_commit() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the directory transfer is no longer authorized",
+            ));
+        }
         match move_directory(&tree, &target) {
             Ok(()) => return Ok(target),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -174,6 +200,13 @@ pub fn unpack_directory(
         io::ErrorKind::AlreadyExists,
         "too many directory name collisions",
     ))
+}
+
+pub fn validate_directory_name(name: &str) -> io::Result<()> {
+    if name.len() > MAX_ROOT_NAME || name.encode_utf16().count() > 240 {
+        return Err(invalid("the transferred directory name is too long"));
+    }
+    validate_component(name)
 }
 
 struct Budget {
@@ -217,48 +250,48 @@ struct ArchiveWriter<W, F> {
     alive: F,
 }
 
+enum SourceEntry {
+    Directory(SourceDirectory),
+    File(File),
+}
+
 impl<W: Write, F: Fn() -> bool> ArchiveWriter<W, F> {
-    fn children(&mut self, folder: &Path, parent: &str) -> io::Result<()> {
+    fn children(&mut self, folder: &SourceDirectory, parent: &str) -> io::Result<()> {
         let mut folded = HashSet::new();
         let prefix = if parent.is_empty() {
             String::new()
         } else {
             format!("{parent}/")
         };
-        for entry in fs::read_dir(folder)? {
+        folder.visit(|name, entry| {
             check_alive(&self.alive)?;
-            let name = entry?
-                .file_name()
-                .into_string()
-                .map_err(|_| invalid("the source contains a non-Unicode name"))?;
             let path = format!("{prefix}{name}");
             validate_relative(&path)?;
             if !folded.insert(name.to_uppercase()) {
                 return Err(invalid("case-conflicting directory entries"));
             }
-            let entry = folder.join(name);
-            let metadata = checked_metadata(&entry)?;
-            if metadata.is_dir() {
-                let child = SourceDirectory::open(&entry)?;
-                self.record(DIRECTORY, &path, None)?;
-                self.children(child.path, &path)?;
-            } else {
-                let mut input = open_regular(&entry)?;
-                let size = input.metadata()?.len();
-                self.record(FILE, &path, Some(size))?;
-                copy_exact(
-                    &mut input,
-                    &mut self.output,
-                    size,
-                    &mut self.data,
-                    &self.alive,
-                )?;
-                if input.read(&mut self.data[..1])? != 0 {
-                    return Err(invalid("a source file grew during packing"));
+            match entry {
+                SourceEntry::Directory(child) => {
+                    self.record(DIRECTORY, &path, None)?;
+                    self.children(&child, &path)?;
+                }
+                SourceEntry::File(mut input) => {
+                    let size = input.metadata()?.len();
+                    self.record(FILE, &path, Some(size))?;
+                    copy_exact(
+                        &mut input,
+                        &mut self.output,
+                        size,
+                        &mut self.data,
+                        &self.alive,
+                    )?;
+                    if input.read(&mut self.data[..1])? != 0 {
+                        return Err(invalid("a source file grew during packing"));
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn record(&mut self, tag: u8, path: &str, size: Option<u64>) -> io::Result<()> {
@@ -370,6 +403,11 @@ fn open_regular(path: &Path) -> io::Result<File> {
     }
     let mut options = OpenOptions::new();
     options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -389,14 +427,16 @@ fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-struct SourceDirectory<'a> {
-    path: &'a Path,
+#[cfg(not(target_os = "macos"))]
+struct SourceDirectory {
+    path: PathBuf,
     #[cfg(windows)]
     _handle: File,
 }
 
-impl<'a> SourceDirectory<'a> {
-    fn open(path: &'a Path) -> io::Result<Self> {
+#[cfg(not(target_os = "macos"))]
+impl SourceDirectory {
+    fn open(path: &Path) -> io::Result<Self> {
         if !checked_metadata(path)?.is_dir() {
             return Err(invalid("the source entry is not a directory"));
         }
@@ -421,10 +461,33 @@ impl<'a> SourceDirectory<'a> {
             handle
         };
         Ok(Self {
-            path,
+            path: fs::canonicalize(path)?,
             #[cfg(windows)]
             _handle: handle,
         })
+    }
+
+    fn contains(&self, candidate: &Path) -> io::Result<bool> {
+        Ok(inside_source(candidate, &self.path))
+    }
+
+    fn visit(&self, mut visit: impl FnMut(&str, SourceEntry) -> io::Result<()>) -> io::Result<()> {
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| invalid("the source contains a non-Unicode name"))?;
+            validate_component(name)?;
+            let path = entry.path();
+            let entry = if checked_metadata(&path)?.is_dir() {
+                SourceEntry::Directory(Self::open(&path)?)
+            } else {
+                SourceEntry::File(open_regular(&path)?)
+            };
+            visit(name, entry)?;
+        }
+        Ok(())
     }
 }
 
@@ -440,16 +503,20 @@ impl Drop for PartialFile<'_> {
 
 struct PrivateDirectory(PathBuf);
 
+fn create_private_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
 impl PrivateDirectory {
     fn new(inbox: &Path) -> io::Result<Self> {
         let path = inbox.join(format!(".piulink-folder-{}.tmp", Uuid::new_v4().simple()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&path)?;
-        }
-        #[cfg(not(unix))]
-        fs::create_dir(&path)?;
+        create_private_directory(&path)?;
         #[cfg(windows)]
         {
             use std::os::windows::ffi::OsStrExt;
@@ -517,7 +584,10 @@ fn move_directory(old: &Path, new: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+use apple::move_directory;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn move_directory(_old: &Path, _new: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

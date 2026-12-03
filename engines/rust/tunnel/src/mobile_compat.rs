@@ -445,6 +445,252 @@ pub fn authorize_device(
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDisplay {
+    pub device_id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate: f64,
+    pub is_virtual: bool,
+    pub managed_virtual: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayInventory {
+    pub selected_device_id: String,
+    pub exclusive: bool,
+    pub displays: Vec<HostDisplay>,
+}
+
+fn desktop_id(id: &str) -> bool {
+    let canonical = id
+        .strip_prefix('{')
+        .and_then(|id| id.strip_suffix('}'))
+        .unwrap_or(id);
+    (canonical.len() == 36 && Uuid::parse_str(canonical).is_ok())
+        || id.strip_prefix("macos:").is_some_and(|number| {
+            number
+                .parse::<u32>()
+                .is_ok_and(|value| value != 0 && value.to_string() == number)
+        })
+}
+
+fn decode_display_inventory(body: &[u8]) -> Result<DisplayInventory, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Inventory {
+        exclusive_display: bool,
+        displays: Vec<Display>,
+        managed_virtual_display: Option<ManagedDisplay>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ManagedDisplay {
+        device_id: String,
+        enabled: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Display {
+        device_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        windows_name: String,
+        #[serde(default)]
+        width: Option<u32>,
+        height: Option<u32>,
+        refresh_rate: Option<f64>,
+        #[serde(default)]
+        is_virtual: bool,
+        #[serde(default)]
+        is_selected: bool,
+        bounds: Option<Bounds>,
+    }
+    #[derive(Deserialize)]
+    struct Bounds {
+        width: i32,
+        height: i32,
+    }
+    let invalid = || "invalid Host display inventory".to_string();
+    let value: Inventory = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if value.displays.len() > 128 {
+        return Err(invalid());
+    }
+    let managed_virtual = value
+        .managed_virtual_display
+        .filter(|display| display.enabled && desktop_id(&display.device_id.to_ascii_lowercase()))
+        .map(|display| display.device_id.to_ascii_lowercase());
+    let mut seen = std::collections::HashSet::new();
+    let mut selected_device_id = String::new();
+    let mut displays = Vec::new();
+    let label = |text: String| {
+        text.chars()
+            .filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(80)
+            .collect::<String>()
+    };
+    for (index, row) in value.displays.into_iter().enumerate() {
+        let id = row.device_id.to_ascii_lowercase();
+        if !desktop_id(&id) || !seen.insert(id.trim_matches(['{', '}']).to_owned()) {
+            return Err(invalid());
+        }
+        if row.is_selected {
+            if !selected_device_id.is_empty() {
+                return Err(invalid());
+            }
+            selected_device_id = id.clone();
+        }
+        let managed_virtual = row.is_virtual && managed_virtual.as_deref() == Some(&id);
+        let width = row.width.unwrap_or(0);
+        let height = row.height.unwrap_or(0);
+        let active = id.starts_with("macos:")
+            || row
+                .bounds
+                .is_some_and(|area| area.width > 0 && area.height > 0);
+        if !managed_virtual && (!active || width == 0 || height == 0) {
+            continue;
+        }
+        let mut name = label(row.name);
+        if name.is_empty() {
+            name = label(row.windows_name);
+        }
+        if name.is_empty() {
+            name = format!("Display {}", index + 1);
+        }
+        displays.push(HostDisplay {
+            device_id: id,
+            name,
+            width,
+            height,
+            refresh_rate: row.refresh_rate.unwrap_or(0.0).max(0.0),
+            is_virtual: row.is_virtual,
+            managed_virtual,
+        });
+    }
+    Ok(DisplayInventory {
+        selected_device_id,
+        exclusive: value.exclusive_display,
+        displays,
+    })
+}
+
+fn desktop_call(
+    host: &str,
+    pin: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    path: &str,
+    payload: Option<&[u8]>,
+    timeout: Duration,
+    response_limit: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    if host.is_empty()
+        || !host.is_ascii()
+        || host.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err("invalid Host route".into());
+    }
+    let (config, _) = pinned_tls_config(pin, cert_pem, key_pem)?;
+    let sock = connect_tcp(host, 48011, timeout)?;
+    sock.set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    sock.set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    let conn = ClientConnection::new(config, ServerName::try_from("piulink").unwrap())
+        .map_err(|e| e.to_string())?;
+    let mut tls = StreamOwned::new(conn, sock);
+    let host_hdr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:48011")
+    } else {
+        format!("{host}:48011")
+    };
+    let method = if payload.is_some() { "POST" } else { "GET" };
+    let content = payload.map_or_else(String::new, |body| {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+    });
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\n{content}Connection: close\r\n\r\n"
+    );
+    tls.write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
+    if let Some(body) = payload {
+        tls.write_all(body).map_err(|e| e.to_string())?;
+    }
+    tls.flush().map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    let parsed = Read::by_ref(&mut tls)
+        .take((response_limit + 8193) as u64)
+        .read_to_end(&mut raw);
+    // Windows and Rust Host use explicit lengths. Some servers close the socket before sending TLS close_notify.
+    if let Err(err) = parsed {
+        if err.kind() != std::io::ErrorKind::UnexpectedEof {
+            return Err(err.to_string());
+        }
+    }
+    decode_desktop_response(&raw, response_limit)
+}
+
+fn decode_desktop_response(raw: &[u8], response_limit: usize) -> Result<(u16, Vec<u8>), String> {
+    let invalid = || "invalid desktop response".to_string();
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut response = httparse::Response::new(&mut headers);
+    let header_len = match response.parse(raw) {
+        Ok(httparse::Status::Complete(size)) if size <= 8192 => size,
+        _ => return Err(invalid()),
+    };
+    let body = &raw[header_len..];
+    let mut content_length = None;
+    for header in response.headers {
+        if header.name.eq_ignore_ascii_case("Content-Length") {
+            let length = std::str::from_utf8(header.value)
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .ok_or_else(invalid)?;
+            if content_length.replace(length).is_some() {
+                return Err(invalid());
+            }
+        } else if header.name.eq_ignore_ascii_case("Transfer-Encoding") {
+            return Err(invalid());
+        }
+    }
+    if Some(body.len()) != content_length || body.len() > response_limit {
+        return Err(invalid());
+    }
+    Ok((response.code.ok_or_else(invalid)?, body.to_vec()))
+}
+
+pub fn read_display_inventory(
+    host: &str,
+    pin: &str,
+    cert: &[u8],
+    key: &[u8],
+) -> Result<DisplayInventory, String> {
+    let (status, body) = desktop_call(
+        host,
+        pin,
+        cert,
+        key,
+        "/v1/displays",
+        None,
+        Duration::from_secs(5),
+        128 * 1024,
+    )?;
+    if status != 200 {
+        return Err(format!("Host could not list its displays ({status})"));
+    }
+    decode_display_inventory(&body)
+}
+
 pub fn prepare_desktop(
     host: &str,
     pin: &str,
@@ -453,65 +699,133 @@ pub fn prepare_desktop(
     permit: &str,
     request_id: &str,
 ) -> Result<(), String> {
-    if !valid_pin(permit) || request_id.len() != 36 {
-        return Err("invalid desktop preparation".into());
-    }
-    let (tls_cfg, _) = pinned_tls_config(pin, cert_pem, key_pem)?;
-    let sock = connect_tcp(host, 48011, Duration::from_secs(15))?;
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = sock.set_write_timeout(Some(Duration::from_secs(15)));
-    let server_name = ServerName::try_from("piulink").unwrap();
-    let conn = ClientConnection::new(tls_cfg, server_name).map_err(|e| e.to_string())?;
-    let mut tls = StreamOwned::new(conn, sock);
-    let body = Zeroizing::new(
-        serde_json::to_vec(&serde_json::json!({
-            "exclusive": false,
-            "requestId": request_id,
-            "accessPermit": permit,
-        }))
-        .map_err(|e| e.to_string())?,
-    );
-    let host_hdr = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:48011")
-    } else {
-        format!("{host}:48011")
-    };
-    let req = format!(
-        "POST /v1/displays/select HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    tls.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    tls.write_all(&body).map_err(|e| e.to_string())?;
-    tls.flush().map_err(|e| e.to_string())?;
+    prepare_desktop_on_display(host, pin, cert_pem, key_pem, permit, request_id, "", false)
+}
 
-    let mut raw_resp = Vec::new();
-    tls.take(8192).read_to_end(&mut raw_resp).map_err(|e| e.to_string())?;
-    let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut parsed = httparse::Response::new(&mut headers);
-    let hdr_len = match parsed.parse(&raw_resp) {
-        Ok(httparse::Status::Complete(n)) => n,
-        _ => return Err("invalid desktop response".into()),
-    };
-    let code = parsed.code.unwrap_or(0);
-    if code != 200 {
-        return Err(format!("Host could not prepare the desktop ({code})"));
+pub fn prepare_desktop_on_display(
+    host: &str,
+    pin: &str,
+    cert: &[u8],
+    key: &[u8],
+    permit: &str,
+    request_id: &str,
+    device_id: &str,
+    exclusive: bool,
+) -> Result<(), String> {
+    if !valid_pin(permit)
+        || request_id.len() != 36
+        || Uuid::parse_str(request_id).is_err()
+        || (!device_id.is_empty() && !desktop_id(device_id))
+        || (exclusive && device_id.is_empty())
+    {
+        return Err("invalid desktop selection".into());
     }
-    let resp_body = &raw_resp[hdr_len..];
-    if resp_body.len() > 4096 {
-        return Err("Host did not confirm this desktop request".into());
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Selection<'a> {
+        exclusive: bool,
+        request_id: &'a str,
+        access_permit: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        device_id: &'a str,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct SelectReply {
+    struct Reply {
         #[serde(default)]
         status: String,
         #[serde(default)]
         request_id: String,
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        retry_same_permit: bool,
     }
-    let reply: SelectReply = serde_json::from_slice(resp_body)
-        .map_err(|_| "Host did not confirm this desktop request".to_string())?;
-    if reply.status != "ready" || !reply.request_id.eq_ignore_ascii_case(request_id) {
-        return Err("Host did not confirm this desktop request".into());
+    let body = Zeroizing::new(
+        serde_json::to_vec(&Selection {
+            exclusive,
+            request_id,
+            access_permit: permit,
+            device_id,
+        })
+        .map_err(|e| e.to_string())?,
+    );
+    let start = std::time::Instant::now();
+    loop {
+        let timeout = Duration::from_secs(15).saturating_sub(start.elapsed());
+        if timeout.is_zero() {
+            return Err("Host did not confirm this desktop request".into());
+        }
+        let (status, response) = desktop_call(
+            host,
+            pin,
+            cert,
+            key,
+            "/v1/displays/select",
+            Some(&body),
+            timeout,
+            4096,
+        )?;
+        let reply = serde_json::from_slice::<Reply>(&response).ok();
+        if status == 409
+            && start.elapsed() < Duration::from_secs(10)
+            && reply.as_ref().is_some_and(|reply| {
+                reply.retry_same_permit
+                    && matches!(
+                        reply.error.as_str(),
+                        "display_recovering" | "stream_active" | "display_preparing"
+                    )
+            })
+        {
+            std::thread::sleep(Duration::from_millis(350));
+            continue;
+        }
+        if status != 200 {
+            return Err(format!("Host could not prepare the desktop ({status})"));
+        }
+        return match reply {
+            Some(reply)
+                if reply.status == "ready" && reply.request_id.eq_ignore_ascii_case(request_id) =>
+            {
+                Ok(())
+            }
+            _ => Err("Host did not confirm this desktop request".into()),
+        };
+    }
+}
+
+pub fn abort_desktop(
+    host: &str,
+    pin: &str,
+    cert: &[u8],
+    key: &[u8],
+    request_id: &str,
+) -> Result<(), String> {
+    if request_id.len() != 36 || Uuid::parse_str(request_id).is_err() {
+        return Err("invalid desktop lease ID".into());
+    }
+    let payload =
+        serde_json::to_vec(&serde_json::json!({"requestId": request_id, "action": "abort"}))
+            .map_err(|e| e.to_string())?;
+    let (status, body) = desktop_call(
+        host,
+        pin,
+        cert,
+        key,
+        "/v1/displays/lease",
+        Some(&payload),
+        Duration::from_secs(5),
+        4096,
+    )?;
+    if status != 200 {
+        return Err(format!(
+            "Host could not release the desktop lease ({status})"
+        ));
+    }
+    let reply: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|_| "invalid desktop lease reply")?;
+    if reply["status"].as_str() != Some("accepted") {
+        return Err("Host did not confirm desktop lease release".into());
     }
     Ok(())
 }
@@ -643,6 +957,10 @@ pub fn start_invite(
             role: Role::Source,
             listen_host: "127.0.0.1".into(),
             forward_host: "127.0.0.1".into(),
+            private_companion: false,
+            private_file_transfer_port: 0,
+            ephemeral_file_port: false,
+            reverse_file_target_port: 0,
             tcp_ports: Vec::new(),
             udp_ports: Vec::new(),
             reverse_file_transfer: false,
@@ -663,6 +981,44 @@ pub fn start_invite(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_active_windows_and_mac_outputs_and_inactive_super_screen() {
+        let inventory = decode_display_inventory(br#"{
+            "exclusiveDisplay": false,
+            "managedVirtualDisplay": {"deviceId":"2be77985-808d-4ab4-8d1a-4428aa45642c","enabled":true},
+            "displays":[
+                {"deviceId":"2be77985-808d-4ab4-8d1a-4428aa45642c","name":"Super Screen","isVirtual":true,"width":null,"height":null,"refreshRate":null,"bounds":null},
+                {"deviceId":"{12345678-1234-1234-1234-123456789abc}","name":"Main","width":1600,"height":900,"refreshRate":60.0,"bounds":{"width":1600,"height":900}},
+                {"deviceId":"macos:12","width":1440,"height":900,"isSelected":true},
+                {"deviceId":"a2345678-1234-1234-1234-123456789abc","width":null,"height":null,"refreshRate":null,"bounds":null}
+            ]
+        }"#).unwrap();
+        assert_eq!(inventory.selected_device_id, "macos:12");
+        assert_eq!(inventory.displays.len(), 3);
+        assert!(inventory.displays[0].managed_virtual);
+        assert_eq!(inventory.displays[0].width, 0);
+        assert_eq!(inventory.displays[1].refresh_rate, 60.0);
+        assert_eq!(inventory.displays[2].width, 1440);
+    }
+
+    #[test]
+    fn validates_desktop_framing_and_rejects_ambiguous_routes() {
+        assert_eq!(
+            decode_desktop_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", 2).unwrap(),
+            (200, b"{}".to_vec())
+        );
+        assert!(
+            decode_desktop_response(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}", 4).is_err()
+        );
+        assert!(decode_desktop_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            4
+        )
+        .is_err());
+        assert!(decode_display_inventory(br#"{"exclusiveDisplay":false,"displays":[{"deviceId":"macos:12"},{"deviceId":"macos:12"}]}"#).is_err());
+        assert!(!desktop_id("macos:012"));
+    }
 
     #[test]
     fn parses_legacy_and_extended_access_invites() {

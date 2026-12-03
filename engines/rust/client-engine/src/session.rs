@@ -244,7 +244,8 @@ pub fn start_connection(mut params: StartParams) -> i32 {
     };
     let setup = match negotiate(&rtsp_req, &rtsp_stop) {
         Ok(s) => s,
-        Err(_) => {
+        Err(error) => {
+            eprintln!("Rust client RTSP negotiation failed: {error}");
             let err = if INTERRUPTED.load(Ordering::Acquire) {
                 -4
             } else {
@@ -301,7 +302,8 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         &stopped,
     ) {
         Ok(c) => c,
-        Err(_) => {
+        Err(error) => {
+            eprintln!("Rust client control connection failed: {error}");
             platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, -500);
             return -500;
         }
@@ -722,6 +724,12 @@ where
 
 pub fn estimated_rtt_info() -> i64 {
     with_session(-1i64, |_, tel| tel.rtt_packed.load(Ordering::Relaxed) as i64)
+}
+
+pub fn request_idr() {
+    with_session((), |tx, _| {
+        let _ = tx.try_send(SessionCommand::RequestIdr);
+    });
 }
 
 pub fn send_piulink_control(op: i32, value: i32) -> i32 {

@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Win32;
@@ -22,7 +23,8 @@ internal static class QtCompanionIdentity
         try
         {
             using var discovery = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
-            using var response = await discovery.GetAsync(new UriBuilder("http", endpoint.Host, endpoint.Port, "serverinfo").Uri, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            using var response = await FetchAdvertisementAsync(discovery,
+                new UriBuilder("http", endpoint.Host, endpoint.Port, "serverinfo").Uri, deadline.Token);
             response.EnsureSuccessStatusCode();
             var document = System.Xml.Linq.XDocument.Parse(await ReadXmlBodyAsync(response, deadline.Token));
             var hostId = document.Descendants("uniqueid").FirstOrDefault()?.Value;
@@ -35,6 +37,21 @@ internal static class QtCompanionIdentity
         catch (OperationCanceledException error) when (!token.IsCancellationRequested)
         {
             throw new TimeoutException("读取主机信息超时。请确认对方已打开 PiuLink，然后重新连接。", error);
+        }
+    }
+
+    internal static async Task<HttpResponseMessage> FetchAdvertisementAsync(HttpClient client, Uri uri, CancellationToken token)
+    {
+        try
+        {
+            return await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        }
+        catch (HttpRequestException error) when (OperatingSystem.IsMacOS() &&
+            error.InnerException is SocketException { SocketErrorCode: SocketError.HostUnreachable })
+        {
+            // After an update, macOS may refresh the allowed app's network identity after the first SYN.
+            await Task.Delay(TimeSpan.FromMilliseconds(350), token).ConfigureAwait(false);
+            return await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
         }
     }
 
@@ -52,11 +69,16 @@ internal static class QtCompanionIdentity
     internal static HttpClient CreateClient(string hostId)
     {
         var (certificate, pin) = ReadIdentity(hostId, true);
+        return new PairedClient(CreateHandler(certificate, pin), certificate) { Timeout = TimeSpan.FromSeconds(25) };
+    }
+
+    internal static HttpClientHandler CreateHandler(X509Certificate2 certificate, byte[]? pin)
+    {
         var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
         handler.ClientCertificates.Add(certificate);
         handler.ServerCertificateCustomValidationCallback = (_, peer, _, _) => peer != null && pin != null &&
             CryptographicOperations.FixedTimeEquals(peer.RawData, pin);
-        return new PairedClient(handler, certificate) { Timeout = TimeSpan.FromSeconds(25) };
+        return handler;
     }
 
     internal static (X509Certificate2 Certificate, byte[]? Pin) ReadIdentity(string hostId, bool requirePair)

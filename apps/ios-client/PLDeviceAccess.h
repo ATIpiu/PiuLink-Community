@@ -1,5 +1,5 @@
 #import <UIKit/UIKit.h>
-#import <Mobile/Mobile.h>
+#import "PLMobileBridge.h"
 @class TemporaryHost;
 
 @interface PLDeviceAccess : NSObject

@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using Avalonia;
 using Avalonia.Controls;
@@ -11,8 +14,11 @@ using PiuLink.Client.Core.Streaming;
 
 namespace PiuLink.Mac;
 
-public sealed class MainWindow : Window
+public sealed partial class MainWindow : Window
 {
+    private const string LocalNetworkGuidance = "Mac 无法连接所选主机。如果主机在同一局域网，请在「系统设置 → 隐私与安全性 → 本地网络」允许 PiuLink，然后重试。";
+    private static readonly Uri LocalNetworkSettings = new("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork");
+    internal string? StartupHostProbe { private get; init; }
     private readonly JsonHostRepository repository;
     private readonly CancellationTokenSource lifetime = new();
     private readonly StackPanel controls = new() { Spacing = 14 };
@@ -21,7 +27,7 @@ public sealed class MainWindow : Window
     private readonly ComboBox apps = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox name = new() { Watermark = "主机备注（可选）" };
     private readonly TextBox address = new() { Watermark = "Host 邀请链接、IP 或 Tailscale 地址" };
-    private static string EngineName => OperatingSystem.IsLinux() ? "串流引擎" : "Moonlight";
+    private static string EngineName => OperatingSystem.IsLinux() ? "串流引擎" : "PiuLink 接收器";
     private readonly TextBox engine = new() { Text = DesktopPlatform.FindEngine(), Watermark = $"{EngineName}可执行文件路径" };
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Text = "正在读取主机…" };
     private readonly TextBlock accessNotice = new() { IsVisible = false, TextWrapping = TextWrapping.Wrap };
@@ -32,12 +38,15 @@ public sealed class MainWindow : Window
     private readonly ComboBox codec = LabeledOptions(("auto", "自动"), ("H.264", "H.264（兼容）"), ("HEVC", "HEVC"), ("AV1", "AV1"));
     private readonly ComboBox audioMode = LabeledOptions(("stereo", "立体声"), ("5.1-surround", "5.1 环绕声"), ("7.1-surround", "7.1 环绕声"));
     private readonly CheckBox hdr = new() { Content = "高动态范围画面（HDR）" };
+    private readonly CheckBox yuv444 = new() { Content = "色度采样 4:4:4", IsChecked = false };
     private readonly CheckBox vsync = new() { Content = "减少画面撕裂" };
     private readonly CheckBox framePacing = new() { Content = "减少画面抖动" };
     private readonly CheckBox desktopMouse = new() { Content = "为桌面操作优化鼠标" };
     private readonly CheckBox muteOnBlur = new() { Content = "切到其他窗口时静音" };
     private readonly CheckBox multipleGamepads = new() { Content = "允许多个手柄" };
     private readonly CheckBox audioOnHost = new() { Content = "两端同时播放声音" };
+    private readonly CheckBox macClipboard = new() { Content = "串流时双向同步文字剪贴板", IsChecked = false };
+    private readonly CheckBox sharedRustReceiver = new() { Content = "优先使用共享 Rust 接收器" };
     private readonly ComboBox hostDisplay = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBlock displayHint = new() { Classes = { "hint" } };
     private readonly Button connect;
@@ -70,7 +79,7 @@ public sealed class MainWindow : Window
     {
         this.repository = repository;
         Title = $"PiuLink · {DesktopPlatform.Name}"; Width = 980; Height = 720; MinWidth = 640; MinHeight = 500;
-        var home = Page("远程控制", "选择已保存的电脑和应用，开始远程连接。");
+        var home = Page("远程控制", OperatingSystem.IsMacOS() ? "" : "选择已保存的电脑和应用，开始远程连接。");
         var devices = Page("我的设备", "添加主机、发现局域网设备或管理保存的记录。");
         var settings = Page("画面、声音与输入", "为所选电脑选择串流参数。");
         var support = Page("帮助与更新", $"PiuLink for {DesktopPlatform.Name} · {typeof(MainWindow).Assembly.GetName().Version?.ToString(3)} 预览版");
@@ -87,14 +96,19 @@ public sealed class MainWindow : Window
         });
         deviceControls.Children.Add(Card("设备管理", Label("已保存的电脑", managedHosts),
             Flow(Action("发现设备", DiscoverHosts), disconnectInvite, remove)));
+        if (OperatingSystem.IsMacOS()) deviceControls.Children.Add(CreateClientWakeCard());
         devices.Children.Add(deviceControls);
 
         connect = Action("开始串流", Stream, "stream", primary: true);
         refreshApps = Action("刷新应用", RefreshApps, "host");
         pair = Action("首次配对", Pair, "pair");
-        controls.Children.Add(Card("电脑与应用", Label("电脑", hosts), Label("应用", apps),
-            Flow(connect, refreshApps, pair), accessNotice));
+        if (OperatingSystem.IsMacOS())
+            controls.Children.Add(CreateMacClientControls());
+        else
+            controls.Children.Add(Card("电脑与应用", Label("电脑", hosts), Label("应用", apps),
+                Flow(connect, refreshApps, pair), accessNotice));
         home.Children.Add(controls);
+        if (OperatingSystem.IsMacOS()) home.Children.Add(liveStreamModeButton);
         status.Classes.Add("hint");
         Avalonia.Automation.AutomationProperties.SetLiveSetting(status, Avalonia.Automation.AutomationLiveSetting.Polite);
         var updateButton = new Button { Content = "检查更新" };
@@ -176,26 +190,56 @@ public sealed class MainWindow : Window
             Activated += (_, _) => CheckLocalHost();
             home.Children.Add(Card("文件传输", fileHint, fileButton));
         }
+        if (OperatingSystem.IsMacOS())
+        {
+            sendToHost = Action("发送文件到所选电脑", () => OpenClientFileSender());
+            sendFolderToHost = Action("发送文件夹", () => OpenClientFileSender(directory: true));
+            sendFolderToHost.IsVisible = MacDirectoryTransfer.IsAvailable;
+            home.Children.Add(Card("文件传输", Flow(sendToHost, sendFolderToHost)));
+        }
 
         var options = new StackPanel { Spacing = 12 };
         saveSettings = Action("保存到所选电脑", SaveStreamSettings, primary: true);
         refreshDisplays = Action("读取主机屏幕", RefreshDisplays, "host");
-        options.Children.Add(Flow(Label("分辨率", resolution), Label("帧率", fps), Label("码率 kbps", bitrate)));
-        options.Children.Add(Flow(Label("窗口模式", displayMode), Label("视频编解码器", codec)));
-        options.Children.Add(Flow(hdr, vsync, framePacing));
-        options.Children.Add(Label("声道", audioMode));
-        options.Children.Add(Flow(audioOnHost, muteOnBlur));
-        options.Children.Add(Flow(desktopMouse, multipleGamepads));
-        options.Children.Add(Flow(keyMappingsButton));
-        options.Children.Add(new TextBlock { Text = $"{EngineName}路径", FontWeight = FontWeight.SemiBold });
-        options.Children.Add(new TextBlock { Classes = { "hint" }, Text = OperatingSystem.IsLinux()
-            ? "整合版默认使用随包安装的接收引擎，也可填写其他兼容引擎的绝对路径。"
-            : "可使用随包引擎或“应用程序”中的 Moonlight，也可指定可执行文件。" });
-        options.Children.Add(engine);
-        settings.Children.Add(Card("串流设置", options));
         var displays = Card("主机屏幕", Label("连接时使用的屏幕", hostDisplay), displayHint, Flow(refreshDisplays));
-        settings.Children.Add(displays);
-        settings.Children.Add(Flow(saveSettings));
+        var videoFormat = Flow(Label("分辨率", resolution), Label("帧率", fps), Label("码率 kbps", bitrate));
+        var videoOptions = Flow(Label("窗口模式", displayMode), Label("视频编解码器", codec));
+        var sound = Label("声道", audioMode);
+        var soundOptions = Flow(audioOnHost, muteOnBlur);
+        var inputOptions = Flow(desktopMouse, multipleGamepads);
+        var mappings = Flow(keyMappingsButton);
+        if (OperatingSystem.IsMacOS())
+        {
+            ToolTip.SetTip(yuv444, "在主机和解码器支持时，保留彩色文字和图形的边缘细节。");
+            ToolTip.SetTip(macClipboard, "仅与支持此功能的主机同步串流期间新复制的文字。");
+            options.Children.Add(Card("画面", videoFormat, videoOptions, Flow(hdr, yuv444, vsync, framePacing)));
+            options.Children.Add(displays);
+            options.Children.Add(Card("声音", sound, soundOptions));
+            options.Children.Add(Card("输入", inputOptions, macClipboard, mappings));
+            options.Children.Add(Card("接收器", sharedRustReceiver, new TextBlock
+            {
+                Classes = { "hint" }, Text = "共享 Rust 链路适用于 H.264 SDR 立体声和基础键鼠输入。其他画面或声音模式会自动使用兼容接收链路。"
+            }, Label($"{EngineName}路径", engine)));
+            options.Children.Add(Flow(saveSettings));
+            settings.Children.Add(options);
+        }
+        else
+        {
+            options.Children.Add(videoFormat);
+            options.Children.Add(videoOptions);
+            options.Children.Add(Flow(hdr, vsync, framePacing));
+            options.Children.Add(sound);
+            options.Children.Add(soundOptions);
+            options.Children.Add(inputOptions);
+            options.Children.Add(mappings);
+            options.Children.Add(new TextBlock { Text = $"{EngineName}路径", FontWeight = FontWeight.SemiBold });
+            options.Children.Add(new TextBlock { Classes = { "hint" },
+                Text = "整合版默认使用随包安装的接收引擎，也可填写其他兼容引擎的绝对路径。" });
+            options.Children.Add(engine);
+            settings.Children.Add(Card("串流设置", options));
+            settings.Children.Add(displays);
+            settings.Children.Add(Flow(saveSettings));
+        }
         support.Children.Add(Card("诊断", Action("查看日志", ShowLogs)));
         // Engine path and format controls must share the connection's busy state.
         controls.PropertyChanged += (_, change) =>
@@ -203,7 +247,11 @@ public sealed class MainWindow : Window
             if (change.Property == IsEnabledProperty)
                 options.IsEnabled = displays.IsEnabled = deviceControls.IsEnabled = controls.IsEnabled;
         };
-        Content = Workspace(("远程控制", home), ("我的设备", devices), ("串流设置", settings), ("帮助与更新", support));
+        Closed += (_, _) => { closed = true; lifetime.Cancel(); };
+        var pages = new List<(string Label, Control Page)> { ("远程控制", home) };
+        if (OperatingSystem.IsMacOS()) pages.Add((HostRoute, CreateMacHostPage()));
+        pages.AddRange([("我的设备", devices), ("串流设置", settings), ("帮助与更新", support)]);
+        Content = Workspace(pages.ToArray());
 
         hosts.SelectionChanged += (_, _) =>
         {
@@ -221,7 +269,8 @@ public sealed class MainWindow : Window
                     .Distinct(StringComparer.Ordinal).ToArray() ?? [];
                 apps.ItemsSource = recent;
                 apps.SelectedIndex = recent.Length > 0 ? 0 : -1;
-                status.Text = recent.Length > 0 ? "已选中上次使用的应用，可直接开始串流。" : "刷新应用后即可连接。";
+                status.Text = OperatingSystem.IsMacOS() ? MacClientIdleStatus()
+                    : recent.Length > 0 ? "已选中上次使用的应用，可直接开始串流。" : "刷新应用后即可连接。";
             }
             UpdateControls();
         };
@@ -236,8 +285,16 @@ public sealed class MainWindow : Window
             saved = (await repository.LoadAsync(lifetime.Token)).ToList();
             loaded = true; RenderHosts(saved.MaxBy(h => h.LastConnectedAt)?.Id);
             if (saved.Count == 0) status.Text = "添加主机后点击“首次配对”。已配对的主机可直接刷新应用。";
+            if (StartupHostProbe is { } requestedHost)
+            {
+                var endpoint = HostEndpoint.Parse(requestedHost);
+                var probe = await GameStreamHostProbe.ReadAsync(endpoint, lifetime.Token);
+                status.Text = probe.Ok ? $"已验证 {probe.Host} 的配对和应用列表。"
+                    : probe.Error is "not_paired" or "authentication_failed" ? "主机可达，请重新完成「配对或授权」。"
+                    : $"暂未验证 {endpoint.MoonlightTarget} 的连接。";
+                await LocalLog.WriteAsync($"Host probe {endpoint.MoonlightTarget}: {probe.Error ?? "paired"}");
+            }
         });
-        Closed += (_, _) => { closed = true; lifetime.Cancel(); };
         SetDisplayChoices(null);
         UpdateControls();
     }
@@ -247,7 +304,7 @@ public sealed class MainWindow : Window
         MaxWidth = 820, Margin = new Thickness(26, 24, 26, 20), Spacing = 16,
         Children = {
             new TextBlock { Text = title, Classes = { "page-title" } },
-            new TextBlock { Text = description, Classes = { "hint" } }
+            new TextBlock { Text = description, IsVisible = !string.IsNullOrEmpty(description), Classes = { "hint" } }
         }
     };
 
@@ -258,23 +315,38 @@ public sealed class MainWindow : Window
         var nav = new StackPanel { Spacing = 7 };
         nav.Children.Add(new TextBlock { Text = "PiuLink", Classes = { "brand" } });
         var sidebar = new Border { Classes = { "sidebar" }, Child = nav };
+        bool mac = OperatingSystem.IsMacOS();
+        var footer = new Border
+        {
+            Classes = { "status" },
+            Child = new ScrollViewer { MaxHeight = 96, Content = status },
+            IsVisible = !mac
+        };
+        if (mac) sidebar.Classes.Add("mac-sidebar");
         Grid.SetRowSpan(sidebar, 2);
         panel.Children.Add(sidebar);
         foreach (var (label, page) in pages)
         {
             var item = new RadioButton { Classes = { "route" }, Content = label, GroupName = "Workspace",
                 IsChecked = ReferenceEquals(page, pages[0].Page) };
+            if (mac)
+            {
+                item.Classes.Add("mac-route");
+                if (label == "我的设备") macDevicesRoute = item;
+            }
             item.IsCheckedChanged += (_, _) =>
             {
                 if (item.IsChecked != true) return;
                 viewport.Content = page;
                 viewport.Offset = default;
+                bool macHome = mac && ReferenceEquals(page, pages[0].Page);
+                footer.IsVisible = !macHome;
+                if (macHome && loaded && !busy) status.Text = MacClientIdleStatus();
             };
             nav.Children.Add(item);
         }
         Grid.SetColumn(viewport, 1);
         panel.Children.Add(viewport);
-        var footer = new Border { Classes = { "status" }, Child = new ScrollViewer { MaxHeight = 96, Content = status } };
         Grid.SetColumn(footer, 1);
         Grid.SetRow(footer, 1);
         panel.Children.Add(footer);
@@ -354,6 +426,9 @@ public sealed class MainWindow : Window
         saveSettings.IsEnabled = selected && loaded && !busy;
         disconnectInvite.IsEnabled = selected && SelectedHost().InviteLink != null;
         connect.IsEnabled = selected && apps.SelectedItem is string;
+        if (sendToHost != null) sendToHost.IsEnabled = selected && loaded && !busy;
+        if (sendFolderToHost != null) sendFolderToHost.IsEnabled = selected && loaded && !busy;
+        SyncWakeControls();
     }
     private async Task Run(Func<Task> action, string? stage = null)
     {
@@ -367,7 +442,22 @@ public sealed class MainWindow : Window
             await LocalLog.WriteAsync("Operation failed: " + error);
             if (!closed) {
                 status.Text = "未完成：" + error.Message;
-                if (error is PublicConnectionException) {
+                if (OperatingSystem.IsMacOS() && IsNetworkRouteError(error)) {
+                    status.Text = LocalNetworkGuidance;
+                    var dialog = new Window { Title = "无法连接主机", Width = 440, SizeToContent = SizeToContent.Height,
+                        CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+                    var settings = new Button { Content = "打开本地网络设置", IsDefault = true };
+                    var close = new Button { Content = "关闭", IsCancel = true };
+                    settings.Click += async (_, _) => {
+                        await Launcher.LaunchUriAsync(LocalNetworkSettings);
+                        dialog.Close();
+                    };
+                    close.Click += (_, _) => dialog.Close();
+                    dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 14, Children = {
+                        new TextBlock { Text = LocalNetworkGuidance, TextWrapping = TextWrapping.Wrap }, Flow(settings, close)
+                    }};
+                    await dialog.ShowDialog(this);
+                } else if (error is PublicConnectionException) {
                     var dialog = new Window { Title = "跨网连接失败", Width = 440, SizeToContent = SizeToContent.Height,
                         CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
                     var close = new Button { Content = "关闭", IsDefault = true, IsCancel = true };
@@ -381,6 +471,9 @@ public sealed class MainWindow : Window
         }
         finally { busy = false; if (!closed) UpdateControls(); }
     }
+    private static bool IsNetworkRouteError(Exception error) => error is SocketException socket
+        ? socket.SocketErrorCode is SocketError.HostUnreachable or SocketError.NetworkUnreachable or SocketError.AccessDenied
+        : error.InnerException is { } inner && IsNetworkRouteError(inner);
     private HostProfile SelectedHost() => hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count
         ? saved[hosts.SelectedIndex] : throw new InvalidOperationException("请先选择主机。");
     private MoonlightQtCommandService Engine()
@@ -402,8 +495,32 @@ public sealed class MainWindow : Window
     private async Task DiscoverHosts()
     {
         status.Text = "正在查找局域网中的电脑…";
-        var found = await new LanHostDiscoveryService().DiscoverAsync(lifetime.Token);
         var known = new HashSet<string>(saved.Select(host => host.Address), StringComparer.OrdinalIgnoreCase);
+        var discovery = new LanHostDiscoveryService();
+        var subnet = discovery.DiscoverAsync(lifetime.Token);
+        IReadOnlyList<DiscoveredHost> found;
+        if (OperatingSystem.IsMacOS())
+        {
+            async Task<IReadOnlyList<DiscoveredHost>> DiscoverBonjourAsync()
+            {
+                try
+                {
+                    var endpoints = await MacLanDiscovery.DiscoverAsync(lifetime.Token);
+                    return await discovery.ProbeEndpointsAsync(endpoints, lifetime.Token);
+                }
+                catch (IOException error)
+                {
+                    await LocalLog.WriteAsync(error.Message);
+                    return [];
+                }
+            }
+            var sources = await Task.WhenAll(DiscoverBonjourAsync(), subnet);
+            found = MergeDiscoveredHosts(sources.SelectMany(source => source), known);
+        }
+        else
+        {
+            found = await subnet;
+        }
         var additions = found.Where(host => known.Add(host.Address))
             .Select(host => new HostProfile(Guid.NewGuid(), host.Name, host.Address, DateTimeOffset.UtcNow)).ToArray();
         if (additions.Length != 0)
@@ -416,6 +533,13 @@ public sealed class MainWindow : Window
         status.Text = found.Count == 0 ? "附近没有找到可连接的电脑。" :
             additions.Length == 0 ? "发现的电脑已在列表中。" : $"已发现并添加 {additions.Length} 台电脑。";
     }
+
+    internal static DiscoveredHost[] MergeDiscoveredHosts(IEnumerable<DiscoveredHost> hosts, IReadOnlySet<string> known) =>
+        hosts.OrderByDescending(host => known.Contains(host.Address))
+            .ThenBy(host => host.Address.StartsWith('['))
+            .DistinctBy(host => host.HostId is { } id ? $"id:{id:D}" : $"address:{host.Address}", StringComparer.OrdinalIgnoreCase)
+            .OrderBy(host => host.Name).ToArray();
+
     private async Task AddHost(bool useP2p)
     {
         var input = address.Text?.Trim() ?? "";
@@ -478,7 +602,7 @@ public sealed class MainWindow : Window
         }};
         return await dialog.ShowDialog<bool>(owner);
     }
-    private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, string status)
+    private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, string status, bool canRequestOwner)
     {
         var dialog = new Window
         {
@@ -487,18 +611,20 @@ public sealed class MainWindow : Window
         };
         var password = new TextBox { PasswordChar = '●', MaxLength = 128, Watermark = "连接密码" };
         var submit = new Button { Content = "使用密码", IsEnabled = false, Classes = { "connect" } };
-        var once = new Button { Content = "请求主机授权" };
+        var once = new Button { Content = "请求主机授权", IsVisible = canRequestOwner };
         var cancel = new Button { Content = "取消", IsCancel = true };
         password.TextChanged += (_, _) => submit.IsEnabled = !string.IsNullOrEmpty(password.Text);
         submit.Click += (_, _) => dialog.Close(1);
         once.Click += (_, _) => dialog.Close(2);
         cancel.Click += (_, _) => dialog.Close(0);
-        var prompt = status switch
+        var prompt = !canRequestOwner
+            ? status == "PasswordRejected" ? "密码不正确，请重试。" : "请输入 Host 的连接密码。"
+            : status switch
         {
             "PasswordRejected" => "密码不正确，可重试或请求主机授权。",
             "ApprovalTimedOut" => "等待主机确认已超时。可输入连接密码继续，也可以再次请求主机授权。",
             "ApprovalInterrupted" => "未收到主机的授权回复。可输入连接密码继续，也可以再次请求主机授权。",
-            _ => "输入连接密码，或请电脑主人授权。"
+            _ => "输入连接密码，或点击「请求主机授权」，让电脑主人在 Host 上确认本次连接。"
         };
         dialog.Content = new Border { Classes = { "dialog" }, Child = new StackPanel { Spacing = 14, Children =
         {
@@ -522,21 +648,41 @@ public sealed class MainWindow : Window
         pendingPermit = null;
         if (prior is { } p && p.HostId == host.Id && p.Endpoint == endpoint && Environment.TickCount64 - p.Issued < 25_000)
             return p.Permit;
-        var target = await UnixAccessTarget.FindAsync(endpoint, host, Engine(), lifetime.Token);
+        string signerPath = Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkDeviceSigner");
+        var signer = OperatingSystem.IsMacOS() && File.Exists(signerPath) ? new MoonlightQtCommandService(signerPath) : null;
+        var target = await UnixAccessTarget.FindAsync(endpoint, host, Engine(), lifetime.Token, signer);
         if (target == null) return null;
         if (target.CompareOnHost && !await ConfirmPeer(false, target.Fingerprint[..16]))
             throw new OperationCanceledException();
-        status.Text = "正在向主机申请连接，请留意被控电脑上的确认窗口…";
-        var result = await target.AuthorizeAsync(null, false, lifetime.Token);
-        while (result.CanEnterPassword)
+        bool canRequestOwner = host.InviteLink == null || !IsTunnelEndpoint(endpoint.Host);
+        status.Text = "正在验证连接身份…";
+        if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Starting device authorization for {endpoint.MoonlightTarget}");
+        var result = await target.AuthorizeAsync(null, false, allowLocalApproval: !OperatingSystem.IsMacOS(), lifetime.Token);
+        bool initialDecline = OperatingSystem.IsMacOS() && result.Status == "Declined";
+        while (initialDecline || result.CanEnterPassword)
         {
-            var decision = await ChooseAccess(target, result.Status);
+            initialDecline = false;
+            var decision = await ChooseAccess(target, result.Status, canRequestOwner);
             if (decision == null) throw new OperationCanceledException();
-            status.Text = decision.Value.Once ? "正在等待电脑主人确认连接…" : "正在核验连接密码…";
+            status.Text = decision.Value.Once
+                ? "正在请求本次连接授权。请在被控电脑的 PiuLink Host 中查看「远程连接请求」，并在约 30 秒内确认。"
+                : "正在核验连接密码…";
+            if (OperatingSystem.IsMacOS() && decision.Value.Once)
+                await LocalLog.WriteAsync($"Requesting one-time owner approval from {endpoint.MoonlightTarget}");
             result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, lifetime.Token);
+            if (OperatingSystem.IsMacOS() && decision.Value.Once)
+                await LocalLog.WriteAsync($"One-time owner approval result for {endpoint.MoonlightTarget}: {result.Status}");
         }
         if (result.Status != "Authorized" || result.LaunchPermit == null)
-            throw new IOException(result.Status == "Declined" ? "主机没有允许本次连接。" : "主机未授权此设备。");
+            throw new IOException(result.Status switch
+            {
+                "Declined" => "主机没有允许本次连接。",
+                "ProofRejected" => "主机拒绝了这台设备的身份验证。请在主机的已授权设备列表中核对这台设备。",
+                "InviteRequired" => "主机要求有效邀请。请从主机复制新的连接邀请。",
+                "Unavailable" => "主机暂时无法登记此设备，请稍后重试。",
+                _ => "主机未授权此设备。"
+            });
+        if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Device authorization completed for {endpoint.MoonlightTarget}");
         if (host.AccessHostKey != target.Fingerprint)
         {
             var next = saved.Select(h => h.Id == host.Id ? h with { AccessHostKey = target.Fingerprint } : h).ToList();
@@ -557,28 +703,90 @@ public sealed class MainWindow : Window
         if (permit != null)
         {
             pendingPermit = (SelectedHost().Id, endpoint, permit, Environment.TickCount64);
-            await RefreshApps();
+            if (OperatingSystem.IsMacOS()) await RefreshApps(endpoint, justAuthorized: true);
+            else await RefreshApps();
             return;
         }
         var service = Engine();
         var pin = RandomNumberGenerator.GetInt32(10000).ToString("D4");
-        status.Text = $"配对码 {pin}。在 Windows Host 的配对页输入，或在 Linux Host 执行 piulink-host pin。等待最多 120 秒…";
+        bool localHost = OperatingSystem.IsMacOS() &&
+            (endpoint.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+             System.Net.IPAddress.TryParse(endpoint.Host, out var ip) && System.Net.IPAddress.IsLoopback(ip));
+        string instruction = localHost ? "切换到「本机被控」并输入配对码。"
+            : "在主机的配对页面输入，或在 Linux Host 执行 piulink-host pin。";
+        string confirmation = OperatingSystem.IsMacOS() ? "配对成功后，请关闭串流客户端的确认窗口。" : "";
+        status.Text = $"配对码 {pin}。{instruction}{confirmation}等待最多 120 秒…";
         var result = await service.PairAsync(endpoint, pin, TimeSpan.FromSeconds(120), lifetime.Token);
         if (!result.IsSuccess) throw new InvalidOperationException("配对失败，请确认主机地址和 PIN。" + result.StandardError);
         await RefreshApps();
     }
-    private async Task RefreshApps()
+    private async Task RefreshApps() => await RefreshApps(await ResolveSelectedAsync());
+
+    private async Task RefreshApps(HostEndpoint endpoint, bool justAuthorized = false)
     {
-        var endpoint = await ResolveSelectedAsync();
         var selected = apps.SelectedItem as string;
         status.Text = "正在获取应用…";
-        var result = await Engine().ListAppsAsync(endpoint, TimeSpan.FromSeconds(20), lifetime.Token);
-        if (!result.IsSuccess) throw new InvalidOperationException("获取应用失败，请确认主机在线、已配对且网络可达。");
-        var names = MoonlightProcessService.ParseAppList(result.StandardOutput);
+        bool mac = OperatingSystem.IsMacOS();
+        var enrollment = UnixDeviceAccessEnrollment.NotRequired;
+        if (mac && !justAuthorized)
+        {
+            try { enrollment = await UnixAccessTarget.ReadEnrollmentAsync(endpoint, lifetime.Token); }
+            catch (Exception error) when ((error is HttpRequestException or TimeoutException) && !IsNetworkRouteError(error))
+            {
+                // Older hosts can still be reached by the receiver's own discovery.
+            }
+        }
+        async Task<IReadOnlyList<string>> ReadPairedApps()
+        {
+            using var paired = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
+            return await paired.ListAppsAsync(lifetime.Token);
+        }
+        IReadOnlyList<string>? names = null;
+        bool existingPairRejected = false;
+        if (mac && (justAuthorized || enrollment == UnixDeviceAccessEnrollment.Enrolled))
+        {
+            try { names = await ReadPairedApps(); }
+            catch (Exception error) when (!justAuthorized && IsPairingRejected(error))
+            {
+                existingPairRejected = true;
+                await LocalLog.WriteAsync($"Host rejected the paired app list for {endpoint.MoonlightTarget}.");
+            }
+        }
+        if (enrollment == UnixDeviceAccessEnrollment.Required || existingPairRejected)
+        {
+            string message = existingPairRejected
+                ? $"「{SelectedHost().Name}」未接受这台 Mac 的现有配对。重新授权后可读取应用列表。"
+                : $"请先获得「{SelectedHost().Name}」的授权，再读取它的应用列表。";
+            if (!await ConfirmAsync(this, "需要主机授权", message, "配对或授权"))
+            {
+                status.Text = "可点击「配对或授权」后重试。";
+                return;
+            }
+            var permit = await RequestPermit(endpoint) ?? throw new IOException("主机未返回设备授权。");
+            pendingPermit = (SelectedHost().Id, endpoint, permit, Environment.TickCount64);
+            status.Text = "已获得主机授权，正在读取应用…";
+            names = await ReadPairedApps();
+        }
+        if (names == null)
+        {
+            var result = await Engine().ListAppsAsync(endpoint, TimeSpan.FromSeconds(20), lifetime.Token);
+            if (!result.IsSuccess) throw new InvalidOperationException("获取应用失败，请确认主机在线、已配对且网络可达。");
+            names = MoonlightProcessService.ParseAppList(result.StandardOutput);
+            if (mac && names.Count == 0)
+            {
+                // The bundled Qt list can finish before the host update includes its apps.
+                names = await ReadPairedApps();
+            }
+        }
         apps.ItemsSource = names;
         apps.SelectedItem = names.FirstOrDefault(n => n == selected) ?? names.FirstOrDefault();
         status.Text = names.Count > 0 ? "选择应用即可连接。" : "主机尚未发布应用，请在 Host 中检查应用设置。";
     }
+
+    internal static bool IsPairingRejected(Exception error) => error is AuthenticationException or
+        HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } or
+        HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden };
+
     private async Task Stream()
     {
         if (!await ConfirmPeer(false)) return;
@@ -588,46 +796,135 @@ public sealed class MainWindow : Window
         var profile = ReadStreamSettings(host);
         if (string.IsNullOrWhiteSpace(app) || app.StartsWith("-", StringComparison.Ordinal))
             throw new ArgumentException("请选择有效的应用。");
+        var receiver = Engine();
+        bool mac = OperatingSystem.IsMacOS();
         using var companion = new HostCompanionClient();
         string? permit = await RequestPermit(endpoint);
         var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
+        bool wantsClipboard = mac && profile.MacClipboardOptIn;
+        bool canUseClipboard = wantsClipboard && MacStreamClipboard.IsAvailable;
+        bool canUseLiveMode = mac && string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
+        using var control = mac && (permit != null || displayId != null)
+            ? await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token)
+            : canUseClipboard || canUseLiveMode ? await MacStreamClipboard.TryConnectAsync(endpoint, lifetime.Token) : null;
         HostDisplay? display = null;
         if (displayId != null)
         {
-            var currentDisplays = await companion.GetInventoryAsync(endpoint, lifetime.Token);
+            var currentDisplays = control is null ? await companion.GetInventoryAsync(endpoint, lifetime.Token)
+                : await companion.GetInventoryAsync(control, lifetime.Token);
             display = HostCompanionClient.ResolveStreamDisplay(currentDisplays, displayId, profile);
         }
+        canUseClipboard = canUseClipboard && control is not null &&
+            await MacStreamClipboard.CheckHostSupportAsync(companion, control, lifetime.Token);
+        canUseLiveMode = canUseLiveMode && control is not null &&
+            await HostSupportsLiveModeAsync(companion, control, lifetime.Token);
         bool prepared = permit != null || display != null;
-        if (prepared) await companion.PrepareAsync(endpoint, display, profile, lifetime.Token, permit);
-        Process launched;
-        try { launched = Engine().LaunchExternalStream(endpoint, app, profile); }
-        catch
+        bool receiverMayBeRunning = false;
+        try
         {
-            if (prepared) await companion.AbortAsync(endpoint);
-            throw;
+            // An explicitly empty lease prevents this Mac launch from inheriting another launch's host-wide entry.
+            string? lease = mac ? "" : null;
+            if (prepared)
+            {
+                if (control is null) await companion.PrepareAsync(endpoint, display, profile, lifetime.Token, permit);
+                else lease = await companion.PrepareAsync(control, display, profile, lifetime.Token, permit, registerForEngine: false);
+            }
+            else if ((canUseClipboard || canUseLiveMode) && control is not null)
+            {
+                lease = await MacStreamClipboard.TryPrepareStreamSessionAsync(companion, control, profile, lifetime.Token) ?? "";
+                canUseClipboard &= lease.Length != 0;
+            }
+            bool reportLiveMode = canUseLiveMode && !string.IsNullOrEmpty(lease);
+            bool preferSharedRust = mac && profile.MacSharedRustReceiver &&
+                string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
+            Process launched;
+            try
+            {
+                launched = receiver.LaunchExternalStream(endpoint, app, profile, lease,
+                    reportLiveStreamMode: reportLiveMode, preferSharedRustClient: preferSharedRust);
+            }
+            catch
+            {
+                if (!mac && prepared) await companion.AbortAsync(endpoint);
+                throw;
+            }
+            using var process = launched;
+            using var liveMode = reportLiveMode && control is not null
+                ? new LiveModeSession(this, host.Id, companion, control, lease!, process.StandardOutput) : null;
+            receiverMayBeRunning = true;
+            status.Text = $"正在启动 {EngineName}…";
+            var exit = process.WaitForExitAsync(lifetime.Token);
+            if (await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit)
+            {
+                await exit;
+                receiverMayBeRunning = false;
+                if (!mac && prepared) await companion.AbortAsync(endpoint);
+                throw new IOException($"{EngineName} 启动后立即退出（{process.ExitCode}）。请检查引擎路径、配对和串流参数。");
+            }
+            status.Text = wantsClipboard && !canUseClipboard
+                ? $"{EngineName} 正在运行。此连接的文字剪贴板同步不可用。" : $"{EngineName} 正在运行。";
+            var next = saved.Select(h => h.Id == host.Id ? h with {
+                StreamSettings = profile, DisplayId = displayId, RecentApplications = [app],
+                LastConnectedAt = DateTimeOffset.UtcNow, Address = endpoint.MoonlightTarget
+            } : h).ToList();
+            try { await repository.SaveAsync(next, lifetime.Token); saved = next; }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                status.Text = $"{EngineName} 正在运行。本次串流设置未能保存。";
+                await LocalLog.WriteAsync("Could not save stream preferences: " + error.Message);
+            }
+            liveMode?.EnableSaving();
+            if (canUseClipboard && control is not null && !string.IsNullOrEmpty(lease))
+                await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease));
+            else await exit;
+            receiverMayBeRunning = false;
+            if (process.ExitCode != 0) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:process.ExitCode);
+            status.Text = process.ExitCode == 0 ? "串流已结束。" : "串流未正常结束，请检查主机和网络后重试。";
         }
-        using var process = launched;
-        status.Text = $"正在启动 {EngineName}…";
-        var exit = process.WaitForExitAsync(lifetime.Token);
-        if (await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit) {
-            await exit;
-            if (prepared) await companion.AbortAsync(endpoint);
-            throw new IOException($"{EngineName} 启动后立即退出（{process.ExitCode}）。请检查引擎路径、配对和串流参数。");
-        }
-        status.Text = $"{EngineName} 正在运行。";
-        var next = saved.Select(h => h.Id == host.Id ? h with {
-            StreamSettings = profile, DisplayId = displayId, RecentApplications = [app],
-            LastConnectedAt = DateTimeOffset.UtcNow, Address = endpoint.MoonlightTarget
-        } : h).ToList();
-        try { await repository.SaveAsync(next, lifetime.Token); saved = next; }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        finally
         {
-            status.Text = $"{EngineName} 正在运行。本次串流设置未能保存。";
-            await LocalLog.WriteAsync("Could not save stream preferences: " + error.Message);
+            // Closing the managed window can leave the receiver running. Its live lease must stay with it.
+            if (control != null && !receiverMayBeRunning)
+            {
+                try { await companion.AbortAsync(control); }
+                catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
+                {
+                    await LocalLog.WriteAsync("Could not release prepared display: " + error.Message);
+                }
+            }
         }
-        await exit;
-        if (process.ExitCode != 0) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:process.ExitCode);
-        status.Text = process.ExitCode == 0 ? "串流已结束。" : "串流未正常结束，请检查主机和网络后重试。";
+    }
+
+    private async Task WaitForStreamWithClipboardAsync(Task exit, HostCompanionClient.ClipboardChannel clipboard)
+    {
+        using (clipboard)
+        using (var session = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token))
+        {
+            if (exit.IsCompleted)
+            {
+                await exit;
+                return;
+            }
+
+            async Task SynchronizeAsync()
+            {
+                try { await MacStreamClipboard.RunAsync(clipboard, session.Token); }
+                catch (OperationCanceledException) when (session.IsCancellationRequested) { }
+                catch (Exception error) when (MacStreamClipboard.IsUnavailable(error))
+                {
+                    if (!closed && !exit.IsCompleted) status.Text = $"{EngineName} 正在运行。文字剪贴板同步已停止。";
+                    await LocalLog.WriteAsync($"Stream clipboard unavailable: {error.GetType().Name}");
+                }
+            }
+
+            var sync = SynchronizeAsync();
+            try { await exit; }
+            finally
+            {
+                session.Cancel();
+                await sync;
+            }
+        }
     }
 
     private async Task RefreshDisplays()
@@ -664,12 +961,15 @@ public sealed class MainWindow : Window
         SelectOption(codec, profile.VideoCodec);
         SelectOption(audioMode, profile.AudioConfiguration);
         hdr.IsChecked = profile.EnableHdr;
+        yuv444.IsChecked = profile.EnableYuv444;
         vsync.IsChecked = profile.EnableVsync;
         framePacing.IsChecked = profile.FramePacing;
         desktopMouse.IsChecked = profile.DesktopMouseMode;
         audioOnHost.IsChecked = profile.PlayAudioOnHost;
         muteOnBlur.IsChecked = profile.MuteOnFocusLoss;
         multipleGamepads.IsChecked = profile.MultiController;
+        macClipboard.IsChecked = profile.MacClipboardOptIn;
+        sharedRustReceiver.IsChecked = profile.MacSharedRustReceiver;
     }
 
     private StreamProfile ReadStreamSettings(HostProfile host)
@@ -683,12 +983,15 @@ public sealed class MainWindow : Window
             VideoCodec = OptionValue(codec.SelectedItem)!,
             AudioConfiguration = OptionValue(audioMode.SelectedItem)!,
             EnableHdr = hdr.IsChecked == true,
+            EnableYuv444 = OperatingSystem.IsMacOS() ? yuv444.IsChecked == true : host.StreamSettings?.EnableYuv444 ?? false,
             EnableVsync = vsync.IsChecked == true,
             FramePacing = framePacing.IsChecked == true,
             DesktopMouseMode = desktopMouse.IsChecked == true,
             PlayAudioOnHost = audioOnHost.IsChecked == true,
             MuteOnFocusLoss = muteOnBlur.IsChecked == true,
-            MultiController = multipleGamepads.IsChecked == true
+            MultiController = multipleGamepads.IsChecked == true,
+            MacClipboardOptIn = OperatingSystem.IsMacOS() ? macClipboard.IsChecked == true : host.StreamSettings?.MacClipboardOptIn ?? false,
+            MacSharedRustReceiver = OperatingSystem.IsMacOS() ? sharedRustReceiver.IsChecked == true : host.StreamSettings?.MacSharedRustReceiver ?? false
         };
         profile.Validate();
         return profile;
