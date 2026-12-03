@@ -318,20 +318,38 @@ if (-not $PrebuiltShareDir) {
     ) 'prebuilt ShareTarget payload (PrebuiltShareDir)'
 }
 if (-not $AndroidSigningDir) {
-    $AndroidSigningDir = Resolve-DefaultInputDir @(
+    $signingCandidates = @(
         (Join-Path $RepoRoot 'piulink-android'),
-        (Join-Path $ParentWork 'android-0353-release-dec02\piulink-android')
-    ) 'Android signing directory (AndroidSigningDir)'
+        (Join-Path $ParentWork 'android-0353-release-dec02\piulink-android'),
+        (Join-Path $ParentWork '..\piulink-android')
+    )
+    foreach ($cand in $signingCandidates) {
+        if ((Test-Path -LiteralPath (Join-Path $cand 'keystore.properties') -PathType Leaf)) {
+            $AndroidSigningDir = (Resolve-Path -LiteralPath $cand).Path
+            break
+        }
+    }
+    if (-not $AndroidSigningDir) {
+        $AndroidSigningDir = Resolve-DefaultInputDir $signingCandidates 'Android signing directory (AndroidSigningDir)'
+    }
 }
 if (-not $QuarkCli) {
     $QuarkCli = Join-Path $env:USERPROFILE '.agents\skills\quarkclouddrive\scripts\quark-drive.cjs'
 }
 if (-not $QuarkArchiveScript) {
-    $localQuark = Join-Path $RepoRoot 'tools\archive-quark-release.sh'
-    $QuarkArchiveScript = if (Test-Path -LiteralPath $localQuark -PathType Leaf) {
-        $localQuark
-    } else {
-        Join-Path $ParentWork 'tools\archive-quark-release.sh'
+    $quarkCandidates = @(
+        (Join-Path $RepoRoot 'tools\archive-quark-release.sh'),
+        (Join-Path $ParentWork '..\tools\archive-quark-release.sh'),
+        (Join-Path $ParentWork 'tools\archive-quark-release.sh')
+    )
+    foreach ($cand in $quarkCandidates) {
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+            $QuarkArchiveScript = (Resolve-Path -LiteralPath $cand).Path
+            break
+        }
+    }
+    if (-not $QuarkArchiveScript) {
+        $QuarkArchiveScript = [IO.Path]::GetFullPath($quarkCandidates[1])
     }
 }
 
