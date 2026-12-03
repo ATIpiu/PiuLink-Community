@@ -606,7 +606,7 @@ impl Receiver {
         tls: impl Fn() -> Result<ServerTls> + Send + Sync + 'static,
         authorize: impl Fn(&[u8], &str, &str) -> bool + Send + Sync + 'static,
     ) -> Result<Self> {
-        let listener = network::listen(bind, false).context("file transfer listener")?;
+        let listener = network::listen(bind, 128).context("file transfer listener")?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
         let stopped = Arc::new(AtomicBool::new(false));

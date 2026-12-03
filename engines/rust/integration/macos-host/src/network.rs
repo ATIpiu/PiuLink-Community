@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpListener},
 };
 
-pub(crate) fn listen(address: SocketAddr, reuse_address: bool) -> io::Result<TcpListener> {
+pub(crate) fn listen(address: SocketAddr, backlog: i32) -> io::Result<TcpListener> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::STREAM,
@@ -14,11 +14,9 @@ pub(crate) fn listen(address: SocketAddr, reuse_address: bool) -> io::Result<Tcp
     if let SocketAddr::V6(address) = address {
         socket.set_only_v6(!address.ip().is_unspecified())?;
     }
-    if reuse_address {
-        socket.set_reuse_address(true)?;
-    }
+    socket.set_reuse_address(true)?;
     socket.bind(&address.into())?;
-    socket.listen(if reuse_address { 16 } else { 128 })?;
+    socket.listen(backlog)?;
     Ok(socket.into())
 }
 
@@ -43,11 +41,14 @@ pub(crate) fn loopback_v4() -> HostAddress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr, TcpStream};
+    use std::{
+        io::Read,
+        net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpStream},
+    };
 
     #[test]
     fn wildcard_ipv6_accepts_both_families_and_canonicalizes_mapped_addresses() {
-        let listener = listen((Ipv6Addr::UNSPECIFIED, 0).into(), false).unwrap();
+        let listener = listen((Ipv6Addr::UNSPECIFIED, 0).into(), 128).unwrap();
         let port = listener.local_addr().unwrap().port();
         for ip in [
             IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -62,9 +63,9 @@ mod tests {
 
     #[test]
     fn explicit_loopback_bind_stays_on_its_own_address_family() {
-        let v4 = listen((Ipv4Addr::LOCALHOST, 0).into(), false).unwrap();
+        let v4 = listen((Ipv4Addr::LOCALHOST, 0).into(), 128).unwrap();
         let port = v4.local_addr().unwrap().port();
-        let v6 = listen((Ipv6Addr::LOCALHOST, port).into(), false).unwrap();
+        let v6 = listen((Ipv6Addr::LOCALHOST, port).into(), 128).unwrap();
         assert_eq!(
             v4.local_addr().unwrap().ip(),
             IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -73,6 +74,26 @@ mod tests {
             v6.local_addr().unwrap().ip(),
             IpAddr::V6(Ipv6Addr::LOCALHOST)
         );
+    }
+
+    #[test]
+    fn restarts_after_server_closed_a_connection_but_rejects_a_live_listener() {
+        let listener = listen((Ipv4Addr::LOCALHOST, 0).into(), 128).unwrap();
+        let address = listener.local_addr().unwrap();
+        assert_eq!(
+            listen(address, 128).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+
+        let mut client = TcpStream::connect(address).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        drop(client);
+        drop(server);
+        drop(listener);
+
+        let _restarted = listen(address, 128).unwrap();
     }
 
     #[test]

@@ -642,7 +642,7 @@ impl Sessions {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let local_address = |offset| local.with_port(self.base_port + offset);
-        let rtsp = network::listen(local_address(21), true).context("RTSP listener")?;
+        let rtsp = network::listen(local_address(21), 16).context("RTSP listener")?;
         rtsp.set_nonblocking(true)?;
         let rtsp_port = rtsp.local_addr()?.port();
         let token = OsRng.next_u32();

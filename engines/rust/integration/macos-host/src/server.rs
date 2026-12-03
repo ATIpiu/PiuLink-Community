@@ -249,13 +249,13 @@ pub(crate) fn run() -> Result<()> {
     )?;
     recover_bulk_unpair(&options.profile, &identity, &authority)
         .context("Resume interrupted device revocation")?;
-    let http = network::listen(options.bind.with_port(options.port), false)
+    let http = network::listen(options.bind.with_port(options.port), 128)
         .context("GameStream HTTP listener")?;
-    let https = network::listen(options.bind.with_port(options.port - 5), false)
+    let https = network::listen(options.bind.with_port(options.port - 5), 128)
         .context("GameStream TLS listener")?;
     let companion = network::listen(
         options.bind.with_port(options.port + COMPANION_OFFSET),
-        false,
+        128,
     )
     .context("Host Companion TLS listener")?;
     for listener in [&http, &https, &companion] {

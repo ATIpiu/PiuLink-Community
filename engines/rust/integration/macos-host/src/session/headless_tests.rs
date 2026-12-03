@@ -64,7 +64,7 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
     )?;
 
     let remote = HostAddress::from(bind);
-    let rtsp = network::listen(bind, true)?;
+    let rtsp = network::listen(bind, 16)?;
     rtsp.set_nonblocking(true)?;
     let address = rtsp.local_addr()?;
     let media = MediaUdp::default();
