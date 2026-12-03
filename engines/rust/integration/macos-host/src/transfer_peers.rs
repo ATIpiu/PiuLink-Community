@@ -8,6 +8,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Read, Write},
+    net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -21,6 +22,7 @@ pub(super) const TRANSPORT: &str = "tls-v2";
 const MAX_ADDRESSES: usize = 8;
 const MAX_PEERS: usize = 256;
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
+const DESKTOP_RECEIVER_PORT: u16 = 48013;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +32,7 @@ pub(super) struct PairRequest {
     pub(super) transport: Option<String>,
     #[serde(rename = "refreshOnly")]
     _refresh_only: Option<bool>,
+    pub(super) receiver_port: Option<u16>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -38,10 +41,20 @@ pub(super) struct Peer {
     pub(super) device_id: String,
     name: String,
     pub(super) token: String,
-    pub(super) addresses: Vec<String>,
+    addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receiver_port: Option<u16>,
 }
 
 impl Peer {
+    pub(super) fn lan_addresses(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        let port = self.receiver_port.unwrap_or(crate::transfer::PORT);
+        self.addresses
+            .iter()
+            .filter_map(|address| address.parse::<HostAddress>().ok())
+            .map(move |address| address.with_port(port))
+    }
+
     pub(super) fn certificate(&self) -> Result<Vec<u8>> {
         BASE64
             .decode(&self.certificate)
@@ -106,6 +119,7 @@ impl TransferPeers {
                             peer.certificate().is_ok_and(|cert| *id == peer_id(&cert))
                                 && valid_device_id(&peer.device_id)
                                 && valid_name(&peer.name)
+                                && valid_receiver_port(peer.receiver_port)
                                 && BASE64
                                     .decode(&peer.token)
                                     .is_ok_and(|bytes| Zeroizing::new(bytes).len() == 32)
@@ -142,12 +156,20 @@ impl TransferPeers {
         let name = request
             .device_name
             .unwrap_or_else(|| "Android device".into());
-        if !valid_device_id(&device_id) || !valid_name(&name) {
+        if !valid_device_id(&device_id)
+            || !valid_name(&name)
+            || !valid_receiver_port(request.receiver_port)
+        {
             return Ok(None);
         }
         let id = peer_id(certificate);
         let mut entries = self.entries.lock().unwrap();
         let previous = entries.get(&id);
+        // An invitation uses its separately negotiated reverse tunnel, so it
+        // must not replace the receiver port associated with LAN addresses.
+        let receiver_port = observed_address
+            .and(request.receiver_port)
+            .or_else(|| previous.and_then(|peer| peer.receiver_port));
         ensure!(
             previous.is_some() || entries.len() < MAX_PEERS,
             "File-transfer peer registry full"
@@ -167,7 +189,10 @@ impl TransferPeers {
                 addresses
             });
         if let Some(peer) = previous.filter(|peer| {
-            peer.device_id == device_id && peer.name == name && peer.addresses == addresses
+            peer.device_id == device_id
+                && peer.name == name
+                && peer.addresses == addresses
+                && peer.receiver_port == receiver_port
         }) {
             return Ok(Some(Zeroizing::new(peer.token.clone())));
         }
@@ -181,6 +206,7 @@ impl TransferPeers {
                 name,
                 token: token.to_string(),
                 addresses,
+                receiver_port,
             },
         );
         self.save(&next)?;
@@ -307,6 +333,73 @@ mod tests {
     }
 
     #[test]
+    fn receiver_port_preserves_legacy_profiles_and_only_changes_for_the_paired_lan_peer() {
+        let profile = tempfile::tempdir().unwrap();
+        let peers = TransferPeers::open(profile.path()).unwrap();
+        let own = b"paired Windows controller";
+        let other = b"another certificate";
+        let lan = "192.168.18.2".parse().unwrap();
+        let id = "windows-12345678";
+        let incoming = |port| {
+            let mut request = request(id, "Test Windows controller");
+            request.receiver_port = port;
+            request
+        };
+        let routed = |peers: &TransferPeers, cert: &[u8]| {
+            peers
+                .get(&peer_id(cert))
+                .unwrap()
+                .lan_addresses()
+                .next()
+                .unwrap()
+                .port()
+        };
+
+        let token = peers.bind(own, incoming(None), Some(lan)).unwrap().unwrap();
+        let old = fs::read_to_string(&peers.path).unwrap();
+        assert!(!old.contains("receiver_port"));
+        assert_eq!(routed(&peers, own), crate::transfer::PORT);
+        drop(peers);
+
+        let peers = TransferPeers::open(profile.path()).unwrap();
+        assert_eq!(routed(&peers, own), crate::transfer::PORT);
+        assert!(peers
+            .bind(own, incoming(Some(22)), Some(lan))
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read_to_string(&peers.path).unwrap(), old);
+        assert_eq!(
+            peers
+                .bind(own, incoming(Some(DESKTOP_RECEIVER_PORT)), Some(lan))
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            token.as_str()
+        );
+        peers.bind(own, incoming(None), Some(lan)).unwrap().unwrap();
+        peers
+            .bind(own, incoming(Some(crate::transfer::PORT)), None)
+            .unwrap()
+            .unwrap();
+        peers
+            .bind(other, incoming(Some(crate::transfer::PORT)), Some(lan))
+            .unwrap()
+            .unwrap();
+        drop(peers);
+
+        let peers = TransferPeers::open(profile.path()).unwrap();
+        assert_eq!(routed(&peers, own), DESKTOP_RECEIVER_PORT);
+        assert_eq!(routed(&peers, other), crate::transfer::PORT);
+        assert!(peers.validate(own, id, &token));
+        assert!(!peers.validate(other, id, &token));
+        peers
+            .bind(own, incoming(Some(crate::transfer::PORT)), Some(lan))
+            .unwrap()
+            .unwrap();
+        assert_eq!(routed(&peers, own), crate::transfer::PORT);
+    }
+
+    #[test]
     fn persists_scoped_ipv6_alongside_existing_ipv4_peer_routes() {
         let profile = tempfile::tempdir().unwrap();
         let cert = b"current pairing";
@@ -394,6 +487,13 @@ fn valid_device_id(id: &str) -> bool {
 
 fn valid_name(name: &str) -> bool {
     (1..=80).contains(&name.encode_utf16().count()) && !name.chars().any(char::is_control)
+}
+
+fn valid_receiver_port(port: Option<u16>) -> bool {
+    matches!(
+        port,
+        None | Some(crate::transfer::PORT | DESKTOP_RECEIVER_PORT)
+    )
 }
 
 fn receiver_address(address: HostAddress) -> Option<String> {

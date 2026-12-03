@@ -1475,12 +1475,7 @@ impl Host {
                     ))
                 }));
             }
-            endpoints.extend(
-                peer.addresses
-                    .iter()
-                    .filter_map(|address| address.parse::<HostAddress>().ok())
-                    .map(|address| SendEndpoint::lan(address.with_port(transfer::PORT))),
-            );
+            endpoints.extend(peer.lan_addresses().map(SendEndpoint::lan));
             if endpoints.is_empty() {
                 return Err("peer_unreachable");
             }
@@ -2754,11 +2749,15 @@ impl Host {
         if request.transport.as_deref() != Some(transfer_peers::TRANSPORT) {
             return (409, json!({"error": "transfer_update_required"}));
         }
+        let receiver_port = address.and(request.receiver_port);
         match files.peers.bind(certificate, request, address) {
-            Ok(Some(token)) => (
-                200,
-                json!({"status": "ready", "token": token.as_str(), "port": port, "transport": transfer_peers::TRANSPORT}),
-            ),
+            Ok(Some(token)) => {
+                let mut reply = json!({"status": "ready", "token": token.as_str(), "port": port, "transport": transfer_peers::TRANSPORT});
+                if let Some(receiver_port) = receiver_port {
+                    reply["receiverPort"] = json!(receiver_port);
+                }
+                (200, reply)
+            }
             Ok(None) => (400, json!({"error": "invalid_request"})),
             Err(_) => (503, json!({"error": "pairing_failed"})),
         }
@@ -3974,6 +3973,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a private LAN interface with TCP 48012 and 48013 free"]
+    fn paired_lan_receiver_fallback_port_gets_the_file_and_acknowledges_it() {
+        let address = *enrollment_transport::invitation_addresses(Ipv4Addr::UNSPECIFIED.into())
+            .first()
+            .expect("private LAN address");
+        let _occupied = TcpListener::bind((address, transfer::PORT)).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let host_profile = root.path().join("host");
+        let receiver_profile = root.path().join("receiver");
+        let host = fixture_host(prepare_profile(&host_profile).unwrap(), &host_profile);
+        let receiver = Arc::new(prepare_profile(&receiver_profile).unwrap());
+        host.identity
+            .authorize_named(
+                std::str::from_utf8(&receiver.public_pem).unwrap(),
+                "Windows fixture",
+            )
+            .unwrap();
+        receiver
+            .authorize_named(
+                std::str::from_utf8(&host.identity.public_pem).unwrap(),
+                "Mac fixture",
+            )
+            .unwrap();
+        let receiver_cert = crate::identity::certificate(&receiver.public_pem).unwrap();
+        let host_cert = crate::identity::certificate(&host.identity.public_pem).unwrap();
+        let source = SocketAddr::from((address, 0)).into();
+        let channel = observed_channel(receiver_cert.as_ref(), source, source, Protocol::Companion);
+        let device = "windows-fixture";
+        let request = CompanionRequest {
+            method: "POST".into(),
+            path: transfer_peers::PAIR_PATH.into(),
+            body: Zeroizing::new(
+                serde_json::to_vec(
+                    &json!({"deviceId":device,"transport":"tls-v2","receiverPort":48013}),
+                )
+                .unwrap(),
+            ),
+            microphone_session: None,
+        };
+        let (status, reply) = host
+            .companion_response(&request, channel, receiver_cert.as_ref())
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(reply["receiverPort"], 48013);
+        assert_eq!(reply["port"], 48012);
+        let token = reply["token"].as_str().unwrap().to_owned();
+        let peer = host
+            .ready_file_transfers()
+            .unwrap()
+            .peers
+            .get(&hex::encode(channel.owner))
+            .unwrap();
+        let inbox = receiver_profile.join("inbox");
+        let accepted_certificate = host_cert.clone();
+        let listener = Receiver::start(
+            SocketAddr::from((address, 48013)),
+            inbox.clone(),
+            move || receiver.tls(),
+            move |cert, id, presented| {
+                cert == accepted_certificate.as_ref() && id == device && presented == token
+            },
+        )
+        .unwrap();
+        let targets: Vec<_> = peer.lan_addresses().map(SendEndpoint::lan).collect();
+        let path = root.path().join("fixture.txt");
+        let contents = b"paired alternate port receipt";
+        fs::write(&path, contents).unwrap();
+        transfer::send_file(
+            &path,
+            SendTarget {
+                endpoints: &targets,
+                fingerprint: channel.owner,
+                device_id: device,
+                token: &peer.token,
+            },
+            &TransferIdentity::load(&host_profile).unwrap(),
+            |cert| host.transfer_authorized(cert),
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(inbox.join("fixture.txt")).unwrap(), contents);
+        drop(listener);
+    }
+
+    #[test]
     fn file_tunnel_scopes_both_directions_to_the_live_offer_and_paired_certificate() {
         let root = tempfile::tempdir().unwrap();
         let host_profile = root.path().join("host");
@@ -4081,14 +4166,16 @@ mod tests {
             .unwrap();
         assert_eq!(status, 200);
         assert_eq!(pairing["port"], transfer::PORT);
+        assert!(pairing.get("receiverPort").is_none());
         let token = pairing["token"].as_str().unwrap();
         let files = host.ready_file_transfers().unwrap();
         assert!(files
             .peers
             .get(&hex::encode(first_owner))
             .unwrap()
-            .addresses
-            .is_empty());
+            .lan_addresses()
+            .next()
+            .is_none());
         assert!(
             upload(second_port, token).is_err(),
             "other offer accepted the first cert"
@@ -4465,7 +4552,32 @@ mod tests {
         assert_eq!(file_pair["status"], "ready");
         assert_eq!(file_pair["transport"], "tls-v2");
         assert_eq!(file_pair["port"], transfer::PORT);
+        assert!(file_pair.get("receiverPort").is_none());
         let token = file_pair["token"].as_str().unwrap();
+        let windows_binding = |port| CompanionRequest {
+            method: "POST".into(),
+            path: transfer_peers::PAIR_PATH.into(),
+            body: Zeroizing::new(
+                serde_json::to_vec(&json!({
+                    "deviceId":"android-12345678","deviceName":"Test phone","transport":"tls-v2",
+                    "receiverPort":port,
+                }))
+                .unwrap(),
+            ),
+            microphone_session: None,
+        };
+        let (status, alternately_bound) = host
+            .companion_response(&windows_binding(48013), channel, client_cert.as_ref())
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(alternately_bound["receiverPort"], 48013);
+        assert_eq!(alternately_bound["port"], transfer::PORT);
+        assert_eq!(alternately_bound["token"], token);
+        assert_eq!(
+            host.companion_response(&windows_binding(48014), channel, client_cert.as_ref())
+                .unwrap(),
+            (400, json!({"error":"invalid_request"})),
+        );
         assert!(host.files.as_ref().unwrap().peers.validate(
             client_cert.as_ref(),
             "android-12345678",
