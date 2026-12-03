@@ -60,7 +60,7 @@ mod input_batch;
 mod keyboard;
 mod listener;
 #[cfg(test)]
-#[path = "../audit/dual-stack/wire.rs"]
+#[path = "tests/dual_stack_wire.rs"]
 mod dual_stack_wire;
 mod mdns;
 mod media;

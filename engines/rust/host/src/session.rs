@@ -832,7 +832,7 @@ struct Transport {
 const MAX_RTSP_PAYLOAD_SIZE: u32 = 65_536;
 
 #[cfg(all(test, windows))]
-#[path = "../audit/live-capture/switch_fixture.rs"]
+#[path = "../tests/live-capture/switch_fixture.rs"]
 mod live_capture_fixture;
 
 impl Transport {

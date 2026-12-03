@@ -287,7 +287,7 @@ feedback, keyframe requests, and reference invalidation. RustAnything matched
 rendered at 60.1 and 60.0 FPS and decoded both stereo markers. Under injected
 frame loss, the receiver sent both keyframe and reference-invalidation requests,
 confirmed a lower bitrate with the Host, and returned to 59.8 FPS. These were
-isolated loopback tests. [Frame feedback verification](engine/audit/frame-feedback/README.md)
+isolated loopback tests.
 
 ## Physical-host smoke test
 

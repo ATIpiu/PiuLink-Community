@@ -38,27 +38,3 @@ windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_Debug","
 mini-nvcodec = "=0.1.0"
 vigem-rust = "=0.2.1"
 piulink-stream-rate = { version = "0.1.0", path = ".." }
-
-[[example]]
-name = "dxgi-sdr-replay"
-path = "audit/desktop-sdr/candidate.rs"
-
-[[example]]
-name = "nvenc-rate-replay"
-path = "audit/native-nvenc/candidate.rs"
-
-[[example]]
-name = "gamepad-replay"
-path = "audit/gamepad/candidate.rs"
-
-[[example]]
-name = "wgc-replay"
-path = "audit/wgc/candidate.rs"
-
-[[example]]
-name = "dda-cursor-replay"
-path = "audit/dda/candidate.rs"
-
-[[example]]
-name = "display-remapping-replay"
-path = "audit/display-remapping/candidate.rs"

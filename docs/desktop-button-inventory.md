@@ -16,7 +16,7 @@
 | Button | 上传连接与崩溃日志 | Click=Upload_Click |
 | Button | ClearLogsButton · 清空… | Click=Clear_Click |
 
-[查看源码](../apps/windows-client/src/PiuLink.Client/LogViewerWindow.xaml)
+[查看源码](../apps/windows-client/rust-client/src/settings/logs.rs)
 
 ### MainWindow.DesktopAccess.cs
 
@@ -28,7 +28,7 @@
 | L86 | once.Click += (_, _) => { requested = true; dialog.DialogResult = true; }; | 程序创建或注册 |
 | L87 | submit.Click += (_, _) => dialog.DialogResult = true; | 程序创建或注册 |
 
-[查看源码](../apps/windows-client/src/PiuLink.Client/MainWindow.DesktopAccess.cs)
+[查看源码](../apps/windows-client/rust-client/src/auth_dialog.rs)
 
 ### MainWindow.xaml
 
@@ -135,7 +135,7 @@
 | Button | A | 框架行为或程序注册 |
 | Button | R3 | 框架行为或程序注册 |
 
-[查看源码](../apps/windows-client/src/PiuLink.Client/MainWindow.xaml)
+[查看源码](../apps/windows-client/rust-client/src/window.rs)
 
 ### MainWindow.xaml.cs
 
@@ -144,7 +144,7 @@
 | L1120 | var item = new MenuItem { Header = $"{mode.Width} × {mode.Height}", IsChecked = mode == desktop.Current }; | 程序创建或注册 |
 | L1121 | item.Click += async (_, _) => { | 程序创建或注册 |
 
-[查看源码](../apps/windows-client/src/PiuLink.Client/MainWindow.xaml.cs)
+[查看源码](../apps/windows-client/rust-client/src/window.rs)
 
 ## Windows Host
 

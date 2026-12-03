@@ -18,7 +18,6 @@
     <VirtualDisplayLayoutTest Condition="'$(VirtualDisplayLayoutTest)' == ''">0</VirtualDisplayLayoutTest>
     <DotNetExecutable>$(ProgramW6432)\dotnet\dotnet.exe</DotNetExecutable>
     <PiuLinkSelfContained Condition="'$(PiuLinkSelfContained)' == ''">true</PiuLinkSelfContained>
-    <PiuLinkEngineDirectory Condition="'$(PiuLinkEngineDirectory)' == ''"></PiuLinkEngineDirectory>
     <PiuLinkShareSigningCertificateThumbprint Condition="'$(PiuLinkShareSigningCertificateThumbprint)' == ''"></PiuLinkShareSigningCertificateThumbprint>
     <PiuLinkSharePublisher Condition="'$(PiuLinkSharePublisher)' == ''"></PiuLinkSharePublisher>
     <PiuLinkPrebuiltShareDirectory Condition="'$(PiuLinkPrebuiltShareDirectory)' == ''"></PiuLinkPrebuiltShareDirectory>
@@ -32,7 +31,6 @@
   </ItemGroup>
 
   <Target Name="PublishPiuLinkHost" BeforeTargets="BeforeBuild">
-    <Error Condition="'$(PiuLinkEngineDirectory)' != '' And '$(PiuLinkRustEngineDirectory)' != ''" Text="Select one streaming engine." />
     <Error Condition="'$(PiuLinkRustEngineDirectory)' != '' And !Exists('$(PiuLinkRustEngineDirectory)\VCRUNTIME140.dll')"
            Text="The Rust streaming service requires VCRUNTIME140.dll beside its executable. Re-stage the Rust runtime with Stage-WindowsDevelopmentHost.ps1." />
     <Exec Condition="'$(PiuLinkRustEngineDirectory)' != ''" Command="&quot;$(PiuLinkRustEngineDirectory)\piulink-stream-service.exe&quot; --check-sunshine-conflict" />
@@ -47,11 +45,9 @@
       <HostVersionArgument Condition="'$(PiuLinkRustPreviewVersion)' != ''">-p:Version=$(HostVersion)</HostVersionArgument>
       <RustEngine>0</RustEngine>
       <RustEngine Condition="'$(PiuLinkRustEngineDirectory)' != ''">1</RustEngine>
-      <EmbeddedEngine>0</EmbeddedEngine>
-      <EmbeddedEngine Condition="'$(PiuLinkEngineDirectory)' != '' Or '$(RustEngine)' == '1'">1</EmbeddedEngine>
+      <EmbeddedEngine>$(RustEngine)</EmbeddedEngine>
       <ShareEnabled>0</ShareEnabled>
       <ShareEnabled Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != '' Or '$(PiuLinkPrebuiltShareDirectory)' != ''">1</ShareEnabled>
-      <EnginePublishArgument Condition="'$(PiuLinkEngineDirectory)' != ''">-p:PiuLinkEngineDirectory=&quot;$(PiuLinkEngineDirectory)&quot;</EnginePublishArgument>
       <EnginePublishArgument Condition="'$(RustEngine)' == '1'">-p:PiuLinkRustEngineDirectory=&quot;$(PiuLinkRustEngineDirectory)&quot;</EnginePublishArgument>
       <DriverLayoutTest>0</DriverLayoutTest>
       <DriverLayoutTest Condition="'$(MicrophoneLayoutTest)' == '1' Or '$(VirtualDisplayLayoutTest)' == '1'">1</DriverLayoutTest>
@@ -68,7 +64,6 @@
       <PiuLinkPowerShellExecutable Condition="'$(PiuLinkPowerShellExecutable)' == ''">powershell.exe</PiuLinkPowerShellExecutable>
     </PropertyGroup>
     <Exec Command="&quot;$(PiuLinkPowerShellExecutable)&quot; -NoProfile -File &quot;$(MSBuildThisFileDirectory)..\..\..\windows-client\file-transfer\Build-FileTransfer.ps1&quot; -OutputDirectory &quot;$(PublishDirectory)&quot;" />
-    <Exec Condition="'$(PiuLinkEngineDirectory)' != ''" Command="&quot;$(PiuLinkPowerShellExecutable)&quot; -NoProfile -File &quot;$(MSBuildThisFileDirectory)..\Stage-EngineRuntime.ps1&quot; -EngineDirectory &quot;$(PublishDirectory)\engine&quot; -RuntimeDirectory &quot;$(PiuLinkVcRuntimeDirectory)&quot;" />
     <!-- Public installers enable device access for both the Host UI and the engine. -->
     <Touch Condition="'$(PiuLinkPublicPreview)' == '1' And '$(EmbeddedEngine)' == '1'" Files="$(PublishDirectory)\engine\piulink-device-access.required" AlwaysCreate="true" />
     <Copy Condition="'$(RustEngine)' == '1' And Exists('$(PiuLinkRustEngineDirectory)\scripts\vigembus_installer.exe')" SourceFiles="$(PiuLinkRustEngineDirectory)\scripts\vigembus_installer.exe" DestinationFolder="$(PublishDirectory)\engine\scripts" />

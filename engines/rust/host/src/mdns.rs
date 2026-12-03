@@ -434,5 +434,5 @@ impl Drop for Publisher {
 }
 
 #[cfg(test)]
-#[path = "../audit/mdns/wire.rs"]
+#[path = "tests/mdns_wire.rs"]
 mod tests;

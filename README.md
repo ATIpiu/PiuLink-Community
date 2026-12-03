@@ -56,7 +56,7 @@ Windows 主链路和 Android 已有真机串流验证。直连邀请在部分家
 
 | 入口 | 内容 |
 | --- | --- |
-| [Windows 整合版](apps/windows-suite/README.md) · [Windows Host](apps/windows-host/README.md) · [串流引擎](apps/stream-engine/README.md) | 主机源码、引擎固定版本及补丁、安装器和验证脚本 |
+| [Windows 整合版](apps/windows-suite/README.md) · [Windows Host](apps/windows-host/README.md) · [串流引擎](engines/rust/host/README.md) | 主机源码、引擎固定版本及补丁、安装器和验证脚本 |
 | [Windows Client](apps/windows-client/README.md) · [命令行](docs/CLI.md) | Windows 控制端、原生播放器、配对与串流命令 |
 | [Android](apps/android/README.md) | 随仓库提供的 Android 源码、原生依赖和签名构建入口 |
 | [Linux Host](apps/linux-host/README.md) · [Linux Client](apps/linux-client/README.md) · [macOS](apps/macos-client/README.md) · [iPhone](apps/ios-client/README.md) | 平台要求、实现及打包入口 |

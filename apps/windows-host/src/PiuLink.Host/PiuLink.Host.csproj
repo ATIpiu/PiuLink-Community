@@ -45,52 +45,20 @@
     <Content Include="..\..\installers\licenses\NAudio-MIT.txt" Link="third_party\NAudio\LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Resource Include="Assets\PiuLink.ico" />
     <Resource Include="Assets\PiuLink-256.png" />
-    <Resource Include="..\..\..\windows-client\src\PiuLink.Client\Assets\ConnectionHorizon.jpg" Link="Assets\ConnectionHorizon.jpg" />
+    <Resource Include="Assets\ConnectionHorizon.jpg" />
     <Compile Remove="HostArtwork.cs;HostLayout.cs;SettingsIconSheet.cs" />
     <ProjectReference Include="../../../../packages/windows-ui/Artwork/PiuLink.Desktop.Artwork.csproj" GlobalPropertiesToRemove="Version" />
   </ItemGroup>
-  <PropertyGroup>
-    <PiuLinkEngineDirectory Condition="'$(PiuLinkEngineDirectory)' == ''"></PiuLinkEngineDirectory>
-  </PropertyGroup>
-  <Target Name="ValidateEmbeddedEngine" BeforeTargets="PrepareForBuild" Condition="'$(PiuLinkEngineDirectory)' != ''">
-    <Error Condition="!Exists('$(PiuLinkEngineDirectory)\PiuLink.Engine.exe') Or !Exists('$(PiuLinkEngineDirectory)\tools\PiuLink.Engine.Service.exe') Or !Exists('$(PiuLinkEngineDirectory)\piulink-engine.json')" Text="The embedded engine must be a complete staged PiuLink engine build." />
-  </Target>
-  <ItemGroup Condition="'$(PiuLinkEngineDirectory)' != ''">
-    <Content Include="../../../../assets/brand/exports/windows/desktop*.png" Link="engine/assets/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="$(PiuLinkEngineDirectory)\**\*" Exclude="$(PiuLinkEngineDirectory)\config\**;$(PiuLinkEngineDirectory)\-symbols\**;$(PiuLinkEngineDirectory)\**\*.log;$(PiuLinkEngineDirectory)\assets\desktop.png;$(PiuLinkEngineDirectory)\assets\desktop-alt.png" Link="engine\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-  </ItemGroup>
-  <ItemGroup Condition="'$(PiuLinkEngineDirectory)' != ''">
-    <_EngineWebText Include="$(PiuLinkEngineDirectory)\assets\web\*.html" WebPath="%(Filename)%(Extension)" />
-    <_EngineWebText Include="$(PiuLinkEngineDirectory)\assets\web\assets\Navbar-*.js" WebPath="assets\%(Filename)%(Extension)" />
-    <_EngineWebText Include="$(PiuLinkEngineDirectory)\assets\web\assets\createLucideIcon-*.js" WebPath="assets\%(Filename)%(Extension)" />
-    <_EngineWebText Include="$(PiuLinkEngineDirectory)\assets\web\assets\welcome-*.js" WebPath="assets\%(Filename)%(Extension)" />
-    <_EngineWebText Include="$(PiuLinkEngineDirectory)\assets\web\assets\locale\*.json" WebPath="assets\locale\%(Filename)%(Extension)" />
-    <Content Remove="@(_EngineWebText);$(PiuLinkEngineDirectory)\assets\web\images\logo-sunshine-*.png;$(PiuLinkEngineDirectory)\assets\web\images\sunshine.ico" />
-    <Content Remove="$(PiuLinkEngineDirectory)\assets\web\images\sunshine-playing*;$(PiuLinkEngineDirectory)\assets\web\images\sunshine-pausing*;$(PiuLinkEngineDirectory)\assets\web\images\sunshine-locked*" />
-    <Content Include="../../../../assets/brand/exports/windows/engine-tray/*" Link="engine/assets/web/images/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../../../../assets/brand/exports/web/piulink-16.png" Link="engine/assets/web/images/logo-sunshine-16.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../../../../assets/brand/exports/web/piulink-45.png" Link="engine/assets/web/images/logo-sunshine-45.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../../../../assets/brand/exports/windows/piulink-host.ico" Link="engine/assets/web/images/sunshine.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-  </ItemGroup>
-  <Target Name="PrepareManagementWebBrand" BeforeTargets="AssignTargetPaths" Condition="'@(_EngineWebText)' != ''">
-    <PropertyGroup>
-      <_WebStage>$(IntermediateOutputPath)piulink-web</_WebStage>
-    </PropertyGroup>
-    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\installers\Stage-WebBrand.ps1&quot; -WebRoot &quot;$(PiuLinkEngineDirectory)\assets\web&quot; -OutputDirectory &quot;$(_WebStage)&quot;" />
-    <ItemGroup>
-      <Content Include="$(_WebStage)\%(_EngineWebText.WebPath)" Link="engine\assets\web\%(_EngineWebText.WebPath)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    </ItemGroup>
-  </Target>
   <Import Project="VendorCodecs.targets" />
   <Target Name="ValidateRustEngine" BeforeTargets="PrepareForBuild" Condition="'$(PiuLinkRustEngineDirectory)' != ''">
-    <Error Condition="'$(PiuLinkEngineDirectory)' != '' Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-stream-host.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-stream-service.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-device-access.required') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/piulink-dxgi-sdr.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/opus.dll')" Text="Provide one complete Rust streaming runtime." />
+    <Error Condition="!Exists('$(PiuLinkRustEngineDirectory)/piulink-stream-host.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-stream-service.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/piulink-device-access.required') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/piulink-dxgi-sdr.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe') Or !Exists('$(PiuLinkRustEngineDirectory)/codecs/opus.dll')" Text="Provide one complete Rust streaming runtime." />
   </Target>
   <ItemGroup Condition="'$(PiuLinkRustEngineDirectory)' != ''">
     <Content Include="$(PiuLinkRustEngineDirectory)/piulink-stream-host.exe;$(PiuLinkRustEngineDirectory)/piulink-stream-service.exe;$(PiuLinkRustEngineDirectory)/piulink-device-access.required" Link="engine/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(PiuLinkRustEngineDirectory)/*.dll" Link="engine/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(PiuLinkRustEngineDirectory)/codecs/*-source.tar.xz;$(PiuLinkRustEngineDirectory)/codecs/*-Codecs-NOTICE.md;$(PiuLinkRustEngineDirectory)/codecs/*.dll;$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe;$(PiuLinkRustEngineDirectory)/codecs/piulink-dxgi-sdr.exe" Link="engine/codecs/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
-  <ItemGroup Condition="'$(PiuLinkEngineDirectory)' == '' And '$(PiuLinkRustEngineDirectory)' == ''">
+  <ItemGroup Condition="'$(PiuLinkRustEngineDirectory)' == ''">
     <Content Include="..\..\installers\manifests\sunshine-windows-x64.json"
              Link="third_party\sunshine\manifest.json"
              CopyToOutputDirectory="PreserveNewest"

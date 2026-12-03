@@ -13,7 +13,7 @@ pwsh ./tools/Check-Project.ps1 -Build -Tests
 
 ```powershell
 dotnet build apps/windows-host/PiuLink.Host.sln -c Release
-dotnet build apps/windows-client/PiuLink.Client.sln -c Release
+pwsh ./apps/windows-client/installers/Build-Client.ps1 -Configuration Release -SkipArchive
 dotnet build apps/macos-client/src/PiuLink.Mac/PiuLink.Mac.csproj -c Release
 dotnet run --project packages/client-core/tests/PiuLink.Client.Core.Tests -c Release
 ```
@@ -44,7 +44,7 @@ cd piulink-android
 
 | 目标 | 入口 |
 | --- | --- |
-| Windows 集成 Host | [引擎、安装器与验证](../apps/stream-engine/README.md) |
+| Windows 集成 Host | [引擎、安装器与验证](../engines/rust/host/README.md) |
 | Windows Client | [Windows 客户端](../apps/windows-client/README.md) |
 | macOS | [Mac 客户端](../apps/macos-client/README.md) |
 | Linux Host / Client | [主机端](../apps/linux-host/README.md) · [客户端](../apps/linux-client/README.md) |

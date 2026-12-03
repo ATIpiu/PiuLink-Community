@@ -31,7 +31,7 @@ $clientVersion = [version]$clientProduct['ProductVersion']
 $rustHost = [int]($hostProduct['PIULINK_RUST_SUNSHINE_COEXISTENCE'] -eq '1')
 $standaloneHost = $HostMsi
 $standaloneClient = $ClientMsi
-& "$PSScriptRoot/../stream-engine/Test-IntegratedInstaller.ps1" -InstallerPath $HostMsi -PublicPreview -WithPreviewMicrophone:$WithMicrophone -WithVirtualDisplay:$WithVirtualDisplay -RequireCli -RequireEngineRuntime:($hostVersion -ge [version]'0.2.182') -RequireVendorCodecs:($version -ge [version]'0.2.226' -or $hostVersion -ge [version]'0.2.226')
+& "$PSScriptRoot/../windows-host/installers/Test-HostInstaller.ps1" -InstallerPath $HostMsi -PublicPreview -WithPreviewMicrophone:$WithMicrophone -WithVirtualDisplay:$WithVirtualDisplay -RequireCli -RequireEngineRuntime:($hostVersion -ge [version]'0.2.182') -RequireVendorCodecs:($version -ge [version]'0.2.226' -or $hostVersion -ge [version]'0.2.226')
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $PSScriptRoot "../../artifacts/PiuLink-Windows-$version" }
 $out = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $project = Join-Path $PSScriptRoot 'PiuLink.Windows.wixproj'

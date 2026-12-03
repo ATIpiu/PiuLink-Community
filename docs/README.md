@@ -4,5 +4,5 @@
 - [开发环境、构建和测试](DEVELOPMENT.md)
 - [Windows 命令行](CLI.md)
 - [Android 源码位置](../apps/android/ANDROID_REPOSITORY.md)
-- [Windows 串流引擎与补丁](../apps/stream-engine/README.md)
+- [Rust 串流引擎](../engines/rust/host/README.md)
 - [源码、许可证与 Release 附件](PUBLICATION.md)

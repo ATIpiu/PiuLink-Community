@@ -834,7 +834,7 @@ pub fn start(host: Arc<Host>, listener: TcpListener, credentials: CredentialMode
     Ok(())
 }
 #[cfg(test)]
-#[path = "../audit/admin-password/managed_wire.rs"]
+#[path = "tests/admin_managed_wire.rs"]
 mod managed_wire;
 
 #[cfg(test)]

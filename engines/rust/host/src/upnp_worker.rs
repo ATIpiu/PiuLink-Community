@@ -138,7 +138,7 @@ struct Lease {
 }
 
 #[cfg(test)]
-#[path = "../audit/upnp/loopback.rs"]
+#[path = "tests/upnp_loopback.rs"]
 mod tests;
 
 impl Lease {

@@ -609,11 +609,11 @@ impl Drop for SessionInput {
     }
 }
 #[cfg(test)]
-#[path = "../audit/pen-touch/desktop.rs"]
+#[path = "tests/pen_touch_desktop.rs"]
 mod pointer_desktop;
 
 #[cfg(test)]
-#[path = "../audit/input-policy/desktop.rs"]
+#[path = "tests/input_policy_desktop.rs"]
 mod policy_desktop;
 
 #[cfg(test)]
