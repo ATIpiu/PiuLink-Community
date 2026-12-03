@@ -428,7 +428,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return false;
         }
         Intent current = game.getIntent();
-        if (superScreen && !current.getBooleanExtra(EXTRA_SUPER_SCREEN, false)) return false;
+        if (superScreen != current.getBooleanExtra(EXTRA_SUPER_SCREEN, false)) return false;
         if (computerId == null || !computerId.equals(current.getStringExtra(EXTRA_PC_UUID))
                 || appId != current.getIntExtra(EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID)) {
             return false;
@@ -2310,7 +2310,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 return;
             }
             streamView.requestFocus();
-            inputManager.showSoftInput(streamView, InputMethodManager.SHOW_IMPLICIT);
+            inputManager.showSoftInput(streamView, automatic ? InputMethodManager.SHOW_IMPLICIT : 0);
         }, 100);
     }
 
@@ -2819,29 +2819,55 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) pendingPinch = pinching = false;
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            boolean consumed = pendingPinch || pinching;
+            boolean consumed = pinching || (!prefConfig.touchscreenTrackpad && pendingPinch);
             pendingPinch = pinching = false;
             return consumed;
         }
+        if (action == MotionEvent.ACTION_POINTER_UP && !pinching && prefConfig.touchscreenTrackpad) {
+            pendingPinch = false;
+            return false;
+        }
+        if (e.getPointerCount() > 2) {
+            pendingPinch = false;
+            if (!pinching) return false;
+        }
         if (e.getPointerCount() != 2 || e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER ||
-                e.getToolType(1) != MotionEvent.TOOL_TYPE_FINGER) return pendingPinch || pinching;
+                e.getToolType(1) != MotionEvent.TOOL_TYPE_FINGER) {
+            return pinching || (!prefConfig.touchscreenTrackpad && pendingPinch);
+        }
 
         float ratio = view == streamView ? viewport.scale : 1f;
+        float offsetX = view == streamView ? viewport.x : view.getX() - streamView.getLeft();
+        float offsetY = view == streamView ? viewport.y : view.getY() - streamView.getTop();
         float span = (float)Math.hypot(e.getX(1) - e.getX(0), e.getY(1) - e.getY(0)) * ratio;
-        float mx = (e.getX(0) + e.getX(1)) * 0.5f * ratio + view.getX() - streamView.getLeft();
-        float my = (e.getY(0) + e.getY(1)) * 0.5f * ratio + view.getY() - streamView.getTop();
+        float mx = (e.getX(0) + e.getX(1)) * 0.5f * ratio + offsetX;
+        float my = (e.getY(0) + e.getY(1)) * 0.5f * ratio + offsetY;
         if (action == MotionEvent.ACTION_POINTER_DOWN) {
-            cancelActiveTouches();
-            pendingPinch = true;
             pinchSpan = span;
             pinchMidX = mx;
             pinchMidY = my;
+            if (pinching) return true;
+            pendingPinch = true;
+            if (!prefConfig.touchscreenTrackpad) {
+                cancelActiveTouches();
+                return true;
+            }
+            return false;
         } else if (action == MotionEvent.ACTION_MOVE && (pendingPinch || pinching)) {
             if (pendingPinch) {
                 float change = Math.abs(span - pinchSpan);
                 double travel = Math.hypot(mx - pinchMidX, my - pinchMidY);
                 int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
-                if (MoonBridge.rustPinchClassify(change, travel, slop) != 2) return true;
+                int kind = MoonBridge.rustPinchClassify(change, travel, slop);
+                if (kind == 0) return !prefConfig.touchscreenTrackpad;
+                if (kind == 1) {
+                    if (prefConfig.touchscreenTrackpad) {
+                        pendingPinch = false;
+                        return false;
+                    }
+                    return true;
+                }
+                if (prefConfig.touchscreenTrackpad) cancelActiveTouches();
                 pendingPinch = false;
                 pinching = true;
             }
@@ -2850,8 +2876,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 applyViewport();
             }
             pinchSpan = span;
+            pinchMidX = mx;
+            pinchMidY = my;
+            return true;
         }
-        return pendingPinch || pinching;
+        return pinching || (!prefConfig.touchscreenTrackpad && pendingPinch);
     }
 
     private int dpToPixels(float dp) {
@@ -5083,7 +5112,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         }
 
-        if (!prefConfig.touchscreenTrackpad && handlePinch(view, event)) return true;
+        if (handlePinch(view, event)) return true;
         if (event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
                 (viewport.scale != 1f || viewport.x != 0f || viewport.y != 0f)) {
             // The trackpad needs stable physical deltas while the viewport pans. Direct
@@ -5568,6 +5597,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 }
                 connected = true; syncKeyboardOwner();
                 attachStreamDisplayControls();
+                MonitorSelection.syncSavedSessionDisplay(Game.this,
+                        getIntent().getStringExtra(EXTRA_PC_UUID),
+                        getIntent().getStringExtra(EXTRA_HOST),
+                        getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false),
+                        getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION),
+                        Game.this::onLiveCaptureChanged);
                 if (spinner != null && !firstVideoFrameRendered)
                     spinner.setMessage(getString(R.string.connection_waiting_first_frame));
                 com.limelight.utils.ReminderNotifications.show(Game.this, R.string.reminder_stream_connected,

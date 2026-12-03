@@ -89,7 +89,7 @@ public final class TouchDialog extends AlertDialog.Builder {
         Runnable resize = () -> {
             if (!dialog.isShowing()) return;
             int horizontal = window.getAttributes().gravity & Gravity.HORIZONTAL_GRAVITY_MASK;
-            if (horizontal != Gravity.RIGHT && horizontal != Gravity.LEFT) fit(dialog, 368);
+            if (horizontal != Gravity.RIGHT && horizontal != Gravity.LEFT) fit(dialog, 396);
         };
         decor.post(resize);
         decor.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
@@ -114,8 +114,8 @@ public final class TouchDialog extends AlertDialog.Builder {
         bounds.width = Math.min(Math.max(1, available - dp(activity, 16)),
                 Math.min(dp(activity, 420), Math.max(dp(activity, 296), Math.round(available * .36f))));
         bounds.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
-        bounds.x = dp(activity, 8);
-        bounds.dimAmount = .18f;
+        bounds.x = dp(activity, 12);
+        bounds.dimAmount = .28f;
         window.setAttributes(bounds);
     }
 
@@ -127,9 +127,10 @@ public final class TouchDialog extends AlertDialog.Builder {
         if (available <= 0) available = Math.round(context.getResources().getDisplayMetrics().widthPixels
                 / context.getResources().getDisplayMetrics().density);
         window.setBackgroundDrawableResource(R.drawable.bg_detail_sheet);
+        window.setElevation(dp(context, 16));
         window.setLayout(dp(context, Math.max(1, Math.min(maxWidthDp, available - 32))),
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        window.setDimAmount(0.38f);
+        window.setDimAmount(0.46f);
     }
 
     public static ImageButton closeButton(Context context) {
@@ -138,7 +139,7 @@ public final class TouchDialog extends AlertDialog.Builder {
         button.setImageResource(R.drawable.ic_dialog_close);
         button.setContentDescription(context.getText(R.string.screen_close_panel));
         button.setBackgroundResource(R.drawable.bg_dialog_choice);
-        int pad = dp(context, 13);
+        int pad = dp(context, 11);
         button.setPadding(pad, pad, pad, pad);
         return button;
     }
@@ -147,7 +148,7 @@ public final class TouchDialog extends AlertDialog.Builder {
         LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPaddingRelative(dp(context, custom == null ? 20 : 0), dp(context, 4), dp(context, 6), 0);
+        row.setPaddingRelative(dp(context, custom == null ? 22 : 0), dp(context, 12), dp(context, 10), dp(context, 4));
         if (custom == null) {
             TextView label = new TextView(context);
             label.setText(title);
@@ -159,7 +160,7 @@ public final class TouchDialog extends AlertDialog.Builder {
             custom = label;
         }
         row.addView(custom, new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(close, dp(context, 48), dp(context, 48));
+        row.addView(close, dp(context, 42), dp(context, 42));
         return row;
     }
 

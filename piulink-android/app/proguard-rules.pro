@@ -13,19 +13,18 @@
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
 -dontwarn okio.**
 
-# GameStream client identity generation calls this JNI entry directly.
+# GameStream client identity generation and Rust JNI bridges call these entries directly.
 -keepclasseswithmembernames class com.limelight.binding.crypto.AndroidCryptoProvider { native <methods>; }
 -keepclasseswithmembernames class com.limelight.binding.input.touch.RelativeTouchContext { native <methods>; }
 -keepclasseswithmembernames class com.limelight.nvstream.http.HostXml { native <methods>; }
 -keepclasseswithmembernames class com.limelight.nvstream.jni.AndroidSessionDisplayPolicy { native <methods>; }
+-keepclasseswithmembernames class com.limelight.piulink.NativeTunnel { native <methods>; }
 
 -dontwarn javax.naming.**
 
 # jMDNS
 -dontwarn javax.jmdns.impl.DNSCache
 -dontwarn org.slf4j.**
--keep class mobile.** { *; }
--keep class go.** { *; }
 
 # JSch chooses cryptographic implementations by class name; the terminal bridge is called from JS.
 -keep class com.jcraft.jsch.** { *; }

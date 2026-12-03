@@ -38,6 +38,7 @@ public final class MonitorSelection {
     private static final String STREAM_RESOLUTION_SUFFIX = ":stream_resolution:";
     private static final String EXCLUSIVE_SUFFIX = ":exclusive";
     private static final String SUPER_SCREEN_SUFFIX = ":super_screen";
+    private static final String PREFER_SUPER_SCREEN_SUFFIX = ":prefer_super_screen";
     private static final int CAPTURE_LIVE = 1, PREPARE_TOPOLOGY = 2, TOGGLE_EXCLUSIVE = 3;
     private static final String SCALE_SUFFIX = ":windows_scale:";
 
@@ -125,9 +126,22 @@ public final class MonitorSelection {
         return draft == null ? gathersWindows(activity, host) : draft;
     }
 
+    public static boolean isSuperScreenPreferred(android.content.Context context, String host) {
+        if (context == null || host == null || host.isEmpty()) return false;
+        return context.getSharedPreferences(PREFERENCES, 0)
+                .getBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX, false);
+    }
+
+    public static void setSuperScreenPreferred(android.content.Context context, String host, boolean preferred) {
+        if (context == null || host == null || host.isEmpty()) return;
+        context.getSharedPreferences(PREFERENCES, 0).edit()
+                .putBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX, preferred)
+                .apply();
+    }
+
     /** Reuse the last stable device ID; only ask again if that display disappeared. */
     public static void connectDefault(Activity activity, String host, String address, Selected selected) {
-        connectDefault(activity, host, address, false, selected);
+        connectDefault(activity, host, address, isSuperScreenPreferred(activity, host), selected);
     }
     public static void connectDefault(Activity activity, String host, String address, boolean virtualApp, Selected selected) {
         connectDefaultRequest(activity, displayProfile(host, virtualApp), address, virtualApp, guard(activity, selected));
@@ -227,13 +241,28 @@ public final class MonitorSelection {
         PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(activity);
         if (!display.virtual) {
             SharedPreferences saved = preferences(activity);
-            String key = key(host) + STREAM_RESOLUTION_SUFFIX;
-            if (PreferenceConfiguration.displaySettingsRevision(activity).equals(saved.getString(key + "revision", null))) {
+            String key = key(baseDisplayProfile(host)) + STREAM_RESOLUTION_SUFFIX;
+            String revision = PreferenceConfiguration.displaySettingsRevision(activity);
+            int fps = revision.equals(saved.getString(key + "fps_revision", null))
+                    ? saved.getInt(key + "fps", prefs.fps) : prefs.fps;
+            if (revision.equals(saved.getString(key + "revision", null))) {
                 int width = saved.getInt(key + "width", 0);
                 int height = saved.getInt(key + "height", 0);
-                if (width > 0 && height > 0) return new DisplayInventoryClient.Mode(width, height, prefs.fps);
+                if (width > 0 && height > 0) return new DisplayInventoryClient.Mode(width, height, fps);
             }
-            if (!prefs.smartDisplay) return new DisplayInventoryClient.Mode(prefs.width, prefs.height, prefs.fps);
+            if (!prefs.smartDisplay) return new DisplayInventoryClient.Mode(prefs.width, prefs.height, fps);
+            DisplayInventoryClient.Mode stream = AutoBitratePolicy.physicalMode(AutoBitrateManager.routeFor(activity, address),
+                    display.width, display.height, prefs.autoBitrate, prefs.autoBitrateMode, prefs.saveDataOnMeteredNetwork);
+            if (fps != prefs.fps && fps > 0) {
+                stream = new DisplayInventoryClient.Mode(stream.width, stream.height, fps);
+            }
+            if (!prefs.autoBitrate || !com.limelight.utils.UiHelper.isTelevision(activity)) return stream;
+            List<DisplayInventoryClient.Mode> outputs = new ArrayList<>();
+            for (Display.Mode mode : activity.getWindowManager().getDefaultDisplay().getSupportedModes()) {
+                outputs.add(new DisplayInventoryClient.Mode(mode.getPhysicalWidth(), mode.getPhysicalHeight(),
+                        Math.round(mode.getRefreshRate())));
+            }
+            return AutoBitratePolicy.fitTvOutput(stream, outputs);
         }
         DisplayInventoryClient.Mode stream = AutoBitratePolicy.physicalMode(AutoBitrateManager.routeFor(activity, address),
                 display.width, display.height, prefs.autoBitrate, prefs.autoBitrateMode, prefs.saveDataOnMeteredNetwork);
@@ -248,15 +277,114 @@ public final class MonitorSelection {
 
     static void rememberPhysicalResolution(Activity activity, String host, int width, int height, String revision) {
         if (!PreferenceConfiguration.displaySettingsRevision(activity).equals(revision)) return;
-        String key = key(host) + STREAM_RESOLUTION_SUFFIX;
+        String key = key(baseDisplayProfile(host)) + STREAM_RESOLUTION_SUFFIX;
         preferences(activity).edit().putInt(key + "width", width).putInt(key + "height", height)
                 .putString(key + "revision", revision).apply();
     }
 
+    static void rememberStreamFps(Activity activity, String host, int fps, String revision) {
+        if (fps <= 0 || !PreferenceConfiguration.displaySettingsRevision(activity).equals(revision)) return;
+        if (isSuperScreenProfile(host)) {
+            preferences(activity).edit().putInt(key(host) + REFRESH_RATE_SUFFIX, fps).apply();
+            return;
+        }
+        String key = key(baseDisplayProfile(host)) + STREAM_RESOLUTION_SUFFIX;
+        preferences(activity).edit().putInt(key + "fps", fps)
+                .putString(key + "fps_revision", revision).apply();
+    }
+
+    public static void syncSavedSessionDisplay(Activity activity, String hostUuid, String address,
+                                               boolean superScreen, String sessionId, CaptureChanged captureChanged) {
+        if (activity == null || superScreen || hostUuid == null || hostUuid.isEmpty() ||
+                address == null || address.isEmpty() || sessionId == null || sessionId.isEmpty()) {
+            return;
+        }
+        SharedPreferences saved = preferences(activity);
+        String key = key(baseDisplayProfile(hostUuid)) + STREAM_RESOLUTION_SUFFIX;
+        String revision = PreferenceConfiguration.displaySettingsRevision(activity);
+        if (!revision.equals(saved.getString(key + "revision", null))) return;
+        final int targetWidth = saved.getInt(key + "width", 0);
+        final int targetHeight = saved.getInt(key + "height", 0);
+        final int preferredFps = revision.equals(saved.getString(key + "fps_revision", null))
+                ? saved.getInt(key + "fps", 0) : 0;
+        if (targetWidth <= 0 || targetHeight <= 0) return;
+        new Thread(() -> {
+            try {
+                org.json.JSONObject state = DisplayInventoryClient.sessionDisplays(
+                        activity, address, sessionId, "list", null, -1, true, null);
+                org.json.JSONObject desktop = state.optJSONObject("captureDesktop");
+                if (desktop == null) return;
+                org.json.JSONObject current = desktop.optJSONObject("current");
+                if (current != null && current.optInt("width") == targetWidth && current.optInt("height") == targetHeight) {
+                    return;
+                }
+                org.json.JSONArray modes = desktop.optJSONArray("modes");
+                if (modes == null || modes.length() == 0) return;
+                int desiredFps = preferredFps > 0 ? preferredFps : (current == null ? 60 : Math.max(1, current.optInt("fps", 60)));
+                DisplayInventoryClient.Mode best = null;
+                int bestDelta = Integer.MAX_VALUE;
+                for (int i = 0; i < modes.length(); i++) {
+                    org.json.JSONObject item = modes.optJSONObject(i);
+                    if (item == null) continue;
+                    int w = item.optInt("width");
+                    int h = item.optInt("height");
+                    int f = item.optInt("fps");
+                    if (w != targetWidth || h != targetHeight || f <= 0) continue;
+                    int delta = Math.abs(f - desiredFps);
+                    if (best == null || delta < bestDelta || (delta == bestDelta && f > best.fps)) {
+                        best = new DisplayInventoryClient.Mode(w, h, f);
+                        bestDelta = delta;
+                    }
+                }
+                if (best == null) return;
+                String desktopKey = desktop.optString("key", "");
+                org.json.JSONObject updated = DisplayInventoryClient.sessionDisplays(
+                        activity, address, sessionId, "resize-display-stream", desktopKey, -1, false, best);
+                DisplayInventoryClient.Mode confirmed = DisplayInventoryClient.confirmedDesktopMode(
+                        updated, desktopKey, best, "captureDesktop");
+                if (captureChanged != null) {
+                    activity.runOnUiThread(() -> {
+                        if (!activity.isFinishing() && !activity.isDestroyed()) {
+                            captureChanged.move(confirmed.width, confirmed.height);
+                        }
+                    });
+                }
+            } catch (Exception ignored) {
+                // Keep stream running cleanly if physical desktop resize is unsupported by the monitor/driver.
+            }
+        }, "PiuLink saved desktop sync").start();
+    }
+
     private static AlertDialog.Builder connectionDialog(Activity activity, boolean beforeConnection) {
-        return new TouchDialog(activity)
-                .setNegativeButton(android.R.string.cancel, (dialog, which) -> dialog.cancel())
-                .setOnCancelListener(dialog -> { if (beforeConnection) cancelReconnect(activity); });
+        TouchDialog builder = new TouchDialog(activity);
+        if (!com.limelight.utils.UiHelper.isTouchscreenClient(activity)) {
+            builder.setNegativeButton(android.R.string.cancel, (dialog, which) -> dialog.cancel());
+        }
+        return builder.setOnCancelListener(dialog -> { if (beforeConnection) cancelReconnect(activity); });
+    }
+
+    private static android.graphics.drawable.GradientDrawable dialogListBackground(Activity activity) {
+        float density = activity.getResources().getDisplayMetrics().density;
+        android.graphics.drawable.GradientDrawable surface = new android.graphics.drawable.GradientDrawable();
+        surface.setColor(0xFF202225);
+        surface.setCornerRadius(Math.round(16 * density));
+        surface.setStroke(Math.max(1, Math.round(density)), activity.getColor(R.color.piulink_divider));
+        return surface;
+    }
+
+    private static Button stylePrimaryDialogAction(Activity activity, int textRes) {
+        float density = activity.getResources().getDisplayMetrics().density;
+        Button button = new Button(activity);
+        button.setText(textRes);
+        button.setAllCaps(false);
+        button.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f);
+        button.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        button.setTextColor(activity.getColor(R.color.piulink_on_accent));
+        button.setBackgroundResource(R.drawable.bg_dialog_primary);
+        button.setMinHeight(Math.round(48 * density));
+        button.setMinimumHeight(Math.round(48 * density));
+        button.setStateListAnimator(null);
+        return button;
     }
 
     private static void cancelReconnect(Activity activity) {
@@ -442,7 +570,10 @@ public final class MonitorSelection {
                 if (remember) {
                     preferences(activity).edit().putString(key(host) + DEVICE_SUFFIX, target.deviceId)
                             .putBoolean(key(host) + ":virtual", target.virtual)
-                            .putBoolean(key(host) + EXCLUSIVE_SUFFIX, false).apply();
+                            .putBoolean(key(host) + EXCLUSIVE_SUFFIX, false)
+                            .putBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX,
+                                    target.virtual && isSuperScreenProfile(host))
+                            .apply();
                 }
                 android.widget.Toast.makeText(activity, target.name, android.widget.Toast.LENGTH_SHORT).show();
                 if (onCaptured != null) onCaptured.run();
@@ -457,14 +588,22 @@ public final class MonitorSelection {
                 return selection.streamMode.supports(width, height, fps);
             }
             @Override public void applied(int fps) {
+                rememberStreamFps(activity, host, fps, PreferenceConfiguration.displaySettingsRevision(activity));
                 selection.streamMode.applied(fps);
             }
             @Override public void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {
                 if (!isCurrent(activity, selection)) return;
                 selection.captureChanged.move(desktop.width, desktop.height);
-                if (virtual) {
-                    preferences(activity).edit().putString(key(host) + RESOLUTION_SUFFIX, desktop.resolution())
-                            .putInt(key(host) + REFRESH_RATE_SUFFIX, desktop.fps).apply();
+                if (virtual || isSuperScreenProfile(host)) {
+                    String superProfile = displayProfile(baseDisplayProfile(host), true);
+                    SharedPreferences.Editor editor = preferences(activity).edit()
+                            .putString(key(superProfile) + RESOLUTION_SUFFIX, desktop.resolution())
+                            .putInt(key(superProfile) + REFRESH_RATE_SUFFIX, desktop.fps);
+                    if (!superProfile.equals(host)) {
+                        editor.putString(key(host) + RESOLUTION_SUFFIX, desktop.resolution())
+                                .putInt(key(host) + REFRESH_RATE_SUFFIX, desktop.fps);
+                    }
+                    editor.apply();
                 } else {
                     rememberPhysicalResolution(activity, host, desktop.width, desktop.height, revision);
                 }
@@ -603,39 +742,72 @@ public final class MonitorSelection {
         android.widget.CheckBox gather = new android.widget.CheckBox(activity);
         gather.setText(R.string.monitor_gather_physical);
         gather.setChecked(gathersWindows(activity, hostId));
-        int padding = (int) (16 * activity.getResources().getDisplayMetrics().density);
-        gather.setPadding(0, padding / 2, 0, 0);
+        gather.setTextColor(activity.getColor(R.color.piulink_text_primary));
+        gather.setButtonTintList(android.content.res.ColorStateList.valueOf(activity.getColor(R.color.piulink_blue)));
+        int padding = Math.round(18 * activity.getResources().getDisplayMetrics().density);
+        gather.setPadding(padding / 3, padding / 3, 0, padding / 4);
 
         android.widget.CheckBox physicalExclusive = new android.widget.CheckBox(activity);
         physicalExclusive.setText(R.string.monitor_physical_exclusive);
         DisplayInventoryClient.Display initiallySelected = choices.get(selectedRow);
         physicalExclusive.setChecked(!initiallySelected.virtual &&
                 usesPhysicalDisplayExclusively(activity, hostId));
-        physicalExclusive.setPadding(0, padding / 2, 0, 0);
+        physicalExclusive.setTextColor(activity.getColor(R.color.piulink_text_primary));
+        physicalExclusive.setButtonTintList(android.content.res.ColorStateList.valueOf(activity.getColor(R.color.piulink_blue)));
+        physicalExclusive.setPadding(padding / 3, padding / 2, 0, padding / 4);
 
         TextView summary = new TextView(activity);
         summary.setText(R.string.monitor_selection_summary);
-        summary.setPadding(0, 0, 0, padding / 2);
+        summary.setTextColor(activity.getColor(R.color.piulink_text_secondary));
+        summary.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f);
 
         TextView virtualGatherHint = new TextView(activity);
         virtualGatherHint.setText(R.string.monitor_virtual_gather_hint);
+        virtualGatherHint.setTextColor(activity.getColor(R.color.piulink_text_secondary));
+        virtualGatherHint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
         virtualGatherHint.setPadding(0, padding / 2, 0, 0);
 
         Button refreshButton = new Button(activity);
         refreshButton.setText(R.string.monitor_refresh);
         refreshButton.setAllCaps(false);
+        refreshButton.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f);
+        refreshButton.setTextColor(activity.getColor(R.color.piulink_blue));
+        refreshButton.setMinHeight(0);
+        refreshButton.setMinimumHeight(0);
+        refreshButton.setMinWidth(0);
+        refreshButton.setMinimumWidth(0);
+        refreshButton.setPadding(padding * 2 / 3, padding / 4, padding * 2 / 3, padding / 4);
+        android.graphics.drawable.GradientDrawable refreshPill = new android.graphics.drawable.GradientDrawable();
+        refreshPill.setColor(0xFF23262A);
+        refreshPill.setCornerRadius(padding);
+        refreshPill.setStroke(Math.max(1, Math.round(activity.getResources().getDisplayMetrics().density)),
+                activity.getColor(R.color.piulink_divider));
+        refreshButton.setBackground(refreshPill);
+
+        LinearLayout summaryRow = new LinearLayout(activity);
+        summaryRow.setOrientation(LinearLayout.HORIZONTAL);
+        summaryRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        summaryRow.setPadding(0, 0, 0, padding / 2);
+        LinearLayout.LayoutParams summaryParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        summaryParams.setMarginEnd(padding / 2);
+        summaryRow.addView(summary, summaryParams);
+        summaryRow.addView(refreshButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // Some landscape Android builds collapse AlertDialog's positive action while
         // retaining the negative action. Keep the primary action inside the page so
         // it remains visible with every dialog-button policy.
-        Button applyButton = new Button(activity);
-        applyButton.setText(beforeConnection ? R.string.monitor_connect : R.string.monitor_apply_reconnect);
-        applyButton.setAllCaps(false);
-        applyButton.setMinHeight(Math.round(52 * activity.getResources().getDisplayMetrics().density));
+        Button applyButton = stylePrimaryDialogAction(activity,
+                beforeConnection ? R.string.monitor_connect : R.string.monitor_apply_reconnect);
 
         ListView displayList = new ListView(activity);
         displayList.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
         displayList.setSelector(R.drawable.bg_dialog_choice);
+        displayList.setDivider(null);
+        displayList.setDividerHeight(0);
+        displayList.setBackground(dialogListBackground(activity));
+        displayList.setPadding(padding / 4, padding / 4, padding / 4, padding / 4);
+        displayList.setClipToPadding(false);
         displayList.setAdapter(new ArrayAdapter<>(activity,
                 android.R.layout.simple_list_item_single_choice, rows));
         displayList.setItemChecked(selectedRow, true);
@@ -645,11 +817,16 @@ public final class MonitorSelection {
         virtualOptions.setPadding(padding, 0, 0, 0);
         TextView scaleLabel = new TextView(activity);
         scaleLabel.setText(R.string.monitor_scale_label);
-        scaleLabel.setPadding(0, padding / 2, 0, 0);
+        scaleLabel.setTextColor(activity.getColor(R.color.piulink_text_primary));
+        scaleLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        scaleLabel.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        scaleLabel.setPadding(0, padding / 2, 0, padding / 4);
         Spinner scaleSpinner = new Spinner(activity);
         scaleSpinner.setBackgroundResource(R.drawable.bg_dialog_choice);
         TextView scaleHint = new TextView(activity);
         scaleHint.setText(R.string.monitor_scale_summary);
+        scaleHint.setTextColor(activity.getColor(R.color.piulink_text_secondary));
+        scaleHint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
         scaleHint.setPadding(0, padding / 3, 0, 0);
         virtualOptions.addView(scaleLabel);
         virtualOptions.addView(scaleSpinner, new LinearLayout.LayoutParams(
@@ -681,15 +858,16 @@ public final class MonitorSelection {
 
         LinearLayout content = new LinearLayout(activity);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(padding, 0, padding, 0);
-        content.addView(summary);
-        content.addView(refreshButton);
+        content.setPadding(padding, padding / 4, padding, padding);
+        content.addView(summaryRow);
         content.addView(selectors);
         content.addView(virtualGatherHint);
         content.addView(physicalExclusive);
         content.addView(gather);
-        content.addView(applyButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams applyParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        applyParams.topMargin = padding * 3 / 4;
+        content.addView(applyButton, applyParams);
 
         Runnable updateOptions = () -> {
             DisplayInventoryClient.Display display = choices.get(choice[0]);
@@ -763,11 +941,39 @@ public final class MonitorSelection {
     }
 
     private static DisplayInventoryClient.Mode preferredMode(Activity activity, String host, List<DisplayInventoryClient.Mode> modes) {
-        String resolution = preferences(activity).getString(key(host) + RESOLUTION_SUFFIX, "1920x1080");
-        int fps = preferences(activity).getInt(key(host) + REFRESH_RATE_SUFFIX, 60);
-        for (DisplayInventoryClient.Mode mode : modes) if (mode.resolution().equals(resolution) && mode.fps == fps) return mode;
-        for (DisplayInventoryClient.Mode mode : modes) if (mode.resolution().equals("1920x1080") && mode.fps == 60) return mode;
-        return modes.isEmpty() ? null : modes.get(0);
+        String superProfile = displayProfile(baseDisplayProfile(host), true);
+        SharedPreferences saved = preferences(activity);
+        String resolution = saved.getString(key(host) + RESOLUTION_SUFFIX,
+                saved.getString(key(superProfile) + RESOLUTION_SUFFIX, "1920x1080"));
+        int fps = saved.getInt(key(host) + REFRESH_RATE_SUFFIX,
+                saved.getInt(key(superProfile) + REFRESH_RATE_SUFFIX, 60));
+        return selectPreferredVirtualMode(resolution, fps, modes);
+    }
+
+    static DisplayInventoryClient.Mode selectPreferredVirtualMode(String resolution, int fps,
+                                                                  List<DisplayInventoryClient.Mode> modes) {
+        if (modes == null || modes.isEmpty()) return null;
+        for (DisplayInventoryClient.Mode mode : modes) {
+            if (mode.resolution().equals(resolution) && mode.fps == fps) return mode;
+        }
+        DisplayInventoryClient.Mode sameResolution = null;
+        int bestDelta = Integer.MAX_VALUE;
+        for (DisplayInventoryClient.Mode mode : modes) {
+            if (!mode.resolution().equals(resolution)) continue;
+            int delta = Math.abs(mode.fps - fps);
+            if (sameResolution == null || delta < bestDelta || (delta == bestDelta && mode.fps > sameResolution.fps)) {
+                sameResolution = mode;
+                bestDelta = delta;
+            }
+        }
+        if (sameResolution != null) return sameResolution;
+        for (DisplayInventoryClient.Mode mode : modes) {
+            if (mode.resolution().equals("1920x1080") && mode.fps == 60) return mode;
+        }
+        for (DisplayInventoryClient.Mode mode : modes) {
+            if (mode.resolution().equals("1920x1080")) return mode;
+        }
+        return modes.get(0);
     }
 
     private static void showVirtualResolution(Activity activity, String hostId, String hostAddress,
@@ -789,10 +995,15 @@ public final class MonitorSelection {
         String[] labels = new String[modes.size()];
         for (int index = 0; index < modes.size(); index++) labels[index] = modes.get(index).toString();
 
-        int padding = Math.round(16 * activity.getResources().getDisplayMetrics().density);
+        int padding = Math.round(18 * activity.getResources().getDisplayMetrics().density);
         ListView modeList = new ListView(activity);
         modeList.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
         modeList.setSelector(R.drawable.bg_dialog_choice);
+        modeList.setDivider(null);
+        modeList.setDividerHeight(0);
+        modeList.setBackground(dialogListBackground(activity));
+        modeList.setPadding(padding / 4, padding / 4, padding / 4, padding / 4);
+        modeList.setClipToPadding(false);
         modeList.setAdapter(new ArrayAdapter<>(activity,
                 android.R.layout.simple_list_item_single_choice, labels));
         modeList.setItemChecked(chosen[0], true);
@@ -808,23 +1019,26 @@ public final class MonitorSelection {
 
         TextView scaleLabel = new TextView(activity);
         scaleLabel.setText(R.string.monitor_scale_label);
-        scaleLabel.setPadding(0, padding / 2, 0, 0);
+        scaleLabel.setTextColor(activity.getColor(R.color.piulink_text_primary));
+        scaleLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        scaleLabel.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        scaleLabel.setPadding(0, padding * 2 / 3, 0, padding / 4);
         TextView scaleHint = new TextView(activity);
         scaleHint.setText(R.string.monitor_scale_summary);
+        scaleHint.setTextColor(activity.getColor(R.color.piulink_text_secondary));
+        scaleHint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
         scaleHint.setPadding(0, padding / 3, 0, 0);
         boolean canScale = !display.scaleOptions.isEmpty();
         scaleLabel.setVisibility(canScale ? View.VISIBLE : View.GONE);
         scaleChoice.setVisibility(canScale ? View.VISIBLE : View.GONE);
         scaleHint.setVisibility(canScale ? View.VISIBLE : View.GONE);
 
-        Button applyButton = new Button(activity);
-        applyButton.setText(beforeConnection ? R.string.monitor_connect : R.string.monitor_apply_reconnect);
-        applyButton.setAllCaps(false);
-        applyButton.setMinHeight(Math.round(52 * activity.getResources().getDisplayMetrics().density));
+        Button applyButton = stylePrimaryDialogAction(activity,
+                beforeConnection ? R.string.monitor_connect : R.string.monitor_apply_reconnect);
 
         LinearLayout content = new LinearLayout(activity);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(padding, 0, padding, 0);
+        content.setPadding(padding, padding / 3, padding, padding);
         int listHeight = Math.max(Math.round(180 * activity.getResources().getDisplayMetrics().density),
                 Math.min(Math.round(360 * activity.getResources().getDisplayMetrics().density),
                         Math.round(activity.getResources().getDisplayMetrics().heightPixels * 0.42f)));
@@ -834,8 +1048,10 @@ public final class MonitorSelection {
         content.addView(scaleChoice, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         content.addView(scaleHint);
-        content.addView(applyButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams applyParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        applyParams.topMargin = padding * 3 / 4;
+        content.addView(applyButton, applyParams);
 
         ScrollView scrollContent = new ScrollView(activity);
         scrollContent.setFillViewport(true);
@@ -1006,8 +1222,8 @@ public final class MonitorSelection {
                         }
                         DisplayInventoryClient.select(activity, hostAddress,
                                 display == null ? null : display.deviceId, exclusive,
-                                display != null && display.virtual && exclusive ? width : 0,
-                                display != null && display.virtual && exclusive ? height : 0,
+                                display != null && exclusive ? width : 0,
+                                display != null && exclusive ? height : 0,
                                 display != null && !display.virtual && !exclusive &&
                                         desiredGather(activity, hostId, selected), scalePercent, fps, lease.requestId, permit);
                         if (!isCurrent(activity, selected)) {
@@ -1262,12 +1478,16 @@ public final class MonitorSelection {
         SharedPreferences.Editor editor = preferences(activity).edit();
         editor.putBoolean(key(host) + ":gather_windows", desiredGather(activity, host, selected));
         if (display != null && display.virtual && width > 0 && height > 0 && fps > 0) {
+            String superProfile = displayProfile(baseDisplayProfile(host), true);
             editor.putString(key(host) + RESOLUTION_SUFFIX, width + "x" + height)
-                    .putInt(key(host) + REFRESH_RATE_SUFFIX, fps);
+                    .putInt(key(host) + REFRESH_RATE_SUFFIX, fps)
+                    .putString(key(superProfile) + RESOLUTION_SUFFIX, width + "x" + height)
+                    .putInt(key(superProfile) + REFRESH_RATE_SUFFIX, fps);
         }
         if (display == null) {
             editor.remove(key(host)).remove(key(host) + DEVICE_SUFFIX).remove(key(host) + ":virtual")
-                    .remove(key(host) + ":label").remove(key(host) + ":exclusive");
+                    .remove(key(host) + ":label").remove(key(host) + ":exclusive")
+                    .remove(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX);
             editor.apply();
             selected.accept(-1, 0, 0, 0, preparedId);
         } else {
@@ -1280,6 +1500,8 @@ public final class MonitorSelection {
                     .putString(key(host) + DEVICE_SUFFIX, display.deviceId)
                     .putBoolean(key(host) + ":virtual", display.virtual)
                     .putBoolean(key(host) + EXCLUSIVE_SUFFIX, exclusive)
+                    .putBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX,
+                            display.virtual && exclusive)
                     .apply();
             selected.accept(display.captureIndex, width, height, fps, preparedId);
         }

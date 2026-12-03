@@ -444,7 +444,7 @@ public final class SessionDisplayControls {
                         if (!activity.isFinishing() && !activity.isDestroyed()) streamMode.applied(mode.fps);
                     });
                 } else if (resizing) {
-                    boolean virtual = result.optJSONObject("virtualDesktop") != null;
+                    boolean virtual = isVirtualDesktopResult(result, key);
                     DisplayInventoryClient.Mode desktop = DisplayInventoryClient.confirmedDesktopMode(result, key, mode,
                             "resize-display-stream".equals(action) ? "captureDesktop" : "virtualDesktop");
                     activity.runOnUiThread(() -> {
@@ -476,6 +476,29 @@ public final class SessionDisplayControls {
                 });
             }
         });
+    }
+
+    static boolean isVirtualDesktopResult(JSONObject result, String key) {
+        if (result == null) return false;
+        if (result.optJSONObject("virtualDesktop") != null) return true;
+        JSONArray outputs = result.optJSONArray("outputs");
+        if (outputs != null) {
+            if (key != null && !key.isEmpty()) {
+                for (int i = 0; i < outputs.length(); i++) {
+                    JSONObject output = outputs.optJSONObject(i);
+                    if (output != null && key.equalsIgnoreCase(output.optString("key"))) {
+                        return output.optBoolean("virtual");
+                    }
+                }
+            }
+            for (int i = 0; i < outputs.length(); i++) {
+                JSONObject output = outputs.optJSONObject(i);
+                if (output != null && output.optBoolean("capture")) {
+                    return output.optBoolean("virtual");
+                }
+            }
+        }
+        return false;
     }
 
     private boolean isOpen() {

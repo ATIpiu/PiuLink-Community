@@ -3,7 +3,10 @@ package com.limelight.utils;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
 import android.preference.PreferenceManager;
+import android.util.TypedValue;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import com.limelight.R;
@@ -53,11 +56,15 @@ public final class ReminderPreferences {
     }
 
     public static CheckBox addCheckbox(Activity a, TouchDialog builder) {
-        CheckBox remember = new CheckBox(builder.getContext());
+        Context ctx = builder.getContext();
+        CheckBox remember = new CheckBox(ctx);
         remember.setText(R.string.dialog_dont_show_again);
-        remember.setTextColor(builder.getContext().getColor(R.color.piulink_text_primary));
+        remember.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        remember.setTextColor(ctx.getColor(R.color.piulink_text_secondary));
+        remember.setButtonTintList(ColorStateList.valueOf(ctx.getColor(R.color.piulink_blue)));
+        remember.setPaddingRelative(TouchDialog.dp(ctx, 6), 0, 0, 0);
         FrameLayout area = new FrameLayout(a);
-        area.setPadding(TouchDialog.dp(a, 20), 0, TouchDialog.dp(a, 16), 0);
+        area.setPadding(TouchDialog.dp(a, 18), TouchDialog.dp(a, 4), TouchDialog.dp(a, 18), TouchDialog.dp(a, 2));
         area.addView(remember);
         builder.setView(area);
         return remember;
@@ -97,17 +104,22 @@ public final class ReminderPreferences {
     /** Clicking a progress checkbox changes future presentations only. The current job keeps its cancel action. */
     public static boolean showProgress(Activity a, android.app.AlertDialog dialog, CharSequence title, int topic) {
         if (!shouldShow(a, topic)) return false;
-        android.widget.LinearLayout header = new android.widget.LinearLayout(dialog.getContext());
+        Context ctx = dialog.getContext();
+        android.widget.LinearLayout header = new android.widget.LinearLayout(ctx);
         header.setOrientation(android.widget.LinearLayout.VERTICAL);
-        header.setPadding(TouchDialog.dp(a, 16), TouchDialog.dp(a, 8), 0, 0);
-        android.widget.TextView label = new android.widget.TextView(dialog.getContext());
+        header.setPadding(TouchDialog.dp(a, 22), TouchDialog.dp(a, 6), 0, 0);
+        android.widget.TextView label = new android.widget.TextView(ctx);
         label.setText(title);
-        label.setTextColor(dialog.getContext().getColor(R.color.piulink_text_primary));
-        label.setTextSize(18);
+        label.setTextColor(ctx.getColor(R.color.piulink_text_primary));
+        label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         header.addView(label);
-        CheckBox choice = new CheckBox(dialog.getContext());
+        CheckBox choice = new CheckBox(ctx);
         choice.setText(R.string.dialog_dont_show_again);
-        choice.setTextColor(dialog.getContext().getColor(R.color.piulink_text_primary));
+        choice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        choice.setTextColor(ctx.getColor(R.color.piulink_text_secondary));
+        choice.setButtonTintList(ColorStateList.valueOf(ctx.getColor(R.color.piulink_blue)));
+        choice.setPaddingRelative(TouchDialog.dp(ctx, 6), 0, 0, 0);
         choice.setOnCheckedChangeListener((v, checked) ->
                 prefs(a).edit().putBoolean(key(a, topic), !checked).apply());
         header.addView(choice);

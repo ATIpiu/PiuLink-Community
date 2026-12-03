@@ -102,6 +102,7 @@ public final class LocalCursorEmulatorDeviceTest {
             assertEquals(View.VISIBLE, (int) onMain(instrumentation, touchPointer::getVisibility));
             assertTrue("A trackpad swipe should move the local overlay",
                     Math.abs(onMain(instrumentation, touchPointer::getX) - previousX) > 1f);
+            verifyTrackpadPinchZoom(instrumentation, stream, surface, x, y);
 
             sendMouse(instrumentation, stream, surface, MotionEvent.ACTION_HOVER_MOVE, x, y, 0);
             assertNull("Android should draw its standard mouse pointer",
@@ -176,16 +177,24 @@ public final class LocalCursorEmulatorDeviceTest {
             var changed = selectPhysicalMode(instrumentation, host, display);
             assertEquals("1920x1080", changed.resolution());
             game = startVerifiedStream(instrumentation, fixture, changed);
+
+            MonitorSelection.setSuperScreenPreferred(context, host + ":super_screen", true);
+            assertTrue("Super Screen preference must persist on base host profile",
+                    MonitorSelection.isSuperScreenPreferred(context, host));
+            MonitorSelection.setSuperScreenPreferred(context, host, false);
+            assertEquals(false, MonitorSelection.isSuperScreenPreferred(context, host));
         } finally {
             if (game != null) closeStream(instrumentation, game);
             var restore = defaults.edit();
             for (String key : settings) restorePreference(restore, key, oldSettings.get(key));
             restore.commit();
             restore = remembered.edit();
-            for (String suffix : new String[]{"revision", "width", "height"}) {
+            for (String suffix : new String[]{"revision", "width", "height", "fps", "fps_revision"}) {
                 String key = host + ":stream_resolution:" + suffix;
                 restorePreference(restore, key, oldRemembered.get(key));
             }
+            restorePreference(restore, host + ":prefer_super_screen",
+                    oldRemembered.get(host + ":prefer_super_screen"));
             restore.commit();
         }
     }
@@ -359,6 +368,100 @@ public final class LocalCursorEmulatorDeviceTest {
                 event.recycle();
             }
             SystemClock.sleep(30);
+        }
+    }
+
+    private static void verifyTrackpadPinchZoom(Instrumentation instrumentation, Game stream, View surface,
+                                                float cx, float cy) throws Exception {
+        sendPinchGesture(instrumentation, stream, surface, cx, cy, 80f, 240f);
+        float zoomedScale = onMain(instrumentation, surface::getScaleX);
+        assertTrue("Two-finger spread in trackpad mode should zoom in, got scale=" + zoomedScale,
+                zoomedScale > 1.35f);
+        sendPinchGesture(instrumentation, stream, surface, cx, cy, 260f, 50f);
+        float resetScale = onMain(instrumentation, surface::getScaleX);
+        assertEquals("Two-finger pinch-in should reset viewport scale to 1.0", 1.0f, resetScale, 0.02f);
+    }
+
+    private static void sendPinchGesture(Instrumentation instrumentation, Game stream, View surface,
+                                         float cx, float cy, float startHalfSpan, float endHalfSpan) throws Exception {
+        MotionEvent.PointerProperties p0 = new MotionEvent.PointerProperties();
+        p0.id = 0;
+        p0.toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerProperties p1 = new MotionEvent.PointerProperties();
+        p1.id = 1;
+        p1.toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerProperties[] twoProps = {p0, p1};
+        MotionEvent.PointerProperties[] oneProp = {p0};
+
+        MotionEvent.PointerCoords c0 = new MotionEvent.PointerCoords();
+        MotionEvent.PointerCoords c1 = new MotionEvent.PointerCoords();
+        c0.pressure = 1f;
+        c1.pressure = 1f;
+        c0.size = 1f;
+        c1.size = 1f;
+
+        long downTime = SystemClock.uptimeMillis();
+        c0.x = cx - startHalfSpan;
+        c0.y = cy;
+        c1.x = cx + startHalfSpan;
+        c1.y = cy;
+
+        MotionEvent down0 = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN,
+                1, oneProp, new MotionEvent.PointerCoords[]{c0}, 0, 0, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0);
+        try {
+            onMain(instrumentation, () -> stream.onTouch(surface, down0));
+        } finally {
+            down0.recycle();
+        }
+
+        long t = SystemClock.uptimeMillis();
+        int ptrDown = MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+        MotionEvent down1 = MotionEvent.obtain(downTime, t, ptrDown,
+                2, twoProps, new MotionEvent.PointerCoords[]{c0, c1}, 0, 0, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0);
+        try {
+            onMain(instrumentation, () -> stream.onTouch(surface, down1));
+        } finally {
+            down1.recycle();
+        }
+
+        int steps = 6;
+        for (int i = 1; i <= steps; i++) {
+            SystemClock.sleep(16);
+            float span = startHalfSpan + (endHalfSpan - startHalfSpan) * (i / (float) steps);
+            c0.x = cx - span;
+            c1.x = cx + span;
+            long moveTime = SystemClock.uptimeMillis();
+            MotionEvent move = MotionEvent.obtain(downTime, moveTime, MotionEvent.ACTION_MOVE,
+                    2, twoProps, new MotionEvent.PointerCoords[]{c0, c1}, 0, 0, 1f, 1f, 0, 0,
+                    InputDevice.SOURCE_TOUCHSCREEN, 0);
+            try {
+                onMain(instrumentation, () -> stream.onTouch(surface, move));
+            } finally {
+                move.recycle();
+            }
+        }
+
+        long up1Time = SystemClock.uptimeMillis();
+        int ptrUp = MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+        MotionEvent up1 = MotionEvent.obtain(downTime, up1Time, ptrUp,
+                2, twoProps, new MotionEvent.PointerCoords[]{c0, c1}, 0, 0, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0);
+        try {
+            onMain(instrumentation, () -> stream.onTouch(surface, up1));
+        } finally {
+            up1.recycle();
+        }
+
+        long up0Time = SystemClock.uptimeMillis();
+        MotionEvent up0 = MotionEvent.obtain(downTime, up0Time, MotionEvent.ACTION_UP,
+                1, oneProp, new MotionEvent.PointerCoords[]{c0}, 0, 0, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0);
+        try {
+            onMain(instrumentation, () -> stream.onTouch(surface, up0));
+        } finally {
+            up0.recycle();
         }
     }
 

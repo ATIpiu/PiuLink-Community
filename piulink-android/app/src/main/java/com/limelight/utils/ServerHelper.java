@@ -81,7 +81,9 @@ public class ServerHelper {
 
     public static void doStart(Activity parent, NvApp app, ComputerDetails computer,
                                ComputerManagerService.ComputerManagerBinder managerBinder) {
-        doStart(parent, app, computer, managerBinder, false, parent::startActivity);
+        boolean superScreen = app != null && app.hasDesktopName()
+                && com.limelight.piulink.MonitorSelection.isSuperScreenPreferred(parent, computer.uuid);
+        doStart(parent, app, computer, managerBinder, superScreen, parent::startActivity);
     }
 
     public static void doStart(Activity parent, NvApp app, ComputerDetails computer,

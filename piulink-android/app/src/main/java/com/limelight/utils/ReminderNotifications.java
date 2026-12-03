@@ -8,13 +8,20 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
@@ -152,7 +159,7 @@ public final class ReminderNotifications {
             this.text = text;
             onCancel = cancel;
             this.inPage = inPage;
-            handler.postDelayed(present, 400);
+            handler.postDelayed(present, inPage ? 160 : 400);
             handler.postDelayed(expire, PROGRESS_LIFETIME_MS);
         }
 
@@ -172,6 +179,10 @@ public final class ReminderNotifications {
             }
             if (!ReminderPreferences.shouldShow(owner, topic)) return;
             presented = true;
+            if (inPage) {
+                showInline();
+                return;
+            }
             if (post(owner, id, topic, title, text, true, onCancel != null, false)) {
                 if (onCancel != null) ongoing.put(id, this);
                 removeInline();
@@ -181,29 +192,160 @@ public final class ReminderNotifications {
         }
 
         private void showInline() {
-            FrameLayout content = inPage ? owner.findViewById(R.id.connectionStatusHost) : null;
-            if (content == null) content = owner.findViewById(android.R.id.content);
+            FrameLayout hostSlot = inPage ? owner.findViewById(R.id.connectionStatusHost) : null;
+            boolean floatingCard = hostSlot == null;
+            FrameLayout content = floatingCard ? owner.findViewById(android.R.id.content) : hostSlot;
             if (content == null) return;
             if (inline != null && inline.getParent() != content) removeInline();
             if (inline == null) {
-                inline = new LinearLayout(owner);
-                inline.setGravity(Gravity.CENTER_VERTICAL);
-                inline.setBackgroundColor(0xff202124);
-                inline.setPadding(TouchDialog.dp(owner, 12), 0, 0, 0);
-                label = new TextView(owner);
-                label.setTextColor(0xffffffff);
-                label.setAccessibilityLiveRegion(android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE);
-                inline.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-                if (onCancel != null) {
-                    Button cancel = new Button(owner);
-                    cancel.setText(android.R.string.cancel);
-                    cancel.setOnClickListener(v -> cancel());
-                    inline.addView(cancel);
+                inline = floatingCard ? buildFloatingCard() : buildBannerCard();
+                FrameLayout.LayoutParams position;
+                if (floatingCard) {
+                    int screenWidth = owner.getResources().getDisplayMetrics().widthPixels;
+                    int width = Math.min(TouchDialog.dp(owner, 344), Math.max(TouchDialog.dp(owner, 240), screenWidth - TouchDialog.dp(owner, 40)));
+                    position = new FrameLayout.LayoutParams(width, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+                } else {
+                    position = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP);
+                    position.setMargins(TouchDialog.dp(owner, 14), TouchDialog.dp(owner, 6), TouchDialog.dp(owner, 14), TouchDialog.dp(owner, 8));
                 }
-                FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
                 content.addView(inline, position);
             }
             updateElapsed();
+        }
+
+        private LinearLayout buildFloatingCard() {
+            LinearLayout card = new LinearLayout(owner);
+            card.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0xF218191B);
+            bg.setCornerRadius(TouchDialog.dp(owner, 24));
+            bg.setStroke(Math.max(1, TouchDialog.dp(owner, 1)), 0x2EFFFFFF);
+            card.setBackground(bg);
+            card.setElevation(TouchDialog.dp(owner, 16));
+            int pad = TouchDialog.dp(owner, 20);
+            card.setPadding(pad, pad, pad, pad);
+
+            LinearLayout topRow = new LinearLayout(owner);
+            topRow.setOrientation(LinearLayout.HORIZONTAL);
+            topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            ProgressBar indicator = new ProgressBar(owner);
+            indicator.setIndeterminate(true);
+            indicator.setIndeterminateTintList(ColorStateList.valueOf(owner.getColor(R.color.piulink_blue)));
+            int spinnerSize = TouchDialog.dp(owner, 26);
+            LinearLayout.LayoutParams spinnerParams = new LinearLayout.LayoutParams(spinnerSize, spinnerSize);
+            spinnerParams.setMarginEnd(TouchDialog.dp(owner, 14));
+            topRow.addView(indicator, spinnerParams);
+
+            LinearLayout textColumn = new LinearLayout(owner);
+            textColumn.setOrientation(LinearLayout.VERTICAL);
+            if (!TextUtils.isEmpty(title)) {
+                TextView heading = new TextView(owner);
+                heading.setText(title);
+                heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+                heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                heading.setTextColor(owner.getColor(R.color.piulink_text_primary));
+                heading.setMaxLines(1);
+                heading.setEllipsize(TextUtils.TruncateAt.END);
+                textColumn.addView(heading);
+            }
+            label = new TextView(owner);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            label.setTextColor(owner.getColor(R.color.piulink_text_secondary));
+            label.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            if (!TextUtils.isEmpty(title)) {
+                LinearLayout.LayoutParams subParams = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                subParams.topMargin = TouchDialog.dp(owner, 3);
+                textColumn.addView(label, subParams);
+            } else {
+                textColumn.addView(label);
+            }
+            topRow.addView(textColumn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            card.addView(topRow);
+
+            if (onCancel != null) {
+                Button cancel = styledCancelButton(36, 18);
+                LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, TouchDialog.dp(owner, 36));
+                cancelParams.gravity = Gravity.END;
+                cancelParams.topMargin = TouchDialog.dp(owner, 16);
+                card.addView(cancel, cancelParams);
+            }
+            return card;
+        }
+
+        private LinearLayout buildBannerCard() {
+            LinearLayout card = new LinearLayout(owner);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0xFF1E2023);
+            bg.setCornerRadius(TouchDialog.dp(owner, 18));
+            bg.setStroke(Math.max(1, TouchDialog.dp(owner, 1)), owner.getColor(R.color.piulink_divider));
+            card.setBackground(bg);
+            card.setElevation(TouchDialog.dp(owner, 4));
+            card.setPadding(TouchDialog.dp(owner, 14), TouchDialog.dp(owner, 10),
+                    TouchDialog.dp(owner, 12), TouchDialog.dp(owner, 10));
+
+            ProgressBar indicator = new ProgressBar(owner);
+            indicator.setIndeterminate(true);
+            indicator.setIndeterminateTintList(ColorStateList.valueOf(owner.getColor(R.color.piulink_blue)));
+            int spinnerSize = TouchDialog.dp(owner, 20);
+            LinearLayout.LayoutParams spinnerParams = new LinearLayout.LayoutParams(spinnerSize, spinnerSize);
+            spinnerParams.setMarginEnd(TouchDialog.dp(owner, 12));
+            card.addView(indicator, spinnerParams);
+
+            LinearLayout textColumn = new LinearLayout(owner);
+            textColumn.setOrientation(LinearLayout.VERTICAL);
+            if (!TextUtils.isEmpty(title)) {
+                TextView heading = new TextView(owner);
+                heading.setText(title);
+                heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                heading.setTextColor(owner.getColor(R.color.piulink_text_primary));
+                heading.setMaxLines(1);
+                heading.setEllipsize(TextUtils.TruncateAt.END);
+                textColumn.addView(heading);
+            }
+            label = new TextView(owner);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            label.setTextColor(owner.getColor(R.color.piulink_text_secondary));
+            label.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            textColumn.addView(label);
+            card.addView(textColumn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (onCancel != null) {
+                Button cancel = styledCancelButton(34, 15);
+                LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, TouchDialog.dp(owner, 34));
+                cancelParams.setMarginStart(TouchDialog.dp(owner, 10));
+                card.addView(cancel, cancelParams);
+            }
+            return card;
+        }
+
+        private Button styledCancelButton(int heightDp, int hPadDp) {
+            Button cancel = new Button(owner);
+            cancel.setText(android.R.string.cancel);
+            cancel.setAllCaps(false);
+            cancel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            cancel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            cancel.setTextColor(owner.getColor(R.color.piulink_text_primary));
+            cancel.setMinHeight(0);
+            cancel.setMinimumHeight(0);
+            cancel.setMinWidth(0);
+            cancel.setMinimumWidth(0);
+            cancel.setStateListAnimator(null);
+            int hPad = TouchDialog.dp(owner, hPadDp);
+            cancel.setPadding(hPad, 0, hPad, 0);
+            GradientDrawable pill = new GradientDrawable();
+            pill.setColor(0xFF2B2E33);
+            pill.setCornerRadius(TouchDialog.dp(owner, heightDp / 2 + 1));
+            pill.setStroke(Math.max(1, TouchDialog.dp(owner, 1)), 0xFF3C4046);
+            cancel.setBackground(pill);
+            cancel.setOnClickListener(v -> cancel());
+            return cancel;
         }
 
         private void updateElapsed() {

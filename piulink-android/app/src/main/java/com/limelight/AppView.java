@@ -764,7 +764,8 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
             Toast.makeText(this, R.string.pc_choose_desktop, Toast.LENGTH_LONG).show();
             return;
         }
-        openStreamTarget(target, runningApp, getIntent().getBooleanExtra(Game.EXTRA_SUPER_SCREEN, false));
+        openStreamTarget(target, runningApp, getIntent().getBooleanExtra(Game.EXTRA_SUPER_SCREEN,
+                com.limelight.piulink.MonitorSelection.isSuperScreenPreferred(this, uuidString)));
     }
 
     private NvApp findPublishedDesktop(List<NvApp> apps) {
@@ -791,7 +792,9 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
     }
 
     private void openStreamTarget(NvApp target, int running) {
-        openStreamTarget(target, running, false);
+        boolean superScreen = target != null && target.hasDesktopName()
+                && com.limelight.piulink.MonitorSelection.isSuperScreenPreferred(this, uuidString);
+        openStreamTarget(target, running, superScreen);
     }
 
     private void openStreamTarget(NvApp target, int running, boolean superScreen) {
@@ -808,7 +811,9 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
             com.limelight.piulink.ssh.ComputerSsh.openSsh(this, computer, false);
             return;
         }
-        startStreamApp(app.app, 0, false);
+        boolean superScreen = app.app != null && app.app.hasDesktopName()
+                && com.limelight.piulink.MonitorSelection.isSuperScreenPreferred(this, uuidString);
+        startStreamApp(app.app, 0, superScreen);
     }
 
     private void startStreamApp(NvApp app, int confirmedRunningAppId, boolean superScreen) {

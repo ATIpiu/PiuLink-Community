@@ -474,11 +474,19 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
         pcGridAdapter = new PcGridAdapter(this, PreferenceConfiguration.readPreferences(this),
                 UiHelper.isTouchscreenClient(this) ? this::autoOpenDesktop : null, this::openHost,
-                computer -> new TouchDialog(this).setTitle(R.string.pc_super_screen)
-                        .setMessage(getString(R.string.privacy_screen_prompt, computer.name))
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .setPositiveButton(R.string.pc_super_screen, (dialog, which) ->
-                                doAppList(computer, false, false, true, 0, true)).show(),
+                computer -> {
+                    if (com.limelight.piulink.MonitorSelection.isSuperScreenPreferred(this, computer.uuid)) {
+                        doAppList(computer, false, false, true, 0, true);
+                        return;
+                    }
+                    new TouchDialog(this).setTitle(R.string.pc_super_screen)
+                            .setMessage(getString(R.string.privacy_screen_prompt, computer.name))
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .setPositiveButton(R.string.pc_super_screen, (dialog, which) -> {
+                                com.limelight.piulink.MonitorSelection.setSuperScreenPreferred(this, computer.uuid, true);
+                                doAppList(computer, false, false, true, 0, true);
+                            }).show();
+                },
                 computer -> openSavedDesktop(computer, true));
         pcGridAdapter.setDeviceActions(this::showComputerActions);
 
@@ -1123,7 +1131,8 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
     private void doAppList(ComputerDetails computer, boolean newlyPaired, boolean showHiddenGames,
                            boolean openDesktop, int tvAppId) {
-        doAppList(computer, newlyPaired, showHiddenGames, openDesktop, tvAppId, false);
+        boolean superScreen = openDesktop && com.limelight.piulink.MonitorSelection.isSuperScreenPreferred(this, computer.uuid);
+        doAppList(computer, newlyPaired, showHiddenGames, openDesktop, tvAppId, superScreen);
     }
 
     private void doAppList(ComputerDetails computer, boolean newlyPaired, boolean showHiddenGames,

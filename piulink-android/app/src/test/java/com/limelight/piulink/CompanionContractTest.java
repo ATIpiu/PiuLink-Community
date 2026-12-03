@@ -198,4 +198,30 @@ public class CompanionContractTest {
         try { DisplayInventoryClient.buildSelection("display", false, 0, 0, 110); fail("Invalid scale accepted"); }
         catch (java.io.IOException expected) { }
     }
+
+    @Test public void virtualCaptureDesktopResizeAndPreferredModePreserveResolution() throws Exception {
+        JSONObject modernVirtualResize = new JSONObject()
+                .put("captureDesktop", new JSONObject().put("key", "vdd-1")
+                        .put("current", new JSONObject().put("width", 2560).put("height", 1440).put("fps", 120)))
+                .put("outputs", new JSONArray()
+                        .put(new JSONObject().put("key", "phys-1").put("virtual", false).put("capture", false))
+                        .put(new JSONObject().put("key", "vdd-1").put("virtual", true).put("capture", true)));
+        assertTrue(SessionDisplayControls.isVirtualDesktopResult(modernVirtualResize, "vdd-1"));
+        assertTrue(SessionDisplayControls.isVirtualDesktopResult(modernVirtualResize, ""));
+
+        JSONObject physicalResize = new JSONObject()
+                .put("captureDesktop", new JSONObject().put("key", "phys-1")
+                        .put("current", new JSONObject().put("width", 1920).put("height", 1080).put("fps", 60)))
+                .put("outputs", new JSONArray()
+                        .put(new JSONObject().put("key", "phys-1").put("virtual", false).put("capture", true)));
+        assertFalse(SessionDisplayControls.isVirtualDesktopResult(physicalResize, "phys-1"));
+
+        java.util.List<DisplayInventoryClient.Mode> modes = java.util.Arrays.asList(
+                new DisplayInventoryClient.Mode(1920, 1080, 60),
+                new DisplayInventoryClient.Mode(2560, 1440, 60),
+                new DisplayInventoryClient.Mode(2560, 1440, 90));
+        DisplayInventoryClient.Mode chosen = MonitorSelection.selectPreferredVirtualMode("2560x1440", 120, modes);
+        assertEquals("2560x1440", chosen.resolution());
+        assertEquals(90, chosen.fps);
+    }
 }

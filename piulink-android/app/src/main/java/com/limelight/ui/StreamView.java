@@ -108,9 +108,25 @@ public class StreamView extends SurfaceView {
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI |
                 EditorInfo.IME_FLAG_NO_FULLSCREEN;
 
+        outAttrs.initialSelStart = 0;
+        outAttrs.initialSelEnd = 0;
         final long generation = ++inputGeneration;
         return new BaseInputConnection(this, false) {
             private boolean current() { return textInputEnabled && generation == inputGeneration; }
+
+            @Override
+            public android.view.inputmethod.ExtractedText getExtractedText(
+                    android.view.inputmethod.ExtractedTextRequest request, int flags) {
+                if (!current()) return null;
+                android.view.inputmethod.ExtractedText extracted = new android.view.inputmethod.ExtractedText();
+                extracted.text = "";
+                extracted.startOffset = 0;
+                extracted.partialStartOffset = -1;
+                extracted.partialEndOffset = -1;
+                extracted.selectionStart = 0;
+                extracted.selectionEnd = 0;
+                return extracted;
+            }
 
             @Override public void closeConnection() {
                 if (generation == inputGeneration) invalidateInputSession();
