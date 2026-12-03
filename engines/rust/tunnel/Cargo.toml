@@ -19,6 +19,7 @@ path = "src/bin/piulink-update-map.rs"
 
 [dependencies]
 aes-gcm = "0.10"
+async-trait = "0.1"
 base64 = "0.22"
 flate2 = "1"
 hkdf = "0.12"
@@ -47,4 +48,7 @@ zeroize = "1"
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_IO"] }
 

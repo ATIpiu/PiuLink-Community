@@ -13,7 +13,13 @@ New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
 if (-not $cargo) { $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
 
-$stage = Join-Path $repoRoot 'work\rust-tunnel-target'
+$stage = if (-not [string]::IsNullOrWhiteSpace($env:PIULINK_RUST_CACHE_ROOT)) {
+    Join-Path $env:PIULINK_RUST_CACHE_ROOT 'tunnel'
+} elseif (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    $env:CARGO_TARGET_DIR
+} else {
+    Join-Path $repoRoot 'work\rust-tunnel-target'
+}
 & $cargo build --release --locked --manifest-path (Join-Path $tunnelRoot 'Cargo.toml') --bin piulink-direct --target-dir $stage
 if ($LASTEXITCODE -ne 0) {
     throw "Rust piulink-direct build failed ($LASTEXITCODE)."

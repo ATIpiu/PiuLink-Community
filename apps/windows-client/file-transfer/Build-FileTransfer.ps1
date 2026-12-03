@@ -15,7 +15,13 @@ $cargoPath = (Get-Command cargo.exe -ErrorAction SilentlyContinue).Source
 if (!$cargoPath) { $cargoPath = Join-Path $env:USERPROFILE '.cargo/bin/cargo.exe' }
 if (!(Test-Path -LiteralPath $cargoPath)) { throw 'Rust Cargo is required to build Windows file transfer.' }
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-$targetDirectory = Join-Path $repoRoot 'artifacts/windows-file-transfer-native'
+$targetDirectory = if (-not [string]::IsNullOrWhiteSpace($env:PIULINK_RUST_CACHE_ROOT)) {
+    Join-Path $env:PIULINK_RUST_CACHE_ROOT 'file-transfer'
+} elseif (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    $env:CARGO_TARGET_DIR
+} else {
+    Join-Path $repoRoot 'artifacts/windows-file-transfer-native'
+}
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
 $vcvars = 'C:\BuildTools\VC\Auxiliary\Build\vcvarsall.bat'
 if (!(Test-Path -LiteralPath $vcvars)) {

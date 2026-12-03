@@ -366,6 +366,42 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows P2P 双栈打洞与 STUN 超时修复",
+    tag: "windows-0.2.242",
+    date: "2026-12-03",
+    changes: [
+      "为物理网卡恢复 IPv4 + IPv6 双栈 ICE 协商（共用凭据、无虚拟网卡与废弃 IPv6 污染），解决手机对称 NAT 场景下仅 IPv4 无法直连的问题。",
+      "将 STUN 探测重试窗口放宽至 350–900ms 并在超时错误中报告按地址族与候选类型汇总（不含 IP 或凭据）。",
+    ],
+  },
+  {
+    title: "Android VPN 绕过双栈直连与握手稳定性修复",
+    tag: "android-0.3.360",
+    date: "2026-12-03",
+    changes: [
+      "为绕过 VPN 的绑定网络通道补充 IPv6 绑定直连能力，并结合 STUN 超时放宽提升跨网与 4G/5G 环境首次 P2P 成功率。",
+      "延续纯 Rust 原生库全量 JNI 导出与无外部代理穿透路径。",
+    ],
+  },
+  {
+    title: "Windows P2P 直连稳定性修复",
+    tag: "windows-0.2.241",
+    date: "2026-12-03",
+    changes: [
+      "修复存在系统代理 / TUN 虚拟网卡或收到 UDP ICMP 不可达响应时，ICE 接收循环退出与 STUN 获取代理出口 IP 导致的直连超时。",
+      "Host 安装程序新增 piulink-direct.exe UDP 防火墙放行规则，并过滤 Tailscale、Clash/Meta 等虚拟网卡候选。",
+    ],
+  },
+  {
+    title: "Android VPN 绕过与纯 Rust 核心直连修复",
+    tag: "android-0.3.359",
+    date: "2026-12-03",
+    changes: [
+      "修复开启手机 VPN 时物理网卡直接发起 RFC 5389 STUN 探测失效并回落高延迟代理的问题，缩短 ICE 检测等待。",
+      "修复 android_setsocknetwork 错误码判定，并在纯 Rust 原生库中完整导出 NativeTunnel JNI 接口。",
+    ],
+  },
+  {
     title: "Windows 纯 Rust 引擎与原生控制端统一",
     tag: "windows-0.2.240",
     date: "2026-12-03",

@@ -1,5 +1,7 @@
 # Build outputs and local state
 bin/
+!**/src/bin/
+!**/src/bin/**
 obj/
 target/
 __pycache__/

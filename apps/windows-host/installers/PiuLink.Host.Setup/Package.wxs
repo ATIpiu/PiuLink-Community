@@ -209,6 +209,12 @@
                                         Protocol="tcp"
                                         Profile="all"
                                         Scope="any" />
+            <firewall:FirewallException Id="DirectTunnelUdpFirewallException"
+                                        Name="PiuLink direct P2P tunnel"
+                                        Program="[INSTALLFOLDER]piulink-direct.exe"
+                                        Protocol="udp"
+                                        Profile="all"
+                                        Scope="any" />
             <RegistryValue Root="HKLM"
                            Key="Software\ATIPiu Labs\PiuLink Host"
                            Name="DisplayCompanionFirewall"
