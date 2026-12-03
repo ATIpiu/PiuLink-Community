@@ -308,6 +308,17 @@ fn read_access_msg<T: DeserializeOwned, R: Read>(r: &mut R) -> Result<T, std::io
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AccessReply {
+    #[serde(alias = "status", default)]
+    status: String,
+    #[serde(alias = "method")]
+    method: Option<String>,
+    #[serde(alias = "launchPermit")]
+    launch_permit: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn authorize_device(
     host: &str,
@@ -421,35 +432,26 @@ pub fn authorize_device_at(
     tls.flush().map_err(|e| e.to_string())?;
 
     let wait_start = std::time::Instant::now();
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Reply {
-        #[serde(alias = "status", default)]
-        status: String,
-        #[serde(alias = "method", default)]
-        method: String,
-        #[serde(alias = "launchPermit", default)]
-        launch_permit: String,
-    }
-    match read_access_msg::<Reply, _>(&mut tls) {
+    match read_access_msg::<AccessReply, _>(&mut tls) {
         Ok(reply) => {
+            let permit = reply.launch_permit.unwrap_or_default();
             let mut grant = AccessGrant {
-                status: reply.status.clone(),
-                method: reply.method,
+                status: reply.status,
+                method: reply.method.unwrap_or_default(),
                 certificate: Vec::new(),
                 permit: String::new(),
             };
-            if reply.status == "Authorized" {
-                if !valid_pin(&reply.launch_permit) {
+            if grant.status == "Authorized" {
+                if !valid_pin(&permit) {
                     return Err("invalid Host permit".into());
                 }
                 let peer_certs = tls
                     .conn
                     .peer_certificates()
                     .ok_or_else(|| "missing Host certificate".to_string())?;
-                grant.permit = reply.launch_permit;
+                grant.permit = permit;
                 grant.certificate = peer_certs[0].as_ref().to_vec();
-            } else if !reply.launch_permit.is_empty() {
+            } else if !permit.is_empty() {
                 return Err("unexpected Host permit".into());
             }
             Ok(grant)
@@ -1105,6 +1107,32 @@ pub fn start_invite(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_rejections_keep_the_host_status_when_grant_fields_are_null() {
+        for status in ["PasswordRequired", "Declined", "InviteRequired"] {
+            let body = serde_json::json!({"status": status, "method": null, "launchPermit": null});
+            let reply: AccessReply = serde_json::from_value(body).unwrap();
+            assert_eq!(reply.status, status);
+            assert_eq!(reply.method, None);
+            assert_eq!(reply.launch_permit, None);
+        }
+    }
+
+    #[test]
+    fn windows_authorization_accepts_pascal_case_and_omitted_rejection_fields() {
+        let permit = "A".repeat(64);
+        let body = serde_json::json!({"Status": "Authorized", "Method": "owner", "LaunchPermit": permit});
+        let reply: AccessReply = serde_json::from_value(body).unwrap();
+        assert_eq!(reply.status, "Authorized");
+        assert_eq!(reply.method.as_deref(), Some("owner"));
+        assert_eq!(reply.launch_permit.as_deref(), Some(permit.as_str()));
+
+        let reply: AccessReply = serde_json::from_str(r#"{"Status":"PasswordRequired"}"#).unwrap();
+        assert_eq!(reply.status, "PasswordRequired");
+        assert_eq!(reply.method, None);
+        assert_eq!(reply.launch_permit, None);
+    }
 
     #[test]
     fn parses_active_windows_and_mac_outputs_and_inactive_super_screen() {
