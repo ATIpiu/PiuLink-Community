@@ -366,6 +366,24 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows P2P 直连稳定性修复",
+    tag: "windows-0.2.241",
+    date: "2026-12-03",
+    changes: [
+      "修复存在系统代理 / TUN 虚拟网卡或收到 UDP ICMP 不可达响应时，ICE 接收循环退出与 STUN 获取代理出口 IP 导致的直连超时。",
+      "Host 安装程序新增 piulink-direct.exe UDP 防火墙放行规则，并过滤 Tailscale、Clash/Meta 等虚拟网卡候选。",
+    ],
+  },
+  {
+    title: "Android VPN 绕过与纯 Rust 核心直连修复",
+    tag: "android-0.3.359",
+    date: "2026-12-03",
+    changes: [
+      "修复开启手机 VPN 时物理网卡直接发起 RFC 5389 STUN 探测失效并回落高延迟代理的问题，缩短 ICE 检测等待。",
+      "修复 android_setsocknetwork 错误码判定，并在纯 Rust 原生库中完整导出 NativeTunnel JNI 接口。",
+    ],
+  },
+  {
     title: "Windows 纯 Rust 引擎与原生控制端统一",
     tag: "windows-0.2.240",
     date: "2026-12-03",
