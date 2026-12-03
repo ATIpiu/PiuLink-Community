@@ -1133,7 +1133,6 @@ dependencies = [
  "sha2",
  "subtle",
  "time",
- "x509-parser",
  "zeroize",
 ]
 
@@ -1163,6 +1162,7 @@ dependencies = [
  "hmac",
  "httparse",
  "jni",
+ "libc",
  "quinn",
  "rand 0.8.8",
  "rcgen",
