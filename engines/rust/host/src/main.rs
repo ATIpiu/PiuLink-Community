@@ -353,8 +353,14 @@ impl Host {
                 let bytes = self
                     .catalog
                     .artwork(q.get("appid").and_then(|s| app_catalog::parse_app_id(s).ok()));
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
-                stream.write_all(&bytes)?;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let mut payload = Vec::with_capacity(head.len() + bytes.len());
+                payload.extend_from_slice(head.as_bytes());
+                payload.extend_from_slice(&bytes);
+                stream.write_all(&payload)?;
                 stream.flush()?;
                 return Ok(());
             }
@@ -434,7 +440,12 @@ impl Host {
         let xml = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"{code}\">{body}</root>"
         );
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",xml.len(),xml)?;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            xml.len(),
+            xml
+        );
+        stream.write_all(response.as_bytes())?;
         stream.flush()?;
         Ok(())
     }
@@ -442,10 +453,16 @@ impl Host {
     fn serve(&self, mut socket: TcpStream, secure: bool) -> Result<()> {
         let peer = HostAddress::from(socket.peer_addr()?);
         let local = HostAddress::from(socket.local_addr()?);
+        let _ = socket.set_nodelay(true);
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         if !secure {
-            return self.request(&mut socket, peer, local, None);
+            let res = self.request(&mut socket, peer, local, None);
+            thread::sleep(Duration::from_millis(25));
+            let _ = socket.shutdown(std::net::Shutdown::Write);
+            let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
+            let _ = socket.read(&mut [0u8; 64]);
+            return res;
         }
         let (tls, paired) = self.identity.tls()?;
         let mut conn = ServerConnection::new(tls)?;
@@ -464,6 +481,10 @@ impl Host {
         self.request(&mut tls_stream, peer, local, Some(&owner))?;
         tls_stream.conn.send_close_notify();
         tls_stream.flush()?;
+        thread::sleep(Duration::from_millis(25));
+        let _ = tls_stream.sock.shutdown(std::net::Shutdown::Write);
+        let _ = tls_stream.sock.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = tls_stream.sock.read(&mut [0u8; 64]);
         Ok(())
     }
 

@@ -320,6 +320,8 @@ public final class LocalCursorEmulatorDeviceTest {
         assertEquals(View.GONE, (int) onMain(instrumentation, overlay::getVisibility));
 
         handle.click();
+        var connTab = device.wait(Until.findObject(By.text(stream.getString(R.string.stream_tab_connection))), 3_000);
+        if (connTab != null) connTab.click();
         var label = By.text(stream.getString(R.string.title_enable_perf_overlay));
         var performance = device.wait(Until.findObject(label), 3_000);
         assertNotNull("The performance switch should be visible in the left menu", performance);

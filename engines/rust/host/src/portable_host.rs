@@ -238,24 +238,29 @@ impl PortableHost {
             403 => "Forbidden",
             _ => "Not Found",
         };
-        write!(
-            stream,
+        let response = format!(
             "HTTP/1.1 {code} {status_text}\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             xml.len(),
             xml
-        )?;
+        );
+        stream.write_all(response.as_bytes())?;
         stream.flush()?;
         Ok(())
     }
 
     fn serve_socket(self: &Arc<Self>, socket: TcpStream, secure: bool) -> Result<()> {
+        let _ = socket.set_nodelay(true);
         socket.set_read_timeout(Some(Duration::from_secs(10)))?;
         socket.set_write_timeout(Some(Duration::from_secs(10)))?;
         let peer = socket.peer_addr()?;
         let local = socket.local_addr()?;
         if !secure {
             let mut s = socket;
-            return self.serve_http_request(&mut s, peer, local, None);
+            let res = self.serve_http_request(&mut s, peer, local, None);
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.read(&mut [0u8; 64]);
+            return res;
         }
         let (tls_cfg, _) = self.identity.tls()?;
         let conn = ServerConnection::new(tls_cfg)?;
@@ -266,7 +271,13 @@ impl PortableHost {
             .peer_certificates()
             .and_then(|c| c.first())
             .map(|c| c.as_ref().to_vec());
-        self.serve_http_request(&mut tls_stream, peer, local, peer_cert.as_deref())
+        self.serve_http_request(&mut tls_stream, peer, local, peer_cert.as_deref())?;
+        tls_stream.conn.send_close_notify();
+        tls_stream.flush()?;
+        let _ = tls_stream.sock.shutdown(std::net::Shutdown::Write);
+        let _ = tls_stream.sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = tls_stream.sock.read(&mut [0u8; 64]);
+        Ok(())
     }
 
     fn serve_rtsp_loop(self: Arc<Self>, listener: TcpListener) {
@@ -365,6 +376,7 @@ impl PortableHost {
                     rtsp_record::seal(&key, true, host_seq, &mut out);
                     stream.write_all(&out)?;
                     stream.flush()?;
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                     self.spawn_portable_media(
                         key,
                         width,
@@ -375,6 +387,8 @@ impl PortableHost {
                         video_port,
                         stopped,
                     );
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.read(&mut [0u8; 64]);
                     return Ok(());
                 }
                 _ => (String::new(), String::new()),

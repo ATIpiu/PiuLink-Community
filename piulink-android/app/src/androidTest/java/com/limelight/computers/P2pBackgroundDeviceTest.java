@@ -34,8 +34,8 @@ import java.net.URL;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 
-import mobile.Mobile;
-import mobile.Session;
+import com.limelight.piulink.NativeTunnel;
+import com.limelight.piulink.NativeTunnel.Session;
 
 /** Uses an isolated rendezvous peer, then checks the original QUIC session from behind Home. */
 @RunWith(AndroidJUnit4.class)
@@ -68,7 +68,7 @@ public final class P2pBackgroundDeviceTest {
                     .put("tcpPorts", new JSONArray(java.util.List.of(49884, 49889, 49910)))
                     .put("udpPorts", new JSONArray(java.util.List.of(49898, 49899, 49900, 49910)))
                     .put("lease", lease);
-            session = Mobile.start(config.toString());
+            session = NativeTunnel.start(config.toString());
             assertNotNull(session);
             assertTrue(session.alive());
             String peer = session.peerAddress();
@@ -80,7 +80,7 @@ public final class P2pBackgroundDeviceTest {
             AddressTuple address = new AddressTuple(listener, 49889);
             registerFixturePath(context, session, hostId, address);
             registered = true;
-            DirectInviteTunnel.retainVerified(context, hostId, address);
+            DirectInviteTunnel.retainVerified(context, hostId, address, "source");
             assertTrue("Foreground service for the P2P path should be active",
                     waitForService(device, context, true));
             assertTrue(device.pressHome());

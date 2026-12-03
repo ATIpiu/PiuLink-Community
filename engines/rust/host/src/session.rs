@@ -1053,7 +1053,13 @@ impl Transport {
                 self.control.activate()?;
             }
             socket.write_all(&record)?;
-            drop(socket);
+            socket.flush()?;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(25));
+                let _ = socket.shutdown(std::net::Shutdown::Write);
+                let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
+                let _ = socket.read(&mut [0u8; 64]);
+            });
             if play {
                 drop(listener);
                 if let Some(desktop) = &self.desktop {
