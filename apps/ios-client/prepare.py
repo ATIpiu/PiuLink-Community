@@ -65,6 +65,7 @@ def main():
         apply_patch("manual-host-port")
         apply_patch("focus-added-host")
         apply_patch("prepair-companion-route", "--unidiff-zero")
+        apply_patch("host-reachability")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m"):
