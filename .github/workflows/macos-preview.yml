@@ -51,7 +51,13 @@ jobs:
             lipo "$host/Contents/MacOS/PiuLinkHost" -verify_arch "$arch"
             lipo "$host/Contents/MacOS/PiuLinkCapture" -verify_arch "$arch"
             lipo "$host/Contents/MacOS/PiuLinkAudioCapture" -verify_arch "$arch"
+            lipo "$app/Contents/Resources/managed/piulink-direct" -verify_arch "$arch"
+            codesign --verify --strict "$app/Contents/Resources/managed/piulink-direct"
             codesign --verify --strict "$host"
+            if [ "$arch" = "$(uname -m)" ]; then
+              python3 apps/macos-client/tests/host-loopback.py "$app" --headless \
+                --ipv6 --verify-audio --verify-protected-access
+            fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
