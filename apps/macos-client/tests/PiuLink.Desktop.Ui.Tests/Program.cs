@@ -373,10 +373,24 @@ internal static class Program
             Field<ComboBox>("hosts").SelectedIndex = 0;
             Check(Field<ComboBox>("apps").SelectedItem is null && !Field<Button>("connect").IsEnabled,
                 "switching back does not restore the rejected host's stale list");
-            Check((await repository.LoadAsync(token)).Single(item => item.Id == profile.Id)
-                .RecentApplications?.SequenceEqual(["Desktop"]) == true, "authorization rejection preserves saved app history");
+            var stored = (await repository.LoadAsync(token)).Single(item => item.Id == profile.Id);
+            Check(stored.RecentApplications?.SequenceEqual(["Desktop"]) == true,
+                "authorization rejection preserves saved app history");
+            Check(stored.AppAuthorizationRequired, "authorization rejection is saved for the next launch");
         }
         finally { window.Close(); }
+
+        var reopened = (MainWindow)Activator.CreateInstance(typeof(MainWindow),
+            BindingFlags.Instance | BindingFlags.NonPublic, null, [repository], null)!;
+        try
+        {
+            reopened.Show();
+            await WaitAsync(() => reopened.GetVisualDescendants().OfType<Button>().Any(button =>
+                Equals(button.Content, "刷新应用") && button.IsEffectivelyEnabled), token);
+            var connect = reopened.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "开始串流"));
+            Check(!connect.IsEnabled, "relaunch keeps a host with rejected authorization from starting a cached app");
+        }
+        finally { reopened.Close(); }
     }
 
     private static async Task CheckEmptyMacLandingAsync(string directory, CancellationToken token)

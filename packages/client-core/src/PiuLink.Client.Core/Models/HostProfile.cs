@@ -11,7 +11,8 @@ public sealed record HostProfile(
     string[]? RecentApplications = null,
     string? MacAddress = null,
     string? InviteLink = null,
-    string? AccessHostKey = null);
+    string? AccessHostKey = null,
+    bool AppAuthorizationRequired = false);
 
 public sealed record HostProbeResult(
     bool IsReachable,

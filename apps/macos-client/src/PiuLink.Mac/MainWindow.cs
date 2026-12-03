@@ -58,7 +58,6 @@ public sealed partial class MainWindow : Window
     private readonly Button refreshDisplays;
 
     private List<HostProfile> saved = [];
-    private readonly HashSet<Guid> hostsRequiringAppAuthorization = [];
     private (Guid HostId, HostEndpoint Endpoint, string Permit, long Issued)? pendingPermit;
     private bool loaded;
     private bool busy;
@@ -266,7 +265,7 @@ public sealed partial class MainWindow : Window
             if (hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count)
             {
                 var host = SelectedHost();
-                var recent = hostsRequiringAppAuthorization.Contains(host.Id) ? [] : host.RecentApplications?
+                var recent = OperatingSystem.IsMacOS() && host.AppAuthorizationRequired ? [] : host.RecentApplications?
                     .Where(n => !string.IsNullOrWhiteSpace(n) && !n.StartsWith('-'))
                     .Distinct(StringComparer.Ordinal).ToArray() ?? [];
                 apps.ItemsSource = recent;
@@ -754,7 +753,7 @@ public sealed partial class MainWindow : Window
             {
                 if (justAuthorized)
                 {
-                    RequireAppAuthorization(host.Id);
+                    await SetAppAuthorizationRequiredAsync(host.Id, true);
                     throw;
                 }
                 existingPairRejected = true;
@@ -763,7 +762,7 @@ public sealed partial class MainWindow : Window
         }
         if (enrollment == UnixDeviceAccessEnrollment.Required || existingPairRejected)
         {
-            RequireAppAuthorization(host.Id);
+            await SetAppAuthorizationRequiredAsync(host.Id, true);
             string message = existingPairRejected
                 ? $"「{host.Name}」未接受这台 Mac 的现有配对。重新授权后可读取应用列表。"
                 : $"请先获得「{host.Name}」的授权，再读取它的应用列表。";
@@ -788,21 +787,28 @@ public sealed partial class MainWindow : Window
                 names = await ReadPairedApps();
             }
         }
-        hostsRequiringAppAuthorization.Remove(host.Id);
+        await SetAppAuthorizationRequiredAsync(host.Id, false);
         apps.ItemsSource = names;
         apps.SelectedItem = names.FirstOrDefault(n => n == selected) ?? names.FirstOrDefault();
         status.Text = names.Count > 0 ? "选择应用即可连接。" : "主机尚未发布应用，请在 Host 中检查应用设置。";
     }
 
-    private void RequireAppAuthorization(Guid hostId)
+    private async Task SetAppAuthorizationRequiredAsync(Guid hostId, bool required)
     {
-        hostsRequiringAppAuthorization.Add(hostId);
-        if (hosts.SelectedIndex >= 0 && SelectedHost().Id == hostId)
+        int index = saved.FindIndex(host => host.Id == hostId);
+        if (index < 0 || saved[index].AppAuthorizationRequired == required) return;
+        saved[index] = saved[index] with { AppAuthorizationRequired = required };
+        if (required && hosts.SelectedIndex >= 0 && SelectedHost().Id == hostId)
         {
             accessNotice.IsVisible = false;
             apps.ItemsSource = null;
             apps.SelectedIndex = -1;
             UpdateControls();
+        }
+        try { await repository.SaveAsync(saved, lifetime.Token); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            await LocalLog.WriteAsync("Could not save host app authorization state: " + error.Message);
         }
     }
 
