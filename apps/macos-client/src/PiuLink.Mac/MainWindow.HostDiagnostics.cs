@@ -68,10 +68,14 @@ public sealed partial class MainWindow
                 int count => $"检测到 {count} 块活动屏幕",
                 null => "无法读取屏幕状态"
             };
-            summary.Text = result.Connection == MacHostLocalConnection.Ready && result.AdminReady == true &&
-                result.CompanionReady == true && result.ActiveDisplays > 0
-                ? "本机必要检查已通过。"
-                : "请查看以下检查结果。";
+            bool streamReady = result.Connection == MacHostLocalConnection.Ready && result.AdminReady == true &&
+                result.CompanionReady == true && result.ActiveDisplays > 0;
+            summary.Text = !streamReady ? "本机串流尚未就绪，请查看以下检查结果。" : result.InputAllowed switch
+            {
+                true => "本机串流已就绪，远程键鼠已获授权。",
+                false => "本机串流已就绪。远程键鼠仍需辅助功能授权。",
+                null => "本机串流已就绪。尚未确认远程键鼠权限。"
+            };
 
             static string Describe(bool? value, string yes, string no) => value switch
             {
