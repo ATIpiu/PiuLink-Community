@@ -36,10 +36,10 @@ public sealed partial class MainWindow
     }
 
     private HostMenuBar? CreateHostMenuBar(Action showHost, Func<Task> startHost, Func<Task> stopHost,
-        Func<Task> disconnectSession, Action openInvites)
+        Func<Task> disconnectSession, Action openInvites, Action<string> reportError)
     {
         if (!OperatingSystem.IsMacOS()) return null;
-        var menu = new HostMenuBar(this, showHost, startHost, stopHost, disconnectSession, openInvites);
+        var menu = new HostMenuBar(this, showHost, startHost, stopHost, disconnectSession, openInvites, reportError);
         Opened += async (_, _) =>
         {
             try { menu.Attach(); }
@@ -61,6 +61,7 @@ public sealed partial class MainWindow
         private readonly Func<Task> stopHost;
         private readonly Func<Task> disconnectSession;
         private readonly Action openInvites;
+        private readonly Action<string> reportError;
 
         private readonly NativeMenuItem status = new() { IsEnabled = false };
         private readonly NativeMenuItem hostAction = new();
@@ -74,7 +75,7 @@ public sealed partial class MainWindow
         private bool disposed;
 
         internal HostMenuBar(MainWindow owner, Action showHost, Func<Task> startHost, Func<Task> stopHost,
-            Func<Task> disconnectSession, Action openInvites)
+            Func<Task> disconnectSession, Action openInvites, Action<string> reportError)
         {
             this.owner = owner;
             this.showHost = showHost;
@@ -82,6 +83,7 @@ public sealed partial class MainWindow
             this.stopHost = stopHost;
             this.disconnectSession = disconnectSession;
             this.openInvites = openInvites;
+            this.reportError = reportError;
         }
 
         internal void Attach()
@@ -195,7 +197,7 @@ public sealed partial class MainWindow
                 if (!disposed)
                 {
                     RevealHost();
-                    owner.status.Text = "菜单栏操作未完成。请在「本机被控」查看主机状态。";
+                    reportError("菜单栏操作未完成。请检查主机状态。");
                 }
             }
             finally

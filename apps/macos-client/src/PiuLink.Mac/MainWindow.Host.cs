@@ -128,6 +128,15 @@ public sealed partial class MainWindow
         CaptureDisplayChoice[] availableDisplays = [];
         Task? captureRefresh = null;
         RadioButton? deviceSection = null;
+        var hostFeedback = HostHint(string.Empty);
+        var hostFeedbackCard = new Border { Classes = { "host-session" }, Child = hostFeedback, IsVisible = false };
+        Avalonia.Automation.AutomationProperties.SetLiveSetting(hostFeedback, Avalonia.Automation.AutomationLiveSetting.Polite);
+        void SetHostFeedback(string? message)
+        {
+            if (closed) return;
+            hostFeedback.Text = message;
+            hostFeedbackCard.IsVisible = !string.IsNullOrEmpty(message);
+        }
         HostMenuBar? hostMenu = null;
         hostMenu = CreateHostMenuBar(
             () => { if (macHostRoute is { } route) route.IsChecked = true; },
@@ -139,7 +148,7 @@ public sealed partial class MainWindow
                 if (deviceSection is not { } deviceRoute) return;
                 deviceRoute.IsChecked = true;
                 Dispatcher.UIThread.Post(() => inviteCard.BringIntoView());
-            });
+            }, SetHostFeedback);
 
         void RefreshHostState()
         {
@@ -541,6 +550,7 @@ public sealed partial class MainWindow
             var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
             if (start && (selectedDisplay is not { Available: true } || (useConfiguredMedia && !microphone.CanStart))) return;
             string? microphoneDeviceId = useConfiguredMedia ? microphone.DeviceId : null;
+            SetHostFeedback(null);
             changing = true;
             ++hostPermissionsRevision;
             inputAccessAllowed = null;
@@ -632,18 +642,19 @@ public sealed partial class MainWindow
             string? code = pin.Text;
             string? request = displayedRequest;
             if (!pairDevice.IsEnabled || code is null || request is null) return;
+            SetHostFeedback(null);
             submitting = true;
             pin.Text = string.Empty;
             RefreshHostState();
             try
             {
                 await host.SubmitPinAsync(request, code, lifetime.Token);
-                if (!closed) status.Text = "已发送配对码。请在客户端查看配对结果。";
+                SetHostFeedback("已发送配对码。请在客户端查看配对结果。");
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             catch (Exception error)
             {
-                if (!closed) status.Text = "无法提交配对码：" + error.Message;
+                SetHostFeedback("无法提交配对码：" + error.Message);
             }
             finally
             {
@@ -654,13 +665,14 @@ public sealed partial class MainWindow
 
         async Task OpenHostItemAsync(Func<Task<bool>> open, string failure)
         {
+            SetHostFeedback(null);
             try
             {
-                if (!await open() && !closed) status.Text = failure;
+                if (!await open()) SetHostFeedback(failure);
             }
             catch (Exception error)
             {
-                if (!closed) status.Text = failure + " " + error.Message;
+                SetHostFeedback(failure + " " + error.Message);
             }
         }
 
@@ -842,6 +854,7 @@ public sealed partial class MainWindow
             Dispatcher.UIThread.Post(() => { pin.BringIntoView(); pin.Focus(); });
         };
         page.Children.Add(liveSession);
+        page.Children.Add(hostFeedbackCard);
         page.Children.Add(pendingPairing);
         page.Children.Add(toolbar);
         page.Children.Add(content);
