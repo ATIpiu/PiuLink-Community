@@ -47,9 +47,11 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
              emit_recovery() {{ {} ; }}\ntrap emit_recovery USR1\n{};;\n\
              '--display-id 123 --framed --width 1600 --height 900 --fps 58 --bitrate-kbps 5708') exit 1;;\n\
              '--display-id 123 --framed --width 1920 --height 1080 --fps 60 --bitrate-kbps 5708') {};;\n\
-             *) exit 2;;\nesac\nwhile :; do /bin/sleep 0.05; done\n",
+             '--display-id 456 --framed --width 1920 --height 1080 --fps 60 --bitrate-kbps 5708') {};;\n\
+             *) exit 2;;\nesac\nwhile [ ! -f \"$0.fail\" ]; do /bin/sleep 0.05; done\nexit 1\n",
             emit_frame(RECOVERY_UNIT),
             emit_frame(ACCESS_UNIT),
+            emit_frame(RESIZED_UNIT),
             emit_frame(RESIZED_UNIT)
         ),
     )?;
@@ -75,6 +77,8 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
     let capture_state = CaptureState::new(original);
     let (input, input_events) = mpsc::channel();
     let (completion, finished) = mpsc::channel();
+    let (power, power_events) = mpsc::channel();
+    let display_awake = AtomicBool::new(true);
     let token = 0x73126184;
     let control = Control::start_with_input(
         bind,
@@ -118,8 +122,22 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
     };
 
     thread::scope(|scope| {
+        let eligible = &display_awake;
+        struct MockPower(mpsc::Sender<bool>);
+        impl Drop for MockPower {
+            fn drop(&mut self) {
+                let _ = self.0.send(false);
+            }
+        }
         scope.spawn(move || {
-            let _ = completion.send(session.run_with_display_probe(|display| display == 123));
+            let _ = completion.send(session.run_with_display_probe(
+                |display| matches!(display, 123 | 456),
+                |display| display == 123 && eligible.load(Ordering::Acquire),
+                || {
+                    power.send(true).unwrap();
+                    Some(MockPower(power.clone()))
+                },
+            ));
         });
         // Signal stop before the scope joins when any client assertion fails.
         struct StopOnExit(Arc<AtomicBool>);
@@ -172,6 +190,10 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
             capture_state.lock().unwrap().streaming,
             "the first video packet did not activate the session"
         );
+        assert!(
+            power_events.try_recv().is_err(),
+            "no power assertion before authenticated control"
+        );
 
         let mut enet = Host::new(
             UdpSocket::bind(bind)?,
@@ -184,6 +206,21 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
             .connect(media_address(bind, &control)?, 1, connect_data)
             .map_err(|error| anyhow!("control connect: {error}"))?
             .id();
+        let next_power_event = |enet: &mut Host<UdpSocket>| -> Result<bool> {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                match power_events.try_recv() {
+                    Ok(state) => return Ok(state),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        bail!("session stopped before power event")
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                ensure!(Instant::now() < deadline, "capture power event timed out");
+                enet.service()?;
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
         let key_down = [0, 0, 0, 10, 3, 0, 0, 0, 0, b'A', 0x80, 1, 0, 0];
         let accepted = control_record(&KEY, 0, 0x0206, &key_down);
         let rejected = control_record(&[0xff; 16], 1, 0x0206, &key_down);
@@ -214,6 +251,10 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
                 pressed: true
             }]
         );
+        assert!(
+            next_power_event(&mut enet).context("initial assertion")?,
+            "power assertion acquired for authenticated playback"
+        );
 
         let stage_mode = |target| -> Result<_> {
             let (reply, result) = mpsc::sync_channel(1);
@@ -242,6 +283,10 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
         assert_eq!(capture_state.lock().unwrap().output, target);
         let resized_video = video_packet(&video_udp, 4, RESIZED_UNIT)?;
         assert!(resized_video > rollback_video);
+        assert!(
+            power_events.try_recv().is_err(),
+            "power assertion stays held during successful and failed capture changes"
+        );
         fs::write(fixture.path().join("PiuLinkAudioCapture.more"), [])?;
         compare_audio(&audio_udp, 1)?;
 
@@ -262,12 +307,56 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
             }
         );
 
-        enet.peer_mut(peer).disconnect_now(0);
-        finished
-            .recv_timeout(TIMEOUT)
-            .context("authenticated disconnect did not stop the session")??;
+        display_awake.store(false, Ordering::Release);
+        assert!(
+            !next_power_event(&mut enet).context("temporarily ineligible display")?,
+            "a display becoming ineligible releases the assertion"
+        );
+        display_awake.store(true, Ordering::Release);
+        assert!(
+            next_power_event(&mut enet).context("physical display again eligible")?,
+            "eligible authenticated playback can resume holding the assertion"
+        );
+
+        let virtual_target = Mode::parse("1920x1080x60")?.session_display(456);
+        assert_eq!(stage_mode(virtual_target)?, Ok(virtual_target));
+        assert!(
+            !next_power_event(&mut enet).context("virtual display switch")?,
+            "switching to a virtual output releases the physical display power assertion"
+        );
+        let unavailable_target = Mode::parse("1920x1080x60")?.session_display(789);
+        assert_eq!(
+            stage_mode(unavailable_target)?,
+            Err(DisplaySwitchError::OutputsChanged)
+        );
+        assert!(
+            power_events.try_recv().is_err(),
+            "an unavailable output never takes a power assertion"
+        );
+        assert_eq!(stage_mode(target)?, Ok(target));
+        assert!(
+            next_power_event(&mut enet).context("physical display switch")?,
+            "switching back to the physical display resumes the assertion"
+        );
+
+        if bind.is_ipv6() {
+            fs::write(fixture.path().join("PiuLinkCapture.fail"), [])?;
+            assert!(
+                finished.recv_timeout(TIMEOUT)?.is_err(),
+                "capture failure ends the session"
+            );
+        } else {
+            enet.peer_mut(peer).disconnect_now(0);
+            finished
+                .recv_timeout(TIMEOUT)
+                .context("authenticated disconnect did not stop the session")??;
+        }
         assert!(stop.load(Ordering::Acquire));
         assert!(!capture_state.lock().unwrap().streaming);
+        assert!(
+            !power_events.recv_timeout(TIMEOUT)?,
+            "session teardown releases the assertion"
+        );
         Ok(())
     })
 }

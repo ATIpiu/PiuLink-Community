@@ -35,6 +35,8 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod display_power;
+
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -986,10 +988,23 @@ struct Session {
 impl Session {
     fn run(self, virtual_displays: Option<&Mutex<VirtualDisplays>>) -> Result<()> {
         let headless = self.headless;
-        self.run_with_display_probe(|id| display_available(id, headless, virtual_displays))
+        self.run_with_display_probe(
+            |id| display_available(id, headless, virtual_displays),
+            |id| {
+                !headless
+                    && !virtual_displays.is_some_and(|manager| manager.lock().unwrap().contains(id))
+                    && display_power::display_can_stay_awake(id)
+            },
+            display_power::PowerAssertion::acquire,
+        )
     }
 
-    fn run_with_display_probe(mut self, display_active: impl Fn(u32) -> bool) -> Result<()> {
+    fn run_with_display_probe<T>(
+        mut self,
+        display_active: impl Fn(u32) -> bool,
+        display_power_eligible: impl Fn(u32) -> bool,
+        acquire_display_power: impl Fn() -> Option<T>,
+    ) -> Result<()> {
         let Some(offer) = self.negotiate()? else {
             return Ok(());
         };
@@ -1017,7 +1032,12 @@ impl Session {
                 None
             }
         };
-        self.stream(offer, &display_active)
+        self.stream(
+            offer,
+            &display_active,
+            &display_power_eligible,
+            &acquire_display_power,
+        )
     }
 
     fn negotiate(&self) -> Result<Option<Offer>> {
@@ -1157,7 +1177,13 @@ impl Session {
         Ok(None)
     }
 
-    fn stream(&self, offer: Offer, display_active: &impl Fn(u32) -> bool) -> Result<()> {
+    fn stream<T>(
+        &self,
+        offer: Offer,
+        display_active: &impl Fn(u32) -> bool,
+        display_power_eligible: &impl Fn(u32) -> bool,
+        acquire_display_power: &impl Fn() -> Option<T>,
+    ) -> Result<()> {
         struct StreamingScope<'a>(&'a Mutex<CaptureState>);
         impl Drop for StreamingScope<'_> {
             fn drop(&mut self) {
@@ -1190,6 +1216,8 @@ impl Session {
             }
         }
         let initial = self.capture_state.lock().unwrap().output;
+        let mut current_display = initial.display;
+        let mut display_power = display_power::IdleDisplay::new();
         let mut capture = CaptureWorker::start(
             &self.capture,
             Mode::from(initial),
@@ -1237,7 +1265,9 @@ impl Session {
                         display_active,
                     )
                 });
-                if result.is_err() {
+                if result.is_ok() {
+                    current_display = staged.request.target.display;
+                } else {
                     if let Some(change) = staged.request.desktop {
                         if let Err(failure) = Self::restore_desktop_mode(&mut desktop_modes, change)
                         {
@@ -1263,6 +1293,13 @@ impl Session {
                 staged.finish(&mut capture, result);
                 incumbent_lost = false;
             }
+            let active_display = (!self.headless && !first_frame && self.control.connected())
+                .then_some(current_display);
+            display_power.update(
+                active_display,
+                display_power_eligible,
+                acquire_display_power,
+            );
             if self.control.take_keyframe_request() && !first_frame {
                 capture.request_keyframe();
             }
