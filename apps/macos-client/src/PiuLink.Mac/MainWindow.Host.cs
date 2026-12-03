@@ -69,10 +69,11 @@ public sealed partial class MainWindow
         var sessionPeer = new SelectableTextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         var sessionHint = HostHint(string.Empty);
         var disconnectSession = new Button { Content = "断开串流", MinHeight = 40 };
+        var releaseSession = new Button { Content = "清除可恢复会话", MinHeight = 40 };
         var liveSession = new Border
         {
             Classes = { "host-session" },
-            Child = new StackPanel { Spacing = 7, Children = { sessionState, sessionPeer, sessionHint, Flow(disconnectSession) } },
+            Child = new StackPanel { Spacing = 7, Children = { sessionState, sessionPeer, sessionHint, Flow(disconnectSession, releaseSession) } },
             IsVisible = false,
         };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(sessionState, Avalonia.Automation.AutomationLiveSetting.Polite);
@@ -111,6 +112,7 @@ public sealed partial class MainWindow
         long observedPairingRevision = 0;
         long lastSessionUpdate = 0;
         MacHostSession? activeSession = null;
+        Guid? retainedSession = null;
         bool haveSessionState = false;
         string? displayedRequest = null;
         string? actionMessage = null;
@@ -180,6 +182,7 @@ public sealed partial class MainWindow
                 pairedDevices.ItemsSource = null;
                 devicesHint.Text = "启动主机后可管理已配对设备。";
                 activeSession = null;
+                retainedSession = null;
                 haveSessionState = false;
                 sessionMessage = null;
                 switchDisplayMessage = null;
@@ -206,6 +209,7 @@ public sealed partial class MainWindow
             sessionState.Text = !running ? "主机停止时没有串流。"
                 : activeSession is { Phase: "streaming" } ? "正在串流"
                 : activeSession is not null ? "正在启动串流"
+                : retainedSession.HasValue ? "客户端已断开，仍可恢复上一次会话"
                 : haveSessionState ? "等待客户端连接"
                 : "等待会话状态";
             sessionPeer.IsVisible = activeSession is not null;
@@ -214,10 +218,13 @@ public sealed partial class MainWindow
                 : null;
             sessionHint.Text = sessionMessage;
             sessionHint.IsVisible = !string.IsNullOrEmpty(sessionMessage);
-            liveSession.IsVisible = running && (activeSession is not null || sessionHint.IsVisible);
+            liveSession.IsVisible = running && (activeSession is not null || retainedSession.HasValue || sessionHint.IsVisible);
             disconnectSession.IsVisible = activeSession is not null;
             disconnectSession.IsEnabled = running && !changing && !readingSession && !confirmingDisconnect &&
                 !updatingDevices && !submitting && activeSession is not null;
+            releaseSession.IsVisible = retainedSession.HasValue;
+            releaseSession.IsEnabled = running && !changing && !readingSession && !confirmingDisconnect &&
+                !updatingDevices && !submitting && retainedSession.HasValue;
             hostMenu?.Update(new HostMenuState(running, changing, haveSessionState, activeSession,
                 launch.IsEnabled, stop.IsEnabled, disconnectSession.IsEnabled, optedInToAccess));
             var activeDisplayId = activeSession is { Phase: "streaming" } ? activeSession.DisplayId : null;
@@ -364,25 +371,33 @@ public sealed partial class MainWindow
             }
         }
 
-        async Task UpdateSessionAsync(Guid? disconnect = null)
+        async Task UpdateSessionAsync(Guid? target = null, bool releaseRetained = false)
         {
             if (closed || changing || readingSession || !host.IsRunning) return;
-            if (!disconnect.HasValue && (confirmingDisconnect || updatingDevices || submitting)) return;
+            if (!target.HasValue && (confirmingDisconnect || updatingDevices || submitting)) return;
             readingSession = true;
             lastSessionUpdate = Stopwatch.GetTimestamp();
-            if (disconnect.HasValue) sessionMessage = "正在断开串流…";
+            if (target.HasValue) sessionMessage = releaseRetained ? "正在清除可恢复会话…" : "正在断开串流…";
             RefreshHostState();
             try
             {
-                var reply = await host.UpdateSessionAsync(disconnect, lifetime.Token);
+                var reply = releaseRetained && target is { } retained
+                    ? await host.ReleaseRetainedSessionAsync(retained, lifetime.Token)
+                    : await host.UpdateSessionAsync(target, lifetime.Token);
                 if (closed) return;
                 bool enteredStream = reply.Session is { Phase: "streaming", DisplayId: not null } next &&
                     (activeSession is not { Phase: "streaming", DisplayId: not null } current || current.Id != next.Id);
-                ApplySession(reply.Session);
+                ApplySession(reply.Session, reply.RetainedSessionId);
                 haveSessionState = true;
-                sessionMessage = reply.Ok ? disconnect.HasValue ? "已断开这次串流。" : null
-                    : reply.Error == "Session is no longer active" ? "该会话已结束。当前会话未受影响。"
-                    : reply.Error ?? "主机未接受会话操作。";
+                if (reply.Ok)
+                    sessionMessage = !target.HasValue ? null : releaseRetained ? "已清除可恢复会话。" : "已断开这次串流。";
+                else
+                    sessionMessage = reply.Error switch
+                    {
+                        "retained_session_changed" => "原会话已变更。当前会话未受影响。",
+                        "Session is no longer active" => "该会话已结束。当前会话未受影响。",
+                        _ => reply.Error ?? "主机未接受会话操作。"
+                    };
                 if (enteredStream) await UpdateCaptureDisplaysAsync();
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
@@ -392,7 +407,9 @@ public sealed partial class MainWindow
                 {
                     haveSessionState = false;
                     ApplySession(null);
-                    sessionMessage = (disconnect.HasValue ? "断开会话失败：" : "读取会话状态失败：") + error.Message;
+                    string failure = !target.HasValue ? "读取会话状态失败："
+                        : releaseRetained ? "清除可恢复会话失败：" : "断开会话失败：";
+                    sessionMessage = failure + error.Message;
                 }
             }
             finally
@@ -402,10 +419,11 @@ public sealed partial class MainWindow
             }
         }
 
-        void ApplySession(MacHostSession? snapshot)
+        void ApplySession(MacHostSession? snapshot, Guid? retained = null)
         {
             var previous = activeSession;
             activeSession = snapshot;
+            retainedSession = retained;
             if (previous?.Id != snapshot?.Id) switchDisplayMessage = null;
             if (previous?.Id != snapshot?.Id || previous?.DisplayId != snapshot?.DisplayId)
                 sessionDisplay.SelectedItem = availableDisplays.FirstOrDefault(choice => choice.Id == snapshot?.DisplayId);
@@ -422,7 +440,7 @@ public sealed partial class MainWindow
             {
                 var reply = await host.SwitchSessionDisplayAsync(session.Id, id, lifetime.Token);
                 if (closed || changing || !host.IsRunning) return;
-                ApplySession(reply.Session);
+                ApplySession(reply.Session, reply.RetainedSessionId);
                 if (reply is { Ok: true, Session: { Phase: "streaming" } confirmed } && confirmed.Id == session.Id && confirmed.DisplayId == id)
                     switchDisplayMessage = $"已切换到「{target.Label}」。";
                 else if (reply.Session?.Id != session.Id)
@@ -657,6 +675,23 @@ public sealed partial class MainWindow
             }
         }
         disconnectSession.Click += async (_, _) => await DisconnectSessionAsync();
+        releaseSession.Click += async (_, _) =>
+        {
+            if (!releaseSession.IsEnabled || retainedSession is not { } session) return;
+            confirmingDisconnect = true;
+            RefreshHostState();
+            try
+            {
+                if (await ConfirmAsync(this, "清除可恢复会话",
+                    "清除后，客户端需要重新发起串流。", "清除会话"))
+                    await UpdateSessionAsync(session, releaseRetained: true);
+            }
+            finally
+            {
+                confirmingDisconnect = false;
+                if (!closed) RefreshHostState();
+            }
+        };
         pin.TextChanged += (_, _) => RefreshHostState();
         pin.KeyDown += async (_, input) =>
         {

@@ -65,6 +65,7 @@ struct Registry {
 }
 
 struct RetainedLaunch {
+    id: Uuid,
     owner: Vec<u8>,
     application: i32,
     resumable: Arc<AtomicBool>,
@@ -294,6 +295,15 @@ impl Active {
 }
 
 impl Registry {
+    fn retained_session_id(&self) -> Option<Uuid> {
+        self.last_launch
+            .as_ref()
+            .filter(|launch| {
+                !self.stopping && self.active.is_none() && launch.resumable.load(Ordering::Acquire)
+            })
+            .map(|launch| launch.id)
+    }
+
     fn reap(&mut self) {
         if self
             .active
@@ -392,10 +402,10 @@ impl Sessions {
             .map(|launch| launch.application)
     }
 
-    pub(crate) fn overview(&self) -> Option<SessionInfo> {
+    pub(crate) fn overview(&self) -> (Option<SessionInfo>, Option<Uuid>) {
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
-        registry.active.as_ref().map(|active| {
+        let session = registry.active.as_ref().map(|active| {
             let capture = active.capture_state.lock().unwrap();
             let output = capture.output;
             SessionInfo {
@@ -411,7 +421,18 @@ impl Sessions {
                     "starting"
                 },
             }
-        })
+        });
+        (session, registry.retained_session_id())
+    }
+
+    pub(crate) fn release_retained(&self, id: Uuid) -> bool {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        if registry.retained_session_id() != Some(id) {
+            return false;
+        }
+        registry.last_launch = None;
+        true
     }
 
     pub(crate) fn with_prepared_session<T>(
@@ -711,6 +732,7 @@ impl Sessions {
                 }
             })?;
         registry.last_launch = Some(RetainedLaunch {
+            id,
             owner: owner.to_vec(),
             application: application_id,
             resumable,
@@ -1980,21 +2002,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn retained_session_can_only_be_released_without_an_active_session_and_by_exact_id() {
+        let sessions = Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None);
+        let owner = b"device certificate";
+        let old_id = Uuid::new_v4();
+        let new_id = Uuid::new_v4();
+        let (active, drained) = test_active(new_id, owner);
+        let stop = active.stop.clone();
+        let launch = test_launch(old_id, owner);
+        launch.resumable.store(false, Ordering::Release);
+        let resumable = launch.resumable.clone();
+        {
+            let mut registry = sessions.registry.lock().unwrap();
+            registry.last_launch = Some(launch);
+        }
+        assert_eq!(sessions.overview().1, None);
+        assert!(!sessions.release_retained(old_id));
+        resumable.store(true, Ordering::Release);
+        assert_eq!(sessions.overview().1, Some(old_id));
+        assert_eq!(sessions.resume_application(owner), Some(DESKTOP));
+
+        {
+            let mut registry = sessions.registry.lock().unwrap();
+            registry.last_launch = Some(test_launch(new_id, owner));
+            registry.active = Some(active);
+        }
+        assert!(sessions.overview().0.is_some());
+        assert_eq!(sessions.overview().1, None);
+        assert!(!sessions.release_retained(old_id));
+        assert!(!sessions.release_retained(new_id));
+        assert!(!stop.load(Ordering::Acquire));
+
+        stop.store(true, Ordering::Release);
+        assert_eq!(drained.recv_timeout(Duration::from_secs(1)), Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while sessions.overview().0.is_some() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(sessions.overview().1, Some(new_id));
+        assert!(!sessions.release_retained(old_id));
+        assert!(sessions.release_retained(new_id));
+        assert_eq!(sessions.overview().1, None);
+        assert_eq!(sessions.resume_application(owner), None);
+        assert!(!sessions.release_retained(new_id));
+    }
+
+    #[test]
     fn disconnect_rejects_stale_ids_and_drains_the_matching_session() {
         let sessions = Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None);
-        assert!(sessions.overview().is_none());
+        assert!(sessions.overview().0.is_none());
         let owner = b"device certificate";
         let id = Uuid::new_v4();
         let (active, drained) = test_active(id, owner);
         let capture_state = active.capture_state.clone();
         {
             let mut registry = sessions.registry.lock().unwrap();
-            registry.last_launch = Some(test_launch(owner));
+            registry.last_launch = Some(test_launch(id, owner));
             registry.active = Some(active);
         }
 
         assert_eq!(
-            serde_json::to_value(sessions.overview()).unwrap(),
+            serde_json::to_value(sessions.overview().0).unwrap(),
             serde_json::json!({
                 "id": id.to_string(), "address": "127.0.0.1",
                 "width": 1280, "height": 720, "fps": 30, "displayId": null, "phase": "starting",
@@ -2003,10 +2072,10 @@ pub(crate) mod tests {
         assert!(!sessions.disconnect(Uuid::new_v4()));
         assert!(sessions.busy());
         capture_state.lock().unwrap().streaming = true;
-        assert_eq!(sessions.overview().unwrap().phase, "streaming");
+        assert_eq!(sessions.overview().0.unwrap().phase, "streaming");
         assert!(sessions.disconnect(id));
         assert_eq!(drained.try_recv(), Ok(()));
-        assert!(sessions.overview().is_none());
+        assert!(sessions.overview().0.is_none());
         assert!(sessions.registry.lock().unwrap().last_launch.is_none());
     }
 
@@ -2066,8 +2135,9 @@ pub(crate) mod tests {
         drained
     }
 
-    fn test_launch(owner: &[u8]) -> RetainedLaunch {
+    fn test_launch(id: Uuid, owner: &[u8]) -> RetainedLaunch {
         RetainedLaunch {
+            id,
             owner: owner.to_vec(),
             application: DESKTOP,
             resumable: Arc::new(AtomicBool::new(true)),
@@ -2211,7 +2281,7 @@ pub(crate) mod tests {
         let (active, drained) = test_active(Uuid::new_v4(), &owner);
         {
             let mut registry = sessions.registry.lock().unwrap();
-            registry.last_launch = Some(test_launch(&owner));
+            registry.last_launch = Some(test_launch(active.id, &owner));
             registry.active = Some(active);
         }
 

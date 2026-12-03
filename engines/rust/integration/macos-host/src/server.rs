@@ -1046,7 +1046,7 @@ impl Host {
                         }
                     }
                 }
-                Some(command @ ("session" | "disconnect-session")) => {
+                Some(command @ ("session" | "disconnect-session" | "release-session")) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let reply = self.session_command(command, parts);
                         println!("Session reply {request} {reply}");
@@ -1825,12 +1825,19 @@ impl Host {
                     ensure!(self.sessions.disconnect(id), "Session is no longer active");
                     Ok(())
                 }),
+            ("release-session", Some(id), None) if valid_command_id(id) => Uuid::parse_str(id)
+                .context("Invalid session ID")
+                .and_then(|id| {
+                    ensure!(self.sessions.release_retained(id), "retained_session_changed");
+                    Ok(())
+                }),
             _ => Err(anyhow::anyhow!("Invalid session command")),
         };
-        let session = self.sessions.overview();
+        let (session, retained) = self.sessions.overview();
+        let retained = retained.map(|id| id.to_string());
         match result {
-            Ok(()) => json!({"ok": true, "session": session}),
-            Err(error) => json!({"ok": false, "error": error.to_string(), "session": session}),
+            Ok(()) => json!({"ok": true, "session": session, "retainedSessionId": retained}),
+            Err(error) => json!({"ok": false, "error": error.to_string(), "session": session, "retainedSessionId": retained}),
         }
     }
 
@@ -1886,7 +1893,8 @@ impl Host {
         request: &str,
         result: std::result::Result<(Uuid, u32), &'static str>,
     ) {
-        let session = self.sessions.overview();
+        let (session, retained) = self.sessions.overview();
+        let retained = retained.map(|id| id.to_string());
         let result = result.and_then(|(id, display)| {
             let active = session
                 .as_ref()
@@ -1897,8 +1905,8 @@ impl Host {
                 .ok_or("outputs_changed")
         });
         let reply = match result {
-            Ok(()) => json!({"ok": true, "session": session}),
-            Err(error) => json!({"ok": false, "error": error, "session": session}),
+            Ok(()) => json!({"ok": true, "session": session, "retainedSessionId": retained}),
+            Err(error) => json!({"ok": false, "error": error, "session": session, "retainedSessionId": retained}),
         };
         println!("Session reply {request} {reply}");
     }

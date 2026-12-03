@@ -164,6 +164,8 @@ internal static class Program
                     "Mac external P2P invitation requires explicit opt-in and a verified running Host");
                 Check(!Control<Button>("断开串流").IsEnabled && !Control<Button>("断开串流").IsEffectivelyVisible,
                     "the live banner stays hidden without a current session");
+                Check(!Control<Button>("清除可恢复会话").IsEnabled && !Control<Button>("清除可恢复会话").IsEffectivelyVisible,
+                    "Mac Host hides session cleanup until it receives an exact retained session ID");
                 var hostSections = window.GetVisualDescendants().OfType<RadioButton>()
                     .Where(button => button.GroupName == "MacHostSections").ToArray();
                 Check(hostSections.Select(button => button.Content?.ToString())

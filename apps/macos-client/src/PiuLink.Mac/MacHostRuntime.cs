@@ -16,7 +16,7 @@ internal sealed record MacHostDevice(Guid Id, string Name, bool Enabled)
 
 internal sealed record MacHostDisplay(uint Id, int Width, int Height, bool Main, double X, double Y);
 internal sealed record MacHostSession(Guid Id, string Address, int Width, int Height, int Fps, string Phase, uint? DisplayId = null);
-internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, string? Error);
+internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, string? Error, Guid? RetainedSessionId = null);
 internal sealed record MacHostMicrophoneDevice(string Id, string Name);
 internal sealed record MacHostMicrophoneStatus(bool Enabled, string? DeviceId, string? DeviceName, bool Active);
 internal sealed record MacHostVirtualDisplay(uint Id, int Width, int Height, int Fps);
@@ -457,6 +457,13 @@ internal sealed class MacHostRuntime : IDisposable
         RequestSessionAsync(request => session is { } active ? $"disconnect-session {request:D} {active:D}" : $"session {request:D}",
             TimeSpan.FromSeconds(session.HasValue ? 12 : 3), cancellationToken);
 
+    internal Task<MacHostSessionReply> ReleaseRetainedSessionAsync(Guid sessionId, CancellationToken cancellationToken)
+    {
+        if (sessionId == Guid.Empty) throw new ArgumentException("缺少可恢复会话 ID。", nameof(sessionId));
+        return RequestSessionAsync(request => $"release-session {request:D} {sessionId:D}",
+            TimeSpan.FromSeconds(3), cancellationToken);
+    }
+
     internal Task<MacHostSessionReply> SwitchSessionDisplayAsync(Guid sessionId, uint displayId, CancellationToken cancellationToken)
     {
         if (sessionId == Guid.Empty || displayId == 0) throw new ArgumentException("请选择活动串流和可用屏幕。");
@@ -471,7 +478,8 @@ internal sealed class MacHostRuntime : IDisposable
         {
             var reply = await RequestAdminAsync<MacHostSessionReply>(SessionReplyPrefix, command, timeout, cancellationToken)
                 .ConfigureAwait(false);
-            if (reply.Session is { } snapshot &&
+            if (reply.RetainedSessionId == Guid.Empty || (reply.RetainedSessionId.HasValue && reply.Session is not null) ||
+                reply.Session is { } snapshot &&
                 (snapshot.Id == Guid.Empty || !IPAddress.TryParse(snapshot.Address, out _) ||
                  snapshot.Width <= 0 || snapshot.Height <= 0 || snapshot.Fps <= 0 ||
                  snapshot.Phase is not ("starting" or "streaming") || snapshot.DisplayId == 0))
